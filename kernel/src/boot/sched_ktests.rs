@@ -129,12 +129,13 @@ fn loadable_image() -> [u8; 144] {
     b[80..88].copy_from_slice(&ENTRY.to_le_bytes());
     b[96..104].copy_from_slice(&16u64.to_le_bytes());
     b[104..112].copy_from_slice(&16u64.to_le_bytes());
+    b[112..120].copy_from_slice(&(azos_arch::PAGE_SIZE as u64).to_le_bytes());
     b
 }
 
 fn prepare_child(pin: i8) -> Result<azos_sched::spawn::SpawnPrepared, &'static str> {
     let mem = azos_sched::process::MemSpec {
-        limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0,
+        limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0, wide_va: false,
     };
     azos_sched::spawn::spawn_prepare(
         azos_sched::spawn::ElfImage::Bytes(&loadable_image()),

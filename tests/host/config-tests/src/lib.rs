@@ -464,6 +464,27 @@ pub(crate) mod tests {
         assert!(!cfg_net_ip_stands_in());
     }
 
+    /// A machine told to ask for its address does so when CONFIG.INI is silent, and not when somebody gave it one or said no.
+    ///
+    /// Mutant `dhcp-over-chosen-address`.
+    #[test]
+    fn unsaid_dhcp_follows_the_build() {
+        use azos_config::*;
+        let _g = fresh();
+        for (built, ini, on) in [
+            (true, "", 1), (true, "net_ip=10.0.2.15\n", 1), (true, "net_ip=10.0.0.7\n", 0), (true, "dhcp=0\n", 0),
+            (true, "net_ip=10.0.0.7\ndhcp=1\n", 1), (false, "", 0), (false, "dhcp=1\n", 1),
+        ] {
+            CFG_NET_IP.store(0x0A00_020F, core::sync::atomic::Ordering::Release);
+            cfg_set_dhcp_default(built);
+            cfg_load(ini.as_bytes()).unwrap();
+            cfg_apply();
+            assert_eq!(CFG_NET_DHCP.load(core::sync::atomic::Ordering::Acquire), on, "built {built}: {ini}");
+        }
+        cfg_set_dhcp_default(false);
+        CFG_NET_IP.store(0x0A00_020F, core::sync::atomic::Ordering::Release);
+    }
+
     // ── Q4.2: CONFIG.INI may only LOWER
     // sched_hz below the Kconfig compile-time default, never raise it,
     // and never below SCHED_HZ_FLOOR. `resolve_sched_hz` is a pure
@@ -817,7 +838,8 @@ pub(crate) mod tests {
         let topology = code(include_str!("../../../../kernel/src/boot/safety_authority.rs"));
         assert!(topology.contains("ifset_refused&&super::topology::read_topo_floor()>=1{super::config_auth::latch_for_lost_protection("));
         assert!(topology.contains("letreleasable=matches!(authority,Provision::Signed(KeyPin::Installed)|Provision::Unsigned);"));
-        assert!(topology.contains("if!releasable&&azos_actuation::estop::estop_is_active(){azos_records::kerr!("), "nobody can release it, and nobody is told");
+        assert!(topology.contains("if!releasable{say_nobody_releases(set_refused);}")
+            && topology.contains("fnsay_nobody_releases(set_refused:bool){ifazos_actuation::estop::estop_is_active(){azos_records::kerr!("), "nobody can release it, and nobody is told");
         let switch = code(include_str!("../../../../crates/drivers/kill-switch/src/lib.rs"));
         assert!(switch.contains("ifarmed.is_none()&&pin!=azos_actuation::estop_pin::NO_PIN{stop_for_unread_pin(pin);}"));
     }

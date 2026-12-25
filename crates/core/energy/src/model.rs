@@ -4,10 +4,12 @@
 //!
 //! [`resolve`] tries the signed topology, then the DTB, then CPUID core types (only when the DTB has no OPP table), then a firmware clock range. A model that fails [`EnergyModel::validate`] is dropped. A topology failure does not fall through. The signed file named that model, and a substitute is one the signer never saw.
 
-/// Performance domains one model holds.
-pub const MAX_DOMAINS: usize = 4;
-/// Operating points per domain.
-pub const MAX_OPPS: usize = 16;
+/// Performance domains one model holds. A set of them is a `u32`.
+pub const MAX_DOMAINS: usize = azos_limits::ENERGY_MAX_DOMAINS as usize;
+const _: () = assert!(MAX_DOMAINS >= 1 && MAX_DOMAINS <= 32);
+/// Operating points per domain. An index is a `u8`, and 255 means none.
+pub const MAX_OPPS: usize = azos_limits::ENERGY_MAX_OPPS as usize;
+const _: () = assert!(MAX_OPPS >= 2 && MAX_OPPS < 255);
 /// Idle states per domain.
 pub const MAX_IDLE_STATES: usize = 4;
 /// Bytes of an idle-state name.
@@ -79,7 +81,7 @@ impl IdleState {
 pub struct PerfDomain {
     /// Member CPUs. Bit `n` is CPU `n`, the same encoding as a profile's `cpu_mask`.
     pub cpus: u64,
-    /// Clock the WCET bounds were measured at, kHz (I6). 0 means the fastest OPP is the floor.
+    /// Clock the WCET bounds were measured at, kHz (I6). 0: nobody stated it, and Kconfig `ENERGY_WCET_UNSTATED` says the floor.
     pub wcet_ref_khz: u32,
     opps: [Opp; MAX_OPPS],
     n_opps: u8,
@@ -751,6 +753,15 @@ pub fn misfit_policy(
 }
 
 impl EnergyMode {
+    /// The mode of a topology that names none (Kconfig `ENERGY_MODE`).
+    pub const UNSTATED: Self = if azos_limits::ENERGY_MODE_BALANCED {
+        Self::Balanced
+    } else if azos_limits::ENERGY_MODE_ENDURANCE {
+        Self::Endurance
+    } else {
+        Self::Performance
+    };
+
     /// Parse the topology's spelling.
     pub fn from_str(s: &[u8]) -> Option<Self> {
         match s {
@@ -781,8 +792,8 @@ pub struct EnergySpec {
 }
 
 impl EnergySpec {
-    /// Performance mode and no model. That is today's behaviour.
-    pub const DEFAULT: Self = Self { mode: EnergyMode::Performance, model: EnergyModel::NONE };
+    /// A topology that says nothing of energy.
+    pub const DEFAULT: Self = Self { mode: EnergyMode::UNSTATED, model: EnergyModel::NONE };
 }
 
 /// How [`resolve`] decided.

@@ -9,6 +9,31 @@ use azos_drvkit::Mmio;
 /// Bytes between two localities' register pages.
 pub const LOCALITY_STRIDE: usize = 0x1000;
 
+/// The device tree binding of a TIS over MMIO.
+pub const DT_COMPATIBLE: &[u8] = b"tcg,tpm-tis-mmio";
+
+/// What one device tree node is to a TIS over MMIO.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DtNode {
+    Other,
+    /// Locality 0's page, at this physical address.
+    Window(u64),
+    /// Compatible, but its `reg` holds no page-aligned locality 0.
+    Unusable,
+}
+
+/// `compatible` as the tree stores it (NUL-separated), `base` and `size` from the node's first `reg` entry.
+pub fn dt_node(compatible: &[u8], base: u64, size: u64) -> DtNode {
+    if !compatible.split(|&b| b == 0).any(|c| c == DT_COMPATIBLE) {
+        return DtNode::Other;
+    }
+    let page = LOCALITY_STRIDE as u64;
+    if base % page != 0 || size < page || base.checked_add(page).is_none() {
+        return DtNode::Unusable;
+    }
+    DtNode::Window(base)
+}
+
 pub struct MmioTis<A: Mmio> {
     mmio: A,
 }

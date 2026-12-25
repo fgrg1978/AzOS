@@ -41,7 +41,7 @@ fn target_is_caller(tid: u32, a0: u64) -> Result<(), i64> {
     if a0 == 0 {
         return Ok(());
     }
-    let handle = crate::caps::open_handle(tid, a0).ok();
+    let handle = crate::caps::peek_handle(tid, a0);
     let kind = handle.map_or(0, |h| h.kind());
     let other = if kind == ty::THREAD.raw() {
         crate::thread_cap::resolve(tid, a0)? != tid
@@ -64,6 +64,16 @@ fn whole_us(ns: u64) -> Option<u64> {
         return Some(ns);
     }
     (ns % 1_000 == 0).then_some(ns / 1_000)
+}
+
+/// The caller, whose row gave it a real-time class, takes the fair priority `prio`: the class goes, and with it what it gave, the pin on
+/// its memory first. The new class would reset the QoS hint, which is the program's own.
+fn leave_row_class(idx: usize, prio: u32) {
+    let hint = azos_sched::classes::sc_of(idx).map(|sc| (sc, sc.qos()));
+    azos_sched::set_current_sched_params(prio, azos_sched::task::DEFAULT_SCHED_CLASS_RAW);
+    if let Some((sc, qos)) = hint {
+        sc.set_qos(qos);
+    }
 }
 
 /// `SYS_SCHEDCTL` — see the number's doc in `azos_abi::syscall_nr`.
@@ -95,12 +105,17 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_ns: u64, period_
             if matches!(cur, Some(Class::Rt | Class::Dl | Class::Stop)) {
                 return Status::Busy.to_syscall_ret();
             }
-            if prio < u64::from(azos_sched::current_sched_params().0) {
+            let (base, row_class) = azos_sched::current_sched_params();
+            if prio < u64::from(base) {
                 if let Err(e) = check_warrant(tid, warrant) {
                     return e;
                 }
             }
-            azos_sched::rt::set_base_priority(idx, prio as u32);
+            if row_class <= crate::handlers::RT_CLASS_MAX {
+                leave_row_class(idx, prio as u32);
+            } else {
+                azos_sched::rt::set_base_priority(idx, prio as u32);
+            }
             0
         }
         SCHEDCTL_CLASS_RT | SCHEDCTL_CLASS_DL => {
@@ -155,7 +170,7 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_ns: u64, period_
                     band: true,
                     level: prio as u32,
                 };
-                match azos_sched::rt::reserve(idx, r) {
+                match azos_sched::rt::reserve_where_room(idx, r) {
                     Ok(_) => azos_sched::rt::set_base_priority(idx, prio as u32),
                     // Admission's own status (`Refusal::status`), as spawn reports it.
                     Err(e) => return e.status().to_syscall_ret(),

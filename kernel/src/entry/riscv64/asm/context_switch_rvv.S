@@ -70,7 +70,7 @@ save_old_task:
     j   restore_new_task
 
 rvv_restore_only:
-    # `old` is null. Slot -1 is past the vector table, so only the new state is loaded.
+    # `old` is null. Slot -1 names no area, so only the new state is loaded.
     mv  s0, a1
     li  s1, 0
     li  a0, -1

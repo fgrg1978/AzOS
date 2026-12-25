@@ -84,7 +84,7 @@ struct Sys {
 
 impl Host for Sys {
     fn page_bytes(&self) -> usize {
-        sys::PAGE_SIZE
+        sys::page_size()
     }
 
     fn map_window(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped> {
@@ -94,13 +94,13 @@ impl Host for Sys {
         };
         let rw = loan.writable();
         let (base, bytes) = loan.into_parts();
-        Some(Mapped { cap, base, pages: (bytes / sys::PAGE_SIZE) as u64, rw })
+        Some(Mapped { cap, base, pages: (bytes / sys::page_size()) as u64, rw })
     }
 
     fn unmap_window(&mut self, m: &Mapped) {
         self.close(m.cap);
         // SAFETY: the pair `map_window` took apart. The window left its slot, and no frame borrows it (both under the server lock).
-        drop(unsafe { sys::mem::Loan::from_parts(m.base, m.pages as usize * sys::PAGE_SIZE) });
+        drop(unsafe { sys::mem::Loan::from_parts(m.base, m.pages as usize * sys::page_size()) });
     }
 
     fn lent(&self, m: &Mapped) -> bool {
@@ -112,7 +112,7 @@ impl Host for Sys {
     }
 
     fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
-        let len = bytes.min(m.pages as usize * sys::PAGE_SIZE);
+        let len = bytes.min(m.pages as usize * sys::page_size());
         // SAFETY: `map_window` mapped `m.pages` pages at `m.base` until `unmap_window`, which the caller does not call while a frame borrows this (both under the server lock).
         // The client may write pixels during the read. A torn frame is tolerated (the module doc of `azos_compositor`). That is a data race, so nothing may index, branch, or take a size from a pixel: the bytes are only copied, and a byte read twice may differ.
         unsafe { core::slice::from_raw_parts(m.base as *const u8, len) }
@@ -262,12 +262,12 @@ fn bring_up_display() -> Result<(Display, u32, u32), &'static [u8]> {
         return Err(b"[compsrv] no display: the scanout's pixel format is not composed\n");
     };
     let stride = info.width * format.bytes() as u32;
-    let Some(plan) = plan(info.height, stride, sys::PAGE_SIZE, azos_compositor::MAX_PAGES) else {
+    let Some(plan) = plan(info.height, stride, sys::page_size(), azos_compositor::MAX_PAGES) else {
         return Err(b"[compsrv] no display: the screen does not fit the bands this server keeps\n");
     };
     // Charged against this row's frame ceiling. The budget counts 4 KiB
     // topology pages, whatever size the base page is.
-    if plan.pages * plan.count as u64 * sys::PAGE_SIZE as u64 > azos_limits::COMPOSITOR_SURFACE_PAGES as u64 * 4096 {
+    if plan.pages * plan.count as u64 * sys::page_size() as u64 > azos_limits::COMPOSITOR_SURFACE_PAGES as u64 * 4096 {
         return Err(b"[compsrv] no display: the screen's bands exceed this row's budget (Kconfig COMPOSITOR_SURFACE_PAGES)\n");
     }
     if sys::dev::value(client.claim()).is_err() {
@@ -359,14 +359,8 @@ fn banner_x(svc: &Service<Sys>) -> i32 {
 const PAINTER_STACK_BYTES: usize = 64 * 1024;
 const WHY_STACK_BYTES: usize = 8 * 1024;
 
-#[repr(C, align(16))]
-struct Stack<const N: usize>(UnsafeCell<[u8; N]>);
-
-// SAFETY: each is one thread's alone.
-unsafe impl<const N: usize> Sync for Stack<N> {}
-
-static PAINTER_STACK: Stack<PAINTER_STACK_BYTES> = Stack(UnsafeCell::new([0; PAINTER_STACK_BYTES]));
-static WHY_STACK: Stack<WHY_STACK_BYTES> = Stack(UnsafeCell::new([0; WHY_STACK_BYTES]));
+static PAINTER_STACK: sys::Claim<sys::thread::Stack<PAINTER_STACK_BYTES>> = sys::Claim::new(sys::thread::Stack::new());
+static WHY_STACK: sys::Claim<sys::thread::Stack<WHY_STACK_BYTES>> = sys::Claim::new(sys::thread::Stack::new());
 
 fn paint(st: &mut State, panels: &Panels) {
     let State { svc, display, .. } = st;
@@ -576,13 +570,11 @@ fn main() -> ! {
         st.svc.host.source = found.source;
         st.input = found.input;
     });
-    let painter_top = PAINTER_STACK.0.get() as usize + PAINTER_STACK_BYTES;
-    if sys::thread::create(painter, painter_top, 0, core::ptr::null_mut()).is_err() {
+    if PAINTER_STACK.take().is_none_or(|s| sys::thread::create(painter, s, 0).is_err()) {
         log(b"[compsrv] no thread for the painter\n");
         sys::exit(1);
     }
-    let why_top = WHY_STACK.0.get() as usize + WHY_STACK_BYTES;
-    if sys::thread::create(why_thread, why_top, 0, core::ptr::null_mut()).is_err() {
+    if WHY_STACK.take().is_none_or(|s| sys::thread::create(why_thread, s, 0).is_err()) {
         log(b"[compsrv] no thread for the refusal panel\n");
         sys::exit(1);
     }

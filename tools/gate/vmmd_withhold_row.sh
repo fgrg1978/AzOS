@@ -46,6 +46,8 @@ env AZOS_OUT="$out" KCONFIG_CONFIG="$cfg" make "defconfig-$defc" >"$out/defconfi
 for want in CONFIG_ARCH_AARCH64=y CONFIG_HV=y CONFIG_USERSPACE_VMMD=y CONFIG_USERLAND_NATIVE=y CONFIG_CONSOLE_PROGRAM_SH=y; do
     grep -qx "$want" "$cfg" || { echo "vmmd withhold: $defc does not hold $want: the row would prove nothing"; exit 1; }
 done
+# A first build: nothing expanded from an earlier configuration may name what this one makes.
+rm -f "${out:?}/build/aarch64.config" "${out:?}/build/disk-aarch64-system-signed.img"
 env AZOS_OUT="$out" KCONFIG_CONFIG="$cfg" make build >"$out/build.log" 2>&1 \
     || { echo "vmmd withhold: make build failed, log: $out/build.log"; exit 1; }
 kernel="$out/build/kernel-aarch64.img"

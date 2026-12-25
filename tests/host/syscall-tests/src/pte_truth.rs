@@ -143,7 +143,7 @@ fn a_copy_on_write_break_moves_the_slot_with_the_leaf() {
     let child = azos_mm::vmm::fork_cow(pt).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     // The parent's store breaks the sharing: a frame of its own.
     let mine = write(pt, base, 0x22);
     assert_ne!(mine, shared);
@@ -175,7 +175,7 @@ fn a_page_committed_before_the_clone_is_shared_with_the_child() {
     let late = write(pt, base + 2 * PAGE_SIZE, 0x44);
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     assert_eq!(azos_mm::vmm::translate(child, base + 2 * PAGE_SIZE), Some(late), "the child shares the page");
     assert_eq!(azos_mm::pager::space_pages(azos_sched::shim_space(child)), (8, 2), "and holds it");
     assert_eq!(azos_sched::shim_other_pages(), 6, "and does not pay for it twice");
@@ -244,7 +244,7 @@ fn the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned() {
     assert!(!reclaim.unmap(victim), "the reclaimer took a page of a parent its fork is still copying");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     drop(hold);
     // The page is the child's too (the clone shared it): the parent's store
     // makes it the parent's alone again.
@@ -300,7 +300,7 @@ fn a_page_compressed_at_the_fork_is_the_childs_though_a_sibling_restores_it() {
         let early = azos_mm::vmm::translate(pt, base).is_some();
         azos_sched::shim_forget_space(child);
         azos_sched::shim_set_other_task(2, child, 0);
-        assert!(fork_regions_to_child(2));
+        assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
         drop(hold);
         assert!(sibling.join().unwrap().is_ok());
         assert!(!early, "the sibling restored the page while the fork copied the markers");
@@ -359,7 +359,7 @@ fn a_copy_on_write_break_through_another_tasks_root_moves_its_slot() {
     let child = azos_mm::vmm::fork_cow(pt).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     // The child runs; the kernel writes into the parent.
     azos_sched::set_current_user_pt(child);
     let mine = write(pt, base, 0x22);
@@ -450,7 +450,7 @@ fn a_restore_begun_before_the_fork_does_not_install_during_it() {
         };
         azos_sched::shim_forget_space(child);
         azos_sched::shim_set_other_task(2, child, 0);
-        assert!(fork_regions_to_child(2));
+        assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
         // The sibling's install is refused for the hold (the hook), or goes
         // through: whichever comes first decides.
         while !RECHECK_HELD.load(std::sync::atomic::Ordering::SeqCst) && azos_mm::vmm::translate(pt, base).is_none() {
@@ -508,7 +508,7 @@ fn a_kernel_copy_waits_out_a_fork_hold() {
         std::thread::sleep(std::time::Duration::from_millis(100));
         azos_sched::shim_forget_space(child);
         azos_sched::shim_set_other_task(2, child, 0);
-        assert!(fork_regions_to_child(2));
+        assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
         drop(hold);
         sibling.join().unwrap()
     });

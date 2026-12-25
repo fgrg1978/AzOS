@@ -172,8 +172,12 @@ pub mod group {
     pub fn mm_lock() -> MmGuard { MmGuard }
 }
 
-/// A thread of another task resolves to the leader's table.
+/// The real Domain the task is in, for a test that asked for it (`shim_caps_see_domains`), else one of its own. A thread of another task resolves to the leader's table.
 pub fn task_domain(idx: usize) -> u32 {
+    let bound = syscall_test_sched::task_domain(cap_test_sched::tid_at_slot(idx) as usize);
+    if bound != 0 && syscall_test_sched::caps_see_domains() {
+        return bound;
+    }
     let lead = syscall_test_sched::group::table_lead_of_idx(idx);
     let table = if lead != 0 { cap_test_sched::idx_for_tid(lead).unwrap_or(idx) } else { idx };
     // The generation is the TID that owns the table, as a fresh domain's is.
@@ -217,11 +221,44 @@ pub fn task_space_root(_tid: u32) -> usize {
 
 pub mod domain {
     pub const NONE: u32 = 0;
-    pub const fn index(key: u32) -> usize {
+    pub use syscall_test_sched::domain::{close_out, left_loans, order_on, order_withdrawal, withdrawal, Withdrawal};
+    pub fn index(key: u32) -> usize {
+        if syscall_test_sched::caps_see_domains() {
+            return syscall_test_sched::domain::index(key);
+        }
         (key & 0xFFFF) as usize
+    }
+    /// The Domains of [`shim_copy_domain`]: copy, original.
+    static COPIES: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    /// The Domain `child` is a fork's copy of `parent`; `parent == 0`: it is not one.
+    pub fn shim_copy_domain(child: u32, parent: u32) {
+        let mut v = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|&(c, _)| c != child);
+        if parent != 0 {
+            v.push((child, parent));
+        }
+    }
+
+    static BORROW_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Every account of borrowed memory is full, or none is: no Domain has a ceiling of its own here.
+    pub fn shim_borrow_full(full: bool) {
+        BORROW_FULL.store(full, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn borrow(_key: u32, _pages: u32) -> bool {
+        !BORROW_FULL.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    pub fn borrow_end(_key: u32, _pages: u32) {}
+    /// The share of objects `key` counts in.
+    pub fn objects_of(key: u32) -> u64 {
+        COPIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|&&(c, _)| c == key).map_or(key, |&(_, p)| p).into()
     }
     /// Members of the domain `key`: 0 once another took its index.
     pub fn live(key: u32) -> u32 {
+        if syscall_test_sched::caps_see_domains() {
+            return syscall_test_sched::domain::live(key);
+        }
         u32::from(key != NONE && super::task_domain(index(key)) == key)
     }
 }

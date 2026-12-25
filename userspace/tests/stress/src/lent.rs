@@ -26,7 +26,7 @@ const F_ALONE: u64 = 1 << 8;
 /// `base` maps the region for as long as the reference lives, or the process may end by its use.
 unsafe fn word(base: usize, i: usize) -> &'static AtomicU32 {
     // SAFETY: the caller's contract; page aligned.
-    unsafe { AtomicU32::from_ptr((base + i * sys::PAGE_SIZE) as *mut u32) }
+    unsafe { AtomicU32::from_ptr((base + i * sys::page_size()) as *mut u32) }
 }
 
 pub fn share(shm: Option<CapRef<'static, Shm>>, how: u64) -> ! {
@@ -56,6 +56,7 @@ pub fn share(shm: Option<CapRef<'static, Shm>>, how: u64) -> ! {
     }
 }
 
+// covers: SYS_CAP_REVOKE good race
 pub fn round(seeds: &mut Rng, _ms: u64) -> bool {
     let Ok((mut shm, base)) = sys::mem::create_mapped(PAGES, sys::SHM_RW) else {
         say(b"FAIL lent: no region", &[]);

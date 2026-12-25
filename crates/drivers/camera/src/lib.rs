@@ -113,7 +113,7 @@ pub fn cam_extract_features(frame: &Frame) -> CamFeatures {
 /// Print the resolution, the patterns, both regions, and the feature extractor in this build.
 pub fn cam_info() {
     azos_records::kprintln!("[CAM] ========================================");
-    azos_records::kprintln!("[CAM]  Phase 14: Virtual Camera Driver");
+    azos_records::kprintln!("[CAM]  Virtual camera");
     azos_records::kprintln!("[CAM]  Resolution: {}x{} pixels (grayscale u8)", CAM_W, CAM_H);
     azos_records::kprintln!("[CAM]  Patterns: CLEAR({}), RIGHT_WALL({}), OBSTACLE({})", PATTERN_CLEAR, PATTERN_RIGHT_WALL, PATTERN_OBSTACLE);
     azos_records::kprintln!("[CAM]  dist_front region: rows 1-2, cols 2-5  (8 px)");

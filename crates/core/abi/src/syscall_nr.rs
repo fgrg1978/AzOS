@@ -263,7 +263,8 @@ pub const SYSCALL_ABI_CANARY_A1: u64 = 0x0CA1_1EE5;
 ///     at `a0` (`a2` bytes); `NotFound` if it holds none, `Invalid` for a
 ///     spelling no row can have.
 ///   * [`CAP_INFO_QUERY`]: of the handle `a0`: the type raw value in bits 0..8 and
-///     the rights (`CapPerms`, six bits) in bits 8..14 of the result; the badge in `a1` and the
+///     the rights (`CapPerms`, six bits) in bits 8..14 of the result, and in bits 16..24 the classes a
+///     directory has above them (`DirRights::above`); the badge in `a1` and the
 ///     expiry (absolute ns on the MONO clock, 0 none) in `a2` of the reply; for an
 ///     endpoint the caller serves (`READ`), the word an accept names it by
 ///     (`ipc_msg::endpoint_word`) in `a3`, 0 for any other handle.
@@ -312,15 +313,20 @@ pub const SYS_CAP_DERIVE: u64 = 3;
 /// it (here and in any task they were lent or moved to) and keep it under a new
 /// handle, returned; the old value is stale. A server uses it to withdraw what it
 /// lent. It returns after the sweep ran every hook the revoke owes (shares and
-/// file mappings unmapped on every hart), with `a1` = 0, or with `a1` =
-/// [`CAP_REVOKE_PENDING`] while another hart still owes unmaps: ask again before
-/// relying on them.
+/// file mappings unmapped on every hart) and no call that had passed its check
+/// is under way, with `a1` = 0, or with `a1` = [`CAP_REVOKE_PENDING`] while
+/// something is still ending: ask again before relying on it. Only 0 says that it
+/// ended: a value this ABI does not name is one more thing owed. `a1` of the call and the second extra result are kept for a
+/// deadline and a receipt ([`crate::reserved`]): one is `Invalid` unless 0, the other is 0.
 ///
 /// Foundational case 1 (authority: withdraws what was lent).
 pub const SYS_CAP_REVOKE: u64 = 4;
 
-/// [`SYS_CAP_REVOKE`]'s second result, `a1`: the revoke stands and unmaps are still owed.
+/// [`SYS_CAP_REVOKE`]'s second result, `a1`: the revoke stands and something of what it took is still ending.
 pub const CAP_REVOKE_PENDING: u64 = 1;
+/// The first extra result of a [`SYS_STOP`] with `STOP_WITHDRAW`: all ended, but one of the Domains had closed what it had lent on from
+/// more lenders than the kernel remembers for it, and that stays with who holds it. The lenders can still take it back.
+pub const STOP_LOANS_LEFT: u64 = 2;
 
 /// [`SYS_CAP_INFO`] query: find a held capability by type and resource.
 pub const CAP_INFO_LOOKUP: u64 = 0;
@@ -335,7 +341,9 @@ pub const CAP_INFO_QUERY: u64 = 2;
 /// [`SYS_CAP_INFO`] query: the caller's capability on the endpoint NAMED
 /// `endpoint.<name>`, `a0` the name's address, `a2` its length (1 to 24
 /// bytes), `a3` the rights it must hold (bits 0..8) and must not (bits
-/// 8..16). Returns the lowest-slot such handle; `NotFound` when the caller's
+/// 8..16). A name no endpoint of the caller's has is read as an interface the
+/// kernel hosts (`i2c`): the caller's device of it, wherever the board has it.
+/// Returns the lowest-slot such handle; `NotFound` when the caller's
 /// topology row grants no such right; `CapStale` when the row grants one
 /// and the caller holds none (it fails closed on that); `Invalid`, `Fault`.
 /// Told apart by the endpoint, not by its rights or the row's order.
@@ -395,7 +403,8 @@ pub const CAP_INFO_SWAP: u64 = 6;
 /// child's TID, or `CapStale`, `CapKind`, `CapPerms` for an `a0` that is no
 /// `Cap<Launch>` with `EXEC` (checked first, before anything is read),
 /// `Denied` (no profile, no row, a grant on another image, a required
-/// endpoint the row does not receive), `TableFull`, `Invalid` (version,
+/// endpoint the row does not receive), `TableFull`, `Quota` (a region of the
+/// list past what the child's row may borrow), `Invalid` (version,
 /// limits, unknown flag, a role twice, an empty path or one that climbs
 /// above `/`), `NameTooLong` for a path with no NUL in [`PATH_MAX_BYTES`],
 /// `Interrupted` or `NoMemory` when a path over 255 bytes gets no buffer,
@@ -454,13 +463,14 @@ pub const SYS_EXIT: u64 = 8;
 /// `SYS_STOP` — `a0 = domain` (a `ty::DOMAIN` handle with `WRITE`, the one
 /// `SpawnReq::domain_cap` gives), `a1 = how` (`KILL_REQUEST` | `KILL_FORCE`),
 /// `a2 = reason` (a `ushell::StopReason` word: a reason of the native table and
-/// the caller's tag), `a3 = flags` (`KILL_SUBTREE`), `a4 = 0` (reserved for a
+/// the caller's tag), `a3 = flags` (`KILL_SUBTREE`, `STOP_WITHDRAW`), `a4 = 0` (reserved for a
 /// grace deadline; any other word is `Invalid`). Tell every task of that
 /// Domain to stop (with `KILL_SUBTREE`, of every Domain beneath it too).
 /// Holding the handle is the whole authority: no ancestry is looked at. A
 /// reason outside the table is `Invalid`, a word that is no live handle of the
 /// caller `CapStale`, a handle without `WRITE` `CapPerms`, the caller's own
-/// Domain `Invalid`, a Domain with no task to stop `NoTask`. Every
+/// Domain `Invalid`, a Domain with no task to stop `NoTask` (with
+/// `STOP_WITHDRAW` it is 0 when an earlier call asked the same). Every
 /// build that spawns has it. The reason goes into each target's
 /// stop record. A request wakes the targets' interruptible waits with
 /// `Interrupted`; force also ends each at its next return to user mode (or at that
@@ -511,12 +521,9 @@ pub const TASKINFO_PMM_SNAPSHOT: u64 = 1;
 /// one call's kernel time bounded.
 pub const MODULE_MAX_BYTES: u64 = 4 << 20;
 
-/// Longest entry of the module list the kernel hands a Linux class server
-/// (`azos_syscall::module_ops::class_list`): an 8.3 name (11 bytes) and, with
-/// fixed slots, `:<text>:<data>`, each slot in pages from the window base as
-/// at most 8 hex digits. The kernel, the component manager and the server
-/// size the list by it and Kconfig `LX_MODULES_PER_SERVER`.
-pub const MODULE_ARG_MAX: usize = 11 + 2 * (1 + 8);
+/// Longest name `DOMAIN_MODULE_VERIFY` takes: an 8.3 name with its dot. A
+/// longer one is `Invalid`. It may only grow.
+pub const MODULE_NAME_MAX: usize = 12;
 
 
 // ── Time and scheduling ───────────────────────────────────────────────
@@ -553,13 +560,14 @@ pub const SYS_SLEEP_UNTIL: u64 = 12;
 /// the warrant with `WRITE`, checked FIRST; a refusal is recorded
 /// (`SAFETY_CAP_DENIED_TYPED`), so a task cannot promote itself. Fair needs
 /// it only for a priority more favoured than the caller's base priority, and
-/// cannot leave the band or a reservation (`Busy`). Returns 0,
+/// cannot leave the band or a reservation (`Busy`); it gives up the real-time
+/// class of the caller's row, and the memory that class pinned. Returns 0,
 /// `Invalid` (a priority outside the class's range, zero
 /// or malformed RT or DL times, a needed warrant word wider than 32 bits), `Refused`,
 /// `CapKind` (a word that is no Thread or Domain handle), `Busy` (DL on a
 /// task that already holds a reservation, or fair from RT/DL), `Unsupported`
 /// (an unknown class, or one compiled out), admission's refusal (`Refusal::errno`: `Busy`
-/// no room or the hart's response-time analysis fails, `Denied` the Domain's `rt_time` envelope row holds it), the
+/// no CPU the caller may use has room or passes the response-time analysis, `Denied` the Domain's `rt_time` envelope row holds it), the
 /// capability's `CapStale` / `CapKind` / `CapPerms`, or `Contained`
 /// (`E_CONTAINED`: containment holds the warrant's `WRITE`).
 ///
@@ -672,7 +680,9 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// it before it gives back the caller's references. In order: `CapStale` /
 /// `CapKind` / `CapPerms` / `Contained` for the capability; `Invalid` for a
 /// kernel caller; `Busy` when the caller already maps the region; `BadHandle`
-/// when the region has no room for another holder; `Purged` when the region
+/// when the region has no room for another holder; `Quota` when another Domain
+/// made the region and what the caller borrows has no room for it, or the caller
+/// would own it past its share of objects; `Purged` when the region
 /// was created volatile ([`SHM_ATTR_VOLATILE`]) and reclaim took its frames;
 /// `NoMemory` when the pages could not be mapped (the reference is kept then,
 /// until the caller exits); `Busy` also when the caller has a real-time thread
@@ -692,15 +702,13 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// the address, `Quota` when the Domain's page budget has no room for the whole
 /// range, or `-1`.
 ///
-/// With `MapFlags::EXACT`, for a Linux task: exactly at `a1` in its
-/// mmap area, or `Exists` over a mapping, `NoMemory` outside the area,
-/// `Invalid` unaligned. For a native task: exactly at `a1`, inside its module
-/// window (a native module host: Kconfig `AZ_MODULE_WINDOW_*`; a Linux driver
-/// server: `AZ_MODULE_WINDOW_*`), for a task
-/// that holds a live module token; `Refused` without one, `Invalid` outside
+/// With `MapFlags::EXACT`: exactly at `a1`, inside the module window of the
+/// caller's kind of module host (set by Kconfig), while the caller's process
+/// holds a live module token; `Refused` without one, `Invalid` outside
 /// the window, unaligned, `PROT_NONE` or over a page the kernel maps,
 /// `Exists` over a mapped page, `Quota` as above, `NoMemory` (nothing stays mapped). The break
 /// does not move (`crates/core/syscall/src/module_window.rs`).
+/// A task of a foreign personality has that personality's rules instead.
 ///
 /// A handle that is not memory is `CapKind`.
 ///
@@ -974,8 +982,9 @@ pub const IPC_ACCEPT_F_POLL: u64 = 1;
 /// nothing, before the answer is published. To a register-form call only the
 /// first four words travel and no capability may (`Invalid`). A reply that
 /// moves more capabilities than the caller's descriptor declared
-/// (`reply_caps`) is `MsgForm`: nothing moved, and the call still waits for
-/// an answer. Returns 0;
+/// (`reply_caps`) is `MsgForm`, and one that moves a memory object the caller
+/// may not borrow or own (`DOMAIN_MEMORY`) is `Quota`: nothing moved, and the
+/// call still waits for an answer. Returns 0;
 /// `NotOwner` when the caller does not hold the warrant of an unanswered call
 /// (checked first, so a call already over also reads `NotOwner` here); `Over`
 /// when the call ended
@@ -1235,8 +1244,8 @@ pub const PORT_EVENT_NO_SENDERS: u8 = 5;
 
 /// Event source type: the bound source is gone (destroyed, or its owner
 /// died) and its binding was removed; the event's key and `source_id` are
-/// the binding's, and its code is `Revoked` (destroyed) or `PeerDied` (its
-/// owner died). Delivered once; the source's slot is free after it.
+/// the binding's, and its code is `Revoked` (destroyed), `PeerDied` (its
+/// owner died) or `NoDevice` (the device that raised it left the bus). Delivered once; the source's slot is free after it.
 pub const PORT_EVENT_SOURCE_GONE: u8 = 6;
 
 /// Event source type: the Domain's frame budget changed level
@@ -1298,13 +1307,22 @@ pub const PORT_EVENT_OVERFLOW: u8 = 15;
 /// its next [`PORT_EVENT_PRESSURE`].
 pub const PORT_EVENT_TRIM: u8 = 19;
 
-/// Reserved port source: a kernel object's own events. A bind with it is
-/// `Invalid` until a kernel serves it; it will report [`PORT_EVENT_OBJECT`].
-/// Canary `port-object-known-canary`: the bind is accepted.
+/// Port source: a memory object's own events ([`PORT_EVENT_OBJECT`]), bound with
+/// a `Cap<Shm>` with `READ`.
 pub const PORT_SRC_OBJECT: u64 = 12;
 
-/// Reserved event source type: an object the port watches changed
-/// ([`PORT_SRC_OBJECT`]). No kernel reports it yet.
+/// Port source: a message-signalled interrupt of a PCI function (`ty::MMIO` with `WRITE`, by the process that mapped its
+/// registers). The `PORT_BIND` op's fourth word is the MSI-X vector in the high half and the CPU in the low one, all ones to let
+/// the kernel choose. The kernel writes the message in the function's table: no call says it, and the table is in no window.
+/// Each message reports [`PORT_EVENT_IRQ`] with the binding's key (`source_id` has no meaning for the driver). The answer is the
+/// binding's handle, which `DEVICE_IRQ_ACK` takes, as for a line.
+pub const PORT_SRC_MSI: u64 = 13;
+
+/// Event source type: contents of a memory object the port watches were lost to
+/// a hardware error ([`PORT_SRC_OBJECT`]); `source_id` is the handle it was bound
+/// with, the code how many of its pages since the last event. An access to such
+/// a page ends its task with `Faulted(HardwareError)`: let the object go and make
+/// another.
 pub const PORT_EVENT_OBJECT: u8 = 12;
 
 /// Event source type: like [`PORT_EVENT_PRESSURE`], with the share of the

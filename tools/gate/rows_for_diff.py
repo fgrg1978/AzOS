@@ -58,7 +58,7 @@ CORE = ["Cargo.toml", "Cargo.lock", "kernel/Cargo.toml", "kernel/build.rs", "Kco
         "tools/gate/gate_pgroup.sh"]
 # The gate's shared helpers: a change there can move any row.
 GATE_HELPERS = ["qemu_run", "kq", "kbuild", "a64_kbuild", "a64_kbuild_out", "par",
-                "par_ready", "job_disk", "make_disk", "fresh_disk", "ci_marker"]
+                "par_ready", "job_disk", "make_disk", "row_disk", "try_disk", "fresh_disk", "ci_marker"]
 
 
 def git(*args):

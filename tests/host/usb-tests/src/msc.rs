@@ -3,16 +3,18 @@
 //! The mass-storage class driver (`azos_usb::class::msc`) against a fake Bulk-Only stick behind the register-level xHCI mock.
 
 use azos_devif::outcome::{BUSY, OK, UNSUPPORTED};
-use azos_scsi::bbb::{Cbw, Csw, CBW_TOTAL_LEN, CSW_STATUS_FAIL, CSW_STATUS_OK, CSW_STATUS_PHASE_ERROR, REQ_BULK_ONLY_RESET};
+use azos_scsi::bbb::{Cbw, Csw, CBW_TOTAL_LEN, CSW_STATUS_FAIL, CSW_STATUS_OK, CSW_STATUS_PHASE_ERROR, REQ_BULK_ONLY_RESET, REQ_GET_MAX_LUN};
 use azos_scsi::initiator::INQUIRY_LEN;
 use azos_scsi::target::{
     execute_scsi, parse_scsi_command, ScsiCommand, ScsiResponse, Sense, BLOCK_SIZE, SCSI_OP_INQUIRY,
-    SCSI_OP_READ_10, SCSI_OP_READ_CAPACITY_10, SCSI_OP_REQUEST_SENSE, SCSI_OP_SYNCHRONIZE_CACHE_10,
-    SCSI_OP_TEST_UNIT_READY, SCSI_OP_WRITE_10,
+    SCSI_OP_READ_10, SCSI_OP_READ_16, SCSI_OP_READ_CAPACITY_10, SCSI_OP_REQUEST_SENSE, SCSI_OP_SERVICE_ACTION_IN_16,
+    SCSI_OP_START_STOP_UNIT, SCSI_OP_SYNCHRONIZE_CACHE_10, SCSI_OP_TEST_UNIT_READY, SCSI_OP_WRITE_10, SCSI_OP_WRITE_16,
 };
 use azos_usb::class::msc::{Fail, IoStatus, Msc, State, Take};
 use azos_usb::class::{Registry, UsbClass, UsbClassDirect, UsbDevice};
 use azos_usb::hw::Clock;
+use azos_usb::usbcore::pipe::PipeRings;
+use azos_usb::MAX_PIPES;
 use azos_usb::usbcore::desc::Setup;
 
 use crate::devices::*;
@@ -22,22 +24,40 @@ use crate::mock::{MockClock, MockMem};
 type Driver = Msc<'static, MockMem, MockClock>;
 
 const SECTORS: u32 = 64;
+const SPINNING_UP: Sense = Sense { key: 2, asc: 0x04, ascq: 1 };
+const STOPPED: Sense = Sense { key: 2, asc: 0x04, ascq: 2 };
+const ABORTED: Sense = Sense { key: 0xB, asc: 0, ascq: 0 };
 /// Bulk IN 1 is DCI 3; bulk OUT 2 is DCI 4.
 const DCI_IN: usize = 3;
 
-struct Stick {
-    store: Vec<u8>,
+pub(crate) struct Stick {
+    pub(crate) store: Vec<u8>,
     sense: Sense,
     ops: Vec<u8>,
     seen: usize,
     /// A WRITE(10) waiting for its data: tag, lba, blocks, and the failure to report once the data is in.
-    awaiting: Option<(u32, u32, u32, Option<Sense>)>,
+    awaiting: Option<(u32, u64, u32, Option<Sense>)>,
     device_type: u8,
     block_len: u32,
-    last_lba: Option<u32>,
+    last_lba: Option<u64>,
+    /// LBA the store begins at. The rest of the medium cannot be reached.
+    store_from: u64,
+    /// The unit the disk is. The device's other units are empty slots, or no disks (`other_type`).
+    lun: u8,
+    other_type: u8,
+    no_medium: bool,
+    /// READ CAPACITY(16) is an invalid opcode, or its answer ends after the block length.
+    no_rc16: bool,
+    short_rc16: bool,
     not_ready: u32,
     unit_attention: bool,
     fail_io: u32,
+    /// The next command with this opcode fails with this sense. In order, each once.
+    fail_ops: Vec<(u8, Sense)>,
+    /// Spun down: nothing works until START STOP UNIT, and then only after `not_ready`.
+    stopped: bool,
+    /// The next CSW says more is left over than was asked for.
+    bad_residue: bool,
     /// A cache-less device: SYNCHRONIZE CACHE is an invalid opcode.
     no_cache: bool,
     /// The next READ(10) stalls its data stage (no data is queued).
@@ -51,7 +71,7 @@ struct Stick {
 }
 
 impl Stick {
-    fn new() -> Stick {
+    pub(crate) fn new() -> Stick {
         let mut store = vec![0u8; SECTORS as usize * BLOCK_SIZE];
         for (i, b) in store.iter_mut().enumerate() {
             *b = (i % 251) as u8 ^ (i / 512) as u8;
@@ -65,9 +85,18 @@ impl Stick {
             device_type: 0,
             block_len: 512,
             last_lba: None,
+            store_from: 0,
+            lun: 0,
+            other_type: 0,
+            no_medium: false,
+            no_rc16: false,
+            short_rc16: false,
             not_ready: 0,
             unit_attention: false,
             fail_io: 0,
+            fail_ops: Vec::new(),
+            stopped: false,
+            bad_residue: false,
             no_cache: false,
             stall_read: false,
             mute: 0,
@@ -78,11 +107,21 @@ impl Stick {
         }
     }
 
+    /// Bytes of the store that `blocks` at `lba` are.
+    fn range(&self, lba: u64, blocks: u32) -> std::ops::Range<usize> {
+        let at = (lba - self.store_from) as usize * self.block_len as usize;
+        at..at + blocks as usize * self.block_len as usize
+    }
+
+    fn last_lba(&self) -> u64 {
+        self.last_lba.unwrap_or(self.store.len() as u64 / self.block_len as u64 - 1)
+    }
+
     fn count(&self, op: u8) -> usize {
         self.ops.iter().filter(|o| **o == op).count()
     }
 
-    fn step(&mut self, hw: &crate::mock::Hw, dev: &DevRef) {
+    pub(crate) fn step(&mut self, hw: &crate::mock::Hw, dev: &DevRef) {
         // Bulk-Only Mass Storage Reset (BBB §3.1): the command in the middle of its stages is forgotten.
         let resets = reset_requests(dev).len();
         if resets > self.resets {
@@ -93,12 +132,12 @@ impl Stick {
         self.seen += new.len();
         for (_, data) in new {
             if let Some((tag, lba, blocks, failure)) = self.awaiting.take() {
-                assert_eq!(data.len(), blocks as usize * BLOCK_SIZE, "the data stage is the whole write");
+                let at = self.range(lba, blocks);
+                assert_eq!(data.len(), at.len(), "the data stage is the whole write");
                 match failure {
                     Some(sense) => self.fail(hw, dev, tag, sense),
                     None => {
-                        let at = lba as usize * BLOCK_SIZE;
-                        self.store[at..at + data.len()].copy_from_slice(&data);
+                        self.store[at].copy_from_slice(&data);
                         self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
                     }
                 }
@@ -112,6 +151,7 @@ impl Stick {
 
     fn csw(&mut self, hw: &crate::mock::Hw, dev: &DevRef, tag: u32, residue: u32, status: u8) {
         let tag = if std::mem::take(&mut self.bad_tag) { tag ^ 0x100 } else { tag };
+        let residue = if std::mem::take(&mut self.bad_residue) { u32::MAX } else { residue };
         let status = if self.phase_error > 0 {
             self.phase_error -= 1;
             CSW_STATUS_PHASE_ERROR
@@ -129,6 +169,7 @@ impl Stick {
     fn command(&mut self, hw: &crate::mock::Hw, dev: &DevRef, cbw: &Cbw) {
         let op = cbw.cdb[0];
         self.ops.push(op);
+        let other = cbw.lun != self.lun;
         if self.mute > 0 {
             self.mute -= 1;
             return;
@@ -136,9 +177,10 @@ impl Stick {
         let tag = cbw.tag;
         // Unit attention on the first command after power-up that is not INQUIRY or REQUEST SENSE, or an injected medium error on a data command.
         let mut failure = None;
-        if op == SCSI_OP_READ_10 && self.swap_on_next_io.is_some() {
+        if op == SCSI_OP_TEST_UNIT_READY && (other || self.no_medium) {
+            failure = Some(Sense { key: 2, asc: 0x3A, ascq: 0 });
+        } else if op == SCSI_OP_READ_10 && self.swap_on_next_io.is_some() {
             let new = self.swap_on_next_io.take().unwrap();
-            self.last_lba = Some((new.len() / BLOCK_SIZE) as u32 - 1);
             self.store = new;
             failure = Some(Sense { key: 6, asc: 0x28, ascq: 0 });
         } else if self.unit_attention && op != SCSI_OP_REQUEST_SENSE && op != SCSI_OP_INQUIRY {
@@ -147,6 +189,15 @@ impl Stick {
         } else if matches!(op, SCSI_OP_READ_10 | SCSI_OP_WRITE_10) && self.fail_io > 0 {
             self.fail_io -= 1;
             failure = Some(Sense::READ_ERROR);
+        } else if let Some(i) = self.fail_ops.iter().position(|f| f.0 == op) {
+            failure = Some(self.fail_ops.remove(i).1);
+        } else if matches!(op, SCSI_OP_TEST_UNIT_READY | SCSI_OP_READ_10 | SCSI_OP_WRITE_10) {
+            if self.stopped {
+                failure = Some(STOPPED);
+            } else if self.not_ready > 0 {
+                self.not_ready -= 1;
+                failure = Some(SPINNING_UP);
+            }
         }
         if let (Some(sense), false) = (failure, op == SCSI_OP_WRITE_10) {
             // A command that moves data to the host stalls bulk-IN when it fails (BBB §6.7.2). The others just report it.
@@ -157,9 +208,10 @@ impl Stick {
             return self.fail(hw, dev, tag, sense);
         }
         match op {
-            SCSI_OP_TEST_UNIT_READY if self.not_ready > 0 => {
-                self.not_ready -= 1;
-                self.fail(hw, dev, tag, Sense { key: 2, asc: 0x04, ascq: 1 })
+            SCSI_OP_START_STOP_UNIT => {
+                assert_eq!((cbw.cdb[1], cbw.cdb[4]), (1, 1), "start, and do not wait for it");
+                self.stopped = false;
+                self.csw(hw, dev, tag, 0, CSW_STATUS_OK)
             }
             SCSI_OP_TEST_UNIT_READY => self.csw(hw, dev, tag, 0, CSW_STATUS_OK),
             SCSI_OP_REQUEST_SENSE => {
@@ -175,7 +227,7 @@ impl Stick {
             }
             SCSI_OP_INQUIRY => {
                 let mut d = [0u8; INQUIRY_LEN];
-                d[0] = self.device_type;
+                d[0] = if other { self.other_type } else { self.device_type };
                 d[1] = 0x80;
                 d[4] = 31;
                 d[8..16].copy_from_slice(b"TESTSTK ");
@@ -186,33 +238,59 @@ impl Stick {
             }
             SCSI_OP_READ_CAPACITY_10 => {
                 let mut d = [0u8; 8];
-                d[0..4].copy_from_slice(&self.last_lba.unwrap_or(SECTORS - 1).to_be_bytes());
+                d[0..4].copy_from_slice(&(self.last_lba().min(u32::MAX as u64) as u32).to_be_bytes());
                 d[4..8].copy_from_slice(&self.block_len.to_be_bytes());
                 hw.inject_in(dev, 1, &d);
                 self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
             }
-            SCSI_OP_READ_10 => {
-                let Some(ScsiCommand::Read10 { lba, blocks }) = parse_scsi_command(&cbw.cdb[..10]) else { panic!() };
-                assert_eq!(cbw.data_transfer_len, blocks as u32 * BLOCK_SIZE as u32);
+            SCSI_OP_SERVICE_ACTION_IN_16 if !self.no_rc16 => {
+                assert_eq!((cbw.cdb[1], cbw.cdb_len), (0x10, 16), "READ CAPACITY(16)");
+                let mut d = [0u8; 32];
+                d[0..8].copy_from_slice(&self.last_lba().to_be_bytes());
+                d[8..12].copy_from_slice(&self.block_len.to_be_bytes());
+                assert_eq!(cbw.data_transfer_len, 32);
+                let n = if self.short_rc16 { 12 } else { 32 };
+                hw.inject_in(dev, 1, &d[..n]);
+                self.csw(hw, dev, tag, 32 - n as u32, CSW_STATUS_OK);
+            }
+            SCSI_OP_SERVICE_ACTION_IN_16 => {
+                let slot = hw.slot_of(dev).unwrap();
+                hw.inject_error(slot, DCI_IN, 6);
+                self.fail(hw, dev, tag, Sense::INVALID_OPCODE)
+            }
+            SCSI_OP_READ_10 | SCSI_OP_READ_16 => {
+                assert!(!other, "a READ from another unit");
+                let (lba, blocks) = run_of(cbw);
+                assert_eq!(cbw.data_transfer_len, blocks * self.block_len);
                 assert!(cbw.direction_is_in());
                 if std::mem::take(&mut self.stall_read) {
                     let slot = hw.slot_of(dev).unwrap();
                     hw.inject_error(slot, DCI_IN, 6);
                 } else {
-                    let at = lba as usize * BLOCK_SIZE;
-                    hw.inject_in(dev, 1, &self.store[at..at + blocks as usize * BLOCK_SIZE]);
+                    hw.inject_in(dev, 1, &self.store[self.range(lba, blocks)]);
                 }
                 self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
             }
-            SCSI_OP_WRITE_10 => {
-                let Some(ScsiCommand::Write10 { lba, blocks }) = parse_scsi_command(&cbw.cdb[..10]) else { panic!() };
-                assert_eq!(cbw.data_transfer_len, blocks as u32 * BLOCK_SIZE as u32);
+            SCSI_OP_WRITE_10 | SCSI_OP_WRITE_16 => {
+                let (lba, blocks) = run_of(cbw);
+                assert_eq!(cbw.data_transfer_len, blocks * self.block_len);
                 assert!(!cbw.direction_is_in());
-                self.awaiting = Some((tag, lba, blocks as u32, failure));
+                self.awaiting = Some((tag, lba, blocks, failure));
             }
             SCSI_OP_SYNCHRONIZE_CACHE_10 if self.no_cache => self.fail(hw, dev, tag, Sense::INVALID_OPCODE),
             SCSI_OP_SYNCHRONIZE_CACHE_10 => self.csw(hw, dev, tag, 0, CSW_STATUS_OK),
             _ => self.fail(hw, dev, tag, Sense::INVALID_OPCODE),
+        }
+    }
+}
+
+/// First block and block count of a READ or WRITE, (10) or (16).
+fn run_of(cbw: &Cbw) -> (u64, u32) {
+    match parse_scsi_command(&cbw.cdb[..10]) {
+        Some(ScsiCommand::Read10 { lba, blocks } | ScsiCommand::Write10 { lba, blocks }) => (lba.into(), blocks.into()),
+        _ => {
+            assert_eq!(cbw.cdb_len, 16);
+            (u64::from_be_bytes(cbw.cdb[2..10].try_into().unwrap()), u32::from_be_bytes(cbw.cdb[10..14].try_into().unwrap()))
         }
     }
 }
@@ -244,8 +322,15 @@ fn bot_device(proto: u8) -> DevRef {
     let cfg = config_desc(1, &[iface(0, 8, 6, proto, vec![ep(0x81, 2, 512, 0), ep(0x02, 2, 512, 0)])]);
     let mut d = MockDev::new(3, dd, cfg);
     d.strings = vec![string_desc("Kingston"), string_desc("DataTraveler")];
-    d.canned = vec![(0x21, REQ_BULK_ONLY_RESET, vec![])];
+    d.canned = vec![(0x21, REQ_BULK_ONLY_RESET, vec![]), (0xA1, REQ_GET_MAX_LUN, vec![0])];
     d.into_ref()
+}
+
+/// A device that answers Get Max LUN with `last`.
+fn reader(last: u8) -> DevRef {
+    let d = bot_device(0x50);
+    d.borrow_mut().canned.insert(0, (0xA1, REQ_GET_MAX_LUN, vec![last]));
+    d
 }
 
 fn reset_requests(dev: &DevRef) -> Vec<[u8; 8]> {
@@ -277,10 +362,13 @@ impl Bench {
     }
 
     fn with(stick: Stick) -> Bench {
+        Bench::on(bot_device(0x50), stick)
+    }
+
+    fn on(dev: DevRef, stick: Stick) -> Bench {
         let mut rig = Rig::new();
         rig.usb.set_fault_ban(true);
-        let msc = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
-        let dev = bot_device(0x50);
+        let msc = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
         rig.hw.attach_root(1, dev.clone());
         let mut b = Bench { rig, msc, dev, stick };
         b.until(|b| b.msc.0.state() != State::Idle && b.msc.0.state() != State::Claimed && b.msc.0.state() != State::Probing, 3000);
@@ -303,7 +391,7 @@ impl Bench {
         }
         self.msc.0.service();
         if let Some(c) = self.msc.0.strike_owed() {
-            let _ = self.rig.usb.session(c).misbehaved();
+            let _ = self.rig.usb.start_over(c);
         }
         self.stick.step(&self.rig.hw, &self.dev);
         self.rig.hw.clock().delay_us(1_000);
@@ -327,15 +415,15 @@ impl Bench {
 
     /// Take the slot, start `f`, and run until the command is reported.
     fn io(&mut self, f: impl FnOnce(&mut Driver) -> Result<(), ()>) -> Result<IoStatus, ()> {
-        assert_eq!(self.drv().take(), Take::Granted);
+        assert_eq!(self.drv().take(), Take::Granted(0));
         if f(self.drv()).is_err() {
-            self.drv().release();
+            self.drv().release(0);
             return Err(());
         }
         let mut got = None;
         self.until(
             |b| {
-                got = b.msc.0.reap();
+                got = b.msc.0.reap().map(|(_, s)| s);
                 got.is_some()
             },
             20_000,
@@ -344,22 +432,22 @@ impl Bench {
     }
 
     fn read(&mut self, lba: u64, n: u32) -> (IoStatus, Vec<u8>) {
-        let st = self.io(|d| d.start_read(lba, n)).expect("started");
+        let st = self.io(|d| d.start_read(0, lba, n)).expect("started");
         let mut out = vec![0u8; n as usize * BLOCK_SIZE];
-        self.drv().copy_out(0, &mut out);
-        self.drv().release();
+        self.drv().copy_out(0, 0, &mut out);
+        self.drv().release(0);
         (st, out)
     }
 
     fn write(&mut self, lba: u64, data: &[u8], fua: bool) -> IoStatus {
-        let st = self.io(|d| d.start_write(lba, (data.len() / BLOCK_SIZE) as u32, fua, &[data])).expect("started");
-        self.drv().release();
+        let st = self.io(|d| d.start_write(0, lba, (data.len() / BLOCK_SIZE) as u32, fua, &[data])).expect("started");
+        self.drv().release(0);
         st
     }
 
     fn flush(&mut self) -> IoStatus {
-        let st = self.io(|d| d.start_flush()).expect("started");
-        self.drv().release();
+        let st = self.io(|d| d.start_flush(0)).expect("started");
+        self.drv().release(0);
         st
     }
 }
@@ -435,8 +523,8 @@ fn a_reader_without_a_medium_is_not_charged() {
 fn a_command_that_goes_unanswered_charges_the_port() {
     let mut b = Bench::new();
     b.stick.mute = 2;
-    assert_eq!(b.drv().take(), Take::Granted);
-    b.drv().start_read(0, 1).unwrap();
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_read(0, 0, 1).unwrap();
     b.until(|b| b.msc.0.reap().is_some(), 3 * azos_limits::USB_MSC_TIMEOUT_MS as u32);
     assert_eq!(b.drv().state(), State::Failed(Fail::Timeout));
     // The block layer reaps between the `usb` task's turns; the next turn pays.
@@ -468,17 +556,228 @@ fn a_device_that_is_not_a_disk_is_refused() {
 fn a_medium_the_block_layer_cannot_use_is_refused() {
     use azos_scsi::initiator::CapacityError;
     let mut s = Stick::new();
-    s.block_len = 4096;
-    assert_eq!(Bench::with(s).drv().state(), State::Failed(Fail::Capacity(CapacityError::BlockLen(4096))));
+    s.block_len = 520;
+    assert_eq!(Bench::with(s).drv().state(), State::Failed(Fail::Capacity(CapacityError::BlockLen(520))));
     let mut s = Stick::new();
-    s.last_lba = Some(u32::MAX);
+    s.last_lba = Some(u32::MAX as u64);
+    s.no_rc16 = true;
     assert_eq!(Bench::with(s).drv().state(), State::Failed(Fail::Capacity(CapacityError::TooLarge)));
+}
+
+/// READ CAPACITY(10) cannot say how large it is, and its end is past what READ(10) names.
+#[test]
+fn four_tib_disk_reached_whole() {
+    for short_rc16 in [false, true] {
+        let mut s = Stick::new();
+        let blocks = 1u64 << 33;
+        s.last_lba = Some(blocks - 1);
+        s.store_from = blocks - SECTORS as u64;
+        s.short_rc16 = short_rc16;
+        let at = s.store_from + 5;
+        let mut b = Bench::with(s);
+        assert_eq!(b.drv().state(), State::Ready);
+        assert_eq!(b.drv().caps().unwrap().sectors, blocks);
+        let data = [0xC3u8; 2 * BLOCK_SIZE];
+        assert_eq!(b.write(at, &data, false), IoStatus::Ok);
+        assert_eq!(b.stick.store[5 * BLOCK_SIZE..7 * BLOCK_SIZE], data);
+        let (st, got) = b.read(at, 2);
+        assert_eq!((st, &got[..]), (IoStatus::Ok, &data[..]));
+        assert_eq!((b.stick.count(SCSI_OP_READ_16), b.stick.count(SCSI_OP_WRITE_16)), (1, 1));
+    }
+}
+
+#[test]
+fn native_4k_disk_works() {
+    let mut s = Stick::new();
+    s.block_len = 4096;
+    let mut b = Bench::with(s);
+    let caps = b.drv().caps().unwrap();
+    assert_eq!((caps.sectors, caps.block_shift), (SECTORS as u64, 12));
+    let data = [0x3Cu8; 4096];
+    assert_eq!(b.write(16, &data, true), IoStatus::Ok);
+    assert_eq!(b.stick.store[2 * 4096..3 * 4096], data);
+    let (st, got) = b.read(16, 8);
+    assert_eq!((st, &got[..]), (IoStatus::Ok, &data[..]));
+    for (lba, n) in [(1, 8), (0, 1), (8, 9)] {
+        assert_eq!(b.drv().take(), Take::Granted(0));
+        assert!(b.drv().start_read(0, lba, n).is_err(), "{n} sectors at {lba}");
+        b.drv().release(0);
+    }
+}
+
+/// A card reader with its card in the third slot, or a stick whose first unit is a CD-ROM with its drivers.
+#[test]
+fn disk_behind_other_units() {
+    for other_type in [0, 5] {
+        let mut s = Stick::new();
+        s.lun = 2;
+        s.other_type = other_type;
+        let mut b = Bench::on(reader(3), s);
+        assert_eq!(b.drv().state(), State::Ready, "other units of type {other_type}");
+        assert_eq!(b.drv().identity().unwrap().lun, 2);
+        let (st, data) = b.read(4, 1);
+        assert_eq!((st, &data[..]), (IoStatus::Ok, &b.stick.store[4 * BLOCK_SIZE..5 * BLOCK_SIZE]));
+    }
+}
+
+#[test]
+fn card_is_waited_for() {
+    let mut s = Stick::new();
+    s.no_medium = true;
+    let mut b = Bench::with(s);
+    b.run(2 * azos_limits::USB_MSC_TIMEOUT_MS as u32);
+    assert_eq!(b.drv().state(), State::Probing);
+    assert_eq!(b.drv().take(), Take::Dead, "a request waits for no card");
+    assert!(b.stick.count(SCSI_OP_TEST_UNIT_READY) < 20, "an empty slot is looked at every other second");
+    b.stick.no_medium = false;
+    assert!(b.until(|b| b.drv().state() == State::Ready, 3000));
+    assert_eq!(b.read(0, 1).0, IoStatus::Ok);
+    assert_eq!((b.drv().recoveries(), b.rig.usb.stats().misbehaved), (0, 0));
+}
+
+#[test]
+fn disk_rests_between_commands() {
+    let mut b = Bench::new();
+    assert_eq!(b.drv().state(), State::Ready);
+    assert_eq!(b.drv().rests_until_us(), Some(u64::MAX));
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_read(0, 0, 1).unwrap();
+    assert_eq!(b.drv().rests_until_us(), None, "it may time out");
+    assert!(b.until(|b| b.drv().reap().is_some(), 100));
+    b.drv().release(0);
+    assert_eq!(b.drv().rests_until_us(), Some(u64::MAX));
+}
+
+#[test]
+fn empty_slot_rests_until_next_look() {
+    let mut s = Stick::new();
+    s.no_medium = true;
+    let mut b = Bench::with(s);
+    let asked = |b: &Bench| b.stick.count(SCSI_OP_TEST_UNIT_READY);
+    assert!(b.until(|b| b.drv().rests_until_us().is_some_and(|t| t != u64::MAX && t > b.rig.hw.clock().now_us() + 100_000), 5_000));
+    let next = b.drv().rests_until_us().unwrap();
+    let seen = asked(&b);
+    while b.rig.hw.clock().now_us() < next {
+        assert_eq!(asked(&b), seen, "nothing to do before");
+        b.turn();
+    }
+    b.run_turns(20);
+    assert!(asked(&b) > seen);
+}
+
+#[test]
+fn last_unit_is_bounded() {
+    let mut s = Stick::new();
+    s.lun = 16;
+    s.other_type = 5;
+    let mut b = Bench::on(reader(0xFF), s);
+    assert_eq!(b.drv().state(), State::Failed(Fail::NotBlockDevice));
+    assert_eq!(b.stick.count(SCSI_OP_INQUIRY), 16);
+}
+
+/// The driver was built before either controller had a device. The stick is on the second, whose DMA reaches nothing of the first.
+#[test]
+fn buffers_follow_the_controller() {
+    use crate::controllers::Both;
+    let rings: &'static [PipeRings] = Box::leak((0..2 * MAX_PIPES).map(|_| PipeRings::new()).collect());
+    // The core takes its ends of the same rings.
+    let (first, mut second) = (Rig::new(), Rig::over((&rings[MAX_PIPES..]).try_into().unwrap()));
+    second.usb.place(1, 1);
+    let mem = Both { mems: [first.hw.mem(), second.hw.mem()], at: None };
+    let mut msc = UsbClassDirect(Msc::new(mem, second.hw.clock(), rings));
+    let (before, dev, mut stick) = (first.hw.live_regions(), bot_device(0x50), Stick::new());
+    second.hw.attach_root(1, dev.clone());
+    for _ in 0..1_000 {
+        let mut reg = Registry::new();
+        reg.register(0, Driver::rule(), &mut msc).unwrap();
+        second.usb.service(&mut reg);
+        drop(reg);
+        if let Some(c) = msc.0.session_wanted() {
+            let mut s = second.usb.session(c);
+            msc.0.open(&mut s);
+        }
+        msc.0.service();
+        stick.step(&second.hw, &dev);
+        second.hw.clock().delay_us(1_000);
+    }
+    assert_eq!(msc.0.state(), State::Ready);
+    assert_eq!(first.hw.live_regions(), before, "a buffer is mapped for the other controller");
+    assert!(second.hw.fault().is_none(), "{:?}", second.hw.fault());
+}
+
+/// A program that writes to the mount point must not find another disk there because the first one went.
+#[test]
+fn second_disk_takes_nothing_over() {
+    let mut h = azos_usb::class::msc::Holder::new();
+    let mut tried = Vec::new();
+    // Disk 0 has no volume, 1 and 2 do.
+    h.turn(0, 0b001, || panic!("nothing is mounted"), |i| { tried.push(i); i != 0 });
+    assert_eq!(h.disk(), None);
+    h.turn(0, 0b110, || panic!("nothing is mounted"), |i| { tried.push(i); i != 0 });
+    assert_eq!((h.disk(), &tried[..]), (Some(1), &[0, 1][..]));
+    h.turn(0b100, 0, || panic!("disk 2 held nothing"), |_| panic!("nobody came"));
+    let mut retired = false;
+    h.turn(0b010, 0, || retired = true, |_| panic!("nobody came"));
+    assert_eq!((h.disk(), retired), (None, true));
+    // Pulled and back between two looks.
+    h.turn(0, 0b100, || panic!("nothing is mounted"), |_| true);
+    let order = std::cell::RefCell::new(Vec::new());
+    h.turn(0b100, 0b100, || order.borrow_mut().push("retire"), |_| { order.borrow_mut().push("mount"); true });
+    assert_eq!(order.into_inner(), ["retire", "mount"]);
+}
+
+/// The end of a long serial number is what differs. A keyboard is not asked for its own.
+#[test]
+fn disk_serial_keeps_its_end() {
+    use azos_usb::usbcore::desc::{DT_STRING, REQ_GET_DESCRIPTOR};
+    let asked = |d: &DevRef| d.borrow().requests.iter().any(|(s, _)| s[1] == REQ_GET_DESCRIPTOR && s[3] == DT_STRING && s[2] == 3);
+    let mut rig = Rig::new();
+    let (disk, kb) = (bot_device(0x50), keyboard());
+    for d in [&disk, &kb] {
+        let mut d = d.borrow_mut();
+        d.dev_desc[16] = 3;
+        d.strings.truncate(2);
+        d.strings.push(string_desc("KINGSTON-E0D55EA573DCF450E97C0A8D"));
+    }
+    rig.hw.attach_root(1, disk.clone());
+    rig.hw.attach_root(2, kb.clone());
+    rig.settle();
+    let serial = |d: &DevRef| rig.usb.device(rig.slot_of(d)).unwrap().serial;
+    assert_eq!(serial(&disk).as_str(), "5EA573DCF450E97C0A8D");
+    assert!(asked(&disk) && !asked(&kb));
+    assert_eq!(serial(&kb).as_str(), "");
+}
+
+/// Two sticks, two drivers in the registry. Each has a disk.
+#[test]
+fn two_sticks_are_two_disks() {
+    let mut b = Bench::new();
+    let mut second = UsbClassDirect(Msc::new(b.rig.hw.mem(), b.rig.hw.clock(), &b.rig.rings[..]));
+    let dev = bot_device(0x50);
+    let mut stick = Stick::new();
+    b.rig.hw.attach_root(2, dev.clone());
+    for _ in 0..3000 {
+        let mut reg = Registry::new();
+        reg.register(0, Driver::rule(), &mut b.msc).unwrap();
+        reg.register(1, Driver::rule(), &mut second).unwrap();
+        b.rig.usb.service(&mut reg);
+        drop(reg);
+        if let Some(c) = second.0.session_wanted() {
+            let mut s = b.rig.usb.session(c);
+            second.0.open(&mut s);
+        }
+        second.0.service();
+        stick.step(&b.rig.hw, &dev);
+        b.rig.hw.clock().delay_us(1_000);
+    }
+    assert_eq!((b.drv().state(), second.0.state()), (State::Ready, State::Ready));
+    assert_eq!((b.drv().busy_declined(), second.0.busy_declined()), (1, 0));
 }
 
 #[test]
 fn a_uas_interface_is_seen_and_declined() {
     let mut rig = Rig::new();
-    let mut msc: UsbClassDirect<Driver> = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
+    let mut msc: UsbClassDirect<Driver> = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
     rig.hw.attach_root(1, bot_device(0x62));
     for _ in 0..3000 {
         let mut reg = Registry::new();
@@ -518,7 +817,7 @@ impl Bench {
 #[test]
 fn a_class_other_than_bot_is_not_taken() {
     let rig = Rig::new();
-    let mut msc: Driver = Msc::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]);
+    let mut msc: Driver = Msc::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]);
     // A CBI-style interface (protocol 0) is neither BOT nor UAS.
     assert_eq!(msc.attach(azos_usb::Claim::new(1, 0, 1).0, 0, 8 << 16 | 6 << 8, 0).code, UNSUPPORTED);
     assert_eq!(msc.uas_declined(), 0);
@@ -553,8 +852,8 @@ fn a_write_reaches_the_stick_and_reads_back() {
 fn a_write_is_gathered_from_its_segments() {
     let mut b = Bench::new();
     let (a, c): (Vec<u8>, Vec<u8>) = ((0..BLOCK_SIZE).map(|i| i as u8).collect(), vec![0xee; BLOCK_SIZE]);
-    let st = b.io(|d| d.start_write(20, 2, false, &[&a, &c])).unwrap();
-    b.drv().release();
+    let st = b.io(|d| d.start_write(0, 20, 2, false, &[&a, &c])).unwrap();
+    b.drv().release(0);
     assert_eq!(st, IoStatus::Ok);
     assert_eq!(b.stick.store[20 * BLOCK_SIZE..21 * BLOCK_SIZE], a[..]);
     assert_eq!(b.stick.store[21 * BLOCK_SIZE..22 * BLOCK_SIZE], c[..]);
@@ -601,25 +900,25 @@ fn arguments_outside_the_disk_are_refused_before_the_wire() {
     let max = b.drv().caps().unwrap().max_sectors;
     let before = b.stick.ops.len();
     for (lba, n) in [(0u64, 0u32), (SECTORS as u64, 1), (SECTORS as u64 - 1, 2), (u64::MAX, 1), (0, max + 1)] {
-        assert_eq!(b.drv().take(), Take::Granted);
-        assert!(b.drv().start_read(lba, n).is_err(), "{lba}+{n}");
-        b.drv().release();
+        assert_eq!(b.drv().take(), Take::Granted(0));
+        assert!(b.drv().start_read(0, lba, n).is_err(), "{lba}+{n}");
+        b.drv().release(0);
     }
     // A write whose segments are not the sectors it names.
-    assert_eq!(b.drv().take(), Take::Granted);
-    assert!(b.drv().start_write(0, 2, false, &[&[0u8; BLOCK_SIZE]]).is_err());
-    b.drv().release();
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    assert!(b.drv().start_write(0, 0, 2, false, &[&[0u8; BLOCK_SIZE]]).is_err());
+    b.drv().release(0);
     assert_eq!(b.stick.ops.len(), before);
 }
 
 #[test]
 fn only_one_command_is_held_at_a_time() {
     let mut b = Bench::new();
-    assert_eq!(b.drv().take(), Take::Granted);
+    assert_eq!(b.drv().take(), Take::Granted(0));
     assert_eq!(b.drv().take(), Take::Busy);
-    b.drv().release();
-    assert_eq!(b.drv().take(), Take::Granted);
-    b.drv().release();
+    b.drv().release(0);
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().release(0);
 }
 
 #[test]
@@ -628,7 +927,7 @@ fn a_failed_command_is_an_io_error_and_the_disk_goes_on() {
     s.fail_io = 1;
     let mut b = Bench::with(s);
     let (st, _) = b.read(0, 1);
-    assert_eq!(st, IoStatus::Io);
+    assert_eq!(st, IoStatus::Medium);
     // The REQUEST SENSE ran (CHECK CONDITION is cleared by it).
     assert_eq!(*b.stick.ops.last().unwrap(), SCSI_OP_REQUEST_SENSE);
     assert_eq!(b.drv().state(), State::Ready);
@@ -641,7 +940,7 @@ fn a_failed_write_is_an_io_error_after_its_data_went_out() {
     s.fail_io = 1;
     let mut b = Bench::with(s);
     let before = b.stick.store.clone();
-    assert_eq!(b.write(3, &[9u8; BLOCK_SIZE], false), IoStatus::Io);
+    assert_eq!(b.write(3, &[9u8; BLOCK_SIZE], false), IoStatus::Medium);
     assert_eq!(b.stick.store, before, "nothing was written");
     assert_eq!(*b.stick.ops.last().unwrap(), SCSI_OP_REQUEST_SENSE);
     assert_eq!(b.write(3, &[9u8; BLOCK_SIZE], false), IoStatus::Ok);
@@ -680,9 +979,9 @@ fn a_medium_change_under_an_io_re_identifies_the_unit() {
     let (st, data) = b.read(2, 1);
     assert_eq!(st, IoStatus::Ok);
     assert_eq!(data, new[2 * BLOCK_SIZE..3 * BLOCK_SIZE]);
-    assert_eq!(b.drv().take(), Take::Granted);
-    assert!(b.drv().start_read(SECTORS as u64 / 2, 1).is_err(), "past the new card's end");
-    b.drv().release();
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    assert!(b.drv().start_read(0, SECTORS as u64 / 2, 1).is_err(), "past the new card's end");
+    b.drv().release(0);
 }
 
 #[test]
@@ -795,20 +1094,20 @@ fn a_command_that_fails_again_after_a_recovery_fails_the_disk() {
 fn a_stick_that_stays_mute_after_a_recovery_fails_the_disk() {
     let mut b = Bench::new();
     b.stick.mute = 2;
-    assert_eq!(b.drv().take(), Take::Granted);
-    b.drv().start_read(0, 1).unwrap();
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_read(0, 0, 1).unwrap();
     // Two timeouts: longer than `Bench::io` waits.
     let mut got = None;
     b.until(
         |b| {
-            got = b.msc.0.reap();
+            got = b.msc.0.reap().map(|(_, s)| s);
             got.is_some()
         },
         3 * azos_limits::USB_MSC_TIMEOUT_MS as u32,
     );
     assert_eq!(got, Some(IoStatus::Io));
     assert_eq!(b.drv().state(), State::Failed(Fail::Timeout));
-    b.drv().release();
+    b.drv().release(0);
     assert_eq!(b.drv().take(), Take::Dead);
 }
 
@@ -835,6 +1134,168 @@ fn recoveries_do_not_use_up_the_pipes() {
     assert_eq!(b.drv().recoveries() as usize, 2 * azos_usb::MAX_PIPES);
 }
 
+/// The first answers after power-on are the ones that go wrong.
+#[test]
+fn identification_recovers_once() {
+    let mut s = Stick::new();
+    s.phase_error = 1;
+    let mut b = Bench::with(s);
+    assert_eq!(b.drv().state(), State::Ready);
+    assert_eq!(recovery_requests(&b.dev), one_recovery());
+    assert_eq!(b.stick.count(SCSI_OP_INQUIRY), 2);
+    assert_eq!(b.rig.usb.stats().misbehaved, 0);
+    assert_eq!(b.read(0, 1).0, IoStatus::Ok);
+    let mut s = Stick::new();
+    s.phase_error = 2;
+    let mut b = Bench::with(s);
+    assert_eq!(b.drv().state(), State::Failed(Fail::Transport));
+}
+
+/// What Reset Recovery does not repair, a reset of the device often does.
+#[test]
+fn failed_disk_comes_back() {
+    let mut b = Bench::new();
+    b.stick.phase_error = 2;
+    assert_eq!(b.read(0, 1).0, IoStatus::Io);
+    assert_eq!(b.drv().state(), State::Failed(Fail::Transport));
+    assert!(b.until(|b| b.drv().state() == State::Ready, 3000));
+    assert_eq!(b.rig.usb.stats().detached, 1, "whoever mounted it sees it go");
+    let (st, data) = b.read(4, 1);
+    assert_eq!((st, &data[..]), (IoStatus::Ok, &b.stick.store[4 * BLOCK_SIZE..5 * BLOCK_SIZE]));
+}
+
+#[test]
+fn stopped_disk_is_started_once() {
+    let mut s = Stick::new();
+    s.stopped = true;
+    s.not_ready = 3;
+    let mut b = Bench::with(s);
+    assert_eq!(b.drv().state(), State::Ready);
+    assert_eq!(b.stick.count(SCSI_OP_START_STOP_UNIT), 1);
+    // It spins down between two commands.
+    b.stick.stopped = true;
+    b.stick.not_ready = 3;
+    let (st, data) = b.read(4, 1);
+    assert_eq!((st, &data[..]), (IoStatus::Ok, &b.stick.store[4 * BLOCK_SIZE..5 * BLOCK_SIZE]));
+    assert_eq!(b.stick.count(SCSI_OP_START_STOP_UNIT), 2);
+    assert_eq!(b.drv().recoveries(), 0);
+}
+
+#[test]
+fn disk_never_ready_fails_io() {
+    let mut b = Bench::new();
+    b.stick.not_ready = u32::MAX;
+    assert_eq!(b.read(4, 1).0, IoStatus::Io);
+    b.stick.not_ready = 0;
+    assert_eq!(b.drv().state(), State::Ready);
+    assert_eq!(b.read(4, 1).0, IoStatus::Ok);
+}
+
+#[test]
+fn aborted_command_runs_again_once() {
+    let mut b = Bench::new();
+    b.stick.fail_ops = vec![(SCSI_OP_READ_10, ABORTED)];
+    assert_eq!(b.read(0, 1).0, IoStatus::Ok);
+    assert_eq!(b.stick.count(SCSI_OP_READ_10), 2);
+    b.stick.fail_ops = vec![(SCSI_OP_READ_10, ABORTED); 2];
+    assert_eq!(b.read(0, 1).0, IoStatus::Io);
+}
+
+/// The attention found the flush of a FUA write. The write runs again, and now fails.
+#[test]
+fn rewritten_fua_write_can_fail() {
+    let mut b = Bench::new();
+    let reset = Sense { key: 6, asc: 0x29, ascq: 0 };
+    b.stick.fail_ops = vec![(SCSI_OP_SYNCHRONIZE_CACHE_10, reset)];
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_write(0, 0, 1, true, &[&[7u8; BLOCK_SIZE]]).unwrap();
+    assert!(b.until(|b| b.stick.fail_ops.is_empty(), 100));
+    b.stick.fail_ops = vec![(SCSI_OP_WRITE_10, Sense::INVALID_OPCODE)];
+    let mut got = None;
+    b.until(
+        |b| {
+            got = b.msc.0.reap().map(|(_, s)| s);
+            got.is_some()
+        },
+        100,
+    );
+    assert_eq!(got, Some(IoStatus::Io));
+}
+
+#[test]
+fn impossible_residue_is_recovered() {
+    let mut b = Bench::new();
+    b.stick.bad_residue = true;
+    assert_eq!(b.read(0, 1).0, IoStatus::Ok);
+    assert_eq!(b.drv().recoveries(), 1);
+}
+
+#[test]
+fn changed_capacity_is_read_again() {
+    let mut b = Bench::new();
+    b.drv().set_medium_change(false);
+    b.stick.last_lba = Some(SECTORS as u64 / 2 - 1);
+    b.stick.fail_ops = vec![(SCSI_OP_READ_10, Sense { key: 6, asc: 0x2A, ascq: 9 })];
+    assert_eq!(b.read(0, 1).0, IoStatus::Io);
+    assert!(b.until(|b| b.drv().state() == State::Ready, 3000));
+    assert_eq!(b.drv().caps().unwrap().sectors, SECTORS as u64 / 2);
+    assert_eq!(b.drv().medium_gen(), 1, "the volume on it is retired");
+}
+
+#[test]
+fn flush_has_own_limit() {
+    const COMMAND_MS: u32 = azos_limits::USB_MSC_TIMEOUT_MS as u32;
+    const FLUSH_MS: u32 = azos_limits::USB_MSC_FLUSH_TIMEOUT_MS as u32;
+    let mut b = Bench::new();
+    b.stick.mute = 1;
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_flush(0).unwrap();
+    b.run(COMMAND_MS + 1_000);
+    assert_eq!(reset_requests(&b.dev).len(), 0, "a slow flush is not a dead disk");
+    b.run(FLUSH_MS - COMMAND_MS);
+    assert_eq!(reset_requests(&b.dev).len(), 1);
+    assert_eq!(b.drv().reap(), Some((0, IoStatus::Ok)), "and it ran again");
+}
+
+/// Neither the flush's own limit nor a recovery holds the machine up.
+#[test]
+fn power_off_has_one_limit() {
+    const LIMIT_MS: u32 = 3_000;
+    for reopening in [false, true] {
+        let mut b = Bench::new();
+        b.stick.mute = u32::MAX;
+        assert_eq!(b.drv().take(), Take::Granted(0));
+        if reopening {
+            // Its recovery is under way, and asks a stick that says nothing.
+            b.stick.phase_error = 1;
+            b.stick.mute = 0;
+            b.dev.borrow_mut().nak_requests.push((0x21, REQ_BULK_ONLY_RESET));
+        }
+        b.drv().start_flush(0).unwrap();
+        b.run(10);
+        let until = b.rig.hw.clock().now_us() + LIMIT_MS as u64 * 1000;
+        b.drv().last_call(until);
+        b.run(LIMIT_MS / 2);
+        assert_eq!(b.drv().reap(), None, "it has the whole limit");
+        b.run(LIMIT_MS);
+        assert_eq!(b.drv().reap(), Some((0, IoStatus::Io)));
+        b.drv().release(0);
+        assert_eq!((b.drv().state(), b.drv().take()), (State::Failed(Fail::Timeout), Take::Dead));
+        assert!(b.drv().identity().is_some(), "the console names it");
+        b.run(1_000);
+        assert_eq!(b.rig.usb.stats().detached, 0, "nobody resets it now");
+    }
+}
+
+#[test]
+fn last_call_leaves_answers_alone() {
+    let mut b = Bench::new();
+    let until = b.rig.hw.clock().now_us() + 3_000_000;
+    b.drv().last_call(until);
+    assert_eq!(b.write(0, &[1u8; BLOCK_SIZE], false), IoStatus::Ok);
+    assert_eq!(b.flush(), IoStatus::Ok);
+}
+
 #[test]
 fn unplugging_returns_the_driver_to_idle_and_a_new_stick_works() {
     let mut b = Bench::new();
@@ -856,20 +1317,20 @@ fn unplugging_returns_the_driver_to_idle_and_a_new_stick_works() {
 fn unplugging_with_a_command_in_the_stick_finishes_it_failed() {
     let mut b = Bench::new();
     b.stick.mute = u32::MAX;
-    assert_eq!(b.drv().take(), Take::Granted);
-    b.drv().start_read(0, 1).unwrap();
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_read(0, 0, 1).unwrap();
     b.run(5);
     b.rig.hw.detach_root(1);
     let mut got = None;
     b.until(
         |b| {
-            got = b.msc.0.reap();
+            got = b.msc.0.reap().map(|(_, s)| s);
             got.is_some()
         },
         3000,
     );
     assert_eq!(got, Some(IoStatus::Io));
-    b.drv().release();
+    b.drv().release(0);
     b.until(|b| b.msc.0.state() == State::Idle, 3000);
     assert_eq!(b.drv().state(), State::Idle);
 }
@@ -877,7 +1338,7 @@ fn unplugging_with_a_command_in_the_stick_finishes_it_failed() {
 #[test]
 fn a_stick_removed_before_it_was_opened_leaves_nothing_behind() {
     let mut rig = Rig::new();
-    let mut msc: UsbClassDirect<Driver> = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
+    let mut msc: UsbClassDirect<Driver> = UsbClassDirect(Msc::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
     let dev = bot_device(0x50);
     rig.hw.attach_root(1, dev);
     // Enumerate, but never open a session.

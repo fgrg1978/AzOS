@@ -12,12 +12,14 @@
 //! stack. A handler on an alternate signal stack is answered as the thread
 //! that stack sits under.
 
+use azos_abi::cap::HandleWord;
+
 /// Threads `clone` made in one process, and the stacks they were given.
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadIds<const N: usize> {
     /// Stack top of each live thread (0 is a free slot) and the native
     /// handle the runtime holds for it.
-    slots: [(u64, u32); N],
+    slots: [(u64, HandleWord); N],
 }
 
 impl<const N: usize> Default for ThreadIds<N> {
@@ -55,7 +57,7 @@ impl<const N: usize> ThreadIds<N> {
     }
 
     /// Record the native handle of thread `tid`.
-    pub fn set_handle(&mut self, pid: i32, tid: i32, handle: u32) {
+    pub fn set_handle(&mut self, pid: i32, tid: i32, handle: HandleWord) {
         if let Some(i) = self.slot(pid, tid) {
             self.slots[i].1 = handle;
         }
@@ -63,7 +65,7 @@ impl<const N: usize> ThreadIds<N> {
 
     /// `tid` ended, or was never started. The slot is freed. The returned
     /// handle (0 if there was none) is the caller's to close.
-    pub fn remove(&mut self, pid: i32, tid: i32) -> Option<u32> {
+    pub fn remove(&mut self, pid: i32, tid: i32) -> Option<HandleWord> {
         let i = self.slot(pid, tid)?;
         let h = self.slots[i].1;
         self.slots[i] = (0, 0);

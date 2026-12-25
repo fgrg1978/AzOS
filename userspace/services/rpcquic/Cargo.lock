@@ -143,6 +143,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_random_hook"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.2.17",
+ "getrandom 0.4.3",
+]
+
+[[package]]
 name = "azos_rpc"
 version = "0.1.0"
 dependencies = [
@@ -897,8 +905,7 @@ version = "0.1.0"
 dependencies = [
  "azos_limits",
  "azos_quic",
- "getrandom 0.2.17",
- "getrandom 0.4.3",
+ "azos_random_hook",
 ]
 
 [[package]]

@@ -12,6 +12,7 @@ pub mod order;
 pub mod panic_policy;
 pub mod path;
 pub mod slot_ref;
+pub mod window;
 // 64-bit atomics only. AzOS-micro (riscv32imac) has neither the counters nor the parked-CPU mask.
 #[cfg(target_has_atomic = "64")]
 pub mod wcet;

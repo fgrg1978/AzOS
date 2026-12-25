@@ -88,7 +88,7 @@ RULES, FIELDS = _decision_rules()
 # `azos_decision::VERDICTS`.
 VERDICTS = ["admit", "refuse", "place", "deny"]
 # `azos_decision::REFUSAL_REASONS`.
-REASONS = ["none", "malformed", "no-room", "band-cap", "busy", "levels", "class-off", "envelope", "core-class"]
+REASONS = ["none", "malformed", "no-room", "band-cap", "busy", "levels", "class-off", "envelope", "core-class", "unschedulable"]
 # logger.rs: `LOG_EVT_*` kinds and the `SAFETY_*` violation codes.
 EVENTS = {1: "sensor_snapshot", 2: "actuator_cmd", 3: "safety_violation", 4: "mode_change",
           5: "skill_start", 6: "skill_end", 7: "waypoint", 8: "error"}
@@ -114,15 +114,16 @@ EFFECT_CLASSES = {0: "safe", 1: "reversible", 2: "irreversible"}
 
 LOG_HEADER = 16
 LOG_RECORD = 32
-PROV_SIZE = 152
-PROV_VERSION = 1
+PROV_SIZE = 160
+PROV_VERSION = 0x11
 # rule u8, verdict u8, version u8, slack_unit u8, subject u32, seq u64, clock_ns u64,
 # n 3xu64, slack u64, warrant u64, parent u64, image_hash u64, session u64,
 # topology_row u32, node u32, signer u16, present u16, cite_count u8, site u8,
-# reserved u16, then two cites: stream u16, pad u16, gen u32, seq u32, pad u32, ts_ns u64.
+# reserved u16, then two cites: stream u16, pad u16, gen u32, seq u32, pad u32, ts_ns u64; launch u64.
 CITE = struct.Struct("<HxxIIxxxxQ")
 PROV = struct.Struct("<BBBBIQQ3QQQQQQIIHHBBH")
-assert PROV.size + 2 * CITE.size == PROV_SIZE
+LAUNCH = struct.Struct("<Q")
+assert PROV.size + 2 * CITE.size + LAUNCH.size == PROV_SIZE
 
 PID_TRACE, PID_DECISIONS, PID_RECORDER, PID_TELEMETRY = 1, 2, 3, 4
 
@@ -160,7 +161,7 @@ def numbers(rule, verdict, n):
 
 
 def decode_provenance(buf):
-    """The `ProvenanceRecord`s of a raw dump (152-byte records back to back)."""
+    """The `ProvenanceRecord`s of a raw dump (160-byte records back to back)."""
     out = []
     for off in range(0, len(buf) - PROV_SIZE + 1, PROV_SIZE):
         (rule, verdict, version, slack_unit, subject, seq, clock, n0, n1, n2, slack,
@@ -176,7 +177,8 @@ def decode_provenance(buf):
                     "parent": parent, "topology_row": row, "node": node,
                     "image_hash_prefix": image, "session": session, "signer": signer,
                     "present": present, "site": site, "slack": slack,
-                    "slack_unit": slack_unit, "cite_count": cite_count})
+                    "slack_unit": slack_unit, "cite_count": cite_count,
+                    "launch": LAUNCH.unpack_from(buf, off + PROV_SIZE - LAUNCH.size)[0]})
     return out
 
 
@@ -213,7 +215,7 @@ def decode_recorder(buf):
     return out
 
 
-COMPACT_VERSION = 1
+COMPACT_VERSION = 5
 
 
 def decode_part(payload):
@@ -229,7 +231,7 @@ def decode_part(payload):
         return key, part, {"subject": subject, "n0": n0}
     lo, hi = struct.unpack_from("<QI", payload, 8)
     return key, part, {1: {"n1": lo, "boot": hi}, 2: {"n2": lo, "row": hi},
-                       3: {"clock_ns": lo, "seq_hi": hi}, 4: {"image": lo}}.get(part, {})
+                       3: {"clock_ns": lo, "seq_hi": hi}, 4: {"image": lo}, 5: {"launch": lo}}.get(part, {})
 
 
 def assemble_receipts(parts):
@@ -357,6 +359,8 @@ def export(recorders=(), decisions=(), traces=(), hz=10_000_000, telemetry=()):
                     **numbers(rule, verdict, (f["n0"], f["n1"], f["n2"]))}
             if "image" in f:
                 args["image_hash_prefix"] = f"{f['image']:016x}"
+            if "launch" in f:
+                args["launch"] = f"{f['launch']:016x}"
             ev.append(instant(f"decision {rule_name(rule)} {verdict_name(verdict)}", "decision-receipt", us,
                               PID_RECORDER, 103, args))
     if decisions:
@@ -369,7 +373,7 @@ def export(recorders=(), decisions=(), traces=(), hz=10_000_000, telemetry=()):
             args = {"id": d["seq"], "verdict": verdict_name(d["verdict"]), "subject": d["subject"]}
             if "n" in d:
                 args.update(numbers(d["rule"], d["verdict"], d["n"]))
-                for k in ("warrant", "parent"):
+                for k in ("warrant", "parent", "launch"):
                     if d[k]:
                         args[k] = f"{d[k]:016x}"
                 for k in ("topology_row", "node", "session", "signer", "site"):
@@ -452,10 +456,10 @@ def prov_bytes(rule, verdict, subject, seq, n, clock, **kw):
     version = kw.get("version", PROV_VERSION)
     head = PROV.pack(rule, verdict, version, 0, subject, seq, clock, *n, 0, kw.get("cap", 0),
                      kw.get("parent", 0), kw.get("image", 0), 0, kw.get("row", 0), 0, 0, 0, 0, 0, 0)
-    return head + bytes(2 * CITE.size)
+    return head + bytes(2 * CITE.size) + LAUNCH.pack(kw.get("launch", 0))
 
 
-def receipt(rule, verdict, subject, n, seq=1, boot=0, clock=0, row=0, image=0):
+def receipt(rule, verdict, subject, n, seq=1, boot=0, clock=0, row=0, image=0, launch=0):
     """`ProvenanceRecord::to_compact`: the payloads, head first."""
     def hdr(code, part):
         return bytes([code, rule, verdict, COMPACT_VERSION << 4 | part]) + struct.pack("<I", seq & 0xFFFFFFFF)
@@ -465,6 +469,8 @@ def receipt(rule, verdict, subject, n, seq=1, boot=0, clock=0, row=0, image=0):
            hdr(DECISION_EXT, 3) + struct.pack("<QI", clock, seq >> 32)]
     if image:
         out.append(hdr(DECISION_EXT, 4) + struct.pack("<QI", image, 0))
+    if launch:
+        out.append(hdr(DECISION_EXT, 5) + struct.pack("<QI", launch, 0))
     return out
 
 
@@ -477,12 +483,13 @@ def self_test(root=None):
         check_tables(root)
     # A refused reservation, as the kernel exports it, becomes one instant with
     # its numbers by name and the reason named.
-    b = prov_bytes(0, 1, 7, 12, (500, 1000, 2 << 32 | 40), 3_000_000_000)
+    b = prov_bytes(0, 1, 7, 12, (500, 1000, 2 << 32 | 40), 3_000_000_000, launch=0xA5)
     t = export(decisions=[("decisions.bin", b)])
     d = [e for e in t["traceEvents"] if e["ph"] == "i"]
     assert len(d) == 1 and d[0]["ts"] == 3_000_000.0, d
     a = d[0]["args"]
     assert (a["id"], a["runtime_us"], a["period_us"], a["available_us"], a["reason"]) == (12, 500, 1000, 40, "no-room"), a
+    assert a["launch"] == "00000000000000a5", a
     # A layout this tool does not know is refused, not decoded as the one it knows.
     try:
         decode_provenance(prov_bytes(0, 1, 7, 12, (1, 2, 3), 5, version=2))
@@ -510,7 +517,7 @@ def self_test(root=None):
     assert [e["args"]["id"] for e in d] == [1, 2] and d[1]["ts"] == 5.0 and d[0]["args"]["clock"] == "none", d
     assert d[1]["args"]["kind"] == "1" and d[1]["args"]["rejected"].startswith("grant"), d[1]
     # The recorder: a header, a safety record and a durable receipt with its extension.
-    parts = receipt(0, 1, 7, (500, 1000, 2 << 32 | 40), seq=5, boot=3, clock=7_000_000_000, row=3, image=0xFEED)
+    parts = receipt(0, 1, 7, (500, 1000, 2 << 32 | 40), seq=5, boot=3, clock=7_000_000_000, row=3, image=0xFEED, launch=0xA5)
     f = b"RBL1" + bytes(12) + log_record(20_000_000, 3, bytes([0x02, 1, 0, 0, 9, 0, 0, 0])) \
         + b"".join(log_record(30_000_000 + i, 3, p) for i, p in enumerate(parts))
     t = export(recorders=[f], hz=10_000_000)
@@ -518,8 +525,8 @@ def self_test(root=None):
     assert [e["name"] for e in r] == ["safety estop", "decision deadline-admission refuse"], r
     assert r[0]["ts"] == 2_000_000.0 and r[1]["args"]["runtime_us"] == 500, r
     a = r[1]["args"]
-    assert (a["receipt_id"], a["boot"], a["clock_ns"], a["topology_row"], a["image_hash_prefix"]) == \
-        (5, 3, 7_000_000_000, 3, "000000000000feed"), a
+    assert (a["receipt_id"], a["boot"], a["clock_ns"], a["topology_row"], a["image_hash_prefix"], a["launch"]) == \
+        (5, 3, 7_000_000_000, 3, "000000000000feed", "00000000000000a5"), a
     payload = struct.pack("<BB2xII", 0x0D, 10, 0x12345678, 20)
     f = b"RBL1" + bytes(12) + log_record(1, 3, payload)
     a = next(e["args"] for e in export(recorders=[f])["traceEvents"] if e["ph"] == "i")

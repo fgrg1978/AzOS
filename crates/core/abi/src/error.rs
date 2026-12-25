@@ -32,9 +32,10 @@
 use core::fmt;
 
 /// The version of the errors surface, which it versions alone (`ABI` versions
-/// the syscall surface). A status is only added, at `LAST + 1`, with the minor
-/// raised; a renumbering or a removal is not allowed.
-pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 4);
+/// the syscall surface). A status is only added, at `LAST + 1`, and so are a
+/// family's member and a fault kind, with the minor raised; a renumbering or a
+/// removal is not allowed.
+pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 6);
 
 macro_rules! statuses {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, $text:literal; )*) => {
@@ -253,6 +254,10 @@ statuses! {
     PeerReset = 58, "connection reset by the peer";
     /// There is no route to the destination.
     Unreachable = 59, "no route to the destination";
+    /// The capability is already as many links from its root as a chain may
+    /// have (Kconfig `WARRANT_DEPTH_MAX`): nothing more is made through it or
+    /// lent on from it. No table is full: a handle nearer the root still serves.
+    TooDeep = 60, "too many links from the root capability";
 }
 
 impl Status {

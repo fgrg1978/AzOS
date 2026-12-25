@@ -16,10 +16,14 @@ use azos_libsys as sys;
 
 use crate::{run_child, st, Deadline, Tap};
 
-pub(crate) const PAGE: usize = sys::PAGE_SIZE;
+pub(crate) fn page() -> usize {
+    sys::page_size()
+}
 const STACK_PAGES: usize = 4;
 /// Bytes one leaf page table maps.
-const LEAF_SPAN: usize = PAGE * (PAGE / 8);
+fn leaf_span() -> usize {
+    page() * (page() / 8)
+}
 
 /// Child exit codes. A fault is the kernel's own note.
 const PASSED: i32 = 0x40;
@@ -30,6 +34,7 @@ const LAST_OK: i32 = 0x51;
 const LAST_LOST: i32 = 0x52;
 const STORED_PAST: i32 = 0x53;
 const SLOW: i32 = 0x54;
+const STILL_PINNED: i32 = 0x55;
 
 const SHOOT_ROUNDS: usize = 6;
 const RACE_ITERS: u64 = 200;
@@ -42,23 +47,24 @@ pub(crate) fn pages_used() -> isize {
 /// Leaf tables a page at `to` adds to those a page at `from` left. An unmap gives back the pages and keeps the table, so
 /// a process stays charged one for each span it touched; anonymous addresses only climb.
 pub(crate) fn tables_between(from: usize, to: usize) -> isize {
-    (to / LEAF_SPAN) as isize - (from / LEAF_SPAN) as isize
+    (to / leaf_span()) as isize - (from / leaf_span()) as isize
 }
 
 pub(crate) fn map(pages: usize) -> Option<usize> {
-    sys::mem::map_anon(pages * PAGE, sys::Prot::READ_WRITE).ok().map(|p| p.as_ptr() as usize)
+    sys::mem::map_anon(pages * page(), sys::Prot::READ_WRITE).ok().map(|p| p.as_ptr() as usize)
 }
 
 pub(crate) fn unmap(at: usize, pages: usize) -> isize {
     match core::ptr::NonNull::new(at as *mut u8) {
-        Some(p) => sys::call_error::word_of(sys::mem::unmap_anon(p, pages * PAGE)),
+        // SAFETY: the memory probes return their unused ranges.
+        Some(p) => sys::call_error::word_of(unsafe { sys::mem::unmap_anon(p, pages * page()) }),
         None => sys::E_INVAL,
     }
 }
 
 /// Every word of `pages` pages at `at` becomes `tag ^ index`.
 pub(crate) fn fill(at: usize, pages: usize, tag: u64) {
-    for i in 0..pages * PAGE / 8 {
+    for i in 0..pages * page() / 8 {
         // SAFETY: `at` is a writable mapping of this process at least `pages` pages long.
         unsafe { write_volatile((at as *mut u64).add(i), tag ^ i as u64) };
     }
@@ -67,12 +73,12 @@ pub(crate) fn fill(at: usize, pages: usize, tag: u64) {
 /// Every word is what [`fill`] with `tag` wrote.
 pub(crate) fn holds(at: usize, pages: usize, tag: u64) -> bool {
     // SAFETY: `at` is a readable mapping of this process at least `pages` pages long.
-    (0..pages * PAGE / 8).all(|i| unsafe { read_volatile((at as *const u64).add(i)) } == tag ^ i as u64)
+    (0..pages * page() / 8).all(|i| unsafe { read_volatile((at as *const u64).add(i)) } == tag ^ i as u64)
 }
 
 fn zeroed(at: usize, pages: usize) -> bool {
     // SAFETY: as `holds`.
-    (0..pages * PAGE / 8).all(|i| unsafe { read_volatile((at as *const u64).add(i)) } == 0)
+    (0..pages * page() / 8).all(|i| unsafe { read_volatile((at as *const u64).add(i)) } == 0)
 }
 
 pub fn run(t: &mut Tap) {
@@ -82,6 +88,8 @@ pub fn run(t: &mut Tap) {
     clones(t);
     reserved_words(t);
     restore_pinned(t);
+    let rc = run_child(b"memory", b"fair", 10_000);
+    t.check(b"a program that takes a fair priority pins no memory", rc == PASSED as isize, rc);
     let rc = run_child(b"memory", b"race", 60_000);
     t.check(b"two threads map and unmap on every CPU and never see another owner's bytes", rc == PASSED as isize, rc);
 }
@@ -92,6 +100,7 @@ pub fn child(mode: &[u8]) {
         b"next" => edge(true),
         b"shoot" => shoot(),
         b"race" => race(),
+        b"fair" => fair_unpins(),
         _ => {}
     }
 }
@@ -111,17 +120,17 @@ fn neighbours(t: &mut Tap) {
         return;
     };
     for i in 0..3 {
-        fill(base + i * PAGE, 1, 0x1000 + i as u64);
+        fill(base + i * page(), 1, 0x1000 + i as u64);
     }
-    let rc = unmap(base + PAGE, 1);
+    let rc = unmap(base + page(), 1);
     t.check(b"unmap of the middle page", rc == 0, rc);
-    let kept = holds(base, 1, 0x1000) && holds(base + 2 * PAGE, 1, 0x1002);
+    let kept = holds(base, 1, 0x1000) && holds(base + 2 * page(), 1, 0x1002);
     t.check(b"the pages beside an unmapped one keep every byte", kept, kept as isize);
     let rc = unmap(base + 1, 1);
     t.check(b"an unaligned unmap is Invalid", rc == st(sys::Status::Invalid), rc);
     t.check(b"an unaligned unmap leaves the page", holds(base, 1, 0x1000), 0);
-    let rc = unmap(base, 1) | unmap(base + 2 * PAGE, 1);
-    let left = pages_used() - before - tables_between(warm + 2 * PAGE, base + 2 * PAGE);
+    let rc = unmap(base, 1) | unmap(base + 2 * page(), 1);
+    let left = pages_used() - before - tables_between(warm + 2 * page(), base + 2 * page());
     t.check(b"the charge after the unmaps is what it was", rc == 0 && left == 0, left);
 }
 
@@ -136,10 +145,10 @@ fn edges(t: &mut Tap) {
 
 fn edge(next: bool) -> ! {
     let Some(base) = map(2) else { sys::exit(REFUSED) };
-    if unmap(base + PAGE, 1) != 0 {
+    if unmap(base + page(), 1) != 0 {
         sys::exit(REFUSED);
     }
-    let last = (base + PAGE - 1) as *mut u8;
+    let last = (base + page() - 1) as *mut u8;
     // SAFETY: the last byte of the page still mapped.
     let back = unsafe {
         write_volatile(last, 0xA5);
@@ -152,13 +161,14 @@ fn edge(next: bool) -> ! {
         sys::exit(LAST_OK);
     }
     // SAFETY: the page was unmapped above: the kernel ends this process at this store, which is the test.
-    unsafe { write_volatile((base + PAGE) as *mut u8, 0x5A) };
+    unsafe { write_volatile((base + page()) as *mut u8, 0x5A) };
     sys::exit(STORED_PAST)
 }
 
 /// A sibling thread stores to a page on another CPU while this thread unmaps it: its next store faults. Kernel fault:
 /// an unmap that returns before every CPU of the process forgot the page, so the sibling writes a freed frame.
 /// Mutant: drop the remote shootdown of `sys_munmap`. Passes on one CPU.
+// covers: SYS_MO_UNMAP race
 fn shootdown(t: &mut Tap) {
     let (mut stale, mut faulted, mut other) = (0isize, 0isize, 0isize);
     for _ in 0..SHOOT_ROUNDS {
@@ -196,13 +206,14 @@ extern "C" fn toucher(_: u64, _: u64, _: u64) -> ! {
 
 fn start_thread(entry: sys::ThreadEntry, arg: u64, ctid: *mut u32) -> bool {
     let Some(stack) = map(STACK_PAGES) else { return false };
-    sys::thread::create(entry, stack + STACK_PAGES * PAGE, arg, ctid).is_ok()
+    // SAFETY: pages mapped for this thread alone and never unmapped; a caller's `ctid` is null or a static.
+    unsafe { sys::thread::create_with_tls(entry, stack + STACK_PAGES * page(), arg, ctid, 0) }.is_ok()
 }
 
 fn shoot() -> ! {
     let Some(base) = map(3) else { sys::exit(REFUSED) };
     fill(base, 3, 7);
-    MID.store(base + PAGE, Ordering::Release);
+    MID.store(base + page(), Ordering::Release);
     if !start_thread(toucher, 0, core::ptr::null_mut()) {
         sys::exit(REFUSED);
     }
@@ -213,7 +224,7 @@ fn shoot() -> ! {
         }
         sys::yield_now();
     }
-    if unmap(base + PAGE, 1) != 0 {
+    if unmap(base + page(), 1) != 0 {
         sys::exit(REFUSED);
     }
     PHASE.store(2, Ordering::Release);
@@ -290,6 +301,8 @@ fn clones(t: &mut Tap) {
 /// served (a class, a retained or secret object, an executable anonymous page). Canaries
 /// `memobj-retain-known-canary`, `memobj-secret-known-canary`, `memobj-class-known-canary` (azos_abi, need their kernel
 /// line). Mutant: `sys_mmap` without its `Prot::from_bits` refusal.
+// covers: SYS_MO_CREATE err:Invalid
+// covers: SYS_MO_MAP err:Invalid
 fn reserved_words(t: &mut Tap) {
     let rw = sys::SHM_RW;
     let words: [u64; 12] = [
@@ -322,7 +335,7 @@ fn reserved_words(t: &mut Tap) {
     let mut mapped = 0isize;
     for (prot, flags) in [(4u64, 0u64), (3, 1), (3, 2), (3, 1 << 40)] {
         // SAFETY: an anonymous map reads and writes no memory of the caller; the words are the test.
-        let r = unsafe { azos_rt_core::syscall5(SYS_MO_MAP, 0, 0, PAGE as u64, prot, flags) };
+        let r = unsafe { azos_rt_core::syscall5(SYS_MO_MAP, 0, 0, page() as u64, prot, flags) };
         if r != st(sys::Status::Invalid) {
             mapped += 1;
             if r > 0 {
@@ -337,8 +350,7 @@ fn reserved_words(t: &mut Tap) {
 
 /// This image's row is `soft_rt`, a real-time class, so the process pins memory: `MEMOBJ_RESTORE` answers 0, and the
 /// reference it takes goes with the release. Kernel fault: a pinning process refused its setup call. Mutant:
-/// `memobj_holder_pins` false. The refusal of a process that pins nothing is a host test's (`syscall-tests`,
-/// `a_restore_op_needs_the_map_right_and_a_caller_that_pins`): no process here runs outside that class.
+/// `memobj_holder_pins` false. The refusal of a process that pins nothing is [`fair_unpins`]'s.
 fn restore_pinned(t: &mut Tap) {
     let before = pages_used();
     let Ok(cap) = sys::mem::create(1, sys::SHM_RW | SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT) else {
@@ -350,6 +362,24 @@ fn restore_pinned(t: &mut Tap) {
     let rel = sys::call_error::word_of(sys::mem::release(cap));
     let after = pages_used();
     t.check(b"the reference of a restore goes with the release", rel == 0 && after == before, after - before);
+}
+
+/// `MEMOBJ_RESTORE` is for a process that pins memory: it answers 0 while the row's real-time class is in force, and `Invalid` once this
+/// thread, the only one, has asked for a fair priority. Kernel fault: the row's class outlives the change. Mutant `fair-keeps-row-class`.
+fn fair_unpins() -> ! {
+    let restore = || {
+        let cap = sys::mem::create(1, sys::SHM_RW | SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT).ok()?;
+        let rc = sys::call_error::word_of(sys::mem::restore(&cap));
+        let _ = sys::mem::release(cap);
+        Some(rc)
+    };
+    if restore() != Some(0) {
+        sys::exit(REFUSED);
+    }
+    if sys::sched::schedule(sys::sched::Class::Fair { prio: crate::sched::FAIR_LAST, warrant: None }).is_err() {
+        sys::exit(REFUSED);
+    }
+    sys::exit(if restore() == Some(st(sys::Status::Invalid)) { PASSED } else { STILL_PINNED })
 }
 
 static RACE_FAIL: AtomicU32 = AtomicU32::new(0);

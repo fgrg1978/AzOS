@@ -622,6 +622,19 @@ mod tests {
     }
 
     #[test]
+    fn flat_view_keeps_geometry() {
+        let (_r, p, f) = mk(DEFAULT_CAP);
+        let (base, cap) = p.flat_parts().unwrap();
+        assert_eq!(cap, DEFAULT_CAP);
+        // SAFETY: the original mapping stays live.
+        let another = unsafe { BytePipe::from_flat_parts(base, cap) };
+        assert_eq!(another.write(&*f, b"pipe", false), Ok(4));
+        let mut buf = [0; 4];
+        assert_eq!(p.read(&*f, &mut buf, false), Ok(4));
+        assert_eq!(&buf, b"pipe");
+    }
+
+    #[test]
     fn parent_close_keeps_child_pipe() {
         let _w = wd();
         // The ends are counted BEFORE the fork returns: the parent may close

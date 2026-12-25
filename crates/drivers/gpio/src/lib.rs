@@ -14,8 +14,12 @@ pub mod expander;
 
 pub mod debounce;
 
+pub mod edges;
+
 #[cfg(feature = "starfive")]
 pub mod gpio_jh7110_irq;
+#[cfg(feature = "starfive")]
+pub mod gpio_jh7110_out;
 
 /// Pins a kernel service reserves (fan supply, tachometer). `Gpio` ops skip them.
 pub mod claim;
@@ -25,3 +29,6 @@ pub mod hold;
 
 #[cfg(feature = "spacemit")]
 pub mod gpio_k1;
+
+#[cfg(feature = "pl061")]
+pub mod pl061;

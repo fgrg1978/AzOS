@@ -366,25 +366,25 @@ fn fat32_sector0(tot32: u32) -> [u8; 512] {
 #[test]
 fn tail_written_only_without_fs() {
     // The Makefile image: 65536-sector FAT32 volume + 8-sector tail.
-    assert_eq!(seed_tail_check(65544, 8, &[], &fat32_sector0(65536), &[]), SeedTail::Clear);
+    assert_eq!(seed_tail_check(65544, 8, 1, &[], &fat32_sector0(65536), &[]), SeedTail::Clear);
     // An image built without the headroom: the volume IS the whole medium.
-    assert_eq!(seed_tail_check(65536, 8, &[], &fat32_sector0(65536), &[]),
+    assert_eq!(seed_tail_check(65536, 8, 1, &[], &fat32_sector0(65536), &[]),
                SeedTail::FilesystemReaches);
     // One sector of overlap is still overlap.
-    assert_eq!(seed_tail_check(65544, 8, &[], &fat32_sector0(65537), &[]),
+    assert_eq!(seed_tail_check(65544, 8, 1, &[], &fat32_sector0(65537), &[]),
                SeedTail::FilesystemReaches);
     // Not a FAT32 boot sector and no table: no extent known.
-    assert_eq!(seed_tail_check(65544, 8, &[], &[0u8; 512], &[]), SeedTail::UnknownLayout);
+    assert_eq!(seed_tail_check(65544, 8, 1, &[], &[0u8; 512], &[]), SeedTail::UnknownLayout);
     let mut fat16ish = fat32_sector0(65536);
     fat16ish[19..21].copy_from_slice(&100u16.to_le_bytes());
-    assert_eq!(seed_tail_check(65544, 8, &[], &fat16ish, &[]), SeedTail::UnknownLayout);
+    assert_eq!(seed_tail_check(65544, 8, 1, &[], &fat16ish, &[]), SeedTail::UnknownLayout);
     // Partitioned medium: every partition must end before the tail.
-    assert_eq!(seed_tail_check(100_000, 8, &[(2048, 90_000)], &[], &[]), SeedTail::Clear);
-    assert_eq!(seed_tail_check(100_000, 8, &[(2048, 97_952)], &[], &[]),
+    assert_eq!(seed_tail_check(100_000, 8, 1, &[(2048, 90_000)], &[], &[]), SeedTail::Clear);
+    assert_eq!(seed_tail_check(100_000, 8, 1, &[(2048, 97_952)], &[], &[]),
                SeedTail::FilesystemReaches);
-    assert_eq!(seed_tail_check(100_000, 8, &[(2048, 1000), (50_000, 49_999)], &[], &[]),
+    assert_eq!(seed_tail_check(100_000, 8, 1, &[(2048, 1000), (50_000, 49_999)], &[], &[]),
                SeedTail::FilesystemReaches);
-    assert_eq!(seed_tail_check(8, 8, &[], &fat32_sector0(1), &[]), SeedTail::TooSmall);
+    assert_eq!(seed_tail_check(8, 8, 1, &[], &fat32_sector0(1), &[]), SeedTail::TooSmall);
 }
 
 /// A protective MBR: one `0xEE` entry covering the medium.
@@ -414,19 +414,52 @@ fn gpt_backup_keeps_tail_unwritten() {
     let cap = 100_000u64;
     // gdisk / Linux default: LastUsableLBA = cap - 34, backup header cap - 1.
     let parts = [(2048, cap - 34 - 2048 + 1)];
-    assert_eq!(seed_tail_check(cap, 8, &parts, &protective_mbr(), &gpt_header(cap - 1)),
+    assert_eq!(seed_tail_check(cap, 8, 1, &parts, &protective_mbr(), &gpt_header(cap - 1)),
                SeedTail::GptBackupReaches);
     // A GPT whose backup sits below the tail (a layout that leaves headroom).
     let parts = [(2048, 90_000)];
-    assert_eq!(seed_tail_check(cap, 8, &parts, &protective_mbr(), &gpt_header(cap - 9)),
+    assert_eq!(seed_tail_check(cap, 8, 1, &parts, &protective_mbr(), &gpt_header(cap - 9)),
                SeedTail::Clear);
-    assert_eq!(seed_tail_check(cap, 8, &parts, &protective_mbr(), &gpt_header(cap - 8)),
+    assert_eq!(seed_tail_check(cap, 8, 1, &parts, &protective_mbr(), &gpt_header(cap - 8)),
                SeedTail::GptBackupReaches);
     // A protective MBR without a readable header: no layout to trust.
-    assert_eq!(seed_tail_check(cap, 8, &parts, &protective_mbr(), &[]), SeedTail::UnknownLayout);
-    assert_eq!(seed_tail_check(cap, 8, &parts, &protective_mbr(), &[0u8; 512]), SeedTail::UnknownLayout);
+    assert_eq!(seed_tail_check(cap, 8, 1, &parts, &protective_mbr(), &[]), SeedTail::UnknownLayout);
+    assert_eq!(seed_tail_check(cap, 8, 1, &parts, &protective_mbr(), &[0u8; 512]), SeedTail::UnknownLayout);
     // An MBR medium is not looked at for a GPT header.
     let mut mbr = protective_mbr();
     mbr[446 + 4] = 0x0C;
-    assert_eq!(seed_tail_check(cap, 8, &parts, &mbr, &gpt_header(cap - 1)), SeedTail::Clear);
+    assert_eq!(seed_tail_check(cap, 8, 1, &parts, &mbr, &gpt_header(cap - 1)), SeedTail::Clear);
+}
+
+/// A disk of 4 KiB logical blocks: sectors stay 512 bytes, its GPT header counts blocks, and a bare volume says what it counts in.
+///
+/// **Canaries** (mutants `seed-tail-gpt-sectors`, `seed-tail-fat-sectors`): read as sectors, a backup table or a volume eight times
+/// farther out looks clear of the tail.
+#[test]
+fn tail_check_on_4k_blocks() {
+    let (cap, tail, block) = (800_000u64, 16u64, 8u64);
+    let check = |parts: &[(u64, u64)], s0: &[u8], s1: &[u8]| seed_tail_check(cap, tail, block, parts, s0, s1);
+
+    let parts = [(2048, 700_000)];
+    assert_eq!(check(&parts, &protective_mbr(), &gpt_header(cap / block - 1)), SeedTail::GptBackupReaches);
+    assert_eq!(check(&parts, &protective_mbr(), &gpt_header(cap / block - 2)), SeedTail::GptBackupReaches);
+    assert_eq!(check(&parts, &protective_mbr(), &gpt_header(cap / block - 3)), SeedTail::Clear);
+    // One sector into the tail, though not a whole block.
+    assert_eq!(check(&[(2049, cap - tail - 2048)], &protective_mbr(), &gpt_header(90_000)), SeedTail::FilesystemReaches);
+
+    let volume = |bytes: u16, total: u32| {
+        let mut s = fat32_sector0(total);
+        s[11..13].copy_from_slice(&bytes.to_le_bytes());
+        s
+    };
+    let blocks = ((cap - tail) / block) as u32;
+    assert_eq!(check(&[], &volume(4096, blocks), &[]), SeedTail::Clear);
+    assert_eq!(check(&[], &volume(4096, blocks + 1), &[]), SeedTail::FilesystemReaches);
+    assert_eq!(check(&[], &volume(512, (cap - tail) as u32), &[]), SeedTail::Clear);
+    assert_eq!(check(&[], &volume(512, (cap - tail) as u32 + 1), &[]), SeedTail::FilesystemReaches);
+    for odd in [0, 1, 511, 513, 1024, 2048] {
+        assert_eq!(check(&[], &volume(odd, 1000), &[]), SeedTail::UnknownLayout, "{odd}");
+    }
+    // The same volume on a disk of 512-byte blocks.
+    assert_eq!(seed_tail_check(cap, tail, 1, &[], &volume(4096, 1000), &[]), SeedTail::UnknownLayout);
 }

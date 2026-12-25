@@ -170,6 +170,23 @@ fn without_firmware_the_built_in_windows_apply() {
     assert_eq!(rep.pref64, None);
 }
 
+/// Canary `pci-default-window-kept`: a bridge the firmware describes without a 32-bit window gets another machine's.
+#[test]
+fn stated_bridge_takes_no_default() {
+    let fw = FirmwareWindows { mem32: None, mem64: Some(hw(0x4_0000_0000, 0x4_0000_0000, GIB)) };
+    let (mut w, rep) = resolve_bar_window(Some(fw), "dtb", MEM32, Some((0x8_0000_0000, GIB)), REACH);
+    assert_eq!((rep.mem32.source, rep.mem32.size), (WindowSource::Missing, 0));
+    assert_eq!(rep.to_string(), "mem32 0x0+0x0 (none in the dtb), pref64 0x400000000+0x40000000 (dtb)");
+    assert_eq!(w.alloc_bar(BDF, &bar(0, BarKind::Mem32, false, 0x1000)), None);
+    assert_eq!(w.alloc_bar(BDF, &bar(4, BarKind::Mem64, true, 0x4000)), Some(0x4_0000_0000));
+    let (_, rep) = resolve_bar_window(Some(FirmwareWindows::default()), "dtb", MEM32, Some((0x8_0000_0000, GIB)), REACH);
+    assert_eq!(rep.pref64, None);
+    // No description and no default either.
+    let (mut w, rep) = resolve_bar_window(None, "dtb", (0, 0), None, REACH);
+    assert_eq!(rep.mem32.source, WindowSource::Missing);
+    assert_eq!(w.alloc_bar(BDF, &bar(0, BarKind::Mem32, false, 0x1000)), None);
+}
+
 #[test]
 fn the_report_reads_like_the_line_the_gate_greps() {
     let fw = FirmwareWindows { mem32: Some(hw(0x1000_0000, 0x1000_0000, 0x2eff_0000)), mem64: None };

@@ -17,6 +17,17 @@ name = "azos_drv_api"
 #   fua-silently-dropped-canary: a device with FUA is sent the row without it.
 sync-without-flush-canary = []
 fua-silently-dropped-canary = []
+# Gate canary of the partition parser (`partition.rs`, `unit`): a table on a disk
+# of 4 KiB logical blocks is read in 512-byte units. Never in a real build.
+gpt-512-on-4kn-canary = []
+# Gate canary of the timeout policy (`recovery.rs`, `timed_out`): a disk that every
+# reset cures is given up after one. Never in a real build.
+latch-after-one-canary = []
+# Gate canary of the same: a completed command does not set the count of resets in a
+# row back. Never in a real build.
+latch-row-kept-canary = []
+# Gate canary: a counted device (`Latch::ResetsWithin`) never forgets a reset, whatever its window.
+recovery-per-boot-canary = []
 
 [dependencies]
 # `recovery`'s sink is an ro_after_init hook.

@@ -33,6 +33,8 @@ motor-write-failure-ignored-canary = []
 test-util = []
 # Host-suite canary (behavior-tests): the e-stop's release is not a stop request.
 cleared-at-canary = []
+# motor_cmd.rs: sticks held through a stop and its release drive at once.
+rc-stop-ignored-canary = []
 # motor_cmd.rs: a command granted at an earlier arming still reads as the command.
 stale-arming-canary = []
 

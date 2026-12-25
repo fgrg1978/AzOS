@@ -157,7 +157,7 @@ pub const SAFETY_EXEC_REFUSED: u8 = 0x0D;
 /// consequence shows up later, as an actuation denied or a service that answers nobody. The program never held the capability.
 pub const SAFETY_CAP_SEED_REFUSED: u8 = 0x0E;
 
-/// A task was killed because the page allocator was empty on a write to its own copy-on-write page. `detail` is the faulting address. `OutOfMemory` from `handle_cow_fault` is the path where the program did nothing wrong. A null dereference, an unmapped address, or a write to a page that is not COW is a program bug.
+/// A task was killed because the page allocator was empty on a write to its own copy-on-write page (`action_code` 0) or at the first touch of a page it may use (1). `detail` is the faulting address. `OutOfMemory` from `handle_cow_fault` is the path where the program did nothing wrong. A null dereference, an unmapped address, or a write to a page that is not COW is a program bug.
 /// Durable for the reason `SAFETY_EXEC_REFUSED` is: the consequence surfaces
 /// later, as a controller that stopped answering.
 pub const SAFETY_COW_OOM: u8 = 0x0F;
@@ -172,13 +172,13 @@ pub const SAFETY_ACTUATION_GATE_ABSENT: u8 = 0x10;
 /// record. [`scan_open_log_file_for_boot`] filters this code in the same pass. A `u64` nonce does not fit `detail`. `payload[4..8]` is the low 32 bits (the same offset `detail` uses), `payload[8..12]` the high 32. See [`log_release_nonce_floor_durable`].
 pub const SAFETY_RELEASE_NONCE: u8 = 0x11;
 
-/// Fingerprint of the e-stop release key provisioned from the signed topology. Every later boot must offer the same key. `payload[4..20]` is [`OPERATOR_KEY_FP_BYTES`] bytes of `estop::operator_key_fp`. Written by `estop::operator_key_pin_install` through [`log_operator_key_pin_durable`] on every boot that installs the key, and again into every file a rotation opens ([`KEY_PIN_CARRY`]). Wrap at [`LOG_SERIAL_WRAP`] overwrites the oldest files, so a pin written once would be lost. [`replay_boot`] finds the newest. The carried copy is in the same write as the header, so no file has a header without it.
+/// Fingerprint of the e-stop release key provisioned from the signed topology ([`OperatorPin`]). Every later boot must offer the same key, or a signed change of it (`operator_rotation`). `payload[1..4]` is the sequence of the change that brought it, little-endian, `payload[4..20]` is [`OPERATOR_KEY_FP_BYTES`] bytes of `estop::operator_key_fp`. Written by `estop::operator_key_pin_install` through [`log_operator_key_pin_durable`] on every boot that installs the key, and again into every file a rotation opens ([`KEY_PIN_CARRY`]). Wrap at [`LOG_SERIAL_WRAP`] overwrites the oldest files, so a pin written once would be lost. [`replay_boot`] finds the newest. The carried copy is in the same write as the header, so no file has a header without it.
 pub const SAFETY_OPERATOR_KEY: u8 = 0x1D;
 
 /// A recoverable fault of the control task was rolled back (`azos_safety_core::txn`): motors zeroed, task restarted at its entry. `action_code` 0, `detail` the boot's rollback count. Not a latch. The loop runs on.
 pub const SAFETY_TXN_ROLLBACK: u8 = 0x1E;
 
-/// A ring-3 task was killed because the first touch of a reserved page needed kernel memory (`azos_mm::anon_obj`) its Domain's limit refused. The task was at its limit, not chasing a bad pointer. `action_code` 0 = the page-fault arm. `detail` is the faulting address. The task exits with `Limit(Pages)` (`azos_abi::exit_note`).
+/// Reserved: a task killed because its Domain's limit refused the first touch of a reserved page. Nothing writes it: such a touch is never refused.
 pub const SAFETY_MM_QUOTA_FAULT: u8 = 0x1F;
 
 /// A flying drone was asked to land. `action_code` is the cause (`landing::LandCause`, or the `ESTOP_ACTION_*` of the fault, program or companion whose stop is taken once it is down), `detail` what that cause measured. Not a latch: replay does not take one from it.
@@ -186,6 +186,31 @@ pub const SAFETY_LANDING: u8 = 0x20;
 
 /// Bytes of a release-key fingerprint: what fits a record's payload after the kind and its three reserved bytes.
 pub const OPERATOR_KEY_FP_BYTES: usize = LOG_PAYLOAD_BYTES - 4;
+
+/// The release key a robot obeys, as its records keep it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperatorPin {
+    /// `estop::operator_key_fp` of the key.
+    pub fp: [u8; OPERATOR_KEY_FP_BYTES],
+    /// The change that brought it, 24 bits; 0 for the first key.
+    pub sequence: u32,
+}
+
+impl OperatorPin {
+    fn payload(&self) -> [u8; LOG_PAYLOAD_BYTES] {
+        let mut p = [0u8; LOG_PAYLOAD_BYTES];
+        p[0] = SAFETY_OPERATOR_KEY;
+        p[1..4].copy_from_slice(&self.sequence.to_le_bytes()[..3]);
+        p[4..].copy_from_slice(&self.fp);
+        p
+    }
+
+    fn from_payload(p: &[u8; LOG_PAYLOAD_BYTES]) -> OperatorPin {
+        let mut fp = [0u8; OPERATOR_KEY_FP_BYTES];
+        fp.copy_from_slice(&p[4..]);
+        OperatorPin { fp, sequence: u32::from_le_bytes([p[1], p[2], p[3], 0]) }
+    }
+}
 
 /// The IMU has been invalid or stale longer than `safety::IMU_INCOHERENT_AFTER_TICKS`. Written once per stretch by `safety::check_common`, not once per tick. `action_code` is 0. `detail` is the elapsed tick count when it latched.
 pub const SAFETY_SENSOR_INCOHERENT: u8 = 0x12;
@@ -762,8 +787,8 @@ static LOG_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Session serial. Not persisted. A reboot starts it at 0. The kernel stores [`replay_boot`]'s `next_serial` with [`logger_seed_next_serial`] before [`logger_init`]. Skipping the seed opens serial 0 with TRUNCATE, silently. Calling the seed is the caller's job, as with `logger_set_storage`.
 static LOG_SERIAL: AtomicU32 = AtomicU32::new(0);
 
-/// Release-key fingerprint every file must carry. Set when a boot installs the key, cleared by [`logger_shutdown`]. A rotation writes it in the header ([`write_file_header`]), so wrap, which overwrites the oldest file, cannot take the only copy. `SpinLock` of a 16-byte copy.
-static KEY_PIN_CARRY: SpinLock<Option<[u8; OPERATOR_KEY_FP_BYTES]>> = SpinLock::new(None);
+/// Release-key fingerprint every file must carry. Set when a boot installs the key, cleared by [`logger_shutdown`]. A rotation writes it in the header ([`write_file_header`]), so wrap, which overwrites the oldest file, cannot take the only copy. `SpinLock` of a small copy.
+static KEY_PIN_CARRY: SpinLock<Option<OperatorPin>> = SpinLock::new(None);
 /// The e-stop latch as of the newest `SAFETY_ESTOP` logged: 0 released,
 /// [`LATCH_SET`] or'd with the action. Written into every file a rotation opens.
 static LATCH_CARRY: AtomicU32 = AtomicU32::new(0);
@@ -1132,8 +1157,8 @@ pub fn logger_seed_boot_state(r: &BootReplay) {
     };
     LATCH_CARRY.store(carried, Ordering::Relaxed);
     NONCE_CARRY.fetch_max(r.release_nonce_floor, Ordering::Relaxed);
-    if let Some(fp) = r.operator_key_pin {
-        *KEY_PIN_CARRY.lock() = Some(fp);
+    if let Some(pin) = r.operator_key_pin {
+        *KEY_PIN_CARRY.lock() = Some(pin);
     }
 }
 
@@ -1871,15 +1896,12 @@ pub fn log_release_nonce_floor_durable(nonce: u64) -> Result<usize, LogStorageEr
 
 /// Durably record the release-key fingerprint a boot provisioned. The next boot's [`replay_boot`] hands it back, and a different key is refused. The pin is worthless if a reset can lose it between the key being installed and the first release. On success the fingerprint is carried into every file a later rotation opens ([`KEY_PIN_CARRY`]). On failure nothing is carried, so a pin that did not land is not written by a later rotation either.
 pub fn log_operator_key_pin_durable(
-    fp: &[u8; OPERATOR_KEY_FP_BYTES],
+    pin: &OperatorPin,
 ) -> Result<usize, LogStorageError> {
-    let mut payload = [0u8; LOG_PAYLOAD_BYTES];
-    payload[0] = SAFETY_OPERATOR_KEY;
-    payload[4..].copy_from_slice(fp);
     // In the carry before the flush, so the stop state that flush writes holds it. Undone when the call fails: the caller is told nothing was pinned.
-    let was = core::mem::replace(&mut *KEY_PIN_CARRY.lock(), Some(*fp));
+    let was = core::mem::replace(&mut *KEY_PIN_CARRY.lock(), Some(*pin));
     stop_state_changed();
-    let flushed = push_durable(payload).and_then(|_| logger_flush());
+    let flushed = push_durable(pin.payload()).and_then(|_| logger_flush());
     if flushed.is_err() {
         *KEY_PIN_CARRY.lock() = was;
         stop_state_changed();
@@ -1888,8 +1910,8 @@ pub fn log_operator_key_pin_durable(
 }
 
 /// Carry a pin a previous boot wrote into this boot's files. Set by `estop::operator_key_pin_install` when the topology's key matches the replayed pin, so this boot's rotations keep it in the newest file ([`KEY_PIN_CARRY`]) even if [`log_operator_key_pin_durable`] is refused.
-pub fn logger_carry_key_pin(fp: &[u8; OPERATOR_KEY_FP_BYTES]) {
-    *KEY_PIN_CARRY.lock() = Some(*fp);
+pub fn logger_carry_key_pin(pin: &OperatorPin) {
+    *KEY_PIN_CARRY.lock() = Some(*pin);
     stop_state_changed();
 }
 
@@ -2307,11 +2329,8 @@ fn write_file_header(serial: u32, buf: &mut [u8; LOG_FILE_HEADER_BYTES + SNAPSHO
         p[8..12].copy_from_slice(&((nonce >> 32) as u32).to_le_bytes());
         put(p);
     }
-    if let Some(fp) = *KEY_PIN_CARRY.lock() {
-        let mut p = [0u8; LOG_PAYLOAD_BYTES];
-        p[0] = SAFETY_OPERATOR_KEY;
-        p[4..].copy_from_slice(&fp);
-        put(p);
+    if let Some(pin) = *KEY_PIN_CARRY.lock() {
+        put(pin.payload());
     }
     buf[..LOG_FILE_HEADER_BYTES].fill(0);
     buf[0..4].copy_from_slice(LOG_FILE_MAGIC);

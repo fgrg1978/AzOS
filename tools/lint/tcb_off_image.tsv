@@ -13,3 +13,5 @@ pcspk	PC speaker PIT/port logic; its user is the ring-3 buzzer driver through po
 virtio-rng	virtio entropy device logic; its user is the ring-3 virtio-rng driver
 hyp-mon	the EL2 monitor: its own binary, embedded in the kernel image as a blob, never linked as a crate
 linux-vdso	the Linux personality ring-3 vDSO code (getrandom): runs in user mode from the vDSO page, no kernel crate links it
+fdt-write	device tree writer; its users are the ring-3 hypervisor service (vmmd) and the UEFI applications
+arch/uefi	what the UEFI applications that start the kernel share: images of their own, ended before the kernel runs

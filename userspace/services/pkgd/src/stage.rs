@@ -27,6 +27,42 @@ pub use azos_pkg::apply::STAGE_MOUNT;
 /// The slot directories of a whole-system update, which stay on the boot volume.
 const BOOT_SETS: [&[u8]; 2] = [b"/fat/PKG/SYS_A", b"/fat/PKG/SYS_B"];
 
+/// The volume a path of the installer's is on: the program holds a directory of each.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tree {
+    /// The boot volume, the row's own directory.
+    Boot,
+    /// The package volume, mounted at [`STAGE_MOUNT`].
+    Package,
+}
+
+/// The volume absolute `path` is on, and its name beneath that volume's directory, which `out` holds ended by the NUL the
+/// kernel scans for (`.` for the directory itself): how many bytes, the NUL among them. `own` is the boot volume's mount.
+/// `None` for a path on neither volume, or a name too long.
+pub fn locate(own: &[u8], path: &[u8], out: &mut [u8; PATH_MAX]) -> Option<(Tree, usize)> {
+    let (tree, mount) = [(Tree::Boot, own), (Tree::Package, STAGE_MOUNT)].into_iter().find(|(_, mount)| under(path, mount))?;
+    let rest = &path[mount.len()..];
+    let name = &rest[rest.iter().take_while(|&&b| b == b'/').count()..];
+    let name = if name.is_empty() { &b"."[..] } else { name };
+    if name.len() >= PATH_MAX {
+        return None;
+    }
+    out[..name.len()].copy_from_slice(name);
+    out[name.len()] = 0;
+    Some((tree, name.len() + 1))
+}
+
+/// The file system type of an azvol volume (`azos_abi::syscall_nr::STATFS_BYTES`).
+const FS_AZVOL: u32 = 4;
+
+/// The package volume's directory among those the row grants, each with the type of the file system it is on: the one
+/// that is on an azvol volume. `None` when none is, or when two are and nothing says which.
+pub fn package_dir<D>(granted: impl IntoIterator<Item = (D, u32)>) -> Option<D> {
+    let mut on = granted.into_iter().filter(|(_, fs)| *fs == FS_AZVOL);
+    let (dir, _) = on.next()?;
+    on.next().is_none().then_some(dir)
+}
+
 /// What `unlink` came to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Unlinked {
@@ -58,6 +94,8 @@ pub trait Files {
 
 /// Memory, OTA and clock calls beside the files.
 pub trait Platform {
+    type Memory: AsMut<[u8]>;
+    fn memory(&mut self, bytes: usize) -> Option<Self::Memory>;
     type Bundle: Source;
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr>;
     fn open_bundle(&mut self, cap: Cap<PkgMem>, len: usize) -> Result<Self::Bundle, VolErr>;
@@ -288,8 +326,13 @@ impl<F: Files + Clone, P: Platform> Store for Stage<F, P> {
 }
 
 impl<F: Files + Clone, P: Platform> Volume for Stage<F, P> {
+    type Memory = P::Memory;
     type Bundle = P::Bundle;
     type Reader = Paths<F>;
+
+    fn memory(&mut self, bytes: usize) -> Option<P::Memory> {
+        self.plat.memory(bytes)
+    }
 
     fn reader(&mut self) -> Paths<F> {
         self.paths.clone()

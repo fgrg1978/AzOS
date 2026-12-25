@@ -767,6 +767,30 @@ fn an_unwind_writes_back_exactly_the_saved_entry() {
     }
 }
 
+/// **An entry the unwind cannot put back keeps the patch's claim.** The unwind tries every entry, last first, and counts the refusals;
+/// a freed claim would let another apply take an entry that still jumps to this patch's body.
+/// Mutants `livepatch-unwind-stops`, `livepatch-stuck-claim-freed`.
+#[test]
+fn stuck_unwind_keeps_its_claim() {
+    let saved = |va| Saved { va, body: POOL.0, bytes: [0x1f, 0x20, 0x03, 0xd5, 0], len: 4 };
+    let rec = [saved(F0), saved(F1), saved(F1 + 0x1000)];
+    let mut tried = Vec::new();
+    let stuck = unwind(&rec, |s| {
+        tried.push(s.va);
+        if s.va == F1 + 0x1000 { Err(Reason::Poke) } else { Ok(()) }
+    });
+    assert_eq!(tried, [F1 + 0x1000, F1, F0], "last first, and a refusal does not stop the others");
+    assert_eq!(stuck, 1);
+    let mut sites = [0u64; MAX_FUNCS];
+    sites[0] = F1 + 0x1000;
+    let claim = Claim { state: SLOT_BUSY, n: 1, sites };
+    let kept = claim.after_unwind(stuck);
+    assert_eq!(kept.state, SLOT_STUCK);
+    assert!(kept.holds_any(&[F1 + 0x1000]), "the entry that still jumps stays claimed");
+    assert_eq!(claim.after_unwind(0).state, SLOT_FREE, "a clean unwind frees the slot");
+    assert!(!Reason::UndoStuck.admitted());
+}
+
 #[test]
 fn every_reason_has_its_own_code_and_name() {
     use std::collections::HashSet;
@@ -774,7 +798,7 @@ fn every_reason_has_its_own_code_and_name() {
         Reason::Applied, Reason::Profile, Reason::Format, Reason::Isa, Reason::NotAdmitted,
         Reason::Signature, Reason::BuildId, Reason::Epoch, Reason::NotNosleep, Reason::NotAllowed, Reason::NoSite,
         Reason::Entry, Reason::Range, Reason::PoolFull, Reason::Poke, Reason::TableFull,
-        Reason::NoAlias, Reason::GraceMissed, Reason::NoFloor,
+        Reason::NoAlias, Reason::GraceMissed, Reason::NoFloor, Reason::UndoStuck,
     ];
     assert_eq!(all.iter().map(|r| r.code()).collect::<HashSet<_>>().len(), all.len());
     assert_eq!(all.iter().map(|r| r.name()).collect::<HashSet<_>>().len(), all.len());

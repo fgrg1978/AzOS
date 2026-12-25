@@ -2,10 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The server's reads through one ring window, against a kernel that ends entries late.
 
+#[path = "../../../../userspace/services/ext4d/src/gather.rs"]
+mod gather;
 #[path = "../../../../userspace/services/ext4d/src/lane.rs"]
 mod lane;
 
-use lane::{completion, Completion, Lane, Port};
+use gather::Gather;
+use lane::{completion, Completion, Naps, Port, Rings};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -59,7 +62,10 @@ impl Kernel {
 struct Fake(Rc<RefCell<Kernel>>);
 
 impl Port for Fake {
-    fn queue(&mut self, sector: u64, len: usize, tag: u64) -> bool {
+    fn window(&self) -> usize {
+        self.0.borrow().window.len()
+    }
+    fn queue(&self, sector: u64, len: usize, tag: u64) -> bool {
         let mut k = self.0.borrow_mut();
         let naps = if k.disk.len() > 1 { k.disk.pop_front().unwrap() } else { k.disk[0] };
         k.submitted.push_back(Entry { sector, len, tag, naps });
@@ -69,7 +75,7 @@ impl Port for Fake {
     fn untaken(&self) -> bool {
         !self.0.borrow().submitted.is_empty()
     }
-    fn enter(&mut self, each: &mut dyn FnMut(u64, i32)) -> bool {
+    fn enter(&self, each: &mut dyn FnMut(u64, i32)) -> bool {
         let done = {
             let mut k = self.0.borrow_mut();
             if k.refused_enters > 0 {
@@ -85,18 +91,24 @@ impl Port for Fake {
         done.into_iter().for_each(|(tag, r)| each(tag, r));
         true
     }
-    fn pop(&mut self) -> Option<(u64, i32)> {
+    fn pop(&self) -> Option<(u64, i32)> {
         self.0.borrow_mut().completions.pop_front()
     }
     /// The worst moment: every entry still parked ends as the window is read.
-    fn copy(&mut self, out: &mut [u8]) {
+    fn copy(&self, skip: usize, out: &mut [u8]) {
         let mut k = self.0.borrow_mut();
         while !k.parked.is_empty() {
             k.end(0);
         }
-        out.copy_from_slice(&k.window[..out.len()]);
+        out.copy_from_slice(&k.window[skip..skip + out.len()]);
     }
-    fn nap(&mut self) {
+}
+
+impl Naps for Fake {
+    fn nap(&mut self, idle: u32) -> bool {
+        if u64::from(idle) >= WAIT {
+            return false;
+        }
         let mut k = self.0.borrow_mut();
         k.naps += 1;
         assert!(k.naps < 10_000, "a read never gives up");
@@ -104,10 +116,13 @@ impl Port for Fake {
             e.naps -= 1;
         }
         k.end_due();
+        true
     }
 }
 
-fn lane_over(disk: &[u32]) -> (Lane<Fake>, Rc<RefCell<Kernel>>) {
+type Lane = Gather<Rings<Fake, Fake>>;
+
+fn lane_over(disk: &[u32]) -> (Lane, Rc<RefCell<Kernel>>) {
     let k = Rc::new(RefCell::new(Kernel {
         window: vec![0; 2048],
         submitted: VecDeque::new(),
@@ -118,14 +133,14 @@ fn lane_over(disk: &[u32]) -> (Lane<Fake>, Rc<RefCell<Kernel>>) {
         naps: 0,
         queued: 0,
     }));
-    (Lane::new(Fake(k.clone())), k)
+    (Gather::new(Rings::new(Fake(k.clone()), Fake(k.clone()))), k)
 }
 
 /// One read: its bytes when it was served, and the naps it took.
-fn read(lane: &mut Lane<Fake>, k: &RefCell<Kernel>, sector: u64) -> (Option<Vec<u8>>, u64) {
+fn read(lane: &mut Lane, k: &RefCell<Kernel>, sector: u64) -> (Option<Vec<u8>>, u64) {
     let before = k.borrow().naps;
     let mut buf = vec![0xEE; LEN];
-    let served = lane.read(sector, &mut buf, WAIT).is_ok();
+    let served = lane.read(sector * LEN as u64, &mut buf).is_ok();
     let naps = k.borrow().naps - before;
     (served.then_some(buf), naps)
 }

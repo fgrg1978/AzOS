@@ -10,7 +10,7 @@ mod tests {
     use azos_linux_abi as lx;
     use azos_linux_abi::errno as le;
     use azos_linux_abi::nr;
-    use azos_abi::cap::{CapHandle, ty, CapType};
+    use azos_abi::cap::{CapHandle, HandleWord, ty, CapType};
     use azos_abi::ushell::{Role, RoleEntry};
     const STARTUP_ROLES: usize = lx::startup::STARTUP_FDS;
     use azos_linux_rt::{ExecFd, Native, NativeIds, NativeMem, PipeReady, Runtime, SpawnImage, Startup};
@@ -25,13 +25,13 @@ mod tests {
         /// The entry of any directory from which the medium fails.
         unreadable_from: Option<u32>,
         /// handle -> (path or pipe id, offset, is_pipe)
-        handles: BTreeMap<u32, (Vec<u8>, usize, Option<usize>)>,
+        handles: BTreeMap<HandleWord, (Vec<u8>, usize, Option<usize>)>,
         pipes: Vec<Vec<u8>>,
         /// What the next `pipe` answers when it is refused (0: it is made).
         pipe_refused: i64,
-        next_handle: u32,
+        next_handle: HandleWord,
         console: Vec<u8>,
-        closed: Vec<u32>,
+        closed: Vec<HandleWord>,
         now: u64,
         /// The offsets the kernel publishes (the vDSO's clock words).
         offsets: azos_abi::time::ClockOffsets,
@@ -54,7 +54,7 @@ mod tests {
         broken_pipes: bool,
         /// The pipe calls, in order: the end and whether the call was not to
         /// wait.
-        nonblock: Vec<(u32, bool)>,
+        nonblock: Vec<(HandleWord, bool)>,
         /// `resume_with_thread_pointer`: what a failed create answers (0: the
         /// resume happens, modelled as a panic, the call not returning), and
         /// each call's (thread pointer, result register of the frame).
@@ -94,7 +94,7 @@ mod tests {
         /// `alert` calls (tid, how, the reason's word).
         alerts: Vec<(u32, u64, u32)>,
         /// The write ends of the model's pipes (a pipe's handles are otherwise alike).
-        write_ends: Vec<u32>,
+        write_ends: Vec<HandleWord>,
         /// The pipes whose other end is gone.
         peer_gone: Vec<usize>,
         /// Bytes that arrive in a pipe the next time the process sleeps.
@@ -166,7 +166,7 @@ mod tests {
             m.handles.insert(h, (p, 0, None));
             h as i64
         }
-        fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64 {
+        fn handle_read(&self, h: HandleWord, buf: &mut [u8]) -> i64 {
             let mut m = self.0.borrow_mut();
             let Some((path, off, pipe)) = m.handles.get(&h).cloned() else { return -100 };
             match pipe {
@@ -185,7 +185,7 @@ mod tests {
                 }
             }
         }
-        fn handle_write(&self, h: u32, buf: &[u8]) -> i64 {
+        fn handle_write(&self, h: HandleWord, buf: &[u8]) -> i64 {
             let mut m = self.0.borrow_mut();
             let Some((path, _, pipe)) = m.handles.get(&h).cloned() else { return -100 };
             if pipe.is_some() && m.broken_pipes {
@@ -197,26 +197,26 @@ mod tests {
             }
             buf.len() as i64
         }
-        fn handle_close(&self, h: u32) -> i64 {
+        fn handle_close(&self, h: HandleWord) -> i64 {
             let mut m = self.0.borrow_mut();
             m.closed.push(h);
             m.handles.remove(&h);
             0
         }
-        fn handle_is_pipe(&self, h: u32) -> bool {
+        fn handle_is_pipe(&self, h: HandleWord) -> bool {
             // The model names a pipe end by the kind of its handle (a pipe is a
             // shared region; the runtime's tokens are not capabilities).
             CapHandle::from_wire((h) as u64).unwrap_or(azos_abi::cap::CAP_NULL).kind() == ty::SHM.raw()
         }
-        fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64 {
+        fn pipe_read(&self, h: HandleWord, buf: &mut [u8], nonblock: bool) -> i64 {
             self.0.borrow_mut().nonblock.push((h, nonblock));
             self.handle_read(h, buf)
         }
-        fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64 {
+        fn pipe_write(&self, h: HandleWord, buf: &[u8], nonblock: bool) -> i64 {
             self.0.borrow_mut().nonblock.push((h, nonblock));
             self.handle_write(h, buf)
         }
-        fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
+        fn pipe(&self, ends: &mut [HandleWord; 2]) -> i64 {
             let mut m = self.0.borrow_mut();
             if m.pipe_refused < 0 {
                 return m.pipe_refused;
@@ -232,7 +232,7 @@ mod tests {
             m.write_ends.push(ends[1]);
             0
         }
-        fn pipe_ready(&self, h: u32) -> Option<PipeReady> {
+        fn pipe_ready(&self, h: HandleWord) -> Option<PipeReady> {
             let m = self.0.borrow();
             let id = (*m.handles.get(&h)?).2?;
             let write_end = m.write_ends.contains(&h);
@@ -348,7 +348,7 @@ mod tests {
             self.0.borrow_mut().exited = Some(code);
             panic!("exit({code})");
         }
-        fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64 {
+        fn handle_seek(&self, h: HandleWord, offset: i64, whence: u32) -> i64 {
             let mut m = self.0.borrow_mut();
             let Some((path, off, pipe)) = m.handles.get(&h).cloned() else { return -100 };
             if pipe.is_some() {
@@ -478,12 +478,8 @@ mod tests {
 
     /// A native handle of kind `kind`, as the kernel packs them (the runtime
     /// reads the kind from the handle's own bits).
-    ///
-    /// The runtime's `Native` trait carries handles as `u32` (a handle is 32 bits wide
-    /// today), so the model converts with a check: a wider handle fails here, it is not cut.
-    fn handle(kind: CapType, slot: u16) -> u32 {
-        let w = CapHandle::pack_checked(kind, 1, (slot) as u32).expect("handle fields fit").to_word();
-        u32::try_from(w).expect("a handle fits the runtime's 32-bit Native word")
+    fn handle(kind: CapType, slot: u16) -> HandleWord {
+        CapHandle::pack_checked(kind, 1, (slot) as u32).expect("handle fields fit").to_word()
     }
 
     /// A process a `SYS_SPAWN_EX` request started: the lent `roles` and `cwd`
@@ -529,9 +525,9 @@ mod tests {
         // file handle (aliased), 3.. closed.
         let (pipe_h, file_h) = (handle(ty::SHM, 5), handle(ty::FILE, 6));
         let mut roles = [RoleEntry::default(); STARTUP_ROLES];
-        roles[0] = RoleEntry::new(Role::In, u64::from(pipe_h));
-        roles[1] = RoleEntry::new(Role::Out, u64::from(file_h));
-        roles[2] = RoleEntry::new(Role::Log, u64::from(file_h));
+        roles[0] = RoleEntry::new(Role::In, pipe_h as u64);
+        roles[1] = RoleEntry::new(Role::Out, file_h as u64);
+        roles[2] = RoleEntry::new(Role::Log, file_h as u64);
         let r = rt_spawned(&roles, b"/fat");
         // The handles the kernel moved into the process: open in the model.
         r.native().0.borrow_mut().pipes.push(b"from the pipe".to_vec());

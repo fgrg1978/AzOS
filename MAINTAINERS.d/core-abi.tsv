@@ -7,7 +7,7 @@ tests/host/{abi,idl,rings,bytepipe,config,names}-tests/**	core-abi
 Documentation/{abi,idl}.md	core-abi
 tests/fuzz/config-fuzz/**	core-abi
 tools/build/{syscall_defs,export_kernel_consts,gen_abi_tables}.py	core-abi
-tools/lint/abi_snapshot.*	core-abi
+tools/lint/abi_{snapshot,thaws}.*	core-abi
 tools/lint/abi_{numbers,stride}_lint.py	core-abi
 tools/lint/service_*	core-abi
 tests/host/audit-tests/**	core-abi

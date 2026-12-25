@@ -85,9 +85,9 @@ impl Platform for SysPlatform {
         if let Some((cap, bytes)) = *self.logs.get(slot)? {
             return Some(LogObject { cap, bytes, fresh: None });
         }
-        let pages = verdict::region_bytes().div_ceil(sys::PAGE_SIZE);
+        let pages = verdict::region_bytes().div_ceil(sys::page_size());
         let (cap, va) = sys::mem::create_mapped(pages as u64, sys::SHM_RW).ok()?;
-        let (cap, bytes) = (cap.into_raw(), (pages * sys::PAGE_SIZE) as u32);
+        let (cap, bytes) = (cap.into_raw(), (pages * sys::page_size()) as u32);
         self.logs[slot] = Some((cap, bytes));
         // Ours alone so far: nothing else holds the capability. Writable, page-aligned, mapped until `drop_log`.
         Some(LogObject { cap, bytes, fresh: Some(va.as_ptr()) })
@@ -185,10 +185,10 @@ impl SysPlatform {
     /// A new zeroed arena in a volatile memory object, mapped. `None` if the row has no frames for it, or the map fails.
     /// Created held. `blobs_resume` and `blobs_park` mark it droppable after the first call.
     pub fn make_blobs(&mut self) -> Option<&'static mut [u8]> {
-        let pages = BLOB_BYTES.div_ceil(sys::PAGE_SIZE);
+        let pages = BLOB_BYTES.div_ceil(sys::page_size());
         let (cap, va) = sys::mem::create_mapped(pages as u64, sys::SHM_RW | SHM_ATTR_VOLATILE << SHM_CREATE_ATTR_SHIFT).ok()?;
         self.blobs = BlobMem { cap: Some(cap.into_raw()), droppable: false };
-        // SAFETY: `BLOB_BYTES <= pages * PAGE_SIZE` bytes at `va` are mapped writable and are ours alone: nothing else holds the capability.
+        // SAFETY: `BLOB_BYTES` bytes, no more than the object's pages hold, at `va` are mapped writable and are ours alone: nothing else holds the capability.
         // The mapping goes only when `drop_blobs` releases the object, which `Service::resume_blobs` follows with `Arena::reset` before any read of the arena, and a volatile object that reclaim took is unmapped by the kernel the same way: `blobs_resume` finds it out (`true`) before the next call reads the slice.
         Some(unsafe { core::slice::from_raw_parts_mut(va.as_ptr(), BLOB_BYTES) })
     }

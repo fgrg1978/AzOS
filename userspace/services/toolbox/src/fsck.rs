@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `fsck [-s] [VOLUME...]` checks a mounted volume by hand. It never repairs.
 //!
-//! A volume is a number (`azos_devif::volume`): 0 is the boot volume, `p` is
-//! the `[volume.NAME]` row on partition `p`. With no number, every volume the
+//! A volume is a number (`azos_devif::volume`): 0 is the boot volume, `n` is
+//! the topology's `n`-th `[volume.NAME]` row. With no number, every volume the
 //! row grants (`volume.<n>`). The kernel walks it (`Volume::check`): FAT32
 //! chains from the root and every directory, the FAT copies, lost clusters;
 //! azvol's trees, free-space map, inode list and directories. `-s` also

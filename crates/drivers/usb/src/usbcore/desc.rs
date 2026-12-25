@@ -10,6 +10,8 @@ pub const DT_ENDPOINT: u8 = 5;
 pub const DT_BOS: u8 = 15;
 pub const DT_DEVICE_CAPABILITY: u8 = 16;
 pub const DT_SS_ENDPOINT_COMPANION: u8 = 48;
+/// Pipe Usage (UAS 4.5.3), after an endpoint of a USB Attached SCSI setting. The number means other things to other classes.
+pub const DT_PIPE_USAGE: u8 = 0x24;
 pub const DT_HUB: u8 = 0x29;
 pub const DT_SS_HUB: u8 = 0x2a;
 
@@ -18,6 +20,9 @@ pub const CAP_SUPERSPEED: u8 = 3;
 pub const CAP_SUPERSPEED_PLUS: u8 = 10;
 
 pub const CLASS_HUB: u8 = 9;
+pub const CLASS_MASS_STORAGE: u8 = 8;
+/// Class, subclass and protocol of a USB Attached SCSI setting.
+const UAS: [u8; 3] = [CLASS_MASS_STORAGE, 6, 0x62];
 
 /// Interfaces kept per configuration. More than this is truncated ([`ConfigDesc::dropped`]).
 pub const MAX_IFACES: usize = 8;
@@ -200,6 +205,8 @@ pub struct EndpointDesc {
     pub ss_attrs: u8,
     pub bytes_per_interval: u16,
     pub has_companion: bool,
+    /// What a USB Attached SCSI pipe is for: 1 commands, 2 status, 3 data in, 4 data out. 0: not one.
+    pub usage: u8,
 }
 
 pub const XFER_CONTROL: u8 = 0;
@@ -216,6 +223,10 @@ impl EndpointDesc {
     }
     pub fn transfer_type(&self) -> u8 {
         self.attrs & 3
+    }
+    /// Streams the device has on a SuperSpeed bulk endpoint are `2^n` of these. 0: none.
+    pub fn stream_exponent(&self) -> u8 {
+        if self.has_companion && self.transfer_type() == XFER_BULK { (self.ss_attrs & 0x1f).min(16) } else { 0 }
     }
 }
 
@@ -340,6 +351,7 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
     // Alternate whose endpoints go in the side table.
     let mut alt_cur: Option<(u8, u8)> = None;
     let mut last_alt_ep: Option<usize> = None;
+    let mut uas = false;
     while off < total {
         let len = b[off] as usize;
         if len < 2 || off + len > total {
@@ -351,6 +363,7 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
                 last_ep = None;
                 last_alt_ep = None;
                 let (num, alt) = (d[2], d[3]);
+                uas = d[5..8] == UAS;
                 alt_cur = if alt != 0 && c.interfaces().iter().any(|i| i.number == num) { Some((num, alt)) } else { None };
                 if alt != 0 {
                     // Alternate of an interface already kept. If setting 0 has no endpoints, the first alternate that has some is stored there.
@@ -427,6 +440,14 @@ pub fn parse_config_lenient(b: &[u8]) -> (Option<ConfigDesc>, Option<DescError>)
                     e.ss_attrs = d[3];
                     e.bytes_per_interval = u16::from_le_bytes([d[4], d[5]]);
                     e.has_companion = true;
+                }
+            }
+            DT_PIPE_USAGE if len >= 4 && uas => {
+                if let Some(n) = last_alt_ep {
+                    c.alt_endpoints[n].ep.usage = d[2];
+                }
+                if let Some((i, n)) = last_ep {
+                    c.interfaces[i].endpoints[n].usage = d[2];
                 }
             }
             _ => {}

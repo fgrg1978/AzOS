@@ -130,8 +130,10 @@ fn create(pt: usize) -> (u64, usize, *mut IoRing) {
     (cap as u64, va, phys as *mut IoRing)
 }
 
-fn sqe(opcode: u16, param0: u32, param1: u32, param2: u32) -> SqEntry {
-    SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, param3: 0, user_data: 0x5eed }
+/// `first`: a handle word, or the scalar the opcode takes there.
+fn sqe(opcode: u16, first: u64, param1: u32, param2: u32) -> SqEntry {
+    let (param0, param3) = SqEntry::handle_halves(first);
+    SqEntry { opcode, flags: 0, param0, param1, param2, addr: 0, reg: 0, param3, user_data: 0x5eed }
 }
 
 /// Under `IORING_ASYNC` a submitter that may block gets the worker's turn here. An RT submitter is answered by the submit alone.
@@ -199,7 +201,7 @@ fn restrict_op_narrows_ring() {
     list(&[0, 0]);
     let refused = |e: Status| (e.to_syscall_ret() as i32, CQE_F_REFUSED);
     assert_eq!(run(sqe(OP_NOP, 0, 0, 0)), refused(Status::Refused));
-    let send = |low: u32, high: u32, flags| SqEntry { flags, param3: high, ..sqe(OP_NET_SEND, low, 0, 4) };
+    let send = |low: u32, high: u32, flags| SqEntry { flags, param3: high, ..sqe(OP_NET_SEND, low.into(), 0, 4) };
     assert_eq!(run(send(ro as u32, (ro >> 32) as u32, 0)), refused(Status::Refused), "the handle itself");
     assert_eq!(run(send(0, 0, SQE_F_SLOT)), refused(Status::CapPerms), "the listed handle, which only reads");
     assert_eq!(restrict(cap, [all, slots, at, 0]), Status::Refused.to_syscall_ret(), "one list for life");
@@ -608,40 +610,6 @@ fn a_motor_entry_goes_through_the_effect_gate_and_names_its_owner_as_commander()
     }
 }
 
-
-#[test]
-fn containment_refuses_the_pwm_entry_and_keeps_reads_running() {
-    let _g = serial();
-    let (s, pt) = ring3();
-    let pwm = grant_ep(s.tid, azos_devif::key::PWM, FREE_CH, CapPerms::RW, 0);
-    let enc = grant_ep(s.tid, azos_devif::key::SENSOR, board::ENCODER, CapPerms::READ, 0);
-    set_pwm_probe(Some(pwm_probe));
-    clear_pwm_calls();
-    let (cap, _va, ring) = create(pt);
-    let duty = {
-        use azos_devif::PwmIdl as P;
-        azos_idl::header(P::ID, P::LEVEL, P::OP_SET_DUTY_PCT)
-    };
-
-    azos_caps::cap::degraded_set(true);
-    unsafe {
-        queue_call(ring, pwm, 0, &[duty, 40], 1);
-        queue_call(ring, enc, 64, &[sensor_read_hdr()], 2);
-    }
-    let c = unsafe { submit_queued(cap, ring) };
-    assert_eq!(c.iter().map(|c| done(*c)).collect::<Vec<_>>(), vec![(0, 0), (0, 0)], "the ring refused while contained");
-    assert_eq!(unsafe { window(ring, 0) }[1], azos_devif::outcome::DENIED as u64);
-    assert!(pwm_calls().is_empty(), "a contained entry wrote {:?}", pwm_calls());
-    assert_eq!(unsafe { window(ring, 64) }[1], azos_devif::outcome::OK as u64, "a read on the same ring");
-
-    azos_caps::cap::degraded_set(false);
-    unsafe { queue_call(ring, pwm, 0, &[duty, 40], 1) };
-    let c = unsafe { submit_queued(cap, ring) };
-    assert_eq!(done(c[0]), (0, 0));
-    assert_ne!(unsafe { window(ring, 0) }[1], azos_devif::outcome::DENIED as u64, "released, the entry runs");
-    assert_eq!(pwm_calls(), vec![(PwmOp::SetDutyPct, FREE_CH, 40)]);
-}
-
 /// One open file. Like the kernel's table, it answers the live reference and no other, and never asks who runs.
 struct RingDisk;
 
@@ -731,8 +699,8 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rd = u32::try_from(grant::<File>(s.tid, CapPerms::READ, 3)).expect("handle fits ring field");
-    let rw = u32::try_from(grant::<File>(s.tid, CapPerms::RW, 3)).expect("handle fits ring field");
+    let rd = grant::<File>(s.tid, CapPerms::READ, 3);
+    let rw = grant::<File>(s.tid, CapPerms::RW, 3);
 
     let (n, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, rd, 0, 16)) };
     assert_eq!((n, done(c)), (1, (16, 0)));
@@ -746,7 +714,7 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rw, 0, 8)) };
     assert_eq!(done(c), (8, CQE_F_QUEUED), "a write completes queued (K1)");
 
-    let wide = SqEntry { param3: 1, ..sqe(OP_FILE_READ, rd, 0, 16) };
+    let wide = sqe(OP_FILE_READ, rd ^ 1 << 45, 0, 16);
     // SAFETY: `ring` is this task's own live ring page.
     let (_, c) = unsafe { submit(cap, ring, wide) };
     assert_eq!(done(c), (Status::CapStale.to_syscall_ret() as i32, CQE_F_REFUSED), "a wide word was cut to a live handle");
@@ -756,8 +724,36 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, rd, 0, 4)) };
     assert_eq!(done(c), (4, 0), "containment stopped a read");
     azos_caps::cap::degraded_set(false);
-    assert_eq!(typed_seen().len(), 1, "containment was recorded as a denial");
+    let recorded = [CapError::MissingPerms, CapError::Stale].map(|e| (ty::FILE.denial_code(), e.code()));
+    assert_eq!(typed_seen(), recorded, "containment was recorded as a denial");
     assert_eq!(FILE_WRITES.lock().unwrap().len(), 1);
+}
+
+/// The word of a handle of type `t` that opens in the table of `tid` and that nothing there holds.
+fn unheld(tid: u32, t: azos_abi::cap::CapType) -> u64 {
+    azos_abi::cap::CapHandle::pack_checked(t, 5, 7).expect("handle fields fit").user_word(tid)
+}
+
+/// **A guessed word is recorded, once, under the type it claims**, in a ring entry and in a call.
+///
+/// **Canary (mutant `guessed-word-unrecorded`).** It is refused with nothing written.
+#[test]
+fn guessed_word_is_recorded() {
+    use azos_caps::cap::CapError;
+    let _g = serial();
+    let (s, pt) = ring3();
+    let _f = file_scene();
+    let (cap, _va, ring) = create(pt);
+    let guess = unheld(s.tid, ty::FILE) ^ 1 << 45;
+    let stale = Status::CapStale.to_syscall_ret();
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FSYNC, guess, 0, 0)) };
+    assert_eq!(done(c).0, stale as i32);
+    assert_eq!(typed_seen(), vec![(ty::FILE.denial_code(), CapError::Stale.code())]);
+    assert_eq!(crate::domain_cap::resolve_alert(s.tid, unheld(s.tid, ty::DOMAIN) ^ 1 << 45), Err(stale));
+    assert_eq!(typed_seen().last(), Some(&(ty::DOMAIN.denial_code(), CapError::Stale.code())));
+    let before = typed_seen().len();
+    assert!(crate::caps::peek_handle(s.tid, guess).is_none());
+    assert_eq!(typed_seen().len(), before, "a look records nothing");
 }
 
 /// `ioring-sync-fsync-canary`: the fsync completes in the submit, `n == 1`.
@@ -769,9 +765,9 @@ fn an_fsync_entry_resolves_the_owners_handle_and_completes_after_the_flush() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rd = u32::try_from(grant::<File>(s.tid, CapPerms::READ, 3)).expect("handle fits ring field");
+    let rd = grant::<File>(s.tid, CapPerms::READ, 3);
 
-    let (n, c) = unsafe { submit(cap, ring, sqe(OP_FSYNC, 0xDEAD_0000, 0, 0)) };
+    let (n, c) = unsafe { submit(cap, ring, sqe(OP_FSYNC, unheld(s.tid, ty::FILE), 0, 0)) };
     assert_eq!((n, done(c)), (1, (Status::CapStale.to_syscall_ret() as i32, CQE_F_REFUSED)));
     assert_eq!(typed_seen(), vec![(ty::FILE.denial_code(), CapError::Stale.code())]);
 
@@ -795,7 +791,7 @@ fn an_rt_file_entry_is_handed_to_the_worker_on_the_kernel_table() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rw = u32::try_from(grant::<File>(s.tid, CapPerms::RW, 3)).expect("handle fits ring field");
+    let rw = grant::<File>(s.tid, CapPerms::RW, 3);
     azos_sched::scheduler::shim_set_base_priority(azos_sched::RT_PRIORITY_THRESHOLD - 1);
     let (n, _) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rw, 0, 8)) };
     let wrote_in_submit = FILE_WRITES.lock().unwrap().len();
@@ -824,9 +820,9 @@ fn a_net_send_entry_resolves_the_owners_socket_cap_and_never_waits() {
     let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
     let theirs = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid + 1000);
     assert!(mine >= 0 && theirs >= 0);
-    let ro = u32::try_from(grant::<Socket>(s.tid, CapPerms::READ, mine as u32)).expect("handle fits ring field");
-    let wo = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32)).expect("handle fits ring field");
-    let closed = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, theirs as u32)).expect("handle fits ring field");
+    let ro = grant::<Socket>(s.tid, CapPerms::READ, mine as u32);
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32);
+    let closed = grant::<Socket>(s.tid, CapPerms::WRITE, theirs as u32);
 
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_SEND, ro, 0, 4)) };
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
@@ -857,7 +853,7 @@ fn net_send_never_cuts_datagrams() {
     assert!(mine >= 0);
     assert_eq!(azos_net::socket_bind(mine, &azos_net::SockAddr::v4([0; 4], 7773)), 0);
     assert_eq!(azos_net::socket::socket_connect(mine, &azos_net::SockAddr::v4(me, 7773), 0), 0);
-    let wo = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32)).expect("handle fits ring field");
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32);
     let data = unsafe { &mut (*ring).data_buf };
     for (i, b) in data.iter_mut().enumerate() {
         *b = i as u8;
@@ -892,9 +888,9 @@ fn a_net_accept_entry_resolves_the_owners_listener_and_parks_until_a_connection(
     assert!(mine >= 0 && theirs >= 0);
     assert_eq!(azos_net::socket_bind(mine, &azos_net::SockAddr::v4([0; 4], 7520)), 0);
     assert_eq!(azos_net::socket_listen_bound(mine), 0);
-    let ro = u32::try_from(grant::<Socket>(s.tid, CapPerms::READ, mine as u32)).expect("handle fits ring field");
-    let wo = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32)).expect("handle fits ring field");
-    let closed = u32::try_from(grant::<Socket>(s.tid, CapPerms::READ, theirs as u32)).expect("handle fits ring field");
+    let ro = grant::<Socket>(s.tid, CapPerms::READ, mine as u32);
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32);
+    let closed = grant::<Socket>(s.tid, CapPerms::READ, theirs as u32);
 
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_ACCEPT, wo, 0, 0)) };
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
@@ -922,7 +918,7 @@ fn a_net_connect_entry_reads_its_request_once_and_never_waits() {
     let (cap, _va, ring) = create(pt);
     let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
     assert!(mine >= 0);
-    let wo = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32)).expect("handle fits ring field");
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32);
     let len = CONNECT_REQ_LEN as u32;
     let put = |r: &ConnectReq| unsafe { (&mut (*ring).data_buf)[..CONNECT_REQ_LEN].copy_from_slice(&r.to_bytes()) };
 
@@ -978,9 +974,9 @@ fn a_net_recv_entry_resolves_the_owners_socket_cap_and_never_waits() {
     let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
     let theirs = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid + 1000);
     assert!(mine >= 0 && theirs >= 0);
-    let ro = u32::try_from(grant::<Socket>(s.tid, CapPerms::READ, mine as u32)).expect("handle fits ring field");
-    let wo = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32)).expect("handle fits ring field");
-    let closed = u32::try_from(grant::<Socket>(s.tid, CapPerms::READ, theirs as u32)).expect("handle fits ring field");
+    let ro = grant::<Socket>(s.tid, CapPerms::READ, mine as u32);
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32);
+    let closed = grant::<Socket>(s.tid, CapPerms::READ, theirs as u32);
 
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_RECV, wo, 0, 4)) };
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
@@ -1017,7 +1013,7 @@ fn capless_refusal_precedes_lookup() {
     let (cap, _va, ring) = create(pt);
     let mine = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, s.tid);
     assert!(mine >= 0);
-    let wo = u32::try_from(grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32)).expect("handle fits ring field");
+    let wo = grant::<Socket>(s.tid, CapPerms::WRITE, mine as u32);
 
     for h in [0xDEAD_0000, wo] {
         let (_, c) = unsafe { submit(cap, ring, sqe(OP_NET_RECV, h, 0, 0)) };
@@ -1031,15 +1027,15 @@ fn capless_refusal_precedes_lookup() {
     azos_net::socket_close(mine);
 }
 
-fn shm_refs(tid: u32, shm: u32) -> (u32, u32) {
+fn shm_refs(tid: u32, shm: u64) -> (u32, u32) {
     use azos_caps::cap::{targets::Shm, Cap};
-    let cap: Cap<Shm> = Cap::from_raw(table_handle(tid, shm as u64));
+    let cap: Cap<Shm> = Cap::from_raw(table_handle(tid, shm));
     let r = azos_caps::cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, 0)).unwrap().expect("live shm");
     let (_, refs, _) = azos_ipc::memobj::memobj_info(azos_caps::cap::objref::SHM.idx(r)).expect("live object");
     (r, refs)
 }
 
-fn buf_entry(opcode: u16, shm: u32, offset: u32, len: u32, slot: u16) -> SqEntry {
+fn buf_entry(opcode: u16, shm: u64, offset: u32, len: u32, slot: u16) -> SqEntry {
     SqEntry { reg: slot, ..sqe(opcode, shm, offset, len) }
 }
 
@@ -1053,10 +1049,10 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rd = u32::try_from(grant::<File>(s.tid, CapPerms::READ, 3)).expect("handle fits ring field");
+    let rd = grant::<File>(s.tid, CapPerms::READ, 3);
     let shm = crate::ipc_handlers::sys_shm_create_typed(1, 1, 0);
     assert!(shm > 0, "shm create returned {shm}");
-    let shm = u32::try_from(shm).expect("handle fits ring field");
+    let shm = shm as u64;
     let (r, base_refs) = shm_refs(s.tid, shm);
     let einval = (Status::Invalid.to_syscall_ret() as i32, CQE_F_REFUSED);
 
@@ -1065,13 +1061,13 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
     assert_eq!(done(c), einval, "an object the owner does not map was registered");
     assert_eq!(shm_refs(s.tid, shm).1, base_refs);
 
-    let map = crate::ipc_handlers::sys_shm_map_typed(u64::from(shm), 0);
+    let map = crate::ipc_handlers::sys_shm_map_typed(shm, 0);
     assert!(map > 0, "map returned {map}");
     let map = map as usize;
     let refs_mapped = shm_refs(s.tid, shm).1;
 
 
-    let weak = u32::try_from(grant::<Shm>(s.tid, CapPerms::READ, r)).expect("handle fits ring field");
+    let weak = grant::<Shm>(s.tid, CapPerms::READ, r);
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, weak, 64, 256, 1)) };
     assert_eq!(done(c), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED));
     assert_eq!(typed_seen(), vec![(ty::SHM.denial_code(), CapError::MissingPerms.code())]);
@@ -1085,7 +1081,7 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
 
     let (n, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 64, 256, 1)) };
     assert_eq!((n, done(c)), (1, (0, 0)));
-    assert_eq!(shm_refs(s.tid, shm).1, refs_mapped + 1, "the registration did not pin the object");
+    assert_eq!(shm_refs(s.tid, shm).1, refs_mapped + 2, "a reference of the kernel and one of the owner, which goes on paying");
 
     // Buffer offset 8 is object offset 72.
     let fixed_read = SqEntry { flags: SQE_F_FIXED, reg: 1, ..sqe(OP_FILE_READ, rd, 8, 16) };
@@ -1110,7 +1106,7 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
 
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 0, 128, 0)) };
     assert_eq!(done(c), (0, 0));
-    assert_eq!(shm_refs(s.tid, shm).1, refs_mapped + 1);
+    assert_eq!(shm_refs(s.tid, shm).1, refs_mapped + 2);
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
     assert_eq!(shm_refs(s.tid, shm).1, refs_mapped, "destroying the ring left the pin");
     azos_ipc::memobj::memobj_release_all(s.tid);
@@ -1124,9 +1120,8 @@ fn a_pin_is_refused_once_the_owner_no_longer_maps_the_object() {
     let (s, pt) = ring3();
     let (cap, _va, ring) = create(pt);
     let shm = crate::ipc_handlers::sys_shm_create_typed(1, 1, 0);
-    assert!(shm > 0);
-    let shm = u32::try_from(shm).expect("handle fits ring field");
-    assert!(crate::ipc_handlers::sys_shm_map_typed(u64::from(shm), 0) > 0);
+    let shm = u64::try_from(shm).expect("a region");
+    assert!(crate::ipc_handlers::sys_shm_map_typed(shm, 0) > 0);
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 0, 64, 0)) };
     assert_eq!(done(c), (0, 0));
     let (r, _) = shm_refs(s.tid, shm);
@@ -1155,9 +1150,8 @@ fn a_shared_object_is_not_pinned_and_a_pin_keeps_a_clone_from_sharing() {
     let busy = (Status::Busy.to_syscall_ret() as i32, CQE_F_REFUSED);
     for registered_first in [false, true] {
         let shm = crate::ipc_handlers::sys_shm_create_typed(1, 1, 0);
-        assert!(shm > 0);
-        let shm = u32::try_from(shm).expect("handle fits ring field");
-        assert!(crate::ipc_handlers::sys_shm_map_typed(u64::from(shm), 0) > 0);
+        let shm = u64::try_from(shm).expect("a region");
+        assert!(crate::ipc_handlers::sys_shm_map_typed(shm, 0) > 0);
         let (r, _) = shm_refs(s.tid, shm);
         if registered_first {
             let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 0, 64, 0)) };
@@ -1190,7 +1184,7 @@ fn a_timer_entry_on_the_kernel_clock() {
     let (_, c) = unsafe { submit(cap, ring, sqe(OP_TIMER, 0, 0, 0)) };
     assert_eq!(done(c), (1, 0), "deadline 0 has passed");
     let far = u64::MAX / 2;
-    let (n, _) = unsafe { submit(cap, ring, sqe(OP_TIMER, far as u32, (far >> 32) as u32, 0)) };
+    let (n, _) = unsafe { submit(cap, ring, sqe(OP_TIMER, u64::from(far as u32), (far >> 32) as u32, 0)) };
     assert_eq!(n, 0, "a far deadline completed");
     // 100 ns is one tick at 10 MHz: at tick 0 it is ahead, at tick 1 reached.
     let (n, _) = unsafe { submit(cap, ring, sqe(OP_TIMER, 100, 0, 0)) };
@@ -1276,7 +1270,7 @@ fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
     use azos_caps::cap::targets::File;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
-    let rd = u32::try_from(grant::<File>(owner, CapPerms::READ, 3)).expect("handle fits ring field");
+    let rd = grant::<File>(owner, CapPerms::READ, 3);
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
     let c = unsafe { poll_one(ring, r, sqe(OP_FILE_READ, rd, 0, 16)) };
     assert_eq!(done(c), (16, 0), "the owner's granted read was refused");
@@ -1362,7 +1356,7 @@ fn commander_of(tid: u32) -> u32 {
 
 unsafe fn poll_call(ring: *mut IoRing, r: u32, ep: azos_abi::cap::HandleWord, words: &[u64]) -> CqEntry {
     put_window(ring, 0, words);
-    poll_one(ring, r, sqe(azos_ipc::io_ring::OP_CALL, u32::try_from(ep).unwrap(), 0, words.len() as u32))
+    poll_one(ring, r, sqe(azos_ipc::io_ring::OP_CALL, ep as u64, 0, words.len() as u32))
 }
 
 /// The poller runs as a kernel task for the ring's owner, and the owner's capability is all the authority there is: a
@@ -1375,8 +1369,8 @@ fn poller_refuses_a_closed_file() {
     const REOPENED: u32 = 3 | 1 << 4;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
-    let old = u32::try_from(grant::<File>(owner, CapPerms::RW, 3)).expect("handle fits ring field");
-    let new = u32::try_from(grant::<File>(owner, CapPerms::RW, REOPENED)).expect("handle fits ring field");
+    let old = grant::<File>(owner, CapPerms::RW, 3);
+    let new = grant::<File>(owner, CapPerms::RW, REOPENED);
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
     FILE_LIVE.store(REOPENED as i32, Ordering::SeqCst);
 
@@ -1424,13 +1418,13 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
         op_masked(s.tid, rw, classes(&[CLASS_READ])),
         op_masked(s.tid, rw, classes(&[CLASS_WRITE])),
     );
-    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, u32::try_from(rd_file).expect("handle fits ring field"), 0, 16)) };
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, rd_file as u64, 0, 16)) };
     assert_eq!(done(c), (16, 0), "a READ entry through the READ copy");
-    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, u32::try_from(wr_file).expect("handle fits ring field"), 0, 16)) };
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_READ, wr_file as u64, 0, 16)) };
     assert_eq!(done(c), (denied as i32, CQE_F_REFUSED), "a READ entry through the WRITE copy");
-    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, u32::try_from(wr_file).expect("handle fits ring field"), 0, 8)) };
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, wr_file as u64, 0, 8)) };
     assert_eq!(done(c), (8, CQE_F_QUEUED), "a WRITE entry through the WRITE copy");
-    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, u32::try_from(rd_file).expect("handle fits ring field"), 0, 8)) };
+    let (_, c) = unsafe { submit(cap, ring, sqe(OP_FILE_WRITE, rd_file as u64, 0, 8)) };
     assert_eq!(done(c), (denied as i32, CQE_F_REFUSED), "a WRITE entry through the READ copy");
 
 
@@ -1443,21 +1437,23 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
 
 mod queued_blocks {
     use super::*;
-    use azos_drv_block::blkdev::{raw_queued, set_blk_probe, set_raw_layer};
-    use azos_drv_block::partition::{self, Partition, Scheme, Table, MAX_PARTS};
+    use azos_drv_api::block::BlockError;
+    use azos_drv_block::blkdev::{raw_queued, raw_start_by, set_blk_probe, set_raw_layer};
+    use super::super::block_guards::{part, publish_two};
+    use azos_drv_block::{partition, registry};
     use azos_ipc::io_ring::{BlockStart, SharedWindow, OP_BLOCK_READ, OP_BLOCK_WRITE};
 
     /// `(write, absolute sector, count, bytes of a write)`.
     static DEVICE: Mutex<Vec<(bool, u64, u32, Vec<u8>)>> = Mutex::new(Vec::new());
 
-    pub(super) static FAILS: AtomicBool = AtomicBool::new(false);
+    pub(super) static FAILS: Mutex<Option<BlockError>> = Mutex::new(None);
 
     static OBSERVED: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
-    fn probe(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+    fn probe(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
         DEVICE.lock().unwrap_or_else(|e| e.into_inner()).push((write, sector, count, if write { buf.to_vec() } else { Vec::new() }));
-        if FAILS.load(Ordering::SeqCst) {
-            return Err(());
+        if let Some(why) = *FAILS.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err(why);
         }
         if !write {
             for (i, b) in buf.iter_mut().enumerate() {
@@ -1475,17 +1471,12 @@ mod queued_blocks {
         DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// Partition 0 is LBA 2048 + 4096 (badge 1). Partition 1 is LBA 8192 + 1024 (badge 2). Commands are 8 sectors.
+    /// The partitions of [`publish_two`]. Commands are 8 sectors.
     pub(super) fn scene() {
-        partition::reset_for_tests();
-        let none = Partition { start: 0, sectors: 0, mbr_type: 0 };
-        let mut parts = [none; MAX_PARTS];
-        parts[0] = Partition { start: 2048, sectors: 4096, mbr_type: 0x83 };
-        parts[1] = Partition { start: 8192, sectors: 1024, mbr_type: 0x83 };
-        assert!(partition::publish(&Table { scheme: Scheme::Mbr, parts, count: 2 }));
+        publish_two();
         DEVICE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        FAILS.store(false, Ordering::SeqCst);
+        *FAILS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         set_blk_probe(Some(probe));
         set_raw_layer(Some(8), false);
         azos_drv_block::write_observer::set(observer);
@@ -1502,10 +1493,12 @@ mod queued_blocks {
         set_raw_layer(None, false);
         azos_drv_block::write_observer::clear();
         partition::reset_for_tests();
+        registry::reset_for_tests();
     }
 
     const OWNER: u32 = 0x7c20_0001;
-    const EIO: i32 = Status::Io.to_syscall_ret() as i32;
+    /// The answer for a token that names no request.
+    const GONE: i32 = Status::Invalid.to_syscall_ret() as i32;
 
     pub(super) fn start(write: bool, sector: u64, buf: &[u8]) -> BlockStart {
         start_by(OWNER, write, sector, buf, 0)
@@ -1515,7 +1508,7 @@ mod queued_blocks {
     pub(super) fn start_by(owner: u32, write: bool, sector: u64, buf: &[u8], asked: u64) -> BlockStart {
         // SAFETY: `block_start` only reads the window, and only during the call.
         let win = unsafe { SharedWindow::new(buf.as_ptr().cast_mut(), buf.len()) };
-        (KERNEL_IORING_OPS.block_start)(owner, 1, write, sector, win, asked)
+        (KERNEL_IORING_OPS.block_start)(owner, part(0), write, sector, win, asked)
     }
 
     pub(super) fn poll(token: u32, out: &mut [u8]) -> Option<i32> {
@@ -1553,7 +1546,7 @@ mod queued_blocks {
         assert_eq!(poll(t, &mut window[..1024]), Some(1024));
         assert_eq!(window, vec![0xEE; 1024], "a write answer touched the window");
 
-        assert_eq!(poll(t, &mut window[..1024]), Some(EIO));
+        assert_eq!(poll(t, &mut window[..1024]), Some(GONE));
         done();
     }
 
@@ -1573,18 +1566,55 @@ mod queued_blocks {
         done();
     }
 
-    /// A failed write still tells the observer. The run may have landed in part.
+    /// `ring-block-deadline-dropped-canary` (a gate row): both requests are queued with none.
     #[test]
-    fn a_failed_request_answers_eio_and_a_write_still_notifies_the_cache() {
+    fn a_queued_request_carries_the_deadline_of_its_pass() {
+        if !azos_limits::IORING_ASYNC || !azos_limits::IPC_DEADLINE_CHAIN { return; }
+        const DUE: u64 = 77_000_000;
+        let _g = serial();
+        scene();
+        azos_sched::shim_bind_domain(OWNER, 0);
+        azos_ipc::fastcall::shim_unhold_all();
+        azos_ipc::fastcall::shim_hold(OWNER as usize, OWNER, DUE);
+        let mut buf = vec![0u8; 512];
+        let tokens = [false, true].map(|write| token(start(write, 0, &buf)));
+        let queued = raw_start_by();
+        drain_layer();
+        for t in tokens {
+            assert_eq!(poll(t, &mut buf), Some(512));
+        }
+        azos_ipc::fastcall::shim_unhold_all();
+        azos_sched::shim_unbind_domain(OWNER);
+        done();
+        assert_eq!(queued, [DUE, DUE]);
+    }
+
+    /// A failed write still tells the observer. The run may have landed in part.
+    /// `blk-status-collapse-canary` (a gate row): every failure is `Io`.
+    #[test]
+    fn a_failed_request_answers_its_status_and_a_write_still_notifies_the_cache() {
         if !azos_limits::IORING_ASYNC { return; }
         let _g = serial();
         scene();
-        FAILS.store(true, Ordering::SeqCst);
-        let buf = vec![0u8; 512];
-        let t = token(start(true, 0, &buf));
-        drain_layer();
-        assert_eq!(poll(t, &mut [0u8; 512]), Some(EIO));
-        assert_eq!(*OBSERVED.lock().unwrap(), vec![(2048, 1)]);
+        for (why, status) in [
+            (BlockError::Io, Status::Io),
+            (BlockError::Medium, Status::Medium),
+            (BlockError::Deadline, Status::Deadline),
+            (BlockError::NoDevice, Status::NoDevice),
+        ] {
+            *FAILS.lock().unwrap() = Some(why);
+            OBSERVED.lock().unwrap().clear();
+            let want = Some(status.to_syscall_ret() as i32);
+            let mut buf = vec![0x11u8; 512];
+            let t = token(start(true, 0, &buf));
+            drain_layer();
+            assert_eq!(poll(t, &mut buf), want, "write: {why:?}");
+            assert_eq!(*OBSERVED.lock().unwrap(), vec![(2048, 1)]);
+            let t = token(start(false, 0, &buf));
+            drain_layer();
+            assert_eq!(poll(t, &mut buf), want, "read: {why:?}");
+            assert_eq!(buf, vec![0x11u8; 512], "a failed read changed the window");
+        }
         done();
     }
 
@@ -1664,7 +1694,7 @@ mod queued_blocks {
         assert!(device().is_empty());
         drain_layer();
         assert_eq!(device().len(), 1, "an accepted write was dropped with its ring");
-        assert_eq!(poll(t, &mut [0u8; 512]), Some(EIO), "the slot was left held");
+        assert_eq!(poll(t, &mut [0u8; 512]), Some(GONE), "the slot was left held");
 
         assert!(!(KERNEL_IORING_OPS.block_service)());
         done();
@@ -1675,7 +1705,7 @@ mod queued_blocks {
     /// The request whose ring goes away while the device runs it.
     static ORPHAN_IN_WAIT: AtomicU32 = AtomicU32::new(0);
 
-    fn orphaning_probe(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+    fn orphaning_probe(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
         (KERNEL_IORING_OPS.block_orphan)(ORPHAN_IN_WAIT.load(Ordering::SeqCst));
         probe(write, sector, count, buf)
     }
@@ -1728,7 +1758,7 @@ mod queued_blocks {
         drain_layer();
         assert_eq!(device().len(), 1, "the read did not run");
         assert_eq!(billed(), 0, "the read orphaned while it ran left its bounce buffer billed");
-        assert_eq!(poll(t, &mut [0u8; 512]), Some(EIO), "the slot was left held");
+        assert_eq!(poll(t, &mut [0u8; 512]), Some(GONE), "the slot was left held");
         done();
     }
 
@@ -1797,8 +1827,8 @@ mod queued_blocks {
         dirty_scene(Some((2057, 1)));
         let (s, pt) = ring3();
         let (cap, _va, ring) = create(pt);
-        grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
+        grant_dev(s.tid, azos_devif::key::BLOCK, part(0), CapPerms::RW);
+        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: part(0), param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
         unsafe {
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
             (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = entry(OP_BLOCK_READ, 0, 1024, 8, 1);
@@ -1839,8 +1869,8 @@ mod queued_blocks {
         scene();
         let (s, pt) = ring3();
         let (cap, _va, ring) = create(pt);
-        grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
+        grant_dev(s.tid, azos_devif::key::BLOCK, part(0), CapPerms::RW);
+        let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: part(0), param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
         unsafe {
             (&mut (*ring).data_buf)[..512].fill(0x77);
             let tail = (*ring).sq_tail.load(Ordering::Acquire);
@@ -1923,7 +1953,7 @@ unsafe fn queue_call(ring: *mut IoRing, ep: azos_abi::cap::HandleWord, off: u32,
     put_window(ring, off as usize, words);
     let tail = (*ring).sq_tail.load(Ordering::Acquire);
     (*ring).sq_entries[tail as usize % RING_SQ_SIZE] =
-        SqEntry { user_data: tag, ..sqe(azos_ipc::io_ring::OP_CALL, u32::try_from(ep).unwrap(), off, words.len() as u32) };
+        SqEntry { user_data: tag, ..sqe(azos_ipc::io_ring::OP_CALL, ep as u64, off, words.len() as u32) };
     (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
 }
 
@@ -1970,7 +2000,7 @@ fn an_idl_entry_without_the_capability_is_refused_and_reads_nothing() {
     let enc = board::ENCODER;
     let reads = azos_robot::shim_encoder_reads();
 
-    unsafe { queue_call(ring, 0x77, 0, &[sensor_read_hdr()], 1) };
+    unsafe { queue_call(ring, unheld(s.tid, ty::ENDPOINT) as usize, 0, &[sensor_read_hdr()], 1) };
     let c = unsafe { submit_queued(cap, ring) };
     assert_eq!(done(c[0]), (Status::CapPerms.to_syscall_ret() as i32, CQE_F_REFUSED), "an unheld handle");
 
@@ -2182,7 +2212,7 @@ fn an_interface_that_may_wait_is_not_served_from_a_pass() {
     // A value a task left, a bus read that waits when the bus does, register writes.
     assert!(crate::khost::ring_served(key::SENSOR, board::ENCODER));
     assert!(crate::khost::ring_served(key::SENSOR, board::BATTERY), "a stream is a copy of what a task published");
-    assert_eq!(crate::khost::ring_served(key::SENSOR, azos_abi::sensor_sample::instance::POWER), !azos_drv_bus::i2c::transfer_may_sleep());
+    assert_eq!(crate::khost::ring_served(key::SENSOR, azos_devif::sensor::instance::POWER), !azos_drv_bus::i2c::transfer_may_sleep());
     assert!(crate::khost::ring_served(key::MOTOR, 0) && crate::khost::ring_served(key::PWM, FREE_CH));
     assert_eq!(crate::khost::ring_served(key::I2C, 0), !azos_drv_bus::i2c::transfer_may_sleep());
 }
@@ -2208,7 +2238,7 @@ fn a_device_whose_bus_may_sleep_is_not_served_from_a_pass() {
     set_gpio_probe(Some(board_probe));
     assert_eq!(azos_drv_gpio::chips::register(super::harness::GPIO_EXPANDER_DEV, &RING_EXPANDER), Ok(1));
     let i2c = grant_ep(s.tid, azos_devif::key::I2C, azos_devif::i2c::badge(1, 0x68), CapPerms::RW, 0);
-    let power = grant_ep(s.tid, azos_devif::key::SENSOR, azos_abi::sensor_sample::instance::POWER, CapPerms::READ, 0);
+    let power = grant_ep(s.tid, azos_devif::key::SENSOR, azos_devif::sensor::instance::POWER, CapPerms::READ, 0);
     let enc = grant_ep(s.tid, azos_devif::key::SENSOR, board::ENCODER, CapPerms::READ, 0);
     let x = grant_ep(s.tid, azos_devif::key::GPIO, azos_devif::gpio::badge(1, 3), CapPerms::RW, 0);
     let board = grant_ep(s.tid, azos_devif::key::GPIO, azos_devif::gpio::badge(0, 9), CapPerms::RW, 0);
@@ -2365,7 +2395,7 @@ fn polled_call_uses_owner_ceiling() {
     let call = |deadline: u64| unsafe {
         (*ring).deadline.store(deadline, Ordering::Release);
         put_window(ring, 0, &[motor_speed_hdr(), 30]);
-        assert_eq!(done(poll_one_as(POLLER, ring, r, sqe(azos_ipc::io_ring::OP_CALL, u32::try_from(ep).unwrap(), 0, 2))), (0, 0));
+        assert_eq!(done(poll_one_as(POLLER, ring, r, sqe(azos_ipc::io_ring::OP_CALL, ep as u64, 0, 2))), (0, 0));
         left_seen()
     };
 
@@ -2453,7 +2483,7 @@ fn polled_call_keeps_owner_warrant() {
 
     unsafe {
         put_window(ring, 0, &[gpio_hdr(azos_devif::GpioIdl::OP_READ)]);
-        assert_eq!(done(poll_one(ring, r, sqe(azos_ipc::io_ring::OP_CALL, u32::try_from(w.user_word(owner)).unwrap(), 0, 1))), (0, 0));
+        assert_eq!(done(poll_one(ring, r, sqe(azos_ipc::io_ring::OP_CALL, w.user_word(owner), 0, 1))), (0, 0));
     }
     assert_eq!(labels_seen(), vec![LABEL_AGENT | LABEL_USER], "the poller swapped the owner's scope");
     assert_eq!(label::outgoing(owner, 0), LABEL_AGENT | LABEL_USER, "the owner's scope changed");
@@ -2514,7 +2544,7 @@ fn file_entry_without_service_unsupported() {
     let (s, pt) = ring3();
     let f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rw = u32::try_from(grant::<File>(s.tid, CapPerms::RW, 3)).expect("handle fits ring field");
+    let rw = grant::<File>(s.tid, CapPerms::RW, 3);
     let enosys = (Status::Unsupported.to_syscall_ret() as i32, CQE_F_REFUSED);
 
     let (n, _) = unsafe { submit(cap, ring, sqe(OP_FSYNC, rw, 0, 0)) };

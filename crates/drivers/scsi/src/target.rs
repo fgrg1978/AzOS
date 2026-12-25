@@ -7,11 +7,16 @@ use azos_drv_api::block::BlockDev;
 pub const SCSI_OP_TEST_UNIT_READY:   u8 = 0x00;
 pub const SCSI_OP_REQUEST_SENSE:     u8 = 0x03;
 pub const SCSI_OP_INQUIRY:           u8 = 0x12;
+pub const SCSI_OP_START_STOP_UNIT:  u8 = 0x1B;
 pub const SCSI_OP_MODE_SENSE_6:      u8 = 0x1A;
 pub const SCSI_OP_READ_CAPACITY_10:  u8 = 0x25;
 pub const SCSI_OP_READ_10:           u8 = 0x28;
 pub const SCSI_OP_WRITE_10:          u8 = 0x2A;
-/// SBC-3 SYNCHRONIZE CACHE(10). The 16-byte form (0x91) is not decoded: no 16-byte CDB is implemented (capacity is capped at 2^32 blocks).
+/// The initiator sends these for a disk of more than 2^32 blocks. The target does not decode them: it caps its capacity.
+pub const SCSI_OP_READ_16:          u8 = 0x88;
+pub const SCSI_OP_WRITE_16:         u8 = 0x8A;
+pub const SCSI_OP_SERVICE_ACTION_IN_16: u8 = 0x9E;
+/// SBC-3 SYNCHRONIZE CACHE(10). The 16-byte form (0x91) is not decoded: the target implements no 16-byte CDB (capacity is capped at 2^32 blocks).
 pub const SCSI_OP_SYNCHRONIZE_CACHE_10: u8 = 0x35;
 
 /// Sense key, ASC and ASCQ for the next REQUEST SENSE.

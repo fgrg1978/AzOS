@@ -152,7 +152,7 @@ fn sensor_ahrs_task(_: usize) {
     use azos_gps::CH_GPS;
     use azos_nav::{CH_PROXIMITY, ProximityData};
 
-    kprintln!("[AHRS] Phase I1+I2+I3+M: sensor fusion task (AHRS + GPS yaw + proximity)");
+    kprintln!("[AHRS] sensor fusion task (AHRS + GPS yaw + proximity)");
 
     // Each channel's one publisher. Created once, and this task is not restarted at its entry, so the handles live in locals.
     let mut imu_tx = CH_IMU.publisher().expect("CH_IMU: second publisher");
@@ -217,7 +217,7 @@ fn sensor_ahrs_task(_: usize) {
                 gps_tx.publish(pos, fix.acq);
                 // Aged from the receiver's sentence (the fix's acquisition stamp). A silent receiver's last fix goes stale in the geofence, instead of being stamped again on every poll.
                 use azos_robot_sensors::GPS_SENSOR;
-                let flags = if fix.synthetic { azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as u32 } else { 0 };
+                let flags = if fix.synthetic { azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC } else { 0 };
                 gps_stream.publish(GPS_SENSOR.pack(
                     &[pos.lat_deg7 as i64, pos.lon_deg7 as i64, pos.alt_mm as i64, pos.fix as i64, pos.sats as i64],
                     flags,

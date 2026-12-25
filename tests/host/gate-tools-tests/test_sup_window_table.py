@@ -29,7 +29,7 @@ make() {
 kbuild() { note "kbuild ${KCONFIG_CONFIG##*/} $1"; }
 logged() { "$@"; }
 mcopy() { note "mcopy $*"; }
-pristine_disk() { note "pristine_disk"; }
+row_disk() { note "row_disk $1"; }
 par_row() { [ "$1" = -s ] && shift; "$@"; }
 ci_wants() { return 0; }
 par_ready() { :; }
@@ -77,7 +77,7 @@ class SupWindowTableTests(unittest.TestCase):
         self.assertNotIn("-stale", calls[window])
         copied = self.index(calls, "mcopy ", window)
         kernel = self.index(calls, "kbuild sup-window.config qemu,sup-window-smoke", window)
-        self.assertLess(self.index(calls, "pristine_disk"), window)
+        self.assertLess(self.index(calls, "row_disk "), window)
         primary = self.index(calls, "make primary.config ", max(copied, kernel))
         self.assertIn(table, calls[primary])
         self.assertNotIn("-stale", calls[primary])

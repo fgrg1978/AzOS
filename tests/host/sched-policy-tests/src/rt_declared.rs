@@ -347,7 +347,7 @@ fn a_class_change_orders_steps() {
     let declare = include_str!("../../../../crates/core/sched/src/rt/declare.rs");
     let at = declare.find("pub fn declare_and_enter(").expect("declare_and_enter is gone");
     let body = &declare[at..];
-    let d = body.find("declare_booked(idx, level, runtime_us, period_us, true)?").expect("it does not book deferred, or ignores a refusal");
+    let d = body.find("|| declare_booked(idx, level, runtime_us, period_us, true))?;").expect("it does not book deferred, or ignores a refusal");
     let p = body.find("set_base_priority(idx, level)").expect("the priority is never set");
     let c = body.find("begin_charging(idx, b.here)").expect("the task is never charged");
     let g = body.find("task_declared(idx).is_none()").expect("the declaration is not checked after the priority is set");
@@ -363,4 +363,41 @@ fn a_class_change_orders_steps() {
     assert!(sw.contains("f.armed"), "a booked task is charged before its priority is set");
     let sc = include_str!("../../../../crates/core/syscall/src/schedctl.rs");
     assert!(sc.contains("azos_sched::rt::declare_and_enter(idx, prio as u32, runtime_us, period_us)"), "SYS_SCHEDCTL RT does not go through it");
+}
+
+/// A running caller that reserves on its own hart is charged from its admission: it spins and never switches, and the tick
+/// throttles it when its budget is gone. The hart by the rules of `rt::start_reserved` and `rt::tick`, the server the kernel's.
+#[test]
+fn a_caller_that_reserves_at_home_is_throttled_without_a_switch() {
+    const TICK: u64 = 10;
+    let (home, booked) = (0usize, 0usize);
+    let mut r = Cbs::admitted(60, 100, 100, booked as u8, 600_000);
+    let charged = starts_here(true, booked, home);
+    if charged {
+        r.release(0);
+    }
+    let throttled = (1..=20).find(|k| {
+        if charged {
+            r.charge_running(TICK, k * TICK);
+        }
+        r.throttled
+    });
+    assert_eq!(throttled, Some(6), "a caller that never switches runs past its reservation");
+    assert_eq!(r.overruns, 1);
+    assert!(!r.replenish_if_due(99) && r.replenish_if_due(100), "its budget comes back with its deadline");
+
+    let rt = include_str!("../../../../crates/core/sched/src/rt.rs").split_whitespace().collect::<String>();
+    let from = |s: &str| &rt[rt.find(s).unwrap_or_else(|| panic!("rt.rs lost `{s}`"))..];
+    let reserve = from("pubfnreserve(");
+    let at = |s: &str| reserve.find(s).unwrap_or_else(|| panic!("reserve lost `{s}`"));
+    let start = at("ifrt_core::starts_here(here,cpu,me){start_reserved(cpu,k,idx);}");
+    assert!(at("Ok((cpu,density,load[cpu],prev_affinity,here,k))})();") < start && start < at("drop(admission);"),
+        "the charge starts under the admission lock, or once the caller may have left the hart");
+    let own = from("fnstart_reserved(");
+    let at = |s: &str| own.find(s).unwrap_or_else(|| panic!("start_reserved lost `{s}`"));
+    assert!(at("disable_all();") < at("letat=now();") && at("letat=now();") < at("charge_cur(&muth,at,true);"));
+    assert!(at("charge_cur(&muth,at,true);") < at("h.run_on(k,idx,at);") && at("h.run_on(k,idx,at);") < at("arm(&h,at,u64::MAX);"));
+    let run = from("fnrun_on(");
+    assert!(run.starts_with("fnrun_on(&mutself,k:usize,idx:usize,now:u64){ifself.res[k].release_due{wake(&mutself.res[k],now);}self.o.cur=idx;"),
+        "a reservation starts with no budget");
 }

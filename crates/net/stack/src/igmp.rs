@@ -103,7 +103,7 @@ pub fn release(group: &[u8; 4]) -> Result<bool, i32> {
 pub fn join(group: &[u8; 4]) -> i32 {
     match acquire(group) {
         // After the lock: `send_report` reaches the driver.
-        Ok(true) => { send_report(group); 0 }
+        Ok(true) => { announce(group); 0 }
         Ok(false) => 0,
         Err(e) => e,
     }
@@ -112,10 +112,22 @@ pub fn join(group: &[u8; 4]) -> i32 {
 /// 0 on success, -1 if not multicast, -2 if not joined. The Leave (RFC 2236 §3) goes out only for the last joiner.
 pub fn leave(group: &[u8; 4]) -> i32 {
     match release(group) {
-        Ok(true) => { send_leave(group); 0 }
+        Ok(true) => { withdraw(group); 0 }
         Ok(false) => 0,
         Err(e) => e,
     }
+}
+
+/// After the first reference: let the group through the NICs, then report it. No lock held.
+pub fn announce(group: &[u8; 4]) {
+    super::rx_filter_changed();
+    send_report(group);
+}
+
+/// After the last reference: stop asking the NICs for the group, then leave it. No lock held.
+pub fn withdraw(group: &[u8; 4]) {
+    super::rx_filter_changed();
+    send_leave(group);
 }
 
 pub fn joined_groups(out: &mut [[u8; 4]; MAX_GROUPS]) -> usize {

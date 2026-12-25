@@ -6,7 +6,7 @@
 use azos_abi::cap::CapPerms;
 use azos_topology::{parse_caps, AdmissionError, ParseError, RowKind, Topology};
 
-const DATA: &str = "[volume.data]\npartition = 2\nmount = \"/data\"\n";
+const DATA: &str = "[volume.data]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/data\"\n";
 
 fn parse(body: &str) -> Result<Box<Topology<'static>>, ParseError> {
     let text: &'static str = Box::leak(format!("format = 1\n{body}").into_boxed_str());
@@ -58,7 +58,7 @@ fn grant_needs_backed_row() {
     let grant = task("swap.main", "w", "");
     let admit = |rows: &str| parse(&format!("{rows}{grant}")).unwrap().admission_check();
     assert_eq!(admit(""), bad, "no row");
-    assert_eq!(admit("[swap.main]\npartition = 3\n"), bad, "the partition form");
+    assert_eq!(admit("[swap.main]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n"), bad, "the partition form");
     assert_eq!(admit(&format!("[swap.other]\nvolume = \"data\"\n{DATA}")), bad, "another row");
     assert_eq!(admit(&format!("[swap.main]\nvolume = \"data\"\n{DATA}read_only = true\n")), bad, "a read-only volume");
     assert_eq!(admit(&format!("[swap.main]\nvolume = \"data\"\n{DATA}")), Ok(()));

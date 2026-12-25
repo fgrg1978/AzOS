@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The end of an open file or a socket whose capability was taken back, and the answer when one was made and got none.
+
+use azos_abi::cap::{ty, CapError, CapType};
+use azos_abi::error::Status;
+use azos_caps::cap_store::EndHook;
+
+/// The kernel's [`EndHook`].
+pub static END: EndHook = EndHook { take, close };
+
+fn take(kind: CapType, resource: u32) -> bool {
+    match kind {
+        ty::FILE => crate::file_ops::file_ops().is_some_and(|ops| ops.withdraw(resource as i32)),
+        _ => {
+            azos_net::socket::socket_close(resource as i32);
+            false
+        }
+    }
+}
+
+fn close(_: CapType, at: u32) -> bool {
+    crate::file_ops::file_ops().is_none_or(|ops| ops.close_withdrawn(at))
+}
+
+/// The answer of a call whose object got no capability ([`azos_caps::cap_store::grant_under`]): `CapStale` when what it was made
+/// through went meanwhile, `TooDeep` when it takes no more links, `TableFull` without room.
+pub(crate) fn not_made(e: CapError) -> i64 {
+    match e {
+        CapError::Stale => Status::CapStale,
+        CapError::TooDeep => Status::TooDeep,
+        _ => Status::TableFull,
+    }
+    .to_syscall_ret()
+}

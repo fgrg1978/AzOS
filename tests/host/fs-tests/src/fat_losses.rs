@@ -138,6 +138,33 @@ fn replay_rename_keeps_record() {
     assert_eq!(journal_state(), 0);
 }
 
+/// **Mutants** `fat-replay-unfinished-untold` (the report does not say why the volume is read-only) and
+/// `fat-replay-unfinished-refused` (with `FS_CHECK_FAILED_REFUSE` a volume whose check passed is not mounted).
+#[test]
+fn unfinished_replay_reads_only() {
+    let _g = serial();
+    let _wt = crate::write_through();
+    let (g, mut img) = volume(&[(b"A       DAT", 3)], &[(3, EOC), (4, EOC)]);
+    let root = cluster_sector(&g, 2);
+    raw_record(&mut img, OP_OVERWRITE, (4, 3), (root, 0), 9, &[]);
+    super::swap_medium(img);
+    disk_write_fail_sector(root as u64, 0);
+    mount_read_only();
+    let rep = fat32::fat32_mount_report();
+    assert!(rep.replay_unfinished, "the mount does not say why the volume is read-only");
+    assert!(rep.checked && !rep.failed(), "precondition: the check found no damage");
+    assert_eq!(fat32::fat32_lookup_root(b"A       DAT"), Ok((3, 1)), "the old file is read");
+    for (refuse, removable) in [(true, false), (true, true), (false, false)] {
+        assert_eq!(fat32::check_verdict(&rep, refuse, removable), fat32::CheckVerdict::ReadOnly,
+            "refuse {refuse}, removable {removable}: a record that could not be finished is not damage");
+    }
+    assert_eq!(fat32::check_verdict(&fat32::MountReport { replay_unfinished: false, ..rep }, true, false), fat32::CheckVerdict::Serve);
+    disk_write_fail_clear();
+    assert!(unmount().is_err());
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert!(!fat32::fat32_mount_report().replay_unfinished && !fat32::fat32_read_only(), "the next mount finishes the record");
+}
+
 /// **Mutant** `fat-free-chain-walks-on`: the failed write of the head is dropped, and the clusters it still links are freed.
 #[test]
 fn chain_free_stops_at_failure() {
@@ -151,6 +178,21 @@ fn chain_free_stops_at_failure() {
     disk_write_fail_clear();
     assert_eq!((fat_entry(&g, 3), fat_entry(&g, 4), fat_entry(&g, 5)), (4, 5, EOC),
         "the head still links clusters the allocator may now hand out");
+}
+
+/// A chain that runs into a cluster marked bad (a damaged volume): the free stops there, says so, and the mark stays.
+///
+/// **Mutant** `fat-free-erases-bad-mark`.
+#[test]
+fn chain_free_keeps_bad_mark() {
+    let _g = serial();
+    let _wt = crate::write_through();
+    let (g, img) = volume(&[], &[(3, 4), (4, BAD), (6, BAD)]);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert_eq!(fat32::fat32_free_chain(3), Err(()), "what followed the bad cluster is lost");
+    assert_eq!(fat32::fat32_free_chain(6), Err(()), "a bad head");
+    assert_eq!([3, 4, 6].map(|c| fat_entry(&g, c)), [0, BAD, BAD], "a free gave a bad cluster back");
 }
 
 /// **Mutant** `fat-unmount-drops-close`: the entry of a file closed at unmount is not written, and the volume is marked clean.
@@ -674,15 +716,16 @@ fn bad_data_sector_costs_file() {
     // Neighbours, so one command; the entry of the third follows behind a flush.
     for name in [&b"A.DAT"[..], b"B.DAT"] { assert_eq!(FAT.write_at(&key(name), 0, &[7]), Ok(1)); }
     assert_eq!(FAT.write_at(&key(b"C.DAT"), 0, &[7; 600]), Ok(600));
-    assert!(fat32::fat32_sync().is_err(), "A's byte is lost and somebody has to be told");
+    assert!(fat32::fat32_sync().is_err(), "A's sector would not take its byte, and somebody has to be told");
     assert_eq!(disk_peek(cluster_sector(&g, 4) as u64).unwrap()[0], 7, "B's went with it");
     assert_eq!(fat32::fat32_sync(), Ok(()), "told once");
     assert!(!fat32::fat32_read_only());
-    assert_eq!(unmount(), Err(fat32::FsError::Io), "not everything is on the medium");
-    assert!(!marked_clean(&g));
+    assert_eq!(unmount(), Ok(()), "A's cluster moved with its byte: everything is on the medium");
     disk_write_fail_clear();
     assert_eq!(fat32::fat32_mount(), Ok(()));
     assert_eq!(fat32::fat32_lookup_root(b"C       DAT"), Ok((5, 600)));
+    let mut back = [0u8; 1];
+    assert_eq!((FAT.read_at(&key(b"A.DAT"), 0, &mut back), back), (Ok(1), [7]));
 }
 
 /// In the volume's structure nothing written after it may stand.
@@ -736,6 +779,402 @@ fn late_outage_costs_no_line() {
     assert_eq!(unmount(), Ok(()));
     assert!(marked_clean(&g));
     assert_eq!(disk_peek(cluster_sector(&g, 3) as u64).unwrap()[0], 7);
+}
+
+/// A new cluster whose sector the device would not take: the chain and the size are on the medium, the sector still holds a deleted
+/// file's bytes. A read fails or ends before them, until a write lands there.
+///
+/// **Mutants** `fat-given-up-sector-reads-old-bytes`, `fat-given-up-sector-never-written`.
+#[test]
+fn lost_sector_hides_old_bytes() {
+    let _g = serial();
+    let g = Geom::default();
+    let first_free = 4;
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    let used: Vec<_> = (first_free + 1..last as u32).map(|c| (c, EOC)).chain([(3, EOC)]).collect();
+    let (_, mut img) = volume(&[(b"A       DAT", 3)], &used);
+    let new = cluster_sector(&g, first_free);
+    img[new * SECTOR..(new + 1) * SECTOR].fill(b'S');
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(new as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 600]), Ok(600));
+    assert!(fat32::fat32_sync().is_err(), "the lost bytes are told");
+    assert!(!fat32::fat32_read_only(), "a file's sector ends no writes");
+    assert_eq!(fat_entry(&g, 3), first_free, "precondition: the chain reached the medium");
+    disk_write_fail_clear();
+    let mut back = [0u8; 600];
+    match FAT.read_at(&key(b"A.DAT"), 0, &mut back) {
+        Ok(n) => assert!(n <= SECTOR && !back[..n].contains(&b'S'), "{n} bytes read: a deleted file's bytes are shown"),
+        Err(_) => {}
+    }
+    // A whole sector: a part of one would read it first.
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 512, &[9; SECTOR]), Ok(SECTOR));
+    assert_eq!(fat32::fat32_sync(), Ok(()));
+    let mut back = [0u8; 2 * SECTOR];
+    assert_eq!(FAT.read_at(&key(b"A.DAT"), 0, &mut back), Ok(2 * SECTOR), "the sector was written again");
+    assert!(back[..SECTOR].iter().all(|&b| b == 7) && back[SECTOR..].iter().all(|&b| b == 9));
+}
+
+/// The sector is written again and the bytes still wait in the cache: they answer, and so do the good sectors around it. Before that,
+/// only a read that asks for the sector fails.
+///
+/// **Mutants** `fat-bad-sector-fails-its-run`, `fat-single-read-skips-cache`.
+#[test]
+fn rewritten_given_up_sector_reads() {
+    let _g = serial();
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    // Free: 4, 5 and 6, right after the file's one cluster.
+    let used: Vec<_> = (7..last as u32).map(|c| (c, EOC)).chain([(3, EOC)]).collect();
+    let (_, img) = volume(&[(b"A       DAT", 3)], &used);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let bad = cluster_sector(&g, 5) as u64;
+    disk_write_fail_sector(bad, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 4 * SECTOR]), Ok(4 * SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the lost bytes are told");
+    disk_write_fail_clear();
+    assert_eq!([3, 4, 5].map(|c| fat_entry(&g, c)), [4, 5, 6], "precondition: one run");
+    let forget = || for c in [3, 4, 6] { fat32::fat32_cache_invalidate(cluster_sector(&g, c) as u32); };
+
+    forget();
+    let mut back = [0u8; 4 * SECTOR];
+    assert_eq!(FAT.read_at(&key(b"A.DAT"), 0, &mut back), Err(super::vfs::FsErr::Io), "the sector is asked for");
+    for at in [0, SECTOR, 3 * SECTOR] {
+        assert_eq!(FAT.read_at(&key(b"A.DAT"), at as u64, &mut back[..SECTOR]), Ok(SECTOR), "from {at}");
+        assert_eq!(back[..SECTOR], [7; SECTOR], "from {at}");
+    }
+
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 2 * SECTOR as u64, &[9; SECTOR]), Ok(SECTOR));
+    assert_ne!(disk_peek(bad).unwrap()[0], 9, "precondition: only the cache has them");
+    forget();
+    assert_eq!(FAT.read_at(&key(b"A.DAT"), SECTOR as u64, &mut back[..3 * SECTOR]), Ok(3 * SECTOR), "the sector before, on over it");
+    let want: Vec<u8> = [7, 9, 7].into_iter().flat_map(|b| [b; SECTOR]).collect();
+    assert!(back[..3 * SECTOR] == want[..]);
+}
+
+const BAD: u32 = 0x0FFF_FFF7;
+
+/// The sync that tells the loss also moves the file to a new cluster and marks the old one bad, and the next mount reads the new
+/// bytes, whatever the old sector holds by then.
+///
+/// **Mutants** `fat-bad-sector-not-moved`, `fat-bad-cluster-not-marked`.
+#[test]
+fn bad_sector_moves_its_cluster() {
+    let _g = serial();
+    let (g, img) = volume(&[(b"A       DAT", 3)], &[(3, EOC)]);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let old = cluster_sector(&g, 3) as u64;
+    disk_write_fail_sector(old, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; SECTOR]), Ok(SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the failed write is told");
+    assert_eq!(fat_entry(&g, 3), BAD, "the old cluster is marked on the medium");
+    let (new, size) = fat32::fat32_lookup_root(b"A       DAT").expect("A is there");
+    assert!(new != 3 && size == SECTOR as u32, "A names cluster {new}, size {size}");
+    assert_eq!(fat_entry(&g, new), EOC);
+    assert_eq!(disk_peek(cluster_sector(&g, new) as u64).unwrap(), vec![7; SECTOR], "the bytes are on the medium");
+    assert_eq!(fat32::fat32_sync(), Ok(()), "told once");
+    assert_eq!(unmount(), Ok(()), "every byte moved");
+    assert!(marked_clean(&g));
+    disk_write_fail_clear();
+    disk_poke(old, &[b'S'; SECTOR]);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let mut back = [0u8; SECTOR];
+    assert_eq!(FAT.read_at(&key(b"A.DAT"), 0, &mut back), Ok(SECTOR));
+    assert_eq!(back, [7; SECTOR], "the new bytes after a remount");
+    assert_eq!(fat_entry(&g, 3), BAD, "a mount does not give the bad cluster back");
+}
+
+/// A sync gives up a sector of `A.DAT`, and in its window the file goes from the head or from the middle of its chain. Its release
+/// frees every other cluster, marks the bad one, and a mount keeps both so.
+///
+/// **Mutants** `fat-release-frees-bad-cluster`, `fat-remap-blind-to-held`.
+#[test]
+fn held_chain_release_marks_bad() {
+    let _g = serial();
+    fn delete() -> bool { FAT.unlink(&key(b"A.DAT")).is_ok() }
+    fn shorten() -> bool { FAT.truncate(&key(b"A.DAT"), SECTOR as u64).is_ok() }
+    let scenes: [(&str, u32, fn() -> bool, &[u32]); 2] = [("head", 3, delete, &[4, 5]), ("middle", 5, shorten, &[4])];
+    for (what, bad, op, freed) in scenes {
+        let (g, mut img) = volume(&[], &[(3, 4), (4, 5), (5, EOC)]);
+        raw_dirent(&mut img, cluster_sector(&g, 2), 0, b"A       DAT", 3, 3 * SECTOR as u32);
+        super::swap_medium(img);
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        disk_write_fail_sector(cluster_sector(&g, bad) as u64, 0);
+        assert_eq!(FAT.write_at(&key(b"A.DAT"), u64::from(bad - 3) * SECTOR as u64, &[7; SECTOR]), Ok(SECTOR), "{what}");
+        let (synced, done) = crate::dir_claim::race(false, fat32::fat32_sync, op);
+        assert!(synced.is_err() && done, "{what}: the failed write is told, and the file went");
+        disk_write_fail_clear();
+        let _ = fat32::fat32_sync();
+        let check = |when: &str| {
+            assert_eq!(fat_entry(&g, bad), BAD, "{what}, {when}: the bad cluster is free to be handed out");
+            for &c in freed { assert_eq!(fat_entry(&g, c), 0, "{what}, {when}: cluster {c} of the released chain is lost"); }
+        };
+        check("released");
+        assert_eq!(unmount(), Ok(()), "{what}: no byte of a file is lost");
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        check("mounted again");
+    }
+}
+
+/// The sector is written again while the sync that gives it up is writing it: the newer bytes wait in the cache, and move with the
+/// cluster. Nothing more goes to the bad sector, so the next sync looks for nothing, and it and the unmount answer `Ok`.
+///
+/// **Mutants** `fat-moved-lines-kept`, `fat-moved-sector-unwritten`.
+#[test]
+fn moved_sector_ends_with_ok() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _g = serial();
+    let (g, mut img) = volume(&[], &[(3, EOC)]);
+    raw_dirent(&mut img, cluster_sector(&g, 2), 0, b"A       DAT", 3, SECTOR as u32);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let old = cluster_sector(&g, 3) as u64;
+    disk_write_fail_sector(old, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; SECTOR]), Ok(SECTOR));
+    let (synced, newer) = crate::dir_claim::race(false, fat32::fat32_sync, || FAT.write_at(&key(b"A.DAT"), 0, &[8; SECTOR]));
+    assert!(synced.is_err() && newer == Ok(SECTOR), "the failed write is told, and the newer one is taken");
+    let (new, _) = fat32::fat32_lookup_root(b"A       DAT").expect("A is there");
+    assert!(new != 3 && fat_entry(&g, 3) == BAD, "precondition: the cluster moved, to {new}");
+    let passes = fat32::GIVEN_UP_PASSES.load(SeqCst);
+    assert_eq!(fat32::fat32_sync(), Ok(()), "every byte moved");
+    assert_eq!(fat32::GIVEN_UP_PASSES.load(SeqCst), passes, "a moved line went to the bad sector and was given up again");
+    assert_eq!(disk_peek(cluster_sector(&g, new) as u64).unwrap(), vec![8; SECTOR], "the newer bytes");
+    assert_eq!(unmount(), Ok(()), "everything is on the medium");
+    assert!(marked_clean(&g));
+    disk_write_fail_clear();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let mut back = [0u8; SECTOR];
+    assert_eq!((FAT.read_at(&key(b"A.DAT"), 0, &mut back), back), (Ok(SECTOR), [8; SECTOR]));
+}
+
+/// No free cluster to move to: the bytes stay given up while mounted, and the unmount ends the file before the bad cluster, so
+/// the next mount never reads the old sector.
+///
+/// **Mutant** `fat-unmoved-bad-sector-kept`.
+#[test]
+fn unmoved_bad_sector_cuts_file() {
+    let _g = serial();
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    let used: Vec<_> = (5..last as u32).map(|c| (c, EOC)).chain([(3, EOC)]).collect();
+    let (_, mut img) = volume(&[(b"A       DAT", 3)], &used);
+    let bad = cluster_sector(&g, 4);
+    img[bad * SECTOR..(bad + 1) * SECTOR].fill(b'S');
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(bad as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 600]), Ok(600));
+    assert!(fat32::fat32_sync().is_err());
+    assert_eq!(fat_entry(&g, 3), 4, "precondition: nowhere to move, the chain stays");
+    assert_ne!(unmount(), Ok(()));
+    assert_eq!((fat_entry(&g, 3), fat_entry(&g, 4)), (EOC, BAD), "the file ends before the bad cluster");
+    disk_write_fail_clear();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let mut back = [0u8; 600];
+    match FAT.read_at(&key(b"A.DAT"), 0, &mut back) {
+        Ok(n) => assert!(!back[..n].contains(&b'S'), "{n} bytes read: the old sector is shown"),
+        Err(e) => assert_eq!(e, super::vfs::FsErr::Io),
+    }
+}
+
+/// No free cluster to move to, and good bytes of the file behind the bad sector, or an entry that would be left empty: the unmount
+/// takes nothing off the file and tells the error.
+///
+/// **Mutants** `fat-cut-loses-good-clusters`, `fat-cut-empties-the-file`.
+#[test]
+fn unmoved_sector_keeps_good_clusters() {
+    let _g = serial();
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    for bad in [3u32, 4] {
+        let used: Vec<_> = (6..last as u32).map(|c| (c, EOC)).chain([(3, 4), (4, 5), (5, EOC)]).collect();
+        let (_, img) = volume(&[(b"A       DAT", 3)], &used);
+        super::swap_medium(img);
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        disk_write_fail_sector(cluster_sector(&g, bad) as u64, 0);
+        assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 3 * SECTOR]), Ok(3 * SECTOR));
+        assert!(fat32::fat32_sync().is_err(), "the lost bytes are told");
+        assert_ne!(unmount(), Ok(()), "and told again");
+        assert!(!marked_clean(&g));
+        assert_eq!([3, 4, 5].map(|c| fat_entry(&g, c)), [4, 5, EOC], "cluster {bad}: the chain is whole");
+        disk_write_fail_clear();
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert_eq!(fat32::fat32_lookup_root(b"A       DAT"), Ok((3, 3 * SECTOR as u32)), "cluster {bad}");
+        for c in (3u32..6).filter(|&c| c != bad) {
+            let mut back = [0u8; SECTOR];
+            assert_eq!(FAT.read_at(&key(b"A.DAT"), u64::from(c - 3) * SECTOR as u64, &mut back), Ok(SECTOR), "cluster {c}");
+            assert_eq!(back, [7; SECTOR], "cluster {c}: a good sector's bytes");
+        }
+    }
+}
+
+/// Neither move nor cut: the FAT sector that names the bad cluster does not read. The unmount leaves the volume dirty, so the next
+/// mount checks it rather than trust a file whose sector holds the device's old bytes.
+///
+/// **Mutant** `fat-given-up-sector-marked-clean`.
+#[test]
+fn failed_cut_leaves_volume_dirty() {
+    let _g = serial();
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    let used: Vec<_> = (3..last as u32).filter(|c| !(130..132).contains(c)).map(|c| (c, EOC)).chain([(130, 131), (131, EOC)]).collect();
+    let (_, img) = volume(&[(b"A       DAT", 130)], &used);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(cluster_sector(&g, 131) as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 2 * SECTOR]), Ok(2 * SECTOR));
+    assert!(fat32::fat32_sync().is_err());
+    disk_write_fail_clear();
+    let names_bad = g.rsvd as u64 + 131 / 128;
+    disk_bad_sector(names_bad);
+    fat32::fat32_cache_invalidate(names_bad as u32);
+    assert_ne!(unmount(), Ok(()));
+    assert!(!marked_clean(&g), "a file over a sector given up was marked clean");
+    assert_eq!(fat_entry(&g, 130), 131, "precondition: no cut reached the medium");
+}
+
+/// A sector with nowhere to go is not looked up again at every sync, with every writer stopped: only once a cluster was freed, and
+/// then it moves.
+///
+/// **Mutant** `fat-stuck-sector-retried-every-sync`.
+#[test]
+fn stuck_sector_waits_for_room() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _g = serial();
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    let used: Vec<_> = (6..last as u32).map(|c| (c, EOC)).chain([(3, 4), (4, EOC), (5, EOC)]).collect();
+    let (_, img) = volume(&[(b"A       DAT", 3), (b"B       DAT", 5)], &used);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(cluster_sector(&g, 4) as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 2 * SECTOR]), Ok(2 * SECTOR));
+    let passes = fat32::GIVEN_UP_PASSES.load(SeqCst);
+    assert!(fat32::fat32_sync().is_err());
+    assert_eq!(fat32::GIVEN_UP_PASSES.load(SeqCst), passes + 1, "precondition: the sync looked once");
+    assert_eq!(fat_entry(&g, 3), 4, "precondition: nowhere to move");
+    for _ in 0..3 { let _ = fat32::fat32_sync(); }
+    assert_eq!(fat32::GIVEN_UP_PASSES.load(SeqCst), passes + 1, "nothing changed, nothing was looked up again");
+    assert_eq!(crate::root_io::unlink_root(b"B       DAT"), Ok(()));
+    for _ in 0..4 {
+        if fat_entry(&g, 4) == BAD { break; }
+        let _ = fat32::fat32_sync();
+    }
+    assert_eq!((fat_entry(&g, 3), fat_entry(&g, 4)), (5, BAD), "the freed cluster took the bad one's place");
+    disk_write_fail_clear();
+    assert_eq!(disk_peek(cluster_sector(&g, 5) as u64).unwrap(), vec![7; SECTOR]);
+}
+
+/// A sector that cannot move because its neighbour does not read: other files grow, the FAT changes at every sync, and it is not
+/// looked up again. The unmount tries once more, and moves it if the neighbour reads by then.
+///
+/// **Mutant** `fat-unreadable-neighbour-retried`.
+#[test]
+fn unreadable_neighbour_waits_for_unmount() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _g = serial();
+    let g = Geom { spc: 2, ..Geom::default() };
+    let mut img = build(&g);
+    for (c, next) in [(2, EOC), (3, EOC), (4, EOC)] { set_fat(&mut img, &g, c, next); }
+    for (slot, name, c) in [(0, b"A       DAT", 3), (1, b"B       DAT", 4)] {
+        raw_dirent(&mut img, cluster_sector(&g, 2), slot, name, c, 2 * SECTOR as u32);
+    }
+    let first = cluster_sector(&g, 3);
+    img[(first + 1) * SECTOR..(first + 2) * SECTOR].fill(5);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(first as u64, 0);
+    disk_bad_sector(first as u64 + 1);
+    fat32::fat32_cache_invalidate(first as u32 + 1);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; SECTOR]), Ok(SECTOR));
+    let passes = fat32::GIVEN_UP_PASSES.load(SeqCst);
+    assert!(fat32::fat32_sync().is_err(), "the lost bytes are told");
+    assert_eq!(fat32::GIVEN_UP_PASSES.load(SeqCst), passes + 1, "precondition: the sync looked once");
+    for i in 1..4u64 {
+        assert_eq!(FAT.write_at(&key(b"B.DAT"), i * 2 * SECTOR as u64, &[9; 2 * SECTOR]), Ok(2 * SECTOR));
+        assert_eq!(fat32::fat32_sync(), Ok(()));
+    }
+    assert_ne!(fat_entry(&g, 4), EOC, "precondition: the FAT changed");
+    assert_eq!(fat32::GIVEN_UP_PASSES.load(SeqCst), passes + 1, "nothing that could move it changed");
+    assert_eq!(fat_entry(&g, 3), EOC);
+    disk_bad_sector(u64::MAX);
+    assert_eq!(unmount(), Ok(()), "the unmount moved every byte");
+    assert_eq!(fat_entry(&g, 3), BAD, "the unmount moved it");
+    disk_write_fail_clear();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let mut back = [0u8; 2 * SECTOR];
+    assert_eq!(FAT.read_at(&key(b"A.DAT"), 0, &mut back), Ok(2 * SECTOR));
+    assert!(back[..SECTOR].iter().all(|&b| b == 7) && back[SECTOR..].iter().all(|&b| b == 5), "both sectors of the cluster");
+}
+
+/// A new file whose first cluster only its open handle names, the entry still empty: the sync moves the cluster and the handle with
+/// it, and the close writes the new cluster in the entry. Marking it bad in place would leave the whole file unreadable.
+///
+/// **Mutant** `fat-remap-blind-to-handles`.
+#[test]
+fn bad_sector_moves_its_handle() {
+    let _g = serial();
+    let (g, mut img) = volume(&[], &[]);
+    for c in 3..6 {
+        let s = cluster_sector(&g, c);
+        img[s * SECTOR..(s + 1) * SECTOR].fill(b'S');
+    }
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let vol = fat32::Volume::assume_mounted();
+    let f = fat32::fat32_open(vol, b"/N.DAT", fat32::open_flags::WRITE | fat32::open_flags::CREATE).expect("create");
+    disk_write_fail_sector(cluster_sector(&g, 3) as u64, 0);
+    assert_eq!(fat32::fat32_write(f, &[7; SECTOR]), Ok(SECTOR));
+    assert_eq!(fat32::fat32_lookup_root(b"N       DAT"), Ok((0, 0)), "precondition: only the handle names the cluster");
+    assert!(fat32::fat32_sync().is_err(), "the failed write is told");
+    assert_eq!(fat_entry(&g, 3), BAD, "the bad cluster is marked");
+    let _ = fat32::fat32_close(f);
+    let (new, size) = fat32::fat32_lookup_root(b"N       DAT").expect("N is there");
+    assert!(new != 3 && size == SECTOR as u32, "N names cluster {new}, size {size}");
+    assert_eq!(unmount(), Ok(()), "every byte moved");
+    disk_write_fail_clear();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let mut back = [0u8; SECTOR];
+    assert_eq!(FAT.read_at(&key(b"N.DAT"), 0, &mut back), Ok(SECTOR), "the file reads after a remount");
+    assert_eq!(back, [7; SECTOR]);
+}
+
+/// Two names on one cluster (a damaged volume that reads clean): moving it for one and marking it bad would take the other's bytes.
+/// It stays, and both errors are told.
+///
+/// **Mutant** `fat-remap-takes-shared-cluster`.
+#[test]
+fn cluster_with_two_names_stays() {
+    let _g = serial();
+    let (g, img) = volume(&[(b"A       DAT", 3), (b"B       DAT", 3)], &[(3, EOC)]);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(cluster_sector(&g, 3) as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; SECTOR]), Ok(SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the failed write is told");
+    assert_eq!(fat_entry(&g, 3), EOC, "a cluster B still names was marked bad");
+    assert_ne!(unmount(), Ok(()));
+    assert_eq!(fat_entry(&g, 3), EOC, "the unmount marked it");
+    assert!(!marked_clean(&g));
+}
+
+/// A file's only cluster is free in the FAT (a damaged volume that reads clean): marking it bad would take what the file still reads.
+///
+/// **Mutant** `fat-remap-marks-named-free-cluster`.
+#[test]
+fn named_free_cluster_unmarked() {
+    let _g = serial();
+    let (g, img) = volume(&[(b"A       DAT", 3)], &[]);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sector(cluster_sector(&g, 3) as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; SECTOR]), Ok(SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the failed write is told");
+    assert_eq!(fat32::fat32_lookup_root(b"A       DAT").map(|e| e.0), Ok(3));
+    assert_eq!(fat_entry(&g, 3), 0, "a cluster A still names was marked bad");
 }
 
 /// A PC had the medium after the cut: it freed the new chain, which no name reached yet, and gave it to `X`.

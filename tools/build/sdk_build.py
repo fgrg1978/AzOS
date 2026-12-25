@@ -47,12 +47,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--isa", required=True, choices=sorted(sdk_cargo.TARGETS))
     ap.add_argument("--kconfig", required=True)
-    ap.add_argument("--page-size", type=int, default=4096)
     ap.add_argument("--out", required=True, help="the SDK directory")
+    ap.add_argument("--shared", action="store_true", help="its programs share its libraries (Kconfig SHARED_SYSIMAGE)")
     a = ap.parse_args()
     OUT_DIR = os.path.abspath(a.out)
-    target = sdk_cargo.TARGETS[a.isa]
-    key = sdk_cargo.sdk_key(a.isa, os.path.join(ROOT, a.kconfig), a.page_size)
+    kconfig = os.path.join(ROOT, a.kconfig)
+    target = sdk_cargo.target_of(a.isa, kconfig)
+    key = sdk_cargo.sdk_key(a.isa, kconfig, a.shared)
     if up_to_date(OUT_DIR, key, a.isa):
         return
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -90,7 +91,7 @@ def build(a, out_root, key, target):
     # an earlier key left (another vendor pin, another knob) would be a second candidate for std.
     shutil.rmtree(os.path.join(out_root, "target"), ignore_errors=True)
     cmd = [sys.executable, "tools/build/sdk_cargo.py", "--isa", a.isa, "--kconfig", a.kconfig,
-           "--page-size", str(a.page_size), "--vendored", "--target-dir", os.path.join(out_root, "target"),
+           "--vendored", *(["--shared"] if a.shared else []), "--target-dir", os.path.join(out_root, "target"),
            "--", "build", "--release", "--manifest-path", DRIVER]
     subprocess.run(cmd, cwd=ROOT, check=True)
 

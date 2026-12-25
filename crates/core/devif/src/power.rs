@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Power` interface: the power family and the energy policy, for the
-//! `POWER.ELF` tool and anything that holds the endpoint.
+//! The machine's power, in two interfaces on two endpoints, so that who tunes the clocks cannot turn the machine off:
+//! [`Power`] (power-off, reboot, suspend, CPUs online, the tick rate) and [`EnergyPolicy`] (the governor and its limits, the
+//! battery report, the policy's state).
 //!
 //! Policy lives in user space (`userspace/services/power`); the kernel only
 //! enforces limits (`azos_energy::policy`: the real-time deadline floor, the
@@ -41,7 +42,7 @@ use azos_idl::azos_interface;
 /// The interface id (ASCII "POWR").
 pub const POWER_ID: u32 = 0x504F_5752;
 
-#[azos_interface(id = 0x504F_5752, level = 1)]
+#[azos_interface(id = 0x504F_5752, level = 2)]
 pub trait Power {
     /// Orderly power-off. Does not return when served. Needs `WRITE`. `REFUSED`
     /// while a vehicle is armed for flight: nothing was started, land it first.
@@ -60,8 +61,8 @@ pub trait Power {
     #[budget_us = 1_000]
     fn reboot(&mut self) -> Out<()>;
     /// Suspend until the next interrupt; answers after the resume with `OK` and
-    /// value 0. `REFUSED` with the `azos_drv_power::pm::suspend::Reason` code
-    /// when the suspend did not happen (recorded). Needs `WRITE`.
+    /// value 0. `REFUSED` with a `SUSPEND_REFUSED_*` value when the suspend did
+    /// not happen (recorded). Needs `WRITE`.
     #[on_failure(degrade)]
     #[budget_us = 1_000]
     fn suspend(&mut self) -> Out<u32>;
@@ -78,6 +79,42 @@ pub trait Power {
     #[deadline_ns = 5_000_000]
     #[budget_us = 200]
     fn set_sched_hz(&mut self, hz: u64) -> Out<()>;
+    /// Take CPU `cpu` offline (`on == 0`) or bring it back (`on == 1`). `OK`
+    /// with the number of tasks moved off the CPU (offline) or of CPUs online
+    /// (online); `REFUSED` with a `HOTPLUG_REFUSED_*` value when the change did not happen (recorded as rule `cpu-hotplug`);
+    /// `BAD_ARGUMENT` for `on > 1`; `UNSUPPORTED` without Kconfig `CPU_HOTPLUG`.
+    /// Needs `WRITE`. Takes as long as the CPU needs to drain (milliseconds):
+    /// no deadline, only the request's CPU budget is bounded, as `suspend`.
+    #[on_failure(degrade)]
+    #[budget_us = 1_000]
+    fn cpu_online(&mut self, cpu: u32, on: u32) -> Out<u32>;
+    /// Write back page and block caches and journals, then flush each mounted
+    /// volume's disk. The power service calls this before shutdown or reboot.
+    /// The kernel syncs again on orderly shutdown or reboot for callers without
+    /// the service. `OK` counts synced volumes. `FAULT` counts failed flushes
+    /// and those still pending at `POWER_OFF_STEP_TIMEOUT_MS`. Needs `WRITE`.
+    /// Disk waits have no deadline. Only the request's CPU budget is bounded.
+    #[idempotent]
+    #[on_failure(degrade)]
+    #[budget_us = 1_000]
+    fn sync(&mut self) -> Out<u32>;
+    /// End a partial wake from system suspend: every frozen row thaws and the
+    /// suspend comes back up (`suspend` answers). `NO_RESOURCE` when no
+    /// suspend is running; `UNSUPPORTED` without Kconfig `SUSPEND_FREEZER`.
+    /// Needs `WRITE`.
+    #[idempotent]
+    #[on_failure(degrade)]
+    #[deadline_ns = 1_000_000]
+    #[budget_us = 50]
+    fn wake_all(&mut self) -> Out<()>;
+}
+
+/// The interface id of [`EnergyPolicy`] (ASCII "EPOL").
+pub const ENERGY_POLICY_ID: u32 = 0x4550_4F4C;
+
+/// The energy policy: every setter needs `WRITE`, every reader `READ`.
+#[azos_interface(id = 0x4550_4F4C, level = 1)]
+pub trait EnergyPolicy {
     /// Choose the governor: `POLICY_GOV_FIXED` or `POLICY_GOV_DEADLINE_FLOOR`.
     #[on_failure(degrade)]
     #[deadline_ns = 5_000_000]
@@ -110,17 +147,18 @@ pub trait Power {
     #[deadline_ns = 5_000_000]
     #[budget_us = 200]
     fn set_power_cap(&mut self, domain: u32, mw: u32) -> Out<u32>;
-    /// Park the CPUs of `mask` (bit n = CPU n) and unpark the others.
+    /// Park the CPUs of `bits` among those of word `word` (bit n = CPU `64 * word + n`) and unpark the rest of that word.
+    /// `BAD_ARGUMENT` from `POWER_CPU_WORDS` on.
     #[on_failure(degrade)]
     #[deadline_ns = 5_000_000]
     #[budget_us = 200]
-    fn set_parked(&mut self, mask: u64) -> Out<u32>;
-    /// Place tasks of QoS class `class` on the domains of `domains` only
-    /// (bit d = domain d).
+    fn set_parked(&mut self, word: u32, bits: u64) -> Out<u32>;
+    /// Among the domains of word `word`, place tasks of QoS class `class` on those of `bits` only (bit n = domain
+    /// `64 * word + n`). `BAD_ARGUMENT` from `POWER_CPU_WORDS` on.
     #[on_failure(degrade)]
     #[deadline_ns = 5_000_000]
     #[budget_us = 200]
-    fn set_qos_domains(&mut self, class: u32, domains: u32) -> Out<u32>;
+    fn set_qos_domains(&mut self, class: u32, word: u32, bits: u64) -> Out<u32>;
     /// Report the battery: the charge the power service estimated (percent)
     /// and the degrade level it runs at. The kernel holds its reserve from
     /// this charge and records every change of level.
@@ -128,7 +166,7 @@ pub trait Power {
     #[deadline_ns = 5_000_000]
     #[budget_us = 200]
     fn report_battery(&mut self, soc_pct: u32, level: u32) -> Out<u32>;
-    /// A policy state word (`POLICY_STATE_*`). Needs `READ`.
+    /// A policy state word (`POLICY_STATE_*`, or a `policy_sel`). Needs `READ`.
     #[idempotent]
     #[on_failure(degrade)]
     #[deadline_ns = 1_000_000]
@@ -140,36 +178,18 @@ pub trait Power {
     #[deadline_ns = 1_000_000]
     #[budget_us = 50]
     fn stats(&self, sel: u32) -> Out<u64>;
-    /// Take CPU `cpu` offline (`on == 0`) or bring it back (`on == 1`). `OK`
-    /// with the number of tasks moved off the CPU (offline) or of CPUs online
-    /// (online); `REFUSED` with the `azos_sched::smp::hart_set::HotplugReason`
-    /// code when the change did not happen (recorded as rule `cpu-hotplug`);
-    /// `BAD_ARGUMENT` for `on > 1`; `UNSUPPORTED` without Kconfig `CPU_HOTPLUG`.
-    /// Needs `WRITE`. Takes as long as the CPU needs to drain (milliseconds):
-    /// no deadline, only the request's CPU budget is bounded, as `suspend`.
-    #[on_failure(degrade)]
-    #[budget_us = 1_000]
-    fn cpu_online(&mut self, cpu: u32, on: u32) -> Out<u32>;
-    /// Write back page and block caches and journals, then flush each mounted
-    /// volume's disk. The power service calls this before shutdown or reboot.
-    /// The kernel syncs again on orderly shutdown or reboot for callers without
-    /// the service. `OK` counts synced volumes. `FAULT` counts failed flushes
-    /// and those still pending at `POWER_OFF_STEP_TIMEOUT_MS`. Needs `WRITE`.
-    /// Disk waits have no deadline. Only the request's CPU budget is bounded.
-    #[idempotent]
-    #[on_failure(degrade)]
-    #[budget_us = 1_000]
-    fn sync(&mut self) -> Out<u32>;
-    /// End a partial wake from system suspend: every frozen row thaws and the
-    /// suspend comes back up (`suspend` answers). `NO_RESOURCE` when no
-    /// suspend is running; `UNSUPPORTED` without Kconfig `SUSPEND_FREEZER`.
-    /// Needs `WRITE`.
-    #[idempotent]
-    #[on_failure(degrade)]
-    #[deadline_ns = 1_000_000]
-    #[budget_us = 50]
-    fn wake_all(&mut self) -> Out<()>;
 }
+
+// A refusal record names a setter by its op number.
+const _: () = {
+    use azos_abi::power::*;
+    use EnergyPolicyIdl as P;
+    assert!(P::OP_SET_GOVERNOR as u64 == POLICY_SETTER_GOVERNOR && P::OP_SET_OPP_RANGE as u64 == POLICY_SETTER_OPP_RANGE);
+    assert!(P::OP_SET_HEADROOM as u64 == POLICY_SETTER_HEADROOM && P::OP_SET_RATE_LIMIT as u64 == POLICY_SETTER_RATE_LIMIT);
+    assert!(P::OP_SET_IDLE_DEPTH as u64 == POLICY_SETTER_IDLE_DEPTH && P::OP_SET_POWER_CAP as u64 == POLICY_SETTER_POWER_CAP);
+    assert!(P::OP_SET_PARKED as u64 == POLICY_SETTER_PARK && P::OP_SET_QOS_DOMAINS as u64 == POLICY_SETTER_QOS_DOMAINS);
+    assert!(P::OP_REPORT_BATTERY as u64 == POLICY_SETTER_BATTERY);
+};
 
 /// The interface id of [`DevicePower`] (ASCII "DPWR").
 pub const DEVICE_POWER_ID: u32 = 0x4450_5752;
@@ -206,6 +226,9 @@ pub const PM_STAT_CALLBACK_FAILS: u32 = 9;
 /// Records written since the device started (the record ring keeps the last
 /// [`runtime::RECORDS`]).
 pub const PM_STAT_RECORDED: u32 = 10;
+/// The device's name as its driver gives it, for a person to read: up to eight
+/// ASCII bytes, first byte lowest, zeroes after ([`runtime::RuntimePm::named`]).
+pub const PM_STAT_NAME: u32 = 11;
 /// `PM_STAT_RECORD_BASE + k` is the `k`-th newest record, packed by
 /// [`runtime::Record::pack`]: `0` when there is none yet.
 pub const PM_STAT_RECORD_BASE: u32 = 16;
@@ -341,42 +364,79 @@ pub mod runtime {
     }
 
     /// Prefix of the task-hosted endpoints the drivers serve [`DevicePower`]
-    /// on (`endpoint.pm-gpio`, `endpoint.pm-ina`): the driver's row holds
-    /// `READ` on its endpoint (it serves), the power service's row holds the
-    /// call right.
+    /// on: `endpoint.pm-<class>-<device>`. The driver's row holds `READ` on its
+    /// endpoint (it serves), the power service's row holds the call right.
     pub const ENDPOINT_PREFIX: &str = "endpoint.pm-";
-    /// The devices that serve it, by the name after [`ENDPOINT_PREFIX`]. A
-    /// device's key is its index plus one (0 is no device).
-    pub const DEVICES: [&str; 2] = ["gpio", "ina"];
-    /// The device key sits above the op classes in the badge.
-    pub const KEY_SHIFT: u32 = 8;
+    /// Upper half of a badge [`grant_badge`] stamps, so that no other
+    /// interface's badge reads as a device's.
+    const BADGE_TAG: u32 = 0x504D << 16;
+    /// The device class sits above the op classes in the badge.
+    const DEVICE_CLASS_SHIFT: u32 = 8;
 
-    /// The key of the device whose endpoint `target` names, `None` for any
-    /// other target.
-    pub fn endpoint_key(target: &str) -> Option<u32> {
-        let name = target.strip_prefix(ENDPOINT_PREFIX)?;
-        DEVICES.iter().position(|d| *d == name).map(|i| i as u32 + 1)
+    /// What a device is for, a fact of its signed row: it picks how long the
+    /// device may sit idle. The number travels in the badge.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(u8)]
+    pub enum DeviceClass {
+        /// Works on request only: suspending it leaves no input stale.
+        Io = 1,
+        /// A failsafe monitor, whose first read after a resume has to be a new
+        /// measurement.
+        Monitor = 2,
     }
 
-    /// The key of the device called `name`.
-    pub fn device_key(name: &str) -> Option<u32> {
-        DEVICES.iter().position(|d| *d == name).map(|i| i as u32 + 1)
+    impl DeviceClass {
+        pub const ALL: [DeviceClass; 2] = [DeviceClass::Io, DeviceClass::Monitor];
+
+        /// Its spelling in the endpoint's name.
+        pub const fn name(self) -> &'static str {
+            match self {
+                DeviceClass::Io => "io",
+                DeviceClass::Monitor => "monitor",
+            }
+        }
+    }
+
+    /// The class and the device the endpoint `target` names, `None` for a
+    /// target that is no device's or whose class does not exist.
+    pub fn endpoint_device(target: &str) -> Option<(DeviceClass, &str)> {
+        device_named(target.strip_prefix("endpoint.")?)
+    }
+
+    /// [`endpoint_device`] of the endpoint's own name (`pm-io-gpio`).
+    pub fn device_named(name: &str) -> Option<(DeviceClass, &str)> {
+        let (class, device) = name.strip_prefix("pm-")?.split_once('-')?;
+        let class = DeviceClass::ALL.into_iter().find(|c| c.name() == class)?;
+        (!device.is_empty()).then_some((class, device))
     }
 
     /// The badge the kernel stamps on a calling grant of the endpoint `target`
-    /// with rights `perms` (`CapPerms` bits): the device's key, and the op
+    /// with rights `perms` (`CapPerms` bits): the device's class, and the op
     /// classes the grant carries. Holding the grant at all is the right to
     /// observe ([`CLASS_READ`]: `READ` itself means *serve* on an endpoint, so
     /// it cannot spell the class); `WRITE` and `EXEC` map to their classes.
     /// `None` for a target that is no device's.
     pub fn grant_badge(target: &str, perms: u8) -> Option<u32> {
-        let key = endpoint_key(target)?;
-        Some(key << KEY_SHIFT | (CLASS_READ | perms & (CLASS_WRITE | CLASS_EXEC)) as u32)
+        endpoint_device(target).map(|(class, _)| kernel_badge(class, perms))
     }
 
-    /// The device key a badge stamped by [`grant_badge`] carries (0: none).
-    pub const fn badge_key(badge: u32) -> u32 {
-        badge >> KEY_SHIFT
+    /// The badge of [`grant_badge`] for a device of `class`: what the kernel calls it with.
+    pub const fn kernel_badge(class: DeviceClass, perms: u8) -> u32 {
+        let ops = CLASS_READ | perms & (CLASS_WRITE | CLASS_EXEC);
+        BADGE_TAG | (class as u32) << DEVICE_CLASS_SHIFT | ops as u32
+    }
+
+    /// The class of the device behind a badge [`grant_badge`] stamped, `None`
+    /// for any other badge.
+    pub fn badge_class(badge: u32) -> Option<DeviceClass> {
+        let stamped = |c: &DeviceClass| badge & !0xFF == BADGE_TAG | (*c as u32) << DEVICE_CLASS_SHIFT;
+        DeviceClass::ALL.into_iter().find(stamped)
+    }
+
+    /// The bytes of a [`PM_STAT_NAME`] word before the first that does not print.
+    pub fn device_name(word: u64) -> ([u8; 8], usize) {
+        let name = word.to_le_bytes();
+        (name, name.iter().position(|b| !b.is_ascii_graphic()).unwrap_or(name.len()))
     }
 
     /// What the ledger lets a device's wakelocks do: the quota of the
@@ -536,6 +596,7 @@ pub mod runtime {
         next_id: u32,
         pub counters: Counters,
         ring: [Record; RECORDS],
+        name: u64,
     }
 
     const NO_RECORD: Record = Record { t_ns: 0, event: Event::Suspend, arg: 0 };
@@ -562,7 +623,18 @@ pub mod runtime {
                     recorded: 0,
                 },
                 ring: [NO_RECORD; RECORDS],
+                name: 0,
             }
+        }
+
+        /// The same device, called `name` in [`PM_STAT_NAME`] (its first eight bytes).
+        pub fn named(mut self, name: &str) -> RuntimePm {
+            let mut word = [0u8; 8];
+            for (to, from) in word.iter_mut().zip(name.bytes()) {
+                *to = from;
+            }
+            self.name = u64::from_le_bytes(word);
+            self
         }
 
         fn record(&mut self, t_ns: u64, event: Event, arg: u32) {
@@ -786,6 +858,7 @@ pub mod runtime {
                 PM_STAT_REFUSED => c.refused as u64,
                 PM_STAT_CALLBACK_FAILS => c.callback_fails as u64,
                 PM_STAT_RECORDED => c.recorded as u64,
+                PM_STAT_NAME => self.name,
                 s if (PM_STAT_RECORD_BASE..PM_STAT_RECORD_BASE + RECORDS as u32).contains(&s) => {
                     self.record_at((s - PM_STAT_RECORD_BASE) as usize).map_or(0, |r| r.pack())
                 }

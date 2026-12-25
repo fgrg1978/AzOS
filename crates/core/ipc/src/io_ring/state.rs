@@ -209,19 +209,20 @@ pub(super) static IO_RINGS: SpinLock<IoRingTable> = SpinLock::new(IoRingTable {
 /// never take.
 pub(super) struct Drain {
     blocks: bool,
-    pins: [u32; RING_MAX_REGBUFS],
+    /// The object and the Domain of each ([`PinnedBuf`]).
+    pins: [(u32, u32); RING_MAX_REGBUFS],
 }
 
 impl Drain {
-    pub(super) const NONE: Self = Self { blocks: false, pins: [0; RING_MAX_REGBUFS] };
+    pub(super) const NONE: Self = Self { blocks: false, pins: [(0, 0); RING_MAX_REGBUFS] };
 
     /// Give the pins back and wake the worker if it has requests to drain.
     /// No table lock held.
     pub(super) fn finish(self) {
         if let Some(ops) = ops_table() {
-            for r in self.pins {
+            for (r, holder) in self.pins {
                 if r != 0 {
-                    (ops.buf_unpin)(r);
+                    (ops.buf_unpin)(r, holder);
                 }
             }
             if self.blocks {
@@ -259,7 +260,7 @@ pub(super) unsafe fn vacate_resources(i: usize) -> Drain {
     // Canary `ioring-regbuf-leak-canary`: the pins are forgotten with the slot.
     if !cfg!(feature = "ioring-regbuf-leak-canary") {
         for (pin, b) in out.pins.iter_mut().zip(regs.e.iter()) {
-            *pin = b.r;
+            *pin = (b.r, b.holder);
         }
     }
     *regs = RegBufSet::EMPTY;
@@ -313,9 +314,7 @@ pub fn io_ring_create_ref(owner_task: usize) -> Option<(u32, usize)> {
 pub(super) fn free_ring(phys: usize, pages: u32) {
     let at = azos_mm::addr::PhysAddr::new(phys);
     match pages {
-        1 => {
-            let _ = azos_mm::pmm::free_page(at);
-        }
+        1 => azos_mm::pmm::free_page(at),
         n => azos_mm::pmm::free_run(at, n as usize),
     }
 }
@@ -604,19 +603,11 @@ fn post_gone((link, r): (PortLink, u32), code: u16) {
 /// index is not the one it names, `Closed` while a submit pass is in flight on
 /// it (retry).
 pub fn io_ring_destroy_ref(r: u32) -> Result<(), IoRingCapError> {
-    destroy_in_epoch(r, None)
-}
-
-/// [`io_ring_destroy_ref`], and with `Some(epoch)` only the incarnation drawn under that wrap epoch: a rollback must not take a ring that reused the same generation after a wrap.
-pub(super) fn destroy_in_epoch(r: u32, epoch: Option<u32>) -> Result<(), IoRingCapError> {
     let mut poller = 0;
     let mut drain = Drain::NONE;
     let (done, link) = {
         let mut rings = IO_RINGS.lock_irqsave();
         let i = live_index(&rings, r)?;
-        if !epoch_ok(&rings, i, epoch) {
-            return Err(IoRingCapError::Cap(CapError::Stale));
-        }
         let link = rings[i].link;
         (destroy_locked(&mut rings[i], &mut poller, &mut drain), link)
     };
@@ -670,36 +661,9 @@ pub fn io_ring_destroy_mapped_ref(
     tid: u32,
     unmap: fn(va: usize, phys: usize, pages: usize),
 ) -> Result<(), IoRingCapError> {
-    destroy_mapped_in_epoch(r, None, tid, unmap)
-}
-
-/// [`io_ring_destroy_mapped_ref`] of the incarnation `epoch` names: the rollback of a create.
-pub fn io_ring_destroy_mapped_created(
-    r: u32,
-    epoch: u32,
-    tid: u32,
-    unmap: fn(va: usize, phys: usize, pages: usize),
-) -> Result<(), IoRingCapError> {
-    destroy_mapped_in_epoch(r, Some(epoch), tid, unmap)
-}
-
-/// Whether slot `i` holds the incarnation `epoch` names; any, for `None`.
-fn epoch_ok(rings: &IoRingTable, i: usize, epoch: Option<u32>) -> bool {
-    cfg!(feature = "create-rollback-epochless-canary") || epoch.is_none_or(|e| e == rings.epoch[i])
-}
-
-fn destroy_mapped_in_epoch(
-    r: u32,
-    epoch: Option<u32>,
-    tid: u32,
-    unmap: fn(va: usize, phys: usize, pages: usize),
-) -> Result<(), IoRingCapError> {
     let (phys, pages, va, poller, link, drain) = {
         let mut rings = IO_RINGS.lock_irqsave();
         let i = live_index(&rings, r)?;
-        if !epoch_ok(&rings, i, epoch) {
-            return Err(IoRingCapError::Cap(CapError::Stale));
-        }
         let state = &mut rings[i];
         if state.in_flight || (state.user_va != 0 && state.owner_task != tid as usize) {
             return Err(IoRingCapError::Closed);
@@ -719,6 +683,73 @@ fn destroy_mapped_in_epoch(
     sqpoll_wake(poller);
     post_gone((link, r), CODE_REVOKED);
     Ok(())
+}
+
+/// Undo the create of ring `r`, which no capability names. Only the incarnation `epoch` names: a ring that reused the
+/// generation after a wrap is another's. The page leaves `tid`'s address space first (`unmap`, no lock held).
+///
+/// Nobody could ask again for a refusal, so a pass that holds the ring (the worker, on a wake meant for the slot's last
+/// ring) does not stop this: that pass frees it as it ends, as at an owner's exit.
+/// Canary `create-rollback-epochless-canary`: the generation alone is compared.
+pub fn io_ring_destroy_mapped_created(
+    r: u32,
+    epoch: u32,
+    tid: u32,
+    unmap: fn(va: usize, phys: usize, pages: usize),
+) -> Result<(), IoRingCapError> {
+    let created = |rings: &IoRingTable| -> Result<usize, IoRingCapError> {
+        let i = live_index(rings, r)?;
+        if epoch != rings.epoch[i] && !cfg!(feature = "create-rollback-epochless-canary") {
+            return Err(IoRingCapError::Cap(CapError::Stale));
+        }
+        Ok(i)
+    };
+    let (va, phys, pages) = {
+        let mut rings = IO_RINGS.lock_irqsave();
+        let i = created(&rings)?;
+        let state = &mut rings[i];
+        if state.user_va != 0 && state.owner_task != tid as usize {
+            return Err(IoRingCapError::Closed);
+        }
+        (core::mem::take(&mut state.user_va), state.phys_addr, state.pages)
+    };
+    if va != 0 {
+        unmap(va, phys, pages as usize);
+    }
+    let (poller, drain) = {
+        let mut rings = IO_RINGS.lock_irqsave();
+        let i = created(&rings)?;
+        give_up_locked(&mut rings[i], i)
+    };
+    if let Some(d) = drain {
+        d.finish();
+    }
+    sqpoll_wake(poller);
+    Ok(())
+}
+
+/// The owner of live ring `i` lets go of it, table lock held: freed here, or by the pass in flight as it ends
+/// ([`release_ring`]), which `active = false` makes the last. Answers its SQ poller, to wake, and what to drain.
+fn give_up_locked(state: &mut IoRingState, i: usize) -> (u32, Option<Drain>) {
+    let poller = state.poller_tid;
+    // The Domain gets the page and the entry back now: it can outlive the owner task (a thread's exec takes the
+    // process over), and the owner's slot may be reused before the pass ends.
+    // Canary `io-ring-exit-keeps-charge-canary`.
+    if !cfg!(feature = "io-ring-exit-keeps-charge-canary") {
+        uncharge_owner(state);
+        state.charged = false;
+    }
+    if state.in_flight {
+        state.active = false;
+        state.orphaned = true;
+        return (poller, None);
+    }
+    let (phys, pages) = (state.phys_addr, state.pages);
+    // SAFETY: active, not in flight, under the table lock.
+    let drain = unsafe { vacate_resources(i) };
+    *state = IoRingState::empty();
+    free_ring(phys, pages);
+    (poller, Some(drain))
 }
 
 /// The destroy body, table lock held. `empty()` clears the generation.
@@ -847,36 +878,9 @@ pub fn io_ring_release_all(tid: u32) {
             if !state.active || state.owner_task != tid as usize {
                 continue;
             }
-            pollers[i] = state.poller_tid;
-            if state.in_flight {
-                // Deferred: hand the free to `release_ring`. Clearing `active`
-                // first is what makes this safe — `claim_ring` will refuse from
-                // here on, so exactly one pass remains and it owns the free.
-                state.active = false;
-                state.orphaned = true;
-                // The charge goes back now, from the key stored at create: the
-                // page's free waits for the pass, the Domain's room does not
-                // (and the owner's slot may be reused before the pass ends).
-                // Canary `io-ring-exit-keeps-charge-canary`.
-                if !cfg!(feature = "io-ring-exit-keeps-charge-canary") {
-                    uncharge_owner(state);
-                    state.charged = false;
-                }
-                None
-            } else {
-                let (phys, pages) = (state.phys_addr, state.pages);
-                // The creator's Domain gets the page and the entry back: it can
-                // outlive the owner task (a thread's exec takes the process over).
-                // Canary `io-ring-exit-keeps-charge-canary`: the exit keeps them.
-                if !cfg!(feature = "io-ring-exit-keeps-charge-canary") {
-                    uncharge_owner(state);
-                }
-                // SAFETY: active, not in flight, under the table lock.
-                let drain = unsafe { vacate_resources(i) };
-                *state = IoRingState::empty();
-                free_ring(phys, pages);
-                Some(drain)
-            }
+            let (poller, drain) = give_up_locked(state, i);
+            pollers[i] = poller;
+            drain
         };
         if let Some(d) = drain {
             d.finish();

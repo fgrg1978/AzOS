@@ -502,6 +502,11 @@ pub fn syscall_entry_fast(num: u64) -> SyscallEntry {
 /// `SYS_IPC_CALL` / `SYS_IPC_REPLY_ACCEPT`).
 #[inline(always)]
 pub fn syscall_verdict(num: u64) -> SyscallEntry {
+    if cfg!(feature = "bench-slow-canary") {
+        for turn in 0..16u32 {
+            core::hint::black_box(turn);
+        }
+    }
     // AQ11: Syscall filter. Checked on the task slot in place
     // (`current_syscall_verdict`), so no copy of the filter is made per syscall,
     // and on the full number: one past `u16::MAX` is refused, never compared by
@@ -883,7 +888,7 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
             // are the same value (the generation only advances on
             // free), so this matches exactly the WaitReason the
             // client blocked on.
-            azos_ipc::endpoint::label::enter(replier_tid, 0);
+            azos_ipc::endpoint::label::leave(replier_tid);
             azos_sched::wait::wake_fast_ipc_client_tid(
                 caller_tid, handle);
             // The answer ends the call: the server gives back the caller's
@@ -940,7 +945,7 @@ fn fast_ipc_reply_accept(handle: u64, words: [u64; 4], out: &mut SyscallOut) -> 
     match reply {
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
             // Out of the answered request, whatever the next accept finds.
-            azos_ipc::endpoint::label::enter(server_tid, 0);
+            azos_ipc::endpoint::label::leave(server_tid);
             fast_ipc_accept_into_waking(out, server_idx, server_tid, Some(next), Some((caller_tid, handle)))
         }
         azos_ipc::FastIpcReply::Stale => azos_abi::error::Status::Over.to_syscall_ret(),
@@ -974,7 +979,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         SYS_FUTEX_WAKE    => crate::vdso_notify::sys_futex_wake(a0, a1, a2, a3, a4),
         // Spawn with a request block, and the stop of a Domain by its handle.
         SYS_SPAWN_EX     => crate::ushell::sys_spawn_ex(a0, a1, a2),
-        SYS_STOP         => crate::domain_cap::sys_stop(a0, a1, a2, a3, a4),
+        SYS_STOP         => crate::domain_cap::sys_stop([a0, a1, a2, a3, a4], out),
         // D6: the operations on a handle (`crate::invoke`).
         SYS_INVOKE => crate::invoke::sys_invoke(a0, a1, a2, a3, a4, a5, out),
         SYS_IPC_REPLY_DELEGATE => crate::thread_cap::sys_ipc_reply_delegate(a0, a1),

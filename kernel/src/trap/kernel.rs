@@ -12,7 +12,7 @@ use super::foreign::ForeignRegs;
 pub(crate) trait ForeignRegs {}
 #[cfg(not(feature = "personality-foreign"))]
 impl<T> ForeignRegs for T {}
-use azos_arch_api::Frame;
+use azos_arch_api::{FaultKind, Frame};
 use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, SyscallServices};
 use azos_syscall::trap::irq::Resched;
 
@@ -38,18 +38,10 @@ pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
     /// Out of line and not cold: a cold callee reshapes the hot caller.
     #[cfg(feature = "personality-linux")]
     fn deliver_work(&mut self, from_syscall: bool);
-    fn irq_stack_intact(_cpu: usize) -> bool {
-        true
-    }
-    fn probe(_num: u64) -> Option<u64> {
-        None
-    }
-    fn arch_page_fault(&mut self) -> bool {
-        false
-    }
-    fn arch_exception(&mut self) -> Disposition {
-        Disposition::Default
-    }
+    /// Before the page-fault policy. `true`: the ISA ended this fault itself.
+    fn arch_page_fault(&mut self) -> bool;
+    /// Before the exception policy, which `Disposition::Default` leaves the fault to.
+    fn arch_exception(&mut self) -> Disposition;
     fn print(&self, what: &str);
     fn print_kernel_fault(&self, f: &KernelFault);
 }
@@ -62,11 +54,6 @@ pub struct Kernel;
 impl<F: ArchFrame> SyscallServices<F> for Kernel {
     type Entry = SyscallEntry;
     type Exec = azos_sched::ExecHandoff;
-
-    #[inline(always)]
-    fn probe(num: u64) -> Option<u64> {
-        F::probe(num)
-    }
 
     #[inline(always)]
     fn interrupts_on() {
@@ -334,7 +321,7 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
                 Demand::Resolved
             }
             azos_mm::vmm::UserFault::Spurious => Demand::Resolved,
-            azos_mm::vmm::UserFault::QuotaRefused => Demand::QuotaRefused,
+            azos_mm::vmm::UserFault::OutOfMemory => Demand::OutOfMemory,
             azos_mm::vmm::UserFault::No => Demand::No,
         }
     }
@@ -363,17 +350,20 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
         );
     }
 
-    fn mm_quota(va: u64) {
-        record_memory_kill(azos_decision::MemKillReason::Quota);
+    fn integrity_fault(kind: FaultKind, pc: u64, cause: u32) {
+        use azos_decision::{record, Rule, Verdict};
+        record(Rule::HwIntegrity, Verdict::Refuse, azos_sched::current_task_tid(), [kind as u64, pc, u64::from(cause)]);
+    }
+
+    fn demand_oom(va: u64) {
+        record_memory_kill(azos_decision::MemKillReason::DemandOom);
         azos_records::kerr!();
-        azos_records::kerr!("[PAGE FAULT] MEMORY LIMIT at {:#x}: the first touch of a reserved page needs \
-                             kernel memory (its slot words) the task's Domain has no room for", va);
+        azos_records::kerr!("[PAGE FAULT] OUT OF MEMORY at {:#x}: the first touch of a page the task may use found no free frame", va);
         azos_records::kerr!("  task: {} (tid {})", azos_sched::current_task_name(), azos_sched::current_task_tid());
-        // Durable, as the COW out-of-memory record: `action_code` 0 = the
-        // page-fault arm of the trap policy.
+        // `action_code` 1: the first touch.
         let _ = azos_actuation::logger::log_safety_violation_durable(
-            azos_actuation::logger::SAFETY_MM_QUOTA_FAULT,
-            0,
+            azos_actuation::logger::SAFETY_COW_OOM,
+            1,
             va as u32,
         );
     }
@@ -474,6 +464,17 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
         azos_arch::ARCH.shutdown()
     }
 
+    fn hw_error(cause: u32, e: &azos_arch_api::ras::HwError) {
+        super::ras::note(cause, e);
+    }
+
+    fn user_copy_recovery(pc: u64) -> Option<u64> {
+        if !azos_limits::RAS_USER_COPY {
+            return None;
+        }
+        azos_arch_api::ArchPlatform::user_copy_recovery(&azos_arch::ARCH, pc as usize).map(|at| at as u64)
+    }
+
     #[inline(always)]
     fn arch_page_fault(frame: &mut F) -> bool {
         frame.arch_page_fault()
@@ -506,7 +507,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
 
     #[inline(always)]
     fn irq_stack_intact(cpu: usize) -> bool {
-        F::irq_stack_intact(cpu)
+        crate::boot::irq_stack_magic_intact(cpu)
     }
 
     #[inline(always)]

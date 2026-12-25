@@ -202,6 +202,12 @@ pub(crate) const OUTSIDE_GGA: &[u8] =
 /// [`OUTSIDE_GGA`]'s latitude in the geofence's unit.
 #[cfg(any(feature = "geofence-smoke", all(feature = "ktest", feature = "geofence")))]
 pub(crate) const OUTSIDE_LAT_UDEG: i32 = 48_144_100;
+/// The fence's centre, 11 m north of the simulated fix: the bus tells this receiver's position from the simulated one.
+#[cfg(any(feature = "geofence-smoke", all(feature = "ktest", feature = "geofence")))]
+const CENTRE_GGA: &[u8] =
+    b"$GPGGA,120000.00,4808.1120,N,01134.9200,E,1,04,1.10,519.0,M,47.0,M,,*5F\r\n";
+#[cfg(any(feature = "geofence-smoke", all(feature = "ktest", feature = "geofence")))]
+const CENTRE_LAT_UDEG: i32 = 48_135_200;
 
 #[cfg(any(feature = "geofence-smoke", all(feature = "ktest", feature = "geofence")))]
 /// `[GEOFENCE] FAILED` lines printed, for [`safety_geofence_breach_latches_estop`].
@@ -215,7 +221,7 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
         geofence_disable, geofence_set, geofence_status, safety_check,
         GeofenceStatus, SafetyViolation,
     };
-    use azos_behavior::sensor_bus::{deg7_to_udeg, SENSOR_BUS};
+    use azos_behavior::sensor_bus::SENSOR_BUS;
     use azos_behavior::types::SensorState;
 
     /// One `sensor-ahrs` GPS publish period.
@@ -232,26 +238,36 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
         s
     }
 
-    let mut s = poll();
-    let mut polls: u32 = 1;
-    while s.gps_fix == 0 && polls < MAX_POLLS { s = poll(); polls += 1; }
-    if s.gps_fix == 0 {
+    fn at(s: &SensorState, lat_udeg: i32) -> bool {
+        s.gps_fix != 0 && s.gps_lat_udeg == lat_udeg
+    }
+
+    /// The receiver says `gga` before every poll, so the fix does not go stale (read as none) while this waits for it.
+    fn poll_at(gga: &[u8], lat_udeg: i32) -> SensorState {
+        let mut polls = 0;
+        loop {
+            azos_gps::gps_receive(gga, azos_time::now());
+            let s = poll();
+            polls += 1;
+            if at(&s, lat_udeg) || polls == MAX_POLLS { return s; }
+        }
+    }
+
+    let s = poll_at(CENTRE_GGA, CENTRE_LAT_UDEG);
+    if !at(&s, CENTRE_LAT_UDEG) {
         GEOFENCE_FAILS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        kprintln!("[GEOFENCE] FAILED: no GPS fix reached the sensor bus in {} polls", polls);
+        kprintln!("[GEOFENCE] FAILED: the receiver's fix did not reach the sensor bus in {} polls (lat_udeg={} fix={})",
+                  MAX_POLLS, s.gps_lat_udeg, s.gps_fix);
         return;
     }
 
-    let centre = azos_gps::CH_GPS.read().val;
-    geofence_set(deg7_to_udeg(centre.lat_deg7), deg7_to_udeg(centre.lon_deg7), RADIUS_M);
-    // A fix goes stale (reads as none) while the host keeps its publisher off.
-    let mut s = poll();
-    let mut polls: u32 = 1;
-    // `canary=geofence-stale-read`: no wait, and this read is stale.
+    geofence_set(s.gps_lat_udeg, s.gps_lon_udeg, RADIUS_M);
+    let mut s = poll_at(CENTRE_GGA, CENTRE_LAT_UDEG);
+    // `canary=geofence-stale-read`: this read is stale.
     if canary!("geofence-stale-read") {
         s.gps_fix = 0;
         s.gps_satellites = 0;
     }
-    while !canary!("geofence-stale-read") && s.gps_fix == 0 && polls < MAX_POLLS { s = poll(); polls += 1; }
     let status = geofence_status(&s);
     if status != GeofenceStatus::Inside {
         GEOFENCE_FAILS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -266,17 +282,7 @@ pub(crate) fn geofence_smoke_task(_arg: usize) {
     // Stamp the e-stop before the breach exists. The behaviour loop may latch first, and L0 then answers RemoteEstop. The stamp tells this breach from an earlier stop.
     let estop_before = azos_behavior::safety::estop_is_active();
 
-    let mut accepted = false;
-    for &b in OUTSIDE_GGA { accepted |= azos_gps::gps_feed_byte(b); }
-    if !accepted {
-        GEOFENCE_FAILS.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
-        kprintln!("[GEOFENCE] FAILED: the GPS driver rejected the injected GGA sentence");
-        geofence_disable();
-        return;
-    }
-    let mut s = poll();
-    let mut polls: u32 = 1;
-    while (s.gps_lat_udeg != OUTSIDE_LAT_UDEG || s.gps_fix == 0) && polls < MAX_POLLS { s = poll(); polls += 1; }
+    let s = poll_at(OUTSIDE_GGA, OUTSIDE_LAT_UDEG);
     let status = geofence_status(&s);
     let verdict = safety_check(&s);
     // L0 says GeofenceViolation, or the loop latched first. The latch counts only if the e-stop was clear before the injection and the fix reads Outside.

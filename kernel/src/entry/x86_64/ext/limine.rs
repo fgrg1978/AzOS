@@ -85,6 +85,10 @@ static REQ_SMP: SmpRequest = SmpRequest { req: Request::new(lm::ID_SMP), flags: 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static REQ_MODULE: Request = Request::new(lm::ID_MODULE);
+/// The kernel file itself: the partition Limine read it from.
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static REQ_EXECUTABLE_FILE: Request = Request::new(lm::ID_EXECUTABLE_FILE);
 #[used]
 #[unsafe(link_section = ".limine_requests_end")]
 static REQUESTS_END: Words<2> = Words(UnsafeCell::new(lm::REQUESTS_END_MARKER));
@@ -275,6 +279,7 @@ pub extern "C" fn limine_prepare() -> u64 {
         kernel_address: REQ_KERNEL_ADDRESS.response(),
         module: REQ_MODULE.response(),
         efi_system_table: REQ_EFI_SYSTEM_TABLE.response(),
+        executable_file: REQ_EXECUTABLE_FILE.response(),
     };
     let text_start = addr_of!(_text_start) as u64;
     let image_end = addr_of!(_kernel_end) as u64;
@@ -394,6 +399,11 @@ fn handoff() -> &'static Handoff {
 /// framebuffer console.
 pub fn framebuffer() -> Option<FbInfo> {
     handoff().snap.fb
+}
+
+/// GPT GUIDs of the disk and the partition Limine read the kernel from.
+pub fn boot_partition() -> Option<([u8; 16], [u8; 16])> {
+    handoff().snap.boot_part
 }
 
 /// The `[LIMINE]` boot-log lines: what was loaded where, and the answers the

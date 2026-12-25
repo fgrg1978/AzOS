@@ -179,9 +179,9 @@ fn base(function: u64, arg: u64) -> SbiRet {
     }
 }
 
-/// A later deadline drops a timer interrupt that was already pending.
+/// The guest names a value of its `time` CSR; the monitor's clock counts ticks. A later deadline drops a timer interrupt that was already pending.
 fn set_timer(deadline: u64, caller: usize, host: &mut dyn HypercallHost) -> Handled {
-    host.arm_timer(caller, deadline, LINE_TIMER);
+    host.arm_timer(caller, azos_arch_api::clock_scale::COUNTER.ticks_ceil(deadline), LINE_TIMER);
     done(SbiRet::ok(0))
 }
 

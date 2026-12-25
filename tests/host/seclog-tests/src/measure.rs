@@ -6,7 +6,7 @@
 use super::tool::file;
 use super::Boot;
 use azos_crypto::dice::MeasureEvent;
-use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, DmaCounts, CHAIN_RECORD, LOG_SEALED};
+use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, pcr_closed, DmaCounts, CHAIN_RECORD, FIRMWARE_LOG_RECORD, LOG_SEALED};
 use azos_decision::{Rule, Verdict as Decision};
 use azos_seclog::{kind, Backend, Class, Event, Hash};
 use seclog_verify::measure::{check, parse_pcr, parse_reference, Replay};
@@ -43,7 +43,7 @@ fn tpm_boot(events: &[MeasureEvent]) -> Boot {
 }
 
 fn replay(reference: &[MeasureEvent]) -> Replay {
-    let pcrs = reference.iter().map(|e| (BASE + e.stage - 1, pcr_after(&extended(e)))).collect();
+    let pcrs = reference.iter().map(|e| (BASE + e.stage - 1, pcr_closed(&pcr_after(&extended(e))))).collect();
     Replay { reference: reference.to_vec(), seed: None, pcrs, pcr_base: BASE, no_tpm: false }
 }
 
@@ -97,6 +97,31 @@ fn wrong_pcr_is_evidence() {
     let (v, out) = run(&tpm_boot(&STAGES), &r);
     assert_eq!(v, Verdict::Evidence, "{out}");
     assert!(out.starts_with(&format!("PCR {} reads", BASE + 1)), "{out}");
+}
+
+#[test]
+fn firmware_log_is_no_stage() {
+    for (verdict, want) in [(Decision::Admit, Verdict::Intact), (Decision::Refuse, Verdict::Incomplete)] {
+        let mut b = Boot::new(Backend::TpmNv, [0; 32]);
+        record(&mut b, verdict, 4, [FIRMWARE_LOG_RECORD, 7, 12]);
+        for e in &STAGES {
+            stage_record(&mut b, e);
+        }
+        closing_record(&mut b, &STAGES, Decision::Admit);
+        b.seal();
+        let (v, out) = run(&b, &replay(&STAGES));
+        assert_eq!(v, want, "{out}");
+    }
+}
+
+#[test]
+fn open_pcr_replays_clean() {
+    let mut r = replay(&STAGES);
+    r.pcrs[1].1 = pcr_after(&extended(&STAGES[1]));
+    assert_eq!(run(&tpm_boot(&STAGES), &r).0, Verdict::Intact);
+    r.pcrs[1].1 = pcr_closed(&r.pcrs[1].1);
+    r.pcrs[1].1 = pcr_closed(&r.pcrs[1].1);
+    assert_eq!(run(&tpm_boot(&STAGES), &r).0, Verdict::Evidence, "a second separator is another history");
 }
 
 #[test]

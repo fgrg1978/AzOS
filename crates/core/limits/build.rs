@@ -134,8 +134,16 @@ fn validate_isa_levels(cfg: &ConfigMap) {
             }
         }
     }
-    if on("ARCH_RISCV64") && on("RISCV64_LEVEL_RV64GCV") && on("RV_V_PROBE") {
-        bad.push("RV_V is probe but the level rv64gcv says every hart has V: use require (or n)".to_string());
+    if on("ARCH_RISCV64") {
+        let (v, rva22, rva23) = (on("RISCV64_LEVEL_RV64GCV"), on("RISCV64_LEVEL_RVA22S64"), on("RISCV64_LEVEL_RVA23S64"));
+        let has = |yes: bool, exts: &'static [&'static str]| if yes { exts } else { &[] };
+        for ext in has(v || rva23, &["V"]).iter()
+            .chain(has(rva22 || rva23, &["ZBA", "ZBB", "ZBS", "ZICBOM", "ZICBOZ", "ZIHINTPAUSE", "SVPBMT", "SVINVAL"]))
+            .chain(has(rva23, &["ZAWRS", "SVNAPOT", "SSTC", "SSCOFPMF"])) {
+            if on(&format!("RV_{ext}_PROBE")) {
+                bad.push(format!("RV_{ext} is probe but the level says every hart has it: use require (or n)"));
+            }
+        }
     }
     if !bad.is_empty() {
         panic!("validation FAIL: ISA level and extension choices disagree:\n  {}\n\
@@ -500,7 +508,7 @@ fn run_validations(cfg: &ConfigMap) {
     // A TX batch must fit the frames the ring holds (2 descriptors per frame)
     // or it fills the ring before the doorbell. Absent keys (an old .config)
     // are skipped; the Rust side then fails on the missing const.
-    for key in ["NET_VIRTIO_RXQ_SIZE", "NET_VIRTIO_TXQ_SIZE"] {
+    for key in ["NET_VIRTIO_RXQ_SIZE", "NET_VIRTIO_TXQ_SIZE", "VIRTIO_QUEUE_SIZE"] {
         if let Some(q) = get_u64(cfg, key) {
             if q < 2 || q > 256 || (q & (q - 1)) != 0 {
                 panic!(

@@ -45,6 +45,16 @@ window-overlap-canary = []
 window-bus-canary = []
 # Canary: a window may lie over another device's registers.
 window-other-canary = []
+# Gate canary: a stage binds in slot order, whatever a device needs of another.
+links-ignored-canary = []
+# Gate canary: a handle names whatever device its slot has now.
+handle-no-generation-canary = []
+# Gate canary: what a process claimed stays claimed after it.
+claims-outlive-canary = []
+# Gate canary: the slot of a device that left is free though a program still maps its registers.
+slot-reused-while-held-canary = []
+# A device is taken whose registers lie in a page a program still maps.
+add-under-map-canary = []
 # Canary: a kernel that fails closed on a full protected-range table still hands ring 3 its windows.
 window-unchecked-canary = []
 # Canary: a window shows the MSI-X table and pending bits it holds, and a PCI host bridge's window is no core block.

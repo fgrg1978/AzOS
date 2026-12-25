@@ -151,7 +151,7 @@ fn the_dev_clients_table_names_every_public_function() {
 #[test]
 fn the_pipe_stages_are_the_images_the_shell_can_start() {
     let stages = pipe_stages();
-    for tool in ["TOOLBOX.ELF", "COREUTIL.ELF", "POWER.ELF", "FLIGHT.ELF", "BEHAVIOR.ELF", "CONFIG.ELF", "OTA.ELF", "TRACECTL.ELF", "WHY.ELF", "PKG.ELF"] {
+    for tool in ["TOOLBOX.ELF", "COREUTIL.ELF", "POWER.ELF", "FLIGHT.ELF", "BEHAVIOR.ELF", "CONFIG.ELF", "OTA.ELF", "TRACECTL.ELF", "WHY.ELF", "INSTALL.ELF", "AZPKG.ELF"] {
         assert!(stages.iter().any(|s| s == tool), "{tool} is started by the shell and is not a pipe stage: {stages:?}");
     }
     assert!(!stages.iter().any(|s| s == "SH.ELF"), "the shell is no stage of its own pipelines");
@@ -383,7 +383,7 @@ fn a_third_party_row_lists_only_what_the_personality_reaches() {
 fn native_rows_within_package_bounds() {
     use azos_abi::invoke::{op_class, op_kind};
     use azos_abi::syscall_nr as nr;
-    let pkg = crate::package_images::whole_profile("PKG.ELF", NO_IFACES);
+    let pkg = crate::package_images::whole_profile("AZPKG.ELF", NO_IFACES);
     let pkg_filter = image_filter(&pkg);
     let mut names: BTreeSet<&str> = IMAGE_PROFILES.iter().chain(THIRDPARTY_PROFILES).map(|p| p.image).collect();
     assert!(!THIRDPARTY_NATIVE_PROFILES.is_empty());

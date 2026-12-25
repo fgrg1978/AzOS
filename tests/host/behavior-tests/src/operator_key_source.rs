@@ -17,6 +17,10 @@ fn fresh() -> super::flight_recorder::RecorderGuard {
     g
 }
 
+fn pinned(key: &[u8; 32]) -> super::logger::OperatorPin {
+    super::logger::OperatorPin { fp: operator_key_fp(key), sequence: 0 }
+}
+
 fn unasked() -> VolumeKey {
     panic!("the volume's key was asked for")
 }
@@ -92,9 +96,9 @@ fn bad_volume_key_provisions_nothing() {
 #[test]
 fn spoiled_topology_bars_volume_key() {
     for (pin, refused, why) in [
-        (Some(operator_key_fp(&SIGNED)), true, Barred::Pinned),
-        (Some(operator_key_fp(&SIGNED)), false, Barred::Pinned),
-        (Some(operator_key_fp(&LOOSE)), false, Barred::Pinned),
+        (Some(pinned(&SIGNED)), true, Barred::Pinned),
+        (Some(pinned(&SIGNED)), false, Barred::Pinned),
+        (Some(pinned(&LOOSE)), false, Barred::Pinned),
         (None, true, Barred::SetRefused),
     ] {
         let _g = fresh();
@@ -114,7 +118,7 @@ fn spoiled_topology_bars_volume_key() {
 #[test]
 fn pinned_signed_key_still_installs() {
     let _g = fresh();
-    operator_key_pin_seed(Some(operator_key_fp(&SIGNED)));
+    operator_key_pin_seed(Some(pinned(&SIGNED)));
     assert_eq!(provision(&SIGNED, true, false, unasked), Provision::Signed(KeyPin::Installed));
     test_reset_operator_authority();
 }

@@ -66,7 +66,7 @@ pub fn recv(stream: impl Names<NetStream>, buf: &mut [u8]) -> Result<usize, NetE
     count(invoke(stream.name(), NET_RECV, [buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0]).0)
 }
 
-/// Send one datagram to `to`, whole or not at all.
+/// Send one datagram to `to`, whole or not at all; `Again` when the NIC has no room for it.
 pub fn send_to(port: impl Names<NetDatagram>, buf: &[u8], to: &SockAddr) -> Result<usize, NetError> {
     count(invoke(port.name(), NET_SENDTO, [buf.as_ptr() as u64, buf.len() as u64, to as *const SockAddr as u64, 0]).0)
 }

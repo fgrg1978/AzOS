@@ -9,7 +9,7 @@
 choice
     prompt "Hardware class (HWCLASS)"
     default HWCLASS_EMBEDDED if PRESET_FIRMWARE || PRESET_WEARABLE
-    default HWCLASS_DESKTOP if PRESET_DESKTOP || PRESET_IA
+    default HWCLASS_DESKTOP if USE_DESKTOP
     default HWCLASS_SERVER if PRESET_SERVER
     default HWCLASS_SBC
     help
@@ -20,7 +20,7 @@ choice
 
     config HWCLASS_EMBEDDED
         bool "Embedded (small boards, 16-64 MiB of RAM)"
-        depends on !PRESET_IA
+        depends on !PRESET_IA && !PRESET_LAPTOP
         help
           Small boards running one device's workload, linked into the 14 MiB
           above the firmware (arch/riscv/boot/linker-embedded.ld). The smallest tables.

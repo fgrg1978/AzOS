@@ -38,7 +38,10 @@ CLASSES = (
     ("recovery", r"recovery fallback|falling back"),
     ("bail-out", r"Bail out!"),
     ("self-test-failed", r"^\[[A-Z][A-Z0-9_-]*\] .*(\bFAILED\b|selftest error)"),
+    ("fast", r"\[FAST\] "),
 )
+# `fast`: a kernel that does not check the digests of programs (tools/gate/ci/fast.sh). No allowlist line excuses it, and
+# only a fast repeat may boot it.
 # Lines that match a class and are not a warning: the "guest did not run" line
 # is the virtio/NVMe/AHCI driver telling that the HOST stalled the guest (an
 # info line that counts host load); lockdep's summary and hold table are
@@ -93,7 +96,7 @@ def read_allow(path):
 
 def classes_of(line):
     """The warning classes a console line belongs to."""
-    hit = [n for n, r in CLASS_RE.items() if r.search(line)]
+    hit = [n for n, r in CLASS_RE.items() if r.search(line) and not (n == "fast" and os.environ.get("CI_FAST") == "1")]
     return [n for n in hit if not any(n == m and r.search(line) for m, r in NOT_RE)]
 
 
@@ -103,7 +106,7 @@ def judge_text(text, row, allow):
     for raw in text.replace("\0", "").replace("\r", "").split("\n"):
         n += 1
         for cls in classes_of(raw):
-            if any(r.fullmatch(row) and c in ("*", cls) and t.search(raw) for r, c, t, _ in allow):
+            if cls != "fast" and any(r.fullmatch(row) and c in ("*", cls) and t.search(raw) for r, c, t, _ in allow):
                 ok.append((cls, raw))
             else:
                 bad.append((cls, raw))

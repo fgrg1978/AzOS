@@ -34,6 +34,9 @@ pub const Y_MDEG: i64 = 237_500;
 pub const Z: i64 = 4094;
 /// Subtracted after the scale, milli-degrees.
 pub const K_MDEG: i64 = 81_100;
+/// Highest critical trip a tree may set, milli-degrees: the one StarFive's JH7110 thermal sensor
+/// developer guide and its Linux `jh7110.dtsi` patches give the CPU.
+pub const CRITICAL_MAX_MDEG: i32 = 100_000;
 /// The analog core needs this long after `PD` falls before `RSTN` may rise.
 pub const POWER_UP_US: u32 = 50;
 /// Reset must stay asserted at least this long.

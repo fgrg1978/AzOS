@@ -118,6 +118,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_dtb",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -190,6 +191,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_personality"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_pkg"
 version = "0.1.0"
 dependencies = [
@@ -197,6 +205,7 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_devif",
+ "azos_hwbus_match",
  "azos_limits_sys",
  "azos_topology",
 ]
@@ -216,6 +225,7 @@ dependencies = [
  "azos_limits",
  "azos_names",
  "azos_packages",
+ "azos_personality",
  "azos_pkg",
  "azos_term",
  "azos_tftp",

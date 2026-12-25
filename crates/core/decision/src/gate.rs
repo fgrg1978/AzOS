@@ -14,6 +14,8 @@ pub enum DmaGate {
     Unconfined = 3,
     /// Left unconfined by a signed `[device_allow.NAME]` row where the boot would have blocked it.
     Allowed = 4,
+    /// An IOMMU unit the firmware lists did not start. The subject is its place in the list, not a function.
+    UnitDown = 5,
 }
 
 /// Record what `gate` did with the function `rid` (`bus << 8 | dev << 3 | fn`): refused its DMA, or let it through. `why` and `standing` as the `dma-gate` row numbers them.
@@ -24,4 +26,10 @@ pub fn record_dma_gate(rid: u32, gate: DmaGate, why: u8, standing: u8) {
     }
     let verdict = if matches!(gate, DmaGate::Unconfined | DmaGate::Allowed) { Verdict::Admit } else { Verdict::Refuse };
     record(Rule::DmaGate, verdict, rid, [gate as u64, u64::from(why), u64::from(standing)]);
+}
+
+/// Record that the function `rid` reported an error nothing mended. `severity` 1 a transaction was lost, 2 the link or the function is not to
+/// be trusted; the status registers' bits that are not masked.
+pub fn record_pcie_error(rid: u32, severity: u8, uncorrectable: u32, corrected: u32) {
+    record(Rule::PcieError, Verdict::Admit, rid, [u64::from(severity), u64::from(uncorrectable), u64::from(corrected)]);
 }

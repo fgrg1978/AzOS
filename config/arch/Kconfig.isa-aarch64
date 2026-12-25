@@ -165,6 +165,23 @@ config A64_PAUTH_PROC_KEYS
       Without FEAT_PAuth, or with A64_PAUTH n, nothing
       runs (the registers do not exist) and the option is hidden.
 
+config A64_ERRATUM_835769
+    bool "Compile the kernel around Cortex-A53 erratum 835769"
+    depends on AARCH64_LEVEL_8_0
+    default y if BOARD_GENERIC
+    default n
+    help
+      On some Cortex-A53 up to r0p4 (Raspberry Pi 3) a 64-bit
+      multiply-accumulate right after a load, a store or a prefetch can give
+      a wrong result. y: the compiler puts a no-op between the two, through
+      a target description of the kernel's own
+      (arch/aarch64/boot/aarch64-unknown-none-softfloat.json), and the build
+      refuses an image that still holds such a pair. For a board that has
+      that core, or one whose core is not known: BOARD_GENERIC at the
+      Armv8.0 level. No other board pays for it. A kernel without it that
+      finds itself on such a core says so at boot ([ERRATA]).
+      Cost: one instruction at each such pair, about 260 in a kernel.
+
 choice
     prompt "Branch target identification (FEAT_BTI)"
     default A64_BTI_REQUIRE if AARCH64_LEVEL_8_5
@@ -173,12 +190,14 @@ choice
     help
       Indirect branches land only on BTI pads. Any policy but n builds the
       kernel and the user images with `-Z branch-protection=bti` and the
-      hand-written entry points carry their pads; nothing is enforced yet,
-      that takes the GP bit on the page-table leaves of the text (see
-      config/kernel/Kconfig.hardening, "Hardware control-flow integrity"). Exported
-      to ring 3 as HWCAP_A64_BTI in the vDSO hwcap word (azos_libsys::vdso_hwcap), set
-      only once ring 3's text is mapped as guarded pages (GP; the kernel
-      does not map any, so the bit reads 0). require refuses a CPU without it. Armv8.5
+      hand-written entry points carry their pads. Where the CPU has it, the
+      text of every program that the linker marked as built with pads
+      throughout (its GNU property note; every image of this build is) is
+      mapped as guarded pages, and an indirect branch beside a pad ends the
+      program with Faulted(LandingPad). An unmarked program runs unchecked.
+      The kernel's own text is A64_BTI_ENFORCE's. Exported to ring 3 as
+      HWCAP_A64_BTI in the vDSO hwcap word (azos_libsys::vdso_hwcap). Cost:
+      none beyond the pads. require refuses a CPU without it. Armv8.5
       includes it; the Cortex-A76 does not.
 
     config A64_BTI_NEVER
@@ -637,5 +656,28 @@ config A64_CONTIG_HINT
       follows), in place where every CPU has FEAT_BBM level 2. The hint is
       architectural (no ID register field); the TLB may ignore it. n: only
       granule-sized pages.
+
+config A64_EFI_ENTRY
+    bool "UEFI application (BOOTAA64.EFI) beside the Image"
+    default y if HWCLASS_SERVER || HWCLASS_DESKTOP
+    default n
+    help
+      Also builds the kernel Image as a UEFI application
+      (arch/uefi/boot/aarch64.rs): the firmware loads
+      EFI/BOOT/BOOTAA64.EFI from an ESP and no boot loader is needed. The
+      application puts the Image in the first gigabyte of RAM, adds the
+      memory the firmware keeps to the reservation block of the
+      firmware's device tree, leaves boot services and enters the Image
+      with the MMU off. It reads no load options and keeps no runtime
+      service. Firmware that publishes no device tree gets one made from
+      its static ACPI tables (MADT, GTDT, FADT, SPCR, MCFG, IORT) and
+      its PCI root bridges; AML is never run, what only AML knows is listed in
+      /chosen/azos,missing, and a table that is damaged or unclear
+      refuses the boot by name. /chosen also gets random seeds from
+      EFI_RNG_PROTOCOL where the tree has none, the Image's SHA-256, by
+      which the kernel finds its slot, and the firmware's framebuffer as a
+      simple-framebuffer node. The Image itself does not change. The server
+      and desktop classes turn it on: their machines boot from UEFI. y costs one more small build; the machine is chosen by the
+      board options as before.
 
 endif # ARCH_AARCH64

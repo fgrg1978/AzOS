@@ -10,6 +10,7 @@ sign	gen_dev_key.py	placed	-
 sign	gen_prod_key.py	manual	generates the production signing key: never automated, on purpose
 sign	gen_test_key.py	placed	-
 sign	keyset_record.py	placed	-
+sign	operator_handover.py	placed	-
 sign	companion_pin_provision.py	placed	-
 sign	seed_provision.py	placed	-
 sign	sigalg.py	placed	-

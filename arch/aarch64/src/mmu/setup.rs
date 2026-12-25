@@ -77,6 +77,21 @@ use crate::mmu::{MAIR_IDX_DEVICE, MAIR_IDX_NORMAL};
 /// writing 1 never faults and needs no probe.
 const TCR_AS: u64 = 1 << 36;
 
+/// The build walks a fourth level (`A64_VA_48` at 4 KiB): each boot root is a table of its own above the three below, and what
+/// they map hangs from its first slot.
+pub const FOUR_LEVELS: bool = G.levels() > 3;
+
+/// The table a boot map starts at: `top` in a four-level build.
+pub const fn boot_root<T: Copy>(l1: T, top: T) -> T {
+    if FOUR_LEVELS { top } else { l1 }
+}
+
+/// The slot of a four-level root that holds `va`.
+#[cfg(target_arch = "aarch64")]
+const fn top_slot(va: u64) -> usize {
+    G.vpn(va as usize, 3)
+}
+
 /// `TCR_EL1` for TTBR0 only. `IPS` (bits `[34:32]`) is left out. Writing IPS
 /// larger than `ID_AA64MMFR0_EL1.PARange` is CONSTRAINED UNPREDICTABLE, so
 /// [`tcr_value_for_this_cpu`] ORs in the value for this PE.
@@ -145,37 +160,47 @@ fn fill_dram_window(
     }
 }
 
-/// Remap DRAM-window blocks past `ram_end` ([`crate::mmu::boot_tail_blocks`])
-/// as Device, break-before-make: clear the entry, flush the TLB, then write
-/// the Device block. Boot CPU only, while this map is still in `TTBR0_EL1`,
-/// before anything touches that range. The console it is about to drive may
-/// sit there.
+/// The level-2 and level-3 tables of a [`WINDOW`] of DRAM.
+#[cfg(target_arch = "aarch64")]
+pub struct WindowTables {
+    pub l2: *mut PageTable,
+    pub l3: *mut PageTable,
+}
+
+/// Take what `is_ram(start, end)` denies out of the DRAM window. A Normal mapping lets the CPU read ahead, and a read
+/// ahead of a device register is an access. Blocks become Device in the identity map `id`, where the console the boot
+/// is about to drive may sit, and leave the upper-half `alias`. The first block goes page by page, unmapped in both.
+/// Break-before-make: clear, flush the TLB, then write. Returns the blocks changed.
 ///
 /// # Safety
-/// `l2` is the L2 [`build_identity_map`] built for `base_pa`. Nothing in the
-/// affected range may be in flight.
+/// `id` and `alias` are the tables [`build_identity_map`] and [`enable_ttbr1_alias`] built for `base_pa`. Boot CPU
+/// only, both live. `is_ram` holds for all the kernel uses: its image and the firmware's tree.
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn identity_map_devices_above(l2: *mut PageTable, base_pa: u64, ram_end: u64) -> usize {
-    let (first, count) = crate::mmu::boot_tail_blocks(G, base_pa, ram_end);
-    if count == 0 {
-        return 0;
-    }
+pub unsafe fn restrict_dram_window(
+    id: WindowTables, alias: WindowTables, base_pa: u64, is_ram: impl Fn(u64, u64) -> bool,
+) -> usize {
+    let device = attr_idx(MAIR_IDX_DEVICE) | BLOCK_BASE | UXN | PXN;
+    let holes = || crate::mmu::boot_window_holes(G, base_pa, &is_ram);
     unsafe {
-        let l2 = &mut *l2;
-        for i in first..first + count {
-            core::ptr::write_volatile(&mut l2.0[i], 0);
+        for i in 0..ENTRIES {
+            let pa = base_pa + (i as u64) * PAGE_SIZE;
+            if !is_ram(pa, pa + PAGE_SIZE) {
+                core::ptr::write_volatile(&raw mut (*id.l3).0[i], 0);
+                core::ptr::write_volatile(&raw mut (*alias.l3).0[i], 0);
+            }
+        }
+        for (i, _) in holes() {
+            core::ptr::write_volatile(&raw mut (*id.l2).0[i], 0);
+            core::ptr::write_volatile(&raw mut (*alias.l2).0[i], 0);
         }
         core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         sysregs::tlbi_vmalle1is();
-        let device = attr_idx(MAIR_IDX_DEVICE);
-        let window_first = G.vpn(base_pa as usize, 1);
-        for i in first..first + count {
-            let pa = base_pa + ((i - window_first) as u64) * L2_BLOCK_SIZE;
-            core::ptr::write_volatile(&mut l2.0[i], pa | BLOCK_BASE | device | UXN | PXN);
+        for (i, pa) in holes() {
+            core::ptr::write_volatile(&raw mut (*id.l2).0[i], pa | device);
         }
         core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));
     }
-    count
+    holes().count()
 }
 
 /// Map the level-2 block holding `pa` as Device when
@@ -238,6 +263,8 @@ pub unsafe fn identity_map_device_block(
 /// a lifetime that only lasts through boot. Each pointer is written once,
 /// before the MMU is on.
 pub struct IdentityMapConfig {
+    /// The root of a four-level build ([`FOUR_LEVELS`]). Not touched otherwise.
+    pub top: *mut PageTable,
     pub l1: *mut PageTable,
     pub l2: *mut PageTable,
     pub l3: *mut PageTable,
@@ -306,19 +333,22 @@ pub unsafe fn build_identity_map(cfg: IdentityMapConfig) {
             }
         }
         l1.0[ram_root] = (cfg.l2 as u64) | TABLE_DESC;
+        if FOUR_LEVELS {
+            (*cfg.top).0[top_slot(cfg.base_pa)] = (cfg.l1 as u64) | TABLE_DESC;
+        }
     }
 }
 
-/// Turn this PE's MMU on over the boot identity tables at `l1`. `TTBR1_EL1`
+/// Turn this PE's MMU on over the boot identity tables at `root` ([`boot_root`]). `TTBR1_EL1`
 /// walks stay off until the alias is attached.
 ///
 /// # Safety
-/// Caller is at EL1 with the MMU off, and [`build_identity_map`] has filled `l1`.
+/// Caller is at EL1 with the MMU off, and [`build_identity_map`] has filled the tables.
 #[cfg(target_arch = "aarch64")]
 #[inline(never)]
-pub unsafe fn enable_boot_map(l1: *const PageTable) {
+pub unsafe fn enable_boot_map(root: *const PageTable) {
     sysregs::write_tcr_el1(tcr_value_for_this_cpu());
-    unsafe { enable_kernel_map(l1 as usize) }
+    unsafe { enable_kernel_map(root as usize) }
 }
 
 /// Turn this PE's MMU on over a table the primary already built.
@@ -384,6 +414,8 @@ pub static TCR_BOOT_VALUE: AtomicU64 = AtomicU64::new(0);
 
 /// Arguments for [`enable_ttbr1_alias`].
 pub struct Ttbr1AliasConfig {
+    /// As [`IdentityMapConfig::top`].
+    pub top: *mut PageTable,
     pub l1: *mut PageTable,
     pub l2: *mut PageTable,
     pub l3: *mut PageTable,
@@ -401,6 +433,8 @@ pub struct Ttbr1AliasConfig {
 /// from the root entry `va_block` selects. The slide keeps that inside one
 /// root entry (`kaslr::LAYOUT.no_cross`).
 pub struct ImageAlias {
+    /// Above `l2` in a four-level build, whose image window has a root slot of its own. Not touched otherwise.
+    pub l1: *mut PageTable,
     pub l2: *mut PageTable,
     pub va_block: u64,
     pub pa_block: u64,
@@ -454,11 +488,20 @@ pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
             for i in 0..img.blocks as usize {
                 l2i.0[first + i] = (img.pa_block + (i as u64) * L2_BLOCK_SIZE) | BLOCK_BASE | normal;
             }
-            l1.0[G.vpn(img.va_block as usize, 2)] = (img.l2 as u64) | TABLE_DESC;
+            let link = (img.l2 as u64) | TABLE_DESC;
+            if FOUR_LEVELS {
+                (*img.l1).0[G.vpn(img.va_block as usize, 2)] = link;
+                (*cfg.top).0[top_slot(img.va_block)] = (img.l1 as u64) | TABLE_DESC;
+            } else {
+                l1.0[G.vpn(img.va_block as usize, 2)] = link;
+            }
+        }
+        if FOUR_LEVELS {
+            (*cfg.top).0[top_slot(cfg.base_pa)] = (cfg.l1 as u64) | TABLE_DESC;
         }
 
         // TTBR1, so the identity map in TTBR0 stays put.
-        sysregs::write_ttbr1_el1(cfg.l1 as usize, 0);
+        sysregs::write_ttbr1_el1(boot_root(cfg.l1, cfg.top) as usize, 0);
 
         // Turn TTBR1 walks on. OR the upper-half fields into the live TCR_EL1.
         // A full write would wipe T0SZ and the other TTBR0 fields. Then clear EPD1.
@@ -474,7 +517,7 @@ pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
     }
 }
 
-/// Map RAM `[ram_start, end)` past the gigabyte window of a boot table.
+/// Map RAM `[ram_start, end)` past the gigabyte window of a boot table, less the blocks `is_ram(start, end)` denies.
 /// `kernel_only` selects the TTBR1 alias. Otherwise this extends the identity
 /// map in `TTBR0_EL1`, which EL0 can still execute. Level-2 blocks, with the
 /// window's attributes, in the pages at `fresh` (physical `fresh_pa`,
@@ -490,7 +533,7 @@ pub unsafe fn enable_ttbr1_alias(cfg: Ttbr1AliasConfig) {
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn extend_ttbr1_alias(
     l1: *mut PageTable, own_l2: *mut PageTable, fresh: *mut PageTable, fresh_pa: u64,
-    base_pa: u64, ram_start: u64, end: u64, kernel_only: bool,
+    base_pa: u64, ram_start: u64, end: u64, kernel_only: bool, is_ram: impl Fn(u64, u64) -> bool,
 ) {
     let normal = attr_idx(MAIR_IDX_NORMAL) | SH_INNER | if kernel_only { UXN } else { 0 };
     let own = G.vpn(base_pa as usize, 2);
@@ -499,6 +542,7 @@ pub unsafe fn extend_ttbr1_alias(
     let mut slot = own;
     let mut pa = crate::mmu::boot_alias_extension_from(G, base_pa, ram_start);
     let n = crate::mmu::boot_alias_extension_tables(G, base_pa, ram_start, end);
+    let end = end.min(G.boot_reach());
     unsafe {
         for i in 0..n {
             core::ptr::write_bytes(fresh.add(i), 0, 1);
@@ -518,7 +562,9 @@ pub unsafe fn extend_ttbr1_alias(
                     used += 1;
                 }
             }
-            (*table).0[G.vpn(pa as usize, 1)] = pa | BLOCK_BASE | normal;
+            if is_ram(pa, pa + L2_BLOCK_SIZE) {
+                (*table).0[G.vpn(pa as usize, 1)] = pa | BLOCK_BASE | normal;
+            }
             pa += L2_BLOCK_SIZE;
         }
         core::arch::asm!("dsb ishst", "isb", options(nostack, preserves_flags));

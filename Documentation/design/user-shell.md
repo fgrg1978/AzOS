@@ -23,7 +23,7 @@ kernel, and each one's row is its whole authority.
 | `TOOLBOX.ELF` | One multicall image for the system and device tools. | Read-only root directory (no write tree), the task view, the introspection regions (Kconfig `INSPECT`), `READ` on `net` and `clock`, the audio server's endpoint or `sound.0`, the call rights on the input server and the compositor where their rows exist, and `imports = ["vmctl"]` where the monitor's row exists. |
 | `POWER.ELF`, `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | One image per privileged family. | Their own family endpoint with read and write rights (`POWER.ELF` also reads one sensor endpoint and calls the `DevicePower` endpoints of the devices it manages). |
 | `LOGIND.ELF` (Kconfig `CONSOLE_LOGIN`) | The login service (section 13). | Serves `endpoint.login`; the `login` op of `keys`; the right to start `SH.ELF`; the `inspect.logins` view. |
-| `TRACECTL.ELF`, `WHY.ELF`, optional `PKG.ELF` | Tracer reader, decision query, package tool. | Their own rows. |
+| `TRACECTL.ELF`, `WHY.ELF`, optional `AZPKG.ELF` | Tracer reader, decision query, package tool. | Their own rows. |
 
 Beside the session sits the **recovery console**: a small kernel task that
 takes the UART only when no user shell can (section 9).
@@ -75,7 +75,7 @@ without one the call is refused with `Denied`.
 
 ### 3.1 The request block
 
-`SpawnReq` 3.0 is a 64-byte little-endian `repr(C)` prefix, followed by
+`SpawnReq` 3.1 is a 64-byte little-endian `repr(C)` prefix, followed by
 `nmoves` consecutive 32-byte `Move` entries, the NUL-separated argument bytes,
 and opaque personality bytes. The header's `size` covers all three tails.
 
@@ -118,14 +118,18 @@ keeps the caller’s rights. Three kinds of entry are accepted:
 
 A **directory** (`Role::Dir`, Kconfig `FS_SUBDIR_CAPS`) is a `Cap<Dir>` the
 spawner minted with `NODE_SUBDIR` for a strict subdirectory of one it holds.
-It is **moved** by the kernel (no `TRANSFER` on it: a minted directory is
-never sent, only lent here), its place in the warrant tree kept, with rights
-kept or lowered to `READ` and/or `WRITE`. A directory a topology row granted is
+It is **lent** by the kernel (a directory is
+never sent in a message, only lent here): the child gets a child of the spawner's handle, with the classes
+the entry names (`Move::with_dir_rights`), each of which the handle has. The spawner keeps
+its handle. A revoke of it takes this loan back, with the files opened through it, and no
+other launch's; a close leaves the loan, under what the handle was made from. The handle was
+minted with `LEND`, which the spawner's own directory has to have; the child may lend it on only
+if `LEND` is among the classes it is given. A directory a topology row granted is
 not lent (`CapPerms`): the spawner mints a directory from it first. The mint
 takes a right the named directory lacks from another tree of the spawner's row
 that covers the name, so a child can be given a whole tree of its spawner, and
 never more than its spawner holds. A Domain names at
-most `FS_SUBDIR_CAPS_PER_DOMAIN` minted directories at once; the next mint is
+most `FS_SUBDIR_CAPS_PER_DOMAIN` handles on minted directories at once; the next mint is
 `TableFull` until it closes one. It goes only into a
 row that says `receives_dir = true` (CAPS.TOML; any other row, or no
 row, is `Denied`). The child reads it from its startup block
@@ -135,7 +139,17 @@ The shell's `jail [-w] DIR command` mints `DIR` with `READ` (and `WRITE` with
 `-w`) and lends it. A selected non-root directory becomes the command’s
 root, so operands are named relative to that directory. A program whose
 row does not accept a directory must be launched from the shell root. The shell
-lends write on `/fat` and on its scratch only.
+lends write on `/fat` and on its scratch only. It keeps its own handle while the
+job runs, and `take %JOB` revokes it: the job goes on without the folder and
+without the files it opened there.
+
+`limit --mem SIZE command` (SIZE in bytes, or with `K`, `M` or `G`) holds the
+command's Domain to SIZE of memory, rounded up to whole pages: the shell narrows
+it (`DOMAIN_NARROW`) through the Domain handle its spawn returned, and a
+request past the limit is refused. The kernel refuses a limit above the one the
+command's row already has; the shell then stops the command. It comes before
+`jail`: `limit --mem 1M jail DIR command`. The limit is set once the spawn has
+returned, so a command's first instructions can run before it.
 
 A lent directory limits what the names a program is given can reach. The program
 keeps the trees its own row grants and can look for them, so what limits a
@@ -473,7 +487,7 @@ row of the file's *bytes*, so a copied binary does not gain authority. Inside
 the multicall image an applet is chosen by `argv[0]`; the authority is the
 image's row whatever `argv[0]` says.
 
-**Builtins:** `help echo cd pwd exit jobs wait kill history
+**Builtins:** `help echo cd pwd exit jobs wait kill take history
 true false ls cat uptime type`.
 
 **Applets of `TOOLBOX.ELF`:** `args beep cat clock echo false fsck host input inspect log ls
@@ -591,9 +605,12 @@ shell's priority, so the interrupt key is read as promptly as the shell can act
 on it.
 
 **Lockdown.** With `CONSOLE_LOCKDOWN` the built-in rows shrink. The shell may
-start only `TOOLBOX.ELF`, may write its scratch and holds the read-only root
-directory (and so does `TOOLBOX.ELF`); the shell and the utilities cannot change `/fat`, has no task view, and holds no launch grant
-on the privileged tools, so they are refused at `SYS_SPAWN_EX` and recorded.
+start only `TOOLBOX.ELF` and `COREUTIL.ELF`, may write its scratch and holds the read-only root
+directory (and so does `TOOLBOX.ELF`, which can also look a name up: its `net` grant carries the
+`resolve` operation alone). The shell and the utilities cannot change `/fat` and have no task view.
+Behind a login (`CONSOLE_LOGIN`) the shell may also start `POWER.ELF`, which takes `power shutdown`
+and `power reboot` from a locked console and refuses its other orders. There is no launch grant on
+the other privileged tools, so they are refused at `SYS_SPAWN_EX` and recorded.
 The kernel console task is not created at all (section 10). A privileged
 service shell exists only if the *signed topology* gives an image's row those
 capabilities; nothing on the console can grant them.

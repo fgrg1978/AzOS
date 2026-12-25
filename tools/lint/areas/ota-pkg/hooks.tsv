@@ -3,4 +3,5 @@
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 crates/core/ota/src/floor.rs	BACKEND	-	trait-pending	FileSystem trait object
 crates/core/ota/src/key_floor.rs	KEY_BACKEND	-	trait-pending	FileSystem trait object
+crates/core/ota/src/floor_anchor.rs	ANCHOR	-	trait-pending	FileSystem trait object
 kernel/src/boot/ota.rs	install_ota_boot_good_hook	kernel/src/tasks/create.rs	const	the kernel's own installer: the one composition point, not a seam

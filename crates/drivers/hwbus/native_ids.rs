@@ -50,6 +50,7 @@ pub fn lit(p: &Pattern<'_>) -> String {
         ),
         Pattern::Dt(s) => format!("Pattern::Dt({s:?})"),
         Pattern::Virtio(id) => format!("Pattern::Virtio({id})"),
+        Pattern::Acpi(s) => format!("Pattern::Acpi({s:?})"),
     }
 }
 

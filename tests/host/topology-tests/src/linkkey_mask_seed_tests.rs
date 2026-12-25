@@ -99,10 +99,10 @@ fn the_ssh_row_is_seeded_with_the_signer_mask() {
     assert_eq!(mask, Some(azos_devif::keys::SSH_OPS));
 }
 
-/// An `ops` mask names ops of a kernel-hosted interface and nothing else:
-/// on a task's endpoint, a directory, a device or a port it is refused (an
-/// `OP_MASK` of another kind would be read as op classes), as is a mask on
-/// a target that names no interface. The same grants without the mask mint.
+/// An `ops` mask names ops of a kernel-hosted interface, or op classes of a
+/// device (`ops_class_tests`), and nothing else: on a task's endpoint, a
+/// directory or a queue it is refused (an `OP_MASK` of another kind would be
+/// read as op classes), as is a mask on a target that names no interface. The same grants without the mask mint.
 ///
 /// **Canary.** Drop the check in `seed_one_cap_ops`: the task's endpoint
 /// mints a capability no call can ever use.
@@ -115,7 +115,7 @@ fn a_mask_is_refused_where_it_means_nothing() {
         (CapKind::Endpoint, CapPerms::READ, "endpoint.svc"),
         (CapKind::Endpoint, CapPerms::READ, "nothing.0"),
         (CapKind::Node, CapPerms::RW, "/fat"),
-        (CapKind::Device, CapPerms::READ, "irq.3"),
+        (CapKind::Queue, CapPerms::RW, "nicq.0"),
     ];
     for (kind, perms, target) in grants {
         assert_eq!(seed_one_cap_ops(tid, kind, perms, target, 4), SeedOutcome::Refused, "{target}");

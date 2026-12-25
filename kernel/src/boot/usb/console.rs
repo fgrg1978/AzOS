@@ -3,6 +3,7 @@
 //! USB serial console (Kconfig `USB_CDC_CONSOLE`).
 //! Input is pushed with interrupts masked: the other producers take the RX ring's lock from an interrupt handler.
 //! The tap only copies, `\n` as `\r\n`, at most 64 bytes per hold. It may run in an interrupt handler or with locks held.
+//! A device plugged in after boot gets no output, and its input is the code the gate asks for, until it is let in.
 //! A full ring drops the newest bytes and counts them. Nothing is printed under the lock. A line printed there comes back through the tap.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -11,57 +12,50 @@ use azos_arch::Interrupts;
 use azos_devif::uart::{Chunk, CHUNK_DATA};
 use azos_sync::SpinLock;
 use azos_syscall::devices::PortClient;
+use azos_usb::backlog::Backlog;
+use azos_usb::class::Claim;
+use azos_usb::confirm::{Kind, Standing, Subject};
+
+use super::gate::GATE;
 
 const RING: usize = azos_limits::USB_CDC_CONSOLE_BYTES as usize;
 
 const TEE_STEP: usize = 64;
 
-/// Set after the table accepts the client, cleared before the line is withdrawn.
+/// The device on the line may use the console. Set by [`hear`], cleared before the line is withdrawn.
 static BOUND: AtomicBool = AtomicBool::new(false);
 
-struct Ring {
-    buf: [u8; RING],
-    head: usize,
+static OUT: SpinLock<Backlog<RING>> = SpinLock::new(Backlog::new());
+
+/// What a device that is not let in typed, for the `usb` task. What does not fit is lost: a code is six digits.
+struct Typed {
+    /// The device on the line.
+    claim: Option<Claim>,
+    buf: [u8; 16],
     len: usize,
-    lost: u32,
 }
 
-impl Ring {
-    const fn new() -> Ring {
-        Ring { buf: [0; RING], head: 0, len: 0, lost: 0 }
-    }
+static TYPED: SpinLock<Typed> = SpinLock::new(Typed { claim: None, buf: [0; 16], len: 0 });
 
-    fn push(&mut self, b: u8) {
-        if self.len == RING {
-            self.lost = self.lost.wrapping_add(1);
-            return;
-        }
-        self.buf[(self.head + self.len) % RING] = b;
-        self.len += 1;
+/// In the `usb` task, each turn: pass on the code typed, and open the line once the gate trusts the device.
+pub(super) fn hear() {
+    if BOUND.load(Ordering::Relaxed) {
+        return;
     }
-
-    fn take(&mut self) -> Option<Chunk> {
-        let n = self.len.min(CHUNK_DATA);
-        if n == 0 {
-            return None;
-        }
-        let mut d = [0u8; CHUNK_DATA];
-        for (i, slot) in d[..n].iter_mut().enumerate() {
-            *slot = self.buf[(self.head + i) % RING];
-        }
-        self.head = (self.head + n) % RING;
-        self.len -= n;
-        Some(Chunk::new(&d[..n], 0))
+    let (claim, buf, len) = {
+        let mut t = TYPED.lock_irqsave();
+        let Some(claim) = t.claim else { return };
+        (claim, t.buf, core::mem::take(&mut t.len))
+    };
+    let mut g = GATE.lock();
+    for &b in &buf[..len] {
+        g.text(claim, b);
     }
-
-    fn clear(&mut self) {
-        self.head = 0;
-        self.len = 0;
-        self.lost = 0;
+    if g.meet(claim, Kind::Serial) == Standing::Trusted {
+        OUT.lock_irqsave().clear();
+        BOUND.store(true, Ordering::Release);
     }
 }
-
-static OUT: SpinLock<Ring> = SpinLock::new(Ring::new());
 
 /// Queue `bytes` for the line. Any context.
 pub(super) fn tee(bytes: &[u8]) {
@@ -84,19 +78,33 @@ pub(super) struct Console;
 /// The one client. The table keeps a reference to it.
 pub(super) static CONSOLE: Console = Console;
 
-/// The ring starts empty, so a device plugged in later does not get an earlier one's bytes.
-pub(super) fn bind() {
-    OUT.lock_irqsave().clear();
-    BOUND.store(true, Ordering::Release);
+/// Ask the gate for `who`. The line opens in [`hear`], with the ring empty, so a device does not get an earlier one's bytes.
+pub(super) fn bind(who: &Subject) {
+    GATE.lock().seen(who, super::now_ms());
+    *TYPED.lock_irqsave() = Typed { claim: Some(who.claim), buf: [0; 16], len: 0 };
+    hear();
 }
 
 pub(super) fn unbind() {
     BOUND.store(false, Ordering::Release);
     OUT.lock_irqsave().clear();
+    let gone = TYPED.lock_irqsave().claim.take();
+    if let Some(claim) = gone {
+        GATE.lock().forget(claim);
+    }
 }
 
 impl PortClient for Console {
     fn rx(&self, chunk: &Chunk) -> bool {
+        if !BOUND.load(Ordering::Acquire) {
+            let mut t = TYPED.lock_irqsave();
+            let at = t.len;
+            for (slot, &b) in t.buf[at..].iter_mut().zip(chunk.bytes()) {
+                *slot = b;
+            }
+            t.len = (at + chunk.bytes().len()).min(t.buf.len());
+            return true;
+        }
         let irq = azos_arch::ARCH.disable_all();
         let mut woke = false;
         for &b in chunk.bytes() {
@@ -110,10 +118,12 @@ impl PortClient for Console {
     }
 
     fn tx(&self) -> Option<Chunk> {
-        OUT.lock_irqsave().take()
+        let mut d = [0u8; CHUNK_DATA];
+        let n = OUT.lock_irqsave().take(&mut d);
+        (n != 0).then(|| Chunk::new(&d[..n], 0))
     }
 
     fn lost(&self) -> u32 {
-        OUT.lock_irqsave().lost
+        OUT.lock_irqsave().lost()
     }
 }

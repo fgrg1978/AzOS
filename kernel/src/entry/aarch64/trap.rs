@@ -9,43 +9,11 @@
 
 use super::*;
 use super::irq::irq_arm;
-use azos_arch_api::{Frame, SyscallFrame, TrapClass};
+use azos_arch_api::{FaultKind, Frame, SyscallFrame, TrapClass};
 use azos_syscall_api::services::{Disposition, KernelFault};
 use crate::trap::{ArchFrame, Kernel};
 use azos_arch::sysregs::{el0_abort, serror_verdict, El0Abort, SerrorVerdict, SCTLR_EL1_IESB};
-
-// R — O3.1 nested-trap probe, aarch64 side. Mirrors riscv64's
-// `PROBE_IRQ_IN_SYSCALL_NR`/`probe_irq_in_syscall` (`kernel/src/entry/riscv64/trap.rs`):
-// a reserved syscall number the syscall arm intercepts BEFORE
-// `ARCH.enable_all()` runs for real dispatch, so the probe's OWN inline
-// enable is what starts the clock, same as the riscv64 version. Spins
-// ~50 ms reading `now_ticks()` with IRQs enabled, across many timer ticks —
-// if the aarch64 analogue of the riscv64 O3.1 bug (ELR_EL1/SPSR_EL1
-// clobbered by a nested IRQ inside `trap_return`) is
-// present, this either wedges (an `eret` into unmapped kernel text takes a
-// fault the fatal tail parks on) or corrupts another task's
-// kernel stack silently; a clean return with `advanced=true` after MANY
-// ticks (not just one) is evidence the window is closed, not proof by a
-// single non-crash. `irq-in-syscall-probe` is the SAME feature flag
-// riscv64 uses (`kernel/Cargo.toml`, arch-generic — no Cargo.toml edit
-// needed here).
-#[cfg(all(target_arch = "aarch64", feature = "irq-in-syscall-probe"))]
-const PROBE_IRQ_IN_SYSCALL_NR: u64 = 4_000_000;
-
-#[cfg(all(target_arch = "aarch64", feature = "irq-in-syscall-probe"))]
-fn probe_irq_in_syscall() -> u64 {
-    use azos_arch::{Cpu, Interrupts, ARCH};
-    use azos_records::kprintln;
-    ARCH.enable_all();
-    let tick_before = azos_actuation::watchdog::ticks();
-    let hz = azos_arch::timer::freq_hz();
-    let deadline = ARCH.now_ticks() + hz / 20; // ~50 ms
-    while ARCH.now_ticks() < deadline {}
-    let tick_after = azos_actuation::watchdog::ticks();
-    kprintln!("[IRQ-PROBE] tick_before={} tick_after={} advanced={}",
-        tick_before, tick_after, tick_after > tick_before);
-    0
-}
+use azos_arch::trap::{abort_error, fault_kind_of, serror_error};
 
 /// Closes a non-IRQ exception's masked window on every return path of
 /// [`aarch64_trap_entry`], when the interrupted context (`SPSR_EL1` at entry)
@@ -162,10 +130,6 @@ fn syndrome_is_live(frame: &TrapFrame) -> bool {
     frame.vector == VEC_SYNC_CURRENT_EL_SP0 || frame.vector == VEC_SYNC_LOWER_EL
 }
 
-fn is_serror(frame: &TrapFrame) -> bool {
-    frame.vector == VEC_SERROR_LOWER_EL || frame.vector == VEC_SERROR_CURRENT_EL_SPX
-}
-
 /// The ESR of an SError against this PE's FEAT_RAS and `SCTLR_EL1.IESB`
 /// (`sysregs::serror_verdict`). The vector says where it was taken; the
 /// `SPSR_EL1` of the frame agrees or the verdict is `Fatal`.
@@ -174,22 +138,6 @@ fn serror_verdict_of(frame: &TrapFrame) -> SerrorVerdict {
     let sctlr = azos_arch::sysregs::read_sctlr_el1();
     let ras = azos_arch::cpu::features::read_id_regs().ras();
     serror_verdict(frame.esr_el1, ras, sctlr & SCTLR_EL1_IESB != 0, from_el0)
-}
-
-/// `ESR_EL1.EC` -> the exit status of a user task whose exception is not a
-/// page fault: its exit note names the fault kind.
-fn kill_status_of(esr: u64) -> i32 {
-    use azos_abi::exit_note::code as es;
-    match (esr >> ESR_EC_SHIFT) & ESR_EC_MASK {
-        0x22 | 0x26 => es::FAULT_ALIGNMENT,   // PC / SP alignment
-        // An EL0 abort that no page-table update resolves (`class()` sends the paged ones to the fault path).
-        EC_INSTR_ABORT_EL0 | EC_DATA_ABORT_EL0 => match el0_abort(esr) {
-            El0Abort::Alignment => es::FAULT_ALIGNMENT,
-            _ => es::FAULT_ACCESS,
-        },
-        0x3C => es::FAULT_DEBUG,         // BRK
-        _ => es::FAULT_INSTRUCTION,             // 0x00 unknown (`udf`), trapped sysreg, rest
-    }
 }
 
 impl Frame for TrapFrame {
@@ -206,6 +154,7 @@ impl Frame for TrapFrame {
         match ec {
             EC_SVC64 => TrapClass::Syscall,
             EC_INSTR_ABORT_EL0 | EC_DATA_ABORT_EL0 if el0_abort(self.esr_el1) != El0Abort::Paged => TrapClass::OtherException,
+            EC_DATA_ABORT_EL1 if matches!(el0_abort(self.esr_el1), El0Abort::Hardware { .. }) => TrapClass::OtherException,
             EC_INSTR_ABORT_EL0 | EC_INSTR_ABORT_EL1 | EC_DATA_ABORT_EL0 | EC_DATA_ABORT_EL1 => TrapClass::PageFault,
             _ => TrapClass::OtherException,
         }
@@ -243,18 +192,20 @@ impl Frame for TrapFrame {
         matches!((self.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK, EC_INSTR_ABORT_EL0 | EC_INSTR_ABORT_EL1)
     }
 
-    /// A synchronous exception from EL0 is the task's fault (an undefined
-    /// instruction, a misaligned SP/PC, a BRK, a trapped system register, an
-    /// abort no page table resolves). An SError is only when
-    /// [`serror_verdict_of`] attributes it to the task; FIQ never is.
-    fn user_kill_status(&self) -> Option<i32> {
+    fn hw_error(&self) -> Option<azos_arch_api::ras::HwError> {
         match self.vector {
-            VEC_SYNC_LOWER_EL => Some(kill_status_of(self.esr_el1)),
-            VEC_SERROR_LOWER_EL => {
-                (serror_verdict_of(self) == SerrorVerdict::KillTask).then_some(azos_abi::exit_note::code::FAULT_ACCESS)
-            }
+            _ if syndrome_is_live(self) => abort_error(self.esr_el1, self.far_el1),
+            VEC_SERROR_LOWER_EL | VEC_SERROR_CURRENT_EL_SPX => Some(serror_error(self.esr_el1, serror_verdict_of(self), self.vector == VEC_SERROR_LOWER_EL)),
             _ => None,
         }
+    }
+
+    /// A synchronous exception from EL0 is the task's fault (an undefined
+    /// instruction, a misaligned SP/PC, a BRK, a trapped system register, an
+    /// abort no page table resolves). An FIQ never is; an SError is a
+    /// [`Self::hw_error`].
+    fn user_kill_status(&self) -> Option<FaultKind> {
+        (self.vector == VEC_SYNC_LOWER_EL).then(|| fault_kind_of(self.esr_el1))
     }
 }
 
@@ -389,11 +340,6 @@ impl ArchFrame for TrapFrame {
         signal_return(self, from_syscall);
     }
 
-    #[cfg(feature = "irq-in-syscall-probe")]
-    fn probe(num: u64) -> Option<u64> {
-        (num == PROBE_IRQ_IN_SYSCALL_NR).then(probe_irq_in_syscall)
-    }
-
     /// I-13 (`azos_safety_core::txn`): an EL1 Alignment fault of the armed
     /// control task restarts it at its entry, as a misaligned load or store
     /// does on riscv64 (its `arch_exception`). The fault is a data abort, so
@@ -423,15 +369,16 @@ impl ArchFrame for TrapFrame {
         true
     }
 
+    #[cfg(not(feature = "use-robot"))]
+    fn arch_page_fault(&mut self) -> bool {
+        false
+    }
+
     /// First FP/SIMD instruction from EL0 since this task was switched in: load
     /// its FP state and let the instruction re-execute (IRQs stay masked for the
     /// whole arm). An EC 0x07 from EL1 is a kernel FP use outside the allowed
     /// save/restore code and stays fatal.
     fn arch_exception(&mut self) -> Disposition {
-        if is_serror(self) && serror_verdict_of(self) == SerrorVerdict::Log {
-            azos_records::kerr!("[RAS] SError esr={:#x} elr={:#x}: corrected or not consumed, resumed", self.esr_el1, self.elr_el1);
-            return Disposition::Resume;
-        }
         // A stale EC 0x07 (an FIQ after an FP trap) must not load FP state.
         if !syndrome_is_live(self) || (self.esr_el1 >> ESR_EC_SHIFT) & ESR_EC_MASK != EC_FP_ACCESS || !self.came_from_user() {
             return Disposition::Default;
@@ -454,6 +401,42 @@ impl ArchFrame for TrapFrame {
     }
 }
 
+/// The exception entry set `PSTATE.TCO`: the kernel heap's tag checks come back on. The `eret` restores the interrupted
+/// context's own TCO from `SPSR_EL1`, a user-copy window's included.
+#[inline(always)]
+fn tag_checks_back() {
+    azos_arch::mmu::mte::checks_resume();
+}
+
+/// What the handler of a kernel `svc #0` saw: 1 the tag checks on, 2 suspended.
+#[cfg(feature = "ktest")]
+static SVC_SAW_TCO: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+// The handler's own TCO, since the `eret` gives the caller back its own. Canaries: `canary=mte-entry-tco-kept` and
+// `canary=mte-user-window-checked`, each turns it not ok.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn a64_mte_checks_on_and_off_in_user_windows() {
+        use azos_arch::mmu::mte;
+        if !mte::on() {
+            return Ok(());
+        }
+        SVC_SAW_TCO.store(0, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: the EL1 `svc #0` self-test: the handler answers in x0 and touches nothing else of this context.
+        unsafe { core::arch::asm!("svc #0", out("x0") _, options(nostack)) };
+        if SVC_SAW_TCO.load(core::sync::atomic::Ordering::Relaxed) != 1 {
+            return Err("the kernel heap's tag checks are off in a trap handler");
+        }
+        {
+            let _w = azos_arch::sysregs::UserAccess::enable();
+            if !mte::checks_suspended() {
+                return Err("a user-copy window keeps the tag checks on");
+            }
+        }
+        if mte::checks_suspended() { Err("the window left the tag checks off") } else { Ok(()) }
+    }
+}
+
 /// Entry point `entry/aarch64/asm/trap_entry.S`'s vector table jumps to once it
 /// has saved the register file + system registers into a `TrapFrame` on the
 /// kernel stack.
@@ -463,6 +446,7 @@ impl ArchFrame for TrapFrame {
 /// hand-off too: its root is loaded as it is taken).
 #[unsafe(no_mangle)]
 pub extern "C" fn aarch64_trap_entry(frame: &mut TrapFrame) -> u64 {
+    tag_checks_back();
     // Masked-window tracer (`lat-trace`): an exception from a context with
     // `PSTATE.I` clear opens a window. The IRQ path closes it in
     // `aarch64_trap_resched`; every other class on return, through
@@ -489,8 +473,12 @@ pub extern "C" fn aarch64_trap_entry(frame: &mut TrapFrame) -> u64 {
             if !frame.came_from_user() {
                 // EL1 self-test (Phase 2): a kernel-mode `svc #0` is never a
                 // real syscall; nothing at EL1 issues one except
-                // `kernel_main`'s own round-trip probe.
+                // `kernel_main`'s own round-trip probe and a ktest.
                 frame.regs[REG_X0] = SELFTEST_SVC_REPLY;
+                #[cfg(feature = "ktest")]
+                if azos_arch::mmu::mte::on() {
+                    SVC_SAW_TCO.store(1 + azos_arch::mmu::mte::checks_suspended() as u8, core::sync::atomic::Ordering::Relaxed);
+                }
                 return 0;
             }
             azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, false>(frame)
@@ -535,6 +523,7 @@ pub extern "C" fn aarch64_fast_ipc_svc(frame: &mut TrapFrame) -> u64 {
 /// (`azos_syscall::trap::syscall::enter`).
 #[inline(always)]
 fn native_svc<const FAST: bool>(frame: &mut TrapFrame) -> u64 {
+    tag_checks_back();
     // As `aarch64_trap_entry`, in its order.
     #[cfg(feature = "lat-trace")]
     let _lat_exit = {

@@ -155,7 +155,7 @@ fn class_times_are_nanoseconds() {
 }
 
 /// **A fair priority more favoured than the caller's needs the warrant**; a
-/// less favoured one is free, and a warrant word past 32 bits names nothing.
+/// less favoured one is free, and a warrant word with a stray bit names nothing.
 ///
 /// **Canary.** Drop the warrant step of the fair arm in `sys_schedctl`: the
 /// unwarranted raise reads 0. Truncate the word again (`as u32`): the wide
@@ -173,11 +173,45 @@ fn fair_raise_needs_the_warrant() {
     assert_eq!(azos_sched::shim_base_priority(tid), 20);
     assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 25, 0), 0, "a less favoured priority is free");
     let w = grant(tid, key::TIME, CapPerms::WRITE).user_word(tid);
-    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, 1 << 32 | w), Status::Invalid.to_syscall_ret(), "a word past 32 bits");
-    assert_eq!(sc(SCHEDCTL_CLASS_RT, 5, 1 << 32 | w), Status::Invalid.to_syscall_ret());
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, w ^ 1 << 45), Status::Invalid.to_syscall_ret(), "a word with a stray bit");
+    assert_eq!(sc(SCHEDCTL_CLASS_RT, 5, w ^ 1 << 45), Status::Invalid.to_syscall_ret());
     assert_eq!(azos_sched::shim_base_priority(tid), 25);
     assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 12, w), 0, "the warrant raises");
     assert_eq!(azos_sched::shim_base_priority(tid), 12);
+    azos_sched::shim_unbind_domains();
+    azos_sched::shim_pin_task_memory(tid, false);
+}
+
+/// **Fair gives up the row's real-time class**, so the memory it pinned is reclaimable again; the program's QoS hint stays. A row of
+/// another class keeps it, and a refused change gives nothing up.
+///
+/// Mutant `fair-keeps-row-class`.
+#[test]
+fn fair_leaves_the_row_class() {
+    use azos_abi::syscall_nr::{QOS_BACKGROUND, SCHEDCTL_CLASS_FAIR, SCHEDCTL_HINT_QOS};
+    const SOFT_RT: u8 = 2;
+    const BEST_EFFORT: u8 = 3;
+    const INTERACTIVE: u8 = 5;
+    let _g = serial();
+    let tid = scene();
+    azos_sched::shim_bind_domain(tid, 1);
+    azos_sched::rt::set_base_priority(tid as usize, 20);
+    let sc = |class, prio| crate::schedctl::sys_schedctl(0, class, prio, 0, 0, 0);
+    let raw = || azos_sched::current_sched_params().1;
+    azos_sched::shim_set_sched_class(SOFT_RT);
+    assert_eq!(sc(SCHEDCTL_HINT_QOS, u64::from(QOS_BACKGROUND)), 0);
+    assert!(!crate::handlers::request_may_grow());
+    assert!(sc(SCHEDCTL_CLASS_FAIR, 12) < 0, "a raise with no warrant");
+    assert_eq!(raw(), SOFT_RT, "a refused change took the class");
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 20), 0);
+    assert_eq!((raw(), azos_sched::shim_base_priority(tid)), (BEST_EFFORT, 20), "the row's class is still in force");
+    assert!(crate::handlers::request_may_grow());
+    let hint = azos_sched::classes::sc_of(tid as usize).map(|c| c.qos());
+    assert_eq!(hint, Some(QOS_BACKGROUND), "the program's hint went with the class");
+    azos_sched::shim_set_sched_class(INTERACTIVE);
+    assert_eq!(sc(SCHEDCTL_CLASS_FAIR, 25), 0);
+    assert_eq!((raw(), azos_sched::shim_base_priority(tid)), (INTERACTIVE, 25));
+    azos_sched::shim_set_sched_class(BEST_EFFORT);
     azos_sched::shim_unbind_domains();
     azos_sched::shim_pin_task_memory(tid, false);
 }

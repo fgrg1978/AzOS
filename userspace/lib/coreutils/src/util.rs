@@ -72,6 +72,22 @@ pub fn fmt_u64(mut v: u64, out: &mut [u8; 20]) -> &[u8] {
     &out[i..]
 }
 
+/// A size typed as digits with an optional `K`, `M` or `G` (powers of 1024; none is bytes). `None` for 0, for
+/// anything else after the digits, and for a size past `u64`.
+pub fn size_bytes(s: &[u8]) -> Option<u64> {
+    let (digits, shift) = match s.last()?.to_ascii_uppercase() {
+        b'K' => (&s[..s.len() - 1], 10),
+        b'M' => (&s[..s.len() - 1], 20),
+        b'G' => (&s[..s.len() - 1], 30),
+        _ => (s, 0),
+    };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let n = digits.iter().try_fold(0u64, |v, &d| v.checked_mul(10)?.checked_add(u64::from(d - b'0')))?;
+    n.checked_mul(1 << shift).filter(|&b| b != 0)
+}
+
 pub fn put_u64<H: Host>(h: &mut H, v: u64) -> Result<(), Error> {
     let mut d = [0u8; 20];
     h.out(fmt_u64(v, &mut d))

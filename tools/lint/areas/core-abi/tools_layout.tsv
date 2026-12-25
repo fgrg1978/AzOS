@@ -7,6 +7,8 @@ build	syscall_defs.py	placed	-
 lint	abi_numbers_lint.py	placed	-
 lint	abi_snapshot.py	placed	-
 lint	abi_snapshot.tsv	placed	-
+lint	abi_thaws.py	placed	-
+lint	abi_thaws.tsv	placed	-
 lint	handle_cast_lint.py	placed	-
 lint	service_edges.baseline	placed	-
 lint	service_hot.baseline	placed	-

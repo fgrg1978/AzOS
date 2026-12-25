@@ -5,7 +5,7 @@ crates/drivers/base/src/kit_irq.rs	irq
 crates/core/irq/**	irq
 crates/drivers/irqchip/**	irq
 kernel/src/irq_thread.rs	irq
-kernel/src/boot/{blk_irq,input_irq,intx_pci,irq_host,line_handlers,ps2_irq,snd_irq}.rs	irq
+kernel/src/boot/{blk_irq,gpu_irq,input_irq,intx_pci,irq_host,line_handlers,ps2_irq,snd_irq}.rs	irq
 tests/host/irq-tests/**	irq
 tools/gate/rows/irq.{sh,tsv,d/**}	irq
 tools/lint/areas/irq/**	irq

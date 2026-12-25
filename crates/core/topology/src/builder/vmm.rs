@@ -70,11 +70,7 @@ pub(super) const VMMD_CTL: CapSpec = CapSpec {
     target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_VMCTL), transfer: false, actuator: false, ops: 0,
 };
 
-pub(super) const VMMD_DISK_TREE: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(VMMD_TREE), transfer: false, actuator: false, ops: 0,
-};
+pub(super) const VMMD_DISK_TREE: CapSpec = CapSpec::folder(VMMD_TREE, DirRights::READ.union(DirRights::MODIFY));
 
 /// `VMMD.ELF`'s authority: its VM and its vCPUs, the endpoint it serves
 /// `VmCtl` on, and the guest's tree, its own directory, where the disk image,

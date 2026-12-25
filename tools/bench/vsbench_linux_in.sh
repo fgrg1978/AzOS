@@ -21,9 +21,11 @@ x86_64) cross=x86_64-linux-gnu-;  target=bzImage; name=bzImage-x86_64; base="x86
 esac
 mk() { make -s ARCH="$arch" CROSS_COMPILE="$cross" O="$o" "$@"; }
 
-# virtio-mmio/pci, virtio-blk/net/rng, vfat, devtmpfs, initramfs and TCP/IP built in (vsbench boots with no modules).
+# virtio-mmio/pci, virtio-blk/net/rng, vfat, devtmpfs, initramfs and TCP/IP built in (vsbench boots with no modules);
+# AF_XDP and the e1000e for the `nicq` lanes.
 on="VIRTIO VIRTIO_MMIO VIRTIO_PCI VIRTIO_BLK VIRTIO_NET HW_RANDOM HW_RANDOM_VIRTIO BLOCK BLK_DEV NET INET VFAT_FS FAT_FS
-    NLS_CODEPAGE_437 NLS_ISO8859_1 DEVTMPFS DEVTMPFS_MOUNT BLK_DEV_INITRD TTY PREEMPT_NONE"
+    NLS_CODEPAGE_437 NLS_ISO8859_1 DEVTMPFS DEVTMPFS_MOUNT BLK_DEV_INITRD TTY PREEMPT_NONE
+    BPF_SYSCALL XDP_SOCKETS E1000E"
 # PREEMPT_NONE and HZ=250; the riscv64 defconfig's debug options off, as arm64 and x86_64 already are.
 off="PREEMPT_VOLUNTARY PREEMPT PREEMPT_DYNAMIC HZ_100 HZ_300 HZ_1000"
 case "$arch" in

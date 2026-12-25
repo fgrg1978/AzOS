@@ -110,6 +110,15 @@ pub enum SwapError {
     TooLong,
 }
 
+impl SwapError {
+    /// A restore refused for this: may the page still be read by itself ([`swap_read`])? Not when its bytes are not the kernel's
+    /// any more. `Busy` is asked again first.
+    #[must_use]
+    pub const fn page_is_there(self) -> bool {
+        !matches!(self, SwapError::Tamper | SwapError::Busy)
+    }
+}
+
 impl From<PoolError> for SwapError {
     fn from(e: PoolError) -> Self {
         SwapError::Pool(e)
@@ -288,6 +297,10 @@ pub struct Swap<'d, const SW: usize, const SEG: usize> {
     held: bool,
     /// Reclaim passes since a segment last moved.
     idle: u32,
+    /// Room for one segment, held while the area is attached: the only memory [`swap_read`] needs. `None` while a read has it.
+    reader: Option<&'static mut [u8]>,
+    /// A read has [`Self::reader`].
+    reading: bool,
 }
 
 impl<const SW: usize, const SEG: usize> Drop for Swap<'_, SW, SEG> {
@@ -333,7 +346,31 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
             closed: false,
             held: false,
             idle: 0,
+            reader: None,
+            reading: false,
         }
+    }
+
+    /// The buffer [`swap_read`] reads into, of `SEG` bytes, for as long as the area is attached; `None` takes it back.
+    pub fn set_reader(&mut self, buf: Option<&'static mut [u8]>) -> Option<&'static mut [u8]> {
+        core::mem::replace(&mut self.reader, buf)
+    }
+
+    /// Start a [`swap_read`]: a step, and the only one with the buffer.
+    fn enter_read(&mut self) -> Result<&'static mut [u8], SwapError> {
+        self.enter(false)?;
+        let Some(buf) = self.reader.take() else {
+            self.leave();
+            return Err(if self.reading { SwapError::Busy } else { SwapError::NoMemory });
+        };
+        self.reading = true;
+        Ok(buf)
+    }
+
+    fn leave_read(&mut self, buf: &'static mut [u8]) {
+        self.reader = Some(buf);
+        self.reading = false;
+        self.leave();
     }
 
     pub fn stats(&self) -> Stats {
@@ -802,6 +839,71 @@ where
     }
 }
 
+/// Read the segment `sw` into `img`, verified and decrypted. `Ok(false)`: its pages left and the slot was written again, so what was
+/// read is another segment's. The caller wipes `img` after any answer but `Ok(true)`.
+fn read_segment<'d, P, L, SL, const SW: usize, const SEG: usize>(
+    pool: &L,
+    swap: &SL,
+    sw: &Swapped,
+    img: &mut [u8],
+) -> Result<bool, SwapError>
+where
+    P: Parkable,
+    L: Locked<P>,
+    SL: Locked<Swap<'d, SW, SEG>>,
+{
+    // The record of the slot as it is now. If `sw` left it before, the caller's look at the pool says so.
+    let (dev, rec) = swap.with(|s| (s.dev, s.rec_of(sw.slot)));
+    // The device wait: neither the swap lock nor the pool's is held.
+    if dev.read(sector_of::<SEG>(sw.slot), img).is_err() {
+        swap.with(|s| s.stats.io_errors += 1);
+        return Err(SwapError::Io);
+    }
+    if let Err(e) = swap.with(|s| s.open(rec, sw.slot, img)) {
+        // Tamper only if the segment is still the pool's.
+        if !pool.with(|p| p.in_current(sw)) {
+            return Ok(false);
+        }
+        if e == SwapError::Tamper {
+            let policy = swap.with(|s| {
+                s.stats.tampered += 1;
+                s.policy
+            });
+            (policy.tamper)(sw.slot);
+        }
+        return Err(e);
+    }
+    swap.with(|s| s.stats.read += 1);
+    Ok(true)
+}
+
+/// Read out of the segment `sw` and leave it on the area: what a restore does when [`swap_in`] finds no room to bring it back whole.
+/// It takes no slot of the pool or of the area, writes nothing out and allocates nothing, so a page that was kept can always be
+/// read; the price is the read of a whole segment for each page. `copy` gets the pool and the segment's bytes, under the pool's lock.
+/// `Ok(None)`: the segment is not `sw` any more, ask the pool again. `Err(Busy)`: another read has the buffer.
+pub fn swap_read<'d, P, L, SL, T, const SW: usize, const SEG: usize>(
+    pool: &L,
+    swap: &SL,
+    sw: &Swapped,
+    copy: impl FnOnce(&P, &[u8]) -> T,
+) -> Result<Option<T>, SwapError>
+where
+    P: Parkable,
+    L: Locked<P>,
+    SL: Locked<Swap<'d, SW, SEG>>,
+{
+    let buf = swap.with(|s| s.enter_read())?;
+    let r = match read_segment::<P, L, SL, SW, SEG>(pool, swap, sw, buf) {
+        Ok(true) => Ok(pool.with(|p| p.in_current(sw).then(|| copy(p, buf)))),
+        r => r.map(|_| None),
+    };
+    // Pages of many Domains: they do not outlive the call.
+    secure_zero(buf);
+    swap.with(move |s| s.leave_read(buf));
+    swap.step_end();
+    r
+}
+
 /// `Ok` also when its pages left during the read: the caller asks again. At the ceiling one other segment is written out first.
 /// `Err(Busy)` touches nothing. `Err(Tamper)` and `Err(Io)` leave the segment out: the page is never replaced by zeros.
 pub fn swap_in<'d, P, L, SL, B, const SW: usize, const SEG: usize>(
@@ -866,33 +968,14 @@ where
         }
     };
     pool.with(|p| p.hold_room(false));
-    // Taken while the pool still holds `sw`. A slot freed and sealed again is the Gone case below.
-    let rec = swap.with(|s| s.rec_of(sw.slot));
-    // The device wait: neither the swap lock nor the pool's is held.
-    if dev.read(sector_of::<SEG>(sw.slot), img).is_err() {
-        swap.with(|s| s.stats.io_errors += 1);
-        secure_zero(img);
-        pool.with(move |p| p.in_abort(img));
-        return Err(SwapError::Io);
-    }
-    if let Err(e) = swap.with(|s| s.open(rec, sw.slot, img)) {
-        secure_zero(img);
-        // Tamper only if the segment is still the pool's. If its pages left and the slot was written again, there is nothing to attach.
-        let still_ours = pool.with(|p| p.in_current(sw));
-        pool.with(move |p| p.in_abort(img));
-        if !still_ours {
-            return Ok(());
+    match read_segment::<P, L, SL, SW, SEG>(pool, swap, sw, img) {
+        Ok(true) => {}
+        r => {
+            secure_zero(img);
+            pool.with(move |p| p.in_abort(img));
+            return r.map(|_| ());
         }
-        if e == SwapError::Tamper {
-            let policy = swap.with(|s| {
-                s.stats.tampered += 1;
-                s.policy
-            });
-            (policy.tamper)(sw.slot);
-        }
-        return Err(e);
     }
-    swap.with(|s| s.stats.read += 1);
     // After the slot is reserved and before it is released: the medium does not order a discard against a later write. A `Gone` slot may already be someone else's.
     if DISCARD {
         swap.with(|s| s.trim_count(sw.slot, true));

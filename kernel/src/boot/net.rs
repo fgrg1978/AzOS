@@ -100,7 +100,9 @@ pub(crate) fn install_net() -> bool {
     // A virtio-pci NIC came up in the PCI stage and already owns the interface.
     super::hwbus::bind(&["virtio-net"]);
     let virtio_up = azos_drv_virtio::virtio::net::is_ready();
-    // Kconfig DRV_E1000E / DRV_IGC: an Intel NIC the PCI stage brought up is a NIC too.
+    // Kconfig DRV_E1000E / DRV_IGC: an Intel NIC the PCI stage brought up is a NIC too. That stage runs before the disk, so
+    // one with a blank NVM has waited for the board seed.
+    azos_drv_net::net_queue::name_pci_stations(&super::network::fallback_station);
     let intel_up = azos_drv_net::net_queue::pci_nic_ready();
     let nic_present = virtio_up || intel_up;
     if virtio_up {
@@ -186,7 +188,9 @@ pub(crate) fn install_dwmac() {
         return;
     }
     let Ok(base) = super::hwbus::map_window(&dev) else { return };
-    if let Err(e) = azos_drv_net::dwmac::board::init(base, azos_drv_net::dwmac::Config::JH7110_GMAC0) {
+    if let Err(e) = azos_drv_net::dwmac::board::init(base, azos_drv_net::dwmac::Config::JH7110_GMAC0, || {
+        super::network::fallback_station(dev.name.as_str().as_bytes())
+    }) {
         azos_records::kerr!("[NET] gmac0 (DesignWare QoS) init failed: {:?}", e);
         return;
     }
@@ -213,11 +217,11 @@ fn install_net_irq() {
     if !azos_limits::NET_RX_IRQ {
         return;
     }
-    let Some((slot, base)) = azos_drv_virtio::virtio::net::mmio_slot() else {
+    let Some((slot, _)) = azos_drv_virtio::virtio::net::mmio_slot() else {
         return;
     };
     let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
-    let Some(line) = crate::boot_hooks::virtio_mmio_line(slot, base) else {
+    let Some(line) = super::blk_irq::virtio_line(slot) else {
         kprintln!("[NET] virtio-net-mmio slot {}: no interrupt line here, polled", slot);
         return;
     };

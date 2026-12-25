@@ -8,7 +8,7 @@ use azos_devif::fs::{Dir, DirIdl, Entry, Extent, Node, NodeIdl, OpenNode, ReadDo
 use azos_devif::{outcome, Out};
 use azos_idl::{IdlError, Lent, MsgDesc, Result as IdlResult};
 use endpoint::{EndpointFs, Link, REGION_BYTES};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const AT: &str = "/ep";
@@ -131,6 +131,10 @@ impl Node for Server {
         }
         let at = buf.off as usize;
         let from = *pos as usize;
+        let bad = BAD_AT.load(Ordering::SeqCst) as usize;
+        if want > 0 && from < bad.saturating_add(BAD_BLOCK) && bad < from + want {
+            return Out::err(outcome::FAULT);
+        }
         let chunk = data[from..from + want].to_vec();
         *pos += want as u64;
         let end = *pos as usize >= data.len() && !lie;
@@ -159,6 +163,9 @@ impl Node for Server {
 static LIAR: AtomicBool = AtomicBool::new(false);
 static READS: AtomicU32 = AtomicU32::new(0);
 static LIE_FROM: AtomicU32 = AtomicU32::new(u32::MAX);
+/// A block the disk will not read: the server fails every read that touches it, as ext4d does.
+static BAD_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+const BAD_BLOCK: usize = 4096;
 static BAD_NAME: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static DENY: AtomicBool = AtomicBool::new(false);
@@ -335,6 +342,42 @@ fn a_read_that_fails_mid_file_is_an_error_not_the_end() {
     LIE_FROM.store(u32::MAX, Ordering::SeqCst);
     vfs::vfs_close(&mut t, fd);
     assert!(n < 0, "a read refused after 4096 of 10000 bytes answered {n}, which a client takes for the end");
+}
+
+/// One block the disk will not read: a read through the mount gives the bytes before it, the read that starts there answers `Io`
+/// and leaves the offset, and the bytes after it read.
+///
+/// **Mutant** `endpoint-bad-block-fails-the-read`.
+#[test]
+fn bad_block_ends_endpoint_read() {
+    struct Mended;
+    impl Drop for Mended {
+        fn drop(&mut self) {
+            BAD_AT.store(u64::MAX, Ordering::SeqCst);
+        }
+    }
+    let _g = serial();
+    mounted();
+    LIAR.store(false, Ordering::SeqCst);
+    let (bad, data) = (BAD_BLOCK, big());
+    BAD_AT.store(bad as u64, Ordering::SeqCst);
+    let _mended = Mended;
+    let mut t = vfs::ScratchFds::new();
+    let fd = vfs::vfs_open(&mut t, b"/ep/big.bin", vfs::O_RDONLY);
+    assert!(fd >= 0);
+    let mut b = vec![0u8; data.len()];
+    for start in [0, 100, bad - 1] {
+        assert_eq!(vfs::vfs_lseek(&mut t, fd, start as i64, vfs::SEEK_SET), start as i64);
+        assert_eq!(vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), data.len()), (bad - start) as i32, "from {start}");
+        assert!(b[..bad - start] == data[start..bad], "from {start}");
+        assert_eq!(vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), data.len()), -1, "at the bad block");
+        assert_eq!(t.off(fd), bad as u64, "the offset does not move");
+    }
+    let after = bad + BAD_BLOCK;
+    assert_eq!(vfs::vfs_lseek(&mut t, fd, after as i64, vfs::SEEK_SET), after as i64);
+    assert_eq!(vfs::vfs_read(&mut t, fd, b.as_mut_ptr(), data.len()), (data.len() - after) as i32);
+    assert!(b[..data.len() - after] == data[after..]);
+    vfs::vfs_close(&mut t, fd);
 }
 
 /// Linux `verify_dirent_name`: empty, `.`, `..`, a `/`, or a NUL with bytes after it.

@@ -6,6 +6,7 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
 [dependencies]
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 # The Infer interface the engine calls (ml.rs) and the Kconfig numbers it uses.

@@ -48,7 +48,9 @@ struct Booked {
 fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer: bool) -> Result<Booked, Refusal> {
     drain_notes();
     let tid = tid_of(idx);
-    let held = idx < MAX_TASKS && crate::rt_receipt::held_by_row(tid, runtime_us, period_us, 0);
+    let claim = claim_share(idx, rt_core::density_ppm(runtime_us, period_us, 0).unwrap_or(0));
+    let was_booked = booked_anywhere(idx);
+    let held = !was_booked && idx < MAX_TASKS && crate::rt_receipt::held_by_row(tid, runtime_us, period_us, 0, claim.beside());
     let mut quiet = false;
     let admission = azos_sync::preempt::critical_section();
     let me = crate::smp::current_cpu_id();
@@ -58,6 +60,10 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
     let res_ = (|| {
         if held {
             return Err(Refusal::Envelope);
+        }
+        if was_booked {
+            cause = BUSY_BOOKED;
+            return Err(Refusal::Busy);
         }
         if !azos_limits::SCHED_CLASS_RT {
             return Err(Refusal::ClassOff);
@@ -115,6 +121,7 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_add(density);
         load[cpu].band_ppm = load[cpu].band_ppm.saturating_add(density);
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
+        claim.keep(idx);
         rt_cpu(cpu).fp_set[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_FP, Ordering::Release);
         admit_changed();
@@ -162,11 +169,119 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
     }
 }
 
-/// [`declare`], then the task's base priority becomes `level`, then it is charged: the one call a class change makes. The order is
+/// The running task as [`roam::admit`] takes it from hart to hart.
+struct Roamer {
+    idx: usize,
+    cand: Cand,
+    booked: Option<rt_core::Booked>,
+    density: u32,
+    pinned: bool,
+}
+
+/// Sleeps that take the task to the hart it is pinned to; one does, unless a wake finds it before its context is saved.
+const MOVE_TRIES: usize = 8;
+
+impl Roamer {
+    /// The task in slot `idx` with its request, and the harts it may go to. None when it is not the caller, has a pin, holds an
+    /// admission or waits out a demotion: the request is then answered where the task is. Where CPUs differ only those of the class it
+    /// runs on, which its budget is for, and never one of `isolcpus`.
+    fn new(idx: usize, cand: Cand, booked: Option<rt_core::Booked>, density: Result<u32, Refusal>) -> (Self, u64) {
+        let who = Self { idx, cand, booked, density: density.unwrap_or(0), pinned: false };
+        let stays = density.is_err()
+            || idx != super::super::my_idx()
+            || idx >= MAX_TASKS
+            || task_ref(idx).pinned().is_some()
+            || booked_anywhere(idx)
+            || LATCH[idx].load(Ordering::Relaxed) >> 2 > now();
+        if stays || cfg!(feature = "rt-admit-own-cpu-canary") {
+            return (who, 0);
+        }
+        // percpu-hint: a stale hart only narrows the mask to the class of the hart the task has just left
+        let me = crate::smp::current_cpu_id();
+        let online = online_harts();
+        let mut mask = if online >= 64 { u64::MAX } else { (1u64 << online) - 1 };
+        mask &= !super::super::fairq::isolated_cpus().low_word();
+        if crate::topo::ASYM && crate::topo::differs() {
+            mask &= crate::topo::class_mask(crate::topo::class(me));
+        }
+        (who, mask)
+    }
+
+    fn pin(&self, cpu: i8) {
+        task_ref(self.idx).set_affinity(cpu);
+        crate::scheduler::band_reaccount(self.idx);
+    }
+}
+
+fn online_harts() -> usize {
+    crate::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire).clamp(1, MAX_CPUS)
+}
+
+impl roam::Caller for Roamer {
+    fn cpu(&self) -> usize {
+        // percpu-hint: a stale hart costs a move: `go` pins the task before it looks again
+        crate::smp::current_cpu_id()
+    }
+
+    fn room(&self, mask: u64) -> Option<usize> {
+        let levels = |h| self.booked.is_none_or(|b| levels_ok(h, b));
+        for _ in 0..rt_core::ADMIT_RACES {
+            match admit_fit(self.cand, online_harts(), mask, self.density, true, levels) {
+                Ok((_, h)) => return Some(h),
+                // Other admissions changed the harts under every look: no verdict on them.
+                Err(Refusal::Busy) => {}
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
+    /// A wake sends a pinned task to its pin, so a short sleep moves it.
+    fn go(&mut self, cpu: usize) -> bool {
+        self.pin(cpu as i8);
+        self.pinned = true;
+        for _ in 0..MOVE_TRIES {
+            // percpu-hint: the task is pinned: once it runs on `cpu` it stays
+            if crate::smp::current_cpu_id() == cpu {
+                return true;
+            }
+            crate::wait::task_block_unless_killed(crate::task::WaitReason::Timer(now() + azos_time::TIMER_FREQ / 20_000));
+        }
+        // percpu-hint: as above
+        crate::smp::current_cpu_id() == cpu
+    }
+
+    fn unpin(&mut self) {
+        if self.pinned {
+            self.pin(-1);
+            self.pinned = false;
+        }
+    }
+}
+
+/// [`reserve`] for the running task and a request that names no hart, in the band: on its own hart if that has room, else on another one
+/// the task goes to ([`roam::admit`]).
+pub fn reserve_where_room(idx: usize, r: Reservation) -> Result<usize, Refusal> {
+    let density = rt_core::density_ppm(r.runtime_us, r.period_us, r.deadline_us);
+    let cand = Cand { fp: None, dl: Some(interf(&r)) };
+    let (mut who, harts) = Roamer::new(idx, cand, Some(booked(&r, density.unwrap_or(0))), density);
+    roam::admit(&mut who, harts, || reserve(idx, r))
+}
+
+/// [`declare`], then the task's base priority becomes `level`, then it is charged: the one call a class change makes. A caller whose hart
+/// has no room is taken to one that has ([`roam::admit`]). The order is
 /// the point: a task charged before its priority is set could be demoted in between and then raised to the band undeclared, so
 /// the booking is not charged until the priority is in, and the call checks once more that the declaration still stands.
 pub fn declare_and_enter(idx: usize, level: u32, runtime_us: u64, period_us: u64) -> Result<usize, Refusal> {
-    let b = declare_booked(idx, level, runtime_us, period_us, true)?;
+    let f = azos_time::TIMER_FREQ;
+    let cand = FpDecl {
+        level: prio_bucket(level) as u32,
+        c: rt_core::us_to_ticks(runtime_us, f),
+        t: rt_core::us_to_ticks(period_us, f),
+    };
+    let density = rt_core::density_ppm(runtime_us, period_us, 0);
+    let (mut who, harts) = Roamer::new(idx, Cand { fp: Some(cand), dl: None }, None, density);
+    let b = roam::admit(&mut who, harts, || declare_booked(idx, level, runtime_us, period_us, true))?;
     super::set_base_priority(idx, level);
     begin_charging(idx, b.here);
     if task_declared(idx).is_none() {

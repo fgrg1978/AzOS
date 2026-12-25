@@ -97,6 +97,8 @@ enum State {
     Live,
     /// Cleanup owns the slot until teardown frees or parks it.
     Ending,
+    /// As `Ending`, with the device's other bindings of one owner: one stop of the device ends them all.
+    Exiting,
     Parked,
 }
 
@@ -133,7 +135,7 @@ impl<const N: usize> Table<N> {
 
     /// Preflight before mapping for a bus address. This check does not reserve a slot.
     pub fn can_insert(&self, group: u32, dev: u32, obj: u32) -> Result<(), BindError> {
-        if self.slots.iter().flatten().any(|s| s.obj == obj) || self.with(State::Ending).any(|s| s.dev == dev) {
+        if self.slots.iter().flatten().any(|s| s.obj == obj) || self.with(State::Ending).chain(self.with(State::Exiting)).any(|s| s.dev == dev) {
             return Err(BindError::Busy);
         }
         if self.with(State::Parked).any(|s| s.dev == dev) {
@@ -166,20 +168,31 @@ impl<const N: usize> Table<N> {
         Ok(())
     }
 
-    fn take_where(&mut self, f: impl Fn(&Binding) -> bool) -> Option<Taken> {
-        let slot = (0..N).find(|&i| self.state[i] == State::Live && self.slots[i].as_ref().is_some_and(&f))?;
+    fn take_in(&mut self, from: State, f: impl Fn(&Binding) -> bool) -> Option<Taken> {
+        let slot = (0..N).find(|&i| self.state[i] == from && self.slots[i].as_ref().is_some_and(&f))?;
         self.state[slot] = State::Ending;
         Some(Taken { slot, binding: self.slots[slot]? })
     }
 
     /// Take a binding of process `group` for ending; its slot remains reserved until [`Self::finish`].
     pub fn take(&mut self, group: u32, dev: u32, obj: u32) -> Option<Taken> {
-        self.take_where(|b| b.group == group && b.dev == dev && b.obj == obj)
+        self.take_in(State::Live, |b| b.group == group && b.dev == dev && b.obj == obj)
     }
 
-    /// Take one owner binding so it can be ended outside the table lock.
-    pub fn take_owned(&mut self, owner: u32) -> Option<Taken> {
-        self.take_where(|b| b.owner == owner)
+    /// The exit of thread `owner` ends its bindings a device at a time: the next device it has any of, which gets no new binding
+    /// until the last of them is finished. Each is then taken with [`Self::take_exiting`].
+    pub fn begin_exit(&mut self, owner: u32) -> Option<u32> {
+        let dev = self.with(State::Live).find(|b| b.owner == owner)?.dev;
+        for i in 0..N {
+            if self.state[i] == State::Live && self.slots[i].as_ref().is_some_and(|b| b.owner == owner && b.dev == dev) {
+                self.state[i] = State::Exiting;
+            }
+        }
+        Some(dev)
+    }
+
+    pub fn take_exiting(&mut self, owner: u32, dev: u32) -> Option<Taken> {
+        self.take_in(State::Exiting, |b| b.owner == owner && b.dev == dev)
     }
 
     /// Finish an end; parking retains the record and pages and blocks new bindings for the device.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The timer PPI is listed in software (`HW = 0`), so the host keeps physical INTID 27.
+//! The timer PPI is listed in software (`HW = 0`), so the host keeps the physical line.
 
 use super::vgic::{VgicCpu, VgicError};
 use super::vtimer::{virtual_count, Vtimer, VTIMER_PPI};
@@ -26,7 +26,7 @@ pub struct TimerRegs {
 pub struct EntryPlan {
     /// Guest `CNTV_*`, which the entry does not rewrite.
     pub timer: TimerRegs,
-    /// Mask physical [`VTIMER_PPI`] for the run. An asserted virtual timer would otherwise fire at the host.
+    /// Mask the host's own tick line for the run. An asserted virtual timer would otherwise fire at the host.
     pub silence_ppi: bool,
 }
 

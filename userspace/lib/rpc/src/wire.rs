@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A [`MsgDesc`] crosses as it stands, with two exceptions. A deadline and a capability
+//! The words, the capability entries and the marks of a [`MsgDesc`] cross. A field that says something of the data and
+//! that no mark carries makes [`put_desc`] refuse the message: it is never left out in silence. A deadline and a capability
 //! `expiry_ns` travel as time remaining. The receiver anchors both on its own clock. 0 means none.
 //! A MemObj's pages follow the entry and are minted again on the far side. The sender's object
 //! is consumed. Any other capability is refused. An entry carries its own position, never the sender's handle: a handle is a word of the sender's table and opens nothing remotely.
@@ -11,23 +12,26 @@
 //!
 //! ```text
 //! frame = header (48) + body fragment + tag (16)
-//! body  = n_words u8, n_caps u8, reserved u16 (0)
+//! body  = n_words u8, n_caps u8, marks u16 (`mark`)
+//!         label u32, when `mark::LABEL` is set
 //!         words: n_words * u64
 //!         caps:  n_caps * 16 (ordinal u32, mode u8, pad u8, rights u16, expiry u64)
 //!         data:  per cap, len u32 then len bytes
 //! ```
 //!
-//! Little-endian. A body larger than [`FRAG_BODY`] is split across frames. Lose one fragment and the message is gone.
+//! Little-endian. Bytes past the last object make the body malformed. A body larger than [`FRAG_BODY`] is split across frames. Lose one fragment and the message is gone.
 
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, MSG_CAPS_MAX, MSG_VERSION, MSG_WORDS_MAX};
+use azos_abi::ipc_msg::{
+    CapDesc, MsgDesc, LABEL_KNOWN, MSG_BADGED, MSG_CAPS_MAX, MSG_KEEP, MSG_LATE, MSG_MORE, MSG_VERSION, MSG_WORDS_MAX,
+};
 use azos_crypto::ct::ct_eq;
 use azos_crypto::hkdf::hmac_sha256;
 
 /// First two bytes of a frame ("RZ").
 pub const MAGIC: u16 = 0x5A52;
 pub const VERSION: u8 = 2;
-/// Minor of the format. A frame carries the major only. A reader skips fields it does not know.
-pub const VERSION_MINOR: u8 = 2;
+/// Minor of the format. A frame carries the major only: a reader refuses a body with a mark it does not serve.
+pub const VERSION_MINOR: u8 = 3;
 /// Largest frame, header included. One UDP datagram inside an Ethernet frame, with room left over.
 pub const FRAME_MAX: usize = 1200;
 pub const HEADER_BYTES: usize = 48;
@@ -193,19 +197,49 @@ pub const fn frags_for(len: usize) -> usize {
     if len == 0 { 1 } else { len.div_ceil(FRAG_BODY) }
 }
 
-/// Write the descriptor half of `d` at `*at`. `None` when it does not fit.
+/// The marks of a body: which fields besides the words and the entries it carries. The fields follow in the order of the bits.
+pub mod mark {
+    /// `MsgDesc::label`, a nonzero `u32`.
+    pub const LABEL: u16 = 1 << 0;
+    /// Kept: `MsgDesc::label_wide`. Data that stays on its machine (`azos_abi::reserved::LABEL_WIDE_STAYS`) has no mark: it is refused.
+    pub const LABEL_WIDE: u16 = 1 << 1;
+    /// Kept: how far the effect of a call got (`azos_abi::reserved::MSG_OUTCOME_MASK`).
+    pub const OUTCOME: u16 = 1 << 2;
+    /// Kept: `MsgDesc::origin`, a number of the sender's node and boot.
+    pub const ORIGIN: u16 = 1 << 3;
+    /// Kept: the request number (`azos_abi::ipc_msg::MsgDesc::request`), a number of the sender's node and boot.
+    pub const REQUEST: u16 = 1 << 4;
+    /// What this version writes and reads.
+    pub const SERVED: u16 = LABEL;
+}
+
+/// Flags that speak of one node's own delivery and end there.
+const LOCAL_FLAGS: u32 = MSG_KEEP | MSG_BADGED | MSG_MORE | MSG_LATE;
+
+/// Whether a body can carry all that `d` says of its data. Every field is named, so a new one does not build until it is judged here.
+fn crosses(d: &MsgDesc) -> bool {
+    let MsgDesc {
+        version: _, n_words: _, n_caps: _, reply_caps: _, _pad: _, flags, badge: _, deadline: _, clock_id: _, label, origin, label_wide,
+        request, endpoint: _, words: _, caps: _,
+    } = *d;
+    flags & !LOCAL_FLAGS == 0 && label & !LABEL_KNOWN == 0 && origin == 0 && label_wide == 0 && request == 0
+}
+
+/// Write the descriptor half of `d` at `*at`. `None` when it does not fit, or says of its data what no mark carries.
 pub fn put_desc(d: &MsgDesc, out: &mut [u8], at: &mut usize) -> Option<()> {
     let (nw, nc) = (d.n_words as usize, d.n_caps as usize);
-    if nw > MSG_WORDS_MAX || nc > MSG_CAPS_MAX {
+    if nw > MSG_WORDS_MAX || nc > MSG_CAPS_MAX || !crosses(d) {
         return None;
     }
-    let need = 4 + nw * 8 + nc * 16;
+    let (marks, mut p) = if d.label != 0 { (mark::LABEL, 8) } else { (0, 4) };
+    let need = p + nw * 8 + nc * 16;
     let o = out.get_mut(*at..*at + need)?;
     o[0] = d.n_words;
     o[1] = d.n_caps;
-    o[2] = 0;
-    o[3] = 0;
-    let mut p = 4;
+    o[2..4].copy_from_slice(&marks.to_le_bytes());
+    if marks & mark::LABEL != 0 {
+        o[4..8].copy_from_slice(&d.label.to_le_bytes());
+    }
     for w in &d.words[..nw] {
         o[p..p + 8].copy_from_slice(&w.to_le_bytes());
         p += 8;
@@ -222,18 +256,25 @@ pub fn put_desc(d: &MsgDesc, out: &mut [u8], at: &mut usize) -> Option<()> {
     Some(())
 }
 
-/// Descriptor at `*at`. `None` unless the counts fit the ABI, the reserved half-word is 0, every pad is 0 and every entry names its own position. An entry's `handle` is that position.
+/// Descriptor at `*at`. `None` unless the counts fit the ABI, every mark is served, the label is known, every pad is 0 and every entry names its own position. An entry's `handle` is that position.
 pub fn get_desc(body: &[u8], at: &mut usize) -> Option<MsgDesc> {
     let b = body.get(*at..)?;
-    if b.len() < 4 || b[2] != 0 || b[3] != 0 {
+    if b.len() < 4 {
         return None;
     }
-    let (nw, nc) = (b[0] as usize, b[1] as usize);
-    if nw > MSG_WORDS_MAX || nc > MSG_CAPS_MAX || b.len() < 4 + nw * 8 + nc * 16 {
+    let (nw, nc, marks) = (b[0] as usize, b[1] as usize, u16_at(b, 2));
+    if marks & !mark::SERVED != 0 {
         return None;
     }
-    let mut d = MsgDesc { version: MSG_VERSION, n_words: nw as u8, n_caps: nc as u8, ..MsgDesc::default() };
-    let mut p = 4;
+    let mut p = if marks & mark::LABEL != 0 { 8 } else { 4 };
+    if nw > MSG_WORDS_MAX || nc > MSG_CAPS_MAX || b.len() < p + nw * 8 + nc * 16 {
+        return None;
+    }
+    let label = if marks & mark::LABEL != 0 { u32_at(b, 4) } else { 0 };
+    if label & !LABEL_KNOWN != 0 || (label == 0 && marks & mark::LABEL != 0) {
+        return None;
+    }
+    let mut d = MsgDesc { version: MSG_VERSION, n_words: nw as u8, n_caps: nc as u8, label, ..MsgDesc::default() };
     for w in d.words.iter_mut().take(nw) {
         *w = u64_at(b, p);
         p += 8;
@@ -265,6 +306,11 @@ pub fn get_data<'a>(body: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     let d = b.get(4..4usize.checked_add(len)?)?;
     *at += 4 + len;
     Some(d)
+}
+
+/// Whether the pages of `n` objects, from `at`, are exactly the rest of `body`.
+pub fn data_ends(body: &[u8], mut at: usize, n: usize) -> bool {
+    (0..n).all(|_| get_data(body, &mut at).is_some()) && at == body.len()
 }
 
 /// Caveat kinds a token may carry: the numbers are `azos_abi::cap::caveat`'s, the one table. 0 is not a

@@ -15,12 +15,12 @@ pub(crate) fn selfcheck() {
         let ok = (|| -> Option<bool> {
             let p = azos_mm::pmm::alloc_page().ok()?;
             let addr = p.as_usize();
-            unsafe { core::ptr::write_bytes(addr as *mut u8, 0xAA, PAGE_SIZE) };
+            unsafe { core::ptr::write_bytes(p.as_mut_ptr::<u8>(), 0xAA, PAGE_SIZE) };
             azos_mm::pmm::free_page(p);
             let again = azos_mm::pmm::alloc_page().ok()?;
             let same_page = again.as_usize() == addr;
             let bytes = unsafe {
-                core::slice::from_raw_parts(again.as_usize() as *const u8, PAGE_SIZE)
+                core::slice::from_raw_parts(again.as_ptr::<u8>(), PAGE_SIZE)
             };
             let all_zero = bytes.iter().all(|&b| b == 0);
             azos_mm::pmm::free_page(again);

@@ -34,6 +34,9 @@ pub use ip::{IfIndex, MAX_IFS};
 #[path = "../../../../../../crates/net/stack/src/nic_queue.rs"]
 pub mod nic_queue;
 
+use azos_drv_api::net::NetError;
+use std::sync::atomic::Ordering::SeqCst;
+
 /// What a kick asked of the NIC, in order: the shim's record of
 /// `crate::nic_queue_send`, `nic_queue_batch` and `nic_queue_flush`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,16 +54,29 @@ fn nicq_log(op: NicqOp) {
 
 /// `crate::nic_queue_send` (`lib.rs`), with the NIC replaced by a record of
 /// what was sent: the real refusal of a queue that is not taken, then the
-/// frame kept for the test.
-pub fn nic_queue_send(ifindex: IfIndex, frame: &[u8]) -> bool {
+/// frame kept for the test. Past the room [`shim_nicq_room`] left, the NIC has none.
+pub fn nic_queue_send(ifindex: IfIndex, frame: &[u8], stamped: bool) -> Result<Option<u32>, NetError> {
     if !nic_queue::taken(ifindex) {
-        return false;
+        return Err(NetError::NotReady);
+    }
+    if NICQ_ROOM.fetch_update(SeqCst, SeqCst, |r| r.checked_sub(1)).is_err() {
+        return Err(NetError::QueueFull);
     }
     nicq_log(NicqOp::Send(ifindex, frame.to_vec()));
     if let Some(hook) = *NICQ_ON_SEND.lock().unwrap_or_else(|e| e.into_inner()) {
         hook();
     }
-    true
+    // As the driver: a number for the frame that asks, if the NIC stamps.
+    Ok((stamped && nic_queue_stamps(ifindex)).then(|| NICQ_TICKETS.fetch_add(1, SeqCst) + 1))
+}
+
+static NICQ_TICKETS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+static NICQ_ROOM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// Test-only: the NIC takes `n` more frames, then its ring is full.
+pub fn shim_nicq_room(n: usize) {
+    NICQ_ROOM.store(n, SeqCst);
 }
 
 static NICQ_ON_SEND: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
@@ -82,6 +98,17 @@ pub fn nic_queue_batch_begin(ifindex: IfIndex) -> Option<usize> {
 /// `crate::nic_queue_batch_end`: by NIC number, with no look at the queue.
 pub fn nic_queue_batch_end(nic: usize) {
     nicq_log(NicqOp::Batch(nic as IfIndex + 1, false));
+    let hook = *NICQ_ON_END.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = hook {
+        f();
+    }
+}
+
+static NICQ_ON_END: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Test-only: run `hook` when a drain is done with its frames and still has the ring (none: `None`).
+pub fn shim_on_nicq_batch_end(hook: Option<fn()>) {
+    *NICQ_ON_END.lock().unwrap_or_else(|e| e.into_inner()) = hook;
 }
 
 /// `crate::nic_queue_flush`.
@@ -89,6 +116,24 @@ pub fn nic_queue_flush(ifindex: IfIndex) {
     if nic_queue::taken(ifindex) {
         nicq_log(NicqOp::Flush(ifindex));
     }
+}
+
+/// `crate::nic_queue_left_at`: the frame left when the test said it does.
+pub fn nic_queue_left_at(_ifindex: IfIndex, ticket: u32) -> Option<u64> {
+    assert_eq!(ticket, NICQ_TICKETS.load(SeqCst), "the number of another frame");
+    Some(NICQ_LEFT.load(SeqCst)).filter(|&t| t != 0)
+}
+
+/// `crate::nic_queue_stamps`: a NIC the test gave a departure time stamps.
+pub fn nic_queue_stamps(_ifindex: IfIndex) -> bool {
+    NICQ_LEFT.load(SeqCst) != 0
+}
+
+static NICQ_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test-only: when the NIC says every stamped frame left, in ns. 0: it does not stamp.
+pub fn shim_nicq_left(ns: u64) {
+    NICQ_LEFT.store(ns, SeqCst);
 }
 
 /// Test-only: everything a kick asked of the NIC since the last call.
@@ -179,6 +224,11 @@ pub fn shim_pin_clock(t: Option<u64>) {
     }
 }
 
+/// Test-only: the stack's TCP takes this node's addresses, as `net_init` gives them.
+pub fn shim_tcp_init(mac: [u8; 6], ip: [u8; 4]) {
+    tcp::init(mac, ip);
+}
+
 /// No net-poll task here: the recv/accept syscalls drain inline (N8).
 pub fn poller_running() -> bool { false }
 
@@ -209,6 +259,10 @@ pub fn net_tx_batch_begin() -> TxBatch {
     TxBatch
 }
 pub fn net_tx_batch_end(_: TxBatch) {}
+
+/// No NIC here has a multicast filter.
+fn rx_filter_changed() {}
+
 
 pub fn net_get_mac() -> [u8; 6] {
     shim_fwd::hit("net_get_mac".into(), |f| f.mac)

@@ -16,19 +16,33 @@ tests/host/pci-tests.
 azos_drvkit = { workspace = true }
 
 [features]
+# Canary: only the bridge right above a function is asked whether it forwards a BAR.
+bridge-nearest-canary = []
 # Gate canary only: `msix_set_enable(.., true)` leaves MSI-X Enable clear, so
 # a device falls back to INTx and no MSI reaches the interrupt controller.
 # The AIA MSI-X row must fail with this on. Never enabled in a shipping build.
 msix-enable-canary = []
+# Gate canary only: `arm_msix` leaves the entry masked, so a ring-3 driver's interrupt never comes.
+msix-armed-masked-canary = []
 # Host canary (tests/host/pci-tests): a `Function` reaches device 0 of its
 # bus whatever device it was made for.
 function-is-dev0-canary = []
 # Host canary (tests/host/pci-tests): Bus Master Enable is left on although the build fails closed
 # (`master_cleared_when_closed` goes red).
 master-left-on-canary = []
+# Host canary (tests/host/pci-tests): a BAR the function does not decode reads as live
+# (`live_bar_needs_decode` goes red).
+live-bar-undecoded-canary = []
 # Host canary (tests/host/pci-tests): an IOMMU alone does not make the boot fail closed
 # (`a_unit_closes_every_posture` goes red).
 unit-fails-open-canary = []
+# Host canary (tests/host/pci-tests): a function is reset with transactions still pending
+# (`pending_transactions_are_waited_for` goes red).
+stop-no-pending-wait-canary = []
+# Host canary (tests/host/pci-tests): the view of a function's configuration space shows its MSI message
+# (`config_view_hides_the_message` goes red).
+config-view-message-canary = []
+config-live-message-canary = []
 # Host canary (tests/host/pci-tests): `set_command_bits` and `clear_command_bits` read-modify-write the Command register themselves
 # and no longer go through `ConfigSpace::update_command`.
 command-rmw-direct-canary = []

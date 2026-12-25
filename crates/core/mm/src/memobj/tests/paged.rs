@@ -522,3 +522,33 @@ fn wide_unmap_marks_its_parts() {
     assert_eq!(memobj_paged_close_ref(r), Ok(()));
     assert_eq!(azos_mm::shim_pages_in_use(), 0);
 }
+
+/// Cached pages of Domains that ended hold every row: the next reader gets one all the same, so its share still binds it, and a
+/// live Domain keeps what it brought.
+/// Mutants `cache-dead-rows-kept`, `cache-live-row-swept`.
+#[test]
+fn dead_readers_free_their_rows() {
+    let _g = setup();
+    let (a, c) = (holder_key(A).unwrap(), holder_key(C).unwrap());
+    // No task answers these keys: a generation of its own for every index.
+    let ended = (0..cache_share::ROWS as u32 - 1).map(|i| 0x7ABC_0000 | i);
+    let mut readers = core::iter::once(a).chain(ended).peekable();
+    let f = file(RUN * PAGE);
+    let object = |n: u8| memobj_create_paged(f, PageKey([n; PAGE_KEY_LEN]), 0, RUN, (RUN * PAGE) as u64, MemPerms::ReadWrite).expect("create");
+    let mut n = 10;
+    while readers.peek().is_some() {
+        let r = object(n);
+        n += 1;
+        let mut regions = MEMOBJS.lock();
+        let i = live_index(&regions, r).unwrap();
+        for (k, key) in readers.by_ref().take(RUN).enumerate() {
+            regions[i].pages.set_payer(k, cache_share::add(key));
+        }
+    }
+    assert!(cache_share::no_row(c), "every row is somebody's");
+    let r = object(9);
+    assert!(super::super::paged::fill(r, 0, 1, Some(c)).is_ok());
+    assert_eq!(cache_pages_of(c), 1, "the reader has a share");
+    assert_eq!(cache_pages_of(a), 1, "and the live one keeps its own");
+    assert_eq!(cache_pages_of(0x7ABC_0000), 0);
+}

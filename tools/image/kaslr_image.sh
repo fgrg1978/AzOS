@@ -124,6 +124,7 @@ case "$isa" in
             RUSTFLAGS="-C link-arg=-Tarch/aarch64/boot/linker-aarch64.ld $(python3 tools/build/kconfig_to_cargo.py --rustflags "$cfg")" \
             "$cargo" build --release -p azos_kernel $(python3 tools/build/kconfig_to_cargo.py "$cfg" | tr -s ' ') >&2
         reloc_lint "$tdir/aarch64-unknown-none-softfloat/release/kernel" R_AARCH64_RELATIVE
+        python3 tools/lint/a53_843419.py "$tdir/aarch64-unknown-none-softfloat/release/kernel" >&2
         objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
         "$objcopy" -O binary "$tdir/aarch64-unknown-none-softfloat/release/kernel" "$out/kernel-aarch64.img"
         echo "$out/kernel-aarch64.img"
@@ -137,6 +138,7 @@ case "$isa" in
         if [ "$mode" = slid ]; then
             python3 tools/lint/elf_page_perms.py --mixed-only "$tdir/x86_64-unknown-none/release/kernel" >&2
         fi
+        python3 tools/lint/elf_page_perms.py --covered "$tdir/x86_64-unknown-none/release/kernel" >&2
         echo "$tdir/x86_64-unknown-none/release/kernel"
         ;;
 esac

@@ -6,6 +6,9 @@
 //! Canary `gone-name-comes-back-canary` (an open file keeps its path, and a write makes the name): `unlinked_file_is_stale` and
 //! `open_file_follows_its_name` go red.
 
+#[path = "new_name.rs"]
+mod new_name;
+
 use super::vfs::{self, FileSystem, FsErr, ScratchFds, O_CREAT, O_RDWR};
 use super::{fat32, l11b, serial};
 

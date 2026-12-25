@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One [`Row`] per slot. No pipe. `usb/devN` is slot minus 1. Class 9 is a hub.
+//! One [`Row`] per slot of each controller. No pipe. `usb/hcK/devN` is controller K, slot N + 1. Class 9 is a hub.
 
 use azos_devif::outcome::OK;
 use azos_devif::Out;
 
 use crate::class::{Claim, Match, UsbClass};
-use crate::MAX_DEVICES;
+use crate::{HC_MAX, MAX_DEVICES};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Row {
@@ -23,21 +23,26 @@ pub struct Row {
 }
 
 pub struct Lister {
-    rows: [Row; MAX_DEVICES],
+    rows: [Row; HC_MAX * MAX_DEVICES],
     changes: u64,
 }
 
 impl Lister {
     pub const fn new() -> Lister {
-        Lister { rows: [Row { present: false, slot: 0, vendor: 0, product: 0, class: 0, subclass: 0, protocol: 0, speed: 0, root_port: 0 }; MAX_DEVICES], changes: 0 }
+        Lister { rows: [Row { present: false, slot: 0, vendor: 0, product: 0, class: 0, subclass: 0, protocol: 0, speed: 0, root_port: 0 }; HC_MAX * MAX_DEVICES], changes: 0 }
     }
 
     pub const fn rule() -> Match {
         Match::every_device()
     }
 
-    pub fn rows(&self) -> &[Row; MAX_DEVICES] {
+    /// The rows of the first controller, then of the next.
+    pub fn rows(&self) -> &[Row] {
         &self.rows
+    }
+    fn row(&mut self, c: Claim) -> Option<&mut Row> {
+        let slot = (c.slot() as usize).checked_sub(1).filter(|&s| s < MAX_DEVICES)?;
+        self.rows.get_mut(c.controller() as usize * MAX_DEVICES + slot)
     }
     pub fn present(&self) -> usize {
         self.rows.iter().filter(|r| r.present).count()
@@ -56,7 +61,7 @@ impl Default for Lister {
 impl UsbClass for Lister {
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         let c = Claim(claim);
-        let Some(row) = self.rows.get_mut((c.slot() as usize).wrapping_sub(1)) else {
+        let Some(row) = self.row(c) else {
             return Out::new(azos_devif::outcome::BAD_ARGUMENT, 0);
         };
         *row = Row {
@@ -76,7 +81,7 @@ impl UsbClass for Lister {
 
     fn detach(&mut self, claim: u64) -> Out<u32> {
         let c = Claim(claim);
-        if let Some(row) = self.rows.get_mut((c.slot() as usize).wrapping_sub(1)) {
+        if let Some(row) = self.row(c) {
             *row = Row::default();
             self.changes += 1;
         }
@@ -89,14 +94,15 @@ pub use tree::{build, refresh, Ids};
 
 #[cfg(feature = "inspect")]
 mod tree {
-    use super::{Lister, MAX_DEVICES};
+    use super::{Lister, HC_MAX, MAX_DEVICES};
     use azos_inspect::{Builder, Error, NodeId, Writer};
     use core::fmt::Write as _;
 
     pub struct Ids {
         devices: NodeId,
         changes: NodeId,
-        dev: [DevIds; MAX_DEVICES],
+        /// Of the controllers that were running when the tree was built.
+        dev: [Option<[DevIds; MAX_DEVICES]>; HC_MAX],
     }
 
     #[derive(Clone, Copy)]
@@ -126,36 +132,34 @@ mod tree {
         }
     }
 
-    fn dev_name(i: usize) -> Name {
+    fn dir(b: &mut Builder<'_, '_>, parent: NodeId, kind: &str, i: usize) -> Result<NodeId, Error> {
         let mut n = Name { buf: [0; 12], len: 0 };
-        let _ = write!(n, "dev{i}");
-        n
+        let _ = write!(n, "{kind}{i}");
+        b.dir(parent, core::str::from_utf8(&n.buf[..n.len]).unwrap_or(kind))
     }
 
-    pub fn build(b: &mut Builder<'_, '_>, parent: NodeId) -> Result<Ids, Error> {
+    /// `runs` says which controllers get a subtree. The first always has one.
+    pub fn build(b: &mut Builder<'_, '_>, parent: NodeId, runs: impl Fn(u8) -> bool) -> Result<Ids, Error> {
         let usb = b.dir(parent, "usb")?;
         let devices = b.u64(usb, "devices", 0)?;
         let changes = b.u64(usb, "changes", 0)?;
         let none = devices;
-        let mut dev = [DevIds {
-            present: none,
-            vendor: none,
-            product: none,
-            class: none,
-            speed: none,
-            root_port: none,
-        }; MAX_DEVICES];
-        for (i, d) in dev.iter_mut().enumerate() {
-            let n = dev_name(i);
-            let dir = b.dir(usb, core::str::from_utf8(&n.buf[..n.len]).unwrap_or("dev"))?;
-            *d = DevIds {
-                present: b.u64(dir, "present", 0)?,
-                vendor: b.u64(dir, "vendor", 0)?,
-                product: b.u64(dir, "product", 0)?,
-                class: b.u64(dir, "class", 0)?,
-                speed: b.u64(dir, "speed", 0)?,
-                root_port: b.u64(dir, "root_port", 0)?,
-            };
+        let mut dev = [None; HC_MAX];
+        for (k, ids) in dev.iter_mut().enumerate().filter(|(k, _)| *k == 0 || runs(*k as u8)) {
+            let hc = dir(b, usb, "hc", k)?;
+            let mut row = [DevIds { present: none, vendor: none, product: none, class: none, speed: none, root_port: none }; MAX_DEVICES];
+            for (i, d) in row.iter_mut().enumerate() {
+                let dev = dir(b, hc, "dev", i)?;
+                *d = DevIds {
+                    present: b.u64(dev, "present", 0)?,
+                    vendor: b.u64(dev, "vendor", 0)?,
+                    product: b.u64(dev, "product", 0)?,
+                    class: b.u64(dev, "class", 0)?,
+                    speed: b.u64(dev, "speed", 0)?,
+                    root_port: b.u64(dev, "root_port", 0)?,
+                };
+            }
+            *ids = Some(row);
         }
         Ok(Ids { devices, changes, dev })
     }
@@ -170,7 +174,8 @@ mod tree {
         };
         put(ids.devices, l.present() as u64);
         put(ids.changes, l.changes());
-        for (d, r) in ids.dev.iter().zip(l.rows()) {
+        let shown = ids.dev.iter().zip(l.rows().chunks(MAX_DEVICES)).filter_map(|(d, r)| Some((d.as_ref()?, r)));
+        for (d, r) in shown.flat_map(|(d, r)| d.iter().zip(r)) {
             put(d.present, r.present as u64);
             put(d.vendor, r.vendor as u64);
             put(d.product, r.product as u64);

@@ -365,6 +365,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             let (order, norder) = plan.order();
             for &i in &order[..norder] {
                 let mv = plan.moving[i];
+                let mut why = Status::TableFull;
                 let ok = match mv.transfer(me, ctid) {
                     Ok(h) => {
                         plan.moving[i].moved = h;
@@ -377,10 +378,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                             // name, counted here, in the same step: nothing
                             // the child does or suffers can leave them
                             // uncounted or counted twice.
-                            ty::SHM => {
-                                azos_ipc::memobj::memobj_acquire_ref(ctid, mv.resource).is_ok()
-                                    && azos_ipc::memobj::memobj_pipe_hold(ctid, mv.resource, mv.ends).is_ok()
-                            }
+                            ty::SHM => crate::spawn_handoff::region_to_child(ctid, mv.resource, mv.ends).map_err(|e| why = e).is_ok(),
                             _ => true,
                         }
                     }
@@ -388,7 +386,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                 };
                 if !ok {
                     plan.undo(me, ctid);
-                    refusal.set(err(Status::TableFull));
+                    refusal.set(err(why));
                     return false;
                 }
             }

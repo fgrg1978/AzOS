@@ -70,6 +70,8 @@ Source: `tools/build/third_party_fetch.sh`, `tools/build/relibc_build.sh`, `conf
   stack relibc expects. On **x86_64** ring 3 cannot set its FS base, so the main
   thread installs its TLS with `DOMAIN_SET_THREAD_POINTER`; a refusal ends the
   process with 127.
+- **Page size**: `sysconf(_SC_PAGE_SIZE)`, `getpagesize` and `AT_PAGESZ` give the running kernel's. `limits.h` defines no
+  `PAGE_SIZE`, as POSIX allows where the value varies, so a program cannot build one in.
 - **Refused with `ENOSYS`** (`absent.rs` and `mod.rs`): signals (`kill` is a stop
   request, `SYS_STOP`), sockets, `epoll`, `ptrace`, links, modes, owners.
 

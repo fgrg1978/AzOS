@@ -13,7 +13,7 @@ pub mod order;
 pub mod owned;
 pub mod registry;
 
-pub use alloc::{alloc_below, canary_free_anyway, free_after_failed_map, leaked_bytes, note_leak, unmap_and_free, PageSource};
+pub use alloc::{alloc_below, canary_free_anyway, free_after_failed_map, leaked_bytes, note_leak, unmap_and_free, unmap_kept, PageSource};
 pub use irq_remap::InterruptRemapping;
 pub use domain::{DmaDomain, DomainKind, DomainOps, IdentityDomain, SoftState};
 

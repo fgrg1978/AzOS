@@ -159,6 +159,11 @@ const VIEW_MAP: u32 = if azos_limits::INSPECT { TABLES } else { 0 };
 #[cfg(feature = "ipc-endpoint-canary")]
 const IPC_WINDOW_PAGES: u32 = (256 << 10) / crate::memory::TOPOLOGY_PAGE as u32;
 const BENCH_HEAP_PAGES: u32 = (2 << 20) / crate::memory::TOPOLOGY_PAGE as u32;
+// The memory lanes map 2 MiB sixteen times, each time at new addresses, and an unmap gives back no page table.
+const BENCH_SPAN_TABLES: u32 = units((40usize << 20).div_ceil(1 << (2 * azos_limits::PAGE_SHIFT - 3)));
+// `spawn-100KiB-*` starts `TOOLBOX.ELF` with 100 KiB of arguments, which are the child's own pages.
+const BENCH_ARGS_PAGES: u32 =
+    if cfg!(feature = "vsbench-row") { units((100usize << 10).div_ceil(1 << azos_limits::PAGE_SHIFT) + 1) + TABLES } else { 0 };
 
 pub(super) const GPIODRV_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_GPIODRV, "GPIODRV", 0);
 pub(super) const REFLEX_MEM_PAGES: u32 = row!(REFLEX_ROW, "REFLEX", 0);
@@ -174,7 +179,7 @@ pub(super) const COMPCLI_MEM_PAGES: u32 = row!(COMPCLI_ROW, "COMPCLI", COMPCLI_I
 #[cfg(feature = "ipc-endpoint-canary")]
 pub(super) const EPSRV_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_EPSRV, "EPSRV", 0);
 #[cfg(feature = "ipc-endpoint-canary")]
-pub(super) const VSSRV_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_VSSRV, "VSSRV", 0);
+pub(super) const VSSRV_MEM_PAGES: u32 = row!(VSSRV_ROW, "VSSRV", 0);
 pub(super) const MLSRV_MEM_PAGES: u32 =
     row!(azos_limits::USERSPACE_MLSRV, "MLSRV", azos_limits::INFSRV_BLOB_KIB.div_ceil(4) as u32 + TABLES + loans(2));
 pub(super) const BUZZDRV_MEM_PAGES: u32 = row!(BUZZDRV_ROW, "BUZZDRV", TABLES);
@@ -196,10 +201,11 @@ pub(super) const NTEST_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_NTEST, "NTES
 #[cfg(feature = "ipc-endpoint-canary")]
 pub(super) const IPCTEST_MEM_PAGES: u32 =
     row!(azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row"), "IPCTEST", IPC_WINDOW_PAGES + units(8));
-pub(super) const VSBENCH_MEM_PAGES: u32 = row!(cfg!(feature = "vsbench-row"), "VSBENCH", BENCH_HEAP_PAGES + units(8));
+pub(super) const VSBENCH_MEM_PAGES: u32 =
+    row!(cfg!(feature = "vsbench-row"), "VSBENCH", BENCH_HEAP_PAGES + BENCH_SPAN_TABLES + units(8));
 pub(super) const SH_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_SH, "SH", VIEW_MAP + units(12));
 pub(super) const TOOLBOX_MEM_PAGES: u32 =
-    row!(azos_limits::USERSPACE_TOOLBOX, "TOOLBOX", 2 * VIEW_MAP + units(2) + 4 + TABLES);
+    row!(azos_limits::USERSPACE_TOOLBOX, "TOOLBOX", 2 * VIEW_MAP + units(2) + 4 + TABLES + BENCH_ARGS_PAGES);
 pub(super) const COREUTIL_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_COREUTIL, "COREUTIL", 4 + TABLES);
 pub(super) const POWER_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_POWER, "POWER", TABLES);
 pub(super) const FLIGHT_MEM_PAGES: u32 = row!(FLIGHT_ROW, "FLIGHT", TABLES);
@@ -225,10 +231,23 @@ pub(super) const WHY_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_WHY, "WHY", WH
 pub(super) const RG_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_RG, "RG", azos_limits::RG_WORK_PAGES as u32);
 pub(super) const FD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_FD, "FD", azos_limits::FD_WORK_PAGES as u32);
 pub(super) const KIBI_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_KIBI, "KIBI", azos_limits::KIBI_WORK_PAGES as u32);
-/// Installer image, mapped views and TLS working heap.
-pub const PKGD_MEM_PAGES: u32 = row!(PKGD_ROW, "PKGD", azos_limits::PKGD_WORK_PAGES as u32 + VIEW_MAP + loans(1));
+// Its ring's page.
+pub(super) const INSTALL_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_INSTALL, "INSTALL", units(4) + 2 * TABLES);
+/// What the installer takes for one request (`azos_packages::service::REQUEST_MAX`; the host suite holds the two together):
+/// the package, the rows of every staged one, a staged head and an index with their keys and signatures, the signed topology.
+pub const PKGD_REQUEST_PAGES: u32 = {
+    let signed = (azos_crypto::sig::KEY_LEN_MAX + azos_crypto::sig::SIG_LEN_MAX) / 1024;
+    let (staged, meta) = (azos_limits::PKG_MAX_STAGED as usize, azos_limits::PKG_META_MAX_KB as usize);
+    let texts = (staged + 2) * meta + azos_limits::TOPOLOGY_CAPS_MAX_KB as usize + azos_limits::TOPOLOGY_SCHED_MAX_KB as usize;
+    // An index entry is 256 bytes, a pending upgrade 64, and every header together less than 1 KiB.
+    let records = (azos_limits::PKG_INDEX_MAX_ENTRIES as usize).div_ceil(4) + (staged + 1).div_ceil(16) + 1;
+    units(((azos_limits::PKG_MAX_KB as usize + texts + 2 * signed + records) * 1024).div_ceil(1 << azos_limits::PAGE_SHIFT))
+};
+/// Installer image, a request's memory with the table it can add, mapped views and TLS working heap.
+pub const PKGD_MEM_PAGES: u32 =
+    row!(PKGD_ROW, "PKGD", PKGD_REQUEST_PAGES + units(1) + azos_limits::PKGD_WORK_PAGES as u32 + VIEW_MAP + loans(1));
 /// Package tool image and largest package object it can create.
-pub const PKG_MEM_PAGES: u32 = row!(PKGD_ROW, "PKG", azos_limits::PKG_MAX_KB.div_ceil(4) as u32 + TABLES);
+pub const PKG_MEM_PAGES: u32 = row!(PKGD_ROW, "AZPKG", azos_limits::PKG_MAX_KB.div_ceil(4) as u32 + TABLES);
 pub(super) const RPCSRV_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_RPCSRV, "RPCSRV", 2 * VIEW_MAP + TABLES + loans(1));
 #[cfg(feature = "lx-server")]
 pub(super) const LXSRV_MEM_PAGES: u32 = row!(true, "LXSRV", azos_limits::LXSRV_WORK_PAGES as u32);
@@ -242,13 +261,14 @@ pub(super) const LXTHR_MEM_PAGES: u32 = row!(LXTHR_ROW, "LXTHR", azos_limits::LX
 pub(super) const HELLOC_MEM_PAGES: u32 = row!(cfg!(feature = "relibc-hello-test"), "HELLOC", azos_limits::HELLOC_WORK_PAGES as u32);
 pub(super) const ZENOHD_MEM_PAGES: u32 = row!(ZENOH_GW_ROW, "ZENOHD", azos_limits::ZENOHD_WORK_PAGES as u32);
 pub(super) const PTPD_MEM_PAGES: u32 =
-    row!(PTPD_ROW, "PTPD", if PTPD_NIC_QUEUE == 0 { 0 } else { PTPD_RING_UNITS + TABLES });
+    row!(PTPD_ROW, "PTPD", if PTPD_NICQ { PTPD_RING_UNITS + TABLES } else { 0 });
 pub(super) const NTPD_MEM_PAGES: u32 = row!(NTPD_ROW, "NTPD", 0);
 pub(super) const AUDIOD_MEM_PAGES: u32 = row!(AUDIOD_ROW, "AUDIOD", azos_limits::AUDIOD_WORK_PAGES as u32 + loans(3 * azos_limits::AUDIO_MAX_STREAMS as usize));
 pub(super) const RPCQUIC_MEM_PAGES: u32 = row!(RPCQUIC_ROW, "RPCQUIC", azos_limits::RPCQUIC_WORK_PAGES as u32);
 pub(super) const MCPD_MEM_PAGES: u32 = row!(MCP_BRIDGE_ROW, "MCPD", azos_limits::MCPD_WORK_PAGES as u32);
 pub(super) const SSHD_MEM_PAGES: u32 = row!(SSHD_ROW, "SSHD", azos_limits::SSHD_WORK_PAGES as u32);
 pub(super) const LOGIND_MEM_PAGES: u32 = row!(LOGIND_ROW, "LOGIND", VIEW_MAP);
+pub(super) const ACPID_MEM_PAGES: u32 = row!(ACPID_ROW, "ACPID", azos_limits::ACPID_WORK_PAGES as u32 + TABLES);
 pub(super) const LOGD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_LOGD, "LOGD", TABLES);
 // The trusted page, event source, holder ring and spare ring.
 pub(super) const INPUTD_MEM_PAGES: u32 = row!(INPUTD_ROW, "INPUTD", units(4) + TABLES);

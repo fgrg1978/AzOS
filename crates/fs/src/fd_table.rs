@@ -48,11 +48,13 @@ const ZEROED_DESC: OpenDesc = OpenDesc { offset: 0, refs: 0, position_held: fals
 pub struct FdTableN<const N: usize> {
     pub fds: [FileDesc; N],
     pub descs: [OpenDesc; N],
+    /// Steps under way with the table released, by descriptor.
+    pub(super) steps: [u16; N],
 }
 
 impl<const N: usize> FdTableN<N> {
     pub const fn new() -> Self {
-        FdTableN { fds: [ZEROED_FD; N], descs: [ZEROED_DESC; N] }
+        FdTableN { fds: [ZEROED_FD; N], descs: [ZEROED_DESC; N], steps: [0; N] }
     }
 
     /// `fd` spent its incarnations.
@@ -122,6 +124,22 @@ pub fn fd_live<const N: usize>(table: &FdTableN<N>, file: i32) -> Option<i32> {
     let fd = FILE_REF.idx(r) as i32;
     let e = fd_get(table, fd)?;
     (e.incarnation() == FILE_REF.gen(r) || cfg!(feature = "file-no-gen-canary")).then_some(fd)
+}
+
+/// Take the open `file` ([`fd_ref`]) from whoever holds it: no reference names it and no task owns it from here on, and the step a
+/// transfer has under way is its last. Its slot is taken until the caller closes the descriptor answered, once
+/// [`fd_step_under_way`] says no.
+pub fn fd_withdraw<const N: usize>(table: &mut FdTableN<N>, file: i32) -> Option<i32> {
+    let fd = fd_live(table, file)?;
+    let e = &mut table.fds[fd as usize];
+    e.generation = e.reopened();
+    e.owner_task = FD_NO_OWNER;
+    Some(fd)
+}
+
+/// Is a step of a transfer on descriptor `fd` under way with the table released?
+pub fn fd_step_under_way<const N: usize>(table: &FdTableN<N>, fd: i32) -> bool {
+    usize::try_from(fd).ok().and_then(|fd| table.steps.get(fd)).is_some_and(|&n| n != 0)
 }
 
 /// A free descriptor whose incarnations ran out: nothing opens on it until [`fd_restart`], and the caller sweeps every

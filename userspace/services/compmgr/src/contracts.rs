@@ -25,9 +25,6 @@ pub const SERVED: &[(&[u8], &[OpInfo])] = &[
     // INA219 ring-3 host (`kernel/src/powermon.rs`). Reads are idempotent
     // and declare no failure contract.
     (b"endpoint.powermon", &azos_devif::PowerMonIdl::OPS),
-    // Runtime power for drivers (`DevicePower`), served for the power service.
-    (b"endpoint.pm-gpio", &azos_devif::power::DevicePowerIdl::OPS),
-    (b"endpoint.pm-ina", &azos_devif::power::DevicePowerIdl::OPS),
     (b"endpoint.vmctl", &azos_devif::VmCtlIdl::OPS),
     // Focus is a warrant its holders keep. Ops declare no failure contract:
     // `release` and `status` are idempotent, and a lost `take_focus` is
@@ -48,6 +45,10 @@ pub const SERVED: &[(&[u8], &[OpInfo])] = &[
     // file's `Node` is a badged right on the same endpoint. No failure
     // contract: a client whose open file was lost opens it again.
     (b"endpoint.ext4", &azos_devif::DirIdl::OPS),
+    // The ACPI service (`ACPID.ELF`, Kconfig X86_ACPI_SERVICE). Every op is
+    // `degrade`: a client without it knows no battery and no lid. A restarted
+    // service has run the start of the firmware's devices again.
+    (b"endpoint.acpi", &azos_devif::AcpiIdl::OPS),
 ];
 
 /// Strongest failure contract among the ops of `ops` this build serves.
@@ -56,7 +57,16 @@ pub fn strongest(ops: &[OpInfo]) -> Option<OnFailure> {
     ops.iter().filter(|o| o.served()).filter_map(|o| o.on_failure).max_by_key(|f| crate::tree::severity(*f))
 }
 
+/// Op table of the interface served on `endpoint`. A driver's `DevicePower`
+/// endpoint is known by its form, whatever the device.
+pub fn ops_of(endpoint: &[u8]) -> Option<&'static [OpInfo]> {
+    if core::str::from_utf8(endpoint).is_ok_and(|e| azos_devif::power::runtime::endpoint_device(e).is_some()) {
+        return Some(&azos_devif::power::DevicePowerIdl::OPS);
+    }
+    SERVED.iter().find(|(e, _)| *e == endpoint).map(|(_, ops)| *ops)
+}
+
 /// Failure contract of the interface served on `endpoint`.
 pub fn contract_of(endpoint: &[u8]) -> Option<OnFailure> {
-    SERVED.iter().find(|(e, _)| *e == endpoint).and_then(|(_, ops)| strongest(ops))
+    ops_of(endpoint).and_then(strongest)
 }

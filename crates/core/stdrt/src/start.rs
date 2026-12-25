@@ -74,6 +74,7 @@ extern "C" fn azos_start(_a0: usize, a1: usize, seed: usize) -> ! {
     core::hint::black_box(&ABI_NOTE);
     // SAFETY: the entry register the kernel passed, before any thread exists. First: every call, an exit included, branches through the base.
     unsafe { azos_rt_core::startup::adopt_vdso(a1) };
+    azos_rt_core::page::size();
     // SAFETY: as above.
     if let Err(code) = unsafe { azos_rt_core::startup::init(a1, crate::native::pipe::adopt_role) } {
         exit(i32::from(code));

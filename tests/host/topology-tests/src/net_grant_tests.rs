@@ -75,10 +75,10 @@ fn limited_grant_carries_its_scope() {
     assert_eq!(plain, Err(CapError::MissingPerms), "a dial nobody held to the scope");
     assert!(home.dials(&SockAddr::v4([10, 1, 2, 3], 443)) && home.listens(22));
     assert!(!home.dials(&SockAddr::v4([11, 1, 2, 3], 443)) && !home.dials(&SockAddr::v4([10, 1, 2, 3], 80)) && !home.listens(23));
-    assert_eq!(scoped("listen:22+connect>10.0.0.0/8:443").0, home, "the same limits are one scope");
-    assert_ne!(scoped("connect>10.0.0.0/8:444+listen:22").0, home);
+    assert_eq!(scoped("listen:22+connect>10.0.0.0/8:443").0.limits(), home.limits(), "the same limits are one scope");
+    assert_ne!(scoped("connect>10.0.0.0/8:444+listen:22").0.limits(), home.limits());
     let (free, plain) = scoped("connect");
-    assert_eq!((free, plain), (cap_store::net_scope::Under::NONE, Ok(0)), "no limit, nothing to hold");
+    assert_eq!((free.limits(), plain), (cap_store::net_scope::Under::NONE, Ok(0)), "no limit, nothing to hold");
 }
 
 /// The authority stays in the row: it is minted without `DUP` and `TRANSFER`, a row asking for them mints nothing, and no
@@ -124,7 +124,7 @@ fn network_rows_are_listed() {
         let held: Vec<_> = t.caps_of(row).iter().filter(|c| c.kind == CapKind::Net).map(|c| c.target.as_str()).collect();
         let want = match name {
             "autorun" => AUTORUN_NET.map(|c| c.target.as_str()),
-            "PTPD.ELF" if azos_limits::PTPD_NIC_QUEUE != 0 => None,
+            "PTPD.ELF" if azos_limits::PTPD_NIC_QUEUE != 0 || !azos_limits::PTPD_NIC_PATH.is_empty() => None,
             _ => listed.iter().find(|l| l.0 == name).map(|l| l.1),
         };
         assert_eq!(held, want.into_iter().collect::<Vec<_>>(), "{name}");

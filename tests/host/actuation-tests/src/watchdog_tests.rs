@@ -264,6 +264,42 @@ fn stall_latch_is_said_once() {
     assert!(out.contains("the e-stop stays latched until the operator's signed release"), "{out}");
 }
 
+/// CPU 1, the second watcher, takes no tick any more: CPU 0 alone cuts a stalled loop at the bound, and stops the feed.
+/// CPU 1 back online watches again: it cuts the next stall with CPU 0 silent.
+///
+/// Mutant `watcher-zero-defers`.
+#[test]
+fn first_watcher_cuts_alone() {
+    let _r = Robot::new(false, true);
+    let mut ms = 0;
+    for _ in 0..GROUND_MS / 2 {
+        tick(1, 1);
+        ms += 1;
+    }
+    assert_eq!(cut(), (false, false));
+    let kicks = KICKS.load(SeqCst);
+    while cut() == (false, false) && ms <= 2 * GROUND_MS {
+        tick(0, 1);
+        ms += 1;
+    }
+    assert_eq!(cut(), (true, true), "CPU 1 went away and nothing cut the stalled loop");
+    assert_eq!(ms, GROUND_MS + 1, "CPU 0 alone cut later than the bound");
+    let fed = KICKS.load(SeqCst) - kicks;
+    tick(0, 1);
+    assert_eq!(KICKS.load(SeqCst) - kicks, fed, "the hardware watchdog is still fed over the stall");
+
+    beat_ground();
+    tick(0, 1);
+    tick(1, 0);
+    estop::estop_release(ReleaseAuthority::for_test());
+    CUTS.store(0, SeqCst);
+    assert_eq!(cut(), (false, false));
+    for _ in 0..=GROUND_MS {
+        tick(1, 1);
+    }
+    assert_eq!(cut(), (true, true), "CPU 1 came back and does not watch");
+}
+
 /// A loop that stands still on a CPU that goes on is not the host's doing.
 #[test]
 fn stalled_loop_told_apart() {

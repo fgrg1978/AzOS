@@ -3,8 +3,9 @@
 # arch-hal: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 arch/**	arch-hal
 kernel/src/entry/**	arch-hal
-kernel/src/trap/{fault,frame,kernel,mod}.rs	arch-hal
+kernel/src/trap/{fault,frame,kernel,mod,ras}.rs	arch-hal
 kernel/src/main.rs	arch-hal
+kernel/src/boot/placement.rs	arch-hal
 kernel/linker-common.ld	arch-hal
 tools/lint/arch_layout*	arch-hal
 tools/lint/arch_cfg*	arch-hal
@@ -18,6 +19,7 @@ tests/host/arch-api-tests/**	arch-hal
 tests/host/arch-stub-tests/**	arch-hal
 tests/host/arch-tests/**	arch-hal
 tests/host/trap-tests/**	arch-hal
+tests/host/uefi-tests/**	arch-hal
 tests/host/kaslr-tests/**	arch-hal
 tests/host/cfi-tests/**	arch-hal
 config/arch/**	arch-hal

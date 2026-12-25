@@ -9,6 +9,7 @@ pub const ST_NO_SESSIONS: u16 = 0x8001;
 pub const ST_SESSIONS: u16 = 0x8002;
 
 pub const CC_HIERARCHY_CHANGE_AUTH: u32 = 0x0000_0129;
+pub const CC_NV_UNDEFINE_SPACE: u32 = 0x0000_0122;
 pub const CC_NV_DEFINE_SPACE: u32 = 0x0000_012A;
 pub const CC_CREATE_PRIMARY: u32 = 0x0000_0131;
 pub const CC_PCR_EVENT: u32 = 0x0000_013C;

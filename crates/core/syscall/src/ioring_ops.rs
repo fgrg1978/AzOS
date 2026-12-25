@@ -268,6 +268,7 @@ fn owner_dest(owner_tid: u32, ep: azos_abi::cap::HandleWord) -> Option<azos_ipc:
 /// Queued, never waited. `Ok(0)` is a closed window.
 fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>) -> OpResult {
     use azos_abi::cap::CapPerms;
+    let _call = azos_caps::cap_store::Call::begin();
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)?;
     // The stack bounds the send: a stream takes up to its MSS and says how much, a datagram the link cannot carry is refused.
     if data.len() > BOUNCE && socket_is_datagram(fd) {
@@ -294,9 +295,8 @@ fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>) -> OpResult {
     let mut tmp = bounce();
     let dst = crate::handlers::bounce_zeroed(&mut tmp, buf.len().min(BOUNCE));
     let (n, label) = socket_recv_labeled(fd, dst);
-    if label != 0 {
-        azos_ipc::endpoint::label::absorb(owner_tid, label);
-    }
+    // Never a request of its own: a pass may take several before the owner looks at the first.
+    azos_ipc::endpoint::label::read(owner_tid, label);
     if n == -1 && socket_stream_ended(fd) {
         return Ok(Status::Eof.to_syscall_ret() as i32);
     }
@@ -320,6 +320,7 @@ fn ring_socket_as(owner_tid: u32, cap_raw: u64, need: azos_abi::cap::CapPerms, o
     let Some(op) = net_cap::ring_op(handle, op) else {
         return Err(cap_errno(azos_caps::cap::CapError::WrongKind));
     };
+    azos_caps::cap_store::uses(owner_tid, handle);
     let kind = net_cap::type_of_op(op);
     if !op_listed(owner_tid, op) {
         return Err(azos_ipc::io_ring::IO_ERR_SECCOMP);
@@ -337,7 +338,7 @@ fn ring_use(owner_tid: u32, fd: i32) -> Use {
     if cfg!(feature = "ring-caller-unasked-canary") {
         return fd.into();
     }
-    crate::handlers::socket_use_by(fd, owner_tid)
+    crate::handlers::socket_use_by(fd, owner_tid).carrying(azos_ipc::endpoint::label::outgoing(owner_tid, 0))
 }
 
 /// `n`, or `CapStale` for a bare -1 from an operation whose socket closed while it ran.
@@ -372,6 +373,7 @@ fn net_accept(owner_tid: u32, cap_raw: u64) -> Option<Result<u64, i32>> {
 /// No wait. A deadline already past is `Deadline`, before anything leaves.
 fn net_connect(owner_tid: u32, cap_raw: u64, req: &azos_abi::net::ConnectReq) -> OpResult {
     use azos_abi::cap::CapPerms;
+    let _call = azos_caps::cap_store::Call::begin();
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT)?;
     if write_contained() {
         return Err(crate::handlers::E_CONTAINED as i32);
@@ -386,6 +388,7 @@ fn net_connect(owner_tid: u32, cap_raw: u64, req: &azos_abi::net::ConnectReq) ->
 /// Resolved again. A revoke ends the entry. No deadline of its own means the SYN retries end it.
 fn net_connect_poll(owner_tid: u32, cap_raw: u64, deadline_ns: u64, attempt: u32) -> Option<OpResult> {
     use azos_abi::cap::CapPerms;
+    let _call = azos_caps::cap_store::Call::begin();
     let fd = match ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT) {
         Ok(fd) => fd,
         Err(e) => return Some(Err(e)),
@@ -410,6 +413,7 @@ fn cap_errno(e: azos_caps::cap::CapError) -> i32 {
         CapError::Contained => Status::Contained,
         CapError::Spent | CapError::OverQuota => Status::Quota,
         CapError::NoSpace => Status::TableFull,
+        CapError::TooDeep => Status::TooDeep,
     })
 }
 
@@ -440,8 +444,9 @@ fn file_io(owner_tid: u32, cap_raw: u64, place: azos_abi::fs::Place, write: bool
     };
     let Some(ops) = crate::file_ops::file_ops() else { return Err(errno(Status::Unsupported)) };
     let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(owner_tid, cap_raw).map_err(|e| e as i32)?);
+    let _call = azos_caps::cap_store::Call::begin();
+    azos_caps::cap_store::uses(owner_tid, cap.raw());
     let fd = match azos_caps::cap_store::with_table(owner_tid, |t| t.get_op(cap, need, op)) {
-
         Some(Ok(fd)) if azos_caps::file_cap::is_tree_resource(fd) => {
             return refuse(owner_tid, ty::FILE, azos_caps::cap::CapError::WrongKind)
         }
@@ -605,21 +610,19 @@ fn buf_pin(owner_tid: u32, shm_cap: u64, offset: u32, len: u32) -> Result<Pinned
     let (first, last) = (offset as usize / page, (end - 1) / page);
     let mut frames = [0usize; MEMOBJ_RUN_PAGES];
     let frames = frames.get_mut(..last - first + 1).ok_or(IO_ERR_INVALID_PARAM)?;
-    if let Err(e) = memobj::memobj_frames_pin_at(grant.r, first, frames) {
-        return Err(memobj_errno(owner_tid, e));
-    }
+    let holder = memobj::memobj_buffer_pin(owner_tid, grant.r, first, frames).map_err(|e| memobj_errno(owner_tid, e))?;
     // After the pin, so a share taken since the capability check is seen.
     let shared = !memobj::memobj_describe_ref(grant.r).is_ok_and(|d| d.cow_shared == 0);
     let contiguous = frames.iter().enumerate().all(|(k, &f)| f == frames[0] + k * page);
     if shared || !contiguous {
-        memobj::memobj_frames_unpin(grant.r);
+        memobj::memobj_buffer_unpin(grant.r, holder);
         return Err(if shared { errno(Status::Busy) } else { IO_ERR_INVALID_PARAM });
     }
-    Ok(PinnedBuf { r: grant.r, kva: frames[0] + offset as usize % page })
+    Ok(PinnedBuf { r: grant.r, holder, kva: frames[0] + offset as usize % page })
 }
 
-fn buf_unpin(r: u32) {
-    azos_ipc::memobj::memobj_frames_unpin(r);
+fn buf_unpin(r: u32, holder: u32) {
+    azos_ipc::memobj::memobj_buffer_unpin(r, holder);
 }
 
 /// Released or moved, the frames are somebody else's. A use would leak them or overwrite them. The kernel writes into a buffer only while the owner's mapping was made with write authority: a mapping made again through a read capability is no sink.
@@ -638,6 +641,7 @@ fn buf_usable(owner_tid: u32, r: u32, sink: bool) -> bool {
 // The table keeps the bounce buffer. The ring holds a token. Orphan free runs under the ring lock, where nothing may be freed.
 
 use azos_drv_block::blkdev::{self, RawTicket};
+use azos_drv_block::registry::Disk;
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -665,14 +669,13 @@ struct Pending {
     /// Free it when it is over. The ring that parked it is gone.
     orphan: bool,
     write: bool,
+    disk: Disk,
     /// Never 0, so a token is never 0.
     gen: u16,
     seq: u32,
     lba: u64,
     count: u32,
     result: i32,
-    /// When the device must have started it (monotonic ns), 0 for no limit.
-    due: u64,
     ticket: Option<RawTicket>,
     kbuf: crate::block_host::BilledBounce,
 }
@@ -682,12 +685,12 @@ impl Pending {
         state: PState::Free,
         orphan: false,
         write: false,
+        disk: Disk::Boot,
         gen: 0,
         seq: 0,
         lba: 0,
         count: 0,
         result: 0,
-        due: 0,
         ticket: None,
         kbuf: crate::block_host::BilledBounce::EMPTY,
     };
@@ -725,10 +728,14 @@ fn block_gate(owner_tid: u32, write: bool, sector: u64) -> Result<(), i32> {
     Ok(())
 }
 
-/// When the device must have started a run, or 0: the ceiling of the call the ring's owner works
-/// under, which the kernel keeps. The deadline ring 3 wrote counts only with Kconfig
+/// When the device must have started a run, absolute on the monotonic clock, or 0: the ceiling of the call
+/// the ring's owner works under, which the kernel keeps. The deadline ring 3 wrote counts only with Kconfig
 /// `IORING_BLOCK_OWN_DEADLINE`: an earlier one starts before other Domains' requests.
+/// Canary `ring-block-deadline-dropped-canary`: neither reaches the request.
 fn block_due(owner_tid: u32, asked: u64) -> u64 {
+    if cfg!(feature = "ring-block-deadline-dropped-canary") {
+        return 0;
+    }
     let held = azos_sched::idx_for_tid(owner_tid).map_or(0, |idx| crate::ipc_deadline::held_ceiling(idx, owner_tid));
     let own = azos_limits::IORING_BLOCK_OWN_DEADLINE || cfg!(feature = "ioring-own-deadline-always-canary");
     if own { crate::ipc_deadline::sooner(asked, held) } else { held }
@@ -736,27 +743,25 @@ fn block_due(owner_tid: u32, asked: u64) -> u64 {
 
 fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: SharedWindow<'_>, asked: u64) -> BlockStart {
     let len = buf.len();
-    let max = match blkdev::raw_max_sectors() {
-        Some(m) if PENDING_SLOTS != 0 => m,
-        _ => return BlockStart::Unqueueable,
-    };
-    let (lba, count) = match crate::block_host::scope(badge, write, sector, len) {
+    if PENDING_SLOTS == 0 {
+        return BlockStart::Unqueueable;
+    }
+    let (disk, lba, count) = match crate::block_host::scope(badge, write, sector, len) {
         Ok(run) => run,
         Err(e) => return BlockStart::Refused(e),
     };
+    let Some(max) = blkdev::raw_max_sectors(disk) else { return BlockStart::Unqueueable };
     if count > max {
         return BlockStart::Unqueueable;
     }
-    if !write && blkdev::read_would_wait(lba, count) {
+    if !write && disk == Disk::Boot && blkdev::read_would_wait(lba, count) {
         // A write of this range has not reached the device. That waits, so the submit does not do it.
         return BlockStart::Dirty;
     }
     let due = block_due(owner_tid, asked);
-    let within_ns = match due {
-        0 => 0,
-        _ if deadline_reached(due) => return BlockStart::Refused(errno(Status::Deadline)),
-        _ => due.saturating_sub(azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)).max(1),
-    };
+    if due != 0 && deadline_reached(due) {
+        return BlockStart::Refused(errno(Status::Deadline));
+    }
     // The submit may be a real-time task's own pass, so the charge is atomic.
     let Some(mut kbuf) = crate::block_host::BilledBounce::new(owner_tid, len, true) else {
         return BlockStart::Refused(errno(Status::NoMemory));
@@ -773,7 +778,7 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: Shared
                 // SAFETY: the buffer is `count * 512` bytes and moves into the
                 // slot below, where it stays until the request is collected;
                 // moving a `Vec` does not move its heap block.
-                match unsafe { blkdev::submit_raw(owner, write, lba, count, within_ns, kbuf.as_mut_ptr()) } {
+                match unsafe { blkdev::submit_raw(disk, owner, write, lba, count, kbuf.as_mut_ptr(), due) } {
                     Err(()) => Err(kbuf),
                     Ok(ticket) => {
                         let p = &mut t[i];
@@ -782,12 +787,12 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: Shared
                             state: PState::Queued,
                             orphan: false,
                             write,
+                            disk,
                             gen: p.gen,
                             seq: SEQ.fetch_add(1, Ordering::Relaxed),
                             lba,
                             count,
                             result: 0,
-                            due,
                             ticket: Some(ticket),
                             kbuf,
                         };
@@ -811,8 +816,8 @@ fn block_poll(token: u32, out: SharedWindow<'_>) -> Option<i32> {
     let (result, write, kbuf) = {
         let mut t = PENDING.lock_irqsave();
         let Some(p) = t.get_mut(idx).filter(|p| p.gen == gen && p.state != PState::Free) else {
-            // Nothing will complete it. Fail rather than wait.
-            return Some(errno(Status::Io));
+            // Nothing will complete it. Fail rather than wait: no device failed.
+            return Some(errno(Status::Invalid));
         };
         match p.state {
             PState::Done => {}
@@ -874,16 +879,16 @@ fn block_service() -> bool {
         oldest.and_then(|i| {
             let p = &mut t[i];
             p.state = PState::Waiting;
-            p.ticket.map(|ticket| (i, p.gen, ticket, p.write, p.lba, p.count))
+            p.ticket.map(|ticket| (i, p.gen, ticket, p.write && p.disk == Disk::Boot, p.lba, p.count))
         })
     };
-    let Some((idx, gen, ticket, write, lba, count)) = next else {
+    let Some((idx, gen, ticket, cached, lba, count)) = next else {
         return PENDING.lock_irqsave().iter().any(|p| matches!(p.state, PState::Queued | PState::Waiting));
     };
 
     let r = blkdev::wait_raw(ticket);
-    if write {
-        // Whatever the device answered. The cache may hold these sectors.
+    if cached {
+        // Whatever the device answered. The cache may hold these sectors of the boot disk.
         blkdev::note_external_write(lba, count);
     }
     let (garbage, more) = {
@@ -900,9 +905,7 @@ fn block_service() -> bool {
             } else {
                 p.result = match r {
                     Ok(()) => (count as usize * azos_devif::block::SECTOR_BYTES) as i32,
-                    // Not started in time, not a bad disk.
-                    Err(()) if p.due != 0 && deadline_reached(p.due) => errno(Status::Deadline),
-                    Err(()) => errno(Status::Io),
+                    Err(e) => errno(crate::block_host::status_of(e)),
                 };
                 p.state = PState::Done;
             }
@@ -921,7 +924,7 @@ mod size_tests {
     #[test]
     fn a_pending_slot_is_the_size_the_kconfig_help_quotes() {
         if usize::BITS == 64 {
-            assert_eq!(core::mem::size_of::<Pending>(), 80, "update the Kconfig help");
+            assert_eq!(core::mem::size_of::<Pending>(), 72, "update the Kconfig help");
         }
     }
 }

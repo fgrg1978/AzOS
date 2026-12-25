@@ -12,3 +12,4 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 arch/api	46	21	1	1	0	63
 arch/facade	0	0	0	0	1	0
+arch/uefi	31	8	0	2	0	26

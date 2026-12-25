@@ -76,6 +76,9 @@ pub(crate) fn lock_pt_pool() {
 
 /// Seal, remap read-only, and read the table back.
 pub(crate) fn seal_ro_after_init() {
+    if !azos_net::socket::owner_ended_probe_installed() {
+        azos_records::kerr!("[NET] the socket table cannot tell a task that ended: its number keeps its sockets and its envelope");
+    }
     // The flag first: it lives in the section, which is still writable here.
     azos_common::hook::seal();
     let pages = azos_mm::vmm::seal_ro_after_init();

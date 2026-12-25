@@ -28,6 +28,7 @@ mod log_view;
 mod metrics_view;
 mod ntp;
 mod ps_view;
+mod sensor_view;
 mod sound;
 mod swap;
 mod vm;
@@ -153,9 +154,7 @@ fn open_view() -> Result<azos_inspect_lib::Inspector<'static>, ViewErr> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).map_err(|_| ViewErr::Off)?;
     // Optional. A row with no task view has no admin region.
     let admin = sys::inspect_map(azos_abi::cap::SHM_INSPECT_ADMIN).ok();
-    // SAFETY: both spans are read-only mappings of the kernel's regions that
-    // this task holds for its whole life; the library only loads from them.
-    unsafe { azos_inspect_lib::Inspector::from_mapped(public, admin) }.map_err(|_| ViewErr::Format)
+    azos_inspect_lib::Inspector::from_words(public, admin).map_err(|_| ViewErr::Format)
 }
 
 fn parse_u64(a: &[u8]) -> Option<u64> {
@@ -583,7 +582,7 @@ fn fsck() -> i32 {
         match n {
             Some(n) if n < VOLUMES => asked[n as usize] = true,
             _ => {
-                fail(b"fsck", b"usage: fsck [-s] [VOLUME...] (0 the boot volume, P the row on partition P)");
+                fail(b"fsck", b"usage: fsck [-s] [VOLUME...] (0 the boot volume, N the topology's N-th volume row)");
                 return fsck::EXIT_USAGE;
             }
         }
@@ -688,6 +687,31 @@ fn ntp() -> i32 {
     0
 }
 
+/// Every sensor the row grants that has a reading now.
+fn sensors() -> i32 {
+    if sys::argc() != 1 {
+        fail(b"sensors", b"usage: sensors");
+        return 2;
+    }
+    let mut granted = false;
+    for n in 0..azos_limits::SENSOR_INSTANCES as u32 {
+        let Some(ep) = sys::dev::lookup(sys::dev::key::SENSOR, n) else { continue };
+        granted = true;
+        let mut rec = [0u8; sys::dev::sensor::SAMPLE_BYTES];
+        let Ok(s) = sys::dev::sensor_read(ep, &mut rec) else { continue };
+        let mut l = Line { b: [0; 256], n: 0 };
+        let _ = sensor_view::write_line(&mut l, n, &s, |i| sys::dev::sensor_describe(ep, i).ok());
+        if put(Role::Out, &l.b[..l.n]) < 0 {
+            return 1;
+        }
+    }
+    if !granted {
+        fail(b"sensors", b"this image's row grants no sensor");
+        return 1;
+    }
+    0
+}
+
 fn yes() -> i32 {
     let word = if sys::argc() > 1 { sys::arg(1).unwrap_or(b"y") } else { b"y" };
     let mut line = [0u8; 64];
@@ -717,21 +741,43 @@ fn spin() -> i32 {
     }
 }
 
+/// `hold SIZE`: say this program's memory limit, then take SIZE of memory at once (every page committed) and say
+/// whether it was given. 0 given, 1 refused, 2 a bad SIZE.
+fn hold() -> i32 {
+    let Some((text, len)) = sys::arg(1).and_then(|a| Some((a, usize::try_from(azos_coreutils::util::size_bytes(a)?).ok()?))) else {
+        fail(b"hold", b"usage: hold SIZE (bytes, or a number with K, M or G)");
+        return 2;
+    };
+    let _ = put(Role::Out, b"hold: limit ");
+    match sys::domain::own().ok().and_then(|o| o.page_limit) {
+        Some(pages) => {
+            put_num(Role::Out, (u64::from(pages) * sys::page_size() as u64) >> 10);
+            let _ = put(Role::Out, b"K, ");
+        }
+        None => {
+            let _ = put(Role::Out, b"none, ");
+        }
+    }
+    let _ = put(Role::Out, text);
+    match sys::mem::map_anon_with(len, sys::mem::Prot::READ_WRITE, sys::mem::MapFlags::POPULATE) {
+        // The program ends here: its exit gives the pages back.
+        Ok(_) => {
+            let _ = put(Role::Out, b" given\n");
+            0
+        }
+        Err(_) => {
+            let _ = put(Role::Out, b" refused\n");
+            1
+        }
+    }
+}
+
 fn sleep() -> i32 {
-    let ms = sys::arg(1)
-        .and_then(|a| {
-            let mut v = 0u64;
-            for &c in a {
-                if !c.is_ascii_digit() {
-                    return None;
-                }
-                v = v.saturating_mul(10).saturating_add((c - b'0') as u64);
-            }
-            Some(v)
-        })
-        .unwrap_or(1)
-        .saturating_mul(1000);
-    sys::sleep(ms);
+    let (2, Some(secs)) = (sys::argc(), sys::arg(1).and_then(parse_u64)) else {
+        fail(b"sleep", b"usage: sleep SECONDS");
+        return 2;
+    };
+    sys::sleep(secs.saturating_mul(1000));
     0
 }
 
@@ -854,6 +900,7 @@ fn main() -> i32 {
         b"echo" => echo(),
         b"false" => 1,
         b"fsck" => fsck(),
+        b"hold" => hold(),
         b"host" => host(),
         b"input" => input::run(),
         b"inspect" => inspect(),
@@ -861,6 +908,7 @@ fn main() -> i32 {
         b"ls" => ls(),
         b"ntp" => ntp(),
         b"ps" => ps(),
+        b"sensors" => sensors(),
         b"sleep" => sleep(),
         b"spin" => spin(),
         b"swapon" => swap::run(true),
@@ -871,7 +919,7 @@ fn main() -> i32 {
         b"window" => window::run(),
         b"yes" => yes(),
         _ => {
-            fail(b"toolbox", b"run as one of: args beep cat clock echo false fsck host input inspect log ls ntp ps sleep spin swapoff swapon true vm wc window yes");
+            fail(b"toolbox", b"run as one of: args beep cat clock echo false fsck hold host input inspect log ls ntp ps sensors sleep spin swapoff swapon true vm wc window yes");
             2
         }
     };

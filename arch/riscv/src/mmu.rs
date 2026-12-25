@@ -7,6 +7,9 @@ use bitflags::bitflags;
 // `#[path]` so a host suite that includes this file still finds the modules.
 #[path = "mmu/kaslr.rs"]
 pub mod kaslr;
+#[path = "mmu/satp.rs"]
+pub mod satp;
+pub use satp::SatpMode;
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 #[path = "mmu/kaslr_boot.rs"]
 pub mod kaslr_boot;
@@ -48,6 +51,13 @@ bitflags! {
     }
 }
 
+/// Can a leaf have these permissions? With none of R, W and X the word is a pointer: the walk would take the page for a table
+/// whose entries its owner writes. W without R is a reserved encoding, and a shadow-stack page where Zicfiss is on.
+pub const fn is_leaf_shape(flags: PteFlags) -> bool {
+    let rwx = flags.bits() & (PteFlags::READ.bits() | PteFlags::WRITE.bits() | PteFlags::EXEC.bits());
+    rwx & PteFlags::READ.bits() != 0 || rwx == PteFlags::EXEC.bits()
+}
+
 const PPN_MASK: u64 = (1 << 44) - 1;
 
 /// Svnapot N (bit 63): a 64 KiB leaf, PPN[3:0] = `0b1000`.
@@ -67,13 +77,31 @@ pub fn svpbmt_on() -> bool {
     SVPBMT_ON.load(core::sync::atomic::Ordering::Acquire)
 }
 
-/// `menvcfg.ADUE` is M-mode only, so the device-tree token is the whole probe.
+/// `menvcfg.ADUE` is M-mode only: the device tree and the firmware say whether it is set.
 static SVADU_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The update starts off on each hart, so each one asks for it ([`svadu_hart_init`]).
+static SVADU_ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-pub fn svadu_select(policy_allows: bool, dt_present: bool) -> bool {
-    let on = policy_allows && dt_present;
-    SVADU_ON.store(on, core::sync::atomic::Ordering::Release);
+/// Boot hart. `svadu` alone in the device tree means the update is on. With `svade` beside it, it is off until `ask`
+/// (SBI FWFT `PTE_AD_HW_UPDATING`, 0 on success) turns it on (Linux binding `riscv/extensions.yaml`, `svade`).
+pub fn svadu_select(policy_allows: bool, dt_svadu: bool, dt_svade: bool, ask: impl FnOnce() -> isize) -> bool {
+    use core::sync::atomic::Ordering;
+    let usable = policy_allows && dt_svadu;
+    let on = usable && (!dt_svade || ask() == 0);
+    SVADU_ASKED.store(on && dt_svade, Ordering::Release);
+    SVADU_ON.store(on, Ordering::Release);
     on
+}
+
+/// Every other hart, before it runs a task: the firmware setting is per hart. One refusal moves every hart to the software
+/// update, which a hart that does update in hardware also tolerates. `false` on that refusal.
+pub fn svadu_hart_init(ask: impl FnOnce() -> isize) -> bool {
+    use core::sync::atomic::Ordering;
+    if !SVADU_ASKED.load(Ordering::Acquire) || ask() == 0 {
+        return true;
+    }
+    SVADU_ON.store(false, Ordering::Release);
+    false
 }
 
 #[inline]
@@ -155,9 +183,15 @@ pub fn vpn0(va: usize) -> usize {
     (va >> 12) & 0x1FF
 }
 
+/// VPN[`level`] for any depth: bits `12 + 9 * level` and up, nine of them.
+#[inline]
+pub const fn vpn(va: usize, level: usize) -> usize {
+    (va >> (12 + 9 * level)) & 0x1FF
+}
+
 #[inline]
 pub fn make_satp(root_pt_phys: usize, asid: u16) -> usize {
-    let mode: usize = 8; // Sv39 mode field
+    let mode = satp::active().bits();
     let ppn = root_pt_phys >> 12;
     (mode << 60) | ((asid as usize) << 44) | ppn
 }

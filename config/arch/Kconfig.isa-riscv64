@@ -39,10 +39,78 @@ choice
         help
           Adds the vector extension: RV_V defaults to `require`. RVA22-class
           parts such as the X60 also mandate Zba/Zbb/Zbs (set below).
+    config RISCV64_LEVEL_RVA22S64
+        bool "RVA22S64 (rv64gc + Zba, Zbb, Zbs, Zicbom, Zicboz, Zfhmin, Svpbmt, Svinval)"
+        help
+          The profile's mandatory extensions become `require` by default, so
+          the kernel and its user images are compiled with Zba, Zbb and Zbs.
+          V and Sstc are options of this profile and keep their own choice.
+    config RISCV64_LEVEL_RVA23S64
+        bool "RVA23S64 (RVA22S64 + V, Zawrs, Zicond, Zcb, Zfa, Svnapot, Sstc, Sscofpmf)"
+        help
+          The profile general-purpose distributions build for. The boot does
+          not ask for H, which the profile also mandates: only a kernel with
+          a hypervisor uses it (RV_H).
 endchoice
 
 choice
+    prompt "Ring-3 calling convention"
+    default RV_USER_LP64
+    help
+      What the native images of ring 3 are compiled for (sdk/targets). The
+      kernel does not follow it: it refuses an image compiled for registers
+      the harts lack, whichever this says, and saves the F/D registers of a
+      task that uses them. Every object of one image has to use the same.
+
+    config RV_USER_LP64
+        bool "lp64: rv64imac, floats in integer registers"
+        help
+          Runs on every hart. Floating point is computed in software.
+    config RV_USER_LP64D
+        bool "lp64d: rv64gc, floats in F/D registers"
+        depends on !RISCV64_LEVEL_RV64IMAC
+        help
+          Hardware floating point, passed in registers: what distributions
+          build for. Needs F and D on every hart, which the baseline has to
+          say so that the boot checks it.
+endchoice
+
+choice
+    prompt "Console through the firmware (SBI DBCN)"
+    default RV_DBCN_FALLBACK if SECURITY_GENERAL
+    default RV_DBCN_NEVER
+    help
+      SBI 2.0 firmware has a console of its own that the kernel can write to
+      one byte per call. It needs no driver and no address, so it shows the
+      first lines of a board whose UART this kernel does not drive. Output
+      only: the kernel never reads from it. A call per byte traps to M-mode.
+      The hardened levels leave it off, so no line leaves by a path the
+      device tree does not name.
+
+    config RV_DBCN_NEVER
+        bool "n: with no UART, lines go to the kernel log only"
+    config RV_DBCN_FALLBACK
+        bool "fallback: when the device tree names no UART this kernel drives"
+    config RV_DBCN_ALWAYS
+        bool "always: instead of the UART the device tree names (bring-up)"
+endchoice
+
+config RV_MISALIGNED_KILL
+    bool "End a task at a misaligned load or store"
+    default y if !SECURITY_GENERAL && !PERSONALITY_LINUX
+    help
+      Firmware usually emulates a misaligned access of ring 3 in M-mode,
+      hundreds of cycles each and with no record. With this every hart asks
+      SBI 3.0 firmware (FWFT) to hand the access to the kernel, which ends
+      the task with the alignment fault it would take on the other ISAs.
+      Native images are compiled without such accesses. Linux promises that
+      they work, so it stays off with the Linux personality. A hart that does
+      them in hardware never traps, and firmware without FWFT keeps
+      emulating: the console says so.
+
+choice
     prompt "Zicboz (cbo.zero page zeroing)"
+    default RV_ZICBOZ_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_ZICBOZ_PROBE
     help
       `cbo.zero` zeroes a whole cache block per instruction in the page
@@ -62,6 +130,7 @@ endchoice
 
 choice
     prompt "Zicbom (cbo.clean / cbo.flush cache maintenance for DMA)"
+    default RV_ZICBOM_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_ZICBOM_PROBE
     help
       `cbo.clean` writes a cache block back and `cbo.flush` writes it back
@@ -84,6 +153,7 @@ endchoice
 
 choice
     prompt "Sstc (S-mode stimecmp timer)"
+    default RV_SSTC_REQUIRE if RISCV64_LEVEL_RVA23S64
     default RV_SSTC_PROBE
     help
       The timer is programmed by writing `stimecmp` (one CSR write) instead of
@@ -102,6 +172,7 @@ endchoice
 
 choice
     prompt "Svpbmt (page-based memory types)"
+    default RV_SVPBMT_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_SVPBMT_PROBE
     help
       PTE bits that mark a page non-cacheable or I/O without PMAs. No kernel
@@ -118,6 +189,7 @@ endchoice
 
 choice
     prompt "Svnapot (64 KiB NAPOT leaves)"
+    default RV_SVNAPOT_REQUIRE if RISCV64_LEVEL_RVA23S64
     default RV_SVNAPOT_PROBE
     help
       A 4 KiB leaf with the N bit (PTE bit 63) and PPN[3:0] = 0b1000 is one
@@ -148,10 +220,11 @@ choice
       with Svadu that costs nothing, without it every aged page that is
       touched again costs one page fault that sets A in software
       (`Mmu::resolve_accessed_fault`). Correctness does not depend on it.
-      The firmware turns it on (menvcfg.ADUE is M-mode only, S-mode cannot
-      read it back), so cpu@0's `riscv,isa` token is the whole probe, as for
-      Svpbmt. n: always treat A as software. require: refuses a hart whose
-      device tree does not declare it.
+      menvcfg.ADUE is M-mode only. `svadu` alone in the device tree means it
+      is on. `svade` beside it means it is off, and every hart asks for it
+      with SBI FWFT (SBI 3.0): firmware that refuses leaves the software
+      update. n: always treat A as software. require: refuses to boot where
+      the update is not on.
 
     config RV_SVADU_NEVER
         bool "n: never use it"
@@ -179,6 +252,7 @@ config RV_DIRTY_FAULT
 
 choice
     prompt "Svinval (fine-grained TLB invalidation)"
+    default RV_SVINVAL_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_SVINVAL_PROBE
     help
       sinval.vma bracketed by sfence.w.inval and sfence.inval.ir: a run of
@@ -203,6 +277,7 @@ endchoice
 choice
     prompt "Zba (address-generation bit-manipulation)"
     default RV_ZBA_REQUIRE if BOARD_K1
+    default RV_ZBA_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_ZBA_PROBE
     help
       sh1add/sh2add/sh3add and the .uw forms: shorter array indexing. No
@@ -222,6 +297,7 @@ endchoice
 choice
     prompt "Zbb (basic bit-manipulation)"
     default RV_ZBB_REQUIRE if BOARD_K1
+    default RV_ZBB_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_ZBB_PROBE
     help
       Rotates, clz/ctz/cpop, rev8, andn/orn. probe: the kernel's SHA-256 (module
@@ -254,6 +330,7 @@ config RV_NO_BITMANIP
 choice
     prompt "Zbs (single-bit instructions)"
     default RV_ZBS_REQUIRE if BOARD_K1
+    default RV_ZBS_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_ZBS_PROBE
     help
       bset/bclr/binv/bext: one instruction per bit operation (ready bitmaps,
@@ -314,7 +391,7 @@ endchoice
 
 choice
     prompt "V 1.0 (vector)"
-    default RV_V_REQUIRE if RISCV64_LEVEL_RV64GCV
+    default RV_V_REQUIRE if RISCV64_LEVEL_RV64GCV || RISCV64_LEVEL_RVA23S64
     default RV_V_NEVER
     help
       The vector unit for the camera feature extraction
@@ -355,9 +432,43 @@ choice
 endchoice
 
 choice
+    prompt "IPIs and remote fences through the IMSIC"
+    default RV_IPI_IMSIC_NEVER
+    help
+      How a hart interrupts another one, and how it invalidates the
+      others' TLB and instruction fetch (arch/riscv/src/ext/ipi.rs). n: the
+      firmware's IPI and RFENCE calls; every one enters M-mode on both
+      harts. probe: a store to the target's IMSIC file where the device
+      tree gives every hart one, the firmware otherwise. require: refuse to
+      boot without it. Takes one IMSIC identity, the one after the APLIC's
+      sources. The firmware fences a hart that has its interrupts off; the
+      IMSIC does not, so such a hart answers from its lock waits and a hart
+      that answers nothing for RV_IPI_ACK_TIMEOUT_MS stops the machine, and
+      PT_PROTECTION_SOFT closes its write window on this hart only.
+
+    config RV_IPI_IMSIC_NEVER
+        bool "n: never use it"
+    config RV_IPI_IMSIC_PROBE
+        bool "probe: use it when the boot finds it, fall back otherwise"
+    config RV_IPI_IMSIC_REQUIRE
+        bool "require: baseline; refuse to boot without it"
+endchoice
+
+config RV_IPI_ACK_TIMEOUT_MS
+    int "Longest wait for a hart to answer a remote fence (ms)"
+    range 100 60000
+    default 10000 if BOARD_QEMU
+    default 1000
+    help
+      With RV_IPI_IMSIC, how long a remote fence waits for every hart it
+      names before the kernel panics and names the silent ones. Only time
+      the waiting hart ran counts. Not a latency setting.
+
+choice
     prompt "Zihintpause (pause: the spin-loop hint)"
     default RV_ZIHINTPAUSE_NEVER if BOARD_VF2
     default RV_ZIHINTPAUSE_REQUIRE if BOARD_K1
+    default RV_ZIHINTPAUSE_REQUIRE if RISCV64_LEVEL_RVA22S64 || RISCV64_LEVEL_RVA23S64
     default RV_ZIHINTPAUSE_PROBE
     help
       `SpinWait::cpu_relax` (arch/api spin.rs), once per poll of
@@ -381,6 +492,7 @@ endchoice
 choice
     prompt "Zawrs (wait-on-reservation-set: wrs.nto)"
     default RV_ZAWRS_NEVER if BOARD_VF2 || BOARD_K1
+    default RV_ZAWRS_REQUIRE if RISCV64_LEVEL_RVA23S64
     default RV_ZAWRS_PROBE
     help
       The spin-wait hint of `SpinWait::wait_while` (arch/api
@@ -592,6 +704,7 @@ endchoice
 
 choice
     prompt "Sscofpmf (counter-overflow interrupt)"
+    default RV_SSCOFPMF_REQUIRE if RISCV64_LEVEL_RVA23S64
     default RV_SSCOFPMF_PROBE
     help
       The overflow bit of an `hpmcounterN`, the `scountovf` CSR that shows it
@@ -664,13 +777,60 @@ config RV_KERNEL_GLOBAL
 
       Never G: the merge slots below RAM_BASE (VPN[2]=0 everywhere, plus
       VPN[2]=1 on QEMU virt), where the kernel's MMIO entries sit in the
-      user root's own L1; and every slot on a board with RAM_BASE 0 (K1).
+      user root's own L1. On a board with RAM_BASE 0 (K1) RAM is mapped above
+      them (RV_LINEAR_HIGH).
 
       Cost: no RAM; one OR when a kernel leaf is encoded, none on a user
       path. Kernel mapping changes already fence with rs2=zero (all
       ASIDs, G included). Turn it off to rule G out when chasing a stale
       kernel translation. Without TLB_RETAIN every switch flushes the TLB,
       G entries included, and the bit buys nothing.
+
+choice
+    prompt "riscv64: deepest satp translation mode"
+    default RV_SATP_MAX_SV57
+    help
+      The boot writes each mode to satp from this one down and keeps the
+      first a hart retains (satp.MODE is WARL: an unsupported mode leaves
+      the register unchanged). Every hart runs the same probe and the
+      result is the mode all of them take; a hart below the mode the
+      kernel runs stays offline. The kernel half is laid out for Sv39, so
+      Sv39 is what runs; the probe's result is reported at boot
+      ("[MM] ... paging ENABLED (deepest satp mode ...)").
+
+      Sv48 and Sv57 add a level to every table walk. Sv39 here skips the
+      probe on hardware whose deeper modes are not wanted.
+
+    config RV_SATP_MAX_SV39
+        bool "Sv39: three levels, 39-bit addresses"
+    config RV_SATP_MAX_SV48
+        bool "Sv48: four levels, 48-bit addresses"
+    config RV_SATP_MAX_SV57
+        bool "Sv57: five levels, 57-bit addresses"
+endchoice
+
+config RV_EFI_ENTRY
+    bool "UEFI application (BOOTRISCV64.EFI) beside the kernel"
+    default y if HWCLASS_SERVER || HWCLASS_DESKTOP
+    default n
+    help
+      Also builds the kernel as a UEFI application
+      (arch/uefi/boot/riscv64.rs): the firmware loads
+      EFI/BOOT/BOOTRISCV64.EFI from an ESP and no boot loader is needed. The
+      application asks the firmware for the boot hart
+      (RISCV_EFI_BOOT_PROTOCOL), adds the memory the firmware keeps to the
+      reservation block of the firmware's device tree, leaves boot services,
+      copies the kernel to the address it is linked at (RISCV_DRAM_BASE plus
+      2 MiB) and enters it with translation off. Firmware that publishes no
+      device tree gets one made from its static ACPI tables (MADT, RHCT,
+      SPCR, MCFG) and its PCI root bridges; AML is never run, and what only
+      AML knows is listed in /chosen/azos,missing. It refuses by name when a
+      table is damaged or unclear, or when the firmware does not name the
+      boot hart or keeps memory at that address. /chosen also gets random
+      seeds, the image's SHA-256 and the framebuffer, as on aarch64; the
+      server and desktop classes turn this on. It reads no load options and keeps no runtime
+      service. The kernel itself does not change. y costs one more small
+      build.
 
 endif # ARCH_RISCV64
 

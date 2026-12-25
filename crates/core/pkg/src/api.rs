@@ -5,10 +5,10 @@
 use azos_devif as d;
 
 /// Length of [`device_api`].
-pub const COUNT: usize = 17;
+pub const COUNT: usize = 18;
 
 /// Levels copied from the ring-3 libraries the kernel does not link.
-pub const USER_SERVED: UserServed = UserServed { decisions: 1, names: 1, packages: 2, terminal: 2 };
+pub const USER_SERVED: UserServed = UserServed { decisions: 1, names: 1, packages: 5, terminal: 2 };
 
 /// The four levels in [`USER_SERVED`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +31,7 @@ pub fn device_api() -> [(&'static str, u32); COUNT] {
         ("Block", d::BlockIdl::LEVEL as u32),
         ("Config", d::families::ConfigIdl::LEVEL as u32),
         ("Decisions", u.decisions),
+        ("EnergyPolicy", d::EnergyPolicyIdl::LEVEL as u32),
         ("Entropy", d::EntropyIdl::LEVEL as u32),
         ("Flight", d::families::FlightIdl::LEVEL as u32),
         ("Gpio", d::GpioIdl::LEVEL as u32),

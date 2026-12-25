@@ -114,6 +114,8 @@ pub struct Config {
     pub ping_ns: u64,
     /// Unanswered probes or calls in a row. Past this, the session is broken.
     pub miss_limit: u8,
+    /// This node keeps provenance labels (Kconfig `IPC_LABELS`). Without them it refuses the calls of an agent.
+    pub labels: bool,
     /// Check mac1 ([`crate::cookie::mac1`]) on every Hello before doing anything else.
     pub mac1: bool,
     /// Under load, a Hello with no valid mac2 gets a cookie back instead of a key agreement.

@@ -154,7 +154,8 @@ pub struct Status {
     pub windows: u32,
     /// Secure Attention Key chords the compositor has seen, counted on the trusted page.
     pub chords: u32,
-    /// Frames presented to the screen, and the damage rectangles they carried.
+    /// Frames presented to the screen, and the damage rectangles they carried. For a safety display only; 0 for a plain
+    /// caller, who could time another program's keys with them.
     pub presents: u64,
     pub rects: u64,
 }

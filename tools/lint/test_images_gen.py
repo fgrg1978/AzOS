@@ -24,7 +24,7 @@ from codestrip import strip_c
 TABLE = "crates/core/topology/src/builder/test_rows.rs"
 BUILDER = "crates/core/topology/src/builder.rs"
 LISTING = "tools/lint/test_images.tsv"
-CONFIG_ROWS = [("PKG.ELF", "-", "native", "TASK_PKG_IMAGE")]
+CONFIG_ROWS = [("AZPKG.ELF", "-", "native", "TASK_PKG_IMAGE")]
 HEADER = """# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Written by tools/lint/test_images_gen.py from `TEST_ROWS` (crates/core/topology/src/builder/test_rows.rs); never by hand.

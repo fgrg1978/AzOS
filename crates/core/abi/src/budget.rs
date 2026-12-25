@@ -30,7 +30,7 @@ pub const RECOMPUTABLE_MEMORY: u8 = 6;
 /// Reserved: counted effects (an irreversible effect the Domain may still cause).
 pub const COUNTED_EFFECTS: u8 = 7;
 
-/// The first number no kind or reservation has.
+/// The first number no kind or reservation of this module has; [`crate::reserved`] keeps the two from here.
 pub const NEXT_FREE: u8 = 8;
 
 impl ResourceKind {

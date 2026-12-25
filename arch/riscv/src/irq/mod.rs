@@ -12,3 +12,8 @@ pub mod plic_map;
 pub(crate) fn hw_hart(cpu: u32) -> u32 {
     azos_percpu::hw_id(cpu as usize).map_or(cpu, |h| h as u32)
 }
+
+/// The supervisor IMSIC file of logical CPU `cpu`.
+pub fn imsic_file(cpu: u32) -> Option<imsic::File> {
+    imsic::file_of_hart(hw_hart(cpu))
+}

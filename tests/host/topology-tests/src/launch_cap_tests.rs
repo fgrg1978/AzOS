@@ -4,7 +4,7 @@
 use crate::cap::{targets, Cap, CapPerms};
 use crate::cap_seed::{seed_one_cap_outcome, SeedOutcome};
 use crate::cap_store;
-use azos_abi::cap::CapKind;
+use azos_abi::cap::{CapKind, DirRights};
 use azos_topology::{default_minimal, parse_caps, MaybeStr, ParseError, Topology};
 
 use super::cap_seed_bridge_tests::fresh_tid;
@@ -60,7 +60,10 @@ fn the_shell_row_holds_no_hardware_authority() {
     for c in topo.caps_of(sh) {
         assert!(matches!(c.kind, CapKind::Node | CapKind::Domain),
                 "SH.ELF holds {:?}: no endpoint, the name server lends it one", c.kind);
-        assert!(!c.transfer, "nothing the shell holds is transferable by its row");
+        assert_eq!(c.transfer, c.is_folder(), "the shell lends the directories its programs work in, and nothing else it holds");
+        if c.target.as_bytes() == b"/" {
+            assert_eq!(c.dir_rights(), Some(DirRights::VIEW | DirRights::LEND), "the root is looked at and read");
+        }
     }
     let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
     for c in topo.caps_of(tb) {
@@ -98,6 +101,11 @@ fn the_shell_row_holds_no_hardware_authority() {
             CapKind::Endpoint if c.target == MaybeStr::from_bytes(b"clock.step") => {
                 assert_eq!((c.perms, c.transfer), (CapPerms::WRITE, false), "the step, not the right to pass it on");
             }
+            // `sensors`: the machine's own state, never where it is or how it moves.
+            CapKind::Endpoint if c.target.as_str().starts_with("sensor.") => {
+                assert!(["sensor.9", "sensor.11", "sensor.12", "sensor.13", "sensor.14", "sensor.15"].contains(&c.target.as_str()));
+                assert_eq!((c.perms, c.transfer), (CapPerms::READ, false), "TOOLBOX.ELF observes, it does not act");
+            }
             // The resolver and the clock's state: observation only.
             CapKind::Endpoint => {
                 assert!(c.target == MaybeStr::from_bytes(b"net") || c.target == MaybeStr::from_bytes(b"clock"),
@@ -131,7 +139,7 @@ fn toolbox_holds_no_write_tree() {
     let topo = default_minimal();
     let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
     for c in topo.caps_of(tb) {
-        assert!(!(c.kind == CapKind::Node && c.perms.contains(CapPerms::WRITE)),
+        assert!(!c.dir_rights().is_some_and(|r| r.changes()),
                 "TOOLBOX.ELF holds a write tree: {:?}", c.target.as_str());
     }
 }
@@ -146,15 +154,14 @@ fn toolbox_holds_no_write_tree() {
 /// red on the second.
 /// **The ext4 server holds its partition to read, its endpoint and its
 /// region, and nothing else**: it parses untrusted bytes. Its volume row
-/// is read-only and names the same partition (1-based) its grant names
-/// (0-based).
+/// is read-only and names the partition its grant names.
 ///
-/// **Canary.** `ext4d-grant-canary` puts the boot volume's partition in
+/// **Canary.** `ext4d-grant-canary` puts another partition in
 /// the row as well: red on the partition grant.
 #[test]
 fn ext4d_holds_its_partition_endpoint_and_region_and_nothing_else() {
     // The grants, whether or not this build has the row.
-    let part = format!("block.part.{}", azos_limits::FS_EXT4_RING3_PARTITION - 1);
+    let part = format!("block.gpt.{}", azos_limits::FS_EXT4_RING3_PARTITION);
     let mut seen = 0;
     for c in azos_topology::builder::EXT4D_CAPS {
         let t = c.target.as_str();
@@ -164,7 +171,7 @@ fn ext4d_holds_its_partition_endpoint_and_region_and_nothing_else() {
                 assert_eq!(c.perms, CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP));
                 assert!(!c.transfer);
             }
-            (CapKind::Endpoint, p) if p.starts_with("block.part.") => {
+            (CapKind::Endpoint, p) if p.starts_with("block.gpt.") => {
                 assert_eq!(p, part, "the row names its own partition and no other");
                 assert!(c.perms == CapPerms::READ && !c.transfer, "READ only on the partition");
             }
@@ -184,7 +191,7 @@ fn ext4d_holds_its_partition_endpoint_and_region_and_nothing_else() {
     assert_eq!(vols.len(), 1);
     let vol = vols[0];
     assert!(vol.read_only && !vol.aead && vol.verity_root.is_none());
-    assert_eq!(vol.partition as i64, azos_limits::FS_EXT4_RING3_PARTITION as i64);
+    assert_eq!(Some(vol.partition), azos_devif::block::guid_from_text(azos_limits::FS_EXT4_RING3_PARTITION.as_bytes()));
     assert_eq!(vol.mount.as_str(), azos_limits::FS_EXT4_RING3_MOUNT);
     assert!(row.start, "the component manager starts it");
     assert_eq!(topo.caps_of(row).len(), azos_topology::builder::EXT4D_CAPS.len());
@@ -193,6 +200,26 @@ fn ext4d_holds_its_partition_endpoint_and_region_and_nothing_else() {
     for r in topo.tasks().iter().filter(|r| r.name.as_bytes() != b"EXT4D.ELF") {
         assert!(!topo.caps_of(r).iter().any(|c| c.target.as_bytes() == b"fs.share"), "{} holds fs.share", r.name.as_str());
     }
+}
+
+/// **The package volume is declared with Kconfig `PKG_VOLUME` and not without it, and the installer alone changes it.**
+/// A row with a write tree over `/pkg`, or beneath it, could put a program in a package's place.
+#[test]
+fn package_volume_is_the_installers_alone() {
+    use azos_topology::builder::{PKGD_ROW, PKG_MOUNT};
+    let topo = default_minimal();
+    let on = azos_limits::PKG_VOLUME;
+    assert!(!on || PKGD_ROW, "a package volume and no installer");
+    let vols: Vec<_> = topo.volumes().iter().filter(|v| v.mount.as_bytes() == PKG_MOUNT).collect();
+    assert_eq!(vols.len(), usize::from(on));
+    for v in vols {
+        assert!(!v.read_only && !v.aead && v.verity_root.is_none() && v.format == azos_topology::VolumeFormat::Azvol);
+        assert_eq!(Some(v.partition), azos_devif::block::guid_from_text(azos_limits::PKG_VOLUME_PARTITION.as_bytes()));
+    }
+    let writers: Vec<&str> = topo.tasks().iter()
+        .filter(|r| trees_of(&topo, r).iter().any(|t| t.1 && (covers(t.0, PKG_MOUNT) || covers(PKG_MOUNT, t.0))))
+        .map(|r| r.name.as_str()).collect();
+    assert_eq!(writers, if on { &["PKGD.ELF"][..] } else { &[] });
 }
 
 #[test]
@@ -463,7 +490,7 @@ fn the_shell_and_ps_hold_the_full_task_view_off_the_lockdown_only() {
 /// no other endpoint. Asserted on the constant, so it does not depend on the
 /// `.config` turning the tools on; and the rows, when a config does, hold exactly it.
 ///
-/// **Canary.** Swap `WHY_ENTROPY` for `TMP_RW` in `PORT_TOOL_CAPS`: red on
+/// **Canary.** Swap `WHY_ENTROPY` for `FAT_RW` in `PORT_TOOL_CAPS`: red on
 /// "holds a write tree".
 #[test]
 fn the_ported_tools_hold_the_read_only_root_and_entropy_only() {
@@ -471,7 +498,7 @@ fn the_ported_tools_hold_the_read_only_root_and_entropy_only() {
     use azos_topology::builder::PORT_TOOL_CAPS;
     assert_eq!(PORT_TOOL_CAPS.len(), 2, "more than the root and entropy");
     assert!(
-        PORT_TOOL_CAPS.iter().all(|c| !(c.kind == CapKind::Node && c.perms.contains(CapPerms::WRITE))),
+        PORT_TOOL_CAPS.iter().all(|c| !c.dir_rights().is_some_and(|r| r.changes())),
         "a ported tool holds a write tree",
     );
     assert!(
@@ -597,36 +624,46 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
     ));
 }
 
-/// `POWER.ELF` holds the `power` endpoint RW and the power
-/// monitor (`sensor.9`) READ, and nothing else, is never started by the
-/// kernel, and the shell may start it only off the console lockdown.
+/// `POWER.ELF` holds the `power` and `energypolicy` endpoints RW and the power
+/// monitor (`sensor.9`) READ, and nothing else, starts at boot only with Kconfig
+/// `POWER_SERVICE_START`, with room for the shell's tool beside the service, and
+/// the shell may start it only off the console lockdown.
 #[test]
 fn the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it() {
     use azos_abi::cap::CapPerms;
     let topo = default_minimal();
     let Some(pw) = crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER) else { return };
-    assert!(!pw.start);
+    assert_eq!((pw.start, pw.instance_count()), if azos_limits::POWER_SERVICE_START { (true, 2) } else { (false, 1) });
     let caps = topo.caps_of(pw);
-    // `power`, `sensor.9`, and the `DevicePower` endpoint of each device
+    // `power`, `energypolicy`, `sensor.9`, and the `DevicePower` endpoint of each device
     // it manages (`pm_endpoint_tests`).
-    assert_eq!(caps.len(), if azos_topology::builder::INADRV_ROW { 4 } else { 3 });
-    if cfg!(feature = "power-cap-canary") {
-        // The canary keeps the endpoint and takes the right to act away.
-        assert_eq!((caps[0].kind, caps[0].perms), (CapKind::Endpoint, CapPerms::READ));
-    } else {
-        assert_eq!(caps[0].kind, CapKind::Endpoint);
-        assert_eq!(caps[0].perms, CapPerms::RW);
-        assert_eq!(caps[0].target, MaybeStr::from_bytes(b"power"));
+    assert_eq!(caps.len(), if azos_topology::builder::INADRV_ROW { 5 } else { 4 });
+    for (cap, endpoint) in caps.iter().zip([&b"power"[..], b"energypolicy"]) {
+        // The canary keeps the endpoints and takes the right to act away.
+        let perms = if cfg!(feature = "power-cap-canary") { CapPerms::READ } else { CapPerms::RW };
+        assert_eq!((cap.kind, cap.perms, cap.target), (CapKind::Endpoint, perms, MaybeStr::from_bytes(endpoint)));
     }
     // The battery model's input: observe only.
-    assert_eq!(caps[1].kind, CapKind::Endpoint);
-    assert_eq!(caps[1].perms, CapPerms::READ);
-    assert_eq!(caps[1].target, MaybeStr::from_bytes(b"sensor.9"));
+    assert_eq!((caps[2].kind, caps[2].perms, caps[2].target), (CapKind::Endpoint, CapPerms::READ, MaybeStr::from_bytes(b"sensor.9")));
     let Some(sh) = crate::optional_row(&topo, b"SH.ELF", azos_limits::USERSPACE_SH) else { return };
     let launches_power = topo.caps_of(sh).iter()
         .any(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(b"POWER.ELF"));
-    assert_eq!(launches_power, !azos_limits::CONSOLE_LOCKDOWN,
-               "the shell launches POWER.ELF exactly when the console is not locked down");
+    assert_eq!(launches_power, !azos_limits::CONSOLE_LOCKDOWN || azos_limits::CONSOLE_LOGIN,
+               "the shell launches POWER.ELF unless the console is locked down with nobody logged in");
+}
+
+/// Under the lockdown a tool looks a name up and does nothing else with the net endpoint.
+#[test]
+fn locked_console_only_resolves() {
+    let topo = default_minimal();
+    let Some(tb) = crate::optional_row(&topo, b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX) else { return };
+    let net: Vec<_> = topo.caps_of(tb).iter().filter(|c| c.target == MaybeStr::from_bytes(b"net")).collect();
+    let want = if azos_limits::CONSOLE_LOCKDOWN { azos_topology::builder::NET_RESOLVE_OPS } else { 0 };
+    assert_eq!(net.iter().map(|c| c.ops).collect::<Vec<_>>(), [want]);
+    assert_eq!(azos_topology::builder::NET_RESOLVE_OPS, 1 << azos_devif::NetIdl::OP_RESOLVE);
+    if azos_limits::CONSOLE_LOCKDOWN {
+        assert_eq!(topo.caps_of(tb).len(), 2, "the name lookup and the read-only root");
+    }
 }
 
 /// The four family tools. BEHAVIOR/CONFIG/OTA hold their own
@@ -723,7 +760,7 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
     }
     assert!(!sh_launch_kept(b"NOTLISTED.ELF", SH_LAUNCHES), "a grant for an image the list does not name");
 
-    let options: [(&[u8], bool); 12] = [
+    let options: [(&[u8], bool); 13] = [
         (b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX),
         (b"COREUTIL.ELF", azos_limits::USERSPACE_COREUTIL),
         (b"POWER.ELF", azos_limits::USERSPACE_POWER),
@@ -736,6 +773,7 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
         (b"RG.ELF", azos_limits::USERSPACE_RG),
         (b"FD.ELF", azos_limits::USERSPACE_FD),
         (b"KIBI.ELF", azos_limits::USERSPACE_KIBI),
+        (b"INSTALL.ELF", azos_limits::USERSPACE_INSTALL),
     ];
     assert_eq!(
         SH_LAUNCHES.iter().map(|&(n, _)| n).collect::<Vec<_>>(),
@@ -747,7 +785,8 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
     for (img, on) in options {
         let grant = topo.caps_of(sh).iter()
             .any(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target == MaybeStr::from_bytes(img));
-        let allowed = !azos_limits::CONSOLE_LOCKDOWN || matches!(img, b"TOOLBOX.ELF" | b"COREUTIL.ELF");
+        let allowed = !azos_limits::CONSOLE_LOCKDOWN || matches!(img, b"TOOLBOX.ELF" | b"COREUTIL.ELF" | b"INSTALL.ELF")
+            || (img == b"POWER.ELF" && azos_topology::builder::LOCKED_POWER_LAUNCH);
         assert_eq!(grant, on && allowed, "{}: the shell's launch grant under this policy", name(img));
         assert_eq!(topo.find_task(&MaybeStr::from_bytes(img)).is_some(), on, "{}: its row follows its option", name(img));
     }
@@ -794,7 +833,7 @@ fn a_row_may_arm_flight_only_with_the_whole_drivetrain() {
 /// `root_dir()`, finds it) and `/tmp` read-write, and no other tree. A
 /// read-write `/` would let every guest write the volume.
 ///
-/// **Canary.** Grant `/` read-write (`ROOT_RO` with `CapPerms::RW`): the
+/// **Canary.** Grant `/` read-write (`ROOT_LENT` with `DirRights::ALL`): the
 /// write assertion goes red.
 #[test]
 fn linux_rows_hold_the_read_only_root_and_write_only_their_trees() {
@@ -808,7 +847,7 @@ fn linux_rows_hold_the_read_only_root_and_write_only_their_trees() {
             .unwrap_or_else(|| panic!("{} holds no root directory", row.name.as_str()));
         assert_eq!(root.perms, CapPerms::READ, "{}: the root directory writes", row.name.as_str());
         let scratch = azos_topology::builder::scratch_of(&topo, row);
-        for c in trees.iter().filter(|c| c.perms.contains(CapPerms::WRITE)) {
+        for c in trees.iter().filter(|c| c.dir_rights().is_some_and(|r| r.changes())) {
             let t = c.target.as_bytes();
             assert!((azos_limits::SHARED_TMP && t == azos_topology::builder::SCRATCH_ROOT) || Some(t) == scratch,
                 "{} writes {}", row.name.as_str(), c.target.as_str());
@@ -818,11 +857,50 @@ fn linux_rows_hold_the_read_only_root_and_write_only_their_trees() {
 
 /// The trees a row holds: its `Node` grants on a path, with their rights.
 fn trees_of<'a>(topo: &'a azos_topology::Topology<'a>, row: &azos_topology::TaskSpec<'a>) -> Vec<(&'a [u8], bool)> {
-    use azos_abi::cap::{CapKind, CapPerms};
+    use azos_abi::cap::CapKind;
     topo.caps_of(row).iter()
         .filter(|c| c.kind == CapKind::Node && c.target.as_bytes().first() == Some(&b'/'))
-        .map(|c| (c.target.as_str().as_bytes(), c.perms.contains(CapPerms::WRITE)))
+        .map(|c| (c.target.as_str().as_bytes(), c.dir_rights().is_some_and(|r| r.changes())))
         .collect()
+}
+
+/// **A built-in row asks for the classes its program uses.** Only the shell and the test images, which start programs and give
+/// them a directory to work in, may lend one; a service that keeps its own files lists none and, but the installer, removes none; the component
+/// manager makes and empties the scratches and opens no file there.
+///
+/// **Canary (mutant `row-dir-lends`).** The directory of a service is granted with every class.
+#[test]
+fn rows_hold_only_their_classes() {
+    use azos_abi::cap::DirRights;
+    use azos_topology::builder as b;
+    let topo = default_minimal();
+    let lenders: [&[u8]; 4] = [b"SH.ELF", b"autorun", b"LXHELLO.ELF", b"LXTHR.ELF"];
+    for row in topo.tasks() {
+        for c in topo.caps_of(row) {
+            let lends = c.dir_rights().is_some_and(|r| r.meets(DirRights::LEND));
+            assert!(!lends || lenders.contains(&row.name.as_bytes()), "{} may lend {}", row.name.as_str(), c.target.as_str());
+        }
+    }
+    let keeps = DirRights::READ | DirRights::APPEND | DirRights::CREATE | DirRights::MODIFY;
+    let manages = DirRights::LIST | DirRights::CREATE | DirRights::DELETE;
+    for (image, dir, want) in [
+        (&b"LOGD.ELF"[..], b::LOGD_TREE, keeps),
+        (b"AUDREF.ELF", b::AUDREF_TREE, keeps),
+        (b"PKGD.ELF", b"/fat/PKG", keeps | DirRights::DELETE),
+        (b"PKGD.ELF", b::PKG_MOUNT, DirRights::WORK),
+        (b"SH.ELF", azos_topology::types::USB_VOLUME_PATH, DirRights::ALL),
+        (b"SSHD.ELF", b::FAT_TREE, keeps),
+        (b"TRACECTL.ELF", b::FAT_TREE, keeps),
+        (b"KIBI.ELF", b::FAT_TREE, keeps),
+        (b"WHY.ELF", b::FAT_TREE, DirRights::READ),
+        (b"VMMD.ELF", b::VMMD_TREE, DirRights::READ | DirRights::MODIFY),
+        (b"COMPMGR.ELF", b::SCRATCH_ROOT, manages),
+    ] {
+        let Some(row) = topo.tasks().iter().find(|t| t.name.as_bytes() == image) else { continue };
+        for c in topo.caps_of(row).iter().filter(|c| c.target.as_bytes() == dir) {
+            assert_eq!(c.dir_rights(), Some(want), "{} on {}", row.name.as_str(), c.target.as_str());
+        }
+    }
 }
 
 /// Does the tree rooted at `root` cover `path` (the path itself or beneath it)?
@@ -868,7 +946,8 @@ fn narrowed_rows_hold_their_dir() {
             readers[0].0
         };
         assert_eq!(own, dir, "{name}'s own directory");
-        assert!(trees.iter().all(|t| covers(own, t.0)), "{name}: a tree outside {}", String::from_utf8_lossy(own));
+        let volume = |t: &(&[u8], bool)| azos_limits::PKG_VOLUME && image == b"PKGD.ELF" && *t == (b::PKG_MOUNT, true);
+        assert!(trees.iter().all(|t| covers(own, t.0) || volume(t)), "{name}: a tree outside {}", String::from_utf8_lossy(own));
         assert!(src(file).contains(needle), "{file} does not name its directory as `{needle}`");
     }
 }

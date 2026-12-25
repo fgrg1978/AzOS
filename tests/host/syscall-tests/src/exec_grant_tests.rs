@@ -234,7 +234,7 @@ fn a_spawn_names_its_grant() {
     assert_eq!(launch_grant(tid, h), Ok(azos_ipc::launch_cap::launch_resource_of(b"XGRANT05.ELF").unwrap()));
     let stale = Status::CapStale.to_syscall_ret();
     assert_eq!(launch_grant(tid, 0), Err(stale), "no handle");
-    assert_eq!(launch_grant(tid, h | 1 << 32), Err(stale), "a word past 32 bits");
+    assert_eq!(launch_grant(tid, h ^ 1 << 40), Err(stale), "a stray bit");
     let other = azos_caps::cap_store::grant::<targets::Port>(tid, CapPerms::READ, 1).unwrap().raw().user_word(tid);
     assert_eq!(launch_grant(tid, other), Err(Status::CapKind.to_syscall_ret()), "another kind");
     let unrighted = azos_caps::cap_store::grant::<targets::Launch>(tid, CapPerms::READ, 0).unwrap().raw().user_word(tid);

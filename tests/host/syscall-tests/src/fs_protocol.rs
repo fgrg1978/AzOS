@@ -27,7 +27,7 @@ fn kernel_file_ops() -> BTreeSet<u16> {
     let page = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
     azos_mm::vmm::map(pt, SCRATCH, page, PagePerms::USER_RW).expect("map");
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
-    let stale = CapHandle::pack_checked(ty::FILE, 5, 7).expect("handle fields fit").to_wire();
+    let stale = CapHandle::pack_checked(ty::FILE, 5, 7).expect("handle fields fit").user_word(tid);
     let w = SCRATCH as u64;
     let mut served = BTreeSet::new();
     for class in 0..CLASSES {
@@ -131,7 +131,7 @@ fn readdir_answers_whole_records() {
     azos_mm::vmm::map(pt, SCRATCH, page, PagePerms::USER_RW).expect("map");
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     crate::file_ops::set_file_ops(&LISTING);
-    let d = azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", azos_abi::cap::CapPerms::READ)
+    let d = azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", azos_abi::cap::DirRights::VIEW)
         .expect("tree grant")
         .raw()
         .user_word(tid);

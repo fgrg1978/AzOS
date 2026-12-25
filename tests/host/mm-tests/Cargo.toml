@@ -46,7 +46,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 # are failures in this project. Declared rather than silenced so the condition
 # stays visible.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("swap-plain-canary", "storm-ignore-locked-canary", "restore-flip-canary", "swap-busy-rings-canary", "storm-no-resume-canary", "reclaim-kick-ignored-canary", "storm-own-limit-only-canary", "alloc-no-wait-canary", "rt-alloc-waits-canary", "reclaim-stale-pass-canary", "reclaim-level-judged-canary", "swap-key-reuse-canary", "swap-detach-no-drain-canary", "swap-extent-unchecked-canary", "swap-path-attach-canary", "compact-moves-pinned-canary", "compact-copy-first-canary", "compact-undo-no-shoot-canary", "compact-merge-any-canary", "stall-not-counted-canary", "numa-node-ignored-canary", "numa-node-unchecked-canary", "numa-merge-across-canary", "numa-domain-sparse-canary", "numa-one-lock-canary", "numa-home-ignored-canary", "numa-freeze-ignored-canary", "numa-cpu-id-ignored-canary", "numa-limit-ignored-canary", "stall-old-seat-canary", "stall-average-stalls-canary", "compact-free-giveup-canary", "swap-no-restore-slot-canary", "slab-freelist-canary", "slab-align-canary", "slab-geometry-canary", "buddy-merge-canary", "buddy-split-canary", "buddy-rotate-hot-canary", "pcp-refill-canary", "pcp-drain-canary", "frame-index-canary", "refcount-canary", "budget-racy-charge-canary", "zone-share-canary", "mem-ceiling-skip-canary", "mem-window-skip-canary", "mem-image-skip-canary", "swap-pinned-canary", "swap-verify-canary", "mm-pte-truth-canary", "keep-leaf-first-canary", "ktest", "age-table-fixed-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("swap-plain-canary", "storm-ignore-locked-canary", "restore-flip-canary", "swap-busy-rings-canary", "storm-no-resume-canary", "reclaim-dry-ignored-canary", "reclaim-kick-ignored-canary", "storm-own-limit-only-canary", "alloc-no-wait-canary", "rt-alloc-waits-canary", "reclaim-stale-pass-canary", "reclaim-level-judged-canary", "swap-key-reuse-canary", "swap-detach-no-drain-canary", "swap-extent-unchecked-canary", "swap-path-attach-canary", "compact-moves-pinned-canary", "compact-copy-first-canary", "compact-undo-no-shoot-canary", "compact-merge-any-canary", "stall-not-counted-canary", "numa-node-ignored-canary", "numa-node-unchecked-canary", "numa-merge-across-canary", "numa-domain-sparse-canary", "numa-one-lock-canary", "numa-home-ignored-canary", "numa-freeze-ignored-canary", "numa-cpu-id-ignored-canary", "numa-limit-ignored-canary", "stall-old-seat-canary", "stall-average-stalls-canary", "compact-free-giveup-canary", "swap-no-restore-slot-canary", "slab-freelist-canary", "slab-align-canary", "slab-geometry-canary", "buddy-merge-canary", "buddy-split-canary", "buddy-rotate-hot-canary", "pcp-refill-canary", "pcp-drain-canary", "frame-index-canary", "refcount-canary", "budget-racy-charge-canary", "zone-share-canary", "mem-ceiling-skip-canary", "mem-window-skip-canary", "mem-image-skip-canary", "swap-pinned-canary", "swap-verify-canary", "mm-pte-truth-canary", "keep-leaf-first-canary", "ktest", "age-table-fixed-canary"))'] }
 
 # Canaries for the pulled `slab.rs` (see src/slab_tests.rs):
 # a free list that hands an object out twice, objects off their alignment,
@@ -69,6 +69,7 @@ pmm-inflight-canary = []
 # In the pulled-in pmm.rs: `free` takes a reserved frame back; a refused free is not counted.
 pmm-claim-reserved-canary = []
 pmm-bad-free-uncounted-canary = []
+bad-free-level-ignored-canary = []
 bad-free-unrecorded-canary = []
 # Kconfig `PMM_PAGE_OWNER`: the allocating site and Domain in every frame descriptor (`page_owner.rs`).
 page-owner = []
@@ -121,6 +122,7 @@ zone-share-canary = []
 swap-pinned-canary = []
 swap-verify-canary = []
 storm-no-resume-canary = []
+reclaim-dry-ignored-canary = []
 reclaim-kick-ignored-canary = []
 storm-own-limit-only-canary = []
 alloc-no-wait-canary = []
@@ -166,6 +168,7 @@ swap-extent-unchecked-canary = []
 swap-claim-shared-canary = []
 swap-hold-any-row-canary = []
 swap-path-attach-canary = []
+swap-other-disk-canary = []
 swap-no-restore-slot-canary = []
 swap-busy-rings-canary = []
 swap-plain-canary = []
@@ -179,6 +182,7 @@ keep-leaf-first-canary = []
 retire-ignored-canary = []
 merge-held-late-store-canary = []
 retire-no-cap-canary = []
+retire-defer-lost-canary = []
 scrub-skip-canary = []
 age-table-fixed-canary = []
 

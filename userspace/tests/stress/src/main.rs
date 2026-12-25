@@ -35,7 +35,7 @@ mod map;
 mod plan;
 mod ring;
 
-use plan::{number, Books as Outcome, Ledger, Look, Others, Plan, Rng};
+use plan::{number, Books as Outcome, Ledger, Look, Others, Plan, Quiet, Rng};
 
 const IMAGE: &[u8] = b"/fat/STRESS.ELF\0";
 /// This program in the task list.
@@ -116,7 +116,8 @@ static ALIVE: [AtomicU32; THREADS] = [const { AtomicU32::new(0) }; THREADS];
 fn thread(i: usize, entry: sys::ThreadEntry, arg: u64) {
     ALIVE[i].store(1, Ordering::Release);
     let top = (&raw mut STACKS) as usize + (i + 1) * core::mem::size_of::<Stack>();
-    if let Err(e) = sys::thread::create(entry, top, arg, ALIVE[i].as_ptr()) {
+    // SAFETY: stack `i` is free while thread `i` does not run, and its word is a static.
+    if let Err(e) = unsafe { sys::thread::create_with_tls(entry, top, arg, ALIVE[i].as_ptr(), 0) } {
         bad(b"FAIL no thread", &[(b"i", i as u64), (b"rc", e.code() as u64)]);
     }
 }
@@ -205,6 +206,8 @@ const AGREE_PAGES: u64 = 32;
 const LOOK_MS: u64 = 1_000;
 /// Pages this program's own stack and data may add after its first look.
 const OWN_PAGES: u64 = 8;
+/// Between two looks at the programs while a phase waits for them to stand still (`plan::QUIET_MS`).
+const QUIET_POLL_MS: u64 = 100;
 
 struct Books {
     tree: Inspector<'static>,
@@ -224,8 +227,7 @@ impl Books {
     fn open() -> Self {
         let map = |key| sys::inspect_map(key).ok();
         let Some(public) = map(azos_abi::cap::SHM_INSPECT_PUBLIC) else { bad(b"FAIL no introspection region", &[]) };
-        // SAFETY: the mappings live as long as the task, read-only, and the kernel writes them only with aligned 64-bit stores.
-        match unsafe { Inspector::from_mapped(public, map(azos_abi::cap::SHM_INSPECT_ADMIN)) } {
+        match Inspector::from_words(public, map(azos_abi::cap::SHM_INSPECT_ADMIN)) {
             Ok(tree) if tree.has_admin() => Books { tree },
             _ => bad(b"FAIL the introspection region does not open", &[]),
         }
@@ -365,6 +367,7 @@ impl Books {
 
 fn run(p: Plan) -> ! {
     let mut books = Books::open();
+    let mut quiet = Quiet::new();
     say(b"start", &[(b"seed", p.seed), (b"seconds", p.seconds), (b"phases", u64::from(p.phases)), (b"cpus", sys::cpu_count() as u64)]);
     let mut failed = 0;
     for (i, name) in plan::PHASES.iter().enumerate().filter(|(i, _)| p.has(*i)) {
@@ -379,6 +382,10 @@ fn run(p: Plan) -> ! {
         // The first round fills what stays afterwards: this program's pages, the image's, the caches.
         let end = now_ms() + p.share_ms();
         let mut good = round(&mut seeds, 200);
+        let calm = now_ms() + PATIENCE_MS;
+        while !quiet.see(books.others(), now_ms()) && now_ms() < calm {
+            sys::sleep(QUIET_POLL_MS);
+        }
         let before = books.settled(None);
         let mut ledger = Ledger::open(before.look);
         // `since`: rounds with the programs that run now, at least one of them at the end.
@@ -388,7 +395,9 @@ fn run(p: Plan) -> ! {
             good = round(&mut seeds, end.saturating_sub(now_ms()).clamp(200, LOOK_MS));
             rounds += 1;
             since += 1;
-            if good && (now_ms() >= look_at || books.others() != ledger.last().others) {
+            let others = books.others();
+            quiet.see(others, now_ms());
+            if good && (now_ms() >= look_at || others != ledger.last().others) {
                 if books.enter(&mut ledger).1 {
                     since = 0;
                 }

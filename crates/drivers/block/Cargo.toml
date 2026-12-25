@@ -46,6 +46,43 @@ mmc-no-poll-pause-canary = []
 queue-foreign-tag-canary = []
 # Gate canary only: a second device bound to the queue replaces the first.
 queue-bind-overwrite-canary = []
+# Gate canary only: a run that is not whole logical blocks of the device is queued.
+blk-ignore-logical-size-canary = []
+# Gate canary only: two writes may read, change and write the same logical block at once.
+blk-rmw-unclaimed-canary = []
+# Gate canary only: any disk is taken for the one the loader booted from.
+boot-part-any-disk-canary = []
+# Gate canary only: with the boot partition on two disks the first is taken.
+boot-part-first-copy-canary = []
+# Gate canary only: a failure the device says may pass ends its request.
+blk-no-retry-canary = []
+blk-single-dispatch-lock-canary = []
+blk-freed-tag-missed-canary = []
+blk-self-wait-canary = []
+# Gate canary only: a late NVMe command resets the controller with no Abort first.
+nvme-reset-first-canary = []
+# Gate canary only: an interface CRC error is taken for a failure of the disk.
+ahci-crc-as-disk-canary = []
+# Gate canary only: a port is probed over the page of one that did not stop.
+ahci-shared-fis-page-canary = []
+# Gate canary only: the HBA's disks after the first are not looked at.
+ahci-first-disk-only-canary = []
+# Gate canary only: a disk that is taken out leaves its capabilities as they were.
+registry-handles-outlive-disk-canary = []
+# Gate canary only: of two partitions with one GUID the first is granted.
+registry-twin-first-canary = []
+# Gate canary only: every data disk has one request queue.
+data-disk-shared-queue-canary = []
+data-disk-any-life-canary = []
+# Gate canary only: a swap row takes a partition of any type.
+swap-any-type-canary = []
+# Kconfig `BLK_INSTALL_TARGET`: `install.rs`.
+install-target = []
+install-open-unasked-canary = ["install-target"]
+install-any-disk-canary = ["install-target"]
+install-twin-named-canary = ["install-target"]
+install-erase-mounted-canary = ["install-target"]
+install-open-outlives-holder-canary = ["install-target"]
 
 # Kconfig DRV_NVME: the native NVMe driver (nvme.rs) over PCI + MSI-X, which
 # reuse the virtio crate's BAR mapping and MSI route (its `pci` feature).
@@ -91,9 +128,7 @@ ahci-late-enable-canary = []
 ahci-free-mapped-canary = []
 # A bus address past the HBA's limit (4 GiB without `CAP.S64A`) is kept.
 ahci-bus-limit-canary = []
-# Host-test canary of dma_pages.rs (`tests/host/drivers-tests`): the frame
-# allocator is counted in 4 KiB pages instead of the kernel granule.
-dma-pages-4k-unit-canary = []
+dma-frame-per-structure-canary = []
 
 [dependencies]
 azos_arch_api = { workspace = true }

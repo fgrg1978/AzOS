@@ -53,6 +53,8 @@ struct Ids {
     budget_growths: NodeId,
     bad_frees: NodeId,
     domains: NodeId,
+    /// Whole 2 MiB blocks free, and those the compactor made. Only where it is built in.
+    blocks: Option<(NodeId, NodeId)>,
 }
 
 struct State {
@@ -275,13 +277,10 @@ pub(crate) fn install_inspect(num_cpus: usize) {
     }
     *HANDOFF.lock_irqsave() = Some(st);
     // Not pinned to a real-time CPU: a refresh walks every task slot.
-    let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
-    let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
+    let rt = azos_sync::qsbr::rt_cpus();
     let cpu = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible);
     if cpu.is_none() {
-        azos_records::kwarn!(
-            "[INSPECT] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): the refresh task is not pinned",
-            azos_sync::qsbr::NOCBS_CPUS, isolated);
+        azos_records::kwarn!("[INSPECT] every CPU is real-time ({:#x}): the refresh task is not pinned", rt);
     }
     azos_sched::task_create_affinity(
         "inspect", inspect_task, 0, azos_sched::DEFAULT_PRIORITY + 4, cpu.map_or(-1, |c| c as i8));
@@ -375,6 +374,11 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     let budget_growths = b.u64(mem, "budget_growths", 0)?;
     let bad_frees = b.u64(mem, "bad_frees", 0)?;
     let domains = b.u64(mem, "domains", 0)?;
+    let blocks = if azos_mm::compact::ENABLED {
+        Some((b.u64(mem, "blocks_free", 0)?, b.u64(mem, "blocks_cleared", 0)?))
+    } else {
+        None
+    };
 
 
     // Identity and counters. Topology wiring is installed with the view regions.
@@ -417,7 +421,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
 
     Ok(Ids {
         refreshes, ready, blocked, running, runq, blocked_on, rt, balance, moved, rt_load, pages_total, pages_free,
-        pages_used, peak_user_pages, quota_refusals, budget_growths, bad_frees, domains,
+        pages_used, peak_user_pages, quota_refusals, budget_growths, bad_frees, domains, blocks,
     })
 }
 
@@ -475,6 +479,11 @@ impl State {
         put(ids.budget_growths, azos_sched::mm_budget_growths() as u64);
         put(ids.bad_frees, azos_mm::pmm::bad_frees().0 as u64);
         put(ids.domains, azos_sched::domain::count() as u64);
+        if let Some((free, cleared)) = ids.blocks {
+            let order = azos_mm::resv::BLOCK_PAGES.trailing_zeros() as usize;
+            put(free, azos_mm::pmm::free_blocks_from(order) as u64);
+            put(cleared, azos_mm::compact::blocks_cleared());
+        }
         bad += inspect_metrics::refresh(w);
         bad += super::inspect_views::refresh(w);
         bad += super::hwbus::inspect_refresh(w);

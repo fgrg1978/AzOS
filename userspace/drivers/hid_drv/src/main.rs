@@ -70,7 +70,7 @@ fn main() -> ! {
         sys::exit(1);
     };
     // SAFETY: the window of the region just opened, which nothing else here touches.
-    let Some(mem) = (unsafe { WindowMemory::new(view.window(), view.layout.window_len) }) else {
+    let Some(mem) = (unsafe { WindowMemory::slices(&view) }) else {
         log(b"[HIDDRV] the window is not usable\n");
         sys::exit(1);
     };

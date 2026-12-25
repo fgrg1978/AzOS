@@ -33,37 +33,12 @@ impl NumaScan {
     }
 }
 
-fn be32(b: &[u8], off: usize) -> Option<u32> {
-    let w = b.get(off..off.checked_add(4)?)?;
-    Some(u32::from_be_bytes([w[0], w[1], w[2], w[3]]))
-}
-
-/// The NUL-terminated string at `off`, which must end before `end`.
-fn cstr(b: &[u8], off: usize, end: usize) -> Option<&[u8]> {
-    let s = b.get(off..end)?;
-    s.iter().position(|&c| c == 0).map(|n| &s[..n])
-}
-
 /// Walk the tree once and report, through `f`, every `reg` entry of each `/memory` node that has a `numa-node-id`, the `reg` of each `/cpus` child that has one, and every `distance-matrix` entry of `/distance-map`
 /// (a node whose `compatible` is `numa-distance-map-v1` counts too).
 /// `None` when the blob is malformed, a memory node's `reg` is not a whole number of entries (the root's `#address-cells` and `#size-cells` give the entry, 2 and 1 when absent), a CPU's `reg` is not one `/cpus` `#address-cells` wide (2 when absent), or the matrix is not whole triples.
 /// Items already reported before a `None` must be dropped by the caller.
 pub fn numa_scan(blob: &[u8], f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
-    if be32(blob, 0)? != FDT_MAGIC || be32(blob, 20)? < 16 {
-        return None;
-    }
-    let end = be32(blob, 4)? as usize;
-    if end < FDT_HEADER_SIZE || end > MAX_DTB_SIZE || end > blob.len() {
-        return None;
-    }
-    let tree = &blob[..end];
-    let mut off = be32(tree, 8)? as usize;
-    let strings_off = be32(tree, 12)? as usize;
-    let strings_end = strings_off.checked_add(be32(tree, 32)? as usize)?;
-    if off >= end || strings_end > end {
-        return None;
-    }
-
+    let mut c = TokCursor::open(blob)?;
     let (mut ac, mut sc) = (2u32, 1u32);
     let mut cpus = false;
     let mut cpu_ac = 2u32;
@@ -76,12 +51,10 @@ pub fn numa_scan(blob: &[u8], f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
     let mut reg: &[u8] = &[];
     let mut domain: Option<u32> = None;
     let mut matrix: Option<&[u8]> = None;
-    loop {
-        let tok = be32(tree, off)?;
-        off += 4;
+    while let Some(tok) = c.next() {
         match tok {
-            FDT_BEGIN_NODE => {
-                let name = cstr(tree, off, end)?;
+            Tok::Begin => {
+                let name = c.node_name();
                 depth += 1;
                 if depth == 2 {
                     (reg, domain, matrix) = (&[], None, None);
@@ -93,9 +66,8 @@ pub fn numa_scan(blob: &[u8], f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
                 if depth == 3 {
                     (cpu_reg, cpu_domain) = (&[], None);
                 }
-                off = align4_checked(off + name.len() + 1)?;
             }
-            FDT_END_NODE => {
+            Tok::End => {
                 if depth == 0 {
                     return None;
                 }
@@ -138,14 +110,11 @@ pub fn numa_scan(blob: &[u8], f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
                 }
                 depth -= 1;
             }
-            FDT_PROP => {
-                let len = be32(tree, off)? as usize;
-                let name = strings_off.checked_add(be32(tree, off + 4)? as usize)?;
-                off += 8;
-                let val = tree.get(off..off.checked_add(len)?)?;
-                if name < strings_end && (depth == 1 || depth == 2 || (depth == 3 && cpus)) {
+            Tok::Prop(nameoff, data_off, len) => {
+                let val = c.bytes(data_off, len);
+                if depth == 1 || depth == 2 || (depth == 3 && cpus) {
                     let word = || (len == 4).then(|| u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
-                    match (depth, cstr(tree, name, strings_end)?) {
+                    match (depth, c.prop_name(nameoff)?) {
                         (1, b"#address-cells") => ac = word().unwrap_or(0),
                         (1, b"#size-cells") => sc = word().unwrap_or(0),
                         (2, b"#address-cells") if cpus => cpu_ac = word().unwrap_or(0),
@@ -159,11 +128,9 @@ pub fn numa_scan(blob: &[u8], f: &mut dyn FnMut(NumaItem)) -> Option<NumaScan> {
                         _ => {}
                     }
                 }
-                off = align4_checked(off + len)?;
             }
-            FDT_NOP => {}
-            FDT_END => return if depth == 0 { Some(scan) } else { None },
-            _ => return None,
+            Tok::Nop => {}
         }
     }
+    (c.whole && depth == 0).then_some(scan)
 }

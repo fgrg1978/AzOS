@@ -54,17 +54,17 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
   options.
 
 Rights in the table: `R` read, `W` write, `X` exec, `RW`, and `+transfer` for a grant
-that may be lent. `ROOT_RO` is a read-only directory capability on `/`, the root beneath
+that may be lent; on a directory, the letters of its classes ([storage.md](storage.md#directory-capabilities-and-capdir-namespaces)). `ROOT_RO` is a directory capability on `/` with `lr`, the root beneath
 which a program opens its files; it names files and changes none. Only a row whose
 program opens the paths a user types or a POSIX program names holds it, and the row
 gives that reason. Every other row holds the one directory its program reads, its own
-directory (`libsys::fs::own_dir`: the only tree it holds, or the only one held
-read-only with its write trees beneath it), and opens its files beneath that;
+directory (`libsys::fs::own_dir`: the only tree it holds, or the only one that
+changes nothing, with the trees it changes beneath it), and opens its files beneath that;
 nothing above it is reachable. A row's scratch, `/tmp/<IMAGE>`, is
-its own directory on the tmpfs, granted read-write to it alone (Kconfig `SHARED_TMP`
+its own directory on the tmpfs, granted to it alone (Kconfig `SHARED_TMP`
 off, the default but on `HWCLASS_EMBEDDED` and without `USERSPACE_COMPMGR`); the
 component manager makes it at start and empties it before it starts the row. With
-`SHARED_TMP` the same rows hold `/tmp` read-write, one shared tree (as the gate's
+`SHARED_TMP` the same rows hold `/tmp`, one shared tree (as the gate's
 autorun test row always does: the kernel's loader starts it from volumes without a
 component manager). No row opens
 another row's scratch: the kernel refuses a path beneath `/tmp/<IMAGE>` reached through
@@ -78,35 +78,36 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 
 | Image | Directory | Starts | Serves | Calls | Row capabilities |
 |---|---|---|---|---|---|
-| `COMPMGR.ELF` | `userspace/services/compmgr` | by the kernel, with Kconfig `USERSPACE_COMPMGR` (default y) | nothing | | R+M `MemObj inspect.components`, X on every row it starts, RW `/tmp` (without `SHARED_TMP`: it makes and empties each row's scratch) |
+| `COMPMGR.ELF` | `userspace/services/compmgr` | by the kernel, with Kconfig `USERSPACE_COMPMGR` (default y) | nothing | | R+M `MemObj inspect.components`, X on every row it starts, `/tmp` `lcd` (without `SHARED_TMP`: it makes and empties each row's scratch) |
 | `NAMESD.ELF` | `userspace/services/namesd` | with the native shell session | `endpoint.names` (`Names`) | | R `endpoint.names`, W+transfer `endpoint.term`, W+transfer `endpoint.vmctl` (with Kconfig `HV`), R+M `MemObj inspect.names` |
 | `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`) |
-| `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, RW `/fat`, RW `/tmp/SH` (its scratch), `tasks` view, `ROOT_RO` (it resolves every path the user types); imports `term` |
-| `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
-| `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | RW `/fat` and `/tmp/COREUTIL` (its scratch; the scratch alone under `CONSOLE_LOCKDOWN`), `ROOT_RO` (the tools open the paths the user types; `jail` narrows a run); no endpoint, region or task view |
-| `EXT4D.ELF` | `userspace/services/ext4d` | by its row (`start`), with Kconfig `FS_EXT4_RING3` | `Dir` and `Node` on `endpoint.ext4` | | `READ` on its partition (`block.part.<n>`), `READ` and `WRITE` with transfer on `endpoint.ext4`, RW `MemObj fs.share`; see [storage.md](storage.md#ext4-served-from-ring-3) |
-| `POWER.ELF` | `userspace/services/power` | by the shell | nothing | `power` | RW `power`, R `sensor.9`, X `endpoint.pm-gpio` and `endpoint.pm-ina` (where the INA219 driver has a ring-3 row; the drivers' `DevicePower`) |
-| `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, RW `/fat` (its own directory: a path it is given must be beneath it) |
+| `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, `/fat` and `/tmp/SH` (its scratch) `lracwdt`, `tasks` view, `/` `lrt` (it resolves every path the user types); imports `term` |
+| `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, R `sensor.9` and `sensor.11` to `sensor.15` (`sensors`), RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
+| `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | `/fat` and `/tmp/COREUTIL` `lracwd` (its scratch; the scratch alone under `CONSOLE_LOCKDOWN`), `ROOT_RO` (the tools open the paths the user types; `jail` narrows a run); no endpoint, region or task view |
+| `EXT4D.ELF` | `userspace/services/ext4d` | by its row (`start`), with Kconfig `FS_EXT4_RING3` | `Dir` and `Node` on `endpoint.ext4` | | `READ` on its partition (`block.gpt.<GUID>`), `READ` and `WRITE` with transfer on `endpoint.ext4`, RW `MemObj fs.share`; see [storage.md](storage.md#ext4-served-from-ring-3) |
+| `POWER.ELF` | `userspace/services/power` | by the shell; as `power serve` with Kconfig `POWER_SERVICE_START` | nothing | `power`, `energypolicy` | RW `power`, RW `energypolicy`, R `sensor.9`, X `endpoint.pm-io-gpio`, and `endpoint.pm-monitor-ina` and `endpoint.pm-io-rng` where the INA219 and the virtio-rng drivers have a ring-3 row (the drivers' `DevicePower`) |
+| `TRACECTL.ELF` | `userspace/services/tracectl` | by the shell | nothing | `trace` | RW `trace` log, `/fat` `racw` (its own directory: a path it is given must be beneath it) |
 | `FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF` | `userspace/services/famtools` | by the shell | nothing | `flight`, `behavior`, `config`, `ota` | see [famtools](#famtools); `FLIGHT.ELF` and `BEHAVIOR.ELF` exist only in the robot domain (Kconfig `USE_ROBOT`) |
 | `DECISD.ELF` | `userspace/services/decisd` | with Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV` | `endpoint.decisions` (`Decisions`) | | R `endpoint.decisions`; with Kconfig `INSPECT` and an admin region: `tasks` view, R+M `MemObj inspect.public`, R+M `MemObj inspect.admin`; with `DECISD_SEAL_MARK`: R+M `MemObj klog.sec` |
-| `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), RW `/fat/LOG` (its own directory, which the volume carries) |
-| `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `USERSPACE_AUDREF` | nothing | | the auditor role; R+M `MemObj klog.sec`, RW `/fat/AUDIT` (its own directory) |
+| `ACPID.ELF` | `userspace/services/acpid` | with Kconfig `X86_ACPI_SERVICE` | `endpoint.acpi` (`Acpi`) | | R `endpoint.acpi`, R+M `MemObj acpi.tables`, RW+M `MemObj acpi.answers`, RW `mmio.acpi:nvs`, RW `ioport.acpi:gpe0`, R `irq.acpi:gpe0`, R `mmio.acpi:pci1f0`, R `mmio.acpi:pci143` |
+| `LOGD.ELF` | `userspace/services/logd` | with Kconfig `KLOG` | nothing | | R+M `MemObj klog.ring`, RW+M `MemObj klog.ack` (with `SEC_LOG`), `/fat/LOG` `racw` (its own directory, which the volume carries) |
+| `AUDREF.ELF` | `userspace/services/audref` | with Kconfig `USERSPACE_AUDREF` | nothing | | the auditor role; R+M `MemObj klog.sec`, `/fat/AUDIT` `racw` (its own directory) |
 | `INPUTD.ELF` | `userspace/services/inputd` | with Kconfig `INPUTD` | `endpoint.input` (`Input`) | | RW+transfer `endpoint.input` (R serves it; W+transfer is the source of its warrants), RWM `MemObj input.focus` |
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
-| `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, R `/fat` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
-| `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded, with Kconfig `BOOT_SLOTS` | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, RW `/fat/PKG`, R `ota`, R `entropy`, R `/fat` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is its write tree) |
-| `PKG.ELF` | `userspace/services/pkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
+| `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, `/fat` `r` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
+| `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded, with Kconfig `BOOT_SLOTS` | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, `/fat/PKG` `racwd`, R `ota`, R `entropy`, `/fat` `lr` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is the one it changes there), and with Kconfig `PKG_VOLUME` `/pkg` `lracwd`, the package volume |
+| `AZPKG.ELF` | `userspace/services/azpkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
 | `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_dh` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, W `clock.ptp.pinned`, R+M `MemObj inspect.clock`; with `PTPD_NIC_QUEUE`: RW `nicq.eth<N>.0` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), RW `/fat` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
-| `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, RW `/fat/VM` (its own directory: the disk, the guest kernels, the command line) |
-| `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, R `/fat` (its own directory: the modules it loads) |
-| `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, R `/fat` (its own directory: the policy and the bundles) |
+| `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, `/fat/VM` `rw` (its own directory: the disk, the guest kernels, the command line) |
+| `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, `/fat` `r` (its own directory: the modules it loads) |
+| `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, `/fat` `lr` (its own directory: the policy and the bundles) |
 | lxrt | `userspace/services/lxrt` | mapped into each Linux process | the Linux system-call surface | | no row |
 | `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's, which holds `ROOT_RO` for the conformance and benchmark programs it also hosts |
 
@@ -120,6 +121,7 @@ The interfaces the services share, from `userspace/lib/`:
 | `Login` | `0x4C4F_474E` | `userspace/lib/login` | `state`, `login`, `end`, `first` |
 | `Packages` | `0x504B_4753` | `userspace/lib/packages` | `admit`, `install`, `remove`, `installed`, `update`, `fetch`, `fetch_update`, `refresh`, `outdated`, `upgrade` |
 | `Input` | `0x494E_5054` | `crates/core/devif/src/input.rs` | `take_focus`, `release`, `trusted`, `status` |
+| `Acpi` | `0x4143_5049` | `crates/core/devif/src/acpi.rs` | `next`, `read`, `eval`, `piece`, `notice` |
 | `Compositor` | `0x434D_5053` | `userspace/lib/compositor` | `attach`, `detach`, `status` |
 
 ## compmgr
@@ -223,7 +225,7 @@ descriptors and pipe ends it moves to it (a pipe is a byte ring in a shared regi
 `azos_libsys::pipe`). Ctrl-C reaches it as a typed `Interrupt` event naming the foreground
 job; the shell asks the job to stop (`SYS_STOP`) and forces it after a delay or on a
 second Ctrl-C. It has no heap. Under Kconfig `CONSOLE_LOCKDOWN` its row shrinks to launch
-rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch read-write and `ROOT_RO`.
+rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch and `/` to look and read.
 
 `TOOLBOX.ELF` is the multicall tool image, dispatched on `argv[0]`:
 
@@ -237,6 +239,7 @@ rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch read-write and `ROOT_RO`
 | `log [-n N] [-l LEVEL] [-m MODULE]` | the kernel log `logd` keeps in `/fat/LOG/KLOGn.TXT`: the last N lines (20; 0 for all) at or below LEVEL (`e`, `w`, `i`, `d`) from modules starting with MODULE, oldest first |
 | `host NAME` | the A and AAAA records of a name, from the stack's resolver (`Net::resolve`) |
 | `ntp` | the SNTP client's server and last exchange (`Net::ntp_status`) and, from `Clock::status`, the clock discipline's state |
+| `sensors` | the power monitor and the temperature sensors that have a reading, each value in its base unit, as the sensor describes it (`Sensor::describe`) |
 | `beep [MS]` | a short tone, through `audiod` or straight on `sound.0` (see [audiod](#audiod)) |
 | `input`, `window` | the input server's and the compositor's clients (see [inputd](#inputd), [compositor](#compositor)) |
 | `vm list`, `vm start ROW [--cpus N] [--mem MIB]` (ROW a row number or a kernel image name; `--image NAME` in its place names an image on row 0), `vm stop ID`, `pause`, `resume`, `console` | a guest, through the monitor's `VmCtl` (Kconfig `HV`; the name server lends `endpoint.vmctl`) |
@@ -298,7 +301,7 @@ Source: `userspace/services/power/src/main.rs`, `userspace/services/power/src/po
 
 **power.** The power policy server and the shell's power tool. Policy is decided here and
 the kernel enforces limits: the server applies a profile (a table per preset) through the
-kernel's `Power` interface on the `power` endpoint, and the kernel answers each call with a
+kernel's `EnergyPolicy` interface on the `energypolicy` endpoint, and the kernel answers each call with a
 verdict, refusing what would break a floor (the deadline floor of an admitted
 reservation, the WCET floor of the safety path, the last CPU of a domain) and recording the
 refusal. It also keeps the devices' runtime power (the idle timeout of each ring-3 driver
@@ -340,8 +343,49 @@ console command through its family's typed call, under the capability its own ro
 | `CONFIG.ELF` | `config get KEY`, `config set KEY VALUE` | `FAMILY_PERMS` on `config` |
 | `OTA.ELF` | `ota status`, `ota rollback`, `ota switch` | `FAMILY_PERMS` on `ota` |
 
-`ota switch` makes the whole-system set that `pkg update` staged the one that boots next;
+`ota switch` makes the whole-system set that `azpkg update` staged the one that boots next;
 the kernel verifies it again and flips one boot record.
+
+## acpid
+
+Source: `userspace/services/acpid/src/{main,firmware,events,service}.rs`, `userspace/lib/aml`,
+`crates/core/devif/src/{acpi,acpi_answers,acpi_tables}.rs`, `kernel/src/entry/x86_64/ext/{acpi_service,power_key}.rs`.
+
+The ACPI service (Kconfig `X86_ACPI_SERVICE`) runs the AML of the firmware, which the kernel never
+does. AML is code nobody checked: an evaluation has a budget of steps, nesting, memory and waiting,
+and reaches the machine only through what the service's row grants.
+
+| AML asks for | It gets |
+|---|---|
+| `SystemMemory` | an address inside a window of `mmio.acpi:nvs`: whole pages the firmware map calls ACPI NVS, without any page of RAM, of the tables, of the records they name (the TPM's event log, the error store), or of a FACS |
+| `SystemIO` | a region whose exact range is in the row, `ioport.<first>.<count>`; the built-in row has none |
+| the event registers | nothing: the service drives them itself |
+| `PCI_Config` | reads of a function whose configuration page the row grants (`mmio.acpi:pci1f0`, device 0x1f function 0 of bus 0); never a write |
+| the embedded controller, any other space | nothing |
+
+The firmware's own variables are in that memory, and its system management code may read them: the service can mislead it as the same AML can on any system, and not call it, since the SMI port is nobody's.
+
+A refused access is an error of the method. The kernel keeps from every row the interrupt
+controllers, the IOMMUs, the HPET, and the SMI, reset and power ports. Of the configuration space of
+PCI it offers one page for each host or ISA bridge of bus 0 that interrupts with no message, to be
+read (Kconfig `X86_ACPI_PCI_CONFIG`). The tables are a copy (`MemObj acpi.tables`), so AML cannot change code already read; `Load`
+and `LoadTable` are refused.
+
+The kernel asks one thing back: whose the errors of PCI Express are (Kconfig `PCIE_ERRORS`). The
+service evaluates `_OSC` of every root bridge of segment 0, first as a question, and takes control of
+error reporting only where the firmware offers all that it needs. It asks for nothing else: not
+hot-plug, power events or latency control. It answers in the page `MemObj acpi.answers`. A method that
+fails, or none, is a no.
+
+The kernel keeps the system control interrupt, for the power button. When a general-purpose event
+fires it turns off that register of events, so the line falls, and raises the line `irq.acpi:gpe0`;
+the service runs the event's `_Lxx` or `_Exx` method and turns the events on again. A method that
+fails is not run again. A service that ended leaves the events off and the button working.
+
+Any holder of the call right lists devices and reads the objects that only report (`_STA`, `_BST`,
+`_PRT` and the rest of `READ_ONLY`). `EXEC` beside it is the right to evaluate any object, which may
+act on the machine: the kernel stamps it on the grant as a badge. A `Notify` of the firmware becomes
+a notice a client reads in order.
 
 ## inputd
 
@@ -421,7 +465,9 @@ runs. (The holder reads its own ring on a timer of its own: `input watch`, the c
 
 `input` (an applet of `TOOLBOX.ELF`, whose row holds the call right on `endpoint.input` with
 `INPUTD`): `input watch [-n COUNT]` takes the focus and prints each event of its ring,
-`input status` prints the server's counters, `input sak` the chord count.
+`input status` prints the count of chords and whether the gate is closed, `input sak` the chord count and its time. The
+other fields of `status` (the holder, the grants, the refusals, the events) are 0 for a plain caller, this applet included:
+they would time the focus moves and the keys of another program. The server's console lines carry every move.
 
 ## compositor
 
@@ -471,7 +517,7 @@ waits for ever and the banner and the hand-on must not wait for it.
 `window` (an applet of `TOOLBOX.ELF`, whose row holds the call right on `endpoint.compositor`
 with `COMPOSITOR`): `window show [-n FRAMES] [-s WxH] [-p X,Y]` makes a window, draws frames of
 colour bars, posts their damage, holds the last and takes the window down through its own right;
-`window status` prints the counters. The tool finds the compositor's endpoint among its call
+`window status` prints the windows and the chords (the count of frames is 0 for a plain caller, as above). The tool finds the compositor's endpoint among its call
 rights by asking each one `status`; `input` does the same for the input server.
 
 ## logd
@@ -550,7 +596,7 @@ cannot write the ring. At the tools' priority, started at boot and restarted on 
 Source: `userspace/services/decisd/src/main.rs`, `userspace/services/decisd/src/bin.rs`,
 `userspace/services/why/src/main.rs`, `userspace/services/why/src/cli.rs`,
 `userspace/services/why/src/crash.rs`, `userspace/services/pkgd/src/main.rs`,
-`userspace/services/pkgd/src/stage.rs`, `userspace/services/pkg/src/main.rs`.
+`userspace/services/pkgd/src/stage.rs`, `userspace/services/azpkg/src/main.rs`.
 
 **decisd** answers the `Decisions` object for whoever holds a call capability on
 `endpoint.decisions`, from the binary records the kernel publishes in the admin
@@ -591,23 +637,30 @@ row's private scratch is not its to read.
 Exit status: 0, 1 when the decision or dump is not held, 2 on a usage error or no endpoint,
 3 when the server failed.
 
-**pkgd** is the package installer and serves `Packages` on `endpoint.packages`. Installing a
-package on a device is not available in this release: `install`, `fetch`, `refresh`, `outdated` and
-`upgrade` need a package volume, which the images do not carry, and without it nothing is installed.
-`admit` and the whole-system `update` and `fetch_update` do not need it. The operations are:
+**pkgd** is the package installer and serves `Packages` on `endpoint.packages`. Packages are
+installed on the package volume, mounted at `/pkg` (Kconfig `PKG_VOLUME`: on by default in the
+desktop and server presets, off in the others until it is turned on; what else a device needs is in
+[update.md](update.md#application-packages)). `install`, `fetch`, `refresh`, `outdated` and
+`upgrade` need it, and are refused by name without it; `admit` and the whole-system `update` and
+`fetch_update` do not. The operations are:
 
 | Op | What |
 |---|---|
 | `admit` | would the device take the package in the memory object? Changes nothing. |
 | `install` | admit and stage the package and journal the decision; `#[once_only]`, `on_failure(degrade)` |
-| `remove` | unstage a package by id, or delete a staged file that cannot be read by its name (`pkg remove XXXXXXXX.PKG`): while one is there nothing else is installed or removed; `#[once_only]`, `on_failure(degrade)` |
+| `remove` | unstage a package by id, or delete a staged file that cannot be read by its name (`azpkg remove XXXXXXXX.AZP`): while one is there nothing else is installed or removed; `#[once_only]`, `on_failure(degrade)` |
 | `installed` | the id of the `index`-th staged package file; `#[idempotent]` |
 | `update` | stage a signed whole-system update (kernel, userspace images, topology, configuration) into the inactive boot slot's directory under `/fat/PKG`, and read it back; nothing switches; `#[once_only]`, `on_failure(degrade)` |
-| `fetch` | get the package from the source the rows in `/fat/PKG/SOURCE.CFG` describe (a pinned HTTPS server; in a development build also a TFTP server, below) and install it as `install` does; `#[once_only]`, `on_failure(degrade)` |
+| `fetch` | get the package from the source the rows in `SOURCE.CFG` describe (a pinned HTTPS server; in a development build also a TFTP server, below) and install it as `install` does; `#[once_only]`, `on_failure(degrade)` |
 | `fetch_update` | `update` for a bundle (or a delta against the running slot's set) the installer gets from the same source, at most `PKG_MAX_KB`; `#[once_only]`, `on_failure(degrade)` |
 | `refresh` | get the repository's signed index from the same source, verify it, keep it on the volume and work out where every staged package stands against it (reply: status, serial, packages in the report, entries); `#[once_only]`, `on_failure(degrade)` |
 | `outdated` | row `index` of that report: `part` 0 the package's name, `part` 1 `[status(ROW, standing), installed, offered, floor]`, versions as `Version::packed`; all zero past the last row; `#[idempotent]` |
 | `upgrade` | install the newer version the index lists for the named staged package, in place of the staged one, through the same verification, admission, staging and journal as `install`; `#[once_only]`, `on_failure(degrade)` |
+
+Each request works in memory of its own, taken when it arrives and given back with the reply: an
+`install` takes the size of its package and what judging it reads, up to `PKG_MAX_KB` for a fetch.
+Without that memory the reply is `step::NO_MEMORY`: no file was read or written, nothing is
+journalled, and the same request can be made again.
 
 It verifies a package against the signers of the device's signed topology, admits its rows
 as a topology delta (with the `neverallow` rules), stages the package, and journals the
@@ -615,30 +668,34 @@ decision on the native volume the topology mounts for it (`/pkg`, a `[volume.NAM
 the two together durable or not at all. The kernel applies packages from that volume only,
 so without it an install is refused rather than staged on the boot volume (`stage.rs`). The verdict is not a trust anchor:
 a consumer verifies the package again. It holds no authority over the boot record; `ota switch` and the
-kernel own the switch. `PKG.ELF` is its client (`pkg admit FILE`, `pkg install FILE`,
-`pkg fetch`, `pkg update FILE`, `pkg fetch-update`, `pkg list`, `pkg remove ID`, `pkg remove FILE.PKG`,
-`pkg outdated`, `pkg upgrade [NAME | --all]`): it reads the file into a memory object, hands the installer
-that capability and the length, and prints the answer; `pkg fetch`, `pkg fetch-update`,
-`pkg outdated` and `pkg upgrade` hand it nothing, the installer dials the source itself.
+kernel own the switch. `AZPKG.ELF` is its client (`azpkg admit FILE`, `azpkg install FILE`,
+`azpkg fetch`, `azpkg update FILE`, `azpkg fetch-update`, `azpkg list`, `azpkg remove ID`, `azpkg remove FILE.AZP`,
+`azpkg outdated`, `azpkg upgrade [NAME | --all]`): it reads the file into a memory object, hands the installer
+that capability and the length, and prints the answer; `azpkg fetch`, `azpkg fetch-update`,
+`azpkg outdated` and `azpkg upgrade` hand it nothing, the installer dials the source itself.
+`azpkg list` prints each staged package's name and version as its signed metadata says
+(`Packages::listed`: the installer verifies the head first, never reads the file name) and its id;
+a head no signer of the topology signed is listed as one that does not verify, with no name.
 
-### Updates and advisories: `pkg outdated`, `pkg upgrade`
+### Updates and advisories: `azpkg outdated`, `azpkg upgrade`
 
-Not available on a device in this release (they need the package volume, above). This section
-describes the protocol and what the commands print when the volume is there.
-
-The source (`SOURCE.CFG`, HTTPS or, in a development build, TFTP) names one file, the
-package `pkg fetch` gets. The repository is the directory that file is in: the installer
+The source is described by the rows of `SOURCE.CFG`: `/pkg/SOURCE.CFG` where the package volume is
+mounted, and `/fat/PKG/SOURCE.CFG`, for `azpkg fetch-update`, where it is not. The first is put there
+when the disk is made (`make build PKG_SOURCE=FILE`): on the running system only the installer may
+write that volume, and it does not change the file. The source (HTTPS or, in a development build,
+TFTP) names one file, the
+package `azpkg fetch` gets. The repository is the directory that file is in: the installer
 asks the same server for `INDEX.AZX` beside it (the index) and, on an upgrade, for the file
 the index names beside it. No transport was added; `HttpsRemote` and `TftpRemote` gained
 `get_sibling`.
 
 ```
-$ pkg outdated
+$ azpkg outdated
 PACKAGE                           INSTALLED  AVAILABLE  STATE
 acme-vision                       1.0.0      1.3.0      behind; below security floor 1.2.0
 zeta                              2.0.0      2.0.0      up to date
 1 behind, 1 below their security floor
-$ pkg upgrade acme-vision          # or: pkg upgrade --all
+$ azpkg upgrade acme-vision          # or: azpkg upgrade --all
 upgraded acme-vision 1.0.0 -> 1.3.0 (package 3f9c...)
 ```
 
@@ -672,7 +729,7 @@ entries. A malformed body is refused even when signed.
   `.AZX`, `azos_pkg::index::slot_name`). A signer's serial never goes backwards and its body
   never changes at the same serial (`index older than the stored one`, `index differs from
   the stored one at the same serial`); another signer's index goes to its own slot, so it can
-  neither replace this one's floors nor use up its serial. `pkg outdated` judges the packages
+  neither replace this one's floors nor use up its serial. `azpkg outdated` judges the packages
   of the signer that signed the index the source served; packages of other signers show as
   `index is signed by another signer`.
 * **Whose say it has.** An index speaks only about packages installed under its own signer;
@@ -691,8 +748,8 @@ entries. A malformed body is refused even when signed.
   and drops the pair. When the trial rolls back it drops the new version (a refusal on record)
   and applies the old one again from its staged file, whose programs the snapshot restored. A
   new version that has to wait for another trial leaves the old one running. While an upgrade
-  is on trial, `pkg upgrade` of that package is refused (`the previous upgrade is not confirmed
-  yet`), and so is removing the old version (`pkg remove`) while the pair stands. A refusal is
+  is on trial, `azpkg upgrade` of that package is refused (`the previous upgrade is not confirmed
+  yet`), and so is removing the old version (`azpkg remove`) while the pair stands. A refusal is
   journalled and leaves the staged package alone. If the new version cannot be applied at all
   (a refusal at admission or verification, the snapshot, the volume) the old version is applied
   in that same boot, and a new version refused because of the package itself, not the
@@ -701,7 +758,7 @@ entries. A malformed body is refused even when signed.
   the old version's needs no snapshot and so no trial: it is applied and confirmed at once. If the kernel's own check refuses the merged topology (the packages did not fit this device), the boot runs the signed topology with no package at all, the old version included, and the next boot applies the old one: the same one boot without packages every refused package set costs.
 
 **Security floors.** `sec_floor` is the lowest version of the package still considered
-secure; an index whose floor is above its own offered version is refused. `pkg outdated`
+secure; an index whose floor is above its own offered version is refused. `azpkg outdated`
 always marks a package below its floor. With Kconfig `PKG_SEC_FLOOR_ENFORCE` (default `y` in
 release and certifiable builds, `n` in development builds; the option is the cargo feature
 `pkg-sec-floor`, so a build with it off does not contain the check) the kernel's boot-time
@@ -710,7 +767,7 @@ programs of a package below its signer's floor; the exec check (`azos_syscall::e
 the one `SYS_SPAWN_EX` and `execve` share, also for an `execve` into the caller's own image)
 then refuses to start them, whatever launch grant (`pkg.<hex>` or the image's) the caller
 holds, with a `Rule::ExecGrant` record whose basis is `BelowSecFloor` (8) and a log line that
-names the floor. The package is still applied, so `pkg upgrade` can replace it and the next
+names the floor. The package is still applied, so `azpkg upgrade` can replace it and the next
 boot starts the fixed version.
 
 **What the device remembers (`PKG_INDEX_MARK_SECTORS`).** The apply records, per signer, the
@@ -771,7 +828,7 @@ can no longer serve.
 Floors are read at the boot-time apply: a `pkg refresh` that raises a floor does not stop a
 program that is already running, it takes effect at the next boot. A floor can therefore make
 a package the device runs unlaunchable at the next boot, on a signed statement from the
-repository; that is the policy, and `pkg outdated` shows a floor above what is installed
+repository; that is the policy, and `azpkg outdated` shows a floor above what is installed
 before it takes effect. The launch check is keyed by the digest of the program, so two
 packages that carry identical bytes share one entry.
 
@@ -790,12 +847,11 @@ receipt past the budget of the row that bounds it, so no fixed buffer grows with
 **Development source: TFTP.** With Kconfig `PKG_FETCH_TFTP` (it depends on
 `BUILD_TYPE_DEV`; `pkgd` does not compile with it set in any other build) the same
 `SOURCE.CFG` may instead hold two rows, `tftp=ADDR[:PORT]` (IPv4, port 69 by default)
-and `file=NAME`, and `pkg fetch` reads the file from that TFTP server with the
+and `file=NAME`, and `azpkg fetch` reads the file from that TFTP server with the
 `azos_tftp` client (`crates/net/tftp`) over a UDP socket of its own: on the development
 host, `python3 tools/dev/tftp_serve.py --dir DIR --port 6969`, or QEMU's
 `-netdev user,tftp=DIR` (the server is 10.0.2.2). A package built and signed on the host
-reaches the installer without a disk cycle or a TLS server; in this release the installer then refuses to
-install it, for want of the package volume. TFTP authenticates nothing and
+reaches the device without a disk cycle or a TLS server. TFTP authenticates nothing and
 the installer asks it for nothing: it only delivers bytes, and a package is admitted
 because its own signature verifies against the device's signers, so a fetched package
 has no more authority than one on the disk and a forged one is refused and journalled
@@ -964,7 +1020,7 @@ the **one** playback stream it holds on the device and returns each period on `d
   16-bit samples, or `open` answers `UNSUPPORTED`; nothing is resampled. A client period
   is cut to the device period (1024 frames), whatever length the client chose.
 * **The mix.** A saturating 32-bit sum, each live stream at the gain `2 / (n + 1)` for `n`
-  live streams (1.0 alone). A stream that runs dry underruns alone: silence from it for
+  live streams (1.0 alone). When another stream starts or ends the gain moves over one period, without a step. A stream that runs dry underruns alone: silence from it for
   the rest of the pass, `PERIOD_XRUN` on the next period it gets back, the device and the
   other streams untouched.
 * **The device stream** is opened when a stream first runs, kept two periods ahead, and
@@ -1223,7 +1279,7 @@ verdict coming back lifts nothing). A person's e-stop still cuts under every pro
 detected (extreme tilt, then an obstacle too close, then a warning distance), whether or not
 the companion link is up. The topology holds a row for each (with `GPIODRV.ELF`, the GPIO driver
 of `userspace/drivers/gpio_drv`). The rows carry no capabilities of their own beyond
-`ROOT_RO` on `COMPCLI.ELF` and, on `GPIODRV.ELF`, `READ` on `endpoint.pm-gpio` (it serves
+`ROOT_RO` on `COMPCLI.ELF` and, on `GPIODRV.ELF`, `READ` on `endpoint.pm-io-gpio` (it serves
 `DevicePower` for `power`): the `autorun` key of `CONFIG.INI` picks one of the three to
 run, and the grant a running one gets comes from the generic `autorun` row
 (`find_task(b"autorun")`). One autorun program runs at a time, so REFLEX and the engine are

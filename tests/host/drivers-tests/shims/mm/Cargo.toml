@@ -5,3 +5,10 @@ edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Host stand-in for azos_mm, reduced to the page allocator virtio's queue setup calls. Excluded from workspace."
+
+[dependencies]
+azos_arch_api = { path = "../../../../../arch/api" }
+azos_dma = { path = "../../../../../crates/drivers/dma" }
+
+[features]
+dma-pages-4k-unit-canary = []

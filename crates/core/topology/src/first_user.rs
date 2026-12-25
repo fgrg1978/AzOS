@@ -22,6 +22,8 @@
 use azos_crypto::ct::ct_eq;
 use azos_crypto::hkdf::hmac_sha256;
 
+use crate::accounts::{self, Accounts};
+use crate::paired::{self, Flush, Medium};
 use crate::types::{LOGIN_ID_MAX, LOGIN_NAME_MAX};
 
 /// First byte of the record in the device sector.
@@ -103,4 +105,51 @@ pub fn of_sector(sector: &[u8; 512]) -> [u8; LEN] {
 /// The device sector with the record, every other byte as it was.
 pub fn into_sector(sector: &mut [u8; 512], record: &[u8; LEN]) {
     sector[AT..AT + LEN].copy_from_slice(record);
+}
+
+/// What [`make`] came to.
+pub enum Made {
+    /// Both writes are durable: the accounts to use from now on.
+    Now(Accounts),
+    /// Both written, one the medium cannot confirm: nothing is keyed with the new secret before a boot reads it back.
+    NextBoot,
+    /// Nothing usable was written.
+    Not,
+    /// Another writer holds the records: nothing was read or written, and the person asks again.
+    Busy,
+}
+
+/// Write the accounts on `floor` with the first user `add` puts in, then the record `add` returns on `device`, holding `claim`
+/// (the claim of both pairs) throughout. The accounts are those on the medium, never a set held in memory: that one may
+/// already lack an entry whose erase a boot not yet confirmed ordered. A record that does not read whole writes nothing.
+/// When the record cannot be written, the record before it goes back on `device` and then the accounts before it on `floor`,
+/// so no entry is left that no record names; the accounts stay when the record could not be put back, since it may name
+/// the new user.
+pub fn make(floor: &impl Medium, device: &impl Medium, claim: &paired::Claim, add: impl FnOnce(&mut Accounts) -> Option<[u8; LEN]>) -> Made {
+    let Some(_writing) = claim.try_take() else { return Made::Busy };
+    let mut held = match paired::read(floor).map(|cur| Accounts::decode(&cur.sector)) {
+        Ok(accounts::Record::Whole(a)) => a,
+        Ok(accounts::Record::Absent) => Accounts::new(),
+        Ok(accounts::Record::Damaged) | Err(_) => return Made::Not,
+    };
+    let before_record = match paired::read(device) {
+        Ok(cur) if cur.sure() => of_sector(&cur.sector),
+        _ => return Made::Not,
+    };
+    let before = held.clone();
+    let Some(record) = add(&mut held) else { return Made::Not };
+    let first = paired::rewrite(floor, |s| held.encode(s));
+    if first == Flush::Failed {
+        return Made::Not;
+    }
+    match (first, paired::rewrite(device, |s| into_sector(s, &record))) {
+        (_, Flush::Failed) => {
+            if paired::rewrite_both(device, |s| into_sector(s, &before_record)) == Flush::Durable {
+                paired::rewrite_both(floor, |s| before.encode(s));
+            }
+            Made::Not
+        }
+        (Flush::Durable, Flush::Durable) => Made::Now(held),
+        _ => Made::NextBoot,
+    }
 }

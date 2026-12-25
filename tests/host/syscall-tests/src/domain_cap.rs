@@ -599,6 +599,79 @@ fn lent_handle_without_wait() {
     done(&[me], &[pd, bd]);
 }
 
+/// **What a Domain's memory is made of**: on its own handle in every build and on a child's with `READ`. The words nobody
+/// counts read "not told" and never 0, a short block is filled as far as it goes, and a block with no room is refused.
+/// Mutant `domain-memory-tells-zero`.
+#[test]
+fn memory_words_not_told() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    domain::set_limit(pd, 1 << 20);
+    let most = u64::from(domain::borrowed_limit(pd).1) * 4096;
+    assert!(most != 0, "a row with a limit has a ceiling");
+    assert!(domain::borrow(pd, 3) && domain::borrow(cd, 5));
+    let ask = |h: u64, len: usize| {
+        let mut block = [7u64; DOMAIN_MEMORY_BYTES / 8 + 1];
+        let mut out = SyscallOut::new();
+        let rc = sys_invoke(h, INVOKE_REGS | u64::from(DOMAIN_MEMORY), block.as_mut_ptr() as u64, len as u64, 0, 0, &mut out);
+        (rc, block)
+    };
+    let (rc, w) = ask(DOMAIN_SELF.to_wire(), usize::MAX);
+    assert_eq!((rc, w[DOMAIN_MEMORY_BYTES / 8]), (DOMAIN_MEMORY_BYTES as i64, 7), "nothing past the block");
+    assert_eq!(w[0], 1 << MEMORY_COMMITTED | 1 << MEMORY_RESIDENT | 1 << MEMORY_KERNEL | 1 << MEMORY_BORROWED);
+    let word = |i: usize| (w[1 + 2 * i], w[2 + 2 * i]);
+    assert_eq!(word(MEMORY_PINNED), (u64::MAX, u64::MAX));
+    assert_eq!(word(MEMORY_BORROWED), (3 * 4096, most));
+    assert_eq!(word(MEMORY_KERNEL).0, domain::kmem_used_limit(pd, domain::KmemClass::CapTable).0);
+    let (rc, w) = ask(DOMAIN_SELF.to_wire(), 8);
+    assert_eq!((rc, w[1]), (8, 7), "the mask alone");
+    let four = 8 + 16 * MEMORY_BORROWED;
+    let (rc, w) = ask(DOMAIN_SELF.to_wire(), four);
+    assert_eq!((rc, w[1 + 2 * MEMORY_KERNEL], w[four / 8]), (four as i64, word(MEMORY_KERNEL).0, 7), "a program that names four words");
+    assert_eq!(ask(DOMAIN_SELF.to_wire(), 7).0, errno(Status::Invalid));
+    if azos_limits::DOMAIN_CAP {
+        let h = crate::domain_cap::mint(me, child_in(cd), CapPerms::READ).unwrap().user_word(me);
+        assert_eq!(ask(h, DOMAIN_MEMORY_BYTES).1[1 + 2 * MEMORY_BORROWED], 5 * 4096, "the child's");
+    }
+    domain::borrow_end(pd, 3);
+    domain::borrow_end(cd, 5);
+    done(&[me], &[pd, cd]);
+}
+
+/// **A page nobody touched is promised, not resident.** Mutant `resident-counts-untouched`.
+#[test]
+fn memory_tells_untouched_pages() {
+    let _g = serial();
+    let pd = domain::create().unwrap();
+    let me = task_in(SLOT_PARENT, pd);
+    domain::set_limit(pd, 100);
+    assert!(domain::charge(pd, 10).is_some());
+    // Another task of the Domain owns the space: this one's block stays a host address.
+    let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
+    azos_sched::shim_forget_space(pt);
+    azos_sched::set_current_user_pt(pt);
+    azos_sched::set_current_user_pt(0);
+    let space = azos_sched::shim_space(pt);
+    azos_sched::shim_set_other_task(child_in(pd), pt, 0);
+    let (base, page) = (0x40_0000, azos_arch::mmu::PAGE_SIZE);
+    azos_mm::pager::reserve(space, base, base + 4 * page, true).unwrap();
+    let ask = || {
+        let mut block = [0u64; DOMAIN_MEMORY_BYTES / 8];
+        let mut out = SyscallOut::new();
+        let rc = sys_invoke(DOMAIN_SELF.to_wire(), INVOKE_REGS | u64::from(DOMAIN_MEMORY), block.as_mut_ptr() as u64, DOMAIN_MEMORY_BYTES as u64, 0, 0, &mut out);
+        assert_eq!(rc, DOMAIN_MEMORY_BYTES as i64);
+        let word = |i: usize| (block[1 + 2 * i], block[2 + 2 * i]);
+        (word(MEMORY_COMMITTED), word(MEMORY_RESIDENT))
+    };
+    assert_eq!(ask(), ((10 * 4096, 100 * 4096), (6 * 4096, 0)));
+    assert!(azos_mm::vmm::handle_demand_fault(space, base).is_ok());
+    let left = 4 - azos_mm::pager::space_pages(space).1 as u64;
+    assert_eq!(ask(), ((10 * 4096, 100 * 4096), ((10 - left) * 4096, 0)), "a touch charges nothing");
+    azos_sched::shim_forget_space(pt);
+    done(&[me], &[pd]);
+}
+
 /// `DOMAIN_LABEL` on the word `h`: the return and the label.
 fn label_on(h: u64) -> (i64, u64) {
     let mut out = SyscallOut::new();
@@ -618,8 +691,8 @@ fn label_outlives_the_child() {
     let h = crate::domain_cap::mint(me, child_in(cd), CapPerms::READ).unwrap().user_word(me);
     let (rc, label) = label_on(h);
     assert_eq!(rc, 0);
-    assert_eq!(label_on(DOMAIN_SELF.to_wire()), (0, domain::label(pd)));
-    assert_ne!(label, domain::label(pd));
+    assert_eq!(label_on(DOMAIN_SELF.to_wire()), (0, domain::launch_id(pd)));
+    assert_ne!(label, domain::launch_id(pd));
 
     assert!(domain::leave(cd));
     assert_eq!(label_on(h), (0, label), "ended");
@@ -627,8 +700,8 @@ fn label_outlives_the_child() {
     assert_eq!(domain::index(next), domain::index(cd));
     assert_eq!(label_on(h), (0, label), "its slot is another's");
     let child = task_in(SLOT_OTHER, next);
-    assert_eq!(label_on(DOMAIN_SELF.to_wire()), (0, domain::label(next)));
-    assert_ne!(domain::label(next), label);
+    assert_eq!(label_on(DOMAIN_SELF.to_wire()), (0, domain::launch_id(next)));
+    assert_ne!(domain::launch_id(next), label);
     azos_sched::set_current_task_tid(me);
 
     let write_only: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::WRITE, cd).unwrap();
@@ -715,7 +788,7 @@ impl crate::lent_wait::Env for LentWait {
     }
     fn stop(&mut self, held: HandleWord) -> isize {
         let reason = u64::from(azos_abi::ushell::StopReason::TEST.word());
-        crate::domain_cap::sys_stop(held as u64, azos_abi::ushell::KILL_FORCE, reason, 0, 0) as isize
+        crate::domain_cap::sys_stop([held as u64, azos_abi::ushell::KILL_FORCE, reason, 0, 0], &mut crate::dispatch::SyscallOut::new()) as isize
     }
     fn close(&mut self, held: HandleWord) {
         assert_eq!(crate::handlers::sys_close_typed(held as u64), 0);

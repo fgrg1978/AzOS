@@ -32,11 +32,15 @@ $(SYSIMG_MODE): FORCE
 # (mk/images.mk) carry fixed sets for their rows and are not built from this.
 # BEHAVIOR.MBL and POLICY.* are the ML service's model files; they are copied
 # whatever the selection, as the kernel's behavior task looks for them.
+# SYS_KIB is the FAT32 volume's size; the TAIL_SECTORS (mk/vars.mk) after it are the reserved tail.
+SYS_KIB := 32768
 define system_volume_recipe
+	$(if $(system_on_qemu),,$(call require_board_priv,DISK))
+	$(if $(system_on_qemu),,+@$(MAKE) --no-print-directory $(BOARD_DIR)/behavior.mbl $(BOARD_DIR)/policy.sig)
 	@mkdir -p $(OUT_BUILD)
-	dd if=/dev/zero of=$@ bs=1M count=32
-	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
-	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
+	dd if=/dev/zero of=$@ bs=1024 count=$(SYS_KIB)
+	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=$$((2 * $(SYS_KIB))) conv=notrunc
+	mkfs.fat -F 32 -n "ROBTOS" $@ $(SYS_KIB)
 	$(volume_notices)
 	@$(PYTHON) tools/lint/spdx_headers.py --image-notices $@.notice.txt $@.crates.txt \
 	    $(foreach e,$(SYS_ELFS),$(firstword $(subst =, ,$(e))))
@@ -51,12 +55,14 @@ define system_volume_recipe
 	$(if $(filter LOGD,$(USER_ON)),mmd -i $@ ::LOG)
 	$(foreach e,$(SYS_ELFS),mcopy -i $@ $(lastword $(subst =, ,$(e))) ::$(firstword $(subst =, ,$(e)));)
 	$(if $(SYS_SYSIMG),mcopy -i $@ $(SYS_SYSIMG) ::SYSIMG.ELF)
-	mcopy -i $@ $(OUT_BUILD)/behavior.mbl ::BEHAVIOR.MBL
+	$(if $(SYS_SYSIMG),if [ -f $(call std_image,$(SYS_SYSIMG)) ]; then mcopy -i $@ $(call std_image,$(SYS_SYSIMG)) ::STDIMG.ELF; fi)
+	mcopy -i $@ $(system_models)/behavior.mbl ::BEHAVIOR.MBL
 	mcopy -i $@ $(OUT_BUILD)/policy.gguf ::POLICY.GGF
-	mcopy -i $@ $(OUT_BUILD)/policy.sig ::POLICY.SIG
-	$(call provision_and_sign_config,$@.tmp_config.ini,$@.tmp_config.sig)
+	mcopy -i $@ $(system_models)/policy.sig ::POLICY.SIG
+	$(call provision_and_sign_config,$@.tmp_config.ini,$@.tmp_config.sig,$(if $(system_on_qemu),,$(BOARD_SIGN_PRIV)),$(SYSTEM_KCONFIG_$(SYS_ISA)))
 	mcopy -i $@ $@.tmp_config.ini ::CONFIG.INI
 	mcopy -i $@ $@.tmp_config.sig ::CONFIG.SIG
+	$(if $(call topo_required,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(call topo_bind,$(SYS_ISA),$(SYSTEM_KCONFIG_$(SYS_ISA)),$(SYSTEM_SELECT_$(SYS_ISA)),$(OUT_BUILD)/topo/sys-$(SYS_ISA),$@,$(if $(system_on_qemu),$(TOPO_PRIV),$(BOARD_SIGN_PRIV))))
 	mcopy -i $@ $@.tmp_bootmeta ::BOOTMETA
 	@rm -f $@.tmp_hello.txt $@.tmp_config.ini $@.tmp_config.sig $@.tmp_bootmeta
 	@echo "[DISK] $(SYS_ISA) FAT32 image: $@ ($(words $(SYS_ELFS)) ring-3 images from $(KCONFIG_CONFIG))"
@@ -69,23 +75,46 @@ SYSTEM_VOLUME_BASE_x86_64  = $(OUT_BUILD)/disk-x86_64-system.img
 SYSTEM_DATA = $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
               $(TEST_PRIV_KEY) $(CONFIG_SIG_TOOLS) $(USER_ON_STAMP) $(VOLUME_NOTICES)
 
+# A configuration that halts without the signed topology (Kconfig TOPOLOGY_SOURCE_SIGNED_REQUIRED: a board, or QEMU from
+# Separation up) gets its system volume with the set its kernel builds in, bound to the volume's device. The kernel
+# selection is the one `make build` uses for that ISA.
+# The TEST key signs for an emulated board alone (tools/sign/gen_config_sig.py refuses it for another): on QEMU the set is
+# signed with TOPO_PRIV; the set, CONFIG.INI and the model files of any other machine with TOPOLOGY_PRIVKEY_PATH, the
+# private half of TOPOLOGY_PUBKEY_PATH, and without that key the volume is not made.
+SYSTEM_SELECT_riscv64 = $(RISCV64_SELECT)
+SYSTEM_SELECT_aarch64 = $(AARCH64_SELECT)
+SYSTEM_SELECT_x86_64  = $(X86_64_SELECT)
+topo_required = $(shell grep -qsx 'CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y' '$(1)' && echo y)
+system_on_qemu = $(shell grep -qsx 'CONFIG_BOARD_QEMU=y' '$(SYSTEM_KCONFIG_$(SYS_ISA))' && echo y)
+system_models = $(if $(system_on_qemu),$(OUT_BUILD),$(BOARD_DIR))
+system_topo_deps = $(SYSTEM_KCONFIG_$(1)) $(BOARD_PRIV_STAMP) $(if $(call topo_required,$(SYSTEM_KCONFIG_$(1))),$(call topo_image_hashes,$(1)) $(TOPO_EMIT_DEPS) $(TOPO_PRIV))
+
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ISA := riscv64
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_INI := $(DISK_INI_riscv64)
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ELFS = $(IMAGE_ELFS_ON)
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF))
-$(SYSTEM_VOLUME_BASE_riscv64): $(IMAGE_ELF_PATHS_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
+$(SYSTEM_VOLUME_BASE_riscv64): $(IMAGE_ELF_PATHS_ON) $(SYSTEM_DATA) $(call system_topo_deps,riscv64) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
 	$(system_volume_recipe)
 
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_ISA := aarch64
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_INI := $(DISK_INI_aarch64)
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_ELFS = $(IMAGE_ELFS_AARCH64_ON)
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
-$(SYSTEM_VOLUME_BASE_aarch64): $(IMAGE_ELF_PATHS_AARCH64_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
+$(SYSTEM_VOLUME_BASE_aarch64): $(IMAGE_ELF_PATHS_AARCH64_ON) $(SYSTEM_DATA) $(call system_topo_deps,aarch64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
 	$(system_volume_recipe)
 
+# With X86_BOOT_EFI the volume is the EFI system partition too, and carries the kernel twice (BOOTX64.EFI and slot A).
+X86_SYS_KIB = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),65536,32768)
+X86_SYS_KIB_STAMP := $(OUT_BUILD)/disk-x86_64-system.kib
+$(X86_SYS_KIB_STAMP): FORCE
+	@mkdir -p $(OUT_BUILD)
+	@printf '%s\n' '$(X86_SYS_KIB)' > $@.tmp; cmp -s $@.tmp $@ || mv -f $@.tmp $@
+
+$(SYSTEM_VOLUME_BASE_x86_64): $(X86_SYS_KIB_STAMP)
+$(SYSTEM_VOLUME_BASE_x86_64): SYS_KIB = $(X86_SYS_KIB)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_ISA := x86_64
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_INI := $(DISK_INI_x86_64)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_ELFS = $(IMAGE_ELFS_X86_64_ON)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
-$(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
+$(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA) $(call system_topo_deps,x86_64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	$(system_volume_recipe)

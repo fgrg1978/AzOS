@@ -39,6 +39,19 @@ mod child_notes;
 #[cfg(test)]
 mod child_notes_tests;
 
+// What the ring-3 probes take for a pass.
+#[cfg(test)]
+#[path = "../../../../userspace/tests/abitest/src/verdict.rs"]
+mod abitest_verdict;
+#[cfg(test)]
+#[path = "../../../../userspace/tests/abitest/src/sysret.rs"]
+mod abitest_sysret;
+#[cfg(test)]
+#[path = "../../../../userspace/tests/captest/src/verdict.rs"]
+mod captest_verdict;
+#[cfg(test)]
+mod verdict_tests;
+
 // The record sinks' file ring (`userspace/lib/logstore`, `logd`'s and the
 // reference auditor's): the wire both ends share, and the pure store policy,
 // as shipped; `logd`'s own policy of what it keeps.
@@ -597,6 +610,29 @@ mod vdso_flags {
     fn the_mirrored_constants_match_the_kernel_page() {
         assert_eq!(VDSO_MAGIC, 0x5644_534F, "\"VDSO\"");
         assert_eq!(VDSO_FLAG_RDTIME_NATIVE, 1);
+    }
+}
+
+/// The regions `inspect_map` hands out as the words the kernel stores.
+#[cfg(test)]
+mod inspect_keys {
+    use azos_abi::cap::*;
+
+    /// Mutant `inspect-key-any-region`.
+    #[test]
+    fn only_introspection_regions_are_words() {
+        for key in [
+            SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
+            SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE,
+        ] {
+            assert!(is_inspect_key(key), "{key:#x}");
+        }
+        for key in [
+            SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING, SHM_INPUT_FOCUS, SHM_FS_SHARE, SHM_USB_CLASS, SHM_KLOG_ACK,
+            SHM_KLOG_SEC, SHM_KLOG_TEL, 0, 1,
+        ] {
+            assert!(!is_inspect_key(key), "{key:#x}");
+        }
     }
 }
 
@@ -1524,42 +1560,46 @@ mod pipe_ends {
     }
 }
 
-/// The page word the kernel publishes at layout 1.2: a program runs only on a page of its floor or larger.
+/// The page size a program takes at start: the word the kernel publishes at layout 1.2, and nothing else.
+///
+/// **Canary.** `page-size-fixed-canary`: a program on a 16 or 64 KiB kernel takes 4 KiB.
 #[cfg(test)]
 mod page_word {
     use azos_abi::version::Version;
+    use azos_rt_core::page::{page_word_valid as valid, PageSize};
 
     const L12: u32 = 0x0002_0001;
 
-    fn valid(layout: u32, word: u32, floor: usize) -> bool {
-        super::libsys::page_word_valid(layout, word, floor)
+    #[test]
+    fn size_is_the_published_word() {
+        for w in [4096, 16384, 65536] {
+            assert_eq!(PageSize::new().get(|| (L12, w)), Some(w as usize), "{w}");
+        }
     }
 
     #[test]
-    fn every_granule_word_is_accepted() {
-        for w in [4096, 16384, 65536] {
-            assert!(valid(L12, w, 4096), "{w}");
-        }
-        assert!(valid(L12, 65536, 16384) && valid(L12, 16384, 16384));
+    fn size_is_read_once() {
+        let (size, reads) = (PageSize::new(), std::cell::Cell::new(0));
+        let read = |w| { reads.set(reads.get() + 1); (L12, w) };
+        assert_eq!(size.get(|| read(0)), None, "a bad word is not kept");
+        let first = size.get(|| read(16384));
+        assert_eq!(size.get(|| read(4096)), first);
+        assert_eq!(reads.get(), 2, "one read past the refused one");
     }
 
     #[test]
     fn non_page_word_is_refused() {
-        for w in [0, 1, 3000, 4095, 24576, 131072, u32::MAX] {
-            assert!(!valid(L12, w, 4096), "{w}");
+        for w in [0, 1, 2048, 3000, 4095, 24576, 131072, u32::MAX] {
+            assert!(!valid(L12, w), "{w}");
+            assert_eq!(PageSize::new().get(|| (L12, w)), None, "{w}");
         }
     }
 
     #[test]
-    fn word_below_floor_is_refused() {
-        assert!(!valid(L12, 4096, 16384) && !valid(L12, 16384, 65536));
-    }
-
-    #[test]
     fn kernel_without_word_is_refused() {
-        assert!(!valid(Version::new(1, 1).to_word(), 4096, 4096), "layout 1.1");
-        assert!(!valid(0, 4096, 4096), "no page");
-        assert!(!valid(Version::new(2, 2).to_word(), 4096, 4096), "another major");
-        assert!(valid(Version::new(1, 3).to_word(), 4096, 4096), "a newer minor");
+        assert!(!valid(Version::new(1, 1).to_word(), 4096), "layout 1.1");
+        assert!(!valid(0, 4096), "no page");
+        assert!(!valid(Version::new(2, 2).to_word(), 4096), "another major");
+        assert!(valid(Version::new(1, 3).to_word(), 4096), "a newer minor");
     }
 }

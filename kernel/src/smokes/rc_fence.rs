@@ -186,6 +186,8 @@ pub(crate) fn rc_stick_smoke_task(_arg: usize) {
         (azos_limits::RC_DRIVE_CHANNEL, 2000),
         (azos_limits::RC_STEER_CHANNEL, 1500),
     ], false);
+    // The wheels start held until both sticks have been neutral once.
+    let _ = feed_for(&frame(&[(azos_limits::RC_MODE_CHANNEL, 2000), (azos_limits::RC_KILL_CHANNEL, 1000)], false), 300);
     let end = now() + 3 * TIMER_FREQ;
     let mut seen = false;
     let mut last = (0, 0);
@@ -216,8 +218,8 @@ fn fence_wait(ms: u64, mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// The drone leaves its fence in flight. The silent receiver leaves it level at a fixed throttle, the breach turns that
-/// into a landing, and nothing cuts the motors, a disarm asked for in the air included; disarmed out there, it does not arm again.
+/// The drone leaves its fence in flight. The silent receiver lands it, the breach is a cause of its own for that
+/// landing, and nothing cuts the motors, a disarm asked for in the air included; disarmed out there, it does not arm again.
 #[cfg(feature = "fence-refuse-smoke")]
 fn drone_fence_flight() -> Result<&'static str, &'static str> {
     use azos_actuation::estop;
@@ -226,7 +228,7 @@ fn drone_fence_flight() -> Result<&'static str, &'static str> {
     use azos_behavior::logger::SAFETY_LANDING;
     use azos_behavior::safety::ESTOP_ACTION_GEOFENCE;
     use azos_syscall::authority_host::StopTaken;
-    use azos_flight::{flight_mode, is_airborne, is_armed, set_flight_mode, FlightMode};
+    use azos_flight::{flight_mode, is_airborne, is_armed, FlightMode};
     use azos_robot_drivers::esc::{esc_disarm, esc_is_armed};
     let sticks = |throttle_us: u16| frame(&[
         (azos_limits::RC_MODE_CHANNEL, 1000),
@@ -243,21 +245,16 @@ fn drone_fence_flight() -> Result<&'static str, &'static str> {
         return Err("the flight ended, was landing, or never began, inside the fence");
     }
 
-    // A late attitude on a loaded host asks for a landing of its own, which outranks the lost link.
-    let adrift = fence_wait(4_000, || {
-        if flight_mode() == FlightMode::Land { set_flight_mode(FlightMode::Stabilize); }
-        flight_mode() == FlightMode::RTL
-    });
-    if !adrift { return Err("the receiver went silent and the drone flew its last sticks"); }
+    if !fence_wait(4_000, || flight_mode() == FlightMode::Land) { return Err("the receiver went silent and the drone flew its last sticks"); }
 
     let mut accepted = false;
     for &b in super::OUTSIDE_GGA { accepted |= azos_gps::gps_feed_byte(b); }
     if !accepted { return Err("the GPS driver rejected the outside fix"); }
-    if !fence_wait(20_000, || estop::landing() || estop::estop_is_active()) {
+    if !fence_wait(20_000, || estop::Held::Geofence.asserted() || estop::estop_is_active()) {
         return Err("the drone left its fence and nothing happened");
     }
 
-    if !fence_wait(1_000, || flight_mode() == FlightMode::Land) { return Err("the flight loop did not take the landing"); }
+    if !fence_wait(1_000, || flight_mode() == FlightMode::Land) { return Err("the flight loop gave the landing up"); }
     sleep_ms(3_000);
     if estop::estop_is_active() || !is_armed() || !esc_is_armed() { return Err("the motors were cut in the air"); }
     if azos_safety_core::console::flight(FLIGHT_OP_DISARM) != StopTaken::Landing as i64 { return Err("a disarm in the air was not answered as a landing"); }
@@ -349,7 +346,7 @@ fn within(ms: u64, mut done: impl FnMut() -> bool) -> Option<u64> {
     Some((now() - t0) / per_ms)
 }
 
-/// One flight of a drone, three losses. The receiver goes silent: return to launch. The wheel loop stands still: a landing with the ESCs up.
+/// One flight of a drone, three losses. The receiver goes silent: a landing, which a fresh link with matching sticks ends. The wheel loop stands still: a landing with the ESCs up.
 /// No clock ends it. The receiver's kill switch does: ESCs cut, disarmed, latched, and re-armed on every tick of the stall, so no release takes while it lasts.
 /// Runtime canary `stall-bounds-unset`: the image's stall bounds are taken back, and no landing is asked for.
 #[cfg(feature = "loop-stall-smoke")]
@@ -361,9 +358,9 @@ pub(crate) fn loop_stall_smoke_task(_arg: usize) {
     let r = loop_stall_scene();
     azos_safety_core::rt_motor::STALLED.store(false, core::sync::atomic::Ordering::Release);
     match r {
-        Ok((rtl_ms, land_ms, down_ms)) => kprintln!(
-            "[RCSMOKE] PASS stall: silent receiver -> RTL after {} ms; stalled wheel loop -> landing after {} ms, \
-             no cut in 5 s; kill switch -> ESCs cut after {} ms and the latch re-armed each tick", rtl_ms, land_ms, down_ms),
+        Ok((lost_ms, land_ms, down_ms)) => kprintln!(
+            "[RCSMOKE] PASS stall: silent receiver -> landing after {} ms, controls back on a fresh link; stalled wheel loop -> landing after {} ms, \
+             no cut in 5 s; kill switch -> ESCs cut after {} ms and the latch re-armed each tick", lost_ms, land_ms, down_ms),
         Err(why) => kprintln!("[RCSMOKE] FAIL stall: {}", why),
     }
 }
@@ -394,16 +391,29 @@ fn loop_stall_scene() -> Result<(u64, u64, u64), &'static str> {
         return Err("the flight stopped before anything was lost");
     }
 
-    // A late attitude on a loaded host asks for a landing of its own, which outranks the return.
-    let rtl_ms = within(4_000, || {
-        if flight_mode() == FlightMode::Land { set_flight_mode(FlightMode::Stabilize); }
-        flight_mode() == FlightMode::RTL
-    }).ok_or("the receiver went silent and the vehicle did not return")?;
-    if rtl_ms < 900 { return Err("the vehicle returned before the link was a second old"); }
+    // A late attitude on a loaded host asks for a landing of its own: the few that come before the link is old are flown on.
+    let (silent, mut early) = (now(), 0u32);
+    let lost_ms = within(4_000, || {
+        if flight_mode() != FlightMode::Land { return false; }
+        if now() - silent >= 900 * (TIMER_FREQ / 1000).max(1) { return true; }
+        early += 1;
+        set_flight_mode(FlightMode::Stabilize);
+        false
+    }).ok_or("the receiver went silent and the vehicle did not land")?;
+    if early > 20 { return Err("the vehicle landed before the link was a second old"); }
+
+    let holds = sticks(1000 + azos_flight::LAND_THROTTLE);
+    let returned = (0..50).any(|_| {
+        let _ = feed_for(&holds, 100);
+        flight_mode() == FlightMode::Stabilize
+    });
+    if !returned { return Err("a fresh link with matching sticks did not give the controls back"); }
 
     azos_safety_core::rt_motor::STALLED.store(true, Ordering::Release);
-    let land_ms = within(5_000, || estop::landing() && flight_mode() == FlightMode::Land)
-        .ok_or("the wheel loop stood still and no landing was asked for")?;
+    let land_ms = within(5_000, || {
+        let _ = feed_for(&holds, FRAME_GAP_MS);
+        estop::landing() && flight_mode() == FlightMode::Land
+    }).ok_or("the wheel loop stood still and no landing was asked for")?;
     if !esc_is_armed() || estop::estop_is_active() {
         return Err("the stalled wheel loop cut the ESCs in the air");
     }
@@ -429,5 +439,5 @@ fn loop_stall_scene() -> Result<(u64, u64, u64), &'static str> {
             azos_behavior::logger::SAFETY_ESTOP, estop::ESTOP_ACTION_LOOP_STALL, Some(estop::STALL_GROUND))
     });
     if !recorded { return Err("no record of the stall on disk"); }
-    Ok((rtl_ms, land_ms, down_ms))
+    Ok((lost_ms, land_ms, down_ms))
 }

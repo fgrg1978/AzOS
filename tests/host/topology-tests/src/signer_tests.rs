@@ -146,3 +146,51 @@ fn the_emitter_round_trips_signers() {
     let (empty, _) = parse("format = 1\n");
     assert_eq!(first_difference(&a, &empty), Some("signer count"));
 }
+
+/// `[signer.acme]` with `classes = LIST`, in a file of `minor`.
+fn with_classes(minor: u16, list: &str) -> String {
+    signer("acme", &format!("classes = {list}\n")).replacen("format = 1\n", &format!("format = \"1.{minor}\"\n"), 1)
+}
+
+#[test]
+fn signer_classes_are_read_and_emitted() {
+    use azos_topology::parser::SIGNER_CLASSES_MINOR as NOW;
+    let best = MaybeStr::from_bytes(b"best_effort");
+    let session = MaybeStr::from_bytes(b"session");
+    let text = signer("acme", "");
+    let (none, _) = parse(&text);
+    let s = none.signers()[0];
+    assert!(none.classes_of(&s).is_empty() && none.signer_covers_class(&s, &best) && !none.signer_covers_class(&s, &session));
+
+    let text = with_classes(NOW, "[\"session\", \"idle\"]") + "warrants = [\"endpoint:a\"]\n";
+    let (a, r) = parse(&text);
+    assert_eq!(r, Ok(()));
+    let s = a.signers()[0];
+    assert_eq!((a.classes_of(&s).len(), a.warrants_of(&s).len()), (2, 1), "each list keeps its own entries");
+    assert!(a.signer_covers_class(&s, &session) && !a.signer_covers_class(&s, &best));
+    let mut out = String::new();
+    emit_caps(&a, &Binding::default(), &mut out).unwrap();
+    let (b, r) = parse(&out);
+    assert_eq!(r, Ok(()), "{out}");
+    assert_eq!(first_difference(&a, &b), None);
+    let shorter = with_classes(NOW, "[\"session\"]") + "warrants = [\"endpoint:a\"]\n";
+    assert_eq!(first_difference(&a, &parse(&shorter).0), Some("signer classes"));
+
+    assert_eq!(parse(&with_classes(NOW - 1, "[\"session\"]")).1, Err(ParseError::UnknownField), "an older file");
+    for bad in ["[]", "\"session\"", "[\"session\"", "[\"\"]"] {
+        assert!(parse(&with_classes(NOW, bad)).1.is_err(), "{bad}");
+    }
+}
+
+/// The class table is the topology's: a misspelt class is refused by admission, not found at the first install.
+#[test]
+fn unknown_signer_class_is_refused() {
+    let class = |name: &'static [u8]| azos_topology::ClassSpec { name: MaybeStr::from_bytes(name), ..azos_topology::ClassSpec::empty() };
+    for (list, want) in [("[\"session\"]", Ok(())), ("[\"sesion\"]", Err(AdmissionError::BadSigner))] {
+        let text = with_classes(azos_topology::parser::SIGNER_CLASSES_MINOR, list);
+        let (mut t, r) = parse(&text);
+        assert_eq!(r, Ok(()));
+        t.push_class(class(b"session")).unwrap();
+        assert_eq!(t.admission_check(), want, "{list}");
+    }
+}

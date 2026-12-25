@@ -50,8 +50,9 @@ minted-tree-never-freed-canary = []
 # Gate canary: a table wiped at a task's exit does not count its minted trees' handles out.
 minted-exit-kept-canary = []
 mint-share-ignored-canary = []
-# Gate canary: a covering mask's bit for a minted tree is trusted after the entry was freed and minted again.
-stale-mask-canary = []
+# Gate canaries: a rename leaves the handles on a folder at its old name; it goes to the file system with a call still beneath the folder.
+folder-stays-at-name-canary = []
+folder-change-unwaited-canary = []
 # Gate canary: a minted directory handle is a warrant root (sheds its parent's caveats and revocation).
 subtree-root-warrant-canary = []
 # Host canary (tests/host/ipc-tests): a device capability may arrive in a table that holds an msi slot.
@@ -128,8 +129,7 @@ quota-idempotent-charged-canary = []
 # A move of a slot with copies lifts them a level (as a delete does) again.
 move-lifts-depth-canary = []
 # Translation granule (kernel features `page-16k` / `page-64k`). Selects the
-# matching aarch64 image-hash table (`$AZOS_OUT/build/image_hashes_aarch64_16k.rs`, ...):
-# a user image linked for one granule does not load under another.
+# matching aarch64 image-hash table (`$AZOS_OUT/build/image_hashes_aarch64_16k.rs`, ...).
 page-16k = []
 page-64k = []
 # Board images: `seccomp.rs` reads the board volume's image table,

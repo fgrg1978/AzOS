@@ -36,7 +36,7 @@ pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
     if cfg!(feature = "spawn-launch-unchecked-canary") {
         return Ok(u32::MAX);
     }
-    let r = match crate::caps::open_handle(tid, raw).ok() {
+    let r = match crate::caps::peek_handle(tid, raw) {
         Some(h) => {
             let cap: Cap<targets::Launch> = Cap::from_raw(h);
             azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, CapPerms::EXEC, class_op(ty::LAUNCH, CLASS_CTL)))
@@ -52,7 +52,7 @@ pub fn launch_grant(tid: u32, raw: u64) -> Result<u32, i64> {
 
 /// May the child the launch grant `raw` names starts have its Domain lent (`DUP`)? Asks no use of the grant: [`launch_grant`] does.
 pub fn launch_lends(tid: u32, raw: u64) -> bool {
-    let Ok(h) = crate::caps::open_handle(tid, raw) else { return false };
+    let Some(h) = crate::caps::peek_handle(tid, raw) else { return false };
     azos_caps::cap_store::read_table(tid, |t| t.peek_raw(h)).flatten()
         .is_some_and(|(kind, perms, _)| kind == ty::LAUNCH && perms.contains(CapPerms::DUP))
 }
@@ -191,7 +191,7 @@ impl Refused {
     /// What the caller prints after "REFUSED:".
     pub const fn why(&self) -> &'static str {
         match self.basis {
-            Basis::BelowSecFloor => "its package is below its security floor (pkg upgrade)",
+            Basis::BelowSecFloor => "its package is below its security floor (azpkg upgrade)",
             Basis::OtherPrincipal => "its row acts as another principal, which only a spawn starts",
             Basis::RowRefused => "its row does not take this process",
             _ => "no launch grant",
@@ -323,7 +323,7 @@ pub fn decide(tid: u32, site: Site, grant: Option<u32>, image: &str, digest: &[u
 
 /// The login grant a `SPAWN_F_USER` spawn spends (the session's root), or the
 /// refusal and its record; no image is read yet, so the digest prefix is 0.
-pub fn take_session_root(tid: u32) -> Result<u32, Refused> {
+pub fn take_session_root(tid: u32) -> Result<u64, Refused> {
     crate::keys::take_login_grant(tid)
         .ok_or_else(|| Refused { receipt: record(tid, Site::SpawnEx, Basis::NoGrant, &[0; 32]), basis: Basis::NoGrant })
 }

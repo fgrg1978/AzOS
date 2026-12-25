@@ -1,22 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Charge starts at the load-corrected voltage, then drops by what the INA219 has counted out.
-//! The current sample has no sign. Voltage may raise the estimate only after `REST_SAMPLES` readings under `REST_MA`.
+//! Charge starts at the load-corrected voltage, then moves by what the power monitor counts: down under load, up while the pack charges.
+//! Voltage moves the estimate only after `REST_SAMPLES` readings under `REST_MA`, either way.
+
+use azos_devif::powermon::Record;
 
 /// Series cells in the 2S3P pack. Pack voltage is split by this to reach the per-cell curve.
 pub const CELLS: u32 = 2;
-/// Nominal pack capacity, mAh. Same number as `azos_ina219::chip::BATTERY_NOMINAL_MAH`.
-pub const NOMINAL_MAH: u32 = 3_600;
+/// Nominal pack capacity, mAh.
+pub const NOMINAL_MAH: i64 = 3_600;
 /// Pack resistance, milliohms. Estimated.
-pub const R_INT_MOHM: u32 = 100;
+pub const R_INT_MOHM: i64 = 100;
 /// Below this many milliamps, a sample counts as rest.
 pub const REST_MA: u32 = 50;
 /// Rest samples in a row before voltage is allowed to move the estimate.
 pub const REST_SAMPLES: u32 = 5;
 /// Each rested sample closes 1/`REST_PULL` of the gap to the voltage reading.
 pub const REST_PULL: i32 = 8;
-/// Length of the monitor's `SENSOR_TYPE_POWER` record, in bytes.
-pub const RECORD_BYTES: usize = 12;
+
+/// The oldest a reading may be. The monitor samples ten times a second, so one this old comes from a monitor that stopped.
+pub const MAX_AGE_NS: u64 = 1_000_000_000;
 
 /// Generic Li-ion open-circuit curve. Cell millivolts map to charge in tenths of a percent.
 const OCV: [(u32, i32); 11] = [
@@ -32,30 +35,6 @@ const OCV: [(u32, i32); 11] = [
     (4_150, 970),
     (4_200, 1_000),
 ];
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sample {
-    /// Pack voltage, millivolts.
-    pub voltage_mv: u32,
-    /// Current magnitude, milliamps. The wire format has no charge or discharge sign.
-    pub current_ma: u32,
-    /// Charge drawn since the monitor started, mAh. It grows until the counter rolls back.
-    pub mah_used: u32,
-}
-
-impl Sample {
-    /// Little-endian `SENSOR_TYPE_POWER` body: voltage mV (`u16`), current mA (`u16`), cumulative draw mAh (`u32`).
-    pub fn parse(rec: &[u8]) -> Option<Sample> {
-        if rec.len() < 8 {
-            return None;
-        }
-        Some(Sample {
-            voltage_mv: u16::from_le_bytes([rec[0], rec[1]]) as u32,
-            current_ma: u16::from_le_bytes([rec[2], rec[3]]) as u32,
-            mah_used: u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
-        })
-    }
-}
 
 /// Resting cell voltage, turned into charge in tenths of a percent.
 pub const fn ocv_tenths(cell_mv: u32) -> i32 {
@@ -74,52 +53,76 @@ pub const fn ocv_tenths(cell_mv: u32) -> i32 {
     1_000
 }
 
-/// Tenths of a percent from pack voltage, after adding the resistive drop back in.
-pub const fn pack_tenths(voltage_mv: u32, current_ma: u32) -> i32 {
-    let drop_mv = current_ma * R_INT_MOHM / 1_000;
-    ocv_tenths((voltage_mv + drop_mv) / CELLS)
+/// Tenths of a percent from pack voltage, after taking the resistive drop back out: a load pulls the voltage down, a charger
+/// pushes it up.
+pub fn pack_tenths(voltage_mv: u32, current_ma: i32) -> i32 {
+    let rest_mv = voltage_mv as i64 + current_ma as i64 * R_INT_MOHM / 1_000;
+    ocv_tenths(u32::try_from(rest_mv.max(0)).unwrap_or(u32::MAX) / CELLS)
+}
+
+/// The charge the monitor's count is measured from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Anchor {
+    tenths: i32,
+    charge_mah: i32,
+    epoch: u32,
+    /// Charge flowed that the count missed: the estimate is too high until the voltage at rest replaces it.
+    undercounted: bool,
+}
+
+impl Anchor {
+    /// Charge now, tenths of a percent, not held to the pack's range. The whole count since the anchor is divided once:
+    /// a tenth is more than one mAh, so dividing each step would lose every small one.
+    fn tenths_at(&self, charge_mah: i32) -> i32 {
+        let drawn = charge_mah as i64 - self.charge_mah as i64;
+        (self.tenths as i64 - drawn * 1_000 / NOMINAL_MAH).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Estimator {
-    /// Tenths of a percent. `None` until the first sample lands.
-    soc: Option<i32>,
-    last_mah: u32,
+    /// `None` until the first sample lands.
+    anchor: Option<Anchor>,
     rest: u32,
 }
 
 impl Estimator {
     pub const fn new() -> Self {
-        Estimator { soc: None, last_mah: 0, rest: 0 }
+        Estimator { anchor: None, rest: 0 }
     }
 
-    /// Fold in one sample. Charge now, percent, held to 0..=100.
-    pub fn update(&mut self, s: Sample) -> u8 {
-        let anchor = pack_tenths(s.voltage_mv, s.current_ma);
-        let mut soc = match self.soc {
-            // No estimate yet, or the mAh counter went backwards: take the corrected voltage.
-            None => anchor,
-            Some(_) if s.mah_used < self.last_mah => {
+    /// Fold in one sample. Charge now, percent, held to 0..=100. A sample over the monitor's range counts what its count
+    /// says, the least that was drawn, and the next rest takes the voltage whole instead of a step towards it.
+    pub fn update(&mut self, s: Record) -> u8 {
+        let by_voltage = pack_tenths(s.voltage_mv, s.current_ma);
+        let mut a = match self.anchor {
+            Some(a) if a.epoch == s.epoch => a,
+            // No estimate yet, or the monitor began another count: take the corrected voltage.
+            _ => {
                 self.rest = 0;
-                anchor
-            }
-            Some(soc) => {
-                let drawn = (s.mah_used - self.last_mah) as i64 * 1_000 / NOMINAL_MAH as i64;
-                (soc as i64 - drawn).max(0) as i32
+                Anchor { tenths: by_voltage, charge_mah: s.charge_mah, epoch: s.epoch, undercounted: false }
             }
         };
-        self.last_mah = s.mah_used;
-        if s.current_ma < REST_MA {
+        a.undercounted |= s.overrange;
+        let mut soc = a.tenths_at(s.charge_mah);
+        if !s.overrange && s.current_ma.unsigned_abs() < REST_MA {
             self.rest = self.rest.saturating_add(1);
             if self.rest >= REST_SAMPLES {
-                soc += (anchor - soc) / REST_PULL;
+                let pull = (by_voltage - soc) / if a.undercounted { 1 } else { REST_PULL };
+                a.undercounted = false;
+                a.tenths += pull;
+                soc += pull;
             }
         } else {
             self.rest = 0;
         }
-        let soc = soc.clamp(0, 1_000);
-        self.soc = Some(soc);
-        pct(soc)
+        // Past either end the count goes on from the end, so an hour on a full charger does not hide the next discharge.
+        let held = soc.clamp(0, 1_000);
+        if held != soc {
+            a = Anchor { tenths: held, charge_mah: s.charge_mah, ..a };
+        }
+        self.anchor = Some(a);
+        pct(held)
     }
 }
 

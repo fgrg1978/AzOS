@@ -312,11 +312,29 @@ fn x86_64_secondary_gs_is_its_percpu_first() {
 
 #[test]
 fn aarch64_tick_returns_after_its_eoi() {
-    let t = between("kernel/src/entry/aarch64/irq.rs", "//", "if intid == INTID_EL1_VIRT_TIMER", "LPI_INTID_BASE {");
+    let t = between("kernel/src/entry/aarch64/irq.rs", "//", "if intid == azos_arch::irq::gic::virt_timer_ppi()", "LPI_INTID_BASE {");
     let n = t.len();
     assert_eq!(t[n - 3..], ["CHIP.complete(cpu as u32, intid);".to_string(), "return;".to_string(), "}".to_string()],
         "the timer arm falls through to the device ladder: {:?}", &t[n - 6..]);
     assert!(t.iter().any(|l| l.contains("vdso_hz >= 1000")), "uptime divides by vdso_hz / 1000 without the 1 kHz guard");
+}
+
+/// A bare `mrs` may be read ahead of earlier instructions, and `nomem` lets the compiler move it across memory accesses.
+#[test]
+fn aarch64_clock_reads_are_ordered() {
+    let clock = ["arch/aarch64/src/sysregs.rs", "crates/core/libsys/src/lib.rs", "crates/core/stdrt/src/time.rs"];
+    for f in clock {
+        let text = code(f, "//").join(" ").to_lowercase();
+        let mut reads = 0;
+        for block in text.split("asm!(").skip(1) {
+            let block = &block[..block.find(");").or(block.find(") }")).unwrap_or(block.len())];
+            let Some(read) = block.find("cntvct_el0") else { continue };
+            reads += 1;
+            assert!(block[..read].contains("\"isb\""), "{f}: the counter is read with no `isb` before it: {block}");
+            assert!(!block.contains("nomem"), "{f}: the compiler may move the counter read: {block}");
+        }
+        assert_eq!(reads, 1, "{f}: one clock read");
+    }
 }
 
 /// Otherwise it runs on the RWX boot alias, or with no upper half.
@@ -350,19 +368,14 @@ fn unresolved_el0_abort_not_paged() {
         .expect("class() sends an EL0 abort with any status to the page-fault path");
     let all = class.find("=> TrapClass::PageFault").expect("the page-fault arm");
     assert!(el0 < all, "the status test comes after the arm that takes every abort");
-    let kill = &rs[rs.find("fn kill_status_of").expect("kill_status_of")..];
-    let kill = &kill[..kill.find('}').unwrap()];
-    assert!(kill.contains("EC_DATA_ABORT_EL0") && kill.contains("El0Abort::Alignment => es::FAULT_ALIGNMENT"),
-        "an EL0 alignment fault does not end the task with FAULT_ALIGNMENT: {kill}");
+    assert!(rs.contains("(self.vector == VEC_SYNC_LOWER_EL).then(|| fault_kind_of(self.esr_el1))"), "an exception from EL0 is not named by its syndrome");
 }
 
 #[test]
 fn el0_serror_ends_its_task() {
     let rs = read("kernel/src/entry/aarch64/trap.rs");
-    let st = &rs[rs.find("fn user_kill_status").expect("user_kill_status()")..];
-    let st = &st[..st.find("\n    }\n").unwrap()];
-    assert!(st.contains("VEC_SERROR_LOWER_EL") && st.contains("serror_verdict_of(self) == SerrorVerdict::KillTask"),
-        "an SError from EL0 has no kill path: {st}");
+    assert!(rs.contains("VEC_SERROR_LOWER_EL | VEC_SERROR_CURRENT_EL_SPX => Some(serror_error(self.esr_el1, serror_verdict_of(self), self.vector == VEC_SERROR_LOWER_EL))"),
+        "an SError is not read as a hardware error");
     let v = &rs[rs.find("fn serror_verdict_of").expect("serror_verdict_of")..];
     let v = &v[..v.find("\n}\n").unwrap()];
     assert!(v.contains("VEC_SERROR_LOWER_EL && frame.came_from_user()") && v.contains("SCTLR_EL1_IESB") && v.contains(".ras()"),

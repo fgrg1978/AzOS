@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Memory each ring-3 program takes at launch (tools/lint/size_budget.py --programs), measured on the
+# gate's generic cells. `make size-update-programs-<isa>` lowers a number or adds a program; REASON=".."
+# also raises one, and is kept in its line.
+# static	program	symbol	why it is over 64 KiB and static
+# isa	program	zeroed bytes	4 KiB pages[	why it was raised]
+static	compsrv	compositor::PAINTER_STACK	the painter's stack: the scene with its 16 KiB cursor plane is built on it
+static	compsrv	compositor::PANELS	pixels of the trusted banner and the refusal panel: held from the launch, so low memory cannot keep a notice off the screen
+static	ext4d	ext4d::SLOTS	the journal replay's table (FS_EXT4_RING3_REPLAY_SLOTS), used at the mount
+static	ext4d	ext4d::WINDOWS_MEM	the 16 disk windows every read and write goes through
+static	install	install::BUF	one 64 KiB transfer, the program's only work
+static	ntest	ntest::sched::STACKS	a test program: the stacks of the threads a check starts
+static	pkgd	pkgd::TOPOLOGY	the signed topology as parsed; too large to build on the stack
+static	rpcsrv	rpcsrv::SHARED	the engine: every session with the replies it keeps for a repeated call, live as long as the service
+static	tracectl	tracectl::profile::STATE	the stack table and sample log of one profile, in a program that ends with it
+static	vsbench	<vsbench::abi_azos::AzosAbi as vsbench::bench_core::Shell>::spawn_variants::STORAGE	a bench: the launch request of its 100 KiB argument measurement
+static	vsbench	vsbench::sched::STACKS	a bench: the stacks of the threads it starts
+aarch64	abichild	80872	40
+aarch64	abitest	81544	64	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	accel	65352	26
+aarch64	audiod	75020	33
+aarch64	azpkg	14784	19
+aarch64	buzz_drv	52280	21
+aarch64	captest	35472	36	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	compmgr	60448	44
+aarch64	compsrv	429400	137
+aarch64	config	39200	20
+aarch64	coreutil	42264	35
+aarch64	decisd	28896	20
+aarch64	epsrv	51152	19
+aarch64	ext4d	392944	118	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	gpio_drv	52960	21
+aarch64	hello	60168	19
+aarch64	hid_drv	56864	30
+aarch64	ina_drv	42520	21
+aarch64	inputd	36968	19
+aarch64	install	71857	36
+aarch64	ipctest	41800	35
+aarch64	latbench	46000	19
+aarch64	logd	27656	22
+aarch64	logind	27704	19
+aarch64	lxhello	36348	25
+aarch64	lxsrv	89520	65
+aarch64	mcpd	11025	71
+aarch64	mempress	38484	21
+aarch64	mlsrv	24896	38
+aarch64	namesd	34584	19
+aarch64	ntest	304864	103
+aarch64	ntpd	15624	20
+aarch64	ota	39152	20
+aarch64	pkgd	48060	335
+aarch64	power	9848	19
+aarch64	pressd	45120	19
+aarch64	ptpd	17608	20
+aarch64	rpcquic	3000	24
+aarch64	rpcsrv	236872	93	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	rtc_drv	39228	19
+aarch64	sdktest	40892	73
+aarch64	sh	56456	36
+aarch64	sshd	67545	71	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	stress	68624	80
+aarch64	syscall_test	59848	19
+aarch64	termd	55929	39
+aarch64	toolbox	67336	53	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	tracectl	201880	69	padding only: relocated data is padded to the next 64 KiB; the program's own zeroed memory is riscv64's
+aarch64	uhello	52224	19
+aarch64	vmmd	71240	44
+aarch64	vsbench	468096	194
+aarch64	vssrv	41024	19
+aarch64	why	39896	72
+aarch64	zenohd	15297	55
+riscv64	abichild	21000	23
+riscv64	abitest	55312	53
+riscv64	accel	29144	15
+riscv64	audiod	57404	27
+riscv64	azpkg	5320	15
+riscv64	buzz_drv	10360	10
+riscv64	captest	4704	24
+riscv64	compmgr	6872	29
+riscv64	compsrv	404432	129
+riscv64	config	2696	10
+riscv64	coreutil	5152	22
+riscv64	decisd	3200	13
+riscv64	epsrv	192	6
+riscv64	ext4d	331184	100
+riscv64	gpio_drv	11312	10
+riscv64	hello	3192	3
+riscv64	hid_drv	34480	23
+riscv64	ina_drv	10536	12
+riscv64	inputd	4624	10
+riscv64	install	70401	36
+riscv64	ipctest	3944	24
+riscv64	latbench	3136	8
+riscv64	logd	14920	17
+riscv64	logind	5272	12
+riscv64	lxhello	36312	22
+riscv64	lxsrv	71120	56
+riscv64	mcpd	4145	66
+riscv64	mempress	11540	13
+riscv64	mlsrv	8720	39
+riscv64	namesd	3224	11
+riscv64	ntest	278944	93
+riscv64	ntpd	2904	16
+riscv64	ota	2744	10
+riscv64	pkgd	30060	312
+riscv64	power	5224	16
+riscv64	pressd	3688	9
+riscv64	ptpd	8536	16
+riscv64	rpcquic	2600	22
+riscv64	rpcsrv	175688	77
+riscv64	rtc_drv	3020	9
+riscv64	sdktest	7732	58
+riscv64	sh	3080	20
+riscv64	sshd	4217	54
+riscv64	stress	52368	73
+riscv64	syscall_test	2920	3
+riscv64	termd	5793	27
+riscv64	toolbox	3880	33
+riscv64	tracectl	141528	52
+riscv64	uhello	1232	6
+riscv64	vmmd	36760	32
+riscv64	vsbench	431184	179
+riscv64	vssrv	3880	9
+riscv64	why	4648	60
+riscv64	zenohd	2529	49
+x86_64	abichild	19704	24
+x86_64	abitest	55432	57
+x86_64	accel	26552	16
+x86_64	audiod	60060	29
+x86_64	azpkg	3416	17
+x86_64	buzz_drv	11528	11
+x86_64	captest	4152	24
+x86_64	compmgr	8768	30
+x86_64	compsrv	405416	130
+x86_64	config	3632	11
+x86_64	coreutil	2856	25
+x86_64	decisd	6008	14
+x86_64	epsrv	2992	7
+x86_64	ext4d	330848	102
+x86_64	gpio_drv	8448	11
+x86_64	hello	3624	5
+x86_64	hid_drv	34208	24
+x86_64	ina_drv	10280	13
+x86_64	inputd	4848	11
+x86_64	install	68961	35
+x86_64	ipctest	3448	27
+x86_64	latbench	1992	8
+x86_64	logd	15328	18
+x86_64	logind	4216	13
+x86_64	lxhello	2720	6
+x86_64	lxsrv	68080	58
+x86_64	mcpd	2601	70
+x86_64	mempress	12044	14
+x86_64	mlsrv	6488	38
+x86_64	namesd	3280	12
+x86_64	ntest	281504	97
+x86_64	ntpd	3320	17
+x86_64	ota	3720	11
+x86_64	pkgd	30436	357
+x86_64	power	5904	18
+x86_64	pressd	4968	9
+x86_64	ptpd	5808	17
+x86_64	rpcquic	4680	23
+x86_64	rpcsrv	174080	77
+x86_64	sdktest	10244	61
+x86_64	sh	5880	23
+x86_64	sshd	3317	58
+x86_64	stress	54320	75
+x86_64	syscall_test	3344	5
+x86_64	termd	2385	25
+x86_64	toolbox	4616	36
+x86_64	tracectl	142832	53
+x86_64	uhello	88	6
+x86_64	vmmd	35416	34
+x86_64	vsbench	430480	184
+x86_64	vssrv	1104	9
+x86_64	why	5988	62
+x86_64	zenohd	4105	52

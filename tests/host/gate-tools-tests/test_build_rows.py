@@ -132,7 +132,7 @@ make() {
         esac
     done
 }
-fresh_disk() { touch "$1"; }
+row_disk() { touch "$2"; }
 par_ready() { :; }
 bad() { echo FAIL; }
 ok() { echo PASS; }
@@ -234,6 +234,7 @@ make_disk() {
         printf '%s\n' "$KCONFIG_CONFIG" >"$target"
     done
 }
+row_disk() { [ "$(cat "$1")" = "$KCONFIG_CONFIG" ] && cp "$1" "$2"; }
 kbuild() {
     [ "$(cat "$AZOS_OUT/build/image_hashes.rs")" = "$ROBOT_PRIMARY_CONFIG" ] || return 1
     printf '%s\n' "$KCONFIG_CONFIG" >"$KERNEL"

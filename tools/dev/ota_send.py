@@ -28,7 +28,7 @@ control-plane network); one that does not answer 200 stops the rollout (exit
 This installs a KERNEL on its own. A device is a kernel plus the userspace
 images, the topology and the configuration that go with it; to update those
 together, atomically and under one anti-rollback epoch, build a bundle with
-`tools/sign/sign_ota.py bundle` and stage it with `pkg update` (see
+`tools/sign/sign_ota.py bundle` and stage it with `azpkg update` (see
 `crates/core/ota/src/update.rs`).
 
 `--delta-from` is the second form of that update: instead of the whole new
@@ -36,7 +36,7 @@ bundle, a patch against the bundle the device is running (the one it was staged
 from), made by `tools/image/ota_delta.py`. The device applies it by reading the running
 slot's set (`SetBase` and `DeltaSource`, `crates/core/ota/src/pure.rs`) and
 staging the result through the same atomic path. The installer recognises a patch
-by its magic, so the file is given to `pkg update` like a whole bundle
+by its magic, so the file is given to `azpkg update` like a whole bundle
 (`userspace/lib/packages/src/service.rs`); the `ota recv` socket takes kernels
 only, so this mode writes the patch to a file and does not connect.
 """

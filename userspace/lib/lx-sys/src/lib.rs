@@ -34,7 +34,7 @@ pub fn null_call() -> i64 {
     foreign_getpid()
 }
 
-/// Name the word the calling thread's end clears and wakes (`DOMAIN_SET_CLEAR_TID`; 0: none), as `thread::create`'s `ctid` does for a new thread. `Unsupported` without a foreign entry.
+/// Name the word the calling thread's end clears and wakes (`DOMAIN_SET_CLEAR_TID`; 0: none), as `thread::create_with_tls`'s `ctid` does for a new thread. `Unsupported` without a foreign entry.
 pub fn foreign_set_clear_tid(addr: u64) -> isize {
     invoke(azos_abi::invoke::DOMAIN_SELF.to_word(), azos_abi::invoke::DOMAIN_SET_CLEAR_TID, [addr, 0, 0, 0]).0
 }

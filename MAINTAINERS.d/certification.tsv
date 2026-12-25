@@ -3,3 +3,5 @@
 # certification: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 tools/lint/req_trace.py	certification
 tools/lint/areas/certification/**	certification
+tools/lint/test_table*	certification
+tools/lib/cov*.py	certification

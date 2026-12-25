@@ -121,15 +121,12 @@ impl DmaHole {
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_dma_hole(ptr: *const u8) -> Option<DmaHole> {
     let mut hole = DmaHole::default();
-    unsafe {
-        dtb_devices(ptr, &mut |d| {
-            if d.has_iommu {
-                return;
-            }
-            if let Some(kind) = dma_master_class(d.compatible, d.pci_host) {
-                hole.add(kind);
-            }
-        })?;
-    }
+    let mut each = |d: &DtDevice<'_>| {
+        if let Some(kind) = dma_master_class(d.compatible, d.pci_host).filter(|_| !d.has_iommu) {
+            hole.add(kind);
+        }
+    };
+    // SAFETY: the caller's precondition.
+    unsafe { dtb_devices(ptr, &mut each) }?;
     Some(hole)
 }

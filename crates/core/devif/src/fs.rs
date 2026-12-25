@@ -20,6 +20,10 @@ pub const DIR_ID: u32 = 0x4449_5220;
 /// Open files use different badges.
 pub const DIR_BADGE: u32 = 1;
 
+/// The shared region ends with the GPT GUID of the partition to serve, 16 bytes as on the medium, written by the kernel before the server starts. All zero: there is nothing to serve.
+/// It names, and gives nothing: the server reaches the partition through the capability its own row holds.
+pub const REGION_GUID_BYTES: usize = 16;
+
 /// The kernel's read and write limit, in bytes.
 pub const READ_MAX: u32 = azos_abi::syscall_nr::IO_MAX_BYTES as u32;
 

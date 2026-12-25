@@ -32,6 +32,8 @@ irq-ack-idle-line-canary = []
 irq-ack-on-wait-skip-canary = []
 irq-ack-on-wait-stale-binding-canary = []
 irq-store-takes-busy-canary = []
+# Gate canary (ipc-tests): two tasks bind one vector of a PCI function.
+msi-vector-shared-canary = []
 irq-binding-global-cap-canary = []
 irq-era-wrap-unswept-canary = []
 irq-dispatch-locks-table-canary = []

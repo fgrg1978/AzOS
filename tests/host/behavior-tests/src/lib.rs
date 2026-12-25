@@ -315,6 +315,11 @@ mod estop_races; mod geofence_policy; #[cfg(test)] mod drone_landing; #[cfg(test
 mod operator_key;
 #[cfg(test)]
 mod operator_key_source;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
+#[path = "../../../../crates/core/actuation/src/operator_rotation.rs"]
+mod operator_rotation;
+#[cfg(test)]
+mod operator_rotation_tests;
 
 
 

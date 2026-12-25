@@ -299,11 +299,12 @@ config RC_FAILSAFE_ESTOP
     help
       On a ground robot, stopping is the safe reaction to losing the
       transmitter. On a drone, stopping the motors drops it: there the
-      flight controller keeps the motors on and holds the vehicle level at a
-      fixed throttle (crates/domains/robot/flight/src/failsafe.rs), so the
-      default is n for ROBOT_DRONE. There is no home position and no return
-      flight. With y a drone's latch waits until it is down. The kill switch
-      latches either way.
+      flight controller keeps the motors on and lands the vehicle, and the
+      pilot may take it back once the link is there again (see
+      crates/domains/robot/safety-core/src/flight_ctrl.rs), so the default is
+      n for ROBOT_DRONE. There is no home position and no return flight. With
+      y a drone's latch waits until it is down. The kill switch latches
+      either way.
       No cost either way.
 
 config RC_LINK_TIMEOUT_MS

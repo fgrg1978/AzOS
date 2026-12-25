@@ -7,7 +7,8 @@ committed baseline, a ratchet that only moves in a reviewed commit.
 Each group is the sum of the ELF's output sections whose name starts with it
 (`.text` holds .text.boot, .text and .text.patch_pool; `.data` holds
 .data.ro_after_init and .data), plus riscv's small-data twins (.srodata,
-.sdata, .sbss), as `llvm-size -A` reports them. The ELF is a build of a
+.sdata, .sbss) and the dynamic relocations (.rela.dyn, in `.rodata`), as
+`llvm-size -A` reports them. The ELF is a build of a
 pinned configuration (`make size-check` builds the robot gate cell
 config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config,
 never the developer's .config), so the number does not depend on who runs it.
@@ -22,8 +23,18 @@ stale: the gain is locked in by updating, so it cannot silently come back.
   size_budget.py LABEL=ELF ...                       check (the gate row)
   size_budget.py --update --reason TEXT LABEL=ELF ...  rewrite those labels
   size_budget.py --report LABEL=ELF ...              current sizes and deltas
+  size_budget.py --diff OLD.elf NEW.elf              the symbols that grew most, per group (TOP: how many, 20)
   size_budget.py --memory [LABEL=ELF[,CONFIG] ...]   static memory report (below)
+  size_budget.py --programs ISA [--update [--reason TEXT]] ELF...  the ring-3 programs (below)
   size_budget.py --self-test                         the tool's own canaries
+
+--programs: what each ring-3 program takes before it runs an instruction, against
+tools/lint/size_programs.tsv: the bytes the loader zeroes (p_memsz past p_filesz)
+and the 4 KiB pages its segments cover, per ISA. A program over its number, or
+with none, fails; so does one well under it, until `--update` records the lower
+number. `--update` never raises one without `--reason`. A static over 64 KiB
+fails without a line that says why it is one. A recorded program that is not
+among the ELFs fails too, so the check cannot shrink unseen.
 
 --memory: static memory of kernel ELFs: sections, image end, per-subsystem
 (crate) totals, the large static buffers, and what is left of a 16 / 64 MiB
@@ -42,10 +53,13 @@ table, 25), BIG_KIB (smallest buffer listed, 64).
 Environment: LLVM_BIN, the directory holding llvm-size and llvm-nm (default:
 the active rustup toolchain's llvm-tools).
 """
+import contextlib
 import glob
 import hashlib
+import io
 import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -58,8 +72,9 @@ from out_dir import out_root  # noqa: E402
 ROOT = azos_tools.ROOT
 BASELINE = "tools/lint/size_budget.tsv"
 GROUPS = (".text", ".rodata", ".data", ".bss")
-# riscv's small-data sections count with their group.
-SMALL = {".srodata": ".rodata", ".sdata": ".data", ".sbss": ".bss"}
+# riscv's small-data sections count with their group, and the dynamic relocations (.rela.dyn: one per absolute pointer
+# in a position-independent image, applied at boot) with the read-only data they are loaded beside.
+SMALL = {".srodata": ".rodata", ".sdata": ".data", ".sbss": ".bss", ".rela": ".rodata"}
 # Allowed drift either way before the check fails: 0.25% of the baseline, and
 # never less than 512 bytes (alignment padding moves small groups by that much).
 TOL_PER_10K = 25
@@ -327,6 +342,44 @@ def data_rows(rows):
             if re.fullmatch(r"[dDbBsSgG]", t)]
 
 
+def symbol_sizes(rows):
+    """{(group, name): bytes}. The number LLVM gives a merged or private symbol differs in every build, so those are one each."""
+    kinds = {"t": ".text", "r": ".rodata", "d": ".data", "g": ".data", "b": ".bss", "s": ".bss"}
+    out = {}
+    for size, t, name in rows:
+        name = LLVM_SUFFIX.sub("", name)
+        if re.match(r"\.?L?\.?L?anon\.|\.L", name):
+            name = "(merged and unnamed)"
+        if t.lower() in kinds and len(size) >= 8:
+            key = kinds[t.lower()], name
+            out[key] = out.get(key, 0) + nm_hex(size)
+    return out
+
+
+def growth_lines(old, new, top):
+    """Per group: the total before and after, then the `top` symbols that grew most."""
+    out = []
+    for g in GROUPS:
+        names = {n for s in (old, new) for (group, n) in s if group == g}
+        moved = sorted(((new.get((g, n), 0) - old.get((g, n), 0), n) for n in names), key=lambda x: (-x[0], x[1]))
+        out.append(f"{g}: {sum(old.get((g, n), 0) for n in names)} -> {sum(new.get((g, n), 0) for n in names)} B in symbols")
+        out += [f"  {d:+10d}  {old.get((g, n), 0):9d} -> {new.get((g, n), 0):9d}  {n}" for d, n in moved[:top] if d > 0]
+    return out
+
+
+def diff(args):
+    if len(args) != 2:
+        raise SystemExit(__doc__)
+    sizes = []
+    for elf in args:
+        if not os.path.isfile(elf):
+            raise SystemExit(f"size_budget: no ELF at {elf}")
+        sizes.append(symbol_sizes(nm_rows(subprocess.run([llvm_tool("llvm-nm"), "-S", "-C", "--defined-only", elf],
+                                                         check=True, capture_output=True, text=True).stdout)))
+    print("\n".join(growth_lines(*sizes, int(os.environ.get("TOP", "20")))))
+    return 0
+
+
 def big_lines(rows, min_bytes):
     big = [(s, n) for s, n in data_rows(rows) if s >= min_bytes]
     big.sort(key=lambda x: (-x[0], f"{x[0]}\t{x[1]}"))
@@ -466,7 +519,249 @@ def memory(args):
     return 0
 
 
+# ---- --programs: the ring-3 programs ----------------------------------------
+
+PROGRAMS = "tools/lint/size_programs.tsv"
+ISAS = ("riscv64", "aarch64", "x86_64")
+PAGE = 4096
+STATIC_MAX = 64 * 1024
+PAGES_SLACK = 1
+
+PROGRAMS_HEADER = (
+    "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
+    "# SPDX-FileCopyrightText: 2026 Fernando Rodriguez\n"
+    "# Memory each ring-3 program takes at launch (tools/lint/size_budget.py --programs), measured on the\n"
+    "# gate's generic cells. `make size-update-programs-<isa>` lowers a number or adds a program; REASON=\"..\"\n"
+    "# also raises one, and is kept in its line.\n"
+    "# static\tprogram\tsymbol\twhy it is over 64 KiB and static\n"
+    "# isa\tprogram\tzeroed bytes\t4 KiB pages[\twhy it was raised]\n"
+)
+
+
+def program_memory(elf):
+    """(zeroed bytes, pages, writable bytes) of the image's loadable segments."""
+    from elf_page_perms import loads
+    with open(elf, "rb") as f:
+        segs = loads(f.read())
+    if not segs:
+        raise SystemExit(f"size_budget: {elf}: not an ELF64 image with segments")
+    pages = set()
+    for _, _, va, _, memsz in segs:
+        pages.update(range(va // PAGE, (va + memsz - 1) // PAGE + 1))
+    return (sum(m - f for _, _, _, f, m in segs), len(pages), sum(m for fl, _, _, _, m in segs if fl & 2))
+
+
+def program_statics(elf):
+    """[(bytes, name)] of the writable statics over STATIC_MAX, or None when no symbols name them."""
+    import user_stacks
+    sym = user_stacks.sibling(elf, *user_stacks.elf_info(elf)[:2])
+    for path in [elf] + ([sym] if sym else []):
+        rows = nm_rows(subprocess.run([llvm_tool("llvm-nm"), "-S", "-C", "--defined-only", path],
+                                      capture_output=True, text=True).stdout)
+        if rows:
+            return sorted((b, n) for b, n in data_rows(rows) if b > STATIC_MAX)
+    return None
+
+
+def measure_programs(elfs):
+    out = {}
+    for elf in elfs:
+        name = os.path.splitext(os.path.basename(elf))[0]
+        if name in out:
+            raise SystemExit(f"size_budget: {name} given twice")
+        zeroed, pages, writable = program_memory(elf)
+        out[name] = (zeroed, pages, program_statics(elf) if writable > STATIC_MAX else [])
+    return out
+
+
+def read_programs(path):
+    """-> ({(isa, program): (zeroed, pages, reason or "")}, {(program, symbol): reason})."""
+    sizes, statics = {}, {}
+    with open(path, encoding="utf-8") as f:
+        for no, line in enumerate(f, 1):
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            c = line.split("\t")
+            if c[0] == "static" and len(c) == 4 and all(x.strip() for x in c):
+                table, key, value = statics, (c[1], c[2]), c[3]
+            elif c[0] in ISAS and len(c) in (4, 5) and c[2].isdigit() and c[3].isdigit():
+                table, key, value = sizes, (c[0], c[1]), (int(c[2]), int(c[3]), c[4] if len(c) == 5 else "")
+            else:
+                raise SystemExit(f"{path}:{no}: want static, program, symbol, reason or isa, program, bytes, pages: {line!r}")
+            if key in table:
+                raise SystemExit(f"{path}:{no}: second line for {' '.join(key)}")
+            table[key] = value
+    return sizes, statics
+
+
+def write_programs(path, sizes, statics):
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(PROGRAMS_HEADER)
+        for (prog, sym), why in sorted(statics.items()):
+            f.write(f"static\t{prog}\t{sym}\t{why}\n")
+        for (isa, prog), (zeroed, pages, why) in sorted(sizes.items()):
+            f.write(f"{isa}\t{prog}\t{zeroed}\t{pages}" + (f"\t{why}" if why else "") + "\n")
+
+
+def over(cur, rec):
+    return cur[0] > rec[0] + tolerance(rec[0]) or cur[1] > rec[1] + PAGES_SLACK
+
+
+def under(cur, rec):
+    return cur[0] + tolerance(rec[0]) + PAGE < rec[0] or cur[1] + PAGES_SLACK < rec[1]
+
+
+def compare_programs(sizes, statics, isa, cur):
+    """-> the lines that fail the programs `cur` measured on `isa`."""
+    bad = []
+    for name, (zeroed, pages, big) in sorted(cur.items()):
+        now, rec = f"{zeroed} B zeroed, {pages} pages", sizes.get((isa, name))
+        if rec is None:
+            bad.append(f"{name}: no number recorded for {isa} ({now})")
+        elif over((zeroed, pages), rec):
+            bad.append(f"{name}: grew from {rec[0]} B zeroed, {rec[1]} pages to {now}")
+        elif under((zeroed, pages), rec):
+            bad.append(f"{name}: fell from {rec[0]} B zeroed, {rec[1]} pages to {now}: record it")
+        if big is None:
+            bad.append(f"{name}: over {STATIC_MAX // 1024} KiB writable and no symbols name it (no .sym beside it)")
+            continue
+        for b, sym in big:
+            if (name, sym) not in statics:
+                bad.append(f"{name}: static {sym} is {b} B, over {STATIC_MAX // 1024} KiB, and no line says why")
+        for prog, sym in statics:
+            if prog == name and sym not in {n for _, n in big}:
+                bad.append(f"{name}: static {sym} is not over {STATIC_MAX // 1024} KiB any more: delete its line")
+    bad += [f"{p}: recorded for {isa} and not among the programs given" for i, p in sorted(sizes) if i == isa and p not in cur]
+    return bad
+
+
+def update_programs(sizes, isa, cur, reason):
+    """Lower and add numbers; raise one only with a reason. -> the programs left as they were."""
+    kept = []
+    for name, (zeroed, pages, _) in sorted(cur.items()):
+        rec = sizes.get((isa, name))
+        if rec is None:
+            sizes[isa, name] = (zeroed, pages, "")
+        elif not over((zeroed, pages), rec):
+            sizes[isa, name] = (min(zeroed, rec[0]), min(pages, rec[1]), rec[2])
+        elif reason:
+            sizes[isa, name] = (zeroed, pages, reason)
+        else:
+            kept.append(f"{name}: {rec[0]} B, {rec[1]} pages -> {zeroed} B, {pages} pages")
+    return kept
+
+
+def programs(root, args):
+    isa, args = (args or [""])[0], args[1:]
+    update, reason = "--update" in args, None
+    if update:
+        args.remove("--update")
+        if "--reason" in args:
+            i = args.index("--reason")
+            reason = " ".join(" ".join(args[i + 1:i + 2]).split())
+            del args[i:i + 2]
+    if isa not in ISAS or not args or any(a.startswith("-") for a in args) or reason == "":
+        raise SystemExit(__doc__)
+    path = os.path.join(root, PROGRAMS)
+    sizes, statics = read_programs(path) if os.path.isfile(path) else ({}, {})
+    cur = measure_programs(args)
+    if update:
+        kept = update_programs(sizes, isa, cur, reason)
+        write_programs(path, sizes, statics)
+        for k in kept:
+            print(f"FAIL (grew, not raised without REASON=\"..\"): {k}")
+        return 1 if kept else 0
+    bad = compare_programs(sizes, statics, isa, cur)
+    for m in bad:
+        print("FAIL (program memory): " + m)
+    if not bad:
+        print(f"program memory ok: {isa}, {len(cur)} programs, {sum(z for z, _, _ in cur.values())} B zeroed,"
+              f" {sum(p for _, p, _ in cur.values())} pages")
+    return 1 if bad else 0
+
+
 # ---- self-test -------------------------------------------------------------
+
+def craft_program(statics, symbols=True):
+    """A bare ELF64 with a text page and a .bss of `statics` [(name, bytes)]."""
+    names, syms, at = b"\0", struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0), 0x2000
+    for name, size in statics:
+        syms += struct.pack("<IBBHQQ", len(names), 0x11, 0, 1, at, size)
+        names += name.encode() + b"\0"
+        at += size
+    shnames = b"\0.bss\0.symtab\0.strtab\0.shstrtab\0"
+    body = 64 + 2 * 56
+    offs = [body, body + len(syms), body + len(syms) + len(names)]
+    shoff = offs[2] + len(shnames)
+
+    def sh(name, kind, flags, addr, off, size, link=0, info=0, align=1, ent=0):
+        return struct.pack("<IIQQQQIIQQ", shnames.index(name) if name else 0, kind, flags, addr, off, size, link, info, align, ent)
+    heads = [sh(b"", 0, 0, 0, 0, 0), sh(b".bss", 8, 3, 0x2000, body, at - 0x2000, align=16),
+             sh(b".symtab", 2, 0, 0, offs[0], len(syms), 3, 1, 8, 24), sh(b".strtab", 3, 0, 0, offs[1], len(names)),
+             sh(b".shstrtab", 3, 0, 0, offs[2], len(shnames))]
+    head = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 2, 183, 1, 0x1000, 64, shoff if symbols else 0,
+                                                            0, 64, 56, 2, 64, len(heads) if symbols else 0, 4 if symbols else 0)
+    head += struct.pack("<IIQQQQQQ", 1, 5, 0, 0x1000, 0x1000, body, body, PAGE)
+    head += struct.pack("<IIQQQQQQ", 1, 6, 0, 0x2000, 0x2000, 0, at - 0x2000, PAGE)
+    return head + syms + names + shnames + b"".join(heads)
+
+
+def self_test_programs(eq):
+    with tempfile.TemporaryDirectory() as root:
+        os.makedirs(os.path.dirname(os.path.join(root, PROGRAMS)))
+        table, elf = os.path.join(root, PROGRAMS), os.path.join(root, "svc.elf")
+
+        def put(path, *a, **k):
+            with open(path, "wb") as f:
+                f.write(craft_program(*a, **k))
+
+        def says(*args):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc = programs(root, ["aarch64", *args])
+            return rc, out.getvalue()
+
+        def red(name, word, *args):
+            rc, out = says(*(args or (elf,)))
+            eq(name, (rc, word in out), (1, True))
+
+        small, large = [("SMALL", 8192)], [("SMALL", 8192), ("LARGE", 1 << 20)]
+        put(elf, small)
+        red("a program without a number", "no number recorded")
+        eq("record a program", says("--update", elf)[0], 0)
+        eq("the recorded number", read_programs(table)[0], {("aarch64", "svc"): (8192, 3, "")})
+        eq("a small program passes", says(elf)[0], 0)
+        put(elf, large)
+        red("a program that grew", "grew from 8192 B")
+        red("no raise without a reason", "not raised", "--update", elf)
+        eq("the number did not go up", read_programs(table)[0]["aarch64", "svc"][0], 8192)
+        eq("a raise with a reason", says("--update", "--reason", "a table", elf)[0], 0)
+        red("a 1 MiB static without a reason", "static LARGE is 1048576 B")
+        put(elf, large, symbols=False)
+        red("a 1 MiB static without a name", "no symbols name it")
+        put(os.path.join(root, "svc.sym"), large)
+        red("the name comes from the .sym", "static LARGE is 1048576 B")
+        os.remove(os.path.join(root, "svc.sym"))
+        put(elf, large)
+        with open(table, "a") as f:
+            f.write("static\tsvc\tLARGE\tthe test needs one\n")
+        eq("a 1 MiB static with its reason", says(elf)[0], 0)
+        put(elf, small)
+        red("a static that is gone", "delete its line")
+        red("a program that fell", "record it")
+        eq("the lower number is taken", (says("--update", elf)[0], read_programs(table)[0]["aarch64", "svc"][:2]), (0, (8192, 3)))
+        other = os.path.join(root, "other.elf")
+        put(other, small)
+        red("a recorded program left out", "not among the programs given", other)
+        for row in ("static\tsvc\tLARGE\t \n", "mips\tsvc\t1\t1\n", "aarch64\tsvc\tx\t1\n", "aarch64\tsvc\t1\t1\n" * 2):
+            with open(table, "w") as f:
+                f.write(row)
+            try:
+                read_programs(table)
+                eq("a malformed line", row, "refused")
+            except SystemExit:
+                pass
+
 
 def self_test():
     fails = []
@@ -479,9 +774,14 @@ def self_test():
               ".text             1200000   2149584896\n.text.patch_pool     4096   0\n.rodata            300000   0\n"
               ".srodata               16   0\n.azos_patch            64   0\n.data.ro_after_init  4096   0\n"
               ".data               20000   0\n.bss               900000   0\n.stack              65536   0\n"
+              ".rela.dyn            4800   0\n.relro_padding        64   0\n"
               ".debug_info      99999999   0\n.comment              153   0\nTotal            100000000\n")
-    eq("groups", parse_size_a(sample), {".text": 1208192, ".rodata": 300016, ".data": 24096, ".bss": 900000})
+    eq("groups", parse_size_a(sample), {".text": 1208192, ".rodata": 304816, ".data": 24096, ".bss": 900000})
     eq("tolerance floor", tolerance(1000), 512)
+    before = symbol_sizes(nm_rows("0000000000000000 0000000000000010 d a::T (.llvm.1)\n0 0000000000000020 t a::f\n"))
+    after = symbol_sizes(nm_rows("0000000000000000 0000000000000030 D a::T (.llvm.2)\n0 0000000000000008 b b::N\n0 0000000000000010 t a::f\n"))
+    eq("growth", [l.split() for l in growth_lines(before, after, 5) if l.startswith("  ")],
+       [["+32", "16", "->", "48", "a::T"], ["+8", "0", "->", "8", "b::N"]])
     eq("tolerance share", tolerance(1200000), 3000)
 
     with tempfile.TemporaryDirectory() as root:
@@ -542,6 +842,7 @@ def self_test():
     eq("named absent", named_lines(nm)[0].endswith("absent (not linked)"), True)
     eq("named by suffix", named_lines(nm_rows("1 0000000000001000 b azos_sched::scheduler::TASK_STACKS\n"))[2].split()[-2:],
        ["4096", "4.0"])
+    self_test_programs(eq)
     eq("gen const", gen_const("pub const RAM_SIZE: usize = 256;\n", "RAM_SIZE"), "256")
 
     if fails:
@@ -556,6 +857,10 @@ def main():
         return self_test()
     if sys.argv[1:2] == ["--memory"]:
         return memory(sys.argv[2:])
+    if sys.argv[1:2] == ["--programs"]:
+        return programs(ROOT, sys.argv[2:])
+    if sys.argv[1:2] == ["--diff"]:
+        return diff(sys.argv[2:])
     return run(ROOT, sys.argv[1:])
 
 

@@ -7,6 +7,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -149,9 +150,7 @@ impl Kernel {
 /// listed no rows. Gives the view back for [`make_scratch`].
 fn read_plan(plan: &mut Plan, scratch: &mut scratch::List) -> Result<Inspector<'static>, NoPlan> {
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_COMPONENTS).map_err(|e| NoPlan::Map(e.word()))?;
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
-    // writes the region only with aligned 64-bit stores.
-    let mut view = unsafe { Inspector::from_mapped(public, None) }.map_err(NoPlan::Tree)?;
+    let mut view = Inspector::from_words(public, None).map_err(NoPlan::Tree)?;
     view.with(Source::Public, |r| plan::read(r, plan, scratch, &mut |image, why| note(image, why, None)))
         .map_err(NoPlan::Tree)?;
     Ok(view)

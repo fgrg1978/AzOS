@@ -80,9 +80,9 @@ const LOOP_STACK_BYTES: usize = 16384;
 
 // The state words `life` tests against are the interface's.
 const _: () = assert!(life::RUN_RUNNING == sys::dev::vm::RUN_RUNNING && life::RUN_FAULTED == sys::dev::vm::RUN_FAULTED);
-// The console ring's region holds the ring the lease promises.
+// The console ring's region holds the ring the lease promises, on the smallest page of any kernel.
 const _: () = assert!(
-    azos_rings::region::SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * sys::PAGE_SIZE
+    azos_rings::region::SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * azos_abi::vdso::VDSO_PAGE_SIZE_MIN
 );
 
 /// Loop-thread state, in the image because it does not fit the task stack.
@@ -226,7 +226,7 @@ fn revoke_lent(cap: azos_abi::cap::HandleWord) {
 
 /// Capability for the kernel, address for this task. The caller records it.
 fn make_region(bytes: usize) -> Option<(azos_abi::cap::HandleWord, *mut u8)> {
-    let (cap, va) = sys::mem::create_mapped(bytes.div_ceil(sys::PAGE_SIZE) as u64, sys::SHM_RW).ok()?;
+    let (cap, va) = sys::mem::create_mapped(bytes.div_ceil(sys::page_size()) as u64, sys::SHM_RW).ok()?;
     Some((cap.into_raw(), va.as_ptr()))
 }
 
@@ -250,7 +250,7 @@ fn release_held(held: &mut Held) {
 /// One object as large as the RAM where the kernel makes it, else half as large, down to [`CHUNK_PAGES`]. Stops at the first object of that size
 /// that cannot be made or attached. Partial RAM is invisible to the models.
 fn attach_ram(vm: &mut VmClient<Ep>, ram: &mut SegRam, held: &mut Held, base: u64, bytes: u64) {
-    let floor = (CHUNK_PAGES * sys::PAGE_SIZE) as u64;
+    let floor = (CHUNK_PAGES * sys::page_size()) as u64;
     let mut chunk = bytes.next_multiple_of(floor);
     let r = loop {
         let mut no_object = false;
@@ -307,6 +307,14 @@ fn refuse_guest(e: &life::PrepareError) -> Fail {
     log(e.reason());
     log(b"\n");
     Fail::new(cause::IMAGE_REFUSED, ctl::refusal_code(e))
+}
+
+/// What the guest's `rdtime` counts at: the machine's counter, not the kernel's clock. Only riscv64 names it in the guest's tree.
+fn guest_timebase() -> Result<u32, Fail> {
+    match sys::vdso_counter_hz() {
+        0 if loader::HOST == loader::Isa::Riscv64 => Err(Fail::new(cause::BUILD, 5)),
+        hz => Ok(hz.min(u32::MAX as u64) as u32),
+    }
 }
 
 fn log(msg: &[u8]) {
@@ -385,10 +393,7 @@ impl Wake for Doorbell {
     }
 }
 
-#[repr(C, align(16))]
-struct LoopStack([u8; LOOP_STACK_BYTES]);
-
-static LOOP_STACK: Single<LoopStack> = Single::new(LoopStack([0; LOOP_STACK_BYTES]));
+static LOOP_STACK: sys::Claim<sys::thread::Stack<LOOP_STACK_BYTES>> = sys::Claim::new(sys::thread::Stack::new());
 
 /// What `main` hands to the loop's thread.
 struct Start {
@@ -550,7 +555,7 @@ impl Host for Monitor<'_> {
         let setup = Setup {
             isa: loader::HOST,
             cpus: self.cpus,
-            timebase_hz: sys::vdso_timebase_hz().min(u32::MAX as u64) as u32,
+            timebase_hz: guest_timebase()?,
             devices: &devices,
             args: &args[..nargs],
         };
@@ -628,7 +633,7 @@ impl Host for Monitor<'_> {
     }
 
     fn console(&mut self) -> Result<azos_abi::cap::HandleWord, Fail> {
-        let Some((cap, va)) = make_region(vmctl::CONSOLE_RING_PAGES as usize * sys::PAGE_SIZE) else {
+        let Some((cap, va)) = make_region(vmctl::CONSOLE_RING_PAGES as usize * sys::page_size()) else {
             return Err(Fail::new(cause::NO_CONSOLE, 0));
         };
         let ring = azos_rings::region::SpscStream { base: va as usize, cap: vmctl::CONSOLE_RING_CAP };
@@ -706,12 +711,9 @@ fn main() -> ! {
     }
 
     let Some((caller, calls)) = MAILBOX.ends() else { sys::exit(1) };
-    // SAFETY: the loop's thread does not exist yet. The stack is its alone, and its top is 16-aligned.
-    let top = unsafe {
-        *START.get() = Some(Start { vm, vcpus, port, cpus, mem_mib: cfg[1], ram_base: cfg[4], kinds, calls });
-        LOOP_STACK.get() as *mut LoopStack as usize + core::mem::size_of::<LoopStack>()
-    };
-    if sys::thread::create(machine_thread, top, 0, core::ptr::null_mut()).is_err() {
+    // SAFETY: the loop's thread does not exist yet.
+    unsafe { *START.get() = Some(Start { vm, vcpus, port, cpus, mem_mib: cfg[1], ram_base: cfg[4], kinds, calls }) };
+    if LOOP_STACK.take().is_none_or(|s| sys::thread::create(machine_thread, s, 0).is_err()) {
         log(b"[vmmd] no thread for the machine: nothing can be served\n");
         sys::exit(1);
     }

@@ -9,7 +9,7 @@
 #
 # ## The clock
 # vsbench reads the TSC on x86_64 and scales it by a rate it measures once at
-# start against each kernel's own ns clock (`bench_core::calibrate_tsc`).
+# start against each kernel's own ns clock (`bench_core::calibrate_counter`).
 # Under QEMU TCG the TSC is QEMU's virtual clock in ns, so with -icount
 # shift=0 one tick is one guest instruction, as on the other two ISAs.
 #
@@ -53,7 +53,8 @@ VSBENCH_SMP="${VSBENCH_SMP:-1}"
 # lanes at VSBENCH_SMP=4: under -icount QEMU runs every vCPU on one host
 # thread in turn, so no two harts ever run at once (see `scale_lanes`).
 VSBENCH_ICOUNT="${VSBENCH_ICOUNT:-1}"
-ICOUNT_ARGS="-icount shift=0,sleep=off"
+# `-seed`: the guest's random bytes (KASLR, ASLR, the pool) are the same in every counted boot.
+ICOUNT_ARGS="-icount shift=0,sleep=off -seed 1"
 [ "$VSBENCH_ICOUNT" = "1" ] || ICOUNT_ARGS="-accel tcg,thread=multi"
 # tools/gate/check_fast.sh's x86_64 line, with x2APIC withheld from BOTH kernels.
 # Under -icount, QEMU 11.0 TCG aborts with "Bad icount read" once AzOS
@@ -70,9 +71,11 @@ WORK="${VSBENCH_X86_64_WORK:-$AZOS_OUT/build/vsbench-x86_64-compare}"
 
 die() { echo "vsbench_x86_64: $*" >&2; exit 1; }
 
+# VSBENCH_GATE_ONLY=1: AzOS alone, for a comparison with itself (tools/bench/vsbench_alarm.sh).
+VSBENCH_GATE_ONLY="${VSBENCH_GATE_ONLY:-0}"
 LINUX_X_IMAGE="${VSBENCH_X86_64_LINUX_IMAGE:-$("$REPO_ROOT/tools/bench/vsbench_linux_image.sh" x86_64)}"
 case "$LINUX_X_IMAGE" in "~/"*) LINUX_X_IMAGE="$HOME/${LINUX_X_IMAGE#\~/}" ;; esac
-[ -f "$LINUX_X_IMAGE" ] || die "Linux image required: $LINUX_X_IMAGE (VSBENCH_X86_64_LINUX_IMAGE)"
+[ "$VSBENCH_GATE_ONLY" = 1 ] || [ -f "$LINUX_X_IMAGE" ] || die "Linux image required: $LINUX_X_IMAGE (VSBENCH_X86_64_LINUX_IMAGE)"
 
 rm -rf "$WORK"; mkdir -p "$WORK" "$BENCH_TARGET"
 
@@ -157,11 +160,13 @@ done
 stop_qemu "$X_PID"
 
 # ── Linux/x86_64 ────────────────────────────────────────────────────────────
-echo "vsbench_x86_64: Linux/x86_64 column: ${LINUX_X_IMAGE:-(none configured)}" >&2
 L_LOG="$WORK/linux-x86_64.log"
 L_RAN=0
 linux_done() { tr -d '\r' <"$1" 2>/dev/null | grep -qE '\[VSBENCH\] side=linux done|Attempted to kill init'; }
-if [ -n "$LINUX_X_IMAGE" ] && [ -f "$LINUX_X_IMAGE" ]; then
+if [ "$VSBENCH_GATE_ONLY" = 1 ]; then
+    echo "vsbench_x86_64: VSBENCH_GATE_ONLY=1: AzOS alone, no Linux half" >&2
+elif [ -n "$LINUX_X_IMAGE" ] && [ -f "$LINUX_X_IMAGE" ]; then
+    echo "vsbench_x86_64: Linux/x86_64 column: $LINUX_X_IMAGE" >&2
     # The x86_64 native target spec (the AzOS side's codegen and image base, no
     # linker script), as a static ET_EXEC entered at its own `_start`.
     L_X_ELF="$BENCH_TARGET/vsbench-linux/x86_64-unknown-azos/release/vsbench"
@@ -201,7 +206,7 @@ completion_lane "$X_LOG" || { echo "vsbench_x86_64: x86_64 did not reach its las
 if grep -q "FAIL rc=" "$X_LOG" 2>/dev/null; then
     echo "vsbench_x86_64: an x86_64 lane failed:" >&2; grep "FAIL rc=" "$X_LOG" >&2; rc=1
 fi
-if printf ',%s,' "$VSBENCH_LANES" | grep -q ',vdso,'; then
+if [ "$L_RAN" = 1 ] && printf ',%s,' "$VSBENCH_LANES" | grep -q ',vdso,'; then
     python3 "$REPO_ROOT/tools/bench/vsbench_random_gate.py" "$X_LOG" "$L_LOG" || rc=1
 fi
 if printf ',%s,' "$VSBENCH_LANES" | grep -q ',idle,'; then

@@ -23,6 +23,9 @@ pub struct Hooks {
     /// `owner`: the process asking. A device in an isolation group is answered
     /// only to the one process that owns the whole group.
     pub domain: fn(dev: u32, live: bool, owner: u32) -> Option<&'static dyn DmaDomain>,
+    /// Let device `dev` master the bus: it has memory to reach. Called with the binding table locked, so no end of the binding
+    /// can come before it.
+    pub master: fn(dev: u32),
     /// Stop device `dev` issuing DMA; `false` when it cannot be shown
     /// stopped.
     pub quiesce: fn(dev: u32) -> bool,
@@ -208,6 +211,7 @@ fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: D
     };
     // Checked above, under the same hold.
     let _ = t.insert(Binding { owner, group, dev, obj, pa, len, bus, domain });
+    (hooks.master)(dev);
     drop(t);
     if unconfined {
         record(Verdict::Admit, dev, owner, len, DmaWhy::Unconfined);
@@ -222,9 +226,9 @@ fn bind_claimed(hooks: Hooks, owner: u32, group: u32, dev: u32, obj: u32, dir: D
 /// not shown stopped, or an unmap that failed, parks the binding instead
 /// (pages pinned, device booked), recorded. The record was kept through the
 /// end, so the park cannot fail.
-fn end(t: Taken, hooks: Hooks, exit: bool) -> Result<(), DmaBindError> {
+fn end(t: Taken, hooks: Hooks, exit: bool, stop: &mut dyn FnMut() -> bool) -> Result<(), DmaBindError> {
     let b = t.binding;
-    let stopped = confined(b.domain) || (hooks.quiesce)(b.dev);
+    let stopped = confined(b.domain) || stop();
     let released = stopped && bind::release(&b, crate::memobj::memobj_frames_unpin).is_ok();
     let mut ended = Ended { dev: b.dev, tid: b.owner, bytes: b.len, exit, outcome: Outcome::Released };
     if released {
@@ -253,15 +257,21 @@ pub fn unmap(owner: u32, dev: u32, obj: u32) -> Result<(), DmaBindError> {
         record(Verdict::Refuse, dev, owner, 0, DmaWhy::NotBound);
         return Err(DmaBindError::NotBound);
     };
-    end(t, hooks, false)
+    // Always, though an earlier unmap stopped it too: its driver lives and may have started it again since.
+    end(t, hooks, false, &mut || (hooks.quiesce)(dev))
 }
 
-/// The thread `tid` is gone: every binding it made ends, as [`unmap`] ends
-/// one.
+/// The thread `tid` is gone: every binding it made ends, as [`unmap`] ends one, but a device is stopped once for all of them:
+/// they were all out of reach of a map before it was.
 pub fn release_all(tid: u32) {
     let Some(hooks) = *HOOKS.lock() else { return };
     loop {
-        let Some(t) = TABLE.lock().take_owned(tid) else { return };
-        let _ = end(t, hooks, true);
+        let Some(dev) = TABLE.lock().begin_exit(tid) else { return };
+        let mut shown = None;
+        loop {
+            // The lock goes with this statement: the end takes it again.
+            let Some(t) = TABLE.lock().take_exiting(tid, dev) else { break };
+            let _ = end(t, hooks, true, &mut || *shown.get_or_insert_with(|| (hooks.quiesce)(dev)));
+        }
     }
 }

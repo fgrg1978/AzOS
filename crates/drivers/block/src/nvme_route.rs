@@ -35,6 +35,24 @@ pub trait QueueRoute {
     fn release_quiesced(&mut self) {}
 }
 
+/// No vector for this controller: every queue is polled.
+pub struct Polled;
+
+impl QueueRoute for Polled {
+    fn prepare(&mut self, _queues: u16) -> u16 {
+        0
+    }
+    fn target(&self, _vec: u16) -> (u64, u32) {
+        (0, 0)
+    }
+    fn isr_token(&self, _vec: u16) -> u32 {
+        u32::MAX
+    }
+    fn per_cpu(&self) -> bool {
+        false
+    }
+}
+
 pub struct PerCpuRoute<R: CpuVectors, F: FnMut(usize) -> R> {
     make: F,
     routes: [Option<R>; MAXQ],
@@ -89,6 +107,33 @@ impl<R: CpuVectors, F: FnMut(usize) -> R> QueueRoute for PerCpuRoute<R, F> {
     }
 }
 
+/// May a controller that is not the boot disk take one of `free` places? While the boot disk is not found one stays free: it may be behind a later controller.
+pub const fn may_be_data(free: usize, boot_found: bool) -> bool {
+    free > !boot_found as usize
+}
+
+/// The slots past the `slots` (`1..=32`) that have memory, as bits somebody holds for good.
+pub const fn slots_absent(slots: usize) -> u32 {
+    !(u32::MAX >> (32 - slots))
+}
+
+/// Entries of an I/O queue: `want`, or what the controller takes (`CAP.MQES` as a count). `None`: it takes no queue at all.
+pub const fn depth_of(want: u16, max_entries: u32) -> Option<u16> {
+    if max_entries < 2 {
+        None
+    } else if max_entries < want as u32 {
+        Some(max_entries as u16)
+    } else {
+        Some(want)
+    }
+}
+
+/// Command slots that fit in one queue of `depth` entries, which holds one less. With one queue they are all in it.
+pub const fn slots_for(want: usize, depth: u16) -> usize {
+    let most = depth as usize - 1;
+    if want < most { want } else { most }
+}
+
 /// Min of `maxq`, slots and CPUs, and at least one.
 pub fn queues_wanted(maxq: usize, slots: usize, cpus: usize) -> usize {
     maxq.min(slots).min(cpus).max(1)
@@ -126,9 +171,38 @@ pub fn slot_rank(t: usize, queues: usize, pref: usize, served: u32) -> usize {
     }
 }
 
+/// The queue kept for urgent commands: the last, where the controller serves an urgent queue first (`weighted`) and there is another for the rest.
+pub fn urgent_queue(weighted: bool, queues: usize) -> Option<usize> {
+    (weighted && queues > 1).then(|| queues - 1)
+}
+
+/// [`slot_rank`] beside a queue `lane` that only urgent commands use, and use first. `None`: not a slot for this command.
+pub fn slot_rank_for(urgent: bool, lane: Option<usize>, t: usize, queues: usize, pref: usize, served: u32) -> Option<usize> {
+    let rank = slot_rank(t, queues, pref, served);
+    match lane {
+        Some(l) if queue_of(t, queues) == l => urgent.then_some(if rank == 2 { 2 } else { 0 }),
+        Some(_) if urgent => Some(rank.max(1)),
+        _ => Some(rank),
+    }
+}
+
+/// Bits of a command id that name the slot. The rest count the commands that ran on it.
+const CID_SLOT_BITS: u32 = 5;
+const _: () = assert!(1 << CID_SLOT_BITS >= azos_drv_api::block::HW_TAGS_MAX);
+
+/// Command id of the command of generation `gen` on `slot`, so an answer to an earlier one is not taken for it, nor an Abort of an earlier one obeyed. Never 0xFFFF, which names no command in the controller's error log.
+pub const fn cid_of(slot: usize, gen: u32) -> u16 {
+    slot as u16 | ((gen % ((1 << (16 - CID_SLOT_BITS)) - 1)) as u16) << CID_SLOT_BITS
+}
+
+/// The late commands are aborted before the controller is reset: once each. One that outlived its Abort calls for the reset.
+pub const fn abort_first(late: u32, aborted: u32) -> bool {
+    late & aborted == 0 && !cfg!(feature = "nvme-reset-first-canary")
+}
+
 /// Slot a completion names, if `sq_id` is queue `qi` and the slot sits on that queue. Otherwise the controller broke the protocol.
 pub fn completion_slot(qi: usize, queues: usize, sq_id: u16, cid: u16, slots: usize) -> Option<usize> {
-    let slot = cid as usize;
+    let slot = cid as usize & ((1 << CID_SLOT_BITS) - 1);
     (sq_id == qid_of(qi) && slot < slots && queue_of(slot, queues) == qi).then_some(slot)
 }
 

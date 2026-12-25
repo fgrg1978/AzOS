@@ -44,23 +44,45 @@ fn get(number: u32) -> Option<Scope> {
     Some(Scope { connect: reach(0), listen: reach(1), dgram: reach(2) })
 }
 
-/// What a network object keeps of the capability it is made through: its deadline and every caveat but the ones that speak of the
-/// creating call (`caveat::inherited`). Every scope among them must hold, and one that names no scope holds for nothing.
+/// What a file or a network object keeps of the capability it is made through: its deadline and every caveat but the ones that speak
+/// of the creating call (`caveat::inherited`), and where it hangs. Every scope among the caveats must hold, and one that names no
+/// scope holds for nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Under {
+    /// The capability it hangs under ([`Warrant::parent`]), 0 none, and how deep.
+    pub(crate) parent: u64,
+    pub(crate) depth: u8,
+    /// It hangs beside the capability it is made through, not under it: recorded.
+    pub(crate) beside: bool,
     pub(crate) expiry_ns: u64,
     pub(crate) caveats: Caveats,
 }
 
 impl Under {
     /// No limit.
-    pub const NONE: Self = Self { expiry_ns: 0, caveats: Caveats::NONE };
+    pub const NONE: Self = Self { parent: 0, depth: 0, beside: false, expiry_ns: 0, caveats: Caveats::NONE };
 
     /// What an object made through a capability with warrant `w` keeps.
     pub(crate) fn of(w: &Warrant) -> Self {
         let kept = w.caveats.as_slice().iter().filter(|c| azos_abi::cap::caveat::inherited(c.kind));
         let caveats = kept.fold(Caveats::NONE, |list, c| list.with(*c).expect("no longer than the list it comes from"));
-        Self { expiry_ns: w.expiry_ns, caveats }
+        Self { expiry_ns: w.expiry_ns, caveats, ..Self::NONE }
+    }
+
+    /// The same, hung under `parent`, `depth` links below its root.
+    pub(crate) fn below(self, parent: u64, depth: u8) -> Self {
+        Self { parent, depth, ..self }
+    }
+
+    /// The warrant of the object.
+    pub(crate) fn warrant(&self) -> Warrant {
+        Warrant { parent: self.parent, depth: self.depth, expiry_ns: self.expiry_ns, caveats: self.caveats, ..Warrant::ROOT }
+    }
+
+    /// The limits alone, to compare them.
+    #[doc(hidden)]
+    pub fn limits(&self) -> Self {
+        self.below(0, 0)
     }
 
     /// The same without its scopes, for a stream: its one peer was held to them when it was made.

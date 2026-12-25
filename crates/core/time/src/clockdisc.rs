@@ -27,7 +27,9 @@
 //! about half the excess. A delay under [`Params::delay_floor_ns`] never
 //! reaches the filter, so one forged near zero cannot become its minimum.
 //! The samples that must agree before a step are counted per source: another
-//! source's samples between them do not restart the count. Products stay
+//! source's samples between them do not restart the count. A satellite receiver
+//! ([`source::GNSS`]) corrects a clock another source gave and never sets one:
+//! its radio signal can be forged by anyone in range. Products stay
 //! 64-bit while they fit, and 128-bit otherwise. A wrapped product would step
 //! the clock.
 
@@ -60,6 +62,9 @@ pub const FREQ_SHIFT_TRACK: u32 = 3;
 /// looks like a large rate.
 pub const MIN_FREQ_INTERVAL_NS: u64 = 4_000_000_000;
 
+/// How long after another reference's last accepted sample its delays still judge a receiver's.
+pub const REFERENCE_LIVE_NS: u64 = 3_600_000_000_000;
+
 /// Fractional ppb in the standing frequency, so a small update is not truncated away.
 const FREQ_FRAC_BITS: u32 = 16;
 
@@ -77,6 +82,9 @@ pub enum Cause {
     Floor = 3,
     /// The operator's step.
     Operator = 4,
+    /// A satellite receiver would have set the clock by itself, or carried it further than [`Params::panic_ns`] from
+    /// where another source last put it.
+    Alone = 5,
 }
 
 /// First second of `year` (UTC), as unix seconds, for years from 1970.
@@ -95,8 +103,10 @@ pub mod source {
     /// PTP from a master the signed topology pins (`[clock] trusted`). Its
     /// steps need no budget once the kernel trusts the label.
     pub const PTP_PINNED: u32 = 3;
+    /// A satellite receiver the kernel reads. 4 and 5 are roles of a `Clock` capability, not sources.
+    pub const GNSS: u32 = 6;
     /// Highest source id a sample may name.
-    pub const MAX: u32 = PTP_PINNED;
+    pub const MAX: u32 = GNSS;
 }
 
 /// Tunables for the phase and frequency loops.
@@ -236,6 +246,10 @@ pub struct Discipline {
     window_open: bool,
     floor_ns: u64,
     cause: Cause,
+    /// Wall minus monotonic clock where a source other than a receiver last put it, and when. `None` until a receiver asks:
+    /// what the clock says then is the RTC's or the operator's.
+    given_ns: Option<i128>,
+    given_at_ns: Option<u64>,
 }
 
 impl Discipline {
@@ -266,6 +280,8 @@ impl Discipline {
             window_open: false,
             floor_ns: p.floor_ns,
             cause: Cause::Source,
+            given_ns: None,
+            given_at_ns: None,
         }
     }
 
@@ -278,9 +294,9 @@ impl Discipline {
     }
 
     /// Trust the samples of `source`: its steps need no budget. `false` for
-    /// an id no sample may carry.
+    /// an id no sample may carry, and for a receiver's.
     pub fn trust(&mut self, source: u32) -> bool {
-        if !(1..=source::MAX).contains(&source) {
+        if !(1..=source::MAX).contains(&source) || source == source::GNSS {
             return false;
         }
         self.trusted |= 1 << source;
@@ -374,17 +390,53 @@ impl Discipline {
     /// (unix nanoseconds). `offset_ns` is reference minus our wall clock
     /// (positive: we lag). `delay_ns` is the round trip. Call
     /// [`tick`](Self::tick) first so the phase matches `now_ns`.
+    ///
+    /// For [`source::GNSS`] `delay_ns` is how late the time may be: an offset within it says nothing.
     pub fn sample(&mut self, now_ns: u64, wall_ns: u64, offset_ns: i64, delay_ns: u64, source: u32) -> Verdict {
+        let verdict = self.judge(now_ns, wall_ns, offset_ns, delay_ns, source);
+        if source != source::GNSS && matches!(verdict, Verdict::Slewed | Verdict::Stepped { .. }) {
+            self.given_ns = Some(wall_ns as i128 - now_ns as i128 + offset_ns as i128);
+            self.given_at_ns = Some(now_ns);
+        }
+        verdict
+    }
+
+    /// Why a receiver's sample may not move the clock by `offset_ns`: nothing has set it, or it would end further than
+    /// `panic_ns` from where another source put it, however many samples and whatever rate took it there.
+    fn alone(&mut self, now_ns: u64, wall_ns: u64, offset_ns: i64) -> Option<i64> {
+        if self.state == State::Unset {
+            return Some(0);
+        }
+        let apart = wall_ns as i128 - now_ns as i128;
+        let given = *self.given_ns.get_or_insert(apart);
+        ((apart + offset_ns as i128 - given).unsigned_abs() > self.p.panic_ns as u128).then_some(self.p.panic_ns)
+    }
+
+    fn judge(&mut self, now_ns: u64, wall_ns: u64, offset_ns: i64, delay_ns: u64, source: u32) -> Verdict {
+        let receiver = source == source::GNSS;
         if delay_ns < self.p.delay_floor_ns && !cfg!(feature = "clock-delay-floor-skip-canary") {
             self.rejected = self.rejected.saturating_add(1);
             return Verdict::Filtered;
         }
         let min = self.min_delay(delay_ns);
-        // Kept even when this sample is dropped, so a delay that stays high ages out.
-        self.remember_delay(delay_ns);
-        if delay_ns > self.p.max_delay_ns || delay_ns > min.saturating_mul(2).saturating_add(DELAY_SLACK_NS) {
+        // Kept even when this sample is dropped, so a delay that stays high ages out. A receiver's is not a round trip:
+        // kept, a precise one would drop every sample of the network and leave the receiver alone with the clock.
+        if !receiver {
+            self.remember_delay(delay_ns);
+        }
+        let judged = !receiver || self.given_at_ns.is_some_and(|at| now_ns.saturating_sub(at) < REFERENCE_LIVE_NS);
+        if delay_ns > self.p.max_delay_ns || (judged && delay_ns > min.saturating_mul(2).saturating_add(DELAY_SLACK_NS)) {
             self.rejected = self.rejected.saturating_add(1);
             return Verdict::Filtered;
+        }
+        if receiver {
+            if offset_ns.unsigned_abs() <= delay_ns {
+                return Verdict::Filtered;
+            }
+            if let Some(limit) = self.alone(now_ns, wall_ns, offset_ns) {
+                self.source = source;
+                return self.refuse(offset_ns, limit, Cause::Alone);
+            }
         }
         self.source = source;
         let trusted = self.is_trusted(source);
@@ -455,6 +507,7 @@ impl Discipline {
     /// floor. It does not count against the window.
     pub fn operator_step(&mut self, now_ns: u64, delta_ns: i64) -> Verdict {
         self.cause = Cause::Operator;
+        (self.given_ns, self.given_at_ns) = (None, None);
         self.step(now_ns, delta_ns, 0)
     }
 

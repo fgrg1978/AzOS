@@ -9,6 +9,8 @@
 //!              task holds a system power assertion; no row to freeze holds a
 //!              live effect; one CPU is online; the caller holds a wake source
 //!   record     Rule::Suspend, Admit, state ENTER
+//!   notify     ring-3 drivers take their devices down, while they can still
+//!              run; what a gate counts and a program changes is read again
 //!   freeze     user tasks stop at their next return to user mode
 //!   quiesce    devices go down through runtime PM (DevicePower::suspend)
 //!   save       the CPU and interrupt state the sleep will not keep; a wake
@@ -19,6 +21,7 @@
 //!   restore    reverse of save
 //!   unquiesce  reverse of quiesce
 //!   thaw       reverse of freeze
+//!   unnotify   reverse of notify
 //!   boot clock the suspended time is added to the boot offset (CLOCK_BOOTTIME)
 //!   record     Rule::Suspend, Admit, state RESUME
 //! ```
@@ -83,6 +86,8 @@ pub enum Reason {
     /// `detail`), or fired on the way down. Steps already taken are undone
     /// and the machine stays up.
     WakePending = 15,
+    /// A ring-3 driver's device stayed up, or its driver did not answer.
+    DriverBusy = 16,
 }
 
 impl Reason {
@@ -109,6 +114,7 @@ impl Reason {
             13 => Reason::Asserted,
             14 => Reason::EffectLive,
             15 => Reason::WakePending,
+            16 => Reason::DriverBusy,
             _ => return None,
         })
     }
@@ -130,6 +136,7 @@ impl Reason {
             Reason::InProgress => "another suspend is running",
             Reason::Asserted => "a task holds a power assertion",
             Reason::EffectLive => "a row to freeze holds a live effect",
+            Reason::DriverBusy => "a ring-3 driver's device stayed up",
             Reason::WakePending => "a wake source fired",
         }
     }
@@ -266,6 +273,13 @@ pub trait Platform {
     /// A wake source fired since the freeze.
     fn wake_pending(&self) -> bool;
 
+    /// Ask every ring-3 driver to take its device down (`DevicePower::suspend`), while it can run.
+    /// All or nothing, as [`quiesce`](Platform::quiesce).
+    fn notify(&self) -> Result<(), u32>;
+
+    /// Reverse of [`notify`](Platform::notify), once the drivers run again. Returns how many devices stayed down.
+    fn unnotify(&self) -> u32;
+
     /// Keep user tasks from being picked. The caller, drivers doing quiesce,
     /// and kernel tasks stay runnable.
     fn freeze(&self) -> Result<(), ()>;
@@ -362,6 +376,17 @@ fn sleep<P: Platform + ?Sized>(p: &P, subject: u32) -> Result<(), i32> {
     }
 }
 
+fn asserted<P: Platform + ?Sized>(p: &P) -> Option<Refusal> {
+    let held = p.assertions();
+    (held > 0).then_some(Refusal { reason: Reason::Asserted, blockers: held, detail: 0 })
+}
+
+fn effect_live<P: Platform + ?Sized>(p: &P) -> Option<Refusal> {
+    let effects = p.live_effects();
+    let skipped = cfg!(feature = "suspend-effect-gate-canary");
+    (effects > 0 && !skipped).then_some(Refusal { reason: Reason::EffectLive, blockers: effects, detail: 0 })
+}
+
 /// Suspend for `caller`. Returns when the machine is back, or why it stayed
 /// up. Records are about `subject`, the caller's domain.
 pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
@@ -372,9 +397,8 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     if let Err(reason) = p.support() {
         return refuse(p, subject, Refusal::of(reason));
     }
-    let held = p.assertions();
-    if held > 0 {
-        return refuse(p, subject, Refusal { reason: Reason::Asserted, blockers: held, detail: 0 });
+    if let Some(r) = asserted(p) {
+        return refuse(p, subject, r);
     }
     if !p.hold_cpus() {
         return refuse(p, subject, Refusal { reason: Reason::CpusOnline, blockers: 1, detail: 0 });
@@ -390,9 +414,8 @@ fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     if others > 0 {
         return refuse(p, subject, Refusal { reason: Reason::CpusOnline, blockers: others, detail: 0 });
     }
-    let effects = p.live_effects();
-    if effects > 0 && !cfg!(feature = "suspend-effect-gate-canary") {
-        return refuse(p, subject, Refusal { reason: Reason::EffectLive, blockers: effects, detail: 0 });
+    if let Some(r) = effect_live(p) {
+        return refuse(p, subject, r);
     }
     if p.wake_sources(caller) == 0 {
         return refuse(p, subject, Refusal { reason: Reason::NoWakeSource, blockers: 1, detail: 0 });
@@ -402,16 +425,29 @@ fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     }
 
     p.record(subject, Record { verdict: Verdict::Admit, state: STATE_ENTER, blockers: 0, reason: 0 });
+    if !cfg!(feature = "suspend-skips-notice-canary") {
+        if let Err(up) = p.notify() {
+            return refuse(p, subject, Refusal { reason: Reason::DriverBusy, blockers: up, detail: 0 });
+        }
+    }
+    // Programs ran while the drivers answered.
+    if let Some(r) = asserted(p).or_else(|| effect_live(p)) {
+        p.unnotify();
+        return refuse(p, subject, r);
+    }
     if p.freeze().is_err() {
+        p.unnotify();
         return refuse(p, subject, Refusal::of(Reason::FreezeFailed));
     }
     if let Err(busy) = p.quiesce() {
         p.thaw();
+        p.unnotify();
         return refuse(p, subject, Refusal { reason: Reason::DeviceBusy, blockers: busy, detail: 0 });
     }
     if p.save().is_err() {
         p.unquiesce();
         p.thaw();
+        p.unnotify();
         return refuse(p, subject, Refusal::of(Reason::SaveFailed));
     }
 
@@ -419,16 +455,18 @@ fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
         p.restore();
         p.unquiesce();
         p.thaw();
+        p.unnotify();
         return refuse(p, subject, Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 });
     }
 
     let before = p.clocks();
     let entered = sleep(p, subject);
 
-    // Newest step first: restore, then devices, then tasks.
+    // Newest step first: restore, then devices, then tasks, then the drivers among them.
     p.restore();
-    let unresumed = p.unquiesce();
+    let mut unresumed = p.unquiesce();
     p.thaw();
+    unresumed += p.unnotify();
     if let Err(code) = entered {
         return refuse(p, subject, Refusal { reason: Reason::EnterFailed, blockers: 0, detail: code });
     }

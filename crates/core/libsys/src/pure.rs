@@ -148,11 +148,3 @@ pub use azos_abi::syscall_nr::{port_event_decode, PortEventInfo};
 pub fn kernel_serves(kernel: azos_abi::version::Version) -> bool {
     kernel.serves(azos_abi::ABI).is_ok()
 }
-
-/// Is the vDSO's page word one a program built for page `floor` runs on: a layout that has the word (1.2, same major)
-/// and a power of two from `floor` to 64 KiB?
-pub fn page_word_valid(layout_word: u32, word: u32, floor: usize) -> bool {
-    let required = azos_abi::version::Version::new(azos_abi::vdso::VDSO_LAYOUT.major, azos_abi::vdso::VDSO_LAYOUT_MINOR_PAGE_SIZE);
-    azos_abi::version::Version::from_word(layout_word).serves(required).is_ok()
-        && azos_abi::vdso::page_word_ok(word, floor)
-}

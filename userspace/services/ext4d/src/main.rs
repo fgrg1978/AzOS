@@ -10,18 +10,20 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
+mod gather;
 mod lane;
 mod service;
 
 use azos_abi::cap::{CapPerms, SHM_FS_SHARE};
-use azos_devif::fs::{DirIdl, NodeIdl, DIR_ID};
+use azos_devif::fs::{DirIdl, NodeIdl, DIR_ID, REGION_GUID_BYTES};
 use azos_devif::BlockCall;
-use azos_ext4::{BlockSource, IoError, Volume};
+use azos_ext4::{BlockSource, IoError, Slot, Volume};
 use azos_libsys as sys;
 use azos_srv::sys::Calls;
 use azos_srv::{Handler, Server};
 use azos_abi::ipc_msg::{MsgDesc, MSG_BADGED};
-use lane::{Lane, Port};
+use gather::{Gather, SECTOR};
+use lane::{Naps, Port, Rings};
 use service::{Host, Service};
 
 fn log(line: &[u8]) {
@@ -31,16 +33,9 @@ fn log(line: &[u8]) {
 const WINDOW: usize = azos_ext4::MAX_BLOCK;
 /// Superblock, a descriptor block, inode table blocks, and the directory being walked.
 const WINDOWS: usize = 16;
-const SECTOR: u64 = 512;
-/// The kernel's wait for one answer (`FS_EXT4_RING3_REPLY_MS`).
+/// The longest wait for one block entry (`FS_EXT4_RING3_REPLY_MS`).
 const BLOCK_WAIT_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
-
-struct Dev {
-    lane: Lane<RingPort>,
-    /// The most bytes one entry reads: the ring's window.
-    window: usize,
-    bytes: u64,
-}
+const PAUSE_MIN_NS: u64 = 50_000;
 
 struct RingPort {
     ring: sys::ring::Ring<'static>,
@@ -49,12 +44,10 @@ struct RingPort {
     badge: u32,
 }
 
-/// File data is not kept. The kernel's page cache holds what a client read.
-struct Disk {
-    dev: Dev,
-    cache: [(u64, u64); WINDOWS],
-    data: &'static mut [[u8; WINDOW]; WINDOWS],
-    clock: u64,
+impl RingPort {
+    fn open(badge: u32) -> Option<RingPort> {
+        sys::ring::setup().ok().map(|ring| RingPort { entries: ring.room(), ring, badge })
+    }
 }
 
 fn word(c: &sys::ring::Cqe) -> i32 {
@@ -62,52 +55,62 @@ fn word(c: &sys::ring::Cqe) -> i32 {
 }
 
 impl Port for RingPort {
-    fn queue(&mut self, sector: u64, len: usize, tag: u64) -> bool {
-        len <= self.ring.data_len() && self.ring.block(false, self.badge, 0, len as u32, sector, tag)
+    fn window(&self) -> usize {
+        self.ring.data_len()
+    }
+    fn queue(&self, sector: u64, len: usize, tag: u64) -> bool {
+        self.ring.block(false, self.badge, 0, len as u32, sector, tag)
     }
     fn untaken(&self) -> bool {
         self.ring.room() < self.entries
     }
-    fn enter(&mut self, each: &mut dyn FnMut(u64, i32)) -> bool {
+    fn enter(&self, each: &mut dyn FnMut(u64, i32)) -> bool {
         sys::ring::enter_and_drain(&self.ring, |c| each(c.tag(), word(&c))).is_ok()
     }
-    fn pop(&mut self) -> Option<(u64, i32)> {
+    fn pop(&self) -> Option<(u64, i32)> {
         self.ring.pop().map(|c| (c.tag(), word(&c)))
     }
-    fn copy(&mut self, out: &mut [u8]) {
-        let n = out.len().min(self.ring.data_len());
-        // SAFETY: `n` is within the ring's data buffer and `out`; no entry that names the buffer is in flight ([`Lane`]).
-        unsafe { core::ptr::copy_nonoverlapping(self.ring.data(), out.as_mut_ptr(), n) };
-    }
-    fn nap(&mut self) {
-        sys::sleep(1);
+    fn copy(&self, skip: usize, out: &mut [u8]) {
+        assert!(skip + out.len() <= self.ring.data_len());
+        // SAFETY: inside the ring's data buffer (checked above); no entry that names the buffer is in flight ([`Rings`]).
+        unsafe { core::ptr::copy_nonoverlapping(self.ring.data().add(skip), out.as_mut_ptr(), out.len()) };
     }
 }
 
-impl Dev {
+struct Clock {
+    waiting_since: u64,
+}
+
+impl Naps for Clock {
+    fn nap(&mut self, idle: u32) -> bool {
+        let now = sys::vdso_now_ns();
+        if idle == 0 {
+            self.waiting_since = now;
+        }
+        if now.saturating_sub(self.waiting_since) >= BLOCK_WAIT_MS * 1_000_000 {
+            return false;
+        }
+        let _ = sys::time::sleep_for(PAUSE_MIN_NS << idle.min(4));
+        true
+    }
+}
+
+/// File data is not kept. The kernel's page cache holds what a client read.
+struct Disk {
+    rings: Gather<Rings<RingPort, Clock>>,
+    badge: u32,
+    bytes: u64,
+    cache: [(u64, u64); WINDOWS],
+    data: &'static mut [[u8; WINDOW]; WINDOWS],
+    clock: u64,
+}
+
+impl Disk {
     fn raw(&mut self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let end = off.checked_add(buf.len() as u64).ok_or(IoError)?;
-        if end > self.bytes {
+        if off.checked_add(buf.len() as u64).is_none_or(|end| end > self.bytes) {
             return Err(IoError);
         }
-        let mut bounce = [0u8; azos_abi::io_ring::DATA_SIZE];
-        let room = bounce.len().min(self.window) / SECTOR as usize * SECTOR as usize;
-        if room == 0 {
-            return Err(IoError);
-        }
-        let mut at = off;
-        while at < end {
-            let first = at / SECTOR;
-            let skip = (at % SECTOR) as usize;
-            let want = ((end - at) as usize + skip).div_ceil(SECTOR as usize) * SECTOR as usize;
-            let chunk = want.min(room);
-            self.lane.read(first, &mut bounce[..chunk], BLOCK_WAIT_MS)?;
-            let n = (chunk - skip).min((end - at) as usize);
-            let o = (at - off) as usize;
-            buf[o..o + n].copy_from_slice(&bounce[skip..skip + n]);
-            at += n as u64;
-        }
-        Ok(())
+        self.rings.read(off, buf)
     }
 }
 
@@ -116,17 +119,17 @@ impl BlockSource for Disk {
         let base = off / WINDOW as u64 * WINDOW as u64;
         let inner = (off - base) as usize;
         if inner + buf.len() > WINDOW {
-            return self.dev.raw(off, buf);
+            return self.raw(off, buf);
         }
         self.clock += 1;
         let slot = match self.cache.iter().position(|&(b, used)| used != 0 && b == base) {
             Some(s) => s,
             None => {
                 let s = (0..WINDOWS).min_by_key(|&i| self.cache[i].1).unwrap_or(0);
-                let n = (self.dev.bytes - base).min(WINDOW as u64) as usize;
+                let n = self.bytes.checked_sub(base).ok_or(IoError)?.min(WINDOW as u64) as usize;
                 // The slot names nothing while it is read, so a failed read claims nothing.
                 self.cache[s] = (0, 0);
-                self.dev.raw(base, &mut self.data[s][..n])?;
+                self.rings.read(base, &mut self.data[s][..n])?;
                 s
             }
         };
@@ -136,11 +139,35 @@ impl BlockSource for Disk {
     }
 
     fn read_data(&mut self, off: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        self.dev.raw(off, buf)
+        self.raw(off, buf)
+    }
+
+    /// Through the whole cache as one buffer, so every lane is in use.
+    fn stream(&mut self, off: u64, len: u64, sink: &mut dyn FnMut(&[u8])) -> Result<(), IoError> {
+        if off.checked_add(len).is_none_or(|end| end > self.bytes) {
+            return Err(IoError);
+        }
+        let badge = self.badge;
+        self.rings.lanes.ports.widen(|| RingPort::open(badge));
+        self.cache = [(0, 0); WINDOWS];
+        let buf = self.data.as_flattened_mut();
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(buf.len() as u64) as usize;
+            self.rings.read(off + done, &mut buf[..n])?;
+            sink(&buf[..n]);
+            done += n as u64;
+        }
+        Ok(())
+    }
+
+    fn stream_end(&mut self) {
+        self.rings.lanes.narrow();
+        self.rings.narrowed();
     }
 
     fn len(&self) -> u64 {
-        self.dev.bytes
+        self.bytes
     }
 }
 
@@ -173,9 +200,14 @@ impl Host for Kernel {
     }
 }
 
-/// The partition this row was granted: the first `block.part.<n>` it holds.
-fn partition() -> Option<(azos_abi::cap::HandleWord, u32)> {
-    (1..=azos_devif::block::PARTS).find_map(|b| sys::dev::lookup(sys::dev::key::BLOCK, b).map(|h| (h, b)))
+/// The partition to serve: the one the kernel names at the end of the region, through the capability this row was granted for it.
+fn partition(region: &[u8]) -> Option<(azos_abi::cap::HandleWord, u32)> {
+    let guid: &[u8; REGION_GUID_BYTES] = region.last_chunk()?;
+    if *guid == [0; REGION_GUID_BYTES] {
+        return None;
+    }
+    let badge = azos_devif::block::badge_of_guid(guid);
+    sys::dev::lookup(sys::dev::key::BLOCK, badge).map(|h| (h, badge))
 }
 
 fn map_share() -> Option<&'static mut [u8]> {
@@ -188,12 +220,19 @@ fn map_share() -> Option<&'static mut [u8]> {
 
 /// Statics, past the stack.
 static WINDOWS_MEM: sys::Lock<[[u8; WINDOW]; WINDOWS]> = sys::Lock::new([[0; WINDOW]; WINDOWS]);
+/// Room for the blocks a journal changed, 16 bytes each. Untouched pages of it on a clean volume.
+static SLOTS: sys::Lock<[Slot; azos_limits::FS_EXT4_RING3_REPLAY_SLOTS]> =
+    sys::Lock::new([Slot::FREE; azos_limits::FS_EXT4_RING3_REPLAY_SLOTS]);
 static SERVICE: sys::Lock<Option<Service<Disk, Kernel>>> = sys::Lock::new(None);
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
-    let Some((part, badge)) = partition() else {
-        log(b"[EXT4D] no partition granted: nothing to serve\n");
+    let Some(region) = map_share() else {
+        log(b"[EXT4D] no shared region: nothing to serve\n");
+        sys::exit(0);
+    };
+    let Some((part, badge)) = partition(region) else {
+        log(b"[EXT4D] no partition named and granted: nothing to serve\n");
         sys::exit(0);
     };
     let sectors = match sys::dev::value(sys::dev::BlockClient::new(sys::dev::Ep(part)).sectors()) {
@@ -203,26 +242,24 @@ fn main() -> ! {
             sys::exit(0);
         }
     };
-    let Ok(ring) = sys::ring::setup() else {
+    let Some(ring) = RingPort::open(badge) else {
         log(b"[EXT4D] no io_ring\n");
         sys::exit(0);
     };
     let disk = Disk {
-        dev: Dev { window: ring.data_len(), lane: Lane::new(RingPort { entries: ring.room(), ring, badge }), bytes: sectors * SECTOR },
+        rings: Gather::new(Rings::new(ring, Clock { waiting_since: 0 })),
+        badge,
+        bytes: sectors.saturating_mul(SECTOR as u64),
         cache: [(0, 0); WINDOWS],
         data: WINDOWS_MEM.lock().leak(),
         clock: 0,
     };
     let source = sys::caps::lookup_endpoint(b"ext4", CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::DELEGATE), CapPerms::NONE);
-    let Some(region) = map_share() else {
-        log(b"[EXT4D] no shared region: nothing to serve\n");
-        sys::exit(0);
-    };
     let Ok(source) = source else {
         log(b"[EXT4D] no endpoint to serve\n");
         sys::exit(0);
     };
-    let vol = match Volume::mount(disk) {
+    let vol = match Volume::mount_replaying(disk, SLOTS.lock().leak()) {
         Ok(v) => v,
         Err(e) => {
             let mut line = [0u8; 96];
@@ -231,6 +268,9 @@ fn main() -> ! {
             sys::exit(0);
         }
     };
+    if vol.replayed().is_some() {
+        log(b"[EXT4D] the volume was not unmounted: its journal is replayed in memory\n");
+    }
     log(b"[EXT4D] serving a read-only ext4 volume on endpoint.ext4\n");
     let svc = SERVICE.lock().leak();
     *svc = Some(Service::new(vol, Kernel { region, source }));
@@ -250,6 +290,10 @@ fn refusal(out: &mut [u8; 96], e: azos_ext4::MountError) -> usize {
         M::Incompat(_) => b"an incompatible feature it does not read",
         M::RoCompat(_) => b"bigalloc",
         M::NeedsRecovery => b"the journal needs recovery",
+        M::Journal => b"the journal does not add up",
+        M::JournalFeature(_) => b"a journal feature it does not read",
+        M::JournalDamaged(_) => b"a committed transaction of the journal is damaged",
+        M::JournalTooLarge => b"the journal needs more FS_EXT4_RING3_REPLAY_SLOTS",
         M::ChecksumType(_) => b"checksum type",
         M::SuperChecksum => b"superblock checksum",
         M::Group(_) => b"group descriptor",

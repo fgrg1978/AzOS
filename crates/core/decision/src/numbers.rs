@@ -56,6 +56,10 @@ numbers! {
         Platform = 3,
         /// A `[volume.NAME]` row: `why` is a [`VolumeWhy`].
         Volume = 4,
+        /// The blank disk an installer asked for: `why` is an [`InstallWhy`].
+        InstallTarget = 5,
+        /// What the ACPI firmware offers a ring-3 service: `id` is the FNV-1a hash of its name.
+        AcpiFirmware = 6,
     }
     /// `device-admission` `why` on [`DeviceBus::Volume`]. The other buses have `hwbus::policy::Refusal::code`.
     VolumeWhy {
@@ -63,6 +67,31 @@ numbers! {
         WrongKey = 4,
         DamagedReadOnly = 5,
         DamagedNotMounted = 6,
+    }
+    /// `device-admission` `why` on [`DeviceBus::InstallTarget`]. A person answers on the trusted screen.
+    InstallWhy {
+        /// The disk is on the screen.
+        Asked = 16,
+        /// They said yes: the installer may write all of it.
+        Opened = 17,
+        /// They did not, in time.
+        Refused = 18,
+        /// No trusted screen to ask on.
+        CannotAsk = 19,
+        /// The screen asks whether a used disk may be erased.
+        EraseAsked = 20,
+        /// Zeros over its tables and the heads of its file systems: it has no command that erases it and nothing else.
+        Erased = 21,
+        /// They said yes, and the disk is not blank.
+        EraseFailed = 22,
+        /// The task that asked ended first.
+        AskerEnded = 23,
+        /// At boot, about no disk: what this build does with a used one is weaker than its security level's default.
+        WeakerRule = 24,
+        /// The disk erased all of itself, and what it held was looked for after.
+        ErasedWhole = 26,
+        /// As `Erased`, on a disk whose own erase failed or could not be proven.
+        ErasedEdgesOnly = 27,
     }
     /// `boot-chain` subject. `reason` is each stage's own.
     BootStage {
@@ -73,8 +102,10 @@ numbers! {
         ServiceImage = 5,
         Microcode = 6,
         SystemImage = 7,
-        /// A program image of the topology.
+        /// A program image that cannot be read at boot.
         ProgramImage = 8,
+        /// The partition the loader booted from.
+        BootPartition = 9,
         /// The kernel's own page-table protection, read back.
         PageTables = 0x4D4D_0001,
     }
@@ -89,6 +120,8 @@ numbers! {
         ProtectionRegister = 4,
         /// x86_64: it cannot deny writes to the page-table pool.
         PageTableLock = 5,
+        /// It is open to a core defect the boot CPU is not: the values are `azos_arch_api::vuln::open_mask`s. Admit: it runs.
+        CoreDefect = 6,
     }
     /// `line-grant` `why`.
     LineWhy {
@@ -130,6 +163,8 @@ numbers! {
         TableFull = 2,
         /// A device's registers or ports arrive in a task that holds a slot: the vector word is the capability's resource.
         BesideSlot = 3,
+        /// A vector of a PCI function past the `irq.vectors` of its `[device.NAME]` row (one without it).
+        OverCeiling = 4,
         /// A queue's vector whose device has no CPU left that is online and not isolated: held masked, the queue is polled. The vector word is its descriptor.
         NoHousekeeping = 5,
     }
@@ -223,6 +258,20 @@ numbers! {
         OpenWithoutRows = 8,
         /// Too many failures: `class` is then the route.
         PortIgnored = 9,
+        /// A device that can type, plugged in after boot: its code is on the trusted screen.
+        AwaitingConfirm = 10,
+        Confirmed = 11,
+        /// Too many wrong codes, no code in time, or too soon after a refusal.
+        ConfirmRefused = 12,
+        FirstAtBoot = 13,
+        /// No trusted screen can show a code.
+        CannotAsk = 14,
+        /// A signed row names the device.
+        NamedByRow = 15,
+        /// Let in from an accepted keyboard.
+        Vouched = 16,
+        /// Trusted before a reset of the controller, and never unplugged.
+        KeptOverReset = 17,
     }
     /// `login` `method`.
     LoginMethod {

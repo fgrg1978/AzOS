@@ -245,21 +245,31 @@ const SYS_FUNC_SEL: &[(u32, u16, u8, u8)] = &[
     (82, 0x29c, 0, 2),
 ];
 
+/// The other driver of the SYS block's `dout` and `doen` words, which is the GPIO driver. It owns their lock, and a stop
+/// writes `dout` with no lock at all, so while it is bound a pad's entry is changed through it. Pin and selector in; `None`:
+/// it does not drive this block now, the caller writes the word. `false`: refused, a stop holds the pin.
+#[derive(Clone, Copy)]
+pub struct PadWords {
+    pub dout: fn(pin: u32, sel: u32) -> Option<bool>,
+    pub doen: fn(pin: u32, sel: u32) -> Option<bool>,
+}
+
 /// Pad controller for one block, SYS or AON.
 pub struct Jh7110Iomux<M> {
     win: M,
     block: Block,
+    shared: Option<PadWords>,
 }
 
 impl<M: Mmio> Jh7110Iomux<M> {
     /// SYS block. Registers start at the base of `win` (`0x1304_0000`).
     pub const fn sys(win: M) -> Self {
-        Jh7110Iomux { win, block: Block::Sys }
+        Jh7110Iomux { win, block: Block::Sys, shared: None }
     }
 
     /// AON block. Registers start at the base of `win` (`0x1702_0000`).
     pub const fn aon(win: M) -> Self {
-        Jh7110Iomux { win, block: Block::Aon }
+        Jh7110Iomux { win, block: Block::Aon, shared: None }
     }
 
     /// The block named by `compatible`, over the window for the node's `reg`.
@@ -312,6 +322,26 @@ impl<M: Mmio> Jh7110Iomux<M> {
         }
     }
 
+    /// Change `dout` and `doen` entries through `w`. The AON block has no other driver.
+    pub fn share(&mut self, w: PadWords) {
+        if self.block == Block::Sys {
+            self.shared = Some(w);
+        }
+    }
+
+    /// Entry `n` of the bank at `off`, through its other driver when that one is bound.
+    fn select(&self, via: Option<fn(u32, u32) -> Option<bool>>, off: usize, n: u32, f: Fld, sel: u32) -> Result<()> {
+        match via.and_then(|other| other(n, sel)) {
+            Some(true) => Ok(()),
+            Some(false) => Err(Error::Constraint),
+            None => {
+                let (a, f) = Self::lane(off, n, f);
+                self.rmw(a, f, sel);
+                Ok(())
+            }
+        }
+    }
+
     fn gpiomux(&self, word: u32) -> Result<()> {
         let l = self.layout();
         let pin = word & 0xff;
@@ -330,16 +360,13 @@ impl<M: Mmio> Jh7110Iomux<M> {
         }
         let n = pin - l.mux_first;
         if dout != DOUT_NONE {
-            let (a, f) = Self::lane(l.dout_off, n, l.dout);
-            self.rmw(a, f, dout);
+            self.select(self.shared.map(|w| w.dout), l.dout_off, n, l.dout, dout)?;
         }
         if gpi != GPI_NONE {
             let (a, f) = Self::lane(l.sig_in_off, gpi, l.sig_in);
             self.rmw(a, f, n + 2);
         }
-        let (a, f) = Self::lane(0, n, l.doen);
-        self.rmw(a, f, doen);
-        Ok(())
+        self.select(self.shared.map(|w| w.doen), 0, n, l.doen, doen)
     }
 
     fn funcsel(&self, word: u32) -> Result<()> {

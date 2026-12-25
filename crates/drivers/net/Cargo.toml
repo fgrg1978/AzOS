@@ -13,13 +13,46 @@ net-queue-no-end-ring = []
 net-queue-no-full-ring = []
 # ...a batch is closed only on NICs still in the table; a USB slot keeps its doorbell state.
 net-queue-gated-end = []
+# net_queue.rs canary (only the first NIC of a driver gets a number): the gate's host row only.
+net-queue-one-a-driver-canary = []
+# net_queue.rs canary (a NIC whose task wakes the poller costs the poll period too): the gate's host row only.
+net-queue-global-poll-canary = []
 # dwmac.rs canary (the transmit reclaim frees a completion on a frame never announced to the device): the gate's host row only.
 dwmac-tx-announced-canary = []
+# dwmac.rs canary (bring-up waits for the link): the gate's host row only.
+dwmac-link-wait-canary = []
 net-queue-no-slot-reset = []
 # e1000e.rs canary (the transmit reclaim frees a completion on a descriptor never handed to the controller): the gate's host row only.
 nic-tx-announced-canary = []
+# e1000e.rs canary (every device id passes for the 82574L): the gate's host row only.
+e1000e-any-id-canary = []
 # pci_nic.rs canary (a send that finds the transmit ring wedged resets the controller in its own call): the gate's host row only.
 nic-tx-reset-inline-canary = []
+# pci_nic.rs canary (bring-up spins until the link is up): the gate's host row only.
+nic-link-wait-canary = []
+# pci_nic.rs canaries (receive interrupts stay armed during a drain; the throttle register is not written): the gate's host rows only.
+nic-no-rx-mask-canary = []
+nic-no-throttle-canary = []
+# pci_nic.rs canary (a reset leaves the PCIe master running): the gate's host row only.
+nic-no-master-stop-canary = []
+# pci_nic.rs canary (a received frame is copied before the stack sees it): the gate's host row only.
+nic-rx-copy-canary = []
+# pci_nic.rs canary (a reset forgets the multicast filter): the gate's host row only.
+nic-filter-lost-canary = []
+# stamp.rs canary (what the controller latched for a frame is not read): the gate's host row only.
+nic-stamp-unread-canary = []
+# stamp.rs canary (a received stamp goes to the frame at hand, whosever it is), pci_nic.rs canary (a frame asks for a departure stamp while
+# another's is due): the gate's host rows only.
+nic-stamp-unmatched-canary = []
+nic-stamp-latch-shared-canary = []
+# pci_nic.rs canary (a reset leaves every flow on receive queue 0): the gate's host row only.
+nic-spread-lost-canary = []
+# pci_nic.rs canary (a reset does not wait for another queue's consumer to finish its frame): the gate's host row only.
+nic-reset-under-reader-canary = []
+# pci_nic.rs canaries (a reset lets interrupts come before frames are lent again; every receive queue reads the one stamp latch): the gate's
+# host rows only.
+nic-lending-late-canary = []
+nic-stamp-any-queue-canary = []
 # The SoC driver sets, forwarded by the kernel's `starfive` / `spacemit` (Kconfig SOC_STARFIVE, SOC_SPACEMIT).
 starfive = []
 spacemit = []

@@ -34,8 +34,8 @@ iommu_pool_verdict() { # iommu_pool_verdict <log> <flavour> <PASS|CANARY> <trap 
     bad; echo "      $why — log kept: $log"
 }
 # Two NVMe controllers behind the unit: the driver takes the first, which
-# translates and serves the FAT32 volume; the second is left unbound
-# (`not used: AlreadyUp`) and settle blocks it. The canary
+# translates and serves the FAT32 volume; the second has no place
+# (NVME_CONTROLLERS=1: `not used: NotBootDisk`), is not touched, and settle blocks it. The canary
 # (`canary=iommu-fail-open`) leaves it in pass-through.
 iommu_nvme2_verdict() { # iommu_nvme2_verdict <log> <flavour> <PASS|CANARY> <trap ERE>
     local log="$1" flavour="$2" expect="$3" why="" bdf
@@ -43,8 +43,8 @@ iommu_nvme2_verdict() { # iommu_nvme2_verdict <log> <flavour> <PASS|CANARY> <tra
         bad; echo "      the kernel took an exception — log kept: $log"; return
     fi
     grep -aqF "[IOMMU] $flavour at " "$log" || why="no '[IOMMU] $flavour at' line: the unit was not found or not brought up"
-    bdf="$(grep -aE 'NVME\] controller [0-9a-f:.]+ not used: AlreadyUp' "$log" | sed -n 's/.*controller \([0-9a-f:.]*\) .*/\1/p' | sed -n 1p)"
-    [ -z "$why" ] && [ -z "$bdf" ] && why="the second controller's driver did not give up (AlreadyUp)"
+    bdf="$(grep -aE 'NVME\] controller [0-9a-f:.]+ not used: NotBootDisk' "$log" | sed -n 's/.*controller \([0-9a-f:.]*\) .*/\1/p' | sed -n 1p)"
+    [ -z "$why" ] && [ -z "$bdf" ] && why="the second controller's driver did not give up (NotBootDisk)"
     [ -z "$why" ] && ! grep -aqE 'IOMMU\] [0-9a-f:.]+ nvme: translating' "$log" && why="the first controller does not translate"
     [ -z "$why" ] && ! grep -aqF "[NVME] DMA translated by $flavour:" "$log" && why="the driver did not say its DMA is translated by $flavour"
     if [ -z "$why" ] && [ "$expect" = CANARY ]; then
@@ -79,6 +79,8 @@ iommu_boot_verdict() { # iommu_boot_verdict <log> <flavour> <PASS|CANARY> <trap 
             || why="the NIC did not start blocked: $(grep -aE 'virtio-net-pci: domain ready' "$log" | sed -n 1p)"
         [ -z "$why" ] && grep -aqF 'pass-through until its driver enables it' "$log" \
             && why="a function started in pass-through: $(grep -aF 'pass-through until its driver enables it' "$log" | sed -n 1p)"
+        [ -z "$why" ] && [ "$flavour" = amd-vi ] && ! grep -aqF 'DMA NOT translated (pass-through): the IOMMU itself' "$log" \
+            && why="the unit's own PCI function was not exempted"
         [ -z "$why" ] && ! grep -aqF '[DMA] hole: ' "$log" && why="the boot did not say which bus masters stand outside an IOMMU"
         [ -z "$why" ] && ! grep -aqF '[DHCPSMOKE] PASS' "$log" && why="no DHCP lease through the NIC"
         [ -z "$why" ] && grep -aqF '[IOMMU] fault' "$log" && why="the unit refused a DMA: $(grep -aF '[IOMMU] fault' "$log" | sed -n 1p)"

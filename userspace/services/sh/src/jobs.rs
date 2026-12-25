@@ -19,6 +19,15 @@ pub enum Look {
     Lost,
 }
 
+/// What came of taking a folder back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Took {
+    All,
+    /// It is taken back, and something done through it has not ended. The handle to ask with.
+    Ending(HandleWord),
+    Failed,
+}
+
 #[derive(Clone, Copy)]
 pub struct Job {
     pub used: bool,
@@ -30,6 +39,8 @@ pub struct Job {
     /// Domain handle passed to stop and to wait. 0 after the stage is reaped and
     /// the handle is closed.
     doms: [HandleWord; MAX_STAGES],
+    /// The folder each stage was lent (`jail`), kept so it can be taken back while the stage runs; 0 none.
+    folders: [HandleWord; MAX_STAGES],
     done: [bool; MAX_STAGES],
     pub n: usize,
     /// Exit note of the last stage, recorded once that stage is reaped.
@@ -37,17 +48,18 @@ pub struct Job {
 }
 
 pub const NO_JOB: Job =
-    Job { used: false, id: 0, tids: [0; MAX_STAGES], doms: [0; MAX_STAGES], done: [false; MAX_STAGES], n: 0, status: 0 };
+    Job { used: false, id: 0, tids: [0; MAX_STAGES], doms: [0; MAX_STAGES], folders: [0; MAX_STAGES], done: [false; MAX_STAGES], n: 0, status: 0 };
 
 impl Job {
     pub fn new(id: u32) -> Self {
         Self { used: true, id, ..NO_JOB }
     }
 
-    /// Add the stage a spawn just started. The caller has room for it: a line holds at most `MAX_STAGES`.
-    pub fn started(&mut self, tid: u32, dom: HandleWord) {
+    /// Add the stage a spawn just started, with the folder it was lent. The caller has room for it: a line holds at most `MAX_STAGES`.
+    pub fn started(&mut self, tid: u32, dom: HandleWord, folder: HandleWord) {
         self.tids[self.n] = tid;
         self.doms[self.n] = dom;
+        self.folders[self.n] = folder;
         self.n += 1;
     }
 
@@ -65,7 +77,26 @@ impl Job {
         (0..self.n).find(|&i| !self.done[i] && self.tids[i] == tid).map(|i| self.doms[i]).filter(|&d| d != 0)
     }
 
-    /// Look at each stage still running through its own handle, and close the handle of one that ended. `true` when any did.
+    /// Take back the folders the stages were lent, the least that came of any of them. `None`: none was lent. The program goes on
+    /// without it. The handle stays while something is still ending, to ask again, and when it could not be taken back.
+    pub fn take_folders(&mut self, mut revoke: impl FnMut(HandleWord) -> Took) -> Option<Took> {
+        let mut least = None;
+        for f in self.folders[..self.n].iter_mut().filter(|f| **f != 0) {
+            let took = revoke(*f);
+            match took {
+                Took::All => *f = 0,
+                Took::Ending(new) => *f = new,
+                Took::Failed => {}
+            }
+            least = match (least, took) {
+                (Some(Took::Failed), _) | (Some(Took::Ending(_)), Took::All) => least,
+                _ => Some(took),
+            };
+        }
+        least
+    }
+
+    /// Look at each stage still running through its own handle, and close the handles of one that ended. `true` when any did.
     pub fn reap(&mut self, mut look: impl FnMut(HandleWord) -> Look, mut close: impl FnMut(HandleWord)) -> bool {
         let mut any = false;
         for i in 0..self.n {
@@ -82,6 +113,10 @@ impl Job {
             if self.doms[i] != 0 {
                 close(self.doms[i]);
                 self.doms[i] = 0;
+            }
+            if self.folders[i] != 0 {
+                close(self.folders[i]);
+                self.folders[i] = 0;
             }
             if i == self.n - 1 {
                 self.status = status;

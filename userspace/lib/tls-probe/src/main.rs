@@ -3,7 +3,8 @@
 //! `tls-probe <ip:port> [server-name]` dials a TLS server with the test CA as the only trust anchor.
 //! Entropy is the kernel pool: getrandom 0.2 (rand_core's `OsRng`, used by the provider) and getrandom 0.4 (quinn-proto) both reach it through the std port's random source, so the program's row needs the `entropy` capability.
 
-#![cfg_attr(target_os = "azos", feature(random))]
+#![forbid(unsafe_code)]
+
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -15,26 +16,7 @@ use std::net::{SocketAddr, TcpStream};
 use tls_probe::{quic, tls};
 
 #[cfg(target_os = "azos")]
-mod azos_random {
-    use std::random::{DefaultRandomSource, RandomSource};
-
-    /// getrandom 0.2's custom backend: the std port's random source, the kernel pool behind the `entropy` capability.
-    fn kernel_pool(buf: &mut [u8]) -> Result<(), getrandom02::Error> {
-        DefaultRandomSource.fill_bytes(buf);
-        Ok(())
-    }
-    getrandom02::register_custom_getrandom!(kernel_pool);
-
-    /// getrandom 0.4's `custom` backend (`--cfg getrandom_backend="custom"`) calls this symbol.
-    ///
-    /// # Safety
-    /// `dest` points to `len` writable bytes, which getrandom guarantees.
-    #[no_mangle]
-    pub unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom04::Error> {
-        DefaultRandomSource.fill_bytes(std::slice::from_raw_parts_mut(dest, len));
-        Ok(())
-    }
-}
+extern crate azos_random_hook as _;
 
 fn first_flight() -> Result<usize, String> {
     use rustls::pki_types::ServerName;

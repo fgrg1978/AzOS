@@ -131,6 +131,58 @@ fn driver_manifest_is_reserved() {
     assert_eq!(meta_with(|t| format!("{t}\nplace = \"lxvm\"\n")), Err(MetaError::Unknown));
 }
 
+/// The metadata of `acme` in format 1.3, with `lines` under `[driver]`.
+fn driver_meta(lines: &str) -> Result<Vec<String>, MetaError> {
+    let mut s = Spec::acme();
+    s.driver = Some(lines.into());
+    let text = s.meta();
+    Meta::parse(text.as_bytes()).map(|m| m.driver().expect("a driver").matches().map(|p| format!("{p:?}")).collect())
+}
+
+/// Place and match, once each, after the images. Every way to write another section is refused by what is wrong with it.
+#[test]
+fn driver_section_is_closed() {
+    let ring3 = |list: &str| driver_meta(&format!("place = \"ring3\"\nmatch = {list}"));
+    assert_eq!(ring3("[\"virtio:4\", \"dt:sifive,test1\"]"), Ok(vec!["Virtio(4)".into(), "Dt(\"sifive,test1\")".into()]));
+    for (list, why) in [
+        ("[]", MetaError::Missing),
+        ("[\"virtio:4\", \"virtio:4\"]", MetaError::Repeated),
+        ("[\"virtio:4\",]", MetaError::Value),
+        ("[\"virtio:4\" \"virtio:5\"]", MetaError::Value),
+        ("[, \"virtio:4\"]", MetaError::Value),
+        ("[virtio:4]", MetaError::Value),
+        ("\"virtio:4\"", MetaError::Value),
+        ("[\"virtio:four\"]", MetaError::Value),
+        ("[\"usb:1d6b:2\"]", MetaError::Reserved),
+        ("[\"usbclass:3\"]", MetaError::Reserved),
+    ] {
+        assert_eq!(ring3(list), Err(why), "{list}");
+    }
+    let one = "match = [\"virtio:4\"]";
+    for (lines, why) in [
+        (one.to_string(), MetaError::Missing),
+        ("place = \"ring3\"".into(), MetaError::Missing),
+        (format!("place = \"kernel\"\n{one}"), MetaError::Reserved),
+        (format!("place = \"lxvm\"\n{one}"), MetaError::Reserved),
+        (format!("place = \"ring0\"\n{one}"), MetaError::Value),
+        (format!("place = \"ring3\"\n{one}\n{one}"), MetaError::Repeated),
+        (format!("place = \"ring3\"\n{one}\npriority = 1"), MetaError::Unknown),
+        (format!("place = \"ring3\"\n{one}\n[driver]"), MetaError::Repeated),
+        (format!("place = \"ring3\"\n{one}\n[image.B.ELF]"), MetaError::Unknown),
+    ] {
+        assert_eq!(driver_meta(&lines), Err(why), "{lines}");
+    }
+}
+
+/// A place on the bus is no identity: two equal devices swap theirs with the slot they are in. **Canary.**
+/// `pkg-selector-order-canary`: the section reads.
+#[test]
+fn driver_match_has_no_order() {
+    for s in ["virtio:4#1", "dt:sifive,test1#0"] {
+        assert_eq!(driver_meta(&format!("place = \"ring3\"\nmatch = [\"{s}\"]")), Err(MetaError::Value), "{s}");
+    }
+}
+
 #[test]
 fn path_not_object_name() {
     for name in ["../x", "x/y", "x\\y", ".", "..", ""] {
@@ -142,14 +194,17 @@ fn with_format(v: &str) -> Result<(), MetaError> {
     meta_with(|t| t.replacen("format = 1", &format!("format = {v}"), 1))
 }
 
-/// The version is the string `"1.0"`; the bare major `1` still reads.
+/// The version is the string `"1.N"`, up to this build's minor; the bare major `1` still reads.
 #[test]
 fn string_metadata_version_read() {
     assert_eq!(with_format("\"1.0\""), Ok(()));
     assert_eq!(with_format("\"1.1\""), Ok(()));
     assert_eq!(with_format("1"), Ok(()));
-    let beyond = format!("\"1.{}\"", META_FORMAT_MINOR + 1);
-    for v in [beyond.as_str(), "\"2.0\"", "\"1\"", "\"1.\"", "\".0\"", "\"1.0.0\"", "\"01.0\"", "\"\"", "\"1.0"] {
+    for minor in 0..=META_FORMAT_MINOR {
+        assert_eq!(with_format(&format!("\"1.{minor}\"")), Ok(()), "{minor}");
+    }
+    assert_eq!(with_format(&format!("\"1.{}\"", META_FORMAT_MINOR + 1)), Err(MetaError::Format));
+    for v in ["\"2.0\"", "\"1\"", "\"1.\"", "\".0\"", "\"1.0.0\"", "\"01.0\"", "\"\"", "\"1.0"] {
         assert_eq!(with_format(v), Err(MetaError::Format), "{v}");
     }
 }

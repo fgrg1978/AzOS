@@ -9,7 +9,7 @@
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, LABEL_REMOTE, MSG_VERSION};
+use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, LABEL_AGENT, LABEL_REMOTE, MSG_VERSION};
 use azos_idl::{header_id, header_op, Delivery, IdlError};
 
 use azos_crypto::ct::{ct_eq, secure_zero};
@@ -20,7 +20,7 @@ use crate::journal::Journal;
 use crate::policy::{self, Name, Policy, Service};
 use crate::session::{HelloFloor, Minted, Pending, Remint, Seen, Session, State, Warrant};
 use crate::wire::{
-    cav, frags_for, get_data, get_desc, get_header, get_token, is_hello, put_desc, put_header, put_token, Asm, Caveat,
+    cav, data_ends, frags_for, get_data, get_desc, get_header, get_token, is_hello, put_desc, put_header, put_token, Asm, Caveat,
     Header, Kind, ACK_MAC_BYTES, FRAGS_MAX, FRAG_BODY, FRAME_MAX, HEADER_BYTES, HELLO_MAX, MAC1_BYTES, MAC2_BYTES, MSG_CAP,
 };
 use crate::policy::PEERS_MAX;
@@ -214,6 +214,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
                 rto_ns: 0,
                 ping_ns: 0,
                 miss_limit: 0,
+                labels: false,
                 mac1: false,
                 cookie: false,
                 cookie_rotate_ns: 0,
@@ -1020,7 +1021,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             };
         }
         if put_desc(&wire, &mut self.enc, &mut at).is_none() {
-            return refuse(self, IdlError::Malformed);
+            return refuse(self, IdlError::Refused);
         }
         // The warrant is minted here and narrowed to this peer, so a replay on a third node fails.
         // No `EXPIRY`. A resend repeats these bytes, and a time-left caveat would be anchored again on arrival.
@@ -1120,7 +1121,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
     fn reply_to_local(&mut self, si: usize, call: &Call, now: u64) -> MsgDesc {
         let body_len = self.pend.len;
         let mut at = 0;
-        let Some(mut d) = get_desc(&self.rep[..body_len], &mut at) else { return status_desc(IdlError::Malformed) };
+        let d = get_desc(&self.rep[..body_len], &mut at).filter(|d| data_ends(&self.rep[..body_len], at, d.n_caps as usize));
+        let Some(mut d) = d else { return status_desc(IdlError::Malformed) };
         let ttl = self.cfg.warrant_ttl_ns;
         let expiry = if ttl == 0 { 0 } else { now + ttl };
         for k in 0..d.n_caps as usize {
@@ -1142,7 +1144,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             d.caps[k] = CapDesc { handle: azos_abi::cap::CapHandle::from_wire(h as u64).map_or(h as u64, azos_abi::cap::CapHandle::to_wire), mode: CAP_MODE_DUP, _pad: 0, rights, _pad2: 0, expiry_ns: expiry };
             self.journal.derive(now, call.peer, call.session, call.seq, 0, h, 0, [0, 0, expiry]);
         }
-        d.label = LABEL_REMOTE;
+        d.label |= LABEL_REMOTE;
         d
     }
 
@@ -1187,6 +1189,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
         self.sessions[si].misses = 0;
         self.sessions[si].confirmed = true;
         match h.kind {
+            Kind::Ping | Kind::Pong | Kind::Bye if !body.is_empty() => {}
             Kind::Req => self.serve_req(si, h, body, now),
             Kind::Rep => {
                 if self.pend.active && !self.pend.have && self.pend.session == h.session && self.pend.seq == h.seq {
@@ -1230,6 +1233,9 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return self.reply_status(si, h, IdlError::Malformed, false);
         }
         let Some(tok) = get_token(body, &mut at) else { return self.reply_status(si, h, IdlError::Malformed, false) };
+        if !data_ends(body, at, desc.n_caps as usize) {
+            return self.reply_status(si, h, IdlError::Malformed, false);
+        }
         let (id, op) = (header_id(desc.words[0]), header_op(desc.words[0]));
         let refuse_n = [id as u64, op as u64, IdlError::Refused.status()];
         let svc = policy::find(self.catalog(), id).filter(|_| self.sessions[si].grants(id));
@@ -1242,6 +1248,11 @@ impl<H: Host, L: Link> Rpc<H, L> {
             return self.reply_status(si, h, IdlError::Refused, false);
         };
         if h.clock != 0 {
+            return self.reply_status(si, h, IdlError::Refused, false);
+        }
+        // Without labels this node cannot hold an effect to an agent's envelope.
+        if desc.label & LABEL_AGENT != 0 && !self.cfg.labels {
+            self.journal.refuse(now, peer, session, h.seq, session, refuse_n);
             return self.reply_status(si, h, IdlError::Refused, false);
         }
         // Checked under the session key, then re-minted. A token that does not hold, or that names another interface, refuses the call.
@@ -1306,7 +1317,7 @@ impl<H: Host, L: Link> Rpc<H, L> {
             };
             let mut until = lend_until;
             if wire.expiry_ns != 0 {
-                let e = now + wire.expiry_ns;
+                let e = now.saturating_add(wire.expiry_ns);
                 until = if until == 0 { e } else { until.min(e) };
             }
             self.track_minted(si, m, until, id);
@@ -1349,8 +1360,8 @@ impl<H: Host, L: Link> Rpc<H, L> {
         desc.badge = 0;
         desc.deadline = abs_deadline;
         desc.clock_id = 0;
-        // Provenance is set here, independently of the peer's descriptor.
-        desc.label = LABEL_REMOTE;
+        // The peer's label only restricts, so it is taken as told. The crossing is added whatever it says.
+        desc.label |= LABEL_REMOTE;
         let saved = desc;
         let mut rc = match self.warrant(si, id, ep, now, h.seq, &grant) {
             Some(w) => self.host.call(w, &mut desc),

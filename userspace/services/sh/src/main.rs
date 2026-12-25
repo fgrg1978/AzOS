@@ -25,6 +25,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod ident;
 mod jail;
 mod jobs;
+mod limit;
 mod parse;
 mod path;
 mod req;
@@ -38,10 +39,10 @@ use azos_term::{
     pack_bytes, unpack_chunk, unpack_event, Event, Kind, MsgDesc, TerminalCall, TerminalClient,
     Transport, CHUNK_BYTES, LINE_MAX, PROMPT_WORDS, WAIT_FOREVER,
 };
-use jobs::{Job, Look, NO_JOB};
+use jobs::{Job, Look, Took, NO_JOB};
 use parse::{parse, Pipeline, Redir, Vars};
 use req::{Lend, ReqBuilder};
-use sys::Role;
+use sys::{DirRights, Role};
 
 /// Prompt text. Distinct from the kernel recovery console's `<preset>> `.
 const PROMPT: &[u8] = b"azos$ ";
@@ -120,6 +121,12 @@ fn fmt_status(code: i32, buf: &mut [u8; 21]) -> usize {
             FaultKind::Debug => b"debug",
             FaultKind::Alignment => b"alignment",
             FaultKind::Kernel => b"kernel",
+            FaultKind::Arithmetic => b"arithmetic",
+            FaultKind::LandingPad => b"landing pad",
+            FaultKind::ShadowStack => b"shadow stack",
+            FaultKind::PointerAuth => b"pointer authentication",
+            FaultKind::TagCheck => b"tag check",
+            FaultKind::HardwareError => b"hardware error",
             _ => b"other",
         }]),
         ExitNote::Breach { .. } => put(&[b"breach"]),
@@ -269,7 +276,7 @@ impl Call for SysCall {
 /// present at start. Ring 3 has no by-name lookup, so the pool indexes are
 /// scanned. Later endpoints come from the name server.
 fn find_names_endpoint() -> Option<azos_abi::cap::HandleWord> {
-    (0..16u32).find_map(|i| {
+    (0..azos_limits::IPC_ENDPOINTS as u32).find_map(|i| {
         sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw())
     })
 }
@@ -492,14 +499,15 @@ impl Shell {
         name[..nl].copy_from_slice(&self.arg(0)[..nl]);
         match &name[..nl] {
             b"help" => {
-                o.put(b"builtins: help echo cd pwd exit jobs wait kill history\n\
+                o.put(b"builtins: help echo cd pwd exit jobs wait kill take history\n\
                         \x20         true false ls cat uptime type\n\
-                        tools (TOOLBOX.ELF): args beep cat echo false host input inspect log ls ntp ps sleep spin true vm wc window yes\n\
+                        tools (TOOLBOX.ELF): args beep cat echo false hold host input inspect log ls ntp ps sleep spin true vm wc window yes\n\
                         basic utilities (COREUTIL.ELF): cp mv rm mkdir rmdir touch stat du df find head tail grep sort uniq tr cut tee\n\
                         \x20         date pwd basename dirname seq printf\n\
                         refused (no native meaning, they say what to use): chmod chown chgrp umask ln kill mkfifo\n\
                         privileged tools: power flight behavior config ota (own row each)\n\
                         other commands: /fat/<NAME>.ELF (8.3 names), run under their own row\n\
+                        prefixes: jail [-w] DIR command (DIR is its root), limit --mem SIZE command (K, M, G: no more memory)\n\
                         syntax: a | b | c, < f, > f, >> f, 2> f, 2>&1, &, 'quotes', \"$VAR\", $?\n");
                 0
             }
@@ -580,20 +588,28 @@ impl Shell {
                 st
             }
             b"kill" => self.kill_builtin(),
+            b"take" => self.take_builtin(),
             b"uptime" => {
                 let ms = sys::vdso_uptime_ms();
-                out(b"up ");
-                out_num((ms / 1000) as i64);
-                out(b".");
-                let frac = ms % 1000;
-                if frac < 100 {
-                    out(b"0");
+                let mut line = [0u8; 40];
+                let mut n = 0;
+                let (whole, frac) = (ms / 1000, ms % 1000);
+                let digits = |d: u64| b'0' + (d % 10) as u8;
+                let mut put = |b: &[u8]| {
+                    line[n..n + b.len()].copy_from_slice(b);
+                    n += b.len();
+                };
+                put(b"up ");
+                let mut unit = 1;
+                while whole / unit >= 10 {
+                    unit *= 10;
                 }
-                if frac < 10 {
-                    out(b"0");
+                while unit > 0 {
+                    put(&[digits(whole / unit)]);
+                    unit /= 10;
                 }
-                out_num(frac as i64);
-                out(b" s\n");
+                put(&[b'.', digits(frac / 100), digits(frac / 10), digits(frac), b' ', b's', b'\n']);
+                o.put(&line[..n]);
                 0
             }
             b"ls" => {
@@ -703,6 +719,55 @@ impl Shell {
         self.jobs.iter().filter(|j| j.used).find_map(|j| j.stage(tid))
     }
 
+    /// The number of the job `a` names as `%N`, if there is one.
+    fn job_of(&self, a: &[u8]) -> Option<usize> {
+        let j = parse_num(a.strip_prefix(b"%")?).filter(|&j| j >= 1 && (j as usize) <= JOBS)? as usize - 1;
+        self.jobs[j].used.then_some(j)
+    }
+
+    /// `take %JOB`: the folder `jail` lent the job is taken back, with the files opened through it.
+    fn take_builtin(&mut self) -> i32 {
+        let argc = self.line.cmds[0].argc;
+        if argc != 2 {
+            err_line(b"take", b"usage: take %JOB");
+            return 2;
+        }
+        let mut a = [0u8; 8];
+        let n = self.arg(1).len().min(a.len());
+        a[..n].copy_from_slice(&self.arg(1)[..n]);
+        let Some(j) = self.job_of(&a[..n]) else {
+            err_line(&a[..n], b"no such job");
+            return 1;
+        };
+        let revoke = |h| {
+            let Some(mut d) = sys::Cap::<sys::targets::Dir>::from_raw(h) else { return Took::Failed };
+            match sys::caps::revoke(&mut d) {
+                Ok(sys::caps::Revoked::Done) => Took::All,
+                Ok(_) => Took::Ending(d.into_raw()),
+                Err(_) => {
+                    // The handle is still the shell's, in the job.
+                    let _ = d.into_raw();
+                    Took::Failed
+                }
+            }
+        };
+        match self.jobs[j].take_folders(revoke) {
+            None => {
+                err_line(&a[..n], b"it was lent no folder");
+                1
+            }
+            Some(Took::All) => 0,
+            Some(Took::Ending(_)) => {
+                out(b"taken back; something it did there is still ending, ask again\n");
+                0
+            }
+            Some(Took::Failed) => {
+                err_line(&a[..n], b"the folder could not be taken back");
+                1
+            }
+        }
+    }
+
     fn kill_builtin(&mut self) -> i32 {
         let argc = self.line.cmds[0].argc;
         let mut force = false;
@@ -714,9 +779,9 @@ impl Shell {
         let mut st = 0;
         for i in first..argc {
             let a = self.arg(i);
-            if let Some(j) = a.strip_prefix(b"%") {
-                match parse_num(j).filter(|&j| j >= 1 && (j as usize) <= JOBS && self.jobs[j as usize - 1].used) {
-                    Some(j) => stop(&self.jobs[j as usize - 1], force),
+            if a.starts_with(b"%") {
+                match self.job_of(a) {
+                    Some(j) => stop(&self.jobs[j], force),
                     None => {
                         err_line(a, b"no such job");
                         st = 1;
@@ -747,18 +812,18 @@ impl Shell {
     }
 
     /// `dir`, resolved against the working directory, taken from the shell's
-    /// root as a `Cap<Dir>` carrying `rights`.
-    fn mint_jail(&self, dir: &[u8], rights: sys::CapPerms) -> Result<sys::Cap<sys::targets::Dir>, FsError> {
+    /// root as a `Cap<Dir>` to lend with `rights`.
+    fn mint_jail(&self, dir: &[u8], rights: DirRights) -> Result<sys::Cap<sys::targets::Dir>, FsError> {
         let mut abs = [0u8; path::PATH_MAX + 1];
         let mut tmp = [0u8; path::PATH_MAX];
         let n = self.absolute(dir, &mut tmp).ok_or(FsError::Invalid)?;
         abs[..n].copy_from_slice(&tmp[..n]);
         abs[n] = 0;
-        if rights.contains(sys::CapPerms::WRITE) && !jail::lends_write(&abs[..n]) {
+        if rights.changes() && !jail::lends_write(&abs[..n]) {
             return Err(FsError::Denied);
         }
         let root = self.root.ok_or(FsError::NotFound)?;
-        sys::fs::subdir(root, sys::below_root(&abs[..n + 1]), rights)
+        sys::fs::subdir(root, sys::below_root(&abs[..n + 1]), rights | DirRights::LEND)
     }
 
     fn job_id(&mut self) -> u32 {
@@ -783,13 +848,27 @@ impl Shell {
                 *w = self.line.arg(s, i);
             }
             let mut skip = 0;
+            let mut held: Option<u32> = None;
+            if words[0] == b"limit" {
+                match limit::split(&words[..nwords], sys::page_size()) {
+                    Ok(l) => {
+                        skip = l.skip;
+                        held = Some(l.pages);
+                    }
+                    Err(e) => {
+                        err_line(b"limit", e.message());
+                        failure = 2;
+                        break;
+                    }
+                }
+            }
             let mut jailed: Option<sys::Cap<sys::targets::Dir>> = None;
-            let mut jail_rights = sys::CapPerms::READ;
-            if words[0] == b"jail" {
-                match jail::split(&words[..nwords]) {
+            let mut jail_rights = DirRights::VIEW;
+            if words[skip] == b"jail" {
+                match jail::split(&words[skip..nwords]) {
                     Ok(j) => match self.mint_jail(j.dir, j.rights) {
                         Ok(d) => {
-                            skip = j.skip;
+                            skip += j.skip;
                             jail_rights = j.rights;
                             jailed = Some(d);
                         }
@@ -806,7 +885,9 @@ impl Shell {
                     }
                 }
             }
-            let name = self.line.arg(s, skip);
+            // A program works in its folder as in its root, so only the shell can say where that is.
+            let says_cwd = jailed.is_none() && words[skip..nwords] == [&b"pwd"[..]];
+            let name: &[u8] = if says_cwd { b"echo" } else { self.line.arg(s, skip) };
             let mut image = [0u8; path::PATH_MAX + 1];
             let il;
             if let Some(img) = path::applet_image(name) {
@@ -835,14 +916,18 @@ impl Shell {
             // The utility's directory is a strict subtree. A write grant
             // is requested only for the file-mutating image, or explicit -w.
             if jailed.is_none() && self.cwd() != b"/" {
-                jail_rights = if &image[..il] == path::COREUTIL { sys::CapPerms::RW } else { sys::CapPerms::READ };
+                jail_rights = if &image[..il] == path::COREUTIL { DirRights::WORK } else { DirRights::VIEW };
                 let mut dir = self.mint_jail(self.cwd(), jail_rights);
-                if jail_rights == sys::CapPerms::RW && matches!(dir, Err(FsError::Denied | FsError::Cap(azos_abi::cap::CapError::MissingPerms))) {
-                    jail_rights = sys::CapPerms::READ;
+                if jail_rights.changes() && matches!(dir, Err(FsError::Denied | FsError::Cap(azos_abi::cap::CapError::MissingPerms))) {
+                    jail_rights = DirRights::VIEW;
                     dir = self.mint_jail(self.cwd(), jail_rights);
                 }
                 match dir {
-                    Ok(dir) => jailed = Some(dir),
+                    Ok(dir) => {
+                        // Where the program works, not what it is kept in: it may start others there.
+                        jail_rights = jail_rights | DirRights::LEND;
+                        jailed = Some(dir);
+                    }
                     Err(_) => {
                         err_line(self.cwd(), b"cannot designate command directory");
                         failure = 1;
@@ -857,8 +942,13 @@ impl Shell {
             }
 
             let mut rb = ReqBuilder::new();
-            for i in skip..c.argc {
-                if !rb.arg(self.line.arg(s, i)) {
+            for i in skip..c.argc + usize::from(says_cwd) {
+                let word = match (says_cwd, i - skip) {
+                    (true, 0) => name,
+                    (true, _) => self.cwd(),
+                    (false, _) => self.line.arg(s, i),
+                };
+                if !rb.arg(word) {
                     err_line(name, b"arguments too long");
                     failure = 2;
                     break;
@@ -1002,12 +1092,14 @@ impl Shell {
             let console_in = !self.line.background && job.n == 0 && c.stdin.is_none();
             // A native stage is offered its own terminal as `In`: a call right
             // badged with the job. The kernel moves that right only into a row
-            // that receives `term`. Any other row starts with no `In`, and our
-            // copy dies with the lend. Focus moves to the job before it runs,
+            // that receives `term`. Any other row starts with no `In`. Our own
+            // copy closes after the spawn, whatever came of it. Focus moves to the job before it runs,
             // so the first call is answered. When focus returns, the terminal
             // server revokes the right wherever it landed.
+            let mut terminal = None;
             if console_in {
                 if let Some(t) = self.term.lend_job(id).ok().and_then(|l| l.get()) {
+                    terminal = Some(t.raw());
                     rb.role(Role::In, Lend::Terminal(t.raw()));
                     let _ = self.term.set_foreground(id);
                 }
@@ -1022,13 +1114,10 @@ impl Shell {
                 None => Err(sys::call_error::SpawnError::Invalid),
             };
             let tid = started.as_ref().map_or_else(|e| e.word(), |child| child.id as isize);
-            // On success the directory belongs to the child. Our handle is stale,
-            // and dropping it would close a stale word. A refused spawn leaves
-            // the directory ours, so the drop closes it.
-            if tid > 0 {
-                if let Some(d) = jailed.take() {
-                    let _ = d.into_raw();
-                }
+            // The child has a terminal of its own beneath ours, which closes. The folder's stays, to take the child's back (`take`).
+            let folder = jailed.take().map_or(0, |d| if tid > 0 { d.into_raw() } else { 0 });
+            if let Some(t) = terminal {
+                let _ = sys::caps::close(t);
             }
             if tid <= 0 {
                 spawn_error(name, tid);
@@ -1054,8 +1143,20 @@ impl Shell {
             for t in [shared_in, shared_out].into_iter().flatten() {
                 let _ = sys::pipe::close(t.0);
             }
-            job.started(tid as u32, started.ok().and_then(|child| child.task).map_or(0, sys::Cap::into_raw));
+            let dom = started.ok().and_then(|child| child.task).map_or(0, sys::Cap::into_raw);
+            job.started(tid as u32, dom, folder);
             prev_read = next_read;
+            if let Some(pages) = held {
+                let set = sys::CapRef::<sys::targets::Domain>::from_raw(dom).map(|d| sys::domain::limit_pages(d, pages));
+                if !matches!(set, Some(Ok(()))) {
+                    err_line(name, match set {
+                        Some(Err(sys::call_error::DomainError::Denied)) => b"the limit is above the memory its row allows; stopped",
+                        _ => b"the memory limit could not be set; stopped",
+                    });
+                    failure = 1;
+                    break;
+                }
+            }
         }
         if let Some(r) = prev_read {
             let _ = sys::pipe::close(r.0);
@@ -1141,7 +1242,7 @@ fn spawn_error(name: &[u8], rc: isize) {
 }
 
 const BUILTINS: &[&[u8]] = &[
-    b"help", b"echo", b"cd", b"pwd", b"exit", b"jobs", b"wait", b"kill",
+    b"help", b"echo", b"cd", b"pwd", b"exit", b"jobs", b"wait", b"kill", b"take",
     b"history", b"true", b"false", b"ls", b"cat", b"uptime", b"type",
 ];
 

@@ -29,6 +29,10 @@ pub const CSW_STATUS_PHASE_ERROR: u8 = 0x02;
 /// Bulk-Only Mass Storage Reset (BBB §3.1): host to interface, wValue 0, wIndex the interface, no data.
 /// First step of Reset Recovery (§5.3.4), before CLEAR_FEATURE(ENDPOINT_HALT) on bulk-IN and then bulk-OUT.
 pub const REQ_BULK_ONLY_RESET: u8 = 0xFF;
+/// Get Max LUN (BBB §3.2): one byte, the last logical unit. A device with one unit may stall it.
+pub const REQ_GET_MAX_LUN: u8 = 0xFE;
+/// The last LUN a CBW can name.
+pub const MAX_LUN: u8 = 15;
 
 pub const CBW_CDB_MAX_LEN: usize = 16;
 pub const CBW_TOTAL_LEN:   usize = 31;

@@ -521,6 +521,7 @@ struct Frame<'q> {
 pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
     mem: M,
     clock: C,
+    /// Highest bus address of the claim's controller ([`Memory::aim`]).
     mask: u64,
     rings: &'q [PipeRings],
     sink: &'q S,
@@ -570,11 +571,11 @@ pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
 }
 
 impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
-    pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings], sink: &'q S, want: Want, stamp: fn() -> u64) -> Self {
+    pub fn new(mem: M, clock: C, rings: &'q [PipeRings], sink: &'q S, want: Want, stamp: fn() -> u64) -> Self {
         Uvc {
             mem,
             clock,
-            mask,
+            mask: 0,
             rings,
             sink,
             want,
@@ -636,6 +637,11 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
     /// While there is a camera. The `usb` task passes that session in every turn.
     pub fn claim(&self) -> Option<Claim> {
         if self.gone { None } else { self.claim }
+    }
+
+    /// No stream and no request: only a reader ([`FrameSink::wanted`]) gives the next [`Uvc::service`] something to do.
+    pub fn at_rest(&self) -> bool {
+        !self.gone && !self.pipe_open && matches!(self.state, State::Idle | State::Ready | State::Failed(_))
     }
 
     /// `dev` is the session of [`Uvc::claim`]. Steps that open or close pipes wait for it.
@@ -1240,6 +1246,8 @@ impl<M: Memory, C: Clock, S: FrameSink> UsbClass for Uvc<'_, M, C, S> {
         if c.is_device_scope() {
             return Out::new(BAD_ARGUMENT, 0);
         }
+        let Some(mask) = self.mem.aim(c.controller()) else { return Out::new(UNSUPPORTED, 0) };
+        self.mask = mask;
         self.claim = Some(c);
         self.state = State::Claimed;
         Out::new(OK, 0)

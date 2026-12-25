@@ -12,9 +12,6 @@ const MAX_MMIO_PER_DRIVER: usize = 4;
 
 const MAX_IRQS_PER_DRIVER: usize = 4;
 
-/// Unresponsive after this many milliseconds.
-const DRIVER_TIMEOUT_MS: u64 = 5000;
-
 /// Restarts allowed within the recovery window (per boot in hard RT or certifiable/static builds).
 pub const DRIVER_MAX_RESTARTS: u8 = azos_limits::DRIVER_MAX_RESTARTS as u8;
 
@@ -71,7 +68,6 @@ pub struct DriverEntry {
     restart_window: [u64; SUP_BURST_MAX],
     restart_window_n: u8,
     restart_exhausted: bool,
-    pub last_heartbeat: u64,
     pub last_crash: u64,
 }
 
@@ -89,7 +85,6 @@ impl DriverEntry {
             restart_window: [0; SUP_BURST_MAX],
             restart_window_n: 0,
             restart_exhausted: false,
-            last_heartbeat: 0,
             last_crash: 0,
         }
     }
@@ -203,7 +198,6 @@ pub fn driver_start(id: usize, task_tid: u32) -> bool {
     }
     entry.task_tid = task_tid;
     entry.state = DriverState::Running;
-    entry.last_heartbeat = 0;
     true
 }
 
@@ -221,29 +215,19 @@ pub fn driver_on_crash_with_time(task_tid: u32, now_ms: u64) {
     }
 }
 
-/// Heartbeat past `DRIVER_TIMEOUT_MS` marks the driver crashed. A crashed one past its cooldown, still under the restart cap, goes back to `Registered`. How many did.
+/// A crashed driver past its cooldown, still under the restart cap, goes back to `Registered`. How many did. A driver that hangs is not
+/// found here: the call nobody answers is (`hung`).
 pub fn driver_check_health(now_ms: u64) -> usize {
     let mut table = DRIVERS.lock();
     let mut needs_restart = 0usize;
 
     for entry in table.entries.iter_mut() {
-        match entry.state {
-            DriverState::Running => {
-                if entry.last_heartbeat > 0
-                    && now_ms.saturating_sub(entry.last_heartbeat) > DRIVER_TIMEOUT_MS
-                {
-                    entry.note_crash(now_ms);
-                }
-            }
-            DriverState::Crashed => {
-                if !entry.restart_exhausted
-                    && now_ms.saturating_sub(entry.last_crash) >= RESTART_POLICY.cooldown
-                {
-                    entry.state = DriverState::Registered;
-                    needs_restart += 1;
-                }
-            }
-            _ => {}
+        if entry.state == DriverState::Crashed
+            && !entry.restart_exhausted
+            && now_ms.saturating_sub(entry.last_crash) >= RESTART_POLICY.cooldown
+        {
+            entry.state = DriverState::Registered;
+            needs_restart += 1;
         }
     }
 

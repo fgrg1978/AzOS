@@ -11,6 +11,8 @@ pub const TIS_DEFAULT_BASE: u64 = 0xFED4_0000;
 const SIG: &[u8; 4] = b"TPM2";
 const HEADER: usize = 36;
 const MIN_LEN: usize = 52;
+/// A table with the firmware's event log: LAML (u32) at 64, LASA (u64) at 68.
+const WITH_LOG: usize = 76;
 
 /// CRB, started through ACPI (the TCG ACPI table's "ACPI start method").
 pub const START_METHOD_ACPI: u32 = 2;
@@ -36,6 +38,8 @@ pub struct Tpm2Table {
     pub platform_class: u16,
     pub control_area: u64,
     pub start_method: u32,
+    /// Address and length of the memory the firmware logs its measurements in.
+    pub log: Option<(u64, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +53,7 @@ pub enum Interface {
 
 impl Tpm2Table {
     /// After the 36-byte ACPI header, read PlatformClass (u16), skip two reserved bytes,
-    /// then read ControlAreaAddress (u64) and StartMethod (u32). Later parameters are unused.
+    /// then read ControlAreaAddress (u64) and StartMethod (u32). Of what follows, only the log area is read.
     pub fn parse(t: &[u8]) -> Result<Tpm2Table, Tpm2Error> {
         if t.len() < MIN_LEN {
             return Err(Tpm2Error::Short);
@@ -69,11 +73,15 @@ impl Tpm2Table {
             b.copy_from_slice(&t[o..o + 8]);
             u64::from_le_bytes(b)
         };
+        let log = (len >= WITH_LOG)
+            .then(|| (u64_at(68), u32::from_le_bytes([t[64], t[65], t[66], t[67]])))
+            .filter(|&(base, bytes)| base != 0 && bytes != 0 && base.checked_add(u64::from(bytes)).is_some());
         Ok(Tpm2Table {
             revision: t[8],
             platform_class: u16::from_le_bytes([t[HEADER], t[HEADER + 1]]),
             control_area: u64_at(HEADER + 4),
             start_method: u32::from_le_bytes([t[48], t[49], t[50], t[51]]),
+            log,
         })
     }
 

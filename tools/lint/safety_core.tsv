@@ -44,8 +44,10 @@ core	crates/core/actuation/src/effect_gate.rs	the effect gate: write-ahead recor
 core	crates/core/actuation/src/effect_spec.rs	the speculative chain: a dry run of the gate and held effects committed through the gate again
 core	crates/core/actuation/src/enforce.rs	enforcement entry points
 core	crates/core/actuation/src/envelope.rs	envelope levels the gate applies
+core	crates/core/actuation/src/standing.rs	whom a task number names when an effect is judged: a live task, the kernel, or one that has ended
 core	crates/core/actuation/src/estop.rs	the e-stop latch and the release authority
 core	crates/core/actuation/src/operator_key.rs	which key may release the stop this boot
+core	crates/core/actuation/src/operator_rotation.rs	the signed change of the key that releases the stop
 core	crates/core/actuation/src/manager_lost.rs	what a lost component manager does to the actuators and the boot
 core	crates/core/actuation/src/boot_good_ask.rs	when the system watchdog asks for the boot to be confirmed
 core	crates/core/actuation/src/estop_ingress.rs	the AZES e-stop ingress: frame checks, the dead-man, the release candidate
@@ -92,6 +94,7 @@ test	tests/host/actuation-tests/src/fault_stop_tests.rs	the stops that land a dr
 test	tests/host/behavior-tests/src/drone_landing.rs	what lands a drone, what it is let arm under, and a disarm in the air
 test	tests/host/behavior-tests/src/flight_ops.rs	a program's arm or disarm beside a take-off, another program and a stop
 test	tests/host/actuation-tests/src/envelope.rs	envelope rows
+test	tests/host/actuation-tests/src/ended_task.rs	effects of a task that has ended
 test	tests/host/actuation-tests/src/held.rs	hold and release of a held device
 test	tests/host/actuation-tests/src/ext_conformance.rs	the latch runs the providers after the latch store
 test	tests/host/behavior-tests/src/estop_release_authority.rs	the release authority: key, nonce, durability, target

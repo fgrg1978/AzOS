@@ -5,7 +5,7 @@
 
 use azos_drvkit::az::{class, grant, place, Grant};
 use azos_drvkit::module::{self as kit, KitI2c};
-use azos_ina219::{Ina219, INA219_POLL_HZ, POWER_DATA_SIZE};
+use azos_ina219::{Calibration, Ina219, Row, INA219_POLL_HZ, POWER_DATA_SIZE};
 use core::cell::UnsafeCell;
 
 azos_drvkit::az_note!(
@@ -23,21 +23,23 @@ pub static AZMOD_SOURCE: [u8; azos_ina219::SOURCE_MARKER.len()] = azos_ina219::S
 
 struct Chip {
     chip: Ina219,
-    bus: Option<KitI2c>,
+    bus: KitI2c,
 }
 
-struct Shared(UnsafeCell<Chip>);
+/// `None` until the entry call.
+struct Shared(UnsafeCell<Option<Chip>>);
 // SAFETY: the host calls the module from one thread at a time.
 unsafe impl Sync for Shared {}
 
-static CHIP: Shared = Shared(UnsafeCell::new(Chip { chip: Ina219::new(), bus: None }));
+static CHIP: Shared = Shared(UnsafeCell::new(None));
 
-fn with<R>(f: impl FnOnce(&mut Chip) -> R) -> R {
+fn with<R: Default>(f: impl FnOnce(&mut Chip) -> R) -> R {
     // SAFETY: one caller at a time (the module contract), and no reference outlives the call.
-    f(unsafe { &mut *CHIP.0.get() })
+    unsafe { &mut *CHIP.0.get() }.as_mut().map(f).unwrap_or_default()
 }
 
-/// Bind the I2C grant and configure the chip. A chip that does not answer is not a refusal: the host retries through [`azmod_init`].
+/// Bind the I2C grant and configure the chip for the shunt its row names; without one the module refuses to start. A chip that
+/// does not answer is not a refusal: the host retries through [`azmod_init`].
 ///
 /// # Safety
 /// `grants` points to `n` grants (the host's entry call).
@@ -45,30 +47,22 @@ fn with<R>(f: impl FnOnce(&mut Chip) -> R) -> R {
 pub unsafe extern "C" fn azmod_entry(grants: *const Grant, n: usize) -> i32 {
     // SAFETY: the caller's contract.
     let Some(bus) = unsafe { kit::grants(grants, n) }.iter().find_map(KitI2c::of) else { return -1 };
-    with(|c| {
-        c.chip = Ina219::new();
-        c.bus = Some(bus);
-        let mut b = bus;
-        c.chip.init(&mut b);
-    });
+    let Some(cal) = bus.row().and_then(|w| Calibration::of_row(&Row::from_words(w))) else { return -2 };
+    let mut c = Chip { chip: Ina219::new(cal), bus };
+    c.chip.init(&mut c.bus);
+    // SAFETY: the host's entry call is the only one running.
+    unsafe { *CHIP.0.get() = Some(c) };
     0
 }
 
 #[no_mangle]
 pub extern "C" fn azmod_init() -> bool {
-    with(|c| match c.bus {
-        Some(mut b) => c.chip.init(&mut b),
-        None => false,
-    })
+    with(|c| c.chip.init(&mut c.bus))
 }
 
 #[no_mangle]
 pub extern "C" fn azmod_poll(now_us: u64) {
-    with(|c| {
-        if let Some(mut b) = c.bus {
-            c.chip.poll(&mut b, now_us);
-        }
-    })
+    with(|c| c.chip.poll(&mut c.bus, now_us))
 }
 
 /// # Safety
@@ -88,7 +82,7 @@ pub unsafe extern "C" fn azmod_read(buf: *mut u8, len: usize) -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn azmod_stats(out: *mut u64) {
     let w = with(|c| {
-        [c.chip.sample_count() as u64, c.chip.read_failures() as u64, c.chip.is_initialized() as u64, c.chip.charge_ma_us()]
+        [c.chip.sample_count() as u64, c.chip.read_failures() as u64, c.chip.is_initialized() as u64, c.chip.charge_ma_us() as u64]
     });
     // SAFETY: the caller's contract.
     unsafe { core::ptr::copy_nonoverlapping(w.as_ptr(), out, 4) };

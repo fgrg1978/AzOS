@@ -32,8 +32,7 @@ fn destroy_pagetable_at_level(pt_phys: usize, level: usize) {
         return;
     }
     for i in 0..entries_per_table() {
-        let pte_ptr = (crate::addr::phys_to_virt(pt_phys + i * 8)) as *const u64;
-        let pte = unsafe { core::ptr::read_volatile(pte_ptr) };
+        let pte = pt_read(pt_phys, i);
         if ARCH.pte_is_valid(pte) && !ARCH.pte_is_leaf(pte, level) && level > 0 {
             destroy_pagetable_at_level(ARCH.pte_phys(pte), level - 1);
         }
@@ -59,16 +58,15 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
             addr += MEGA_SIZE;
             continue;
         }
-        let l2_pte_ptr = (crate::addr::phys_to_virt(l2t + vpn2 * 8)) as *const u64;
-        let l2_pte = unsafe { core::ptr::read_volatile(l2_pte_ptr) };
+        let l2_pte = pt_read(l2t, vpn2);
         if !ARCH.pte_is_valid(l2_pte) || ARCH.pte_is_leaf(l2_pte, 2) {
             addr += MEGA_SIZE;
             continue;
         }
 
         let l1_pt = ARCH.pte_phys(l2_pte);
-        let l1_pte_ptr = (crate::addr::phys_to_virt(l1_pt + vpn1 * 8)) as *mut u64;
-        let l1_pte = unsafe { core::ptr::read_volatile(l1_pte_ptr) };
+        let l1_pte_ptr = word_at(l1_pt, vpn1);
+        let l1_pte = pt_peek(l1_pte_ptr);
 
         if !ARCH.pte_is_valid(l1_pte) || !ARCH.pte_is_leaf(l1_pte, 1) {
             addr += MEGA_SIZE;
@@ -95,13 +93,11 @@ pub fn split_mega_range(start: usize, end: usize) -> usize {
             let pte = ARCH.pte_make_leaf(pa, mega_flags, 0)
                 .expect("re-encoding a decoded leaf at a page-aligned address")
                 | keep_global(l1_pte);
-            unsafe {
-                crate::pt::pt_set((crate::addr::phys_to_virt(l0_pt + i * 8)) as *mut u64, pte);
-            }
+            pt_put(word_at(l0_pt, i), pte);
         }
 
         let new_l1 = ARCH.pte_make_table(l0_pt);
-        unsafe { crate::pt::pt_set(l1_pte_ptr, new_l1) };
+        pt_put(l1_pte_ptr, new_l1);
 
         for i in 0..PTES {
             ARCH.flush_tlb_page(addr + i * PAGE_SIZE);
@@ -353,21 +349,49 @@ pub fn mmio_regions_refused() -> usize {
     MMIO_REGIONS_REFUSED.load(Ordering::Relaxed)
 }
 
-/// `Err` takes the record back. `CapacityFull` maps nothing. A window an earlier record covers is `Ok` with no second record.
-/// `PermissionDenied` maps nothing: a moved vDSO, or a live task's stack, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
+/// Whether `pt` can hold device page `pa` at `pa`: free, or already this page with this type.
+/// Any other leaf there would send register accesses to its frame.
+fn window_page_fits(pt: usize, pa: usize) -> bool {
+    if cfg!(feature = "mmio-any-leaf-canary") {
+        return true;
+    }
+    let Some((word, mask)) = user_leaf(pt, pa) else { return true };
+    let same_type = ARCH
+        .pte_make_leaf(pa, PagePerms::MMIO, 0)
+        .is_ok_and(|w| ARCH.pte_perms(w).mem == ARCH.pte_perms(word).mem);
+    same_type && ARCH.pte_phys(word) & !mask == pa & !mask
+}
+
+/// `InvalidArg` past `DEVICE_REACH`, `CapacityFull` for a full record, `AlreadyMapped` where a page holds something else: those map and record nothing.
+/// A later `Err` takes the record back. A window an earlier record covers is `Ok` with no second record.
+/// `PermissionDenied`, and nothing mapped: a moved vDSO, or a live task's stack, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
 pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
+    const REACH: usize = <azos_arch::ArchImpl as ArchPlatform>::DEVICE_REACH;
+    let last = base.checked_add(size).filter(|&e| e <= REACH).ok_or(KernelError::InvalidArg)?;
+    let aligned_base = base & !(PAGE_SIZE - 1);
+    let end = (last + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let kpt = *KERNEL_PT.lock();
+    let device_pt = *DEVICE_PT.lock();
+    // Once the device root exists the kernel root's copy is only an alias, and aarch64 has the image where a page past the linear map would land.
+    let in_kernel_root = |pa: usize| device_pt == 0 || !crate::addr::is_image_va(crate::addr::phys_to_virt(pa));
+    let covered = {
+        let count = *MMIO_REGION_COUNT.lock();
+        MMIO_REGIONS.lock().iter().take(count).any(|&(b, s)| s != 0 && b <= base && last <= b.saturating_add(s))
+    };
+    if size != 0 && covered {
+        return Ok(());
+    }
+    let fits = |pa: usize| {
+        (!in_kernel_root(pa) || window_page_fits(kpt, pa)) && (device_pt == 0 || window_page_fits(device_pt, pa))
+    };
+    if !(aligned_base..end).step_by(PAGE_SIZE).all(fits) {
+        return Err(KernelError::AlreadyMapped);
+    }
     if !crate::vdso::claim_device_window(base, size) {
         return Err(KernelError::PermissionDenied);
     }
     {
         let mut count = MMIO_REGION_COUNT.lock();
-        let mut regions = MMIO_REGIONS.lock();
-        let end = base.saturating_add(size);
-        if size != 0
-            && regions.iter().take(*count).any(|&(b, s)| s != 0 && b <= base && end <= b.saturating_add(s))
-        {
-            return Ok(());
-        }
         if *count >= MAX_MMIO_REGIONS {
             MMIO_REGIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
             return Err(KernelError::CapacityFull);
@@ -375,22 +399,21 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
         if live_stack_in(base, size) {
             return Err(KernelError::PermissionDenied);
         }
-        regions[*count] = (base, size);
+        MMIO_REGIONS.lock()[*count] = (base, size);
         *count += 1;
     }
-    let kpt = *KERNEL_PT.lock();
-    let device_pt = *DEVICE_PT.lock();
-    let aligned_base = base & !(PAGE_SIZE - 1);
-    let end = (base + size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-    let mapped = |r: KResult<()>| matches!(r, Ok(()) | Err(KernelError::AlreadyMapped));
+    let put = |pt: usize, pa: usize| match map(pt, pa, pa, PagePerms::MMIO) {
+        Err(KernelError::AlreadyMapped) if window_page_fits(pt, pa) => Ok(()),
+        r => r,
+    };
     let mut addr = aligned_base;
     let mut failed = None;
     while addr < end {
-        let mut r = map(kpt, addr, addr, PagePerms::MMIO);
-        if device_pt != 0 && mapped(r) {
-            r = map(device_pt, addr, addr, PagePerms::MMIO);
+        let mut r = if in_kernel_root(addr) { put(kpt, addr) } else { Ok(()) };
+        if device_pt != 0 && r.is_ok() {
+            r = put(device_pt, addr);
         }
-        if !mapped(r) {
+        if r.is_err() {
             failed = r.err();
             break;
         }
@@ -533,13 +556,10 @@ fn pool_leaf(va: usize, writable: bool) {
     };
     // A leaf in a pool page would be written through this window itself.
     assert!(!leaf_in_pool(leaf), "a pool page's leaf lives in the pool");
-    // SAFETY: a live level-0 leaf of the kernel root, in a table outside the pool.
-    unsafe {
-        let old = core::ptr::read_volatile(leaf);
-        let perms = if writable { PagePerms::KERNEL_RW } else { PagePerms::KERNEL_RO };
-        let new = ARCH.pte_make_leaf(ARCH.pte_phys(old), perms, 0).expect("re-encoding a pool leaf") | keep_global(old);
-        crate::pt::pt_set(leaf, new);
-    }
+    let old = pt_peek(leaf);
+    let perms = if writable { PagePerms::KERNEL_RW } else { PagePerms::KERNEL_RO };
+    let new = ARCH.pte_make_leaf(ARCH.pte_phys(old), perms, 0).expect("re-encoding a pool leaf") | keep_global(old);
+    pt_put(leaf, new);
     ARCH.flush_tlb_page(page);
 }
 
@@ -575,24 +595,19 @@ fn rehome_pool_leaf_tables(lo: usize, hi: usize) -> bool {
     while addr < hi {
         let l2t = l2_table(kpt, addr);
         if !no_l2(l2t) {
-            let l2_pte = unsafe { core::ptr::read_volatile(crate::addr::phys_to_virt(l2t + ARCH.vpn(addr, 2) * 8) as *const u64) };
+            let l2_pte = pt_read(l2t, ARCH.vpn(addr, 2));
             if ARCH.pte_is_valid(l2_pte) && !ARCH.pte_is_leaf(l2_pte, 2) {
-                let l1_ptr = crate::addr::phys_to_virt(ARCH.pte_phys(l2_pte) + ARCH.vpn(addr, 1) * 8) as *mut u64;
-                let l1_pte = unsafe { core::ptr::read_volatile(l1_ptr) };
+                let l1_ptr = word_at(ARCH.pte_phys(l2_pte), ARCH.vpn(addr, 1));
+                let l1_pte = pt_peek(l1_ptr);
                 let l0 = ARCH.pte_phys(l1_pte);
                 if ARCH.pte_is_valid(l1_pte) && !ARCH.pte_is_leaf(l1_pte, 1) && crate::ptpool::contains(crate::addr::PhysAddr::new(l0)) {
                     let Ok(fresh) = pmm::alloc_page_zone(Zone::PageTable) else {
                         return false;
                     };
                     for i in 0..PTES {
-                        // SAFETY: the old table is live, the new one ours; neither is armed yet.
-                        unsafe {
-                            let w = core::ptr::read_volatile(crate::addr::phys_to_virt(l0 + i * 8) as *const u64);
-                            core::ptr::write_volatile(crate::addr::phys_to_virt(fresh.as_usize() + i * 8) as *mut u64, w);
-                        }
+                        pt_word(fresh.as_usize(), i).store(pt_read(l0, i), Ordering::Relaxed);
                     }
-                    // SAFETY: the entry of a live level-1 table; the pool is not armed.
-                    unsafe { crate::pt::pt_set(l1_ptr, ARCH.pte_make_table(fresh.as_usize())) };
+                    pt_put(l1_ptr, ARCH.pte_make_table(fresh.as_usize()));
                     for i in 0..PTES {
                         ARCH.flush_tlb_page(addr + i * PAGE_SIZE);
                     }
@@ -606,8 +621,7 @@ fn rehome_pool_leaf_tables(lo: usize, hi: usize) -> bool {
 
 #[cfg(feature = "pt-protection")]
 fn pool_write(pa: usize, expected: u64, new: u64, _level: usize) -> Result<(), u64> {
-    // SAFETY: `pa` is an entry of a pool page, which the direct map covers.
-    let slot = unsafe { &*(crate::addr::phys_to_virt(pa) as *const core::sync::atomic::AtomicU64) };
+    let slot = pt_word(pa & !(PAGE_SIZE - 1), (pa % PAGE_SIZE) / 8);
     #[cfg(feature = "pt-protection-soft")]
     if SOFT.load(Ordering::Relaxed) {
         return crate::ptprot::write(&SoftWindow, slot, expected, new).map(|_| ());
@@ -659,8 +673,7 @@ pub fn engage_pt_protection() -> crate::ptprot::Engaged {
             unreachable!("a pool page's leaf changed between the check and the flip");
         };
         if keyed {
-            // SAFETY: a live level-0 leaf of the kernel root; the pool is not armed yet, so this is a store.
-            unsafe { crate::pt::pt_set(leaf, ARCH.pt_tag_leaf(core::ptr::read_volatile(leaf))) };
+            pt_put(leaf, ARCH.pt_tag_leaf(pt_peek(leaf)));
         } else {
             #[cfg(feature = "pt-protection-soft")]
             pool_leaf(addr, false);
@@ -687,9 +700,8 @@ pub fn verify_pt_pool() -> (usize, usize) {
     let mut bad = 0;
     for addr in (lo..lo + pages * PAGE_SIZE).step_by(PAGE_SIZE) {
         match walk_level(kpt, addr, false, false) {
-            // SAFETY: a live level-0 leaf of the kernel root.
             Ok((leaf, 0)) => {
-                let w = unsafe { core::ptr::read_volatile(leaf) };
+                let w = pt_peek(leaf);
                 #[cfg(feature = "pt-protection-soft")]
                 let soft = SOFT.load(Ordering::Relaxed);
                 #[cfg(not(feature = "pt-protection-soft"))]
@@ -720,11 +732,9 @@ pub fn guard_range(start: usize, end: usize) -> (usize, usize) {
     for addr in (start & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE) {
         match walk_level(kpt, addr, false, false) {
             Ok((leaf, 0)) => {
-                // SAFETY: a live level-0 leaf of the kernel root.
-                let old = unsafe { core::ptr::read_volatile(leaf) };
+                let old = pt_peek(leaf);
                 if ARCH.pte_is_valid(old) {
-                    // SAFETY: as above.
-                    unsafe { crate::pt::pt_set(leaf, ARCH.pte_guarded(old)) };
+                    pt_put(leaf, ARCH.pte_guarded(old));
                     n += 1;
                 } else {
                     skipped += 1;
@@ -744,8 +754,7 @@ pub fn verify_guarded(start: usize, end: usize) -> (usize, usize) {
         checked += 1;
         match walk_level(kpt, addr, false, false) {
             Ok((leaf, 0)) => {
-                // SAFETY: a live level-0 leaf of the kernel root.
-                let w = unsafe { core::ptr::read_volatile(leaf) };
+                let w = pt_peek(leaf);
                 open += (!ARCH.pte_is_valid(w) || ARCH.pte_guarded(w) != w) as usize;
             }
             _ => open += 1,
@@ -798,7 +807,7 @@ fn verify_ranges(ranges: &[wx::WxRange]) -> wx::WxReport {
             } else {
                 match walk(kpt, addr, false) {
                     Ok(ptr) => {
-                        let pte = unsafe { core::ptr::read_volatile(ptr) };
+                        let pte = pt_peek(ptr);
                         if ARCH.pte_is_valid(pte) && ARCH.pte_is_leaf(pte, 0) {
                             wx::judge(r.flags, ARCH.pte_perms(pte))
                         } else {
@@ -838,8 +847,8 @@ fn for_each_leaf_outside_image(
             addr = (addr & !(MEGA_SIZE - 1)) + MEGA_SIZE;
             continue;
         }
-        let l2_ptr = (crate::addr::phys_to_virt(l2t + ARCH.vpn(addr, 2) * 8)) as *mut u64;
-        let l2 = unsafe { core::ptr::read_volatile(l2_ptr) };
+        let l2_ptr = word_at(l2t, ARCH.vpn(addr, 2));
+        let l2 = pt_peek(l2_ptr);
         if !ARCH.pte_is_valid(l2) {
             addr = (addr & !(MEGA_SIZE - 1)) + MEGA_SIZE;
             continue;
@@ -850,8 +859,8 @@ fn for_each_leaf_outside_image(
             addr = (addr & !(GIGA_SIZE - 1)) + GIGA_SIZE;
             continue;
         }
-        let l1_ptr = (crate::addr::phys_to_virt(ARCH.pte_phys(l2) + ARCH.vpn(addr, 1) * 8)) as *mut u64;
-        let l1 = unsafe { core::ptr::read_volatile(l1_ptr) };
+        let l1_ptr = word_at(ARCH.pte_phys(l2), ARCH.vpn(addr, 1));
+        let l1 = pt_peek(l1_ptr);
         if !ARCH.pte_is_valid(l1) {
             addr = (addr & !(MEGA_SIZE - 1)) + MEGA_SIZE;
             continue;
@@ -865,8 +874,8 @@ fn for_each_leaf_outside_image(
             addr = mega_base + MEGA_SIZE;
             continue;
         }
-        let l0_ptr = (crate::addr::phys_to_virt(ARCH.pte_phys(l1) + ARCH.vpn(addr, 0) * 8)) as *mut u64;
-        let l0 = unsafe { core::ptr::read_volatile(l0_ptr) };
+        let l0_ptr = word_at(ARCH.pte_phys(l1), ARCH.vpn(addr, 0));
+        let l0 = pt_peek(l0_ptr);
         if ARCH.pte_is_valid(l0) && ARCH.pte_is_leaf(l0, 0) {
             f(addr, l0_ptr, 0);
         }
@@ -883,12 +892,12 @@ pub fn strip_exec_outside_image(
     let mut rep = wx::RamExecReport::default();
     for_each_leaf_outside_image(kpt, mem_start, mem_end, image_start, image_end,
         |vaddr, ptr, level| {
-            let pte = unsafe { core::ptr::read_volatile(ptr) };
+            let pte = pt_peek(ptr);
             if let Some(flags) = wx::without_exec(ARCH.pte_perms(pte)) {
                 let new_word = ARCH.pte_make_leaf(ARCH.pte_phys(pte), flags, level)
                     .expect("re-encoding a decoded leaf")
                     | keep_global(pte);
-                unsafe { crate::pt::pt_set(ptr, new_word) };
+                pt_put(ptr, new_word);
                 if level > 0 { rep.record_mega(vaddr) } else { rep.record_page(vaddr) }
             }
         });
@@ -906,7 +915,7 @@ pub fn verify_no_exec_outside_image(
     let mut rep = wx::RamExecReport::default();
     for_each_leaf_outside_image(kpt, mem_start, mem_end, image_start, image_end,
         |vaddr, ptr, level| {
-            let pte = unsafe { core::ptr::read_volatile(ptr) };
+            let pte = pt_peek(ptr);
             if wx::is_exec(ARCH.pte_perms(pte)) {
                 if level > 0 { rep.record_mega(vaddr) } else { rep.record_page(vaddr) }
             }
@@ -918,14 +927,12 @@ pub fn verify_no_exec_outside_image(
 fn megapage_leaf_at(pt_phys: usize, vaddr: usize) -> bool {
     let l2t = l2_table(pt_phys, vaddr);
     if no_l2(l2t) { return false; }
-    let l2 = unsafe {
-        core::ptr::read_volatile((crate::addr::phys_to_virt(l2t + ARCH.vpn(vaddr, 2) * 8)) as *const u64)
-    };
+    let l2 = pt_read(l2t, ARCH.vpn(vaddr, 2));
     if !ARCH.pte_is_valid(l2) || ARCH.pte_is_leaf(l2, 2) {
         // A gigapage is the same problem one level up. An invalid entry is not a megapage.
         return ARCH.pte_is_valid(l2) && ARCH.pte_is_leaf(l2, 2);
     }
-    let l1 = l1_read(crate::addr::phys_to_virt(ARCH.pte_phys(l2) + ARCH.vpn(vaddr, 1) * 8) as *const u64);
+    let l1 = l1_read(word_at(ARCH.pte_phys(l2), ARCH.vpn(vaddr, 1)));
     ARCH.pte_is_valid(l1) && ARCH.pte_is_leaf(l1, 1)
 }
 
@@ -950,12 +957,12 @@ fn remap_range(pt_phys: usize, start: usize, end: usize, flags: PagePerms) {
     let mut addr = start & !(PAGE_SIZE - 1);
     while addr < end {
         if let Ok(pte_ptr) = walk(pt_phys, addr, false) {
-            let old = unsafe { core::ptr::read_volatile(pte_ptr) };
+            let old = pt_peek(pte_ptr);
             if ARCH.pte_is_valid(old) && ARCH.pte_is_leaf(old, 0) {
                 let new_pte = ARCH.pte_make_leaf(ARCH.pte_phys(old), flags, 0)
                     .expect("re-encoding a page-aligned leaf at level 0")
                     | keep_global(old);
-                unsafe { crate::pt::pt_set(pte_ptr, new_pte) };
+                pt_put(pte_ptr, new_pte);
             }
         }
         addr += PAGE_SIZE;

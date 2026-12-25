@@ -31,8 +31,10 @@ CHECKS = ("attach", "past-ram", "contents", "verdicts", "swap-out", "purge", "pr
 # name: (kernel selection, command line, checks that must be red)
 SCENARIOS = {
     "pass": ("", "", ()),
-    # Superpage reservations and a compaction budget: pages move while the program holds them, and read back whole.
+    # Superpage reservations and a compaction budget: the program leaves one page in every free block, the
+    # compactor makes a block whole, and the pages read back whole.
     "compact": ("CONFIG_MM_THP_RESV=y,CONFIG_MM_COMPACT_BUDGET_PAGES=512", "", ()),
+    "compact-canary": ("CONFIG_MM_THP_RESV=y,CONFIG_MM_COMPACT_BUDGET_PAGES=0", "", ("compacted",)),
     # The content check: a restored page has one bit changed.
     "content-canary": ("restore-flip-canary", "", ("contents",)),
     # The at-rest check: segments leave the kernel unencrypted.
@@ -187,7 +189,9 @@ def judge_kill_order(console):
 
 
 def compacted(console):
-    """Did a pass of the compactor move pages and leave a whole block free?"""
+    """Did a pass of the compactor move pages and leave a whole block free, with the program's pages intact?"""
+    if not has(lines_of(console), "[MEMPRESS] compaction PASS"):
+        return False
     m = re.search(r"\[RECLAIM\] compaction cleared (\d+) block\(s\), (\d+) page\(s\) moved", console)
     return bool(m and int(m[1]) and int(m[2]))
 
@@ -267,8 +271,8 @@ def run(isa, scenario):
             data = f.read()
         os.unlink(swap_out)
     red = judge(console, ram, data)
-    if scenario == "compact" and not compacted(console):
-        red["compacted"] = "no `[RECLAIM] compaction cleared` line with a block and a page"
+    if scenario.startswith("compact") and not compacted(console):
+        red["compacted"] = "no block cleared, or the pages scattered over the blocks did not read back"
     missing = [c for c in want_red if c not in red]
     extra = [c for c in red if c not in want_red and not (want_red and c in ("limit", "purge", "pressure", "contents", "verdicts", "swap-out", "past-ram"))]
     for c in sorted(red):
@@ -338,7 +342,8 @@ def self_test():
     expect("segments and nothing on the medium", ["at-rest"], GOOD, bytes(SEGMENT))
     expect("every segment is looked at", ["at-rest"], GOOD, rnd + rnd[:-64] + bytes(64))
     expect("zero slots are not segments", [], GOOD, rnd + bytes(SEGMENT))
-    if not compacted("[RECLAIM] compaction cleared 1 block(s), 9 page(s) moved") or compacted("[RECLAIM] compaction cleared 0 block(s), 9 page(s) moved") or compacted(GOOD):
+    kept, moved = "[MEMPRESS] compaction PASS held=9\n", "[RECLAIM] compaction cleared 1 block(s), 9 page(s) moved\n"
+    if not compacted(moved + kept) or compacted(moved.replace("cleared 1", "cleared 0") + kept) or compacted(moved) or compacted(kept) or compacted(GOOD):
         fails.append("the compaction line is not read")
     pin = "[MEMPRESS] contents of the partial fill PASS pages=9\n"
     if judge_pinned("pinned-storm", pin + "[DECISION] compress refuse subject=5 n=0,0,0\n"):

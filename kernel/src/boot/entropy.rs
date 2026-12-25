@@ -41,7 +41,9 @@ fn install_boot_seed() {
 const CREDIT_JITTER: bool = azos_limits::ENTROPY_JITTER_ASSESSED && azos_limits::ENTROPY_JITTER_SOURCE_CREDIT;
 
 fn mix_jitter(deadline: Option<u64>) -> usize {
-    let (mut digest, bytes) = azos_crypto::jitter::batch_until(azos_time::now, CREDIT_JITTER, deadline);
+    // 0 on a core whose cycle counter the boot found closed.
+    let cycles = || azos_arch_api::Pmu::cycles(&azos_arch::ARCH);
+    let (mut digest, bytes) = azos_crypto::jitter::batch_until(azos_time::now, cycles, CREDIT_JITTER, deadline);
     super::entropy_pool::pool_mix(&digest, bytes);
     azos_crypto::ct::secure_zero(&mut digest);
     bytes
@@ -72,7 +74,7 @@ pub(super) fn install_jitter() {
 /// Mixed as Kconfig `ENTROPY_CPU_SOURCE` says: `credit` (the default: each instruction at its own rate, `azos_arch_api::entropy::Source::credit`, RDSEED and RNDRRS 1:1, Zkr ES16 1:2, RDRAND 0), `mix-only`, or `off` (never read).
 /// The draw is twice the seed (`DRAW_PER_CREDIT`), so Zkr alone seeds the pool. A CPU with no such instruction, or one its extension choice leaves at `n`, reads nothing.
 /// Canary `entropy-cpu-skip`: the CPU source is not drawn.
-/// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's). The same step starts it, extends the kernel image into its PCR and brings up the OTA floor's NV index.
+/// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's; credit only from an on-die TPM or `TPM_BUS_TRUSTED`, `tpm::credit`). The same step starts it, extends the kernel image into its PCR and brings up the OTA floor's NV index.
 pub(crate) fn install_entropy(dtb_ptr: usize) {
     azos_caps::cap_store::set_isa_code(super::isa::ISA_CODE);
     use azos_arch_api::entropy::CpuCredit;
@@ -113,8 +115,8 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
     }
     #[cfg(feature = "tpm")]
     {
-        let credit = crate::boot::tpm::CREDIT;
         let up = crate::boot::tpm::init(dtb_ptr);
+        let credit = crate::boot::tpm::credit();
         if up && credit != CpuCredit::Off {
             let tpm = &mut seed[..crate::boot::entropy_pool::POOL_SEED_BYTES];
             if crate::boot::tpm::random(tpm) {
@@ -124,6 +126,9 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
                     kprintln!("[ENTROPY] pool seeded: {} bytes from the TPM (credited)", tpm.len());
                 } else if credited {
                     azos_records::kwarn!("[ENTROPY] TPM source: {} bytes mixed, credited, short of a seed", tpm.len());
+                } else if crate::boot::tpm::CREDIT == CpuCredit::Credit {
+                    kprintln!("[ENTROPY] TPM source: {} bytes mixed, not credited \
+                               (a TPM on a board bus, TPM_BUS_TRUSTED=n)", tpm.len());
                 } else {
                     kprintln!("[ENTROPY] TPM source: {} bytes mixed, not credited \
                                (ENTROPY_TPM_SOURCE=mix-only)", tpm.len());

@@ -641,7 +641,7 @@ mod tests {
         let mut w = World::new();
         w.idl = true; // the IDL: the Packages interface declares degrade
         let mut t = load(
-            "PKGD.ELF on-failure endpoint.packages -\nPKG.ELF on-failure - endpoint.packages\n",
+            "PKGD.ELF on-failure endpoint.packages -\nAZPKG.ELF on-failure - endpoint.packages\n",
             3,
             &mut w,
         );
@@ -652,7 +652,7 @@ mod tests {
         t.exit(pkgd, 1, &mut w);
         assert!(w.stopped.is_empty(), "its callers are refused meanwhile, not restarted");
         assert_eq!(w.spawned_names(), ["PKGD.ELF"]);
-        assert_eq!(t.state_of(b"PKG.ELF"), Some(State::Running));
+        assert_eq!(t.state_of(b"AZPKG.ELF"), Some(State::Running));
     }
 
     #[test]
@@ -1107,19 +1107,19 @@ mod tests {
     }
 
     /// **The longest module list the kernel hands a server fits every layer.**
-    /// Kconfig `LX_MODULES_PER_SERVER` entries of `MODULE_ARG_MAX` bytes each
+    /// As many entries as the environment's row says, each as long as it says,
     /// are a row the manager keeps and a spawn the kernel takes, whole; a row
     /// that carries more is no component, so it is never started with a cut list.
     #[test]
     fn the_longest_module_list_fits_every_layer() {
         use crate::request::argv_block;
-        use azos_abi::syscall_nr::MODULE_ARG_MAX;
-        let entry = |c: u8| [c; MODULE_ARG_MAX].to_vec();
-        let full: Vec<u8> = (0..azos_limits::LX_MODULES_PER_SERVER as u8).map(|i| entry(b'A' + i)).collect::<Vec<_>>().join(&b' ');
+        use azos_personality::driver_env::LX;
+        let entry = |c: u8| [c; LX.module_arg_max].to_vec();
+        let full: Vec<u8> = (0..LX.modules_per_server as u8).map(|i| entry(b'A' + i)).collect::<Vec<_>>().join(&b' ');
         assert!(full.len() <= ARGS_MAX);
         let mut buf = [0u8; ARGS_MAX + 129];
         let (_, argc) = argv_block(b"LXSRV.ELF", &full, &mut buf).expect("the longest list does not fit a spawn");
-        assert_eq!(argc as usize, azos_limits::LX_MODULES_PER_SERVER + 1);
+        assert_eq!(argc as usize, LX.modules_per_server + 1);
         let over = [&full[..], b" X"].concat();
         let rows = [
             Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: &full, lazy: false, deferred: false },
@@ -1497,19 +1497,19 @@ mod tests {
     /// and says why; a list that fits is joined with spaces.
     #[test]
     fn overlong_module_list_not_started() {
-        let over = azos_limits::LX_MODULES_PER_SERVER + 1;
+        let over = crate::tree::MODULES_MAX + 1;
         let mut long = view_row("LX.ELF", "elx", "-", 1);
         long.modules = (0..over).map(|i| format!("M{i}.KO")).collect();
         let mut two = view_row("LX2.ELF", "-", "-", 1);
         two.modules = vec!["A.KO".into(), "B.KO".into()];
-        let rows = if azos_limits::LX_MODULES_PER_SERVER >= 2 { vec![long, two] } else { vec![long] };
+        let rows = if crate::tree::MODULES_MAX >= 2 { vec![long, two] } else { vec![long] };
         let v = write_view(&rows, rows.len() as u64, &[]);
         let r = read_view(&v);
         assert_eq!(r.got, Ok(()));
         assert!(r.plan.whole);
         let lx = r.plan.rows[0].unwrap();
         assert!(!lx.start);
-        assert_eq!(r.notes, ["LX.ELF: module list longer than LX_MODULES_PER_SERVER: not started"]);
+        assert_eq!(r.notes, ["LX.ELF: module list longer than a server is handed: not started"]);
         if r.plan.n == 2 {
             assert_eq!(r.plan.rows[1].unwrap().modules.as_bytes(), b"A.KO B.KO");
         }

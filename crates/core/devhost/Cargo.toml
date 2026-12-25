@@ -15,7 +15,7 @@ azos_devhost_api = { workspace = true }
 azos_drv_actuator = { workspace = true, optional = true }
 # The partitions and the raw device the `Block` interface reaches.
 azos_drv_block = { workspace = true }
-# The block badge decoder (`block::partition_of_badge`).
+# The errors of the block layer (`block::BlockError`).
 azos_drv_api = { workspace = true }
 azos_hwbus = { workspace = true }
 azos_topology = { workspace = true }
@@ -56,6 +56,8 @@ azos_cam_ring = { workspace = true, optional = true }
 # `a_run_outside_the_partition_is_refused_and_an_unqueueable_one_falls_back`
 # (queued entry) must go red.
 block-scope-canary = []
+# Canary (host rows, syscall-tests): every failed block request answers `Io`.
+blk-status-collapse-canary = []
 # Canary (host row, syscall-tests): a block call's bounce buffer is not billed to its Domain.
 block-bounce-unbilled-canary = []
 # Canary (host row, syscall-tests): the submit path's bounce charge is the plain one.
@@ -150,6 +152,7 @@ drivetrain-half-canary = []
 drivetrain-unlanded-stop-canary = []
 # motor_host.rs: a stop of one wheel leaves that wheel's half of the published command standing.
 wheel-stop-keeps-command-canary = []
+stop-under-sticks-landed-canary = []
 # motor_host.rs: a drive the halt rule refused counts as landed and leaves a receipt.
 halted-drive-landed-canary = []
 # Gate canary: a dead commander's wheels are taken off the table and

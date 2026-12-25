@@ -17,7 +17,7 @@ azos_ktest::ktest_late! {
     fn blk_submit_instructions() {
         use azos_arch::{Cpu as _, ARCH};
         use azos_drv_block::blkdev;
-        if blkdev::raw_max_sectors().is_none() {
+        if blkdev::raw_max_sectors(azos_drv_block::registry::Disk::Boot).is_none() {
             return skip!("no boot disk behind the request layer");
         }
         let buf = (&raw mut BUF).cast::<u8>();
@@ -25,9 +25,9 @@ azos_ktest::ktest_late! {
         for _ in 0..ROUNDS {
             let t0 = ARCH.now_ticks();
             // SAFETY: `BUF` is one sector, owned by this test, and untouched until `wait_raw` returns for the ticket.
-            let t = unsafe { blkdev::submit_raw(azos_devif::block::OWNER_KERNEL, false, 0, 1, 0, buf) };
+            let t = unsafe { blkdev::submit_raw(azos_drv_block::registry::Disk::Boot, azos_devif::block::OWNER_KERNEL, false, 0, 1, buf, 0) };
             let dt = ARCH.now_ticks().wrapping_sub(t0);
-            blkdev::wait_raw(t.map_err(|()| "the submit was refused")?).map_err(|()| "the read failed")?;
+            blkdev::wait_raw(t.map_err(|()| "the submit was refused")?).map_err(|_| "the read failed")?;
             sum += dt;
             min = min.min(dt);
             max = max.max(dt);

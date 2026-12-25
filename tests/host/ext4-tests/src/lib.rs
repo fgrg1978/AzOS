@@ -163,7 +163,7 @@ fn set_owners(tools: &Path, dir: &Path, img: &Path) {
 }
 
 /// First directory on PATH with `mke2fs`, `e2fsck` and `debugfs`, else Homebrew's keg (`brew --prefix e2fsprogs`), which is not linked onto PATH.
-fn e2fsprogs() -> PathBuf {
+pub fn e2fsprogs() -> PathBuf {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let has = |d: &Path| ["mke2fs", "e2fsck", "debugfs"].iter().all(|t| d.join(t).is_file());
     if let Some(d) = std::env::split_paths(&path).find(|d| has(d)) {

@@ -7,6 +7,7 @@ publish = false
 description = "The AzOS user shell: pipelines, redirection, jobs; a client of the Terminal object (termd). Ring 3, no hardware authority. Excluded from workspace; built standalone."
 
 [dependencies]
+azos_limits = { path = "../../../crates/core/limits" }
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }

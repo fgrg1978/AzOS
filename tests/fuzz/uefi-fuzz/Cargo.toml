@@ -1,0 +1,27 @@
+[package]
+name = "azos_uefi_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) targets for what the UEFI applications read from the firmware (azos_uefi). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+azos_uefi = { path = "../../../arch/uefi" }
+azos_fdt_write = { path = "../../../crates/lib/fdt-write" }
+azos_dtb = { path = "../../../crates/drivers/dtb" }
+
+[[bin]]
+name = "acpi_tree"
+path = "fuzz_targets/acpi_tree.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

@@ -10,8 +10,7 @@
 pub mod log;
 
 use azos_rings::region::record::{self as rec, Layout, Ring, RingSpec, Writer, ENV_BYTES};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 pub use azos_rings::region::record::{
     self as record, Head, FLAG_CLOCK_UNCALIBRATED, Payload, CLOCK_TIMEBASE, SOURCE_DECISION, SOURCE_KLOG, SOURCE_SECURITY, SOURCE_TELEMETRY,
@@ -24,7 +23,7 @@ pub const SECURITY: bool = azos_limits::SEC_LOG && KLOG;
 /// Payload bytes of a kernel log record (`azos_console::klog::wire`'s layout).
 pub const KLOG_PAYLOAD: usize = 288;
 /// Payload bytes of a decision record (`azos_decision`'s layout).
-pub const DECISION_PAYLOAD: usize = 32;
+pub const DECISION_PAYLOAD: usize = 40;
 /// Payload bytes of a telemetry record (20-byte event, padded to 8).
 pub const TELEMETRY_PAYLOAD: usize = 24;
 pub const TELEMETRY_ENTRIES: usize = azos_limits::TELEMETRY_RING_ENTRIES as usize;
@@ -117,25 +116,23 @@ const fn index(rings: &[RingSpec], source: u8) -> Option<usize> {
 }
 
 #[repr(C, align(64))]
-struct Early(UnsafeCell<[u8; EARLY_BYTES]>);
+struct Early([AtomicU64; EARLY_BYTES.div_ceil(8)]);
 
-// SAFETY: every access is through the record protocol's atomics.
-unsafe impl Sync for Early {}
+/// The early region. All zero, so the image does not carry it; [`open_early`] writes its header.
+static EARLY: Early = Early([const { AtomicU64::new(0) }; EARLY_BYTES.div_ceil(8)]);
 
-/// The early region: its header built at compile time, its slots zero.
-static EARLY: Early = Early(UnsafeCell::new(early_image()));
+const fn early_base() -> *mut u8 {
+    core::ptr::addr_of!(EARLY).cast_mut().cast()
+}
 
-const fn early_image() -> [u8; EARLY_BYTES] {
-    let mut img = [0u8; EARLY_BYTES];
-    if EARLY_BYTES != 0 {
-        let h = rec::header(EARLY_RINGS, 0);
-        let mut i = 0;
-        while i < rec::HDR_BYTES {
-            img[i] = h[i];
-            i += 1;
-        }
+/// The boot's first step: the header by which a debugger finds the early rings (`tools/dev/gdb`); the kernel reads none of
+/// it. Returns the region's words.
+pub fn open_early() -> &'static [AtomicU64] {
+    let header = const { rec::header(EARLY_RINGS, 0) };
+    for (word, bytes) in EARLY.0.iter().zip(header.as_chunks::<8>().0) {
+        word.store(u64::from_ne_bytes(*bytes), Ordering::Relaxed);
     }
-    img
+    &EARLY.0
 }
 
 /// The shared region once [`attach`]ed; null before.
@@ -159,7 +156,7 @@ static BASES: [AtomicPtr<u8>; SOURCES] = {
     while i < EARLY_RINGS.len() {
         // SAFETY: the ring's offset inside the early region, by its layout.
         b[EARLY_RINGS[i].source as usize] =
-            AtomicPtr::new(unsafe { (EARLY.0.get() as *mut u8).add(rec::ring_offset(EARLY_RINGS, i)) });
+            AtomicPtr::new(unsafe { early_base().add(rec::ring_offset(EARLY_RINGS, i)) });
         i += 1;
     }
     b
@@ -238,7 +235,7 @@ pub unsafe fn attach(base: *mut u8, bytes: usize, ts_hz: u64) -> Option<Handover
     if !KLOG || bytes < REGION_BYTES || !CURRENT.load(Ordering::Relaxed).is_null() {
         return None;
     }
-    let early = EARLY.0.get() as *mut u8;
+    let early = early_base();
     let mut h = Handover::default();
     // SAFETY: the caller's region, zeroed and ours; the early one is idle.
     unsafe { LAYOUT.format(base, ts_hz) };

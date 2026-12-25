@@ -132,7 +132,7 @@ pub mod cause {
     pub const IMAGE_OPEN: u32 = 7;
     /// Not a kernel the guest can run (`arg`: the loader's error number, 1 read, 2 truncated, 3 not ELF, 4 machine, 5 headers, 6 loads, 7 segment, 8 out of RAM, 9 overlap, 10 entry, 11 no PVH entry, 12 the description, 13 no room for it, 14 the guest's arguments not read).
     pub const IMAGE_REFUSED: u32 = 8;
-    /// The machine could not be built (`arg`: the step, 1 the VM, 2 RAM, 3 the trap page, 4 the monitor's own memory budget).
+    /// The machine could not be built (`arg`: the step, 1 the VM, 2 RAM, 3 the trap page, 4 the monitor's own memory budget, 5 the rate of the guest's counter is not known).
     pub const BUILD: u32 = 9;
     pub const NOT_CREATED: u32 = 10;
     pub const RUNNING: u32 = 11;

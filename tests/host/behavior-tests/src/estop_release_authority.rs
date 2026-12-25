@@ -445,7 +445,7 @@ fn the_replay_returns_the_pinned_key_fingerprint() {
     assert_eq!(super::logger::BootReplay::blank(super::logger::BootLatch::NoRecord).operator_key_pin, None);
     boot_one_pins(&pubkey);
     let replay = super::logger::replay_boot(&mut Replay { pos: 0 });
-    assert_eq!(replay.operator_key_pin, Some(operator_key_fp(&pubkey)));
+    assert_eq!(replay.operator_key_pin, Some(super::logger::OperatorPin { fp: operator_key_fp(&pubkey), sequence: 0 }));
 }
 
 /// One mock file as serial 0, which is all a boot sees once the wrap has overwritten older files.
@@ -494,7 +494,7 @@ fn a_rotation_carries_the_key_pin_into_the_new_file() {
 
     let newest = super::logger::replay_boot(&mut ReplayOnly { index: 1, pos: 0 });
     assert_eq!(
-        newest.operator_key_pin, Some(operator_key_fp(&pubkey)),
+        newest.operator_key_pin, Some(super::logger::OperatorPin { fp: operator_key_fp(&pubkey), sequence: 0 }),
         "the newest file alone must still answer the pin",
     );
 }
@@ -568,7 +568,7 @@ fn a_boot_that_installs_the_pinned_key_writes_the_pin_again() {
     assert_eq!(fsmock::file_count(), 2, "boot 2 opened its own file");
 
     let boot2 = super::logger::replay_boot(&mut ReplayOnly { index: 1, pos: 0 });
-    assert_eq!(boot2.operator_key_pin, Some(operator_key_fp(&pubkey)));
+    assert_eq!(boot2.operator_key_pin, Some(super::logger::OperatorPin { fp: operator_key_fp(&pubkey), sequence: 0 }));
 }
 
 // The signed message binds the purpose and this robot's device id, so a captured warrant is good for one release only.

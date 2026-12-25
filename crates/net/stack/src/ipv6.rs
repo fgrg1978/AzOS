@@ -112,6 +112,8 @@ static SLAAC: SpinLock<Slaac> = SpinLock::new(Slaac::new());
 
 /// Tick the DAD wait ends. 0 means none. Read without the SLAAC lock.
 static DAD_DUE: AtomicU64 = AtomicU64::new(0);
+/// The NIC refused the Router Solicitation (its link is still coming up): [`ipv6_tick`] sends it again.
+static RS_OWED: AtomicBool = AtomicBool::new(false);
 
 /// Tick of the next try to bring IPv6 up while the entropy pool is unseeded, or of the next look at an address kept past its lifetime. 0 means none.
 static PENDING_DUE: AtomicU64 = AtomicU64::new(0);
@@ -581,16 +583,16 @@ fn deliver(frame: &[u8], frame_len: usize, wire: bool) {
     }
 }
 
-/// Ports are host byte order.
+/// Ports are host byte order. Answers as `udp::sendto`.
 pub fn udpv6_send(
     dst_addr: &[u8; 16],
     src_port: u16,
     dst_port: u16,
     data:     &[u8],
-) -> bool {
+) -> i32 {
     // The copy below resets the board if this bound and the frame disagree.
-    if data.len() > IPV6_UDP_MAX_PAYLOAD { return false; }
-    let Some(src_addr) = ipv6_source_for(dst_addr) else { return false };
+    if data.len() > IPV6_UDP_MAX_PAYLOAD { return -1; }
+    let Some(src_addr) = ipv6_source_for(dst_addr) else { return -1 };
 
     let udp_len = (8 + data.len()) as u16;
     let mut udp_buf = [0u8; UDP_HDR_LEN + IPV6_UDP_MAX_PAYLOAD];
@@ -611,7 +613,7 @@ pub fn udpv6_send(
     let frame_len = ETH_HDR_LEN + IPV6_HDR_SIZE + udp_len as usize;
     let mut frame = [0u8; super::ethernet::ETH_FRAME_MAX];
     // The bound above is arithmetic elsewhere. A miss resets the board.
-    if frame_len > frame.len() { return false; }
+    if frame_len > frame.len() { return -1; }
     ipv6_build_header(&mut frame[ETH_HDR_LEN..], NEXTHDR_UDP, &src_addr, dst_addr, udp_len);
     frame[ETH_HDR_LEN + IPV6_HDR_SIZE..frame_len]
         .copy_from_slice(&udp_buf[..udp_len as usize]);
@@ -647,8 +649,8 @@ fn send_router_solicitation(mac: &[u8; 6]) {
     rs[10..16].copy_from_slice(mac);
     let csum = pseudo_checksum(&src, &MCAST_ALL_ROUTERS, NEXTHDR_ICMPV6, rs);
     rs[2..4].copy_from_slice(&csum.to_be_bytes());
-    if egress_refused(&frame[..frame_len]).is_some() { return; }
-    let _ = super::net_raw_send(&frame[..frame_len]);
+    let refused = egress_refused(&frame[..frame_len]).is_none() && super::net_raw_send(&frame[..frame_len]) < 0;
+    RS_OWED.store(refused && !cfg!(feature = "link-refused-forgotten-canary"), Ordering::Release);
 }
 
 /// RFC 4861 §6.1.2, then §6.3.4 and RFC 4862 §5.5.3. Hop limit was checked in `ipv6_rx`. A length of 0, or an option past the end, discards the advertisement.
@@ -823,6 +825,9 @@ pub fn next_deadline() -> Option<u64> {
 
 /// A finished DAD wait assigns the address and tells all-routers (RFC 9131 §4.1). Solicited and Override stay clear, so the advertisement creates a router entry and does not replace one.
 pub fn ipv6_tick() {
+    if RS_OWED.load(Ordering::Acquire) {
+        send_router_solicitation(&crate::net_get_mac());
+    }
     let pending = PENDING_DUE.load(Ordering::Acquire);
     if pending != 0 && azos_time::now() >= pending
         && PENDING_DUE.compare_exchange(pending, 0, Ordering::AcqRel, Ordering::Acquire).is_ok()
@@ -870,15 +875,15 @@ fn next_hop_mac(dst: &[u8; 16]) -> Option<[u8; 6]> {
     Some(st.router_mac)
 }
 
-fn emit(frame: &mut [u8], frame_len: usize, dst: &[u8; 16]) -> bool {
+fn emit(frame: &mut [u8], frame_len: usize, dst: &[u8; 16]) -> i32 {
     emit_to(frame, frame_len, dst, None)
 }
 
-/// `true` when the driver took the frame or the filter dropped it. `false` when it could not leave or the filter rejected it. The Router Solicitation asks the filter itself.
-fn emit_to(frame: &mut [u8], frame_len: usize, dst: &[u8; 16], mac: Option<&[u8; 6]>) -> bool {
-    if frame_len > frame.len() || frame_len < ETH_HDR_LEN { return false; }
+/// 0 when the driver took the frame or the filter dropped it, `ip::SEND_FULL` when its ring is full, -1 when it could not leave or the filter rejected it. The Router Solicitation asks the filter itself.
+fn emit_to(frame: &mut [u8], frame_len: usize, dst: &[u8; 16], mac: Option<&[u8; 6]>) -> i32 {
+    if frame_len > frame.len() || frame_len < ETH_HDR_LEN { return -1; }
     if let Some(v) = egress_refused(&frame[..frame_len]) {
-        return v == super::filter::Verdict::Drop;
+        return if v == super::filter::Verdict::Drop { 0 } else { -1 };
     }
     match mac.copied().or_else(|| next_hop_mac(dst)) {
         Some(mac) => super::ethernet::send_ipv6_to_mac(frame, frame_len, &mac),
@@ -911,10 +916,10 @@ pub fn icmpv6_send_error(src: &[u8; 16], dst: &[u8; 16], kind: u8, code: u8, inv
     msg[8..].copy_from_slice(&invoking[..quoted]);
     let csum = pseudo_checksum(src, dst, NEXTHDR_ICMPV6, msg);
     msg[2..4].copy_from_slice(&csum.to_be_bytes());
-    emit(&mut frame, frame_len, dst)
+    emit(&mut frame, frame_len, dst) == 0
 }
 
-/// `segment` already includes its checksum. `0` when the driver took it, `-1` otherwise, the same convention as `ip::send`.
+/// `segment` already includes its checksum. Answers as `ip::send`.
 pub fn tcp_send(src: &[u8; 16], dst: &[u8; 16], segment: &[u8], ecn: u8) -> i32 {
     let frame_len = ETH_HDR_LEN + IPV6_HDR_SIZE + segment.len();
     let mut frame = [0u8; super::ethernet::ETH_FRAME_MAX];
@@ -923,5 +928,5 @@ pub fn tcp_send(src: &[u8; 16], dst: &[u8; 16], segment: &[u8], ecn: u8) -> i32 
     // ECN in the Traffic Class's low bits (RFC 3168 §5).
     frame[ETH_HDR_LEN + 1] |= (ecn & super::ip::ECN_MASK) << 4;
     frame[ETH_HDR_LEN + IPV6_HDR_SIZE..frame_len].copy_from_slice(segment);
-    if emit(&mut frame, frame_len, dst) { 0 } else { -1 }
+    emit(&mut frame, frame_len, dst)
 }

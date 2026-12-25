@@ -22,6 +22,7 @@
 //! | `linux-row-native-only` | a row of a non-native class (a personality process, a foreign driver server) that acts as an agent |
 //! | `projection-endpoint-reserved` | a grant on a projection endpoint (`endpoint.proj-*`) |
 //! | `input-regions-designated-rows` | a grant on the input regions (`MemObj input.events`, `input.focus`) by any row but the one designated for it: the terminal server for the console's ring, the input server for the focus page, where the drivers write the stream the server trusts as theirs |
+//! | `install-target-installer-only` | a grant on `block.install_target` by any row but the installer's (`INSTALL.ELF`): its holder may have the kernel ask the person for a whole disk |
 //! | `agent-row-needs-egress-limit` | a row that acts as an agent whose class has no `[envelope.NAME]` row of kind `egress` below `full`: with none, the effect gate lets the agent's first packet out |
 //! | `required-row-system` | a `required = true` row that is not platform code the component manager starts at boot: lazy or not started, kernel-hosted, of a foreign class, or acting as a service, a user or an agent, or `install = "deferred"` |
 //! | `safe-row-minimal-authority` | a `safe = true` row that is not `NAMESD.ELF` or `LOGD.ELF`, or that holds a grant beyond the ones its own row needs |
@@ -452,6 +453,13 @@ fn record_objects_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, 
 /// The input regions (`azos_ipc::kregion`): the console's event ring and the focus page that holds the stream the input server takes for the drivers'. A row that maps the page can forge any key and the Secure Attention chord.
 const INPUT_REGIONS: [&str; 2] = ["input.events", "input.focus"];
 
+/// The right to ask a person for a whole disk.
+const INSTALL_TARGET: &str = "block.install_target";
+
+fn install_target_installer_only(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::Endpoint && c.target.as_str() == INSTALL_TARGET && !cfg!(feature = "install-target-any-row-canary")
+}
+
 fn input_regions_designated_rows(_: &Env, _t: &Topology<'_>, _: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
     c.kind == CapKind::MemObj && INPUT_REGIONS.contains(&c.target.as_str()) && !cfg!(feature = "input-regions-any-row-canary")
 }
@@ -535,7 +543,7 @@ const ACTUATION_ROWS: &[Exception] = &[
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 25] = [
+pub const RULES: [Rule; 26] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -864,6 +872,27 @@ pub const RULES: [Rule; 25] = [
         breaks: no_grant_breaks,
         table_breaks: None,
         row_breaks: Some(required_row_not_system),
+    },
+    Rule {
+        id: "install-target-installer-only",
+        text: "no row but the installer's holds block.install_target",
+        always: true,
+        exceptions: &[
+            Exception {
+                holder: Holder::Row("INSTALL.ELF"),
+                permits: &[Permit { kind: CapKind::Endpoint, target: INSTALL_TARGET }],
+                reason: "the installer writes the system on a disk the person at the machine names (Kconfig BLK_INSTALL_TARGET)",
+            },
+            #[cfg(feature = "disk-install-row")]
+            Exception {
+                holder: Holder::Row("autorun"),
+                permits: &[Permit { kind: CapKind::Endpoint, target: INSTALL_TARGET }],
+                reason: "the gate's row that stands in for the installer",
+            },
+        ],
+        breaks: install_target_installer_only,
+        table_breaks: None,
+        row_breaks: None,
     },
     Rule {
         id: "bus-actuator-outside-actuation-row",

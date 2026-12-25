@@ -274,4 +274,8 @@ impl<A: Mmio, C: Clock> Transport for Crb<A, C> {
     fn pause_us(&mut self, us: u32) {
         self.clock.pause_us(us)
     }
+
+    fn bus(&self) -> crate::Bus {
+        crate::Bus::OnDie
+    }
 }

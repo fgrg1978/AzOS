@@ -188,6 +188,7 @@ fn config(node: NodeId, epoch: u32, t: Timing) -> Config {
         rto_ns: t.rto_ms * 1_000_000,
         ping_ns: t.ping_ms * 1_000_000,
         miss_limit: 2,
+        labels: true,
         mac1: true,
         cookie: true,
         cookie_rotate_ns: 120_000_000_000,

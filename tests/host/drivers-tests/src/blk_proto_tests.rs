@@ -17,7 +17,8 @@ fn a_discard_segment_is_sector_and_count_little_endian_with_no_flags() {
 #[test]
 fn the_request_types_and_feature_bits_are_the_spec_values() {
     assert_eq!((T_IN, T_OUT, T_FLUSH, T_DISCARD), (0, 1, 4, 11));
-    assert_eq!((F_RO, F_FLUSH, F_MQ, F_DISCARD), (1 << 5, 1 << 9, 1 << 12, 1 << 13));
+    assert_eq!((F_RO, F_BLK_SIZE, F_FLUSH, F_MQ, F_DISCARD), (1 << 5, 1 << 6, 1 << 9, 1 << 12, 1 << 13));
+    assert_eq!(CFG_BLK_SIZE, 20);
     // num_queues is the le16 at byte 34: the upper half of the word at 32.
     assert_eq!(CFG_NUM_QUEUES_WORD + 2, 34);
     assert_eq!(num_queues_of(0x0007_0001), 7);
@@ -39,19 +40,26 @@ fn queues_follow_the_device_the_configuration_and_the_cpus() {
 #[test]
 fn slots_are_bounded_by_the_descriptors_of_the_queues() {
     // A 16-entry queue holds five three-descriptor requests.
-    assert_eq!(slots_usable(8, 1, 16), 5);
-    assert_eq!(slots_usable(4, 1, 16), 4);
-    assert_eq!(slots_usable(8, 2, 16), 8);
-    assert_eq!(slots_usable(1, 4, 16), 1);
-    // Whatever the queue size, at least one request fits.
-    assert_eq!(slots_usable(8, 1, 2), 1);
+    // One queue has room for every slot, and never fewer than the 16 entries of before.
+    assert_eq!([1, 5, 6, 8, 16, 32].map(queue_entries), [16, 16, 32, 32, 64, 128]);
+    for slots in 1..=32 {
+        assert_eq!(slots_usable(slots, 1, queue_entries(slots)), Some(slots));
+    }
+    // A device that grants less.
+    assert_eq!(slots_usable(32, 1, 64), Some(21));
+    assert_eq!(slots_usable(8, 1, 16), Some(5));
+    assert_eq!(slots_usable(4, 1, 16), Some(4));
+    assert_eq!(slots_usable(8, 2, 16), Some(8));
+    assert_eq!(slots_usable(1, 4, 16), Some(1));
+    assert_eq!(slots_usable(8, 1, 64), Some(8));
+    assert_eq!((slots_usable(8, 1, 4), slots_usable(8, 1, 2)), (Some(1), None), "a queue too short for one request holds none");
 }
 
 #[test]
 fn a_queue_never_holds_more_slots_than_its_descriptors() {
     for queues in 1..=4usize {
         for configured in 1..=8usize {
-            let slots = slots_usable(configured, queues, 16);
+            let slots = slots_usable(configured, queues, 16).unwrap();
             for q in 0..queues {
                 let mine = (0..slots).filter(|&t| queue_of(t, queues) == q).count();
                 assert!(mine * DESCS_PER_REQUEST <= 16, "queues={queues} slots={slots}: queue {q} has {mine}");
@@ -76,6 +84,16 @@ fn discard_needs_the_feature_and_at_least_one_segment() {
     assert_eq!(max_discard(true, 4096, 1), 4096);
     assert_eq!(max_discard(true, 4096, 0), 0, "a device that takes no segment has no discard");
     assert_eq!(max_discard(false, 4096, 1), 0);
+}
+
+/// Mutation: answer 9 whatever the device names (a cut block then reaches a device that refuses it).
+#[test]
+fn the_logical_block_is_the_one_the_device_names() {
+    assert_eq!(block_shift(false, 4096), Some(9), "not negotiated: the field means nothing");
+    assert_eq!((block_shift(true, 512), block_shift(true, 1024), block_shift(true, 4096)), (Some(9), Some(10), Some(12)));
+    for odd in [0, 1, 256, 520, 4097, 8192, u32::MAX] {
+        assert_eq!(block_shift(true, odd), None, "{odd}");
+    }
 }
 
 #[test]

@@ -9,6 +9,18 @@ host_job host_canary_row "rpc: boot epoch from entropy canary" rpc-tests badge-f
 # The caveat kinds have one table (azos_abi::cap::caveat): a kind declared again in the wire's module.
 host_job mutant_row "caveat: kind copied in rpc canary" caveat-kind-copy-rpc
 host_job mutant_row "rpc: service by header canary" rpc-service-by-header
+host_job mutant_row "rpc: peer duration overflows canary" rpc-peer-expiry-overflow
+host_job mutant_row "rpc: origin dropped canary" rpc-origin-dropped
+host_job mutant_row "rpc: wide label dropped canary" rpc-wide-label-dropped
+host_job mutant_row "rpc: message flags dropped canary" rpc-flags-dropped
+host_job mutant_row "rpc: label not sent canary" rpc-label-not-written
+host_job mutant_row "rpc: label lost on arrival canary" rpc-far-label-dropped
+host_job mutant_row "rpc: label lost in the answer canary" rpc-answer-label-dropped
+host_job mutant_row "rpc: agent on a node without labels canary" rpc-agent-on-unlabelled-node
+host_job mutant_row "rpc: unserved mark read canary" rpc-unserved-mark-read
+host_job mutant_row "rpc: bytes past a request canary" rpc-leftover-request
+host_job mutant_row "rpc: bytes in a ping canary" rpc-leftover-ping
+host_job mutant_row "rpc: bytes past a reply canary" rpc-leftover-reply
 } # gate rows
 
 # gate-slot: opt_s_canary_row 170

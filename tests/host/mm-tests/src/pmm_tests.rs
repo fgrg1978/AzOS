@@ -304,6 +304,55 @@ fn refused(f: impl FnOnce()) {
     }
 }
 
+static ENDED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// **A refused free of a program's frame ends the program, not the machine.** The frame stays out of the lists and is counted, as
+/// any refused free; one in the kernel's books still halts.
+/// Mutant `bad-free-program-halts`, with `PMM_BAD_FREE_HALT` on.
+#[test]
+fn refused_free_ends_the_program() {
+    use pmm::Books;
+    let _g = serial();
+    init(4);
+    pmm::set_end_program_hook(|b| ENDED.lock().unwrap().push(b));
+    ENDED.lock().unwrap().clear();
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page_of(p, Books::Domain(7));
+    assert!(ENDED.lock().unwrap().is_empty(), "a free the allocator took");
+    let (bad, free) = (pmm::bad_frees().0, pmm::free_pages());
+    for key in [7, 8] {
+        assert_eq!(panic_of(|| pmm::free_page_of(p, Books::Domain(key))), None, "the machine stopped");
+    }
+    assert_eq!((pmm::bad_frees().0, pmm::free_pages()), (bad + 2, free));
+    let want: &[u32] = if azos_limits::PMM_BAD_FREE_HALT || azos_limits::PMM_BAD_FREE_END_DOMAIN { &[7, 8] } else { &[] };
+    assert_eq!(ENDED.lock().unwrap().as_slice(), want);
+    refused(|| pmm::free_page_of(p, Books::Kernel));
+    assert_eq!([Some(7), Some(0), None].map(Books::of), [Books::Domain(7), Books::Kernel, Books::Kernel]);
+    assert_eq!(ENDED.lock().unwrap().len(), want.len(), "the kernel's books end no program");
+}
+
+/// **From Hardened (`PMM_BAD_FREE_END_DOMAIN`) a refused free ends the Domain whose books are wrong, `PMM_BAD_FREE_HALT` on or
+/// off; below, it is recorded and nothing ends.** The kernel's books halt only with `PMM_BAD_FREE_HALT`.
+/// Canary `bad-free-level-ignored-canary`, in the row with `PMM_BAD_FREE_END_DOMAIN=y` and the halt off.
+#[test]
+fn bad_free_level_ends_domain() {
+    use pmm::Books;
+    let _g = serial();
+    init(4);
+    pmm::set_end_program_hook(|b| ENDED.lock().unwrap().push(b));
+    ENDED.lock().unwrap().clear();
+    let p = pmm::alloc_page().unwrap();
+    pmm::free_page(p);
+    let bad = pmm::bad_frees().0;
+    assert_eq!(panic_of(|| pmm::free_page_of(p, Books::Domain(9))), None, "the machine stopped");
+    assert_eq!(pmm::bad_frees().0, bad + 1, "a refusal is recorded at every level");
+    let ends = azos_limits::PMM_BAD_FREE_HALT || azos_limits::PMM_BAD_FREE_END_DOMAIN;
+    let want: &[u32] = if ends { &[9] } else { &[] };
+    assert_eq!(ENDED.lock().unwrap().as_slice(), want, "the level decides whether the Domain ends");
+    refused(|| pmm::free_page_of(p, Books::Kernel));
+    assert_eq!(ENDED.lock().unwrap().as_slice(), want, "the kernel's books end no program");
+}
+
 #[test]
 fn bad_free_offset_policy() {
     let _g = serial();

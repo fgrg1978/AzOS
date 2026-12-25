@@ -389,7 +389,7 @@ pub fn attach_runtime(user_pt: usize) -> Option<Attached> {
             frames += 1;
             let pa = frame.as_usize();
             if vmm::map(user_pt, page, pa, perms).is_err() {
-                let _ = pmm::free_page(frame);
+                pmm::free_page(frame);
                 return None;
             }
             // Where this page overlaps the segment's file bytes.

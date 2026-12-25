@@ -63,6 +63,11 @@ if [ "$(cat "$pybin/python3" 2>/dev/null)" != "$pywrap" ]; then
 fi
 case ":$PATH:" in ":$pybin:"*) ;; *) PATH="$pybin:$PATH"; export PATH ;; esac
 case "$tier" in n0|n1|lints|compile|contracts) [ -n "${BUILDQ_HELD:-}" ] || [ "${BUILDQ:-1}" = 0 ] || exec bash tools/dev/buildq bash "$PWD/tools/gate/gate_tier.sh" "$@" ;; esac
+# The output directory is this tier's until it ends (tools/gate/gate_out.py); the lints build nothing and share it.
+if [ "${GATE_DRY:-0}" != 1 ]; then
+    if [ "$tier" = lints ]; then python3 tools/gate/gate_out.py hold $$ shared || exit 2
+    else python3 tools/gate/gate_out.py hold $$ || exit 2; export AZOS_OUT_HELD="gate:$$:$AZOS_OUT"; fi
+fi
 lints=0; case "$tier" in n0|lints) lints=1 ;; esac
 # lint <label>: a lint of the lints tier; GATE_LINT_ONLY (labels, one a line; tools/lint/lint_touched.sh) runs only those.
 lint() { [ "$lints" = 1 ] && { [ -z "${GATE_LINT_ONLY:-}" ] || printf '%s\n' "$GATE_LINT_ONLY" | qgrep -qxF "$1"; }; }
@@ -267,6 +272,17 @@ if lint "hwbus id file list"; then
     fi
 fi
 
+# Every hosted device interface names a driver the gate runs (tools/lint/driver_matrix.py).
+if lint "driver matrix lint"; then
+    printf "  %-26s" "driver matrix lint..."
+    if out="$(python3 tools/lint/driver_matrix.py --self-test 2>&1 && python3 tools/lint/driver_matrix.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+
 # The committed domain matrix is what the Kconfig tree yields
 # (tools/build/gen_domain_matrix.py; regenerate with it when a symbol, a dependency or a preset changes).
 # The scope lint (tools/lint/domain_scope_lint.py, data tools/lint/domain_scope.tsv) runs on the tree and its canaries.
@@ -448,6 +464,8 @@ if lint "bti pads lint"; then
         printf '%s\n' "$out" | red_head
     fi
 fi
+# The checks of a linked image for Cortex-A53 errata 843419 and 835769 (tools/lint/a53_*.py); the builds run them on their images.
+lint "a53 errata checks" && { printf "  %-26s" "a53 errata checks..."; if out="$(python3 tools/lint/a53_843419.py --self-test 2>&1 && python3 tools/lint/a53_835769.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 
 # The boot sequence lint (tools/lint/boot_seq_lint.py), as the gate's row does.
 if lint "boot seq lint"; then
@@ -659,6 +677,8 @@ lint "gate marker literals" && { printf "  %-26s" "gate marker literals..."; if 
 lint "config colors" && { printf "  %-26s" "config colors..."; if out="$(python3 tools/build/test_config_colors.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The kernel delivers a row's calls to the thread the program started as: no thread it creates accepts them.
 lint "accept thread lint" && { printf "  %-26s" "accept thread lint..."; if out="$(python3 tools/lint/accept_thread_lint.py --self-test 2>&1 && python3 tools/lint/accept_thread_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# Ring 3 takes the page size from the running kernel (tools/lint/user_page_size_lint.py): one image runs on every granule.
+lint "user page size lint" && { printf "  %-26s" "user page size lint..."; if out="$(python3 tools/lint/user_page_size_lint.py --self-test 2>&1 && python3 tools/lint/user_page_size_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "vendor bump" && { printf "  %-26s" "vendor bump..."; if out="$(python3 tools/build/vendor.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "zig repro" && { printf "  %-26s" "zig repro..."; if out="$(python3 tools/build/test_zig_repro.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "qemu machine" && { printf "  %-26s" "qemu machine..."; if out="$(python3 tools/build/test_qemu_machine.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
@@ -711,6 +731,8 @@ lint "buildq, compile plan" && { printf "  %-26s" "buildq, compile plan..."; if 
 # and nothing else in n0 runs them.
 lint "gate scripts parse" && { printf "  %-26s" "gate scripts parse..."; if out="$(for f in tools/gate/*.sh; do bash -n "$f" 2>&1 || echo "  in $f"; done)" && [ -z "$out" ]; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "req trace lint" && { printf "  %-26s" "req trace lint..."; if out="$(python3 tools/lint/req_trace.py --self-test 2>&1 && python3 tools/lint/req_trace.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# Everything a user, a program or a kernel mechanism can do names its check, or its empty cell is on the list that only shrinks.
+lint "test table lint" && { printf "  %-26s" "test table lint..."; if out="$(python3 tools/lint/test_table.py --self-test 2>&1 && python3 tools/lint/test_table.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The gate's row manifest (tools/gate/gate_rows.py --check: every row listed, its deps cover what it
 # reads) and the diff-to-rows map that reads it (tools/gate/rows_for_diff.py), after their canaries.
 # The same check enforces private artifact paths for par rows.
@@ -735,8 +757,13 @@ lint "ok anchor lint" && { printf "  %-26s" "ok anchor lint..."; if out="$(pytho
 lint "kernel consts export" && { printf "  %-26s" "kernel consts export..."; if out="$(python3 tools/build/export_kernel_consts.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # A riscv64 boot leaves the Zkr hart only with `--no-zkr`, and each such place is listed with its reason.
 lint "zkr opt-out lint" && { printf "  %-26s" "zkr opt-out lint..."; if out="$(python3 tools/gate/zkr_optout_lint.py --self-test 2>&1 && python3 tools/gate/zkr_optout_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
-# The three ISAs' cells of the gate enable the same programs.
-lint "gate cells agree" && { printf "  %-26s" "gate cells agree..."; if out="$(python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# The core tier: each topic has its row on each ISA or a reason, and so has each feature a preset turns on by default.
+lint "core tier rows" && { printf "  %-26s" "core tier rows..."; if out="$(python3 tools/gate/core_rows.py --self-test 2>&1 && python3 tools/gate/core_rows.py check 2>&1 && python3 -B tests/host/gate-tools-tests/test_core_tier.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# CI_FAST: a fast repeat boots what a full run boots, and nothing takes its green for evidence.
+lint "fast repeat" && { printf "  %-26s" "fast repeat..."; if out="$(python3 -B tests/host/gate-tools-tests/test_fast_repeat.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# A row reaches a volume or a kernel another row also builds only through the helper that owns it, and the three ISAs' cells
+# enable the same programs.
+lint "gate shared outputs" && { printf "  %-26s" "gate shared outputs..."; if out="$(python3 -B tools/lint/gate_shared_lint.py --self-test 2>&1 && python3 -B tools/lint/gate_shared_lint.py 2>&1 && python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "zbc crc constants" && { printf "  %-26s" "zbc crc constants..."; if out="$(python3 tools/build/lx_kbuild/zbc_crc_constants.py --self-test 2>&1 && python3 tools/build/lx_kbuild/zbc_crc_constants.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | grep -v '^ZBC_' | red_head; fi; }
 lint "claims scanner" && { printf "  %-26s" "claims scanner..."; if out="$(bash tools/lint/claims_check.sh --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The board image's ELF list (tools/image/test_board_manifest.py): an orphan service (declared, not built
@@ -761,6 +788,8 @@ if lint "linux vdso objects"; then
 fi
 # The TPM floor holds epochs up to FLOOR_MAX: the signing tool refuses a bundle above it (tools/sign/test_sign_ota_epoch.py); the canary signs one.
 lint "ota epoch cap" && { printf "  %-26s" "ota epoch cap..."; if out="$(python3 tools/sign/test_sign_ota_epoch.py 2>&1 && python3 tools/sign/test_sign_ota_epoch.py --canary 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# A topology file over the limit of its image's .config is not signed (tools/sign/test_sign_topology_size.py); the canary signs one.
+lint "topology sign size" && { printf "  %-26s" "topology sign size..."; if out="$(python3 tools/sign/test_sign_topology_size.py 2>&1 && python3 tools/sign/test_sign_topology_size.py --canary 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The installer's features are its kernel's: every one the signed-file parser reads is forwarded (the gate row also runs the recipes).
 lint "pkgd recipe" && { printf "  %-26s" "pkgd recipe..."; if out="$(python3 tools/lint/pkgd_recipe_lint.py --self-test 2>&1 && python3 tools/lint/pkgd_recipe_lint.py --lists 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 

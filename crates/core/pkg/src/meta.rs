@@ -22,6 +22,9 @@
 //! row = "VISION.ELF"
 //! syscalls = [2, 8, 20]
 //! ops = [33025]
+//! [driver]                      # format 1.3, only for a package that drives devices
+//! place = "ring3"
+//! match = ["virtio:4"]
 //! ```
 //!
 //! An image name is 8.3 up to minor 3; from minor 4 its stem may be as long as a row name allows (`LONG_IMAGE_STEM_MAX`).
@@ -33,12 +36,16 @@
 
 use azos_limits::{PKG_MAX_API, PKG_MAX_IMAGES};
 
+use crate::driver::{self, Driver};
+
 /// The only metadata format.
 pub const META_FORMAT: u32 = 1;
 /// Minor of the canonical metadata form.
 pub const META_FORMAT_MINOR: u32 = 5;
 /// The minor that introduced the image key `row`; a file of an older minor that carries it is refused.
 pub const IMAGE_ROW_META_MINOR: u32 = 1;
+/// The minor that opened `[driver]`; a file of an older minor that carries it is refused.
+pub const DRIVER_META_MINOR: u32 = 3;
 /// The minor from which an image name may be longer than 8.3 (see [`image_name_ok_at`]); a file of an older minor
 /// that carries one is refused.
 pub const LONG_IMAGE_NAME_META_MINOR: u32 = 4;
@@ -174,9 +181,15 @@ pub struct Meta<'a> {
     api_len: usize,
     images: [Image<'a>; MAX_IMAGES],
     images_len: usize,
+    driver: Option<Driver<'a>>,
 }
 
 impl<'a> Meta<'a> {
+    /// The devices its driver is for. `None`: it drives none.
+    pub fn driver(&self) -> Option<&Driver<'a>> {
+        self.driver.as_ref()
+    }
+
     /// Lowest level required of each interface, in the order written.
     pub fn api(&self) -> &[(&'a str, u32)] {
         &self.api[..self.api_len]
@@ -320,6 +333,7 @@ enum Sect {
     Api,
     Image,
     Object,
+    Driver,
 }
 
 impl<'a> Meta<'a> {
@@ -327,7 +341,6 @@ impl<'a> Meta<'a> {
     pub fn parse(text: &'a [u8]) -> Result<Self, MetaError> {
         core::str::from_utf8(text).map_err(|_| MetaError::Text)?;
         let empty = Image { name: "", size: 0, sha256: [0; 32], row: "", syscalls: None, ops: None };
-        let mut minor = 0u32;
         let mut m = Meta {
             name: "",
             version: "",
@@ -339,7 +352,9 @@ impl<'a> Meta<'a> {
             api_len: 0,
             images: [empty; MAX_IMAGES],
             images_len: 0,
+            driver: None,
         };
+        let (mut minor, mut place_set) = (0u32, false);
         let (mut seen, mut sect, mut api_seen) = (0u8, Sect::Top, false);
         let (mut size_set, mut hash_set) = (false, false);
         let mut object_kind = false;
@@ -361,8 +376,19 @@ impl<'a> Meta<'a> {
                 if sect == Sect::Object && !object_kind {
                     return Err(MetaError::Missing);
                 }
+                if sect == Sect::Driver {
+                    // It is the last section.
+                    return Err(if inner == b"driver" { MetaError::Repeated } else { MetaError::Unknown });
+                }
                 if inner == b"driver" {
-                    return Err(MetaError::Reserved);
+                    if minor < DRIVER_META_MINOR {
+                        return Err(MetaError::Reserved);
+                    }
+                    if m.images_len == 0 {
+                        return Err(MetaError::Missing);
+                    }
+                    sect = Sect::Driver;
+                    continue;
                 }
                 if let Some(name) = inner.strip_prefix(b"object.") {
                     if !name_ok(name) || matches!(name, b"." | b"..") {
@@ -458,6 +484,15 @@ impl<'a> Meta<'a> {
                     b"kind" => return Err(MetaError::Repeated),
                     _ => return Err(MetaError::Unknown),
                 },
+                Sect::Driver => match key {
+                    b"place" if !place_set => {
+                        driver::place(quoted(val).ok_or(MetaError::Value)?)?;
+                        place_set = true;
+                    }
+                    b"match" if m.driver.is_none() => m.driver = Some(Driver::parse(val)?),
+                    b"place" | b"match" => return Err(MetaError::Repeated),
+                    _ => return Err(MetaError::Unknown),
+                },
                 Sect::Image => {
                     let img = &mut m.images[m.images_len - 1];
                     match key {
@@ -491,6 +526,9 @@ impl<'a> Meta<'a> {
         if sect == Sect::Object && !object_kind {
             return Err(MetaError::Missing);
         }
+        if sect == Sect::Driver && !(place_set && m.driver.is_some()) {
+            return Err(MetaError::Missing);
+        }
         if has_object {
             return Err(MetaError::Reserved);
         }
@@ -508,12 +546,12 @@ impl<'a> Meta<'a> {
     }
 }
 
-/// `"1.N"` with `N` up to [`META_FORMAT_MINOR`], or the bare major `1` (minor 0); an unquoted `1.0` is a float to a TOML reader.
+/// The minor of `"1.N"`, up to [`META_FORMAT_MINOR`], or 0 for the bare major `1`; an unquoted `1.0` is a float to a TOML reader.
 fn format_version(v: &[u8]) -> Result<u32, MetaError> {
     let dotted = |s: &[u8]| s.iter().position(|&b| b == b'.').map(|dot| (uint(&s[..dot]), uint(&s[dot + 1..])));
     match quoted(v) {
         Some(text) => match dotted(text) {
-            Some((Some(META_FORMAT), Some(n))) if n <= META_FORMAT_MINOR => Ok(n),
+            Some((Some(META_FORMAT), Some(minor))) if minor <= META_FORMAT_MINOR => Ok(minor),
             _ => Err(MetaError::Format),
         },
         None if dotted(v).is_some_and(|(major, _)| major.is_some()) => Err(MetaError::FormatWriteAsString),

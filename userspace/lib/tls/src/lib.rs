@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Pin trust only, no system CA store. getrandom 0.2 has no `azos` backend, and only the linking binary may register one.
+//! Pin trust only, no system CA store. Programs on AzOS link `azos_random_hook` for the getrandom backend.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;

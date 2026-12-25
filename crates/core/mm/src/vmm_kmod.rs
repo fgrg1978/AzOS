@@ -13,13 +13,17 @@ fn leaf0(kpt: usize, va: usize) -> Option<u64> {
     leaf(kpt, va).and_then(|(level, w)| (level == 0).then_some(w))
 }
 
-/// Boot, once, before the secondaries. `None` if the pool exists or the RAM map is not 4 KiB RW leaves.
-pub fn kmod_pool_init(bytes: usize) -> Option<(usize, usize)> {
+/// Boot, once, before the secondaries. `word` picks the frames. `None` if the pool exists or the RAM map is not 4 KiB RW leaves.
+pub fn kmod_pool_init(bytes: usize, word: Option<u64>) -> Option<(usize, usize)> {
     let pages = bytes.div_ceil(PAGE_SIZE);
     if pages == 0 || POOL.load(Ordering::Acquire) != 0 {
         return None;
     }
-    let pa = pmm::alloc_contiguous(pages).ok()?;
+    let pa = match word {
+        Some(w) => pmm::alloc_contiguous_at(pages, w),
+        None => pmm::alloc_contiguous(pages),
+    }
+    .ok()?;
     let va = crate::addr::phys_to_virt(pa.as_usize());
     let len = pages * PAGE_SIZE;
     let kpt = kernel_pagetable();

@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: noext_host_row 570
+gate_rows_nvme_a_flush_with_a_declared_cache_is_not_nothing_canary_pci_virtio() {
+host_job mutant_row "virtio-blk: queue of 16 entries for any depth canary" virtio-blk-queue-of-16
+} # gate rows
+
 # gate-slot: opt_s_canary_row 540
 gate_rows_iommu_vt_d_registers_past_the_window_canary() {
 # USB HID (azos_usb_hid): each canary puts one report-decoding or authorization
@@ -13,10 +19,51 @@ gate_rows_iommu_vt_d_registers_past_the_window_canary() {
 # every ISA; the mock holds the controller's side of it.
 host_job host_canary_row "iommu: vt-d registers past the window canary" iommu-tests vtd-window-canary \
     a_vtd_unit_whose_registers_leave_the_window_is_refused
+host_job host_canary_row "iommu: vt-d refused without pass-through canary" iommu-tests vtd-needs-pt-canary \
+    vtd_no_pt_confines
+host_job host_canary_row "iommu: vt-d pass-through type assumed canary" iommu-tests vtd-pt-assumed-canary \
+    vtd_no_pt_identity
+# The unit's device id of a PCI function comes from the host bridge's iommu-map.
+host_job host_canary_row "iommu: requester id untranslated canary" iommu-tests rid-untranslated-canary \
+    a_map_row_translates
+host_job host_canary_row "iommu: shared device id canary" iommu-tests shared-id-canary \
+    shared_id_is_no_route
 # A PC with several units: a function behind one nobody drives is held by nothing.
 host_job mutant_row "iommu: other unit's function held canary" iommu-other-unit-held
 host_job mutant_row "iommu: coverage overflow canary" iommu-cover-overflow
 host_job mutant_row "iommu: interrupt entry past the unit canary" iommu-intr-past-unit
+# Every unit is driven, each for what is behind it.
+host_job mutant_row "iommu: order to another unit canary" fleet-first-unit
+host_job mutant_row "iommu: group across units canary" fleet-group-across
+host_job mutant_row "iommu: remapping assumed canary" fleet-remap-assumed
+host_job mutant_row "iommu: kept region unmapped canary" kept-region-unmapped
+host_job mutant_row "iommu: kept memory unbounded canary" kept-memory-unbounded
+# A domain that comes to nothing gives its table back; one a unit may still walk does not.
+host_job mutant_row "iommu: refused table kept canary" iommu-refused-table-leaks
+host_job mutant_row "iommu: refused entry assumed clear canary" iommu-refused-entry-assumed-clear
+host_job mutant_row "iommu: other members forgotten canary" iommu-reenable-forgets-members
+host_job mutant_row "iommu: function with firmware memory to ring 3 canary" kept-function-to-ring3
+host_job mutant_row "iommu: unit down read as none canary" unit-down-absent
+# A ring-3 driver's device interrupts through a doorbell of its domain and raises nothing but its own.
+host_job mutant_row "iommu: device names its interrupt canary" msi-data-passes
+host_job mutant_row "iommu: MSI tables under one id canary" msi-gscid-shared
+host_job mutant_row "iommu: message kept after unroute canary" msi-unroute-kept
+host_job mutant_row "iommu: MSI window taken from a live device canary" msi-window-stolen
+host_job mutant_row "iommu: doorbell without attach canary" doorbell-not-attached
+host_job mutant_row "iommu: doorbell mapped before the window canary" doorbell-before-attach
+host_job mutant_row "iommu: member whose window failed canary" doorbell-failure-skipped
+host_job mutant_row "iommu: member without a window canary" doorbell-some-members
+host_job mutant_row "iommu: doorbell opened on a live domain canary" doorbell-on-live
+host_job mutant_row "iommu: doorbell left after an error canary" doorbell-kept-on-error
+host_job mutant_row "iommu: raw message inside a window canary" raw-message-in-window
+# So does a kernel driver's.
+host_job mutant_row "iommu: kernel driver told the interrupt file canary" kernel-message-raw
+host_job mutant_row "iommu: message refused once the rings are mapped canary" kernel-message-rings-first
+host_job mutant_row "iommu: no window left, raw message canary" window-refusal-raw
+host_job mutant_row "iommu: message for some member of a group canary" kernel-message-any-member
+host_job mutant_row "iommu: translating with a lost window canary" enable-without-window
+host_job mutant_row "iommu: function the firmware left running cut canary" kept-function-cut
+host_job mutant_row "iommu: any function left running canary" kept-any-function
 host_job mutant_row "dma: sibling thread cannot unmap canary" dma-unmap-thread-owner
 # A driver's own PCI function (`azos_pci::Function`, the kit's PciConfig):
 # its MSI programmed through it lands on that function, as over the kit's fake.
@@ -25,18 +72,35 @@ host_job host_canary_row "virtio-pci: capability bounds canary" pci-tests virtio
     a_capability_outside_its_bar_refuses_the_device
 host_job host_canary_row "virtio-pci: 64-bit queue address in one access canary" pci-tests virtio-64-whole-canary \
     queue_addresses_are_two_32_bit_writes_low_first
+host_job host_canary_row "virtio: refused features unread canary" drivers-tests features-ok-unread-canary \
+    refused_features_are_noticed
+host_job host_canary_row "virtio: physical DMA past an IOMMU canary" drivers-tests platform-access-optional-canary \
+    iommu_needs_platform_access
+host_job host_canary_row "virtio: torn configuration read canary" drivers-tests config-torn-canary \
+    config_reads_are_whole
 host_job host_canary_row "virtio-pci: reset waits for status 0 canary" pci-tests virtio-reset-nowait-canary \
     reset_reports_a_silent_device
 host_job host_canary_row "pci: bus master cleared when failing closed canary" pci-tests master-left-on-canary \
     master_cleared_when_closed
 host_job host_canary_row "pci: an IOMMU closes every posture canary" pci-tests unit-fails-open-canary \
     a_unit_closes_every_posture
+host_job host_canary_row "ring-3: config space message canary" pci-tests config-view-message-canary \
+    config_view_hides_the_message
+host_job host_canary_row "ring-3: live configuration page canary" pci-tests config-live-message-canary \
+    live_page_is_chipset
+host_job host_canary_row "pci: stop waits for transactions canary" pci-tests stop-no-pending-wait-canary \
+    pending_transactions_are_waited_for
 host_job host_canary_row "pci: bus master after settle canary" pci-tests master-left-on-canary \
     after_settle_only_unheld_clears
 host_job host_canary_row "pci: bus master boot pass canary" pci-tests master-left-on-canary \
     boot_pass_clears_endpoints_only
+host_job host_canary_row "pci: undecoded BAR taken as live canary" pci-tests live-bar-undecoded-canary \
+    live_bar_needs_decode
 host_job host_canary_row "pci: command writers share one path canary" pci-tests command-rmw-direct-canary \
     command_writers_share_one_path
+host_job mutant_row "pci: MSI set-up past the lock canary" pci-msi-setup-unlocked
+host_job mutant_row "pci: view past the lock canary" pci-view-unlocked
+host_job mutant_row "pci: nested view past the lock canary" pci-nested-view-unlocked
 host_job host_canary_row "virtio-pci: given-up device loses its bus master canary" pci-tests master-left-on-canary \
     give_up_turns_the_master_off_and_waits_for_the_reset
 } # gate rows
@@ -154,11 +218,10 @@ gate_rows_x86_iommu_row() {
     }
     # IOMMU on (x86_64): the rv/arm `iommu:` rows on q35 with the unit QEMU models
     # first on the bus: AMD-Vi (`amd-iommu,dma-remap=on`, found through the ACPI
-    # IVRS; every device-table entry blocks until its function is placed). No
-    # VT-d row: QEMU's `intel-iommu` offers no pass-through (ECAP.PT clear), which
-    # the vt-d unit needs for the functions it does not translate, so the unit
-    # is refused there ("no pass-through translation type"). The NIC is a
-    # virtio-net-pci function (`-nic none`: no q35 default e1000e) with
+    # IVRS; every device-table entry blocks until its function is placed), and
+    # VT-d (`intel-iommu`, ACPI DMAR). QEMU 11.0 offers no pass-through type
+    # (ECAP.PT clear), so there the functions left open take the identity table.
+    # The NIC is a virtio-net-pci function (`-nic none`: no q35 default e1000e) with
     # `iommu_platform=on`, so its DMA goes through the unit. Canary
     # `iommu-tx-canary` as there.
     # `pool`: the bail boot on a kernel built failing closed with one domain
@@ -220,8 +283,8 @@ gate_rows_x86_iommu_row() {
                 outside=$found
                 if [ -n "$unit" ]; then
                     grep -aqF "[IOMMU] $flavour at " "$log" || { bad; echo "      missing $flavour: $log"; return; }
-                    grep -aqE 'virtio-net-pci: translating$' "$log" || { bad; echo "      NIC did not translate: $log"; return; }
-                    translated="$(grep -acE '\[IOMMU\] .*: translating$' "$log")"
+                    grep -aqE 'virtio-net-pci: translating(,|$)' "$log" || { bad; echo "      NIC did not translate: $log"; return; }
+                    translated="$(grep -acE '\[IOMMU\] .*: translating(,|$)' "$log")"
                     passed="$(grep -acF 'DMA NOT translated (pass-through): the IOMMU itself' "$log")"
                     blocked=$((found - translated - passed))
                     outside=0
@@ -246,6 +309,12 @@ gate_rows_x86_iommu_row() {
         amd-iommu,dma-remap=on amd-vi PASS
     par "x86_64 iommu: amd-vi refuses unmapped" x86_iommu_row "x86_64 iommu: amd-vi refuses unmapped" \
         amd-iommu,dma-remap=on amd-vi CANARY
+    par "x86_64 iommu: vt-d translates the NIC" x86_iommu_row "x86_64 iommu: vt-d translates the NIC" \
+        intel-iommu vt-d PASS
+    par "x86_64 iommu: vt-d refuses unmapped" x86_iommu_row "x86_64 iommu: vt-d refuses unmapped" \
+        intel-iommu vt-d CANARY
+    par "x86_64 iommu: vt-d blocks the NIC from boot" x86_iommu_row "x86_64 iommu: vt-d blocks the NIC from boot" \
+        intel-iommu vt-d PASS boot
 } # gate rows
 
 # gate-slot: net_reset_row 10
@@ -272,7 +341,7 @@ gate_rows_net_reset_row() {
             a64_kbuild "qemu,chaos" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
         fi
         fresh_disk "$dsrc" || return
-        cp "$dsrc.pristine" "$disk"
+        row_disk "$dsrc" "$disk"
         local fifo="$CI_LOG_DIR/net-reset-$mode-$isa.fifo" reset_re='\[NET\] virtio-net: device reset and programmed again'
         rm -f "$log" "$fifo"; mkfifo "$fifo" || { bad; echo "      mkfifo failed: $fifo"; return; }
         par_ready
@@ -318,4 +387,82 @@ gate_rows_iommu_net_row_riscv64() {
     }
     par "iommu: riscv-iommu translates the NIC" iommu_net_row_riscv64 "iommu: riscv-iommu translates the NIC" PASS
     par "iommu: riscv-iommu refuses unmapped" iommu_net_row_riscv64 "iommu: riscv-iommu refuses unmapped" CANARY
+} # gate rows
+
+# gate-slot: iommu_net_row_riscv64 20
+gate_rows_blk_pci_row() {
+    # The FAT volume on virtio-blk-pci behind the ISA's IOMMU: the disk
+    # translates, completes by MSI-X, and nothing faults. Canary
+    # `blk-poll-canary`: the driver is never told to sleep for its vector.
+    blk_pci_row() { # blk_pci_row <riscv64|aarch64|x86_64> <PASS|CANARY>
+        local isa="$1" expect="$2" label="storage: virtio-blk-pci root disk ($1)" feats="" why="" stop='VIRTIO-BLK\] completions by MSI-X|AzOS shell'
+        [ "$expect" = CANARY ] && label="storage: virtio-blk-pci polled canary ($isa)" feats=",blk-poll-canary" stop='AzOS shell'
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local tag="blk-pci-$isa-$expect"
+        local log="$CI_LOG_DIR/$tag.log" disk="$CI_LOG_DIR/$tag.img" kcopy="$CI_LOG_DIR/kernel-$tag" dsrc unit
+        local dev=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-pci,drive=hd0,disable-legacy=on,iommu_platform=on)
+        case "$isa" in
+            riscv64)
+                unit=riscv-iommu dsrc=$AZOS_OUT/build/disk.img
+                kbuild "qemu,pci$feats" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy" ;;
+            aarch64)
+                unit=smmuv3 dsrc=$AZOS_OUT/build/disk-aarch64.img
+                a64_kbuild "qemu,pci$feats" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy" ;;
+            x86_64)
+                unit=amd-vi dsrc=$AZOS_OUT/build/disk-x86_64.img
+                rm -f "$kcopy" "$kcopy.features"
+                make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
+                    X86_64_KCONFIG="$AZOS_OUT/build/x86_64-$tag.config" X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-blk-pci" \
+                    X86_64_IMG="$kcopy" X86_64_SELECT="${feats#,}" >/dev/null 2>&1 \
+                    && builtin printf '%s\n' "${feats#,}" >"$kcopy.features" \
+                    || { bad; echo "      make x86_64 did not build"; return; } ;;
+        esac
+        row_disk "$dsrc" "$disk" || { bad; echo "      $dsrc did not build"; return; }
+        rm -f "$log"
+        par_ready
+        if [ "$isa" = x86_64 ]; then
+            X86_MACHINE=q35 x86_qemu "$kcopy" "$log" 90 "$stop|KERNEL PANIC|\[X86-TRAP\]" -smp 1 -nic none \
+                -device amd-iommu,dma-remap=on "${dev[@]}" || { rm -f "$kcopy" "$kcopy.features" "$disk"; return; }
+        else
+            if [ "$isa" = riscv64 ]; then
+                "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" \
+                    -device riscv-iommu-pci "${dev[@]}" </dev/null >"$log" 2>&1 &
+            else
+                "$QEMU_A64" -M virt,gic-version=3,iommu=smmuv3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" \
+                    "${dev[@]}" </dev/null >"$log" 2>&1 &
+            fi
+            local pid=$! i=0
+            while [ "$i" -lt 120 ]; do
+                grep -aqE "$stop|EXCEPTION\]|AARCH64-TRAP\] unhandled|panic" "$log" 2>/dev/null && break
+                kill -0 "$pid" 2>/dev/null || break
+                i=$((i + 1)); sleep 1
+            done
+            kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        fi
+        rm -f "$kcopy" "$kcopy.features" "$disk"
+        if grep -aqE 'EXCEPTION\]|AARCH64-TRAP\] unhandled|\[X86-TRAP\]|KERNEL PANIC' "$log"; then why="the kernel took an exception"
+        elif ! grep -aqF "[IOMMU] $unit at " "$log"; then why="the $unit was not brought up"
+        elif ! grep -aqE 'IOMMU\] [0-9a-f:.]+ virtio-blk-pci: translating' "$log"; then why="the disk does not translate"
+        elif [ "$isa" = riscv64 ] && [ "$expect" = PASS ] && ! grep -aqE 'virtio-blk-pci: translating, its messages raise its own interrupts only' "$log"; then
+            why="the disk can raise any interrupt of the hart"
+        elif ! grep -aqF '[FS] FAT32 mounted at /fat' "$log"; then why="no volume from the disk"
+        elif grep -aqF '[IOMMU] fault' "$log"; then why="the unit refused a DMA: $(grep -aF '[IOMMU] fault' "$log" | sed -n 1p)"
+        elif [ "$expect" = PASS ] && ! grep -aqF '[VIRTIO-BLK] completions by MSI-X' "$log"; then why="the disk is polled"
+        elif [ "$expect" = CANARY ] && grep -aqF '[VIRTIO-BLK] completions by MSI-X' "$log"; then why="canary did not bite: the disk sleeps for its vector"
+        fi
+        if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+        bad; echo "      $why — log kept: $log"
+    }
+    par "storage: virtio-blk-pci root disk (riscv64)" blk_pci_row riscv64 PASS
+    par "storage: virtio-blk-pci root disk (aarch64)" blk_pci_row aarch64 PASS
+    par "storage: virtio-blk-pci root disk (x86_64)" blk_pci_row x86_64 PASS
+    par "storage: virtio-blk-pci polled canary (riscv64)" blk_pci_row riscv64 CANARY
+} # gate rows
+
+# gate-slot: host_cfg_row 670
+gate_rows_dtb_rng_seed_wipe_canary_pci_virtio() {
+host_job mutant_row "pci: default window kept canary" pci-default-window-kept
+host_job mutant_row "virtio: short window kept canary" virtio-slot-short-kept
+host_job mutant_row "virtio: unmapped transport probed canary" virtio-unmapped-probed
 } # gate rows

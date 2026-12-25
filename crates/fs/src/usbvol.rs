@@ -7,18 +7,24 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use azos_drv_api::block::{BlockError, FlushError};
-use azos_drv_api::partition::{self as table, PartError, Table};
+use azos_drv_api::partition::{self as table, Guid, PartError, Table};
 use azos_sync::SpinLock;
 
 use crate::fat32::{self, VolDev};
 
-/// A USB disk as this volume reads and writes it: 512-byte sectors.
+/// A USB disk as this volume reads and writes it: 512-byte sectors, whatever its logical block.
 pub trait Disk: Sync {
     /// The medium's size in sectors (0 while there is no medium).
     fn sectors(&self) -> u64;
+    /// Its logical block, as a power of two of bytes: what a partition table counts in.
+    fn block_shift(&self) -> u8;
     fn read(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()>;
     /// `preflush`: every write that completed before this one is durable before it starts.
     fn write(&self, sector: u64, count: u32, buf: &[u8], preflush: bool) -> Result<(), ()>;
+    /// The partition with this GUID is somebody else's by a signed row: it is not looked at for a volume.
+    fn is_taken(&self, _guid: &Guid) -> bool {
+        false
+    }
     /// Every completed write durable (SYNCHRONIZE CACHE).
     fn flush(&self) -> Result<(), FlushError>;
 }
@@ -168,16 +174,29 @@ pub fn mount(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
     r
 }
 
+/// The table without the partitions that are taken.
+pub(crate) fn free_of(mut t: Table, taken: impl Fn(&Guid) -> bool) -> Table {
+    let all = core::mem::take(&mut t.count);
+    for i in 0..all {
+        if t.guids[i] == [0; 16] || !taken(&t.guids[i]) {
+            (t.parts[t.count], t.guids[t.count]) = (t.parts[i], t.guids[i]);
+            t.count += 1;
+        }
+    }
+    t
+}
+
 fn attach(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
-    let t = table::parse(disk.sectors(), &mut |lba, buf: &mut [u8; table::SECTOR]| disk.read(lba, 1, buf))
+    let t = table::parse(disk.sectors(), disk.block_shift(), &mut |lba, buf: &mut [u8; table::SECTOR]| disk.read(lba, 1, buf))
         .map_err(Why::Table)?;
-    *TABLE.lock() = Some(t);
+    let partitions = t.count as u32;
+    *TABLE.lock() = Some(free_of(t, |guid| disk.is_taken(guid)));
     fat32::fat32_mount_on(&USB).map_err(|()| Why::NoFat32)?;
     if crate::vfs::vfs_mount_fs(at, &USB_FS).is_err() {
         let _ = fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted());
         return Err(Why::Vfs);
     }
-    Ok(Mounted { base: fat32::fat32_volume_base_on(&USB), partitions: t.count as u32 })
+    Ok(Mounted { base: fat32::fat32_volume_base_on(&USB), partitions })
 }
 
 pub fn mounted() -> bool {
@@ -198,18 +217,18 @@ pub enum Ejected {
     Dirty,
 }
 
-/// Write the volume back, flush the stick's cache, retire the mount. `None` if nothing is mounted. `Err`: a write may not be on the stick.
+/// Before power-off: write the volume back, flush the stick's cache, retire the mount. `None` if nothing is mounted. `Err`: a write may not be on the stick.
 pub fn eject() -> Option<Result<Ejected, ()>> {
     let left = retire(true)?;
     // Flush again for the flag the unmount just wrote. `Unsupported` has not confirmed the eject.
     Some(left.and_then(|e| UsbDev.flush().map(|()| e).map_err(|_| ())))
 }
 
-/// `writeback` sends dirty pages first. `None` if nothing is mounted. `Err`: the pages or the volume did not reach the stick.
-fn retire(writeback: bool) -> Option<Result<Ejected, ()>> {
+/// `last`: the stick is there and the machine goes down, so dirty pages are sent first. `None` if nothing is mounted. `Err`: the pages or the volume did not reach the stick.
+fn retire(last: bool) -> Option<Result<Ejected, ()>> {
     STATE.compare_exchange(MOUNTED, RETIRING, Ordering::AcqRel, Ordering::Acquire).ok()?;
     let at = AT.lock().take()?;
-    let paged = crate::vfs::vfs_unmount(at.get(), writeback).is_ok();
+    let paged = if last { crate::vfs::vfs_unmount_last(at.get()) } else { crate::vfs::vfs_unmount(at.get(), false) }.is_ok();
     let left = match fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted()) {
         Ok(()) => Ok(Ejected::Clean),
         Err(fat32::FsError::LeftDirty) => Ok(Ejected::Dirty),

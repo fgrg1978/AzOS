@@ -11,5 +11,5 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 .	6	10	1	0	0	-
-kernel	449	15	10	58	0	56
-@unsafe-share	460
+kernel	455	15	10	58	0	57
+@unsafe-share	461

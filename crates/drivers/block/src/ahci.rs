@@ -3,12 +3,13 @@
 //! AHCI 1.3 SATA host: one ATA disk. Caller memory never goes to the HBA (one PRDT per staging page, 4 GiB without `CAP.S64A`).
 //! A non-queued command does not overlap queued ones, and its budget starts at issue (guest time, [`StallClock`]). A timeout reset must see the same IDENTIFY record, or the driver latches dead and never reuses the pages.
 
+use azos_drv_api::block::{BlockError, DiskId, DiskName, DiskPath, EraseStep, OwnErase};
 use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
 use azos_dma::{Direction, DmaDomain};
-use crate::dma_pages::{alloc_mapped, Pmm};
+use crate::dma_pages::{alloc_mapped, in_runs, DmaPages, FRAME_PAGES};
 use azos_drvkit::Mmio;
-use azos_drv_api::block::{DeviceWait, StallClock, STALL_GAP_US, STALL_SAY_EVERY_US};
-use azos_drv_api::recovery::{Class, Recovery, Verdict};
+use azos_drv_api::block::{DeviceWait, StallClock, SECTOR_SHIFT, STALL_GAP_US, STALL_SAY_EVERY_US};
+use azos_drv_api::recovery::{Class, Latch, Recovery, Verdict};
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -26,6 +27,8 @@ const PORT_STRIDE: usize = 0x80;
 const CAP_NCS_SHIFT: u32 = 8;
 const CAP_NCS_MASK: u32 = 0x1F;
 const CAP_SCLO: u32 = 1 << 24;
+/// The HBA puts an idle link to sleep by itself.
+const CAP_SALP: u32 = 1 << 26;
 const CAP_SNCQ: u32 = 1 << 30;
 const CAP_S64A: u32 = 1 << 31;
 const CAP2_BOH: u32 = 1 << 0;
@@ -61,6 +64,9 @@ const CMD_FRE: u32 = 1 << 4;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
 const CMD_CPD: u32 = 1 << 20;
+/// Sleep when the port has no command. With `ASP` (bit 27) clear the sleep is Partial, which ends within 10 us (SATA 3 §8.1).
+const CMD_ALPE: u32 = 1 << 26;
+const CMD_ASP: u32 = 1 << 27;
 
 const IS_DHRS: u32 = 1 << 0;
 const IS_PSS: u32 = 1 << 1;
@@ -79,10 +85,17 @@ const TFD_DF: u32 = 1 << 5;
 const TFD_BSY: u32 = 1 << 7;
 /// The ATA error register sits in `PxTFD` 15:8; bit 2 is ABRT.
 const ATA_ERR_ABRT: u32 = 1 << 2;
+/// Uncorrectable data: the medium, not the link.
+const ATA_ERR_UNC: u32 = 1 << 6;
+/// Interface CRC: the cable or the link, not the medium. The link is reset and the command may be sent again.
+const ATA_ERR_ICRC: u32 = 1 << 7;
 
 /// `PxSCTL.DET` 1 holds COMRESET (SATA 3 §11.2). `PxSERR.DIAG.X` means the device sent its signature.
 const SCTL_DET_MASK: u32 = 0xF;
 const SCTL_DET_RESET: u32 = 1;
+/// Which sleeps the disk may not ask for either: 2 is Slumber.
+const SCTL_IPM_MASK: u32 = 0xF << 8;
+const SCTL_IPM_NO_SLUMBER: u32 = 2 << 8;
 const SERR_DIAG_X: u32 = 1 << 26;
 /// How long the link is held in COMRESET (the spec's minimum is 1 ms).
 const COMRESET_HOLD_US: u64 = 1_000;
@@ -108,6 +121,18 @@ const ATA_READ_FPDMA_QUEUED: u8 = 0x60;
 const ATA_WRITE_FPDMA_QUEUED: u8 = 0x61;
 const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
+const ATA_SANITIZE_DEVICE: u8 = 0xB4;
+/// Its Features: SANITIZE STATUS EXT, and the two that begin one.
+const SANITIZE_STATUS: u8 = 0x00;
+const SANITIZE_CRYPTO_SCRAMBLE: u8 = 0x11;
+const SANITIZE_BLOCK_ERASE: u8 = 0x12;
+/// What the LBA has to say for each of the two, "Cryp" and "BkEr", or the disk refuses it.
+const KEY_CRYPTO_SCRAMBLE: u64 = 0x4372_7970;
+const KEY_BLOCK_ERASE: u64 = 0x426B_4572;
+/// Count of SANITIZE STATUS EXT: forget the failure of the last one.
+const SANITIZE_CLEAR_FAILURE: u32 = 1;
+/// Count of the other two: after a failure the disk may be used again.
+const SANITIZE_MAY_CLEAR_FAILURE: u32 = 1 << 4;
 /// Device register, LBA mode. Bit 7 is FUA on WRITE FPDMA QUEUED.
 const ATA_DEVICE_LBA: u8 = 0x40;
 const ATA_DEVICE_FUA: u8 = 0x80;
@@ -136,6 +161,8 @@ pub const MAX_SLOTS: usize = azos_limits::AHCI_NCQ_DEPTH as usize;
 const CL_OFF: usize = 0;
 const HDR_BYTES: usize = 32;
 const FB_OFF: usize = 0x400;
+/// Where the HBA puts a Device to Host register FIS (AHCI 1.3 §4.2.1).
+const D2H: usize = FB_OFF + 0x40;
 const IT_OFF: usize = 0x500;
 const IB_OFF: usize = 0x600;
 const CT0_OFF: usize = 0x800;
@@ -147,6 +174,9 @@ const CT_BYTES: usize = (CT_PRDT + XFER_PAGES * PRD_BYTES).next_multiple_of(128)
 const CT_FIRST: usize = (PAGE - CT0_OFF) / CT_BYTES;
 const CT_PER_PAGE: usize = PAGE / CT_BYTES;
 const CT_PAGES: usize = ct_pages(MAX_SLOTS);
+/// Device pages of the first run. Command tables fill the rest of its kernel frame.
+const HEAD_PAGES: usize = if FRAME_PAGES < 1 + CT_PAGES { FRAME_PAGES } else { 1 + CT_PAGES };
+const HEAD_BYTES: usize = HEAD_PAGES * PAGE;
 const _: () = assert!(XFER_PAGES >= 1 && CT_FIRST >= 1 && XFER_SECTORS <= 65536);
 const _: () = assert!(IT_OFF + CT_PRDT + PRD_BYTES <= IB_OFF && IB_OFF + SECTOR_SIZE <= CT0_OFF);
 const _: () = assert!(MAX_SLOTS >= 1 && MAX_SLOTS <= 32 && MAX_SLOTS <= HW_TAGS_MAX);
@@ -189,6 +219,15 @@ pub fn fpdma_fis(write: bool, lba: u64, count: u32, tag: u8, fua: bool) -> [u8; 
     f
 }
 
+/// PRIO, bits 15:14 of the Count field of an FPDMA command: 10b is high.
+const FPDMA_PRIO_HIGH: u8 = 0b10 << 6;
+
+/// An [`fpdma_fis`] the disk is asked to serve before those without it ([`Ident::priority`]).
+pub fn at_high_priority(mut fis: [u8; 20]) -> [u8; 20] {
+    fis[13] |= FPDMA_PRIO_HIGH;
+    fis
+}
+
 /// READ LOG EXT page 0: log address in LBA 7:0, page in LBA 15:8.
 pub fn read_log_fis(log: u8, sectors: u32) -> [u8; 20] {
     h2d_fis(ATA_READ_LOG_EXT, log as u64, sectors)
@@ -201,7 +240,50 @@ pub fn dsm_trim_fis() -> [u8; 20] {
     f
 }
 
-/// Range block from `lba` for `sectors` (`<= TRIM_MAX_SECTORS`). A 0-sector entry is ignored.
+/// How a SATA disk erases all of itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sanitize {
+    BlockErase,
+    CryptoScramble,
+}
+
+/// Begin it. It ends at once, and the disk goes on by itself.
+pub fn sanitize_fis(how: Sanitize) -> [u8; 20] {
+    let (feature, key) = match how {
+        Sanitize::BlockErase => (SANITIZE_BLOCK_ERASE, KEY_BLOCK_ERASE),
+        Sanitize::CryptoScramble => (SANITIZE_CRYPTO_SCRAMBLE, KEY_CRYPTO_SCRAMBLE),
+    };
+    let mut f = h2d_fis(ATA_SANITIZE_DEVICE, key, SANITIZE_MAY_CLEAR_FAILURE);
+    f[3] = feature;
+    f
+}
+
+/// Ask how far the last one is. `clear`: and leave its failure behind.
+pub fn sanitize_status_fis(clear: bool) -> [u8; 20] {
+    let mut f = h2d_fis(ATA_SANITIZE_DEVICE, 0, if clear { SANITIZE_CLEAR_FAILURE } else { 0 });
+    f[3] = SANITIZE_STATUS;
+    f
+}
+
+/// What the answer to [`sanitize_status_fis`] says: a D2H register FIS, whose Count 15:8 holds the state and LBA 15:0 the parts of 65536.
+/// After one that failed the command itself ends in an error, with 1 in LBA 7:0.
+pub fn sanitize_step(d2h: &[u8; 20]) -> Option<EraseStep> {
+    if d2h[0] != 0x34 {
+        return None;
+    }
+    let state = d2h[13];
+    Some(if d2h[2] & 1 != 0 {
+        if d2h[4] == 1 { EraseStep::Failed } else { EraseStep::Idle }
+    } else if state & 1 << 6 != 0 {
+        EraseStep::Running(u16::from_le_bytes([d2h[4], d2h[5]]))
+    } else if state & 1 << 7 != 0 {
+        EraseStep::Done
+    } else {
+        EraseStep::Idle
+    })
+}
+
+/// Range block from `lba` for `sectors` (`<= TRIM_MAX_SECTORS`), both in the disk's logical sectors. A 0-sector entry is ignored.
 pub fn trim_ranges(lba: u64, sectors: u32, out: &mut [u8; SECTOR_SIZE]) {
     out.fill(0);
     let (mut at, mut left) = (lba, sectors);
@@ -239,7 +321,10 @@ pub fn prd_entry(pa: u64, len: usize) -> Option<[u32; 4]> {
 /// IDENTIFY DEVICE fields this driver uses.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ident {
+    /// In 512-byte sectors, whatever the logical sector.
     pub sectors: u64,
+    /// The logical sector as a power of two of bytes.
+    pub block_shift: u8,
     pub flush_ext: bool,
     /// FLUSH CACHE (E7h). A disk may have this without FLUSH CACHE EXT.
     pub flush: bool,
@@ -247,8 +332,18 @@ pub struct Ident {
     pub write_cache: bool,
     /// Reported queue depth (1-32), or 0 without NCQ.
     pub ncq_depth: u8,
+    /// Word 76 bit 12: a queued command may carry a priority.
+    pub priority: bool,
+    /// Word 76 bit 9: the disk takes a link sleep the HBA starts.
+    pub link_sleep: bool,
     pub fua: bool,
     pub trim: bool,
+    /// Word 59: how it erases itself.
+    pub sanitize: Option<Sanitize>,
+    /// Words 10-19, the high byte first. A reset that brings another disk back is seen by it.
+    pub serial: [u8; 20],
+    /// Words 108-111, when word 87 bit 8 says they hold a World Wide Name. Else zero.
+    pub wwn: [u8; 8],
 }
 
 /// Why bring-up stopped.
@@ -266,10 +361,12 @@ pub enum AhciError {
     Format(&'static str),
     /// Another controller is already the block device.
     Taken,
+    /// Not the disk the loader booted from, or a copy of it (`crate::boot_part`).
+    NotBootDisk,
     Dma,
 }
 
-/// IDENTIFY DEVICE (ACS-3 table 45). Requires 48-bit LBA and 512-byte sectors.
+/// IDENTIFY DEVICE (ACS-3 table 45). Requires 48-bit LBA and a logical sector of 512 bytes to 4 KiB.
 pub fn decode_identify(w: &[u16; 256]) -> Result<Ident, AhciError> {
     // Word 0 bit 15: not ATA (ATAPI answers IDENTIFY PACKET DEVICE).
     if w[0] & 0x8000 != 0 {
@@ -281,12 +378,14 @@ pub fn decode_identify(w: &[u16; 256]) -> Result<Ident, AhciError> {
         return Err(AhciError::Format("no 48-bit LBA"));
     }
     // Word 106, valid like word 83. Bit 12: words 117-118 are the logical sector size in words.
-    if w[106] & 0xC000 == 0x4000 && w[106] & (1 << 12) != 0 {
-        let words = w[117] as u32 | (w[118] as u32) << 16;
-        if words != 256 {
-            return Err(AhciError::Format("logical sector is not 512 bytes"));
+    let block_shift = if w[106] & 0xC000 == 0x4000 && w[106] & (1 << 12) != 0 {
+        match w[117] as u32 | (w[118] as u32) << 16 {
+            words @ (256 | 512 | 1024 | 2048) => words.trailing_zeros() as u8 + 1,
+            _ => return Err(AhciError::Format("logical sector is not 512 bytes to 4 KiB")),
         }
-    }
+    } else {
+        SECTOR_SHIFT
+    };
     let sectors = w[100] as u64 | (w[101] as u64) << 16 | (w[102] as u64) << 32 | (w[103] as u64) << 48;
     if sectors == 0 {
         return Err(AhciError::Format("empty disk"));
@@ -294,6 +393,8 @@ pub fn decode_identify(w: &[u16; 256]) -> Result<Ident, AhciError> {
     // Word 76 (0 or FFFFh: not implemented) bit 8: NCQ. Depth is word 75 bits 4:0 plus one.
     let w76_valid = w[76] != 0 && w[76] != 0xFFFF;
     let ncq_depth = if w76_valid && w[76] & (1 << 8) != 0 { (w[75] & 0x1F) as u8 + 1 } else { 0 };
+    let link_sleep = w76_valid && w[76] & (1 << 9) != 0;
+    let priority = ncq_depth != 0 && w[76] & (1 << 12) != 0;
     // Word 84 bit 6, valid like word 83: FUA for WRITE DMA FUA EXT and for the FPDMA bit.
     let fua = w[84] & 0xC000 == 0x4000 && w[84] & (1 << 6) != 0;
     // Word 169 bit 0: TRIM if word 80's highest set bit in 1..=14 is ATA8-ACS (7) or later. FFFFh means not reported.
@@ -302,7 +403,20 @@ pub fn decode_identify(w: &[u16; 256]) -> Result<Ident, AhciError> {
     let write_cache = w[87] & 0xC000 != 0x4000 || w[85] & (1 << 5) != 0;
     // A 48-bit LBA names 2^48 sectors; the FIS cannot address more.
     let sectors = if cfg!(feature = "ahci-no-guards-canary") { sectors } else { sectors.min(MAX_LBA_SECTORS) };
-    Ok(Ident { sectors, flush_ext: w[83] & (1 << 13) != 0, flush: w[83] & (1 << 12) != 0, write_cache, ncq_depth, fua, trim })
+    // At most 2^48 blocks of 8 sectors.
+    let sectors = sectors << (block_shift - SECTOR_SHIFT);
+    // Word 59 bit 12: SANITIZE DEVICE; 15 and 13: how. An overwrite (14) takes a disk hours, and is not used.
+    let sanitize = match w[59] {
+        w if w == 0xFFFF || w & 1 << 12 == 0 => None,
+        w if w & 1 << 15 != 0 => Some(Sanitize::BlockErase),
+        w if w & 1 << 13 != 0 => Some(Sanitize::CryptoScramble),
+        _ => None,
+    };
+    let text = |i: usize| w[10 + i / 2].to_be_bytes()[i % 2];
+    let named = w[87] & 0xC000 == 0x4000 && w[87] & (1 << 8) != 0;
+    let wwn = |i: usize| if named { w[108 + i / 2].to_be_bytes()[i % 2] } else { 0 };
+    let (serial, wwn) = (core::array::from_fn(text), core::array::from_fn(wwn));
+    Ok(Ident { serial, wwn, sectors, block_shift, flush_ext: w[83] & (1 << 13) != 0, flush: w[83] & (1 << 12) != 0, write_cache, ncq_depth, priority, link_sleep, fua, trim, sanitize })
 }
 
 /// Words 27-46, high byte first, trimmed into `out`. Returns the length.
@@ -372,8 +486,8 @@ impl<R: Mmio> Port<'_, R> {
     /// COMRESET. Stopping the engine only stops the HBA. `true` once the link is up, BSY and DRQ are clear, and `PxSIG` holds the signature.
     fn comreset(&self, b: &Budgets) -> bool {
         let sctl = self.rd(P_SCTL) & !SCTL_DET_MASK;
-        // The signature arrives through the FIS receiver.
-        self.wr(P_CMD, self.rd(P_CMD) | CMD_FRE);
+        // The signature arrives through the FIS receiver. A link that fell asleep after it would read as down.
+        self.wr(P_CMD, self.rd(P_CMD) & !CMD_ALPE | CMD_FRE);
         self.wr(P_SERR, 0xFFFF_FFFF);
         self.wr(P_SCTL, sctl | SCTL_DET_RESET);
         let _ = wait_for(COMRESET_HOLD_US, || false);
@@ -385,6 +499,12 @@ impl<R: Mmio> Port<'_, R> {
             azos_records::kprintln!("[AHCI] no COMINIT seen after the link reset (PxSERR {:#010x})", self.rd(P_SERR));
         }
         wait_for(b.ready_us, || self.rd(P_TFD) & (TFD_BSY | TFD_DRQ) == 0 && self.rd(P_SIG) == SIG_ATA)
+    }
+
+    /// The link sleeps (Partial) while the port has no command. Until the next link or HBA reset: a link that needed one stays awake from then on.
+    fn let_link_sleep(&self) {
+        self.wr(P_SCTL, self.rd(P_SCTL) & !SCTL_IPM_MASK | SCTL_IPM_NO_SLUMBER);
+        self.wr(P_CMD, self.rd(P_CMD) & !CMD_ASP | CMD_ALPE);
     }
 
     /// FIS receiver, wait out BSY/DRQ (CLO if `CAP.SCLO`), then the command engine (AHCI 1.3 §10.3.1).
@@ -450,12 +570,14 @@ pub struct Budgets {
     pub ready_us: u64,
     /// IDENTIFY DEVICE, and the NCQ error log.
     pub identify_us: u64,
-    /// A read or a write. A spinning disk may retry a bad sector for seconds.
+    /// The link may sleep while the disk has nothing to do (Kconfig `AHCI_LINK_SLEEP`).
+    pub link_sleeps: bool,
+    /// A read or a write (Kconfig `BLK_CMD_BUDGET_MS`). A spinning disk may retry a bad sector for seconds.
     pub io_us: u64,
-    /// A flush writes the volatile cache back. TRIM gets the same.
+    /// A flush writes the volatile cache back (Kconfig `BLK_FLUSH_BUDGET_MS`). TRIM gets the same.
     pub flush_us: u64,
-    /// Timeouts before the driver latches dead (Kconfig `DEVICE_TIMEOUT_RESETS`).
-    pub resets: u8,
+    /// When timeouts latch the driver dead.
+    pub latch: Latch,
 }
 
 impl Budgets {
@@ -467,9 +589,10 @@ impl Budgets {
         absent_us: 100_000,
         ready_us: 5_000_000,
         identify_us: 2_000_000,
-        io_us: 5_000_000,
-        flush_us: 20_000_000,
-        resets: azos_limits::DEVICE_TIMEOUT_RESETS as u8,
+        link_sleeps: azos_limits::AHCI_LINK_SLEEP,
+        io_us: azos_limits::BLK_CMD_BUDGET_MS as u64 * 1000,
+        flush_us: azos_limits::BLK_FLUSH_BUDGET_MS as u64 * 1000,
+        latch: azos_drv_virtio::virtio::blk::BLOCK_LATCH,
     };
 }
 
@@ -478,7 +601,7 @@ fn alloc_dma(dma: &dyn DmaDomain, mask: u64, len: usize, dir: Direction) -> Opti
     let (pa, b) = alloc_mapped(dma, mask, len, |pa| dma.map(pa, len, dir)).ok()?;
     let fits = b.0.checked_add(len as u64 - 1).is_some_and(|end| end <= mask);
     if !fits && !cfg!(feature = "ahci-bus-limit-canary") {
-        let _ = azos_dma::unmap_and_free(dma, &Pmm, pa, b, len);
+        let _ = azos_dma::unmap_and_free(dma, &DmaPages, pa, b, len);
         return None;
     }
     let bus = if cfg!(feature = "ahci-raw-addr-canary") { pa } else { b.0 };
@@ -492,10 +615,10 @@ fn alloc_dma(dma: &dyn DmaDomain, mask: u64, len: usize, dir: Direction) -> Opti
 
 fn free_dma(dma: &dyn DmaDomain, pa: u64, bus: u64, len: usize) {
     if cfg!(feature = "ahci-free-mapped-canary") {
-        azos_dma::PageSource::free(&Pmm, pa, len);
+        azos_dma::PageSource::free(&DmaPages, pa, len);
         return;
     }
-    let _ = azos_dma::unmap_and_free(dma, &Pmm, pa, azos_dma::DmaAddr(bus), len);
+    let _ = azos_dma::unmap_and_free(dma, &DmaPages, pa, azos_dma::DmaAddr(bus), len);
 }
 
 /// Hand `[va, va + len)` to the HBA. Clean, and drop lines the HBA will write. A coherent domain does nothing.
@@ -535,6 +658,16 @@ fn bits(mut mask: u32) -> impl Iterator<Item = usize> {
             k
         })
     })
+}
+
+/// The task file blames the link (`ICRC`).
+fn link_fault(tfd: u32) -> bool {
+    tfd & TFD_ERR != 0 && (tfd >> 8) & ATA_ERR_ICRC != 0 && !cfg!(feature = "ahci-crc-as-disk-canary")
+}
+
+/// Why a command failed, from its task file (status 7:0, error 15:8; the error byte counts only with ERR set).
+fn task_file_fault(tfd: u32) -> HwStatus {
+    if tfd & TFD_ERR != 0 && (tfd >> 8) & ATA_ERR_UNC != 0 { HwStatus::Medium } else { HwStatus::Io }
 }
 
 /// A started command: how to issue it again, and how to read its end.
@@ -618,15 +751,33 @@ impl Slots {
     }
 }
 
+/// The ports after `port`.
+fn above(port: u8) -> u32 {
+    !(u32::MAX >> (31 - port as u32))
+}
+
 /// `a` started before `b`, wrapping.
 fn older(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
+}
+
+/// Which disks of an HBA are asked whether they are the one to drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The first with a disk that can be driven, and no other.
+    First,
+    /// All of them, those after the one taken too: a second one that would do is worth knowing of.
+    Every,
+    /// This port's.
+    Port(u8),
 }
 
 /// One HBA, one ATA disk.
 pub struct Ahci<R: Mmio> {
     r: R,
     pbase: usize,
+    /// Requester id of the HBA, once [`attach`] keeps it.
+    function: Option<u32>,
     port: u8,
     cap: u32,
     b: Budgets,
@@ -641,13 +792,15 @@ pub struct Ahci<R: Mmio> {
     ncq: bool,
     irq: bool,
     dma: &'static dyn DmaDomain,
-    /// First page: command list, received FIS, internal command, first command tables.
+    /// Top bus address the HBA reaches.
+    mask: u64,
+    /// First run ([`HEAD_BYTES`]): command list, received FIS, internal command, first command tables.
     cl_va: usize,
     cl_pa: u64,
     cl_bus: u64,
-    /// Extra command-table pages. Only the first `ct_pages(slots)` are live.
-    ct_page_pa: [u64; CT_PAGES],
-    ct_page_bus: [u64; CT_PAGES],
+    /// The runs of command tables past the first: physical and bus address, and bytes.
+    ct_runs: [(u64, u64, usize); CT_PAGES],
+    ct_runs_n: usize,
     ct_va: [usize; MAX_SLOTS],
     ct_bus: [u64; MAX_SLOTS],
     bounce_va: [usize; MAX_SLOTS],
@@ -657,6 +810,8 @@ pub struct Ahci<R: Mmio> {
     st: Mutex<Slots>,
     /// Slots claimed (`claim` sets, `release` clears).
     claimed: AtomicU32,
+    /// Of those, the ones claimed for a command of the real-time class.
+    urgent: AtomicU32,
     /// Lock-free copies of `queued`, `single` (bit 0 also during the NCQ log read) and `done`, for the waiter.
     in_queued: AtomicU32,
     in_single: AtomicU32,
@@ -679,6 +834,34 @@ pub struct Ahci<R: Mmio> {
 }
 
 impl<R: Mmio> Ahci<R> {
+    /// A command of the real-time class is marked for the disk.
+    fn tells_urgent(&self) -> bool {
+        azos_limits::BLK_DEVICE_PRIORITY && self.ncq && self.ident.priority
+    }
+
+    /// A free slot, unless no more than `leave` are.
+    fn claim_leaving(&self, leave: u32) -> Claim {
+        if self.recovery.dead() {
+            return Claim::Dead;
+        }
+        if self.recovery.resetting() {
+            return Claim::Busy;
+        }
+        let all = if self.slots >= 32 { u32::MAX } else { (1u32 << self.slots) - 1 };
+        let mut c = self.claimed.load(Ordering::Acquire);
+        loop {
+            let free = !c & all;
+            if free.count_ones() <= leave {
+                return Claim::Busy;
+            }
+            let k = free.trailing_zeros();
+            match self.claimed.compare_exchange_weak(c, c | 1 << k, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Claim::Tag(k as u8),
+                Err(now) => c = now,
+            }
+        }
+    }
+
     fn port_regs(&self) -> Port<'_, R> {
         Port { r: &self.r, base: self.pbase }
     }
@@ -686,12 +869,70 @@ impl<R: Mmio> Ahci<R> {
     /// First ATA disk on `r`. `dma_mask` caps bus addresses (`u64::MAX`: none). `dma` is the controller's domain.
     /// `irq`: the MSI is routed, so HBA interrupts are enabled.
     pub fn attach(r: R, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets) -> Result<Self, AhciError> {
+        Self::attach_on(r, dma_mask, dma, irq, b, u32::MAX).map_err(|(e, _)| e)
+    }
+
+    /// The disk of `which` that `ask` takes, the only one left up. `ask(None)`: a port that may have a disk could not be asked.
+    pub fn attach_asked(
+        r: R,
+        dma_mask: u64,
+        dma: &'static dyn DmaDomain,
+        irq: bool,
+        b: Budgets,
+        which: Which,
+        mut ask: impl FnMut(Option<&Self>) -> bool,
+    ) -> Result<Self, AhciError>
+    where
+        R: Clone,
+    {
+        let every = which == Which::Every;
+        let ports = if let Which::Port(p) = which { 1u32.checked_shl(p as u32).unwrap_or(0) } else { u32::MAX };
+        let (mut left, mut taken, mut why) = (ports, None, AhciError::NoDisk);
+        // A look at the ports past the first disk said there is another in `left`.
+        let mut seen = false;
+        while left != 0 {
+            match Self::attach_on(r.clone(), dma_mask, dma, irq, b, left) {
+                Ok(a) => {
+                    let mine = ask(Some(&a));
+                    left = if every && !cfg!(feature = "ahci-first-disk-only-canary") { a.other_disks(left & above(a.port)) } else { 0 };
+                    seen = true;
+                    if mine && left == 0 {
+                        return Ok(a);
+                    }
+                    if mine {
+                        taken = Some(a.port);
+                    } else {
+                        why = AhciError::NotBootDisk;
+                    }
+                    a.teardown();
+                }
+                Err((e, at)) => {
+                    let last = e == AhciError::NoDisk;
+                    if every && (seen || !last) {
+                        ask(None);
+                    }
+                    if !last {
+                        why = e;
+                    }
+                    let Some(port) = at.filter(|_| every) else { break };
+                    left &= above(port);
+                }
+            }
+        }
+        match taken {
+            Some(port) => Self::attach_on(r, dma_mask, dma, irq, b, 1 << port).map_err(|(e, _)| e),
+            None => Err(why),
+        }
+    }
+
+    /// The first ATA disk among `ports`. A failure names the port whose disk could not be driven.
+    fn attach_on(r: R, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets, ports: u32) -> Result<Self, (AhciError, Option<u8>)> {
         // `GHC.AE`: AHCI mode, not the legacy register set.
         r.write32(REG_GHC, r.read32(REG_GHC) | GHC_AE);
-        bios_handoff(&r, &b)?;
+        bios_handoff(&r, &b).map_err(|e| (e, None))?;
         r.write32(REG_GHC, GHC_AE | GHC_HR);
         if !wait_for(b.reset_us, || r.read32(REG_GHC) & GHC_HR == 0) {
-            return Err(AhciError::Reset);
+            return Err((AhciError::Reset, None));
         }
         r.write32(REG_GHC, GHC_AE);
         let cap = r.read32(REG_CAP);
@@ -700,17 +941,23 @@ impl<R: Mmio> Ahci<R> {
         let mask = if cap & CAP_S64A != 0 { dma_mask } else { dma_mask.min(0xFFFF_FFFF) };
 
         // Command structures first: a signature FIS lands only if the FIS area is installed and the receiver is on.
-        let (cl_va, cl_pa, cl_bus) = alloc_dma(dma, mask, PAGE, Direction::Bidirectional).ok_or(AhciError::NoMemory)?;
+        let page = || alloc_dma(dma, mask, HEAD_BYTES, Direction::Bidirectional).ok_or((AhciError::NoMemory, None));
+        let (mut cl_va, mut cl_pa, mut cl_bus) = page()?;
         if !cfg!(feature = "ahci-late-enable-canary") && dma.enable().is_err() {
-            free_dma(dma, cl_pa, cl_bus, PAGE);
-            return Err(AhciError::Dma);
+            free_dma(dma, cl_pa, cl_bus, HEAD_BYTES);
+            return Err((AhciError::Dma, None));
         }
         crate::dma_pages::log_confinement("AHCI", dma);
 
-        // One port at a time. Each probe leaves the engine stopped, and the winner keeps this page.
+        // One port at a time. Each probe leaves the engine stopped, and the winner keeps the page.
         let mut found = None;
         let mut stopped = true;
-        for n in (0..32u8).filter(|n| pi >> n & 1 != 0) {
+        for n in (0..32u8).filter(|n| pi & ports & 1 << n != 0) {
+            if !stopped && !cfg!(feature = "ahci-shared-fis-page-canary") {
+                // The port that did not stop may still write its FIS there: this one gets a page of its own.
+                (cl_va, cl_pa, cl_bus) = page()?;
+                stopped = true;
+            }
             let p = Port { r: &r, base: PORT_BASE + n as usize * PORT_STRIDE };
             match probe_port(&p, cl_bus, &b, false) {
                 Probe::Disk => {
@@ -718,21 +965,23 @@ impl<R: Mmio> Ahci<R> {
                     break;
                 }
                 Probe::Empty => {}
-                Probe::Stuck => stopped = false,
+                Probe::Stuck => {
+                    stopped = false;
+                    azos_records::kerr!("[AHCI] port {} did not stop: its page is kept", n);
+                }
             }
         }
         let Some(port) = found else {
             // A port that did not stop may still DMA to this page, so it is not freed.
             if stopped || cfg!(feature = "ahci-free-unstopped-canary") {
-                free_dma(dma, cl_pa, cl_bus, PAGE);
-            } else {
-                azos_records::kerr!("[AHCI] a port did not stop: its page is kept");
+                free_dma(dma, cl_pa, cl_bus, HEAD_BYTES);
             }
-            return Err(AhciError::NoDisk);
+            return Err((AhciError::NoDisk, None));
         };
         let mut me = Ahci {
             r,
             pbase: PORT_BASE + port as usize * PORT_STRIDE,
+            function: None,
             port,
             cap,
             b,
@@ -745,11 +994,12 @@ impl<R: Mmio> Ahci<R> {
             ncq: false,
             irq,
             dma,
+            mask,
             cl_va,
             cl_pa,
             cl_bus,
-            ct_page_pa: [0; CT_PAGES],
-            ct_page_bus: [0; CT_PAGES],
+            ct_runs: [(0, 0, 0); CT_PAGES],
+            ct_runs_n: 0,
             ct_va: [0; MAX_SLOTS],
             ct_bus: [0; MAX_SLOTS],
             bounce_va: [0; MAX_SLOTS],
@@ -768,10 +1018,11 @@ impl<R: Mmio> Ahci<R> {
                 log: None,
             }),
             claimed: AtomicU32::new(0),
+            urgent: AtomicU32::new(0),
             in_queued: AtomicU32::new(0),
             in_single: AtomicU32::new(0),
             ready: AtomicU32::new(0),
-            recovery: Recovery::new(Class::Block, "ahci", b.resets),
+            recovery: Recovery::with_latch(Class::Block, "ahci", b.latch),
             events: AtomicU32::new(0),
             restarting: AtomicBool::new(false),
             stall: StallClock::new(),
@@ -787,7 +1038,7 @@ impl<R: Mmio> Ahci<R> {
             Ok(id) => id,
             Err(e) => {
                 me.teardown();
-                return Err(e);
+                return Err((e, Some(port)));
             }
         };
         me.sectors = id.sectors;
@@ -799,11 +1050,11 @@ impl<R: Mmio> Ahci<R> {
         me.slots = me.alloc_slots(mask, want);
         if me.slots == 0 {
             me.teardown();
-            return Err(AhciError::NoMemory);
+            return Err((AhciError::NoMemory, None));
         }
         if cfg!(feature = "ahci-late-enable-canary") && dma.enable().is_err() {
             me.teardown();
-            return Err(AhciError::Dma);
+            return Err((AhciError::Dma, None));
         }
         me.ncq = me.slots > 1;
         azos_records::kprintln!(
@@ -819,7 +1070,34 @@ impl<R: Mmio> Ahci<R> {
         if me.slots < want {
             azos_records::kprintln!("[AHCI] port {}: memory for {} of {} slots only", me.port, me.slots, want);
         }
+        if me.b.link_sleeps && cap & CAP_SALP != 0 && id.link_sleep {
+            me.port_regs().let_link_sleep();
+            azos_records::kprintln!("[AHCI] port {}: the link sleeps while the disk is idle", me.port);
+        }
         Ok(me)
+    }
+
+    /// The ports among `ports` with an ATA disk, or that did not stop and so may have one. Each is left stopped. The driven disk keeps running.
+    fn other_disks(&self, ports: u32) -> u32 {
+        let mut page: Option<(u64, u64)> = None;
+        let mut disks = 0;
+        for n in bits(ports & self.r.read32(REG_PI)) {
+            page = page.or_else(|| alloc_dma(self.dma, self.mask, PAGE, Direction::Bidirectional).map(|(_, pa, bus)| (pa, bus)));
+            let Some((_, bus)) = page else { return disks | 1 << n };
+            let p = Port { r: &self.r, base: PORT_BASE + n * PORT_STRIDE };
+            let probe = probe_port(&p, bus, &self.b, false);
+            if probe != Probe::Empty {
+                disks |= 1 << n;
+            }
+            if probe == Probe::Stuck || !p.stop(&self.b) {
+                // It may still write its FIS there.
+                page = None;
+            }
+        }
+        if let Some((pa, bus)) = page {
+            free_dma(self.dma, pa, bus, PAGE);
+        }
+        disks
     }
 
     /// Start the probed port, IDENTIFY, then enable interrupts. Also the path after a timeout reset.
@@ -845,17 +1123,19 @@ impl<R: Mmio> Ahci<R> {
         let mut model = [0u8; 40];
         let n = model_string(&words, &mut model);
         azos_records::kprintln!(
-            "[AHCI] port {} {}: {} sectors mode={} xfer={} KiB flush={} wcache={} ncq={} fua={} trim={} (w75 {:#06x} w76 {:#06x} w84 {:#06x} w169 {:#06x})",
+            "[AHCI] port {} {}: {} sectors mode={} xfer={} KiB block={} flush={} wcache={} ncq={} fua={} trim={} sanitize={} (w75 {:#06x} w76 {:#06x} w84 {:#06x} w169 {:#06x})",
             self.port,
             core::str::from_utf8(&model[..n]).unwrap_or("?"),
             id.sectors,
             if self.irq { "irq" } else { "poll" },
             XFER_SECTORS * SECTOR_SIZE / 1024,
+            1u32 << id.block_shift,
             if id.flush_ext { "ext" } else if id.flush { "e7" } else { "n" },
             if id.write_cache { "y" } else { "n" },
             id.ncq_depth,
             if id.fua { "y" } else { "n" },
             if id.trim { "y" } else { "n" },
+            match id.sanitize { Some(Sanitize::BlockErase) => "blocks", Some(Sanitize::CryptoScramble) => "key", None => "n" },
             words[75],
             words[76],
             words[84],
@@ -873,34 +1153,40 @@ impl<R: Mmio> Ahci<R> {
         Ok(id)
     }
 
-    /// Pages for up to `want` slots. A slot that cannot be filled returns what it took. Returns how many fit.
+    /// Memory for up to `want` slots, command tables first. Returns how many have it.
     fn alloc_slots(&mut self, mask: u64, want: usize) -> usize {
-        for k in 0..want.min(MAX_SLOTS) {
+        let want = want.min(MAX_SLOTS);
+        // CPU and bus address of each page of tables past the first page of the head.
+        let mut pages = [(0usize, 0u64); CT_PAGES];
+        for (i, p) in pages.iter_mut().enumerate().take(HEAD_PAGES - 1) {
+            *p = (self.cl_va + (i + 1) * PAGE, self.cl_bus + ((i + 1) * PAGE) as u64);
+        }
+        let got = in_runs(ct_pages(want).saturating_sub(HEAD_PAGES - 1), |first, n| {
+            let Some((va, pa, bus)) = alloc_dma(self.dma, mask, n * PAGE, Direction::ToDevice) else { return false };
+            self.ct_runs[self.ct_runs_n] = (pa, bus, n * PAGE);
+            self.ct_runs_n += 1;
+            for i in 0..n {
+                pages[HEAD_PAGES - 1 + first + i] = (va + i * PAGE, bus + (i * PAGE) as u64);
+            }
+            true
+        });
+        let want = want.min(CT_FIRST + (HEAD_PAGES - 1 + got) * CT_PER_PAGE);
+        for k in 0..want {
             let (ct_va, ct_bus) = if k < CT_FIRST {
                 (self.cl_va + CT0_OFF + k * CT_BYTES, self.cl_bus + (CT0_OFF + k * CT_BYTES) as u64)
             } else {
-                let (page, at) = ((k - CT_FIRST) / CT_PER_PAGE, (k - CT_FIRST) % CT_PER_PAGE);
-                if at == 0 {
-                    match alloc_dma(self.dma, mask, PAGE, Direction::ToDevice) {
-                        Some((_, pa, bus)) => (self.ct_page_pa[page], self.ct_page_bus[page]) = (pa, bus),
-                        None => return k,
-                    }
-                }
-                let off = at * CT_BYTES;
-                (azos_mm::addr::phys_to_virt(self.ct_page_pa[page] as usize + off), self.ct_page_bus[page] + off as u64)
+                let (va, bus) = pages[(k - CT_FIRST) / CT_PER_PAGE];
+                let off = (k - CT_FIRST) % CT_PER_PAGE * CT_BYTES;
+                (va + off, bus + off as u64)
             };
             let Some((va, pa, bus)) = alloc_dma(self.dma, mask, XFER_BYTES, Direction::Bidirectional) else {
-                if k >= CT_FIRST && (k - CT_FIRST) % CT_PER_PAGE == 0 {
-                    let page = (k - CT_FIRST) / CT_PER_PAGE;
-                    free_dma(self.dma, self.ct_page_pa[page], self.ct_page_bus[page], PAGE);
-                }
                 return k;
             };
             (self.bounce_va[k], self.bounce_pa[k], self.bounce_bus[k]) = (va, pa, bus);
             self.ct_va[k] = ct_va;
             self.ct_bus[k] = ct_bus;
         }
-        want.min(MAX_SLOTS)
+        want
     }
 
     /// Failed bring-up: stop the port and HBA DMA, then free pages only if both stops completed.
@@ -914,9 +1200,9 @@ impl<R: Mmio> Ahci<R> {
                 if stopped { "stopped" } else { "running" }, if reset { "done" } else { "pending" });
             return;
         }
-        free_dma(self.dma, self.cl_pa, self.cl_bus, PAGE);
-        for p in 0..ct_pages(self.slots) {
-            free_dma(self.dma, self.ct_page_pa[p], self.ct_page_bus[p], PAGE);
+        free_dma(self.dma, self.cl_pa, self.cl_bus, HEAD_BYTES);
+        for &(pa, bus, len) in &self.ct_runs[..self.ct_runs_n] {
+            free_dma(self.dma, pa, bus, len);
         }
         for k in 0..self.slots {
             free_dma(self.dma, self.bounce_pa[k], self.bounce_bus[k], XFER_BYTES);
@@ -1088,6 +1374,7 @@ impl<R: Mmio> Ahci<R> {
 
     /// `mask` completed `Ok`: count the FUA writes and TRIMs.
     fn count_ok(&self, st: &Slots, mask: u32) {
+        self.recovery.answered();
         for k in bits(mask) {
             let c = &st.cmd[k];
             if c.fua {
@@ -1097,6 +1384,15 @@ impl<R: Mmio> Ahci<R> {
                 self.trims.fetch_add(1, Ordering::Relaxed);
             }
         }
+    }
+
+    /// 512-byte sectors one TRIM covers: [`TRIM_MAX_SECTORS`] logical ones.
+    fn trim_max(&self) -> u32 {
+        TRIM_MAX_SECTORS << (self.ident.block_shift - SECTOR_SHIFT)
+    }
+
+    pub fn port(&self) -> u8 {
+        self.port
     }
 
     pub fn sectors(&self) -> u64 {
@@ -1179,7 +1475,7 @@ impl<R: Mmio> Ahci<R> {
 
     /// Under `st` the policy only decides. `reap` resets after it drops `st`, and until then nobody issues or reads outcomes. Resets spent: late commands end `Timeout`, the others `Io`.
     fn on_timeout(&self, st: &mut Slots, late: u32, lba: u64, waited_ms: u64) -> After {
-        match self.recovery.timed_out(lba, waited_ms) {
+        match self.recovery.timed_out(lba, waited_ms, (now() / azos_time::TIMER_FREQ.max(1)) as u32) {
             Verdict::Reset => After::Reset { late, lba, waited_ms },
             Verdict::Latch => {
                 st.end(late, HwStatus::Timeout);
@@ -1339,9 +1635,10 @@ impl<R: Mmio> Ahci<R> {
             }
             let single = st.single;
             let optional = single != 0 && st.cmd[single.trailing_zeros() as usize].optional;
-            let aborted = optional && (tfd >> 8) & ATA_ERR_ABRT != 0 && ev & IS_TFES != 0;
-            // A task-file error leaves the disk as it was. A link or host error leaves it holding what it was given.
-            let link = ev & (IS_IFS | IS_HBDS | IS_HBFS) != 0 && !cfg!(feature = "ahci-no-link-reset-canary");
+            let crc = ev & IS_TFES != 0 && link_fault(tfd);
+            let aborted = optional && !crc && (tfd >> 8) & ATA_ERR_ABRT != 0 && ev & IS_TFES != 0;
+            // A task-file error leaves the disk as it was, unless it blames the link. A link or host error leaves it holding what it was given.
+            let link = (ev & (IS_IFS | IS_HBDS | IS_HBFS) != 0 || crc) && !cfg!(feature = "ahci-no-link-reset-canary");
             let held = if link { HwStatus::Reset } else { HwStatus::Io };
             if !aborted {
                 azos_records::kerr!("[AHCI] port {}: error interrupt {:#010x}, task file {:#06x}: {} command(s) failed, port {}",
@@ -1349,7 +1646,8 @@ impl<R: Mmio> Ahci<R> {
                     if link { "restarted after a link reset" } else { "restarted" });
             }
             st.end(st.queued, held);
-            st.end(single, if aborted { HwStatus::Unsupported } else { held });
+            let failed = if link || ev & IS_TFES == 0 { held } else { task_file_fault(tfd) };
+            st.end(single, if aborted { HwStatus::Unsupported } else { failed });
             st.queued = 0;
             st.single = 0;
             if cfg!(feature = "ahci-restart-locked-canary") {
@@ -1370,7 +1668,7 @@ impl<R: Mmio> Ahci<R> {
             self.slot_for_cpu(k, &c);
             let status = if tfd & (TFD_ERR | TFD_DF) != 0 {
                 azos_records::kerr!("[AHCI] port {}: command ended with task file {:#06x}", self.port, tfd & 0xFFFF);
-                if c.optional && (tfd >> 8) & ATA_ERR_ABRT != 0 { HwStatus::Unsupported } else { HwStatus::Io }
+                if c.optional && (tfd >> 8) & ATA_ERR_ABRT != 0 { HwStatus::Unsupported } else { task_file_fault(tfd) }
             } else {
                 let moved = get32(self.cl_va + CL_OFF + k * HDR_BYTES + 4);
                 if moved != c.bytes {
@@ -1449,7 +1747,9 @@ impl<R: Mmio> Ahci<R> {
         let tag = (b0 & NCQ_LOG_TAG) as usize;
         let named = b0 & NCQ_LOG_NQ == 0 && log.held >> tag & 1 != 0;
         let culprit = if named { 1u32 << tag } else { log.held };
-        st.end(culprit, HwStatus::Io);
+        let fault = (error as u32) << 8 | status as u32;
+        let crc = named && link_fault(fault);
+        st.end(culprit, if crc { HwStatus::Reset } else if named { task_file_fault(fault) } else { HwStatus::Io });
         let (mut again, mut lost) = (0u32, 0u32);
         for k in bits(log.held & !culprit) {
             if st.cmd[k].retried {
@@ -1467,6 +1767,11 @@ impl<R: Mmio> Ahci<R> {
         } else {
             azos_records::kerr!("[AHCI] port {}: NCQ error the log does not name (byte 0 {:#04x}): {} command(s) failed",
                 self.port, b0, culprit.count_ones());
+        }
+        if crc {
+            // Nothing is in the disk: what the error stopped is armed, and goes out once the link is back.
+            self.restarting.store(true, Ordering::Release);
+            return After::Restart { link: true };
         }
         After::Nothing
     }
@@ -1539,11 +1844,21 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
     fn caps(&self) -> HwCaps {
         HwCaps {
             sectors: self.sectors,
+            block_shift: self.ident.block_shift,
             max_sectors: XFER_SECTORS as u32,
             // 0 without TRIM: the layer refuses a discard.
-            max_discard_sectors: if self.trim { TRIM_MAX_SECTORS } else { 0 },
+            max_discard_sectors: if self.trim { self.trim_max() } else { 0 },
             fua: self.fua,
         }
+    }
+
+    fn name(&self) -> Option<DiskName> {
+        let id = DiskId::serial(&self.ident.serial).or_else(|| DiskId::wwn(&self.ident.wwn))?;
+        Some(DiskName { path: DiskPath::Pci { function: self.function?, port: Some(self.port) }, id })
+    }
+
+    fn own_erase(&self) -> Option<&dyn OwnErase> {
+        self.ident.sanitize.map(|_| self as &dyn OwnErase)
     }
 
     fn cpu(&self) -> usize {
@@ -1551,25 +1866,16 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
     }
 
     fn claim(&self) -> Claim {
-        if self.recovery.dead() {
-            return Claim::Dead;
+        // One slot stays free for an urgent command, which the disk then takes before the ones it has.
+        self.claim_leaving((self.tells_urgent() && self.slots > 1) as u32)
+    }
+
+    fn claim_urgent(&self) -> Claim {
+        let c = self.claim_leaving(0);
+        if let (Claim::Tag(k), true) = (c, self.tells_urgent()) {
+            self.urgent.fetch_or(1 << k, Ordering::Relaxed);
         }
-        if self.recovery.resetting() {
-            return Claim::Busy;
-        }
-        let all = if self.slots >= 32 { u32::MAX } else { (1u32 << self.slots) - 1 };
-        let mut c = self.claimed.load(Ordering::Acquire);
-        loop {
-            let free = !c & all;
-            if free == 0 {
-                return Claim::Busy;
-            }
-            let k = free.trailing_zeros();
-            match self.claimed.compare_exchange_weak(c, c | 1 << k, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Claim::Tag(k as u8),
-                Err(now) => c = now,
-            }
-        }
+        c
     }
 
     fn start(&self, tag: u8, cmd: &HwCmd<'_>) -> Result<(), ()> {
@@ -1583,6 +1889,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         }
         let (fis, write, bytes, optional, budget_us, queued) = match cmd.op {
             HwOp::Read | HwOp::Write => {
+                let (lba, blocks) = cmd.blocks(self.ident.block_shift).ok_or(())?;
                 let bytes = cmd.sectors as usize * SECTOR_SIZE;
                 let write = cmd.op == HwOp::Write;
                 if cmd.sectors == 0
@@ -1601,14 +1908,15 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                     }
                 }
                 let fis = if self.ncq {
-                    fpdma_fis(write, cmd.lba, cmd.sectors, tag, cmd.fua)
+                    let fis = fpdma_fis(write, lba, blocks, tag, cmd.fua);
+                    if self.urgent.load(Ordering::Relaxed) >> k & 1 != 0 { at_high_priority(fis) } else { fis }
                 } else {
                     let c = match (write, cmd.fua) {
                         (false, _) => ATA_READ_DMA_EXT,
                         (true, false) => ATA_WRITE_DMA_EXT,
                         (true, true) => ATA_WRITE_DMA_FUA_EXT,
                     };
-                    h2d_fis(c, cmd.lba, cmd.sectors)
+                    h2d_fis(c, lba, blocks)
                 };
                 (fis, write, bytes, false, self.b.io_us, self.ncq)
             }
@@ -1630,32 +1938,22 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                 return Ok(());
             }
             HwOp::Discard if self.trim => {
+                let (lba, blocks) = cmd.blocks(self.ident.block_shift).ok_or(())?;
                 if cmd.sectors == 0
-                    || cmd.sectors > TRIM_MAX_SECTORS
+                    || cmd.sectors > self.trim_max()
                     || cmd.lba.checked_add(cmd.sectors as u64).is_none_or(|end| end > self.sectors)
                 {
                     return Err(());
                 }
                 let mut ranges = [0u8; SECTOR_SIZE];
-                trim_ranges(cmd.lba, cmd.sectors, &mut ranges);
+                trim_ranges(lba, blocks, &mut ranges);
                 self.stage_in(k, 0, &ranges);
                 // TRIM may erase before it answers, so it gets the flush budget.
                 (dsm_trim_fis(), true, SECTOR_SIZE, true, self.b.flush_us, false)
             }
             HwOp::Discard => return Err(()),
         };
-        let Some(prdtl) = self.build_slot(k, &fis, bytes) else { return Err(()) };
-        let mut st = self.st.lock();
-        if !self.recovery.live() {
-            return Err(());
-        }
-        let seq = st.next_seq;
-        st.next_seq = seq.wrapping_add(1);
-        st.cmd[k] = Cmd { queued, write, optional, fua: cmd.fua, prdtl, bytes: bytes as u32, budget_us, lba: cmd.lba, seq, retried: false };
-        st.armed |= 1 << k;
-        self.kick(&mut st);
-        self.publish(&st);
-        Ok(())
+        self.arm(k, &fis, Cmd { queued, write, optional, fua: cmd.fua, bytes: bytes as u32, budget_us, lba: cmd.lba, ..NO_CMD })
     }
 
     fn reap(&self, out: &mut [HwDone; HW_TAGS_MAX]) -> usize {
@@ -1698,7 +1996,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         self.kick(&mut st);
         let mut n = 0;
         for k in bits(st.done) {
-            out[n] = HwDone { tag: k as u8, status: st.status[k] };
+            out[n] = HwDone { tag: k as u8, status: st.status[k], again: false };
             n += 1;
         }
         st.done = 0;
@@ -1720,6 +2018,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
     fn release(&self, tag: u8) {
         // A dead driver answers `Dead` to every claim, so the slot is not reused. A command the HBA could not recall may still write the pages. After a reset that brought the disk back, the engine was stopped.
         if (tag as usize) < self.slots || cfg!(feature = "ahci-no-guards-canary") {
+            self.urgent.fetch_and(!(1u32 << tag), Ordering::Relaxed);
             self.claimed.fetch_and(!(1u32 << tag), Ordering::AcqRel);
         }
     }
@@ -1759,7 +2058,81 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
     }
 }
 
+impl<R: Mmio + Sync> OwnErase for Ahci<R> {
+    fn begin(&self) -> Result<(), BlockError> {
+        let how = self.ident.sanitize.ok_or(BlockError::Unsupported)?;
+        // Bit 0 of the status: the disk refused it.
+        let taken = self.ask_disk(&sanitize_fis(how)).is_some_and(|d2h| d2h[0] == 0x34 && d2h[2] & 1 == 0);
+        taken.then_some(()).ok_or(BlockError::Io)
+    }
+
+    fn look(&self) -> Option<EraseStep> {
+        sanitize_step(&self.ask_disk(&sanitize_status_fis(false))?)
+    }
+
+    fn give_up(&self) {
+        let _ = self.ask_disk(&sanitize_status_fis(true));
+    }
+}
+
+impl<R: Mmio + Sync> Ahci<R> {
+    /// Run a command without data and wait for it: the register FIS it ended with, an error's too. `None`: it did not end.
+    /// Nobody else may have a command in the disk, for this takes what `reap` reports.
+    fn ask_disk(&self, fis: &[u8; 20]) -> Option<[u8; 20]> {
+        let Claim::Tag(tag) = self.claim_leaving(0) else { return None };
+        let k = tag as usize;
+        self.forget_d2h();
+        // `optional`: a disk that aborts it is no fault worth a line.
+        let sent = self.arm(k, fis, Cmd { optional: true, budget_us: self.b.flush_us, ..NO_CMD });
+        let ended = sent.is_ok().then(|| loop {
+            let mut out = [HwDone { tag: 0, status: HwStatus::Ok, again: false }; HW_TAGS_MAX];
+            let n = self.reap(&mut out);
+            if let Some(d) = out[..n].iter().find(|d| d.tag == tag) {
+                break d.status;
+            }
+            if !self.wait(crate::queue::now_ns().saturating_add(1_000_000)) {
+                core::hint::spin_loop();
+            }
+        });
+        let d2h = ended.filter(|s| !matches!(s, HwStatus::Timeout | HwStatus::Reset)).map(|_| self.last_d2h());
+        self.release(tag);
+        d2h
+    }
+}
+
 impl<R: Mmio> Ahci<R> {
+    /// So that [`last_d2h`](Self::last_d2h) is no earlier command's.
+    fn forget_d2h(&self) {
+        put32(self.cl_va + D2H, 0);
+        sync_for_device(self.dma, self.cl_va + D2H, 20, Direction::Bidirectional);
+    }
+
+    /// The last register FIS the disk sent; zeros since [`forget_d2h`](Self::forget_d2h).
+    fn last_d2h(&self) -> [u8; 20] {
+        sync_for_cpu(self.dma, self.cl_va + D2H, 20, Direction::FromDevice);
+        let mut fis = [0; 20];
+        for (i, d) in fis.chunks_exact_mut(4).enumerate() {
+            d.copy_from_slice(&get32(self.cl_va + D2H + 4 * i).to_le_bytes());
+        }
+        fis
+    }
+
+    /// Give slot `k`'s command `c` to the port. The caller has the slot, and has staged what it writes.
+    fn arm(&self, k: usize, fis: &[u8; 20], c: Cmd) -> Result<(), ()> {
+        let prdtl = self.build_slot(k, fis, c.bytes as usize).ok_or(())?;
+        let mut st = self.st.lock();
+        if !self.recovery.live() {
+            return Err(());
+        }
+        let seq = st.next_seq;
+        st.next_seq = seq.wrapping_add(1);
+        st.cmd[k] = Cmd { prdtl, seq, ..c };
+        st.armed |= 1 << k;
+        self.kick(&mut st);
+        self.publish(&st);
+        Ok(())
+    }
+
     /// Copy `src` into slot `k`'s staging run from byte `off`.
     fn stage_in(&self, k: usize, off: usize, src: &[u8]) {
         // SAFETY: slot `k` is this caller's, holds nothing in the device, and `start` checked `off + src.len() <= XFER_BYTES`.
@@ -1793,7 +2166,15 @@ pub fn disarm() {
 /// `abar` is the HBA's ABAR (BAR 5), mapped for the life of the kernel and covering every register this driver names.
 #[cfg(feature = "ahci")]
 pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_token: Option<u32>) -> Result<(), AhciError> {
-    if crate::queue::bound().is_some() || CLAIMED.swap(true, Ordering::AcqRel) {
+    let taken = crate::queue::bound().is_some();
+    let ask = crate::boot_part::worth_asking(requester_id, taken);
+    // Beside a boot disk that is up, this HBA's first disk is a data disk.
+    let spare = || crate::queue::bound().is_some() && crate::data_disks::room();
+    if !ask && !spare() {
+        return Err(if taken { AhciError::Taken } else { AhciError::NotBootDisk });
+    }
+    if CLAIMED.swap(true, Ordering::AcqRel) {
+        crate::boot_part::note_unasked();
         return Err(AhciError::Taken);
     }
     // Before the HBA can interrupt: the arm that recognises its token.
@@ -1804,26 +2185,47 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
     if !dma.coherent() {
         azos_records::kprintln!("[AHCI] DMA is not cache-coherent: the command structures and staging pages are synced around every command");
     }
-    match Ahci::attach(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT) {
-        Ok(a) => {
+    // A loader that named a partition but no port of this HBA: every disk on it is asked.
+    let which = match crate::boot_part::expected() {
+        None => Which::First,
+        // The port counts only on the function the loader named.
+        Some(b) => b.function.and(b.port).map_or(Which::Every, Which::Port),
+    };
+    let up = if ask {
+        Ahci::attach_asked(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT, which, |disk| match disk {
+            Some(a) => crate::boot_part::ask_queue(requester_id, a),
+            None => {
+                crate::boot_part::note_unasked();
+                false
+            }
+        })
+    } else {
+        Err(AhciError::NotBootDisk)
+    };
+    let (up, boot) = match up {
+        Err(AhciError::NotBootDisk) if spare() => (Ahci::attach(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT), false),
+        up => (up, true),
+    };
+    let done = match up {
+        Ok(mut a) => {
+            a.function = requester_id;
             // SAFETY: `CLAIMED` makes this the only write, and `UP` is published after it. Every reader checks `UP` first.
             let c: &'static Ahci<azos_drvkit::Window> = unsafe { (*(&raw mut CONTROLLER)).write(a) };
             UP.store(true, Ordering::Release);
-            if crate::queue::bind(crate::queue::Bound::Ahci(c)).is_err() {
-                UP.store(false, Ordering::Release);
-                c.teardown();
-                TOKEN.store(u32::MAX, Ordering::Release);
-                CLAIMED.store(false, Ordering::Release);
-                return Err(AhciError::Taken);
+            let dev = crate::queue::Bound::Ahci(c);
+            let used = if boot { crate::queue::bind(dev).is_ok() } else { crate::blkdev::data_disk(dev) };
+            if used {
+                return Ok(());
             }
-            Ok(())
+            UP.store(false, Ordering::Release);
+            c.teardown();
+            Err(AhciError::Taken)
         }
-        Err(e) => {
-            TOKEN.store(u32::MAX, Ordering::Release);
-            CLAIMED.store(false, Ordering::Release);
-            Err(e)
-        }
-    }
+        Err(e) => Err(e),
+    };
+    TOKEN.store(u32::MAX, Ordering::Release);
+    CLAIMED.store(false, Ordering::Release);
+    done
 }
 
 #[cfg(feature = "ahci")]
@@ -1879,5 +2281,6 @@ pub fn msi_irq(token: u32) -> Option<bool> {
     if token != TOKEN.load(Ordering::Acquire) {
         return None;
     }
-    Some(controller()?.irq())
+    // Before a disk is taken the bring-up polls: the causes stay in the port for it.
+    Some(controller().is_some_and(|c| c.irq()))
 }

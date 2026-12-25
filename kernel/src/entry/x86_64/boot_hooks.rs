@@ -86,6 +86,23 @@ pub fn kernel_cmdline(fw_table: usize, out: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
+/// The partition the EFI application, or Limine, was loaded from (`ArchEntry::boot_partition`).
+pub fn boot_partition() -> Option<azos_arch_api::BootPartition> {
+    use azos_arch_api::BootPartition;
+    #[cfg(feature = "x86-limine")]
+    if let Some((disk, partition)) = crate::entry::x86_64::ext::limine::boot_partition() {
+        return Some(BootPartition { partition, disk: Some(disk).filter(|d| *d != [0; 16]), path: [(0, 0); 4], steps: 0, sata_port: None });
+    }
+    let boot = platform().efi?.boot;
+    (boot.partition != [0; 16]).then(|| BootPartition {
+        partition: boot.partition,
+        disk: None,
+        path: boot.pci.map(|[device, function]| (device, function)),
+        steps: boot.steps as usize,
+        sata_port: boot.sata.checked_sub(1).map(|p| p as u16),
+    })
+}
+
 /// The PVH `hvm_start_info` (memory map, command line, RSDP) and the ACPI
 /// tables, read once into `azos_arch::firmware::platform` while boot.S's
 /// identity map is live; then the AP trampoline is installed.
@@ -223,6 +240,14 @@ pub fn irqchip_probe(_fw: &()) {
         if m.malformed != 0 {
             azos_records::kwarn!("[APIC] {} malformed MADT entries skipped", m.malformed);
         }
+        if let Some(gsi) = m.ioapic_lost {
+            azos_records::kwarn!("[APIC] {} IOAPIC(s) past the {} kept: the lines from GSI {} on them are not served",
+                                 m.ioapics_skipped, m.n_ioapics, gsi);
+        }
+        if m.isos_skipped + m.nmis_skipped != 0 {
+            azos_records::kwarn!("[APIC] {} ISA override(s) and {} LINT NMI entries past the table are not applied",
+                                 m.isos_skipped, m.nmis_skipped);
+        }
     }
 }
 
@@ -349,18 +374,23 @@ pub fn cpu_features(_fw: &()) {
     kprintln!("[SPIN] cas: lock cmpxchg; wait: {}", if wp { "umonitor+umwait (WAITPKG)" } else { "pause" });
 }
 
+/// Kconfig `X86_MIT_*`.
+pub(crate) fn mitigation_policies() -> azos_arch::ext::mitigations::Policies {
+    use azos_arch_api::isa::x86_64 as p;
+    azos_arch::ext::mitigations::Policies {
+        meltdown: p::MIT_MELTDOWN, l1tf: p::MIT_L1TF, mds_taa: p::MIT_MDS_TAA, rfds: p::MIT_RFDS,
+        gds: p::MIT_GDS, spectre_v2: p::MIT_SPECTRE_V2, bhi: p::MIT_BHI, retbleed: p::MIT_RETBLEED,
+        srso: p::MIT_SRSO, zenbleed: p::MIT_ZENBLEED,
+    }
+}
+
 /// Kconfig `X86_MIT_*` (config/axes/Kconfig.security): decide the speculation
 /// mitigations from what this CPU reports (`azos_arch::ext::mitigations`), write
 /// the boot CPU's controls (each secondary writes its own, `smp.rs`), and
 /// print the verdicts. A `require`d choice the CPU leaves open stops the boot.
 fn mitigations() {
-    use azos_arch::ext::mitigations::{Policies, Verdict};
     use azos_arch_api::isa::x86_64 as p;
-    let pol = Policies {
-        meltdown: p::MIT_MELTDOWN, l1tf: p::MIT_L1TF, mds_taa: p::MIT_MDS_TAA, rfds: p::MIT_RFDS,
-        gds: p::MIT_GDS, spectre_v2: p::MIT_SPECTRE_V2, bhi: p::MIT_BHI, retbleed: p::MIT_RETBLEED,
-        srso: p::MIT_SRSO, zenbleed: p::MIT_ZENBLEED,
-    };
+    let pol = mitigation_policies();
     let (pr, r, plan) = azos_arch::ext::mitigations::select(&pol);
     if let Some(f) = r.refusal(&pol) {
         use core::fmt::Write;
@@ -388,8 +418,8 @@ fn mitigations() {
         r.meltdown.label(), r.l1tf.label(), r.mds.label(), r.taa.label(), r.rfds.label(), r.gds.label(),
         r.spectre_v2.label(), r.bhi.label(), r.retbleed.label(), r.srso.label(), r.zenbleed.label());
     for (name, v) in r.rows() {
-        if let Verdict::Vulnerable(why) = v {
-            azos_records::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);
+        if let Some(why) = v.open() {
+            azos_records::kwarn!("[MITIGATE] {} is {}: {}", name, v.label(), why);
         }
     }
     let (sc, efer) = azos_arch::ext::mitigations::readback_this_cpu();
@@ -440,14 +470,15 @@ pub fn firmware_memory(_fw: &()) -> azos_arch::FirmwareMemory {
         azos_records::kwarn!("[MEM] {} MiB of RAM above the first {} GiB the boot tables reach not used",
                              high >> 20, RAM_LIMIT >> 30);
     }
-    let (mem_start, mem_size, from_firmware) = match azos_arch::firmware::bootinfo::ram_span(p.memmap(), RAM_LIMIT) {
-        Some((s, e)) => (s as usize, (e - s) as usize, true),
-        None => (0, crate::FALLBACK_MEM_SIZE, false),
+    let (mem_start, mem_size, source) = match azos_arch::firmware::bootinfo::ram_span(p.memmap(), RAM_LIMIT) {
+        Some((s, e)) => (s as usize, (e - s) as usize, azos_arch::MemorySource::Firmware),
+        // Every x86_64 boot protocol carries a memory map, and a PC has firmware memory below any base one could assume.
+        None => (0, 0, azos_arch::MemorySource::Nobody),
     };
     azos_arch::FirmwareMemory {
         mem_start,
         mem_size,
-        from_firmware,
+        source,
         cpu_count: p.n_cpus,
         cpu_map: x86_cpu_map(p),
         cpu_source: if p.cpu_source == Source::Madt { "MADT" } else { "CPUID (no MADT)" },
@@ -704,18 +735,11 @@ pub fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
     }
     // RESET_REG / SLEEP_CONTROL_REG in memory (QEMU microvm's GED).
     azos_arch::firmware::power::for_each_mmio_register(p.acpi.fadt.as_ref(), |pa| add(pa as usize & !(PAGE - 1), PAGE));
-    // The window the drivers scan (`platform::hw::VIRTIO_MMIO_*`: every slot
-    // is read, present or not), plus any command-line transport outside it.
-    let (wbase, wlen) = (azos_limits::X86_VIRTIO_MMIO_BASE,
-                         azos_limits::X86_VIRTIO_MMIO_MAX * azos_limits::X86_VIRTIO_MMIO_STRIDE);
+    // The virtio-mmio transports the boot found, all in one span.
     let page_span = |lo: usize, hi: usize| (lo & !(PAGE - 1), ((hi + PAGE - 1) & !(PAGE - 1)) - (lo & !(PAGE - 1)));
-    if wlen != 0 {
-        let (b, l) = page_span(wbase, wbase + wlen);
-        add(b, l);
-    }
-    let outside = p.virtio().iter().filter(|d| (d.base as usize) < wbase || (d.base + d.size) as usize > wbase + wlen);
-    if let (Some(lo), Some(hi)) = (outside.clone().map(|d| d.base as usize).min(),
-                                   outside.map(|d| (d.base + d.size) as usize).max()) {
+    let virtio = p.virtio().iter();
+    if let (Some(lo), Some(hi)) = (virtio.clone().map(|d| d.base as usize).min(),
+                                   virtio.map(|d| (d.base + d.size) as usize).max()) {
         let (b, l) = page_span(lo, hi);
         add(b, l);
     }
@@ -998,12 +1022,12 @@ pub fn timebase_hz() -> u64 {
     azos_arch::timer::TICK_HZ
 }
 
-/// The IOAPIC GSI of the virtio-mmio transport at `base`, whatever the device
-/// (NIC, block device): the boot's discovery, already redirected to the boot CPU
-/// and masked by [`irqchip_init`].
-#[inline(always)]
-pub fn virtio_mmio_line(_slot: usize, base: usize) -> Option<u32> {
-    platform().virtio_gsi(base as u64)
+/// The virtio-mmio transports of the machine, from the boot's discovery (the command line, or the microvm's layout): a PC has none.
+/// Their GSIs are already redirected to the boot CPU and masked by [`irqchip_init`].
+pub fn firmware_virtio(_dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+    for d in platform().virtio() {
+        sink(azos_drv_virtio::virtio::slots::Window { base: d.base as usize, size: d.size as usize, line: d.gsi, coherent: false });
+    }
 }
 
 /// Enable a kernel driver's line (`boot::blk_irq`): the GSI the boot
@@ -1048,6 +1072,7 @@ pub fn irqchip_init(hart_id: usize, _fw_table: usize) {
         azos_arch::firmware::platform::mask_8259();
     }
     azos_arch::irq::apic::init_local(hart_id);
+    crate::entry::x86_64::ext::mca::start_this_cpu(hart_id);
     // The TLB shootdown: a fixed-vector IPI per target CPU, served by
     // `tlb::handle_ipi` on each (x86 has no broadcast invalidate).
     azos_arch::tlb::register_ipi_sender(send_tlb_ipi, tlb_no_preempt, azos_sync::preempt::disabled);
@@ -1127,6 +1152,7 @@ pub fn console_irq(_hart_id: usize, _fw_table: usize) {
     } else {
         azos_records::kwarn!("[UART] COM1 GSI {} not routable: console stays polled", gsi);
     }
+    crate::entry::x86_64::ext::power_key::init();
 }
 
 /// None: no device tree; triggers come from the MADT overrides at route time.
@@ -1137,11 +1163,17 @@ pub fn irq_trigger_controller() -> Option<azos_dtb::IrqController> {
 /// Nothing to record: `ioapic::default_trigger` reads the MADT overrides.
 pub fn irq_triggers(_triggers: Option<azos_dtb::IrqTriggers>) {}
 
+/// None: the unit takes a function's messages before it translates.
+#[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub fn msi_doorbell(_rid: u32) -> Result<Option<azos_iommu::domain::Region>, azos_iommu::IommuError> {
+    Ok(None)
+}
+
 /// A message-signalled interrupt targets a LAPIC directly: the vector is
 /// global (one IDT), the message names the CPU.
 pub fn msi_hooks() -> azos_arch_api::MsiHooks {
     azos_arch_api::MsiHooks {
-        supported: crate::boot::dma::ring3_msi_allowed,
+        supported: || crate::boot::dma::ring3_msi_allowed(false),
         alloc: || azos_arch::irq::apic::msi_alloc_one(|v| azos_irq::desc::settled(v.into())).map(u32::from),
         free: |v| azos_arch::irq::apic::msi_free(v as u8),
         enable: |_, _| true,
@@ -1179,10 +1211,8 @@ pub fn timer_init() {
         }
     }
     timer::init_local();
-    let hz = azos_time::sched_hz_get();
-    let period = core::cmp::max(1, timer::TICK_HZ / hz);
-    crate::entry::x86_64::irq::arm_periodic_timer(period);
-    kprintln!("[TIMER] periodic tick armed: period={} ticks (~{} Hz)", period, hz);
+    crate::entry::x86_64::irq::arm_periodic_timer();
+    kprintln!("[TIMER] periodic tick armed: period={} ticks (~{} Hz)", azos_time::tick_period(), azos_time::sched_hz_get());
     {
         use azos_arch::Interrupts;
         azos_arch::ARCH.enable_all();
@@ -1210,8 +1240,7 @@ fn machine_check_smoke() {
     let before = false;
     kprintln!("[MCE] smoke: CR4.MCE={} on cpu 0, motor_stop={} before, raising #MC",
         (azos_arch::mmu::cpu::read_cr4() & azos_arch::ext::mce::CR4_MCE != 0) as u8, before);
-    // SAFETY: #MC is a gate on its own IST stack; the handler does not return.
-    unsafe { core::arch::asm!("int 18", options(nostack)) };
+    crate::entry::x86_64::ext::mca::raise();
     azos_records::kerr!("[MCE] FAILED: the machine check returned");
 }
 
@@ -1291,6 +1320,44 @@ pub fn pci_ecam_bus0() -> Option<(usize, &'static str)> {
     }
 }
 
+pub const FIRMWARE_WINDOWS: Option<fn(&mut dyn FnMut(azos_drv_bus::hwbus::WindowRefusal, u64, u64)) -> bool> = Some(firmware_windows);
+
+/// What the firmware offers ring 3 besides devices, named once the PCI functions are known.
+pub const FIRMWARE_OFFER: Option<fn()> = Some(crate::entry::x86_64::ext::acpi_service::install);
+
+/// ACPI says whose the errors of PCI Express are: a table which the firmware takes first, and its AML which it gives.
+#[cfg(feature = "pci")]
+pub(crate) const FIRMWARE_ERRORS: Option<crate::boot::pci_errors::Firmware> = Some(crate::boot::pci_errors::Firmware {
+    sources: crate::entry::x86_64::ext::acpi_service::error_sources,
+    asked: crate::entry::x86_64::ext::acpi_service::errors_asked,
+    answers: crate::entry::x86_64::ext::acpi_service::error_answers,
+});
+
+/// Every address that is no device's: memory, by the memory map, the platform's own register blocks, by the ACPI tables, and
+/// what the map keeps and is no memory. `false`: a table or the map was not read whole.
+fn firmware_windows(f: &mut dyn FnMut(azos_drv_bus::hwbus::WindowRefusal, u64, u64)) -> bool {
+    use azos_arch::firmware::acpi::CoreBlock;
+    use azos_arch::firmware::bootinfo;
+    use azos_drv_bus::hwbus::WindowRefusal as Why;
+    let p = platform();
+    bootinfo::for_each_memory(p.memmap(), |base, len| f(Why::Ram, base, len));
+    bootinfo::for_each_fixed(p.memmap(), |base, len| f(Why::OtherDevice, base, len));
+    let whole = p.acpi.for_each_core_block(|block, base, len| {
+        let why = match block {
+            CoreBlock::Interrupts => Why::InterruptController,
+            CoreBlock::Iommu => Why::Iommu,
+            CoreBlock::Timer => Why::OtherDevice,
+            CoreBlock::PciConfig => Why::PciHost,
+        };
+        f(why, base, len);
+    });
+    #[cfg(feature = "pci")]
+    if let Some((base, _)) = pci_ecam_bus0() {
+        f(Why::PciHost, base as u64, 256 << 20);
+    }
+    whole && p.memmap_dropped == 0 && !p.memmap().is_empty()
+}
+
 fn intr_remap_kconfig() -> azos_arch_api::isa::ExtPolicy {
     azos_arch_api::isa::ExtPolicy::from_kconfig(azos_limits::X86_INTR_REMAP_NEVER, azos_limits::X86_INTR_REMAP_REQUIRE)
 }
@@ -1310,16 +1377,25 @@ fn intr_remap_report(table: &str, policy: azos_arch_api::isa::ExtPolicy) {
     }
 }
 
+/// Is the driver of the unit whose table is so named built.
+fn intr_remap_driver(table: &str) -> bool {
+    match table {
+        "DMAR" => cfg!(feature = "iommu-vtd"),
+        "IVRS" => cfg!(feature = "iommu-amdvi"),
+        _ => false,
+    }
+}
+
 /// The `why` to record once the decision sink exists: 0 none, 1 no IOMMU, 2 an IOMMU that offers no remapping.
 static IR_FALLBACK_WHY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Kconfig `X86_INTR_REMAP` and `X86_IOMMU_REQUIRED` against what the firmware tables say, at platform init
-/// (`ir_verdict`). A DMAR offer is left to [`intr_remap_verdict`] when the VT-d driver is built (it may enable remapping).
+/// (`ir_verdict`). An offer is left to [`intr_remap_verdict`] when the unit's driver is built (it may enable remapping).
 fn intr_remap_policy(offer: Option<&'static str>, iommu: Option<&'static str>) {
     use azos_arch::firmware::ir_policy::{ir_verdict, IrNote};
     use core::fmt::Write;
     let policy = intr_remap_kconfig();
-    let v = ir_verdict(offer, iommu, policy, azos_limits::X86_IOMMU_REQUIRED, cfg!(feature = "iommu-vtd"));
+    let v = ir_verdict(offer, iommu, policy, azos_limits::X86_IOMMU_REQUIRED, &intr_remap_driver);
     let why = match v.note {
         IrNote::Silent | IrNote::Deferred => return,
         IrNote::OfferNotTaken(table) => return intr_remap_report(table, policy),
@@ -1364,18 +1440,25 @@ azos_ktest::ktest! {
     }
 }
 
-/// After the VT-d unit had its chance: a DMAR offer that stayed off gets the verdict [`intr_remap_policy`] deferred.
-#[cfg(feature = "iommu-vtd")]
+/// After the units had their chance: an offer that stayed off gets the verdict [`intr_remap_policy`] deferred.
+#[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
 pub fn intr_remap_verdict() {
     use azos_arch_api::isa::ExtPolicy;
     let policy = intr_remap_kconfig();
-    if platform().acpi.intr_remap_offer() == Some("DMAR") && policy != ExtPolicy::Never && !crate::boot::intr_sealed() {
-        intr_remap_report("DMAR", policy);
+    let offer = platform().acpi.intr_remap_offer().filter(|t| intr_remap_driver(t));
+    if let Some(table) = offer.filter(|_| policy != ExtPolicy::Never && !crate::boot::intr_sealed()) {
+        intr_remap_report(table, policy);
     }
 }
 
-/// Interrupt remapping as the platform stands: `PresentOff` or `Absent` here. `boot::dma` reports `On` once the VT-d unit
-/// refuses the compatibility format.
+/// The requesters that send interrupts and are no PCI function the kernel found: an AMD-Vi unit's table must hold them too.
+#[cfg(feature = "iommu-amdvi")]
+pub fn interrupt_requesters() -> impl Iterator<Item = u32> {
+    platform().acpi.ivrs.iter().flat_map(|i| i.ioapics()).map(|s| u32::from(s.rid))
+}
+
+/// Interrupt remapping as the platform stands: `PresentOff` or `Absent` here. `boot::dma` reports `On` once the units
+/// refuse the compatibility format.
 pub fn interrupt_remapping() -> azos_dma::InterruptRemapping {
     match platform().acpi.intr_remap_offer() {
         Some(_) => azos_dma::InterruptRemapping::PresentOff,
@@ -1383,33 +1466,69 @@ pub fn interrupt_remapping() -> azos_dma::InterruptRemapping {
     }
 }
 
-/// The register bases of the IOMMU units the ACPI tables name: VT-d (DMAR)
-/// and AMD-Vi (IVRS), for PCI segment 0.
+/// One IOMMU unit of the ACPI tables on PCI segment 0. `own`: its own requester id, which only the IVRS gives.
 #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
-pub fn iommu_unit_bases() -> (Option<u64>, Option<(u64, u16)>) {
-    let a = &platform().acpi;
-    (a.dmar.as_ref().and_then(|d| d.segment0_unit()), a.ivrs.as_ref().and_then(|v| v.segment0_unit()))
+#[derive(Clone, Copy)]
+pub struct IommuBase {
+    pub base: u64,
+    pub own: Option<u16>,
 }
 
-/// The requesters behind the unit at `base` among the units of its table (`vtd`: DMAR, else IVRS). A table not read whole puts
-/// none behind it.
+/// Every unit of the DMAR, or of the IVRS on a machine without one.
 #[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
-pub fn iommu_coverage(vtd: bool, base: u64, bridges: azos_arch::firmware::acpi::Bridges<'_>) -> azos_iommu::cover::Covers {
+pub fn iommu_bases(sink: &mut dyn FnMut(IommuBase)) {
     let a = &platform().acpi;
-    let mut out = azos_iommu::cover::Covers::NONE;
+    if let Some(d) = &a.dmar {
+        d.segment0_units().for_each(|base| sink(IommuBase { base, own: None }));
+    } else if let Some(v) = &a.ivrs {
+        v.segment0_units().for_each(|(base, own)| sink(IommuBase { base, own: Some(own) }));
+    }
+}
+
+/// The requesters behind unit `u`; `known` are the PCI functions there are. A table not read whole puts none behind it.
+#[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub fn iommu_coverage(
+    u: IommuBase, bridges: azos_arch::firmware::acpi::Bridges<'_>, known: impl Iterator<Item = u32>,
+) -> azos_iommu::cover::Covers {
+    use azos_iommu::cover::Covers;
+    let a = &platform().acpi;
+    let mut out = Covers::NONE;
     let mut sink = |own, ids| out.add(own, ids);
-    let read = if vtd {
-        a.dmar.as_ref().and_then(|d| d.coverage(base, bridges, &mut sink))
-    } else {
-        a.ivrs.as_ref().and_then(|v| v.coverage(base, &mut sink))
+    let read = match u.own {
+        None => a.dmar.as_ref().and_then(|d| d.coverage(u.base, bridges, &mut sink)),
+        Some(_) => a.ivrs.as_ref().and_then(|v| v.coverage(u.base, &mut sink)),
     };
     match read {
-        Some(rest) => out.or_rest(rest),
+        Some(c) if c.rest && c.lost => out.or_known(known),
+        Some(c) => out.or_rest(c.rest),
         None => {
-            azos_records::kerr!("[IOMMU] the ACPI table was not read whole: no function is known to be behind the unit");
-            azos_iommu::cover::Covers::NONE
+            azos_records::kerr!("[IOMMU] the ACPI table was not read whole: no function is known to be behind the unit at {:#x}", u.base);
+            Covers::NONE
         }
     }
+}
+
+/// The memory the firmware keeps for PCI function `rid`. `false`: some of it is RAM by the memory map, where the kernel's own
+/// pages are, so none of it is to be opened.
+#[cfg(any(feature = "iommu-vtd", feature = "iommu-amdvi"))]
+pub fn iommu_kept_for(
+    rid: u16, bridges: azos_arch::firmware::acpi::Bridges<'_>, sink: &mut dyn FnMut(azos_iommu::domain::Region),
+) -> bool {
+    use azos_arch::firmware::{acpi::KeptRegion, bootinfo::touches_ram};
+    let p = platform();
+    let mut apart = true;
+    let mut each = |r: KeptRegion| {
+        apart &= !touches_ram(p.memmap(), r.base, r.len);
+        if r.read || r.write {
+            sink(azos_iommu::domain::Region { pa: r.base, len: r.len as usize, perm: azos_iommu::Perm { read: r.read, write: r.write } });
+        }
+    };
+    if let Some(d) = &p.acpi.dmar {
+        d.kept_for(rid, bridges, &mut each);
+    } else if let Some(v) = &p.acpi.ivrs {
+        v.kept_for(rid, &mut each);
+    }
+    apart
 }
 
 /// The legacy config port pair is one shared resource: an access is an

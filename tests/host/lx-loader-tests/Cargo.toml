@@ -13,6 +13,7 @@ azos_limits = { path = "../../../crates/core/limits" }
 # The lx row: its module window (Kconfig AZ_MODULE_WINDOW_*) and host ABI list.
 azos_personality = { path = "../../../crates/core/personality", features = ["foreign-drivers-lx"] }
 azos_lx_loader = { path = "../../../crates/drivers/lx/loader" }
+azos_relobj = { path = "../../../crates/core/relobj" }
 # The digest of a module's relocated text, the one the kernel's MAP_X computes.
 azos_crypto = { path = "../../../crates/core/crypto" }
 
@@ -22,6 +23,8 @@ path = "src/bin/postreloc.rs"
 test = false
 
 [features]
+# `encode::aarch64::adrp` keeps an ADRP in the last two words of a page (Cortex-A53 erratum 843419).
+adrp-843419-canary = ["azos_relobj/adrp-843419-canary"]
 # Host canary, never in a real build: the post-relocation compare says "match"
 # (crates/core/syscall/src/module_postreloc.rs).
 lx-postreloc-canary = []

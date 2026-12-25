@@ -54,7 +54,7 @@ fn sample(host: &KernelHost, t: u64, tid: u32) {
         s.len = read(s.rec.as_mut_ptr(), s.rec.len());
         stats(w.as_mut_ptr());
     }
-    s.stats = PowerStats { samples: w[0] as u32, failures: w[1] as u32, configured: w[2] != 0, charge_ma_us: w[3] };
+    s.stats = PowerStats { samples: w[0] as u32, failures: w[1] as u32, configured: w[2] != 0, charge_ma_us: w[3] as i64 };
     publish_module(s, tid);
 }
 
@@ -64,7 +64,11 @@ pub(crate) fn ina219_kmod_host_task(_: usize) {
     if !az_ring0::reset() {
         kwarn!("[INA219] ring-0 module: no module pool");
     }
-    let mut host = az_ring0::host((azos_drv_sensor::ina219::INA219_BUS, azos_drv_sensor::ina219::INA219_ADDR));
+    let Some((at, _)) = crate::boot::sensors::power_monitor() else {
+        kwarn!("[INA219] ring-0 module: no usable [sensor.NAME] row, not loaded");
+        return;
+    };
+    let mut host = az_ring0::host(at);
     kprintln!("[INA219] ring-0 module host tid={}", tid);
     load(&mut host, false);
     let mut next = now();

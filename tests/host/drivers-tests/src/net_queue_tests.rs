@@ -4,7 +4,8 @@
 //! [`Wire`] delivers a posted frame only when the doorbell rings, so a frame the rule forgets to announce never
 //! arrives.
 
-use crate::net_queue::{batch_begin, batch_begin_all, batch_end, batch_end_all, batch_open, flush, reap_rx, register_usb, submit, unregister_usb};
+use crate::net_queue::{batch_begin, batch_begin_all, batch_end, batch_end_all, batch_open, flush, reap_rx, reap_tx, register_usb, submit, tx_room_again, tx_stalled, unregister_usb};
+use crate::pci_nic_tests::{kick, kicks};
 use azos_drv_api::net::{NetError, NetQueue, TxDoorbell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -31,11 +32,13 @@ struct Wire {
     delivered: AtomicUsize,
     /// Receive buffers handed back by `reap_rx` that no doorbell announced.
     rx_unannounced: AtomicUsize,
+    /// What it answers to `wakes_poller`.
+    announces: bool,
 }
 
 impl Wire {
     fn new(depth: usize) -> Wire {
-        Wire { depth, sq: Mutex::new(Vec::new()), rx: Mutex::new(VecDeque::new()), rings: AtomicUsize::new(0), delivered: AtomicUsize::new(0), rx_unannounced: AtomicUsize::new(0) }
+        Wire { depth, sq: Mutex::new(Vec::new()), rx: Mutex::new(VecDeque::new()), rings: AtomicUsize::new(0), delivered: AtomicUsize::new(0), rx_unannounced: AtomicUsize::new(0), announces: false }
     }
 }
 
@@ -53,6 +56,9 @@ impl NetQueue for Wire {
         }
         sq.push(frame.to_vec());
         Ok(frame.len())
+    }
+    fn wakes_poller(&self) -> bool {
+        self.announces
     }
     fn ring(&self) {
         self.rx_unannounced.store(0, Ordering::SeqCst);
@@ -242,13 +248,34 @@ fn a_registered_usb_nic_is_reached_by_its_number_until_it_is_gone() {
     assert!(register_usb(wire).is_none(), "one USB NIC at a time");
     assert_eq!(crate::net_queue::count(), before + 1);
     assert_eq!(crate::net_queue::mac(nic), [2, 0, 0, 0, 0, 9]);
-    assert!(!crate::net_queue::irq_driven(), "a polled NIC makes the poller run on its timer");
     unregister_usb();
     assert_eq!(crate::net_queue::count(), before);
     assert_eq!(submit(nic, &tagged(0)), Err(NetError::NotReady));
     assert_eq!(reap_rx(nic, 4, &mut |_| {}), 0);
     assert_eq!(crate::net_queue::mac(nic), [0u8; 6]);
     assert_eq!(register_usb(wire), Some(nic), "and it can come back");
+}
+
+/// The poller has a period only while a NIC that announces nothing is here, whatever came and went since it started, and it is
+/// woken when one arrives. Canary `net-queue-global-poll-canary`: a NIC whose task wakes the poller costs the period too.
+#[test]
+fn poll_period_follows_the_nics() {
+    static LOUD: std::sync::OnceLock<Wire> = std::sync::OnceLock::new();
+    static MUTE: std::sync::OnceLock<Wire> = std::sync::OnceLock::new();
+    let _g = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::net_queue::set_tx_kick(kick);
+    let (loud, mute) = (LOUD.get_or_init(|| Wire { announces: true, ..Wire::new(8) }), MUTE.get_or_init(|| Wire::new(8)));
+    let _slot = Registered;
+    assert!(!crate::net_queue::polled(), "no NIC");
+    register_usb(loud).expect("a free number");
+    assert!(!crate::net_queue::polled());
+    unregister_usb();
+    let before = kicks();
+    register_usb(mute).expect("a free number");
+    assert!(crate::net_queue::polled());
+    assert_eq!(kicks(), before + 1, "the poller sleeps on");
+    unregister_usb();
+    assert!(!crate::net_queue::polled(), "the period outlives the NIC that needed it");
 }
 
 /// Outside a batch every frame rings; inside one, only the frame that reaches
@@ -285,4 +312,81 @@ fn the_doorbell_rule_rings_outside_a_batch_and_at_the_bound_inside_one() {
 fn the_batch_bound_fits_in_the_tx_ring() {
     assert!(azos_limits::NET_TX_BATCH_MAX >= 1);
     assert!(azos_limits::NET_TX_BATCH_MAX <= azos_limits::NET_VIRTIO_TXQ_SIZE / 2);
+}
+
+/// A send that finds the ring full wakes the poller once and leaves the NIC stalled; the poller ends the stall, for a NIC that
+/// cannot tell when it has room after a millisecond, and says so once.
+/// Mutant `nic-stall-silent`: the poller is not woken.
+#[test]
+fn full_ring_stalls_until_room() {
+    static WIRE: std::sync::OnceLock<Wire> = std::sync::OnceLock::new();
+    let _g = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::net_queue::set_tx_kick(kick);
+    let nic = register_usb(WIRE.get_or_init(|| Wire::new(2))).expect("a free number");
+    let _slot = Registered;
+    // A refusal another test left on this number.
+    crate::net_queue::forget_stall(nic);
+    let _ = tx_room_again();
+    let before = kicks();
+    batch_begin(nic);
+    for i in 0..2 {
+        submit(nic, &tagged(i)).unwrap();
+    }
+    assert!(!tx_stalled());
+    let t0 = std::time::Instant::now();
+    assert_eq!(submit(nic, &tagged(2)), Err(NetError::QueueFull));
+    assert!(tx_stalled());
+    assert_eq!(kicks(), before + 1);
+    while tx_stalled() {
+        assert!(!tx_room_again());
+        let _ = reap_tx();
+        assert!(t0.elapsed().as_secs() < 5, "the stall never ended");
+    }
+    assert!(t0.elapsed().as_micros() >= 1_000, "retried at once: the poller and the sender take turns for nothing");
+    assert!(tx_room_again());
+    assert!(!tx_room_again(), "said once");
+    batch_end(nic);
+}
+
+/// A NIC that a second sender finds full in the moment the poller looks at it.
+struct Contended(AtomicUsize);
+
+impl NetQueue for Contended {
+    fn mac(&self) -> [u8; 6] {
+        [2, 0, 0, 0, 0, 8]
+    }
+    fn post(&self, _: &[u8]) -> Result<usize, NetError> {
+        Err(NetError::QueueFull)
+    }
+    fn ring(&self) {}
+    fn reap_rx(&self, _: usize, _: &mut dyn FnMut(&[u8])) -> usize {
+        0
+    }
+    fn is_ready(&self) -> bool {
+        true
+    }
+    fn tx_room(&self) -> Option<bool> {
+        let nic = self.0.load(Ordering::SeqCst);
+        assert_eq!(submit(nic, &tagged(1)), Err(NetError::QueueFull));
+        Some(true)
+    }
+}
+
+/// A send refused while the poller looks for room wakes it again: the look may have come before what filled the ring.
+/// Mutant `nic-stall-ends-late`: the send takes the stall for one already told.
+#[test]
+fn refusal_during_look_wakes_again() {
+    static NIC: Contended = Contended(AtomicUsize::new(0));
+    let _g = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    crate::net_queue::set_tx_kick(kick);
+    let nic = register_usb(&NIC).expect("a free number");
+    let _slot = Registered;
+    NIC.0.store(nic, Ordering::SeqCst);
+    assert_eq!(submit(nic, &tagged(0)), Err(NetError::QueueFull));
+    let before = kicks();
+    let _ = reap_tx();
+    assert_eq!(kicks(), before + 1);
+    assert!(tx_stalled(), "the second refusal is a stall of its own");
+    crate::net_queue::forget_stall(nic);
+    let _ = tx_room_again();
 }

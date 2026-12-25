@@ -14,7 +14,7 @@ pub const IMAGE_DIR: &[u8] = b"/fat";
 
 /// Names `TOOLBOX.ELF` dispatches from `argv[0]`. Core utilities come from `COREUTIL.ELF`.
 pub const APPLETS: &[&[u8]] = &[
-    b"args", b"beep", b"cat", b"clock", b"echo", b"false", b"fsck", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sleep", b"spin", b"swapoff", b"swapon", b"true", b"vm", b"wc", b"window",
+    b"args", b"beep", b"cat", b"clock", b"echo", b"false", b"fsck", b"hold", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sensors", b"sleep", b"spin", b"swapoff", b"swapon", b"true", b"vm", b"wc", b"window",
     b"yes",
 ];
 

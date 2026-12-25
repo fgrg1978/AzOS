@@ -4,7 +4,7 @@
 //! Each sample integrates over vDSO time since the previous one, not a nominal 1/`INA219_POLL_HZ`. Charge over a pause is the first sample after it (a sample covers the time since the previous published one).
 //! The main thread accepts calls (`SYS_IPC_ACCEPT` waits only for a call), so a read waits for the answer. Endpoints are stamped with the task the program started as. A thread it creates samples. Chip state is one lock, held across a few register-form I2C calls.
 //! Idle timeout is set by the power service (0 = never, the default). Then the chip goes to power-down (MODE bits [2:0] of the configuration register) and sampling stops. The next read writes the configuration again and takes a fresh sample before the reply.
-//! `DevicePower` is served on `endpoint.pm-ina` (`READ`) by the same thread; a call reaches only the interface of the endpoint it came through. An op is answered only when the badge carries its class (`runtime::classes_of`). A call with none is refused. With no row, the monitor never autosuspends.
+//! `DevicePower` is served on `endpoint.pm-monitor-ina` (`READ`) by the same thread; a call reaches only the interface of the endpoint it came through. An op is answered only when the badge carries its class (`runtime::classes_of`). A call with none is refused. With no row, the monitor never autosuspends.
 
 #![no_std]
 #![no_main]
@@ -21,7 +21,7 @@ compile_error!("ina_drv: `az` hosts INA219.AZ in place of the linked chip: build
 use azos_devif::powermon::{PowerMon, PowerMonIdl, PowerStats};
 use azos_devif::{outcome, IdlError, Out, Sample};
 #[cfg(not(feature = "az"))]
-use azos_ina219::{board, Bus, Ina219 as Chip, Monitor, SOURCE_MARKER};
+use azos_ina219::{board, Bus, Calibration, Ina219 as Chip, Monitor, SOURCE_MARKER};
 #[cfg(feature = "az")]
 #[path = "../../../../crates/drivers/ina219/src/board.rs"]
 mod board;
@@ -31,7 +31,7 @@ mod az;
 use az::Chip;
 #[cfg(feature = "az")]
 use azos_drvkit::I2cDev as Bus;
-use board::{INA219_ADDR, INA219_BUS, INA219_POLL_HZ};
+use board::INA219_POLL_HZ;
 use azos_libsys as sys;
 use sys::dev::{Bytes, Ep, I2cCall, I2cClient, MsgDesc};
 
@@ -63,6 +63,13 @@ fn clock_us() -> Option<u64> {
 struct CapBus {
     bus: I2cClient<Ep>,
     first_read_ns: u64,
+}
+
+impl CapBus {
+    /// The device's row in the signed topology.
+    fn row(&mut self) -> Option<sys::dev::i2c::Row> {
+        sys::dev::value(self.bus.row()).ok()
+    }
 }
 
 impl Bus for CapBus {
@@ -201,9 +208,7 @@ impl PowerMon for Served {
     }
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 8192]);
-static mut SAMPLER_STACK: Stack = Stack([0; 8192]);
+static SAMPLER_STACK: sys::Claim<sys::thread::Stack<8192>> = sys::Claim::new(sys::thread::Stack::new());
 
 /// Serve each interface on its own endpoint, and nothing on the other's. A call that resumes the chip takes a fresh sample before the answer.
 fn serve(eps: Endpoints) -> ! {
@@ -270,14 +275,18 @@ extern "C" fn sampler_thread(_: u64, _: u64, _: u64) -> ! {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    let Some(i2c) = sys::dev::lookup(sys::dev::key::I2C, sys::dev::i2c::badge(INA219_BUS, INA219_ADDR)) else {
-        sys::println(b"[inadrv] FAILED: no i2c endpoint for bus 1, address 0x40");
+    // The one I2C device the program's row grants, wherever the board has it.
+    let Ok(i2c) = sys::caps::lookup_endpoint(b"i2c", sys::CapPerms::RW, sys::CapPerms::NONE) else {
+        sys::println(b"[inadrv] FAILED: no i2c device granted");
         sys::exit(1);
     };
-    let mut bus = CapBus { bus: I2cClient::new(Ep(i2c)), first_read_ns: 0 };
+    let mut bus = CapBus { bus: I2cClient::new(Ep(i2c.leak().raw())), first_read_ns: 0 };
     let mut acq_ns: u64 = 0;
     // Configured before serving, so the first read already has a configured chip. A chip that does not answer leaves the driver serving "no data", retried every sample period.
-    let mut chip = new_chip(&mut bus);
+    let Some(mut chip) = new_chip(&mut bus) else {
+        sys::println(b"[inadrv] no [sensor.NAME] row for the granted device, or no INA219 calibration for its shunt: not started");
+        sys::exit(0);
+    };
     if !chip.is_initialized() {
         sys::println(b"[inadrv] INA219 did not accept its configuration, retrying");
     }
@@ -305,17 +314,15 @@ pub extern "C" fn _start() -> ! {
     {
         let mut shared = SHARED.lock();
         let st = shared.insert(state);
-        st.pm = Pm::new(quota, st.now_ns());
+        st.pm = Pm::new(quota, st.now_ns()).named("ina");
     }
-    // The stack is the sampling thread's alone, and its top is 16-aligned.
-    let top = core::ptr::addr_of_mut!(SAMPLER_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(sampler_thread, top, 0, core::ptr::null_mut()).is_err() {
+    if SAMPLER_STACK.take().is_none_or(|s| sys::thread::create(sampler_thread, s, 0).is_err()) {
         sys::println(b"[inadrv] FAILED: no thread to sample on");
         sys::exit(1);
     }
     serve(Endpoints {
         powermon: sys::served_endpoint(b"powermon").unwrap_or(0),
-        power: sys::served_endpoint(b"pm-ina").unwrap_or(0),
+        power: sys::served_endpoint(b"pm-monitor-ina").unwrap_or(0),
     })
 }
 
@@ -350,21 +357,22 @@ fn poll_stamped(chip: &mut Chip, bus: &mut CapBus, t_us: u64, acq_ns: &mut u64) 
     }
 }
 
-/// The chip, configured once: the linked-in logic.
+/// The chip, configured once for the shunt its row names: the linked-in logic. `None` without a usable row.
 #[cfg(not(feature = "az"))]
-fn new_chip(bus: &mut CapBus) -> Chip {
-    let mut chip = Chip::new();
+fn new_chip(bus: &mut CapBus) -> Option<Chip> {
+    let mut chip = Chip::new(Calibration::of_row(&bus.row()?)?);
     chip.init(bus);
-    chip
+    Some(chip)
 }
 
-/// The chip, configured once: INA219.AZ loaded and entered. A module the kernel or admission refuses ends the driver. The supervisor decides.
+/// The chip, configured once: INA219.AZ loaded and entered; it reads the row through the kit. A module the kernel or admission refuses ends the driver. The supervisor decides.
 #[cfg(feature = "az")]
-fn new_chip(bus: &mut CapBus) -> Chip {
+fn new_chip(bus: &mut CapBus) -> Option<Chip> {
+    bus.row()?;
     match Chip::load(bus) {
         Ok(c) => {
             sys::println(b"[inadrv] INA219.AZ loaded: chip logic from the signed module");
-            c
+            Some(c)
         }
         Err(_) => {
             sys::println(b"[inadrv] FAILED: INA219.AZ refused");

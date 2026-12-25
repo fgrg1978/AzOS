@@ -12,8 +12,10 @@ pub const REG_CTRL_EXT: usize = 0x0018;
 pub const REG_ICR: usize = 0x1500;
 pub const REG_IMS: usize = 0x1508;
 pub const REG_IMC: usize = 0x150c;
+/// `IGC_EITR(0)`, `E1000_EITR(0)`: the least time between two interrupts of vector 0, in microseconds from bit 2. 0: none.
+pub const REG_EITR0: usize = 0x1680;
 
-/// Receive queue 0 (`RDBAL(n)` = 0xc000 + 0x40 n).
+/// Receive queue 0. Queue `n` is [`RX_STRIDE`]` * n` further.
 pub const REG_RDBAL: usize = 0xc000;
 pub const REG_RDBAH: usize = 0xc004;
 pub const REG_RDLEN: usize = 0xc008;
@@ -29,10 +31,29 @@ pub const REG_TDH: usize = 0xe010;
 pub const REG_TDT: usize = 0xe018;
 pub const REG_TXDCTL: usize = 0xe028;
 
-/// `CTRL.GIO_MASTER_DISABLE`: stop PCIe master requests. First step of a reset.
-pub const CTRL_GIO_MASTER_DISABLE: u32 = 1 << 2;
-/// Set while PCIe master requests are still pending.
-pub const STATUS_GIO_MASTER_ENABLE: u32 = 1 << 19;
+/// `RDBAL(n)` = 0xc000 + 0x40 n, and so its other registers.
+pub const RX_STRIDE: usize = 0x40;
+
+/// Vectors and causes with a message a queue (MSI-X).
+pub const REG_GPIE: usize = 0x1514;
+pub const REG_EIAC: usize = 0x152c;
+pub const REG_IVAR0: usize = 0x1700;
+pub const REG_IVAR_MISC: usize = 0x1740;
+pub const IVAR_VALID: u32 = 0x80;
+/// `NSICR` (a read of `ICR` clears it), `MSIX_MODE`, `EIAME`, `PBA`.
+pub const GPIE_MSIX: u32 = 1 | 1 << 4 | 1 << 30 | 1 << 31;
+
+/// The receive hash: its secret, the queue of each of its 128 values (a byte each), and what is hashed.
+pub const REG_RSSRK: usize = 0x5c80;
+pub const REG_RETA: usize = 0x5c00;
+pub const REG_MRQC: usize = 0x5818;
+const RETA_DWORDS: usize = 32;
+/// Hash over queues: addresses and ports of TCP, addresses of any other IPv4 and IPv6. Not the ports of UDP: a fragment has none, and
+/// would leave the queue of its flow. A frame that is not IP goes to queue 0.
+pub const MRQC_RSS: u32 = 2 | 1 << 16 | 1 << 17 | 1 << 20 | 1 << 21;
+/// `RXCSUM.PCSD`: the write-back has the hash, which the hash needs, in place of a checksum nobody reads.
+pub const RXCSUM_PCSD: u32 = 1 << 13;
+
 /// Tells the manageability firmware a driver owns the controller.
 pub const CTRL_EXT_DRV_LOAD: u32 = 1 << 28;
 
@@ -45,6 +66,9 @@ pub const STATUS_SPEED_2500: u32 = 1 << 22;
 pub const SRRCTL_DESCTYPE_ADV_ONEBUF: u32 = 1 << 25;
 /// `SRRCTL.BSIZEPKT` (bits 6:0) is in 1 KiB units.
 pub const SRRCTL_BSIZEPKT_SHIFT: u32 = 10;
+
+/// `SRRCTL.DROP_EN`: a frame for a full ring is dropped, and does not hold back those for the other queues.
+pub const SRRCTL_DROP_EN: u32 = 1 << 31;
 
 /// `SRRCTL` for a `buf`-byte receive buffer: advanced one-buffer descriptors, size in KiB (multiple of 1 KiB, at most 127).
 pub const fn srrctl(buf: usize) -> u32 {
@@ -114,6 +138,14 @@ pub const fn family(model: Model) -> Family {
     }
 }
 
+/// The byte of the `IVAR` table that names receive queue `q`'s vector: the register, and the shift in it.
+pub const fn rx_ivar(model: Model, q: usize) -> (usize, u32) {
+    match model {
+        Model::Igb => (REG_IVAR0 + 4 * q, 0),
+        Model::I225 => (REG_IVAR0 + 4 * (q >> 1), (q as u32 & 1) << 4),
+    }
+}
+
 /// One PHY register read or written per command.
 pub const REG_MDIC: usize = 0x0020;
 pub const MDIC_REG_SHIFT: u32 = 16;
@@ -157,6 +189,11 @@ pub const ADVTXD_DCMD_RS: u32 = 1 << 27;
 pub const ADVTXD_DCMD_DEXT: u32 = 1 << 29;
 pub const ADVTXD_PAYLEN_SHIFT: u32 = 14;
 
+/// `ADVTXD_MAC_TSTAMP`: latch the clock when the frame leaves (`stamp.rs`).
+pub const ADVTXD_MAC_TSTAMP: u32 = 1 << 19;
+/// `RXDADV_STAT_TS` of a receive write-back: the clock was latched for this frame.
+pub const RXD_STAT_TS: u64 = 1 << 16;
+
 /// One whole frame: EOP, controller FCS, status write-back.
 /// Low dword is `cmd_type_len` (length 15:0, `DTYP` 23:20, command above); high dword repeats the length in `PAYLEN`.
 pub const fn tx_frame(buf_bus: u64, len: usize) -> Desc {
@@ -190,6 +227,11 @@ pub const fn link_from_status(status: u32) -> Link {
     Link { up: true, mbps }
 }
 
+/// [`REG_EITR0`] for interrupts `us` microseconds apart.
+pub const fn eitr_word(us: u32) -> u32 {
+    us << 2 & 0x7ffc
+}
+
 pub struct IgcWire;
 
 impl crate::pci_nic::Wire for IgcWire {
@@ -211,6 +253,8 @@ impl crate::pci_nic::Wire for IgcWire {
         ctl: REG_TXDCTL,
     };
     const IRQ: crate::pci_nic::IrqRegs = family(Model::I225).irq;
+    /// Kconfig `IGC_EITR_US`.
+    const THROTTLE: (usize, u32) = (REG_EITR0, eitr_word(azos_limits::IGC_EITR_US as u32));
 
     #[inline(always)]
     fn rx_status(hi: u64) -> crate::e1000e::RxStatus {
@@ -226,6 +270,46 @@ impl crate::pci_nic::Wire for IgcWire {
     fn link(status: u32) -> Link {
         link_from_status(status)
     }
+
+    fn rx(q: usize) -> crate::pci_nic::RingRegs {
+        let (r, at) = (Self::RX, RX_STRIDE * q);
+        crate::pci_nic::RingRegs { bal: r.bal + at, bah: r.bah + at, len: r.len + at, head: r.head + at, tail: r.tail + at, ctl: r.ctl + at }
+    }
+
+    fn spread(r: &crate::pci_nic::Regs<Self>, queues: u32, key: &crate::pci_nic::RssKey) {
+        for (i, k) in key.chunks_exact(4).enumerate() {
+            r.wr(REG_RSSRK + 4 * i, u32::from_le_bytes([k[0], k[1], k[2], k[3]]));
+        }
+        let mut turn = (0..u32::BITS).filter(|q| queues >> q & 1 != 0).cycle();
+        for i in 0..RETA_DWORDS {
+            r.wr(REG_RETA + 4 * i, (0..4).fold(0, |w, byte| w | turn.next().unwrap_or(0) << (8 * byte)));
+        }
+        r.wr(crate::e1000e::REG_RXCSUM, RXCSUM_PCSD);
+        r.wr(REG_MRQC, MRQC_RSS);
+    }
+
+    const TX_STAMP: u64 = ADVTXD_MAC_TSTAMP as u64;
+
+    #[inline(always)]
+    fn rx_stamped(hi: u64) -> bool {
+        hi & RXD_STAT_TS != 0
+    }
+}
+
+/// Vector `v` for receive queue `v`, vector `n` for the transmit ring, vector 0 for the other causes too. A delivered cause clears itself. Every vector keeps Kconfig's spacing.
+pub fn start_vectors(r: &crate::pci_nic::Regs<IgcWire>, model: Model, n: usize) {
+    use crate::pci_nic::Wire;
+    r.wr(REG_GPIE, GPIE_MSIX);
+    for q in 0..n {
+        let (reg, shift) = rx_ivar(model, q);
+        r.wr(reg, r.rd(reg) & !(0xff << shift) | (q as u32 | IVAR_VALID) << shift);
+        r.wr(REG_EITR0 + 4 * q, IgcWire::THROTTLE.1);
+    }
+    // Transmit queue 0: the second byte of the first word, on both models.
+    r.wr(REG_IVAR0, r.rd(REG_IVAR0) & !(0xff << 8) | (n as u32 | IVAR_VALID) << 8);
+    r.wr(REG_EITR0 + 4 * n, IgcWire::THROTTLE.1);
+    r.wr(REG_IVAR_MISC, IVAR_VALID << 8);
+    r.wr(REG_EIAC, (2 << n) - 1);
 }
 
 #[cfg(feature = "igc")]
@@ -234,11 +318,11 @@ pub use device::*;
 #[cfg(feature = "igc")]
 mod device {
     use super::*;
-    use crate::e1000e::{RCTL_RUN, REG_CTRL, REG_RCTL, REG_RXCSUM, REG_STATUS, REG_TCTL, TCTL_RUN};
-    use crate::pci_nic::{storage_for, wait_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
+    use crate::e1000e::{RCTL_RUN, REG_RCTL, REG_RXCSUM, REG_TCTL, TCTL_RUN};
+    use crate::net_queue::MAX_NICS;
+    use crate::pci_nic::{init_in_free_place, storage_for, wait_for, Chip, IrqRegs, Nic, NicError, Regs, RxQueue, Wire};
     use azos_drv_base::kit_irq::MsiIrq;
     use azos_drv_virtio::virtio::kit_dma::{KernelBuf, Storage};
-    use azos_drv_api::net::{NetError, NetQueue};
     use azos_records::kwarn;
     use azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute;
     use azos_pci::{BarWindow, ConfigSpace, FunctionInfo};
@@ -247,9 +331,10 @@ mod device {
     const RX_N: usize = azos_limits::IGC_RX_DESCS as usize;
     const TX_N: usize = azos_limits::IGC_TX_DESCS as usize;
 
-    const _: () = assert!(crate::e1000e::BUF_SIZE % (1 << SRRCTL_BSIZEPKT_SHIFT) == 0);
+    /// Kconfig `IGC_RX_QUEUES`.
+    pub const RX_QUEUES: usize = azos_limits::IGC_RX_QUEUES as usize;
 
-    const MASTER_DISABLE_WAIT_US: u64 = 100_000;
+    const _: () = assert!(crate::e1000e::BUF_SIZE % (1 << SRRCTL_BSIZEPKT_SHIFT) == 0);
 
     const MDIC_WAIT_US: u64 = 100_000;
 
@@ -273,13 +358,15 @@ mod device {
         mdic_run(r, mdic(MDIC_OP_WRITE, phy, PHY_CONTROL, phy_ctrl_autoneg(ctrl as u16))).is_some()
     }
 
-    static MEM: Storage<{ storage_for(RX_N, TX_N) }> = Storage::new();
-    static NIC: Nic<IgcWire, KernelBuf, MsiIrq, RX_N, TX_N> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
+    static MEM: [Storage<{ storage_for(RX_N * RX_QUEUES, TX_N) }>; MAX_NICS] = [const { Storage::new() }; MAX_NICS];
+    /// A place each, whose rings are allocated when a controller comes up in it.
+    pub static NICS: [Nic<IgcWire, KernelBuf, MsiIrq, RX_N, TX_N, RX_QUEUES>; MAX_NICS] = [const {
+        let queues = [const { RxQueue::new(KernelBuf::IDLE, MsiIrq::new()) }; RX_QUEUES];
+        Nic::with_queues(KernelBuf::IDLE, queues, azos_limits::NET_TX_TIMEOUT_MS as u64)
+    }; MAX_NICS];
 
     impl Chip for IgcWire {
         type Model = Model;
-        /// Kconfig `IGC_LINK_WAIT_MS`.
-        const LINK_WAIT_US: u64 = azos_limits::IGC_LINK_WAIT_MS as u64 * 1000;
 
         fn identify(info: &FunctionInfo) -> Result<Model, NicError> {
             model_for(info.device).ok_or(NicError::UnknownDevice)
@@ -291,17 +378,17 @@ mod device {
 
         /// A master that stays busy or a bit that does not clear is reported and not fatal: a controller still in reset reads all ones and is refused for want of a MAC.
         fn reset(r: &Regs<Self>, info: &FunctionInfo, model: Model) -> Result<(), NicError> {
-            r.wr(REG_CTRL, r.rd(REG_CTRL) | CTRL_GIO_MASTER_DISABLE);
-            if !wait_for(MASTER_DISABLE_WAIT_US, || r.rd(REG_STATUS) & STATUS_GIO_MASTER_ENABLE == 0) {
-                kwarn!("[NET] igc {}: PCIe master requests still pending; resetting anyway", info.bdf);
-            }
-            r.quiesce();
+            r.quiesce(info);
             if !r.reset_via(crate::e1000e::CTRL_RST) {
                 kwarn!("[NET] igc {}: CTRL.RST did not clear; continuing", info.bdf);
             }
             r.after_reset();
             r.link_setup();
             r.wr(REG_CTRL_EXT, r.rd(REG_CTRL_EXT) | CTRL_EXT_DRV_LOAD);
+            // The I225 writes its stamps into the packet buffer instead, which is not read here.
+            if azos_limits::NET_HW_TIMESTAMP && model == Model::Igb {
+                crate::stamp::start(r);
+            }
             let phy = family(model).phy_addr;
             if !phy_autoneg(r, phy) {
                 kwarn!("[NET] igc {}: the PHY at MDIO address {} did not answer; auto-negotiation not restarted", info.bdf, phy);
@@ -309,19 +396,27 @@ mod device {
             Ok(())
         }
 
-        fn start_queues(r: &Regs<Self>, rx_ring_bus: u64, tx_ring_bus: u64, rx_n: usize, tx_n: usize) {
+        fn start_queues(r: &Regs<Self>, rx_ring_bus: u64, tx_ring_bus: u64, rx_queues: usize, rx_n: usize, tx_n: usize) {
             // Transmit ring, then receive, then the engines. Enable a queue only after its ring is described.
             r.describe_ring(&Self::TX, tx_ring_bus, tx_n);
             r.zero_ring(&Self::TX);
             r.wr(REG_TXDCTL, TXDCTL_RUN);
-            r.describe_ring(&Self::RX, rx_ring_bus, rx_n);
-            r.wr(REG_SRRCTL, srrctl(crate::e1000e::BUF_SIZE));
-            r.zero_ring(&Self::RX);
-            r.wr(REG_RXDCTL, RXDCTL_RUN);
+            for q in 0..rx_queues {
+                let ring = Self::rx(q);
+                r.describe_ring(&ring, rx_ring_bus + crate::e1000e::ring_bytes(q * rx_n) as u64, rx_n);
+                let drop = if rx_queues > 1 { SRRCTL_DROP_EN } else { 0 };
+                r.wr(REG_SRRCTL + RX_STRIDE * q, srrctl(crate::e1000e::BUF_SIZE) | drop);
+                r.zero_ring(&ring);
+                r.wr(ring.ctl, RXDCTL_RUN);
+            }
             r.await_queues();
             r.wr(REG_RXCSUM, 0);
             r.wr(REG_TCTL, TCTL_RUN);
             r.wr(REG_RCTL, RCTL_RUN);
+        }
+
+        fn start_vectors(r: &Regs<Self>, model: Model, n: usize) {
+            super::start_vectors(r, model, n)
         }
 
         fn detail(model: Model, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -334,56 +429,39 @@ mod device {
         info: &FunctionInfo,
         window: &mut BarWindow,
         route: &mut R,
+        cpus: usize,
+        mask: u64,
     ) -> Result<(), NicError>
     where
         C: ConfigSpace,
         R: MsiRoute,
     {
-        NIC.init_pci(cfg, info, window, route, &MEM)
+        init_in_free_place(&NICS, &MEM, cfg, info, window, route, cpus, mask)
+    }
+
+    pub fn name_station(source: &dyn Fn(&[u8]) -> Option<[u8; 6]>) {
+        for n in &NICS {
+            n.name_station(source);
+        }
     }
 
     #[inline]
-    pub fn msi_irq(token: u32) -> bool {
-        NIC.msi_irq(token)
+    pub fn msi_irq(token: u32) -> Option<usize> {
+        NICS.iter().find_map(|n| n.msi_irq(token))
     }
 
-    pub fn msi_token() -> Option<u32> {
-        NIC.msi_token()
+    pub fn msi_tokens(each: &mut dyn FnMut(u32)) {
+        for n in &NICS {
+            n.msi_tokens(each);
+        }
     }
 
     pub fn irq_driven() -> bool {
-        NIC.irq_driven()
+        NICS.iter().any(|n| n.irq_driven())
     }
 
     pub fn rx_irq_count() -> u32 {
-        NIC.rx_irq_count()
-    }
-
-    pub struct IgcNetQueue;
-
-    impl NetQueue for IgcNetQueue {
-        #[inline]
-        fn post(&self, frame: &[u8]) -> Result<usize, NetError> {
-            NIC.post(frame)
-        }
-        #[inline]
-        fn ring(&self) {
-            NIC.ring()
-        }
-        #[inline]
-        fn reap_rx(&self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
-            NIC.reap_rx(max, f)
-        }
-        fn mac(&self) -> [u8; 6] {
-            NIC.mac()
-        }
-        fn is_ready(&self) -> bool {
-            NIC.is_ready()
-        }
-        #[inline]
-        fn reap_tx(&self) -> Option<u64> {
-            NIC.reap_tx()
-        }
+        NICS.iter().fold(0, |sum, n| sum.wrapping_add(n.rx_irq_count()))
     }
 }
 
@@ -510,11 +588,11 @@ mod tests {
     #[test]
     fn reset_is_ctrl_rst_after_master_disable() {
         assert_eq!(crate::e1000e::CTRL_RST, 0x0400_0000);
-        assert_eq!(CTRL_GIO_MASTER_DISABLE, 0x0000_0004);
-        assert_eq!(STATUS_GIO_MASTER_ENABLE, 0x0008_0000);
+        assert_eq!(crate::e1000e::CTRL_GIO_MASTER_DISABLE, 0x0000_0004);
+        assert_eq!(crate::e1000e::STATUS_GIO_MASTER_ENABLE, 0x0008_0000);
         let dev_rst = 0x2000_0000u32; // E1000_CTRL_DEV_RST: the 82580 only, not an I225 bit.
         assert_ne!(crate::e1000e::CTRL_RST, dev_rst);
-        let ctrl_bits = crate::e1000e::CTRL_CLEAR | crate::e1000e::CTRL_SLU | CTRL_GIO_MASTER_DISABLE;
+        let ctrl_bits = crate::e1000e::CTRL_CLEAR | crate::e1000e::CTRL_SLU | crate::e1000e::CTRL_GIO_MASTER_DISABLE;
         assert_eq!(ctrl_bits & dev_rst, 0);
     }
 
@@ -548,7 +626,7 @@ mod tests {
         assert_eq!(e::RCTL_MPE, 0x0000_0010, "IGC_RCTL_MPE");
         assert_eq!(e::RCTL_BAM, 0x0000_8000, "IGC_RCTL_BAM");
         assert_eq!(e::RCTL_SECRC, 0x0400_0000, "IGC_RCTL_SECRC");
-        assert_eq!(e::RCTL_RUN, 0x0400_8012, "EN | BAM | MPE | SECRC, 2 KiB buffers (BSIZE 0)");
+        assert_eq!(e::RCTL_RUN, 0x0400_8002, "EN | BAM | SECRC, 2 KiB buffers (BSIZE 0)");
         assert_eq!(e::TCTL_EN, 0x0000_0002, "IGC_TCTL_EN");
         assert_eq!(e::TCTL_PSP, 0x0000_0008, "IGC_TCTL_PSP");
         assert_eq!(e::TCTL_RTLC, 0x0100_0000, "IGC_TCTL_RTLC");
@@ -557,6 +635,15 @@ mod tests {
         assert_eq!(e::ICR_RXO, 0x0000_0040, "IGC_ICR_RXO");
         assert_eq!(e::ICR_RXT0, 0x0000_0080, "IGC_ICR_RXT0");
         assert_eq!(e::XDCTL_QUEUE_ENABLE, 0x0200_0000);
+    }
+
+    /// The Linux igc.h rate constants, in the same units.
+    #[test]
+    fn eitr_word_is_microseconds() {
+        assert_eq!(eitr_word(49), 196, "IGC_20K_ITR");
+        assert_eq!(eitr_word(245), 980, "IGC_4K_ITR");
+        assert_eq!(eitr_word(0), 0);
+        assert_eq!(eitr_word(8000) >> 2, 8000, "Kconfig's largest fits the field");
     }
 
     #[test]

@@ -577,7 +577,7 @@ fn a_uart_attach_resolves_its_queues_before_the_adapter_sees_them() {
     // the bridge is then busy.
     let (rx_wo, tx_ro) = (attenuated(&s, rx_r, CapPerms::WRITE), attenuated(&s, tx_r, CapPerms::READ));
     assert_eq!(attach(&mut u, rx_wo, tx_ro), Out::ok(()));
-    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, u32::try_from(rx_wo).unwrap())]);
+    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, rx_wo as u32)]);
     assert_eq!(attach(&mut u, rx_h, tx_h), Out::err(outcome::BUSY));
 
     // Another port has nothing behind it.
@@ -607,7 +607,7 @@ fn a_pass_of_the_pump_moves_chunks_both_ways_and_a_detach_ends_it() {
     assert_eq!(pop_chunk(rx_r), Some(Chunk::new(&[0xB0, UART_BADGE as u8], 0)), "the received chunk is on the ring");
     assert_eq!(pop_chunk(rx_r), None);
     assert_eq!(pop_chunk(tx_r), None, "the transmit chunk was taken off its ring");
-    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, u32::try_from(rx_h).unwrap()), ("bridge.tx", UART_BADGE, 4)]);
+    assert_eq!(calls(), vec![("uart.attach", UART_BADGE, rx_h as u32), ("bridge.tx", UART_BADGE, 4)]);
 
     assert_eq!(u.detach(), Out::ok(()));
     assert_eq!(pump(2_000), None);

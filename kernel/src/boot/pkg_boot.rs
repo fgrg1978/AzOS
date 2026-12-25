@@ -36,7 +36,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use azos_decision::{Rule, Verdict};
 use azos_fs::azvol::Volume;
@@ -45,7 +45,7 @@ use azos_pkg::Device;
 use azos_topology::Topology;
 
 use super::azvol::{clock_ns, engine_mount, open, PartDev};
-use azos_ota::pkg_apply::{self, Applied, AppliedImage, Boot, Sink};
+use azos_ota::pkg_apply::{self, Applied, AppliedImage, Boot, Sink, Stock};
 use azos_caps::seccomp::PackageImage;
 use crate::kprintln;
 
@@ -61,11 +61,20 @@ static MAX_ATTEMPTS: AtomicU32 = AtomicU32::new(azos_ota::OTA_DEFAULT_MAX_BOOT_A
 
 /// Record the boot counter. Called by the OTA boot validation, which runs
 /// before the topology is installed.
-pub(super) fn note_boot(prior_unconfirmed: u32, max_attempts: u32, good: u32) {
-    GOOD_BOOTS.store(good, Ordering::Release);
-    PRIOR_UNCONFIRMED.store(prior_unconfirmed, Ordering::Release);
-    MAX_ATTEMPTS.store(max_attempts, Ordering::Release);
+pub(super) fn note_boot(v: &azos_ota::BootValidation) {
+    GOOD_BOOTS.store(v.meta.good, Ordering::Release);
+    PRIOR_UNCONFIRMED.store(v.prior_unconfirmed, Ordering::Release);
+    MAX_ATTEMPTS.store(v.max_attempts, Ordering::Release);
+    PACKAGES_HAD.store(v.meta.packages, Ordering::Release);
+    PACKAGES_LOG.store(v.meta.pkg_log, Ordering::Release);
+    let gone = azos_ota::ota_packages_gone_pure(&v.meta, v.running_slot != v.meta.last_good);
+    HOLD_IF_GONE.store(gone == azos_ota::PackagesGone::Held, Ordering::Release);
 }
+
+/// `BootMeta::packages`, `BootMeta::pkg_log`, and whether this boot is held when the volume gives nothing.
+static PACKAGES_HAD: AtomicU32 = AtomicU32::new(0);
+static PACKAGES_LOG: AtomicU32 = AtomicU32::new(0);
+static HOLD_IF_GONE: AtomicBool = AtomicBool::new(false);
 
 /// The first row a package added to the published topology, `usize::MAX` for
 /// none, and how many rows packages added.
@@ -75,11 +84,42 @@ static ROWS: AtomicUsize = AtomicUsize::new(0);
 /// Installed components this boot runs without because the staging volume did not give them back.
 static SKIPPED: AtomicUsize = AtomicUsize::new(0);
 
+/// The slot is on trial and gets nothing from the volume whose packages the one before it ran.
+static VOLUME_HELD: AtomicBool = AtomicBool::new(false);
+
 /// A boot that runs without an installed component is not confirmed.
 #[cfg(feature = "boot-slots")]
 pub(super) fn boot_hold() -> Option<azos_ota::BootHold<'static>> {
+    if VOLUME_HELD.load(Ordering::Acquire) {
+        return Some(azos_ota::BootHold { component: "package volume", why: "gives no package, and the last confirmed boot ran with them" });
+    }
     (SKIPPED.load(Ordering::Acquire) != 0)
         .then_some(azos_ota::BootHold { component: "package", why: "is installed and could not be put back after a failed upgrade" })
+}
+
+/// Say which packages this boot lacks, on the console and on record. `now`: what it runs with when the volume opened with fewer,
+/// `None` when it gave nothing.
+fn say_lacking(now: Option<usize>) {
+    use azos_pkg::apply::BootWhy;
+    azos_ota::ota_note_packages(azos_ota::PackagesRun::Lacking { any: now.is_some_and(|n| n != 0) });
+    let had = PACKAGES_HAD.load(Ordering::Acquire);
+    if had == 0 {
+        return;
+    }
+    let why = match now {
+        Some(n) => {
+            azos_records::kwarn!("[PKG] {} package(s) on the volume, {} at the last boot that had them all, and no removal on record", n, had);
+            BootWhy::Fewer
+        }
+        None => {
+            let held = HOLD_IF_GONE.load(Ordering::Acquire);
+            VOLUME_HELD.store(held, Ordering::Release);
+            azos_records::kwarn!("[PKG] this boot runs without its {} package(s): their volume does not open or does not read{}",
+                had, if held { "; the slot is on trial and is not confirmed" } else { "" });
+            BootWhy::NoVolume
+        }
+    };
+    Kernel.record(&azos_pkg::receipt::refused(&[0; 32], 0, &azos_pkg::Refusal::Boot(why), clock_ns()));
 }
 
 /// The decision ring and the console.
@@ -123,8 +163,9 @@ const MARK_FIRST: u32 = crate::reserved_tail::PKG_MARK_FIRST;
 // write would clobber the other and the floor would silently read 0.
 const _: () = assert!(
     azos_limits::TOPOLOGY_FLOOR_SECTOR as u32 >= crate::reserved_tail::DEVICE + 1
-        && (azos_limits::TOPOLOGY_FLOOR_SECTOR as u32) < MARK_FIRST,
-    "PKG_INDEX_MARK_SECTORS reaches TOPOLOGY_FLOOR_SECTOR: lower it or move the topology floor sector"
+        && (azos_limits::TOPOLOGY_FLOOR_SECTOR as u32) < crate::reserved_tail::FLOOR_COPY
+        && crate::reserved_tail::FLOOR_COPY < MARK_FIRST,
+    "PKG_INDEX_MARK_SECTORS reaches the topology floor or its second copy: lower it or move the topology floor sector"
 );
 
 // Every signer the topology may admit has room for its mark and a full quota of
@@ -170,6 +211,8 @@ fn judge<R>(floor: u32, f: impl FnOnce(&Boot<'_>) -> R) -> R {
         device: Device::this(&api).with_epoch_floor(floor),
         now_ns: clock_ns(),
         good: GOOD_BOOTS.load(Ordering::Acquire),
+        had: PACKAGES_HAD.load(Ordering::Acquire),
+        log_seen: PACKAGES_LOG.load(Ordering::Acquire),
         prior_unconfirmed: PRIOR_UNCONFIRMED.load(Ordering::Acquire),
         max_attempts: MAX_ATTEMPTS.load(Ordering::Acquire),
         sec_floor_enforce: cfg!(feature = "pkg-sec-floor"),
@@ -184,7 +227,20 @@ fn judge<R>(floor: u32, f: impl FnOnce(&Boot<'_>) -> R) -> R {
 /// nothing was merged; otherwise the apply, to be `finish`ed once the kernel's
 /// check passes or `undo`ne when it does not.
 pub(super) fn apply(topo: &mut Topology<'static>) -> Option<Staged> {
-    let row = topo.volumes().iter().find(|v| v.mount.as_bytes() == STAGE_MOUNT)?;
+    let Some(row) = topo.volumes().iter().find(|v| v.mount.as_bytes() == STAGE_MOUNT).copied() else {
+        azos_ota::ota_note_packages(azos_ota::PackagesRun::Whole { count: 0, log: 0 });
+        return None;
+    };
+    let staged = open_and_apply(topo, &row);
+    match staged.as_ref().map(|s| (s.applied.stock, s.applied.packages)) {
+        None | Some((Stock::Unread, _)) => say_lacking(None),
+        Some((Stock::Fewer, n)) => say_lacking(Some(n)),
+        Some((Stock::Whole, _)) => {}
+    }
+    staged
+}
+
+fn open_and_apply(topo: &mut Topology<'static>, row: &azos_topology::VolumeSpec<'static>) -> Option<Staged> {
     let (name, partition, aead) = (row.name.as_bytes(), row.partition, row.aead);
     if row.read_only || row.verity_root.is_some() {
         kprintln!("[PKG] the staging volume {} is read-only or hash-checked: no package is applied", row.name.as_str());
@@ -194,10 +250,8 @@ pub(super) fn apply(topo: &mut Topology<'static>) -> Option<Staged> {
         kprintln!("[PKG] no epoch floor this build may trust: no package is applied");
         return None;
     };
-    let Some(dev) = open(partition) else {
-        kprintln!("[PKG] no partition {} for the staging volume: no package is applied", partition);
-        return None;
-    };
+    // Without the partition the mount says so (`install_azvol`), once.
+    let dev = open(&partition)?;
     let mut vol = match engine_mount(dev, name, aead) {
         Ok(v) => v,
         Err(why) => {
@@ -233,6 +287,9 @@ impl Staged {
     /// VFS mounts it next.
     pub(super) fn finish(self) {
         let a = &self.applied;
+        if a.stock == Stock::Whole {
+            azos_ota::ota_note_packages(azos_ota::PackagesRun::Whole { count: a.packages as u32, log: a.log });
+        }
         if a.rows != 0 {
             FIRST_ROW.store(a.first_row, Ordering::Release);
             ROWS.store(a.rows, Ordering::Release);

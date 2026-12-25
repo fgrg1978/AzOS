@@ -28,6 +28,60 @@ config PKG_BOOT_APPLY
       Cost: on, the apply's code and one staged package at a time in the
       heap at boot (at most PKG_MAX_KB); off, none.
 
+config PKG_VOLUME
+    bool "Package volume: a native volume at /pkg, where packages are installed"
+    depends on USERSPACE_PKGD && PKG_BOOT_APPLY && !HWCLASS_EMBEDDED
+    default y if USE_DESKTOP || USE_SERVER
+    default n
+    help
+      The installer (PKGD.ELF) installs a package on a native volume (azvol)
+      mounted at /pkg and nowhere else: a package and its journal record
+      become durable there together, and the kernel applies packages from
+      there (PKG_BOOT_APPLY). On, the built-in topology declares that volume
+      as a `[volume.pkg]` row on partition PKG_VOLUME_PARTITION and grants
+      the installer, and no other program, a write tree on it; and the disk
+      `make build` makes for the system carries the partition,
+      PKG_VOLUME_MIB large. Off, neither is there, and the installer refuses
+      an install, a fetch and an upgrade by name (`no package volume mounted
+      at /pkg`); a whole-system update does not need the volume. A machine
+      whose disk has no such partition boots as before, says on the console
+      that the volume is not mounted, and refuses the same.
+
+      A package is admitted against the signers of the signed topology
+      (`[signer.NAME]`): a device that names none installs none, whatever
+      this option says. A signed topology replaces the built-in one, so it
+      carries the row and the grant itself (`make topo-volume` writes them
+      when the option is on). A development build (BUILD_TYPE_DEV with the
+      TEST topology key) adds the TEST key as `[signer.test]`, with no
+      warrant; any other build refuses a topology that names that key.
+
+      Cost: on, one volume mounted at boot and PKG_VOLUME_MIB of the disk;
+      off, none.
+
+config PKG_VOLUME_PARTITION
+    string "GPT GUID of the package volume's partition"
+    default "1beed051-dbe2-5de6-81a8-dea6b584104e"
+    help
+      The `partition` of the built-in topology's `[volume.pkg]` row, on
+      whichever disk it is, and the GUID `make build` gives the partition in
+      the system's disk. Read only with PKG_VOLUME. It is the same in every
+      image of a configuration: a machine with two such disks mounts
+      its boot disk's, and neither when it booted from another. Text that is no GUID does not build.
+
+config PKG_VOLUME_MIB
+    int "Size of the package volume in the system's disk (MiB)"
+    depends on PKG_VOLUME
+    range 8 1024
+    default 256 if HWCLASS_SERVER
+    default 64
+    help
+      The size of the partition `make build` puts in the system's disk. It
+      holds the staged packages (at most PKG_MAX_STAGED of PKG_MAX_KB), the
+      programs of the applied ones, the journal, the stored indexes and what
+      the restore points retain (PKG_SNAPSHOTS_KEPT).
+
+      Cost: that much of the disk and of the image file; nothing in RAM.
+
 config PKG_MAX_KB
     int "Largest package the installer accepts (KiB)"
     range 16 65536
@@ -39,11 +93,12 @@ config PKG_MAX_KB
       verifies a byte of it: the signature covers the metadata, the images are
       checked against the hashes that metadata carries, and the rows are
       parsed only after both. A package larger than this is refused unread.
-      The ceiling is also the installer's biggest static buffer.
+      The buffer is taken when a request arrives and given back with its reply.
 
-      Cost: PKG_MAX_KB of RAM in PKGD.ELF (.bss), either ISA, and the same as
-      the ceiling of PKG.ELF's frame budget (the tool holds the file it is told
-      to install whole, and a fetched update bundle (`pkg fetch-update`)
+      Cost: up to PKG_MAX_KB of RAM in PKGD.ELF while it serves a request,
+      either ISA, and the same as
+      the ceiling of AZPKG.ELF's frame budget (the tool holds the file it is told
+      to install whole, and a fetched update bundle (`azpkg fetch-update`)
       arrives in the same buffer). The kernel's boot-time apply reads one
       staged package at a time into the heap, at most this, and frees it.
 
@@ -89,8 +144,8 @@ config PKG_MAX_STAGED
       arena of this many slots of PKG_META_MAX_KB. A package staged beyond
       this is refused (`no room`); remove one first.
 
-      Cost: PKG_MAX_STAGED x PKG_META_MAX_KB of RAM in PKGD.ELF (.bss), either
-      ISA. The kernel keeps the rows text of each package it applies for the
+      Cost: PKG_MAX_STAGED x PKG_META_MAX_KB of RAM in PKGD.ELF while it judges
+      a package, either ISA. The kernel keeps the rows text of each package it applies for the
       life of the boot (the topology borrows it): at most the same product of
       heap.
 
@@ -128,8 +183,8 @@ config PKG_FETCH_TFTP
     default y if SECURITY_GENERAL
     default n
     help
-      `pkg fetch` gets a package, and `pkg fetch-update` a whole-system update
-      bundle, from the source the rows in /fat/PKG/SOURCE.CFG describe: a
+      `azpkg fetch` gets a package, and `azpkg fetch-update` a whole-system update
+      bundle, from the source the rows in SOURCE.CFG describe: a
       pinned HTTPS server. With this on, the
       same file may instead name a TFTP server on the development host
       (`tftp=10.0.2.2`, `file=NAME.PKG`: QEMU's `-netdev user,tftp=DIR`
@@ -156,7 +211,7 @@ config PKG_INDEX_MAX_ENTRIES
     default 256 if HWCLASS_SERVER
     default 64
     help
-      `pkg outdated` and `pkg upgrade` read the signed index of the configured
+      `azpkg outdated` and `azpkg upgrade` read the signed index of the configured
       package source (INDEX.AZX next to the package the source rows name): one
       entry per package the repository offers, with its newest version, the
       id of that build, and optionally the lowest version still considered
@@ -192,9 +247,9 @@ config PKG_TLS13_ONLY
     bool "The installer's HTTPS package source speaks TLS 1.3 only"
     depends on USERSPACE_PKGD
     default y if !SECURITY_GENERAL
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_IOT_HMI || PRESET_GATEWAY || USE_DESKTOP || PRESET_SERVER
     help
-      The pinned client the installer fetches packages with (`pkg fetch`:
+      The pinned client the installer fetches packages with (`azpkg fetch`:
       userspace/lib/tls, rustls) speaks TLS 1.2 as well as 1.3 unless this is
       on. The server is the operator's and its certificate is pinned, so
       neither version lets another server in, but 1.2 is the larger
@@ -215,13 +270,13 @@ config PKG_SEC_FLOOR_ENFORCE
     default y
     help
       The signed repository index can declare, per package, the lowest version
-      that is still secure (`sec_floor`). `pkg outdated` always reports a
+      that is still secure (`sec_floor`). `azpkg outdated` always reports a
       package installed below its floor. With this on, the kernel's boot-time
       apply also re-verifies the stored index and marks the programs of such a
       package, and the exec check (`Rule::ExecGrant`, basis `below security
       floor`) refuses to start them even for a task that holds a launch grant
       on the image or the package, writing a decision record per refusal. The
-      way out is `pkg upgrade`, which installs the fixed version through the
+      way out is `azpkg upgrade`, which installs the fixed version through the
       normal signed path.
 
       On by default in every release and certifiable build and in every
@@ -247,7 +302,7 @@ config PKG_INDEX_MARK_SECTORS
     default 2
     help
       The last twice this many sectors of the reserved tail past the FAT32
-      volume (kernel/src/reserved_tail.rs, 8 sectors) hold the "KPIX" records
+      volume (kernel/src/reserved_tail.rs, 16 sectors) hold the "KPIX" records
       (crates/core/pkg/src/index.rs, MarkTable) in two banks, 13 entries a
       sector: per signer, the serial and digest of the newest repository index
       the boot-time apply judged by, and the security floors that index named
@@ -259,8 +314,9 @@ config PKG_INDEX_MARK_SECTORS
       from the volume, and the apply says that they were not remembered.
 
       0 is the link key, 1 the entropy seed, 2 the device record and
-      TOPOLOGY_FLOOR_SECTOR (3 to 7) the topology counter floor: the build
-      refuses a value that reaches the topology floor's sector. Provisioning
+      TOPOLOGY_FLOOR_SECTOR (3 to 7) the topology counter floor, whose
+      second copies are 10 and 11: the build refuses a value that reaches
+      them. Provisioning
       (tools/sign/device_provision.py) writes an empty bank, so marks that read
       all zero on a provisioned device were erased and are reported lost;
       --clear-index-marks writes the empty bank again.

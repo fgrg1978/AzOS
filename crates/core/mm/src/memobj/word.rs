@@ -401,17 +401,16 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
     Ok(pages)
 }
 
-/// [`memobj_frames_pin`] of `out.len()` pages from `first`, of an object of any length. `BadArg` past its end.
-pub fn memobj_frames_pin_at(r: u32, first: usize, out: &mut [usize]) -> Result<(), MemObjError> {
-    let end = first.checked_add(out.len()).ok_or(MemObjError::BadArg)?;
-    pin_frames(r, |have| (first < end && end <= have).then_some(first..end), out)
-}
-
 /// The pages of `r` that `of` picks from its page count, addressed in `out`, and the kernel's reference on it.
 fn pin_frames(r: u32, of: impl FnOnce(usize) -> Option<core::ops::Range<usize>>, out: &mut [usize]) -> Result<(), MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    let region = &mut regions[i];
+    pin_frames_locked(&mut regions[i], of, out)
+}
+
+fn pin_frames_locked(
+    region: &mut MemObj, of: impl FnOnce(usize) -> Option<core::ops::Range<usize>>, out: &mut [usize],
+) -> Result<(), MemObjError> {
     if region.attrs & KERNEL_BLIND != 0
         || !matches!(region.kind, MemKind::Anon | MemKind::Contig)
         || region.perms != MemPerms::ReadWrite
@@ -451,6 +450,41 @@ pub fn memobj_dma_pin(r: u32) -> Result<(u64, usize), MemObjError> {
     }
     acquire_locked(region, MEMOBJ_KERNEL_OWNER).ok_or(MemObjError::Closed)?;
     Ok((region.frame(0).unwrap_or(0) as u64, region.page_count * azos_arch::PAGE_SIZE))
+}
+
+/// [`memobj_frames_pin`] of `out.len()` pages from `first`, `BadArg` past the object's end, for a buffer the Domain of `tid`, a
+/// holder of `r`, registers with a ring. A reference of its own stays with the pin, so the object counts in its accounts until
+/// [`memobj_buffer_unpin`], whatever it unmaps, releases or moves before: frames the kernel keeps for a program are never
+/// charged to nobody. The key to give the pin back with.
+///
+/// Mutant `memobj-buffer-pin-unpaid`.
+pub fn memobj_buffer_pin(tid: u32, r: u32, first: usize, out: &mut [usize]) -> Result<u32, MemObjError> {
+    let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let end = first.checked_add(out.len()).ok_or(MemObjError::BadArg)?;
+    let mut regions = MEMOBJS.lock();
+    let i = live_index(&regions, r)?;
+    let region = &mut regions[i];
+    let hi = holder_index(region, key).filter(|&hi| region.holders[hi].refs != u32::MAX).ok_or(MemObjError::Closed)?;
+    pin_frames_locked(region, |have| (first < end && end <= have).then_some(first..end), out)?;
+    let h = &mut region.holders[hi];
+    h.refs += 1;
+    h.kept += 1;
+    Ok(key)
+}
+
+/// Give back what [`memobj_buffer_pin`] took on `r` for Domain `key`. One that ended gave its references back then.
+pub fn memobj_buffer_unpin(r: u32, key: u32) {
+    let mut regions = MEMOBJS.lock();
+    let Ok(i) = live_index(&regions, r) else { return };
+    let region = &mut regions[i];
+    // The kernel's reference is still there: nothing is freed yet.
+    let own = holder_index(region, key).filter(|&hi| region.holders[hi].kept != 0).map(|hi| {
+        region.holders[hi].kept -= 1;
+        drop_refs_locked(region, hi, 1)
+    });
+    let kernels = release_locked(region, MEMOBJ_KERNEL_OWNER);
+    drop(regions);
+    own.into_iter().chain(kernels).for_each(Reclaim::free);
 }
 
 /// Give back the reference [`memobj_frames_pin`] or [`memobj_dma_pin`] took on `r`.

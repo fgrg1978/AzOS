@@ -8,12 +8,12 @@
 /// as `sys_mmap`, plus the page tables and slot chunks the clone built for it,
 /// all as one request. `false` (the fork is refused) when the child's budget
 /// cannot take it.
-/// Called with the group's `mm_lock` held, before the child can run.
-pub(crate) fn fork_regions_to_child(child: u32) -> bool {
+/// `mm` is the group's `mm_lock`, held before the child can run.
+pub(crate) fn fork_regions_to_child(mm: &impl azos_mm::pager::MmLock, child: u32) -> bool {
     let (Some(parent), Some(child_space)) = (azos_sched::current_aspace(), azos_sched::task_aspace(child)) else {
         return true;
     };
-    let cloned = azos_mm::pager::fork_clone(parent, child_space);
+    let cloned = azos_mm::pager::fork_clone(mm, parent, child_space);
     let built = azos_sched::take_current_pt_build();
     let owed = match cloned {
         Ok(n) => n.min(u32::MAX as usize) as u32,

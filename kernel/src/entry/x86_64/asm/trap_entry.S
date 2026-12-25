@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // The CPU aligns RSP to 16 before the iretq frame. The frame is 192 bytes, so Rust is called with RSP = frame.
 // Ring 3 (CS.RPL = 3) does `swapgs`. Ring 0 does not. NMI, #MC and #DF can land in `syscall_entry` before `swapgs`, so `ist_common` reloads PerCpu from the word above its IST stack and never trusts GS.
-// A nested #MC or NMI on the same IST slice is not handled. An exception inside the NMI handler would `iretq`,
+// #DB can too, and after `mov ss` + `int3` it lands on a vector stub with the user GS live. `off_ist_entry` sends a ring-0 #DB or #MC to `ist_common` and moves a ring-3 one to the task's stack, where the task may be killed or switched.
+// #MC has two IST slices and its handler points the TSS at the free one (`ext::mca::started`). A nested NMI on its slice is not handled. An exception inside the NMI handler would `iretq`,
 // unmask NMIs and let a second NMI overwrite the frame, so the NMI handler counts and returns before any guard.
 // `sysretq` only when the frame is still what `syscall` saved (RIP = RCX, RFLAGS = R11, canonical, no TF/RF). A rebuilt frame (vector no longer SYSCALL_VEC) takes `iretq`.
 
@@ -191,7 +192,7 @@
 .globl syscall_entry
 .globl x86_64_ret_to_user
 
-// Push a 0 error code when the CPU does not (not vectors 8, 10-14, 17, 21, 29, 30), then the vector. #DF, NMI and #MC go to ist_common.
+// Push a 0 error code when the CPU does not (not vectors 8, 10-14, 17, 21, 29, 30), then the vector. #DF and NMI go to ist_common, #DB and #MC to off_ist_entry.
 .balign STUB_ALIGN
 x86_64_vector_entry:
 .set vec, 0
@@ -204,8 +205,10 @@ x86_64_vector_entry:
     pushq $0
 .endif
     pushq $vec
-.if (vec == 2) || (vec == 8) || (vec == 18)
+.if (vec == 2) || (vec == 8)
     jmp ist_common
+.elseif (vec == 1) || (vec == 18)
+    jmp off_ist_entry
 .else
     jmp trap_common
 .endif
@@ -235,6 +238,7 @@ trap_common:
     // CVE-2019-1125: a mispredicted branch would issue the `%gs:` loads below on the wrong GS. `lfence` where the arms meet.
     lfence
 .endif
+trap_framed:
     subq $TF_VECTOR, %rsp
     SAVE_REGS
     cld                              // the C ABI's DF = 0
@@ -324,6 +328,27 @@ ret_kernel:
     RESTORE_REGS
     addq $TF_RIP, %rsp
     iretq
+
+off_ist_entry:
+    testb $3, 24(%rsp)               // the pushed CS: from ring 3?
+    jz ist_common
+    CLAC_IF_SMAP
+    swapgs
+.if MIT_SWAPGS
+    lfence                           // CVE-2019-1125, as in trap_common
+.endif
+    pushq %rax
+    movq %rsp, %rax                  // 0 rax, 8 vector, 16 error code, 24-56 the CPU's five words
+    movq %gs:PC_TSS_RSP0, %rsp       // where the CPU would have pushed them without an IST
+    pushq 56(%rax)
+    pushq 48(%rax)
+    pushq 40(%rax)
+    pushq 32(%rax)
+    pushq 24(%rax)
+    pushq 16(%rax)
+    pushq 8(%rax)
+    movq (%rax), %rax
+    jmp trap_framed
 
 ist_common:
     CLAC_IF_SMAP

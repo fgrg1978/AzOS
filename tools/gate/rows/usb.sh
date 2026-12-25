@@ -12,6 +12,12 @@ gate_rows_fuzz_usb_descriptor_replay_canary() {
 # refusal or a verdict go red under the parser's canary.
 host_job host_canary_row "fuzz: usb descriptor replay canary" usb-tests canary-ep0-data-endpoint \
     the_checked_in_usb_descriptors_replay_clean
+host_job mutant_row "fuzz: usb class replay NTB canary" usb-fuzz-ntb-bounds
+host_job mutant_row "fuzz: usb class replay SMSC canary" usb-fuzz-smsc-bounds
+host_job mutant_row "fuzz: usb class replay window canary" usb-fuzz-window-pipe
+host_job mutant_row "fuzz: usb class replay CSW canary" usb-fuzz-csw-signature
+host_job mutant_row "fuzz: hid replay control limit canary" usb-fuzz-hid-controls
+host_job mutant_row "fuzz: hid replay global stack canary" usb-fuzz-hid-stack
 } # gate rows
 
 # gate-slot: opt_s_canary_row 500
@@ -52,6 +58,11 @@ host_job host_canary_row "usb: window unbounded canary" usb-tests canary-xhci-wi
     no_room_means_no_start
 host_job host_canary_row "usb: xecp unbounded canary" usb-tests canary-xhci-window-unbounded \
     xecp_past_window_refused
+# The controller is taken from the firmware before its DMA is confined; one the firmware keeps is said.
+host_job host_canary_row "usb: firmware keeps the controller canary" usb-tests canary-xhci-handoff-unheard \
+    stuck_firmware_is_reported
+host_job host_canary_row "usb: stream context type canary" usb-tests canary-xhci-stream-type \
+    streams_complete_out_of_order
 host_job host_canary_row "usb: stray event canary" usb-tests canary-xhci-stray-completes \
     trailing_event_completes_nothing
 # The DWC2 host driver under the same core (tests/host/usb-tests, `dwc2`, over a
@@ -80,6 +91,12 @@ host_job host_canary_row "usb: ring-3 claim unchecked canary" usb-tests canary-c
     unoffered_claim_is_denied
 host_job host_canary_row "usb: ring-3 no cache sync canary" usb-tests canary-bridge-no-sync \
     noncoherent_sync_by_bridge
+host_job host_canary_row "usb: ring-3 unplug drops transfers canary" usb-tests canary-unplug-drops-transfers \
+    unplug_fails_queued_transfers
+host_job host_canary_row "usb: ring-3 gone pipe pinned canary" usb-tests canary-gone-pins-slots \
+    stuck_driver_frees_gone_pipe
+host_job host_canary_row "usb: ring-3 stale submission runs canary" usb-tests canary-stale-sub-runs \
+    stale_transfer_skips_reused_pipe
 } # gate rows
 
 # gate-slot: opt_s_canary_row 560
@@ -94,7 +111,8 @@ host_job host_canary_row "usb: refused reset endpoint taken for done canary" usb
     a_refused_reset_endpoint_resets_the_controller
 host_job host_canary_row "usb: dead controller frees its memory canary" usb-tests canary-dead-hc-frees \
     a_dead_controller_keeps_the_memory_it_was_given
-host_job mutant_row "usb: mute device resets the controller canary" usb-xhci-mute-resets
+host_job mutant_row "usb: free before halt canary" usb-free-before-halt
+host_job mutant_row "usb: running controller frees canary" usb-free-never-halted
 host_job host_canary_row "usb: DWC2 stuck channel taken for halted canary" usb-tests canary-dwc2-halt-ignored \
     a_channel_that_will_not_halt_kills_the_controller
 } # gate rows
@@ -227,6 +245,115 @@ host_job host_canary_row "usb: failure table eviction canary" usb-tests canary-b
     a_full_failure_table_keeps_the_ports_being_ignored
 host_job host_canary_row "usb: removed hub budget canary" usb-tests canary-budget-keeps-children \
     a_replugged_hub_starts_its_ports_with_a_clean_budget
+host_job mutant_row "usb: enumeration sleeps in the pass canary" usb-enum-debounce-sleeps
+host_job mutant_row "usb: deaf device holds the enumeration canary" usb-enum-no-timeout
+host_job mutant_row "usb: failed enumeration keeps its slot canary" usb-enum-slot-leak
+host_job mutant_row "usb: flapping port starves the others canary" usb-enum-no-rotation
+host_job mutant_row "usb: enumeration deadline canary" usb-enum-no-deadline
+host_job mutant_row "usb: mute device resets the controller canary" usb-xhci-mute-resets
+host_job mutant_row "usb: pipe waits for another's address canary" usb-xhci-no-grace
+host_job mutant_row "usb: reset waited out in the pass canary" usb-xhci-reset-in-place
+host_job mutant_row "usb: enumeration outlives its hub canary" usb-enum-hub-keeps-job
+host_job mutant_row "usb: claim taken on another controller canary" usb-claim-any-controller
+host_job mutant_row "usb-net: given-up function stays dead canary" usb-net-stays-dead
+host_job mutant_row "usb: disk named by the head of its serial canary" usb-serial-keeps-head
+host_job mutant_row "usb: root partition taken for a stick canary" topology-root-partition-free
+host_job mutant_row "usb: ring-3 transfer in another controller's slice canary" usb-slice-of-first-controller
+host_job mutant_row "usb-hid: keyboard forgotten in its own reset canary" usb-reset-forgets-device
+host_job mutant_row "usb: given-up camera stays dead canary" usb-give-up-only-strikes
+host_job mutant_row "usb: volume takes a used partition canary" usbvol-takes-used-partition
+host_job mutant_row "usb: pulled card keeps its devices canary" usb-pulled-card-keeps-devices
+host_job mutant_row "usb: row of another controller admits canary" usb-row-of-other-controller
+host_job mutant_row "usb: hc key read in an older minor canary" usb-hc-key-in-old-minor
+host_job mutant_row "pci: path to a function by bus number canary" pci-path-by-bus-number
+host_job mutant_row "usb: controller generation wraps canary" usb-seat-generation-wraps
+host_job mutant_row "usb: port row admits on every controller canary" usb-port-row-everywhere
+host_job mutant_row "usb: listing mixes controllers canary" usb-listing-by-slot
+host_job mutant_row "usb-hid: polled on the wrong controller canary" usb-hid-polls-any-controller
+host_job mutant_row "usb: two controllers share pipe numbers canary" usb-pipe-numbers-meet
+host_job mutant_row "usb-msc: buffer mapped for the first controller canary" usb-msc-first-controller-memory
+host_job mutant_row "usb: failed enumeration never retried canary" usb-enum-one-attempt
+host_job mutant_row "usb: given-up device reset for ever canary" usb-renew-without-end
+host_job mutant_row "usb-msc: failed disk stays dead canary" usb-msc-stays-dead
+host_job mutant_row "usb-msc: identification not recovered canary" usb-msc-probe-no-recovery
+host_job mutant_row "usb-msc: stopped disk not started canary" usb-msc-never-started
+host_job mutant_row "usb-msc: aborted command fails canary" usb-msc-abort-is-final
+host_job mutant_row "usb-msc: failed FUA rewrite reported done canary" usb-msc-fua-assumed
+host_job mutant_row "usb-msc: impossible residue taken canary" usb-msc-residue-unchecked
+host_job mutant_row "usb-msc: changed capacity ignored canary" usb-msc-old-capacity
+host_job mutant_row "usb-msc: flush on the command budget canary" usb-msc-flush-hurried
+host_job mutant_row "usb-msc: mute disk holds power-off canary" usb-msc-power-off-waits
+host_job mutant_row "usb-msc: only READ CAPACITY(10) canary" usb-msc-rc10-only
+host_job mutant_row "usb-msc: LBA cut to 32 bits canary" usb-msc-read-10-always
+host_job mutant_row "usb-msc: 4 KiB blocks taken for sectors canary" usb-msc-512-always
+host_job mutant_row "scsi: capacity past 64 bits taken canary" scsi-capacity-overflow
+host_job mutant_row "usb: 4 KiB disk's table read in sectors canary" usbvol-table-in-sectors
+host_job mutant_row "usb-msc: only unit 0 addressed canary" usb-msc-first-unit-only
+host_job mutant_row "usb-msc: last unit not bounded canary" usb-msc-max-lun-trusted
+host_job mutant_row "usb-msc: request waits for a card canary" usb-msc-card-holds-requests
+host_job mutant_row "usb: gone disk still holds the mount canary" usbvol-holder-kept
+host_job mutant_row "usb: interrupt flags cleared after the dequeue pointer canary" usb-flags-cleared-after-erdp
+host_job mutant_row "usb: interrupt moderation not programmed canary" usb-no-moderation
+host_job mutant_row "usb: interrupts turned off come back canary" usb-irq-off-comes-back
+host_job mutant_row "usb: interrupt storm uncut canary" usb-storm-uncut
+host_job mutant_row "usb: interrupt on its way taken for lost canary" usb-suspect-is-lost
+host_job mutant_row "usb: event found by a kick taken for a lost interrupt canary" usb-kick-is-suspect
+host_job mutant_row "usb: dead interrupt never given up canary" usb-lost-never-ends
+host_job mutant_row "usb: port held back forgotten in a long sleep canary" usb-held-back-port-rests
+host_job mutant_row "usb: long sleep during an enumeration canary" usb-enumeration-rests
+host_job mutant_row "usb: queued transfer waits out a long sleep canary" usb-queued-transfer-sleeps
+host_job mutant_row "usb: one resting driver speaks for the others canary" usb-one-speaks-for-all
+host_job mutant_row "usb: disk command times out late canary" usb-command-rests
+host_job mutant_row "usb: empty card slot never looked at again canary" usb-empty-slot-forgotten
+host_job mutant_row "usb: held key stops repeating in a long sleep canary" usb-held-key-rests
+host_job mutant_row "usb: code question outlives its time in a long sleep canary" usb-question-rests
+host_job mutant_row "usb: line setting waits out a long sleep canary" usb-line-setting-rests
+host_job mutant_row "usb: long sleep after a lost interrupt canary" usb-missed-one-still-works
+host_job mutant_row "usb: stream event completes another stream canary" usb-stream-wrong-ring
+host_job mutant_row "usb: Link inside a transfer not chained canary" usb-link-unchained
+host_job mutant_row "usb: stop ends a stream nobody cancelled canary" usb-stream-stop-completes
+host_job mutant_row "usb: streams stay stopped after a cancel canary" usb-stream-no-restart
+host_job mutant_row "usb: halted streams keep their old transfers canary" usb-stream-halt-keeps-rings
+host_job mutant_row "usb: more streams than the device has canary" usb-stream-count-unchecked
+host_job mutant_row "usb: empty transfer revives an old TRB canary" usb-empty-transfer-queued
+host_job mutant_row "usb: attached command on another's stream canary" usb-uas-one-stream
+host_job mutant_row "usb: attached drive given one command at a time canary" usb-uas-no-queue
+host_job mutant_row "usb: failed attached command keeps its data transfer canary" usb-uas-data-left
+host_job mutant_row "usb: attached drive that fails is lost canary" usb-uas-no-fallback
+host_job mutant_row "usb: attached answer believed for any command canary" usb-uas-tag-unchecked
+host_job mutant_row "usb: attached SCSI option ignored canary" usb-uas-option-ignored
+host_job mutant_row "usb: full attached drive fails the command canary" usb-uas-full-fails
+host_job mutant_row "usb: attached sense data read past the unit canary" usb-uas-sense-unbounded
+host_job mutant_row "usb: debug line takes input unasked canary" usb-dbc-input-open
+host_job mutant_row "usb: any capability taken for the debug one canary" usb-dbc-any-capability
+host_job mutant_row "usb: debug line lost after a controller reset canary" usb-dbc-not-restarted
+host_job mutant_row "usb: debug doorbell deaf after configuration canary" usb-dbc-run-change
+host_job mutant_row "usb: halting kernel waits for the debug reader canary" usb-dbc-waits-for-ever
+host_job mutant_row "usb: late debug reader misses the newest lines canary" usb-dbc-keeps-oldest
+host_job mutant_row "usb: adapter address the same in every port canary" usb-nic-port-ignored
+host_job mutant_row "usb: board address before the tree's canary" usb-nic-tree-ignored
+host_job mutant_row "usb: adapter without an address used canary" usb-nic-made-up
+host_job mutant_row "usb: port path not told canary" usb-nic-no-path
+host_job mutant_row "usb: busy device suspended canary" usb-suspend-unasked
+host_job mutant_row "usb: device that cannot wake its port suspended canary" usb-suspend-deaf
+host_job mutant_row "usb: suspend ends the transfer that waits canary" usb-suspend-ends-transfer
+host_job mutant_row "usb: port sleeps with its endpoints running canary" usb-suspend-no-stop
+host_job mutant_row "usb: queued transfer does not wake its port canary" usb-suspend-deaf-queue
+host_job mutant_row "usb: sleeping port polled for ever canary" usb-suspend-no-resume
+host_job mutant_row "usb: keyboard with a key down suspended canary" usb-hid-suspend-held
+host_job mutant_row "usb: keyboard asked for its code suspended canary" usb-hid-suspend-pending
+host_job mutant_row "usb: signed Bulk-Only row ignored canary" usb-row-transport-ignored
+host_job mutant_row "usb: Bulk-Only row for every disk canary" usb-row-transport-unnamed
+host_job mutant_row "usb: Bulk-Only row lost when written canary" usb-row-transport-not-written
+host_job mutant_row "usb: only the first unit is a disk canary" usb-units-first-only
+host_job mutant_row "usb: command goes to another unit canary" usb-units-wrong-lun
+host_job mutant_row "usb: disk collects another unit's answer canary" usb-units-reap-any
+host_job mutant_row "usb: changed medium retires no unit canary" usb-units-change-kept
+host_job mutant_row "usb: reserved disk takes a device canary" usb-units-reserve-ignored
+host_job mutant_row "usb: two units of a device share a name canary" usb-units-one-name
+host_job mutant_row "usb: unit list read past its end canary" usb-units-list-unbounded
+host_job mutant_row "usb: endless events hold the usb task canary" usb-events-endless
+host_job mutant_row "usb: endless events hold a halting CPU canary" usb-dbc-events-endless
 } # gate rows
 
 # gate-slot: net_reset_row 20
@@ -255,7 +382,7 @@ gate_rows_usb_reset_row() {
             a64_kbuild "qemu,pci,usb-xhci,usb-storage,chaos" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
         fi
         fresh_disk "$dsrc" || return
-        cp "$dsrc.pristine" "$stick"
+        row_disk "$dsrc" "$stick"
         rm -f "$log"
         par_ready
         local dev=(-m 256M -append "chaos=xhci-command-drop:$rate" -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
@@ -282,3 +409,148 @@ gate_rows_usb_timeout_resets_once_riscv64() {
     par "usb: second timeout latches (riscv64)" usb_reset_row riscv64 twice
 } # gate rows
 
+# gate-slot: usb_mount_row 40
+gate_rows_usb_uas_row() {
+    # A USB Attached SCSI drive (Kconfig USB_STORAGE_UAS): QEMU's `usb-uas` on the
+    # xHCI, a SCSI disk per unit behind it. QEMU's has no Bulk-Only setting, so what
+    # a real bridge falls back to is tests/host/usb-tests (`uas`): here a drive that
+    # loses an answer is reset and comes back.
+    usb_uas_args() { # usb_uas_args <unit 0 image> [<unit 1 image>]
+        printf '%s' "-device qemu-xhci,id=xhci -device usb-uas,bus=xhci.0,id=uas -drive if=none,id=u0,format=raw,file=$1 -device scsi-hd,bus=uas.0,scsi-id=0,lun=0,drive=u0"
+        [ -z "${2:-}" ] || printf '%s' " -drive if=none,id=u1,format=raw,file=$2 -device scsi-hd,bus=uas.0,scsi-id=0,lun=1,drive=u1"
+    }
+    # The directory of a row, new, with the stick's image in it. 1: said and counted.
+    usb_uas_dir() { # usb_uas_dir <label> <dir>
+        local dir="$2"
+        rm -rf "${dir:?}"
+        mkdir -p "$dir/files"
+        printf 'stick says hello\n' >"$dir/files/HELLO.TXT"
+        usb_stick_image "$dir/stick.img" "$dir/files/HELLO.TXT" && return 0
+        printf "  %-26s" "$1..."; bad; echo "      the stick image did not build"; return 1
+    }
+    # Read, written, ejected clean: the file is read back from the image on the host.
+    usb_uas_row() { # usb_uas_row <label> <check label> <rv|arm> <features>
+        local dir="$CI_LOG_DIR/usb-uas-$3" got
+        usb_uas_dir "$1" "$dir" || return
+        USH_QEMU_EXTRA="$(usb_uas_args "$dir/stick.img")" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|eject FAILED|volume not mounted|goes on as Bulk-Only" \
+            ushell_row "$1" "$3" "$4" PASS \
+            "#wait \[USB\] volume (mounted|not mounted)
+cat /usb/HELLO.TXT
+echo attached-row-73 > /usb/ROW.TXT
+!power shutdown
+#wait POWER\] shutdown by
+#wait \[ORDERLY\] usb volume" 200 \
+            "re:\[USB\] mass storage .* unit 0: 131072 sectors, blocks of 512, [2-8] at once" \
+            "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello" \
+            "[ORDERLY] usb volume: written back, marked clean, synchronize cache ok"
+        printf "  %-26s" "$2..."
+        got="$(mtype -i "$dir/stick.img@@1M" ::ROW.TXT 2>&1 | tr -d '\r')"
+        if [ "$got" = attached-row-73 ]; then
+            ok
+            rm -rf "${dir:?}"
+        else
+            bad; echo "      on the drive: ${got:-nothing}"; echo "      image kept: $dir/stick.img"
+        fi
+    }
+    # The kernel mounts nothing when its streams do not work.
+    usb_uas_canary_row() { # usb_uas_canary_row <label> <rv|arm> <features>
+        local dir="$CI_LOG_DIR/usb-uas-canary-$2"
+        usb_uas_dir "$1" "$dir" || return
+        USH_QEMU_EXTRA="$(usb_uas_args "$dir/stick.img")" ushell_row "$1" "$2" "$3" FAIL \
+            "#wait \[USB\] (volume (mounted|not mounted)|mass storage not used)
+cat /usb/HELLO.TXT" 90 "[USB] volume mounted at /usb" "stick says hello"
+        rm -rf "${dir:?}"
+    }
+    usb_uas_pull_row() { # usb_uas_pull_row <label> <rv|arm> <features> <PASS|FAIL>
+        local dir="$CI_LOG_DIR/usb-uas-pull-$2-$4"
+        usb_uas_dir "$1" "$dir" || return
+        USH_MON=1 USH_QEMU_EXTRA="$(usb_uas_args "$dir/stick.img")" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|volume not mounted" \
+            ushell_row "$1" "$2" "$3" "$4" \
+            "#wait \[USB\] volume (mounted|not mounted)
+cat /usb/HELLO.TXT
+#mon device_del id=uas
+#wait \[USB\] volume at /usb retired
+cat /usb/HELLO.TXT
+echo after-unplug-ok" 120 \
+            "stick says hello" "[USB] volume at /usb retired: the stick is gone" "/usb/HELLO.TXT: no such file" \
+            "after-unplug-ok"
+        rm -rf "${dir:?}"
+    }
+    # One answer is thrown away (`uas-answer-drop`, Kconfig CHAOS). The command times out, the
+    # drive is reset and enumerated again, and its volume mounts.
+    usb_uas_lost_row() { # usb_uas_lost_row <label> <rv|arm> <features> <PASS|FAIL>
+        local dir="$CI_LOG_DIR/usb-uas-lost-$2-$4"
+        usb_uas_dir "$1" "$dir" || return
+        USH_QEMU_EXTRA="-append chaos=uas-answer-drop:1:1 $(usb_uas_args "$dir/stick.img")" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|volume not mounted" \
+            ushell_row "$1" "$2" "$3" "$4" \
+            "#wait \[USB\] mass storage not used
+#wait \[USB\] volume (mounted|not mounted)
+cat /usb/HELLO.TXT" 120 \
+            "[USB] mass storage not used: Timeout" "[USB] volume mounted at /usb" "stick says hello"
+        rm -rf "${dir:?}"
+    }
+    # The second unit holds nothing and is another size: a disk of its own.
+    usb_uas_units_row() { # usb_uas_units_row <label> <rv|arm> <features>
+        local dir="$CI_LOG_DIR/usb-uas-units-$2"
+        usb_uas_dir "$1" "$dir" || return
+        python3 -c 'import sys; open(sys.argv[1], "wb").truncate(16 << 20)' "$dir/second.img"
+        USH_QEMU_EXTRA="$(usb_uas_args "$dir/stick.img" "$dir/second.img")" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|volume not mounted|is left alone" \
+            ushell_row "$1" "$2" "$3" PASS \
+            "#wait \[USB\] volume (mounted|not mounted)
+#wait \[USB\] mass storage .* unit 1:
+cat /usb/HELLO.TXT" 120 \
+            "re:\[USB\] mass storage .* unit 0: 131072 sectors" "re:\[USB\] mass storage .* unit 1: 32768 sectors" "stick says hello"
+        rm -rf "${dir:?}"
+    }
+} # gate rows
+
+# gate-slot: sh_prompt_exclusive_reader_ush_isa 50
+gate_rows_usb_attached_drive_ush_isa() {
+        # NOT RUN YET (arm phase): written without a QEMU run; `CI_UAS=1` includes them.
+        if [ "$ush_isa" = arm ] && ci_opt_in CI_UAS "usb: attached drive read, written and ejected (arm)" \
+                "usb: attached drive holds what was written (arm)" "usb: attached drive with broken streams canary (arm)" \
+                "usb: pulled attached drive retires its volume (arm)" "usb: pulled attached drive stays canary (arm)" \
+                "usb: attached drive that loses an answer comes back (arm)" "usb: attached drive given up on is not reset canary (arm)" \
+                "usb: two units of an attached drive are two disks (arm)"; then
+            local uas_feat="$ush_feat,pci,usb-xhci,usb-storage-volume,CONFIG_USB_STORAGE_UAS=y"
+            local lost_feat="$uas_feat,chaos,CONFIG_USB_MSC_TIMEOUT_MS=2000"
+            par "usb: attached drive read, written and ejected ($ush_isa)" usb_uas_row \
+                "usb: attached drive read, written and ejected ($ush_isa)" "usb: attached drive holds what was written ($ush_isa)" \
+                "$ush_isa" "$uas_feat"
+            par_row usb_uas_canary_row "usb: attached drive with broken streams canary ($ush_isa)" "$ush_isa" "$uas_feat,usb-stream-type-canary"
+            par_row usb_uas_pull_row "usb: pulled attached drive retires its volume ($ush_isa)" "$ush_isa" "$uas_feat" PASS
+            par_row usb_uas_pull_row "usb: pulled attached drive stays canary ($ush_isa)" "$ush_isa" "$uas_feat,usb-unplug-canary" FAIL
+            par_row usb_uas_lost_row "usb: attached drive that loses an answer comes back ($ush_isa)" "$ush_isa" "$lost_feat" PASS
+            par_row usb_uas_lost_row "usb: attached drive given up on is not reset canary ($ush_isa)" "$ush_isa" "$lost_feat,usb-give-up-canary" FAIL
+            par_row usb_uas_units_row "usb: two units of an attached drive are two disks ($ush_isa)" "$ush_isa" "$uas_feat"
+        fi
+} # gate rows
+
+# gate-slot: usb_mount_row 90
+gate_rows_release_usb_stick_desktop_x86_64() {
+# The desktop preset on x86_64 uses a USB stick (tools/gate/preset_release.tsv) on the preset's own build: q35 with the
+# volume on NVMe and AMD-Vi (QEMU_DISK=nvme), the stick on a qemu-xhci, so the xHCI masters the bus only through its
+# IOMMU domain (DMA_MASTER_NEEDS_IOMMU). The volume mounts and a file is read. Canary: the controller with no stick.
+# NOT RUN YET: the desktop is Hardened, so with no [usb.*] row in its topology the stick is refused
+# (USB_ADMIT_WITHOUT_ROWS off); `CI_RELEASE_USB=1` runs the pair.
+release_usb_row() { # release_usb_row <label> <with|without> <PASS|FAIL>
+    local dir="$ROW_DIR/release-usb" stick args
+    rm -rf "$dir"; mkdir -p "$dir/files"; stick="$dir/stick.img"
+    printf 'stick says hello\n' >"$dir/files/HELLO.TXT"
+    if ! usb_stick_image "$stick" "$dir/files/HELLO.TXT"; then printf "  %-26s" "$1..."; bad; echo "      the stick image did not build"; return; fi
+    args="$(usb_stick_args "$stick")"
+    [ "$2" = with ] || args="-device qemu-xhci,id=xhci"
+    USH_PRESET=desktop USH_PRESET_DISK=nvme USH_QEMU_EXTRA="$args" \
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|not probed|volume not mounted" \
+        ushell_row "$1" x86 - "$3" \
+        "#wait \[USB\] volume (mounted|not mounted)
+cat /usb/HELLO.TXT" 300 \
+        "[USB] mass storage" "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello"
+    rm -rf "$dir"
+}
+if ci_opt_in CI_RELEASE_USB "release: a USB stick read (desktop x86_64)" "release: a USB stick read (desktop x86_64) canary"; then
+    par -s "release: a USB stick read (desktop x86_64)" release_usb_row "release: a USB stick read (desktop x86_64)" with PASS
+    par -s "release: a USB stick read (desktop x86_64) canary" release_usb_row \
+        "release: a USB stick read (desktop x86_64) canary" without FAIL
+fi
+} # gate rows

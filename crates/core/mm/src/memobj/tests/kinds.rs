@@ -27,6 +27,7 @@ fn a_memobj_lives_from_create_to_release_whatever_its_kind() {
     release(A, cap).expect("release");
     assert_eq!(azos_mm::shim_pages_in_use(), before, "every frame went back");
     assert_eq!(azos_sched::shim_charged(A), 0, "and the charge");
+    assert_eq!(crate::pmm::shim_last_books(), crate::pmm::Books::Domain(d.owner_key), "a frame of A's was A's to give back");
 
     let (kr, base) = memobj_create_kernel(4, &MemSpec::contig(MemPerms::ReadWrite, true)).expect("contig");
     let kd = memobj_describe_ref(kr).unwrap();
@@ -38,6 +39,7 @@ fn a_memobj_lives_from_create_to_release_whatever_its_kind() {
     }
     assert_eq!(memobj_release_ref(MEMOBJ_KERNEL_OWNER, kr), Ok(()));
     assert_eq!(azos_mm::shim_pages_in_use(), before, "a contiguous run goes back page by page");
+    assert_eq!(crate::pmm::shim_last_books(), crate::pmm::Books::Kernel, "the kernel's object ends no program");
 
     let paged = MemSpec { kind: MemKind::Paged, ..MemSpec::anon(MemPerms::ReadOnly) };
     assert_eq!(memobj_create_spec(A, 1, &paged), Err(MemObjError::BadArg), "Paged is reserved");
@@ -238,14 +240,13 @@ fn a_move_drops_the_senders_mapping_and_the_charge_follows_the_holder() {
     assert!(cap_store::get(A, cap_a, CapPerms::READ).is_err(), "the sender holds no capability");
     assert_eq!(UNMAPS.lock().unwrap().as_slice(), &[(ROOT_A, VA, 4)], "MOVE dropped the sender's mapping");
     assert_eq!(memobj_has_mapping_ref(A, r), Ok(false), "and its record");
-    assert_eq!(memobj_owner(LAYOUT.idx(r)), holder_key(B), "ownership went with it");
-    assert_eq!(
-        (azos_sched::shim_charged(A), azos_sched::shim_charged(B)),
-        (0, 4),
-        "the charge follows the holder"
-    );
+    let charged = || (azos_sched::shim_charged(A), azos_sched::shim_charged(B), azos_sched::shim_borrowed(B));
+    assert_eq!((charged(), memobj_owner(LAYOUT.idx(r))), ((4, 0, 0), holder_key(A)), "the receiver did not choose it yet");
     assert!(memobj_stale_epoch() > epoch, "the sender's record is stale for its space to find");
     assert!(!memobj_books_ref(r, ROOT_A, VA), "the object no longer books it");
+    acquire(B, cap_b).expect("the receiver takes it");
+    assert_eq!(charged(), (0, 0, payer::cost(4)), "the charge follows the holder");
+    assert_eq!(memobj_owner(LAYOUT.idx(r)), holder_key(B), "ownership went with it");
     release(B, cap_b).expect("the receiver releases");
     assert_eq!(memobj_info(LAYOUT.idx(r)), None, "the sender's references moved: nothing keeps it");
     assert_eq!(azos_sched::shim_charged(B), 0);
@@ -280,17 +281,17 @@ fn the_pages_an_exec_keeps_are_the_pages_the_objects_were_charged() {
         t.regions[i].pages.clear_all(Mark::Out);
     }
     let cap_b = transfer(A, B, cap_a, false, None).expect("the capability moves");
-    assert_eq!((memobj_charged_pages(ka), memobj_charged_pages(kb)), (3, 4), "the charge follows the holder");
+    assert_eq!((memobj_charged_pages(ka), memobj_charged_pages(kb)), (7, 0), "nobody took it yet");
+    acquire(B, cap_b).expect("taken");
+    assert_eq!((memobj_charged_pages(ka), memobj_charged_pages(kb)), (3, 0), "what a Domain borrows is not in its own count");
     release(B, cap_b).expect("released");
     release(A, cap_a2).expect("released");
     assert_eq!((memobj_charged_pages(ka), memobj_charged_pages(kb)), (0, 0));
 }
 
-/// **Canaries.** Drop the `kmem_charge` in `charge_region`: "charged at
-/// create" fails. Drop the `kmem_discharge` in the free path: the last row
-/// fails. Let the MOVE rewrite `meta_key`: "stays with the creator" fails.
+/// Mutant `memobj-metadata-stays`: the metadata stays with the creator once the receiver took the object.
 #[test]
-fn a_regions_metadata_is_charged_to_its_creator_and_freed_with_the_object() {
+fn metadata_settled_with_its_object() {
     use crate::cap_store::{kmem_fake, KMEM_MEMOBJ_META};
     let _g = setup();
     let _h = Hooks::install();
@@ -298,19 +299,19 @@ fn a_regions_metadata_is_charged_to_its_creator_and_freed_with_the_object() {
     let (ka, kb) = (cap_store::domain_key_of(A), cap_store::domain_key_of(B));
     kmem_fake::forget(ka);
     kmem_fake::forget(kb);
+    cap_store::with_table(B, |_| ()).expect("the receiver has its table");
+    let table = kmem_fake::total(kb);
+    kmem_fake::set_limit(kb, table.max(1));
     azos_sched::shim_set_current(A, 0x1000);
     let (cap_a, r) = create(A);
-    assert_eq!(kmem_fake::used(ka, KMEM_MEMOBJ_META), meta_bytes(1), "charged at create");
-    assert_eq!(kmem_fake::used(kb, KMEM_MEMOBJ_META), 0);
-
-    let cap_b = transfer(A, B, cap_a, false, None).expect("the capability moves");
-    assert_eq!(azos_sched::shim_charged(B), 1, "the frames' charge followed the holder");
-    assert_eq!(kmem_fake::used(ka, KMEM_MEMOBJ_META), meta_bytes(1), "the metadata stays with the creator");
-    assert_eq!(kmem_fake::used(kb, KMEM_MEMOBJ_META), 0);
-
+    let paid = || (kmem_fake::used(ka, KMEM_MEMOBJ_META), kmem_fake::total(kb) - table);
+    assert_eq!(paid(), (meta_bytes(1), 0), "charged at create");
+    let cap_b = transfer(A, B, cap_a, false, None).expect("a receiver with no kernel memory left is not asked");
+    assert_eq!(paid(), (meta_bytes(1), 0));
+    acquire(B, cap_b).expect("nor when it takes the object");
+    assert_eq!((paid(), azos_sched::shim_charged(A)), ((0, 0), 0), "the creator stops paying for all of it");
     release(B, cap_b).expect("the receiver releases");
-    assert_eq!(memobj_info(LAYOUT.idx(r)), None);
-    assert_eq!(kmem_fake::used(ka, KMEM_MEMOBJ_META), 0, "freed with the object, to the creator");
+    assert_eq!((memobj_info(LAYOUT.idx(r)), paid()), (None, (0, 0)));
     kmem_fake::forget(ka);
     kmem_fake::forget(kb);
 }
@@ -347,7 +348,8 @@ fn a_refused_move_goes_nowhere() {
     let cap_a = memobj_create_cap(A, 4, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
     let r = cap_store::get(A, cap_a, CapPerms::READ).unwrap();
     assert_eq!(memobj_note_mapping_ref(A, r, sp(ROOT_A), VA, 4, MapAccess::RW), Ok(true));
-    azos_sched::shim_set_limit(B, 3);
+    let crowd = C + 1..C + MAX_MEMOBJ_HOLDERS as u32;
+    crowd.clone().for_each(|t| assert!(memobj_acquire_ref(t, r).is_ok(), "holder {t}"));
     let b_free = cap_store::with_table(B, |t| t.free_slots()).unwrap();
     let holding = |tid: u32| {
         let mut out = [(azos_abi::cap::CAP_NULL, CapPerms::READ, 0u32); 2];
@@ -357,33 +359,45 @@ fn a_refused_move_goes_nowhere() {
     };
     let intact = || {
         assert_eq!(memobj_owner(LAYOUT.idx(r)), holder_key(A), "the owner is still the sender");
-        assert_eq!(refs(LAYOUT.idx(r)), Some(1), "the row keeps the sender's reference");
-        assert_eq!((azos_sched::shim_charged(A), azos_sched::shim_charged(B)), (4, 0), "the charge stays");
+        assert_eq!(refs(LAYOUT.idx(r)), Some(MAX_MEMOBJ_HOLDERS as u32), "the row keeps the sender's reference");
+        assert_eq!((azos_sched::shim_charged(A), azos_sched::shim_borrowed(B)), (4, 0), "the charge stays");
         assert_eq!(cap_store::with_table(B, |t| t.free_slots()), Some(b_free), "the receiver holds nothing");
         assert!(holding(B).is_none() && holding(A).is_some(), "the capability is the sender's");
     };
 
-    assert_eq!(transfer(A, B, cap_a, false, None).err(), Some(CapError::OverQuota), "the message path fails");
+    assert_eq!(transfer(A, B, cap_a, false, None).err(), Some(CapError::NoSpace), "the message path fails");
     assert_eq!(UNMAPS.lock().unwrap().len(), 1, "the sender lost its mapping");
     intact();
 
     let moved = cap_store::move_cap(A, B, holding(A).unwrap().raw(), None);
-    assert_eq!(moved.err(), Some(CapError::OverQuota), "the single move fails");
+    assert_eq!(moved.err(), Some(CapError::NoSpace), "the single move fails");
     intact();
 
-    azos_sched::shim_set_limit(B, 0);
-    let share: Vec<u32> = (0..MAX_MEMOBJS_PER_DOMAIN).map(|_| memobj_create_ref(B, 1, MemPerms::ReadWrite).unwrap()).collect();
-    let past_share = transfer(A, B, holding(A).unwrap(), false, None);
-    assert_eq!(past_share.err(), Some(CapError::OverQuota), "B owns its share of objects");
-    for r in share {
-        assert_eq!(memobj_release_ref(B, r), Ok(()));
-    }
-    intact();
-
+    assert_eq!(memobj_release_ref(C + 1, r), Ok(()));
     let cap_a = holding(A).unwrap();
-    let cap_b = transfer(A, B, cap_a, false, None).expect("it moves once the receiver has room");
-    assert_eq!((azos_sched::shim_charged(A), azos_sched::shim_charged(B)), (0, 4));
+    let cap_b = transfer(A, B, cap_a, false, None).expect("it moves once there is a place for the receiver");
     assert!(acquire(B, cap_b).is_ok());
+    assert_eq!((azos_sched::shim_charged(A), azos_sched::shim_borrowed(B)), (0, payer::cost(4)));
+    crowd.for_each(|t| memobj_release_all(t));
+}
+
+/// The owning reference makes its receiver the owner when it takes the object: not past its share of objects, and the refusal
+/// changes nothing. A MOVE asks for no room in it.
+/// Mutant `memobj-gift-past-share`.
+#[test]
+fn full_share_refuses_the_map() {
+    let _g = setup();
+    let _h = Hooks::install();
+    azos_sched::shim_set_current(A, 0x1000);
+    let (cap_a, r) = create(A);
+    let share: Vec<u32> = (0..MAX_MEMOBJS_PER_DOMAIN).map(|_| memobj_create_ref(B, 1, MemPerms::ReadWrite).unwrap()).collect();
+    let cap_b = transfer(A, B, cap_a, false, None).expect("the MOVE does not ask");
+    assert_eq!(acquire(B, cap_b).err(), Some(MemObjError::Quota), "B owns its share of objects");
+    assert_eq!((memobj_owner(LAYOUT.idx(r)), refs(LAYOUT.idx(r))), (holder_key(A), Some(1)));
+    assert_eq!((azos_sched::shim_charged(A), azos_sched::shim_borrowed(B)), (1, 0));
+    assert_eq!(memobj_release_ref(B, share[0]), Ok(()));
+    assert!(acquire(B, cap_b).is_ok());
+    memobj_release_all(B);
 }
 
 /// **Canary** `memobj-share-no-narrow-canary`: an attenuated copy resolves as
@@ -459,4 +473,69 @@ fn protect_never_goes_past_what_the_map_was_allowed() {
     assert_eq!(memobj_protect_ref(A, r, false), Ok(()));
     assert_eq!(memobj_protect_ref(A, r, true), Ok(()));
     assert_eq!(PROTECTS.lock().unwrap().len(), 2);
+}
+
+/// Move `cap` of `from` to `to` as the reply `to` asked for does.
+fn answer(from: u32, to: u32, cap: Cap<Shm>) -> Result<Cap<Shm>, CapError> {
+    let x = cap_store::CapXfer { asked: true, ..cap_store::CapXfer::new(cap.raw(), false) };
+    let mut out = [crate::cap::CAP_NULL; 1];
+    cap_store::move_caps(from, to, &[x], false, &mut out)?;
+    Ok(Cap::<Shm>::from_raw(out[0]))
+}
+
+/// **A client that asks again and again and never maps what it gets does not drain the server.** Each region a reply moves is the
+/// client's at once, in its own account; when that is full the reply is refused to the server, which keeps the region, its
+/// capability and its mapping, and serves the others with it.
+/// Mutants `memobj-reply-not-taken`, `memobj-reply-refusal-keeps-loan`, `cap-reply-not-asked`.
+#[test]
+fn hoarding_client_pays_itself() {
+    let _g = setup();
+    let _h = Hooks::install();
+    azos_sched::shim_set_limit(A, 1);
+    azos_sched::shim_set_borrow_limit(B, 2 * payer::cost(1) + 1);
+    let paid = || (azos_sched::shim_charged(A), azos_sched::shim_borrowed(B));
+    let mut hoard = Vec::new();
+    for k in 1..=2 {
+        let (cap, r) = create(A);
+        hoard.push(answer(A, B, cap).expect("the client has room"));
+        assert_eq!((paid(), memobj_owner(LAYOUT.idx(r))), ((0, k * payer::cost(1)), holder_key(B)), "region {k}");
+    }
+    let (cap, r) = created_and_mapped_by_a(1);
+    assert_eq!(answer(A, B, cap).err(), Some(CapError::OverQuota));
+    assert_eq!((paid(), memobj_owner(LAYOUT.idx(r))), ((1, 2 * payer::cost(1)), holder_key(A)), "nothing moved");
+    assert!(UNMAPS.lock().unwrap().is_empty(), "the server reads it still");
+    answer(A, C, cap).expect("another client gets it, by the same handle");
+    assert_eq!((paid().0, azos_sched::shim_borrowed(C)), (0, payer::cost(1)));
+    assert!(acquire(B, hoard[0]).is_ok(), "a map adds nothing");
+    assert_eq!(paid(), (0, 2 * payer::cost(1)));
+    azos_sched::shim_set_borrow_limit(B, 0);
+    azos_sched::shim_set_limit(A, 0);
+    [B, C].map(memobj_release_all);
+    assert_eq!((paid(), azos_sched::shim_borrowed(C)), ((0, 0), 0));
+}
+
+/// A reply whose call is over comes back: the server has its region again, in its own account and not in that of the caller that
+/// is gone. With no room for it there, the region goes, as any capability that cannot come back.
+/// Mutant `cap-undo-forgets-asked`.
+#[test]
+fn undone_reply_leaves_no_loan() {
+    let _g = setup();
+    let _h = Hooks::install();
+    azos_sched::shim_set_current(A, 0x1000);
+    for (limit, lost) in [(0, 0), (1, 1)] {
+        let (cap, r) = create(A);
+        let x = cap_store::CapXfer { asked: true, ..cap_store::CapXfer::new(cap.raw(), false) };
+        let got = answer(A, B, cap).expect("moved");
+        azos_sched::shim_set_borrow_limit(A, limit);
+        let mut back = [crate::cap::CAP_NULL; 1];
+        assert_eq!(cap_store::undo_move_caps(A, B, &[x], &[got.raw()], &mut back), lost);
+        let kept = lost == 0;
+        let borrows = [A, B].map(azos_sched::shim_borrowed);
+        assert_eq!((borrows, refs(LAYOUT.idx(r))), ([if kept { payer::cost(1) } else { 0 }, 0], kept.then_some(1)), "limit {limit}");
+        azos_sched::shim_set_borrow_limit(A, 0);
+        if kept {
+            assert_eq!(release(A, Cap::from_raw(back[0])), Ok(()));
+        }
+    }
+    assert_eq!([A, B].map(azos_sched::shim_borrowed), [0, 0]);
 }

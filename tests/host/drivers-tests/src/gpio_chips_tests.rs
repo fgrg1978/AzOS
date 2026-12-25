@@ -5,7 +5,7 @@
 use super::chips::{self, Fault, GpioChip};
 use super::expander::{SoftExpander, PINS};
 use super::gpio::GpioDir;
-use super::instances::{DeviceId, Instances, Lease, RegisterError, UnregisterError};
+use super::instances::{Arena, DeviceId, Instances, Lease, RegisterError, UnregisterError};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -132,6 +132,23 @@ fn the_gpio_class_keeps_kconfig_gpio_controllers_controllers() {
 
 /// **Canary.** Let `write` drive an input line: the first write answers `Ok`.
 #[test]
+fn expander_lines_change_together() {
+    let x = SoftExpander::new();
+    for pin in [0, 4, 5, 6, 7] {
+        x.set_dir(pin, GpioDir::Output).unwrap();
+    }
+    x.write(0, 1).unwrap();
+    assert_eq!(x.write_lines(4, 4, 0b1010), Ok(()));
+    assert_eq!((x.read_lines(4, 4), x.read(5), x.read(4)), (Ok(0b1010), Ok(1), Ok(0)));
+    assert_eq!(x.read(0), Ok(1), "a line outside the range moved");
+    assert_eq!(x.write_lines(4, 5, 0), Err(Fault), "line 8 is an input");
+    assert_eq!(x.read_lines(4, 4), Ok(0b1010), "a refused write drives nothing");
+    for (first, n) in [(12, 5), (0, 0), (16, 1), (u32::MAX, 2)] {
+        assert_eq!(x.read_lines(first, n), Err(Fault), "{first}+{n}");
+    }
+}
+
+#[test]
 fn the_soft_expander_drives_only_its_outputs() {
     let x = SoftExpander::new();
     assert_eq!(x.pins(), PINS);
@@ -144,4 +161,77 @@ fn the_soft_expander_drives_only_its_outputs() {
     assert_eq!(x.read(3), Ok(0));
     assert_eq!(x.set_dir(PINS, GpioDir::Output), Err(Fault));
     assert_eq!(x.read(PINS), Err(Fault));
+}
+
+// One table and one arena a test: both live for the boot.
+
+fn plain(x: &'static SoftExpander) -> &'static dyn GpioChip {
+    x
+}
+
+fn up(_: &'static SoftExpander) -> Result<(), RegisterError> {
+    Ok(())
+}
+
+/// Two devices of one driver have two numbers and two states.
+/// **Canary.** Make `Arena::claim` answer place 0 always: the second device's pin reads the first's level.
+#[test]
+fn two_devices_keep_two_states() {
+    static T: Table = Instances::with_board(&BOARD);
+    static ARENA: Arena<SoftExpander, 2> = Arena::new([const { SoftExpander::new() }; 2]);
+    assert_eq!(T.register_in(dev(7), &ARENA, plain, up), Ok(1));
+    assert_eq!(T.register_in(dev(8), &ARENA, plain, up), Ok(2));
+    for (n, level) in [(1, 1), (2, 0)] {
+        let c = T.get(n).unwrap();
+        c.set_dir(3, GpioDir::Output).unwrap();
+        c.write(3, level).unwrap();
+    }
+    assert_eq!((T.get(1).unwrap().read(3), T.get(2).unwrap().read(3)), (Ok(1), Ok(0)));
+    assert_eq!(T.register_in(dev(7), &ARENA, plain, up), Err(RegisterError::Registered));
+}
+
+/// The device that comes back finds its number and a reset state.
+/// **Canary.** Drop the `reset` of `Arena::claim`: the pin is still an output.
+#[test]
+fn a_rebound_device_starts_reset() {
+    static T: Table = Instances::with_board(&BOARD);
+    static ARENA: Arena<SoftExpander, 1> = Arena::new([SoftExpander::new()]);
+    assert_eq!(T.register_in(dev(7), &ARENA, plain, up), Ok(1));
+    T.get(1).unwrap().set_dir(3, GpioDir::Output).unwrap();
+    let mut downs = 0;
+    assert_eq!(T.unregister_in(dev(7), &ARENA, &mut || false, |_| downs += 1), Ok(1));
+    assert_eq!(T.unregister_in(dev(7), &ARENA, &mut || false, |_| downs += 1), Err(UnregisterError::NotRegistered));
+    assert_eq!(downs, 1);
+    assert_eq!(T.register_in(dev(7), &ARENA, plain, up), Ok(1));
+    assert_eq!(T.get(1).unwrap().write(3, 1), Err(Fault), "an input after the reset");
+}
+
+/// A probe that fails, or finds the arena full, leaves no number and no place behind, and no op ever reached the device.
+#[test]
+fn a_failed_probe_keeps_nothing() {
+    static T: Table = Instances::with_board(&BOARD);
+    static ARENA: Arena<SoftExpander, 1> = Arena::new([SoftExpander::new()]);
+    let failed = T.register_in(dev(7), &ARENA, plain, |_| {
+        assert!(T.get(1).is_none(), "an op reached a device that is not up");
+        Err(RegisterError::Full)
+    });
+    assert_eq!(failed, Err(RegisterError::Full));
+    assert_eq!(T.register_in(dev(8), &ARENA, plain, up), Ok(1), "the number and the place are free again");
+    assert_eq!(T.register_in(dev(9), &ARENA, plain, up), Err(RegisterError::Full));
+    assert_eq!(T.register(dev(9), &A), Ok(2), "a full arena took no number");
+}
+
+/// **Canary.** `arena-free-before-drain-canary`: another device gets the place while an op is still inside it.
+#[test]
+fn a_place_waits_for_the_drain() {
+    static T: Table = Instances::with_board(&BOARD);
+    static ARENA: Arena<SoftExpander, 1> = Arena::new([SoftExpander::new()]);
+    assert_eq!(T.register_in(dev(7), &ARENA, plain, up), Ok(1));
+    let lease = T.get(1).unwrap();
+    let r = T.unregister_in(dev(7), &ARENA, &mut || false, |_| panic!("an op is inside"));
+    assert_eq!(r, Err(UnregisterError::InFlight { instance: 1 }));
+    assert_eq!(T.register_in(dev(8), &ARENA, plain, up), Err(RegisterError::Full));
+    drop(lease);
+    assert_eq!(T.unregister_in(dev(7), &ARENA, &mut || false, |_| ()), Ok(1));
+    assert_eq!(T.register_in(dev(8), &ARENA, plain, up), Ok(2));
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Four IOMMUs, one translation stage per device ([`DomainMode`]): block, pass-through, or a page table. No ATS, PASID, nested translation, or interrupt remapping. MSI is untouched and fault queues are polled.
+//! Five IOMMUs, one translation stage per device ([`DomainMode`]): block, pass-through, or a page table. No ATS, PASID, nested translation, or interrupt remapping. MSI is untouched and fault queues are polled.
 //! Encoders are checked against hand-computed vectors, not these constants. Hardware acceptance is out of scope.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -8,10 +8,14 @@
 pub mod amdvi;
 pub mod cover;
 pub mod domain;
+pub mod fleet;
 pub mod group;
+pub mod idmap;
+pub mod iova;
 pub mod pgtable;
 pub mod riscv;
 pub mod smmuv3;
+pub mod virtio;
 pub mod vtd;
 pub mod vtd_ir;
 
@@ -75,6 +79,12 @@ pub enum Placement {
     Block,
 }
 
+/// PCI class `class` (`base << 16 | sub << 8 | interface`) is a display: the one kind of function that goes on without a driver
+/// over the memory the firmware keeps for it.
+pub const fn is_display(class: u32) -> bool {
+    class >> 16 == 0x03
+}
+
 /// `driver` is `None` with no kernel driver, else whether it declared (`hwbus.ids`) that it maps all its DMA.
 pub const fn place(bypass: bool, own: bool, driver: Option<bool>) -> Placement {
     if bypass || own {
@@ -121,8 +131,11 @@ pub enum Why {
     NotBound = 8,
     /// The unit refused the attach: the function stays as the unit had it.
     AttachRefused = 9,
-    /// The scopes of the ACPI tables put it past the driven unit.
+    /// The firmware puts it past every unit the kernel drives (`iommu-map`, or the scopes of the ACPI tables), or gives it a device id another
+    /// function has too.
     Uncovered = 10,
+    /// What the firmware keeps for it is more than a domain holds.
+    KeptMemory = 11,
 }
 
 impl Why {
@@ -142,7 +155,8 @@ impl Why {
             Why::NotEnabled => "its driver does not translate",
             Why::NotBound => "its driver did not bind",
             Why::AttachRefused => "the unit refused it",
-            Why::Uncovered => "not behind the driven IOMMU",
+            Why::KeptMemory => "the memory the firmware keeps for it does not fit a domain",
+            Why::Uncovered => "not behind an IOMMU the kernel drives, or with no device id of its own there",
         }
     }
 }
@@ -238,6 +252,9 @@ pub enum Attached {
     Block,
     Bypass,
     Translate,
+    /// It translates to the memory the firmware keeps for it and nothing else, for as long as no driver takes it
+    /// ([`is_display`]).
+    Kept,
 }
 
 impl From<DomainMode> for Attached {
@@ -284,7 +301,12 @@ impl<const N: usize> AttachLog<N> {
 
     /// `rid` is confined: blocked, or translated. Pass-through, a refused attach, and an unnoted function are not.
     pub fn confines(&self, rid: u32) -> bool {
-        cfg!(feature = "attach-assumed-canary") || matches!(self.get(rid), Some(Attached::Block | Attached::Translate))
+        cfg!(feature = "attach-assumed-canary") || matches!(self.get(rid), Some(Attached::Block | Attached::Translate | Attached::Kept))
+    }
+
+    /// The function goes on with what the firmware left it doing (a lit screen), so its bus mastering is not cleared.
+    pub fn left_running(&self, rid: u32) -> bool {
+        self.get(rid) == Some(Attached::Kept)
     }
 }
 
@@ -350,6 +372,7 @@ pub enum Flavour {
     Smmuv3,
     Vtd,
     AmdVi,
+    Virtio,
 }
 
 impl Flavour {
@@ -359,6 +382,7 @@ impl Flavour {
             Flavour::Smmuv3 => "smmuv3",
             Flavour::Vtd => "vt-d",
             Flavour::AmdVi => "amd-vi",
+            Flavour::Virtio => "virtio-iommu",
         }
     }
 }
@@ -382,6 +406,8 @@ pub trait TableMem: Sync {
     fn alloc_page(&self) -> Option<u64>;
     /// `bytes` of zeroed, physically contiguous memory, address a multiple of `align` (a power of two).
     fn alloc_aligned(&self, bytes: usize, align: usize) -> Option<u64>;
+    /// Take back a page of [`TableMem::alloc_page`] that no unit reads any more.
+    fn free_page(&self, pa: u64);
     /// Volatile load of word `idx` at `pa` (a unit may write it). `pa` is from this `TableMem`; `idx` stays in the caller's structure.
     fn read64(&self, pa: u64, idx: usize) -> u64;
     /// Volatile store of word `idx` at `pa` (a unit may read it at any time). `pa` and `idx` as [`TableMem::read64`].
@@ -479,6 +505,15 @@ pub struct IntrMsi {
     pub data: u32,
 }
 
+/// What an entry's destination must be able to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ApicIds {
+    /// The local APICs are in x2APIC mode.
+    pub x2apic: bool,
+    /// A CPU has an APIC id that does not fit 8 bits.
+    pub above_255: bool,
+}
+
 const NO_REMAP: IommuError = IommuError::Unsupported("no interrupt remapping");
 
 pub trait IommuUnit: Send {
@@ -490,8 +525,17 @@ pub trait IommuUnit: Send {
     fn flush(&mut self, dev: u32) -> Result<(), IommuError>;
     /// Hand every pending fault record to `sink`. Returns how many.
     fn poll_faults(&mut self, sink: &mut dyn FnMut(DmaFault)) -> usize;
-    /// Interrupt remapping on, interrupts in the old format still passing. `x2apic`: 32-bit APIC ids.
-    fn intr_remap_enable(&mut self, _x2apic: bool) -> Result<(), IommuError> {
+    /// The unit walks no table: it is told of every page with [`IommuUnit::page`], and again of all of them after an attach.
+    fn holds_mappings(&self) -> bool {
+        false
+    }
+    /// Page `iova` of the domain `dev` is in now goes to `to`, or nowhere; `was`: it went somewhere before. Done, and any refusal said, by the
+    /// next flush.
+    fn page(&mut self, _dev: u32, _iova: u64, _was: bool, _to: Option<(u64, pgtable::Perm)>) -> Result<(), IommuError> {
+        Ok(())
+    }
+    /// Interrupt remapping on, interrupts in the old format still passing.
+    fn intr_remap_enable(&mut self, _ids: ApicIds) -> Result<(), IommuError> {
         Err(NO_REMAP)
     }
     /// Refuse interrupts in the old format: every source must be remapped, which is what confines it.
@@ -506,6 +550,19 @@ pub trait IommuUnit: Send {
     fn intr_unroute(&mut self, _rid: u32, _msi: IntrMsi) -> Result<(), IommuError> {
         Err(NO_REMAP)
     }
+    /// From its next attach that translates, what `rid` writes in a window at bus address `at` raises what [`IommuUnit::msi_route`] put
+    /// there and nothing else. The window's length, `None` from a unit that makes none. RISC-V, whose interrupt files take any identity from whoever reaches them.
+    fn msi_window(&mut self, _rid: u32, _at: u64) -> Result<Option<u64>, IommuError> {
+        Ok(None)
+    }
+    /// The message of `rid` that raises identity `id` in the interrupt file at `file`. Asked again, the same message, for the new file.
+    fn msi_route(&mut self, _rid: u32, _id: u32, _file: u64) -> Result<IntrMsi, IommuError> {
+        Err(NO_REMAP)
+    }
+    /// No device raises `id` through this unit any more. `Err`: one still may.
+    fn msi_unroute(&mut self, _id: u32) -> Result<(), IommuError> {
+        Ok(())
+    }
 }
 
 /// A unit shared by domains, behind the kernel's lock.
@@ -513,7 +570,13 @@ pub trait UnitHandle: Sync {
     fn attach(&self, dev: u32, mode: DomainMode) -> Result<(), IommuError>;
     fn flush(&self, dev: u32) -> Result<(), IommuError>;
     fn poll_faults(&self, sink: &mut dyn FnMut(DmaFault)) -> usize;
-    fn intr_remap_enable(&self, _x2apic: bool) -> Result<(), IommuError> {
+    fn holds_mappings(&self) -> bool {
+        false
+    }
+    fn page(&self, _dev: u32, _iova: u64, _was: bool, _to: Option<(u64, pgtable::Perm)>) -> Result<(), IommuError> {
+        Ok(())
+    }
+    fn intr_remap_enable(&self, _ids: ApicIds) -> Result<(), IommuError> {
         Err(NO_REMAP)
     }
     fn intr_remap_seal(&self) -> Result<(), IommuError> {
@@ -524,5 +587,14 @@ pub trait UnitHandle: Sync {
     }
     fn intr_unroute(&self, _rid: u32, _msi: IntrMsi) -> Result<(), IommuError> {
         Err(NO_REMAP)
+    }
+    fn msi_window(&self, _rid: u32, _at: u64) -> Result<Option<u64>, IommuError> {
+        Ok(None)
+    }
+    fn msi_route(&self, _rid: u32, _id: u32, _file: u64) -> Result<IntrMsi, IommuError> {
+        Err(NO_REMAP)
+    }
+    fn msi_unroute(&self, _id: u32) -> Result<(), IommuError> {
+        Ok(())
     }
 }

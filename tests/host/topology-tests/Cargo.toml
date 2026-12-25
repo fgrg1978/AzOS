@@ -59,14 +59,15 @@ irq-inline-runs-rt-canary = ["azos_topology/irq-inline-runs-rt-canary"]
 irq-inline-unrecorded-canary = ["azos_topology/irq-inline-unrecorded-canary"]
 irq-book-skipped-canary = ["azos_topology/irq-book-skipped-canary"]
 irq-thread-shared-canary = ["azos_topology/irq-thread-shared-canary"]
-# Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
+# Declared for the pulled file_cap.rs (`covers`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 minted-pkg-write-canary = []
 scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 mint-share-ignored-canary = []
-stale-mask-canary = []
+folder-stays-at-name-canary = []
+folder-change-unwaited-canary = []
 subtree-root-warrant-canary = []
 # The pulled mmio_cap.rs's canary: a writable window on a bus master is granted
 # whatever the policy (`a_writable_window_on_a_bus_master_needs_the_policy` goes red).
@@ -78,6 +79,8 @@ device-view-canary = ["azos_topology/device-view-canary"]
 boot-count-wipe-canary = ["azos_topology/boot-count-wipe-canary"]
 boot-count-torn-canary = ["azos_topology/boot-count-torn-canary"]
 floor-write-blind-canary = ["azos_topology/floor-write-blind-canary"]
+records-bank-inplace-canary = ["azos_topology/records-bank-inplace-canary"]
+account-erase-one-bank-canary = ["azos_topology/account-erase-one-bank-canary"]
 # Named by `cap_seed.rs` (included): the call grant on `endpoint.packages` is minted without the row's `ota` badge.
 packages-call-unbadged-canary = []
 # Host canary: the decision server's seal mark is granted klog.ring, not klog.sec.
@@ -86,6 +89,7 @@ decisd-whole-record-region-canary = ["azos_topology/decisd-whole-record-region-c
 record-objects-any-row-canary = ["azos_topology/record-objects-any-row-canary"]
 # Host canary: any row may hold input.events or input.focus.
 input-regions-any-row-canary = ["azos_topology/input-regions-any-row-canary"]
+install-target-any-row-canary = ["azos_topology/install-target-any-row-canary"]
 # Host canary: an agent row needs no egress limit.
 agent-envelope-canary = ["azos_topology/agent-envelope-canary"]
 # The decision-records-readers rule finds nothing (`only_readers_call_the_decisions`).
@@ -105,8 +109,14 @@ usb-default-rows-canary = ["azos_topology/usb-default-rows-canary"]
 compmgr-budget-canary = ["azos_topology/compmgr-budget-canary"]
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.
 irq-selector-shared-canary = []
+# Host canary (tests/host/topology-tests): `eth<N>` names a NIC queue whatever Kconfig says.
+nicq-eth-always-canary = []
 # Host canary (tests/host/topology-tests): an I/O port grant over a bus master's BAR skips the master policy.
 ioport-master-canary = []
+# Host canary (tests/host/topology-tests): ports a firmware table names are granted without the check every other range gets.
+ioport-firmware-unchecked-canary = []
+# A port grant does not ask again, under the lock of its table, about a bus master that came since its first look.
+grant-behind-arrival-canary = []
 # Host canary (tests/host/topology-tests): the refusal at the open of ports writes no record.
 ioport-open-silent-canary = []
 # Host canary (tests/host/topology-tests): a refused line grant writes no decision record.
@@ -196,8 +206,11 @@ relibc-hello-test = ["azos_topology/relibc-hello-test"]
 cap-refusal-canary = ["azos_topology/cap-refusal-canary"]
 # The QEMU machines' hardware bus rows (mirrors `qemu`).
 qemu-devices = ["azos_topology/qemu-devices"]
-# The partition-scoped block gate row's grant (`disk.part.1` RW on autorun).
+# The partition-scoped block gate row's grants on autorun.
 disk-part-row = ["azos_topology/disk-part-row"]
+disk-data-row = ["azos_topology/disk-data-row"]
+# The right to ask for a blank disk, and the build that knows it.
+disk-install-row = ["azos_topology/disk-install-row", "topology_seed_test_drivers/install-target"]
 ipc-endpoint-canary = ["azos_topology/ipc-endpoint-canary"]
 # The vsbench SQPOLL lane's row (`autorun` may start an SQ poller).
 sqpoll-bench = ["azos_topology/sqpoll-bench"]
@@ -247,6 +260,7 @@ device-allow-ignored-canary = ["azos_topology/device-allow-ignored-canary"]
 device-allow-no-reason-canary = ["azos_topology/device-allow-no-reason-canary"]
 early-floor-ignored-canary = ["azos_topology/early-floor-ignored-canary"]
 early-floor-always-canary = ["azos_topology/early-floor-always-canary"]
+topo-ops-names-dropped-canary = ["azos_topology/topo-ops-names-dropped-canary"]
 # The family tools without capabilities, and the drivetrain moved to
 # FLIGHT.ELF (gate rows).
 family-cap-canary = ["azos_topology/family-cap-canary"]
@@ -300,6 +314,7 @@ topo-opt-nonscalar-canary = ["azos_topology/topo-opt-nonscalar-canary"]
 topo-reserved-canary = ["azos_topology/topo-reserved-canary"]
 topo-image-dotdot-canary = ["azos_topology/topo-image-dotdot-canary"]
 issuer-accept-canary = ["azos_topology/issuer-accept-canary"]
+test-signer-anyone-canary = ["azos_topology/test-signer-anyone-canary"]
 deferred-any-filler-canary = ["azos_topology/deferred-any-filler-canary"]
 deferred-static-canary = ["azos_topology/deferred-static-canary"]
 topo-floor-unreadable-canary = ["azos_topology/topo-floor-unreadable-canary"]
@@ -338,6 +353,10 @@ fork-reserve-live-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
 endpoint-device-gen-after-grant-canary = []
+endpoint-block-gen-unchecked-canary = []
+registry-handles-outlive-disk-canary = ["topology_seed_test_drivers/registry-handles-outlive-disk-canary"]
+registry-twin-first-canary = ["topology_seed_test_drivers/registry-twin-first-canary"]
+swap-any-type-canary = ["topology_seed_test_drivers/swap-any-type-canary"]
 create-rollback-epochless-canary = []
 # Gate canary (ipc-tests): a capability for a named endpoint is granted without checking, under the table lock, that the endpoint is still the one found.
 named-grant-unguarded-canary = []
@@ -347,6 +366,7 @@ serves-rollback-epochless-canary = []
 inspect-admin-check-apart-canary = []
 # Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
 seed-room-ignored-canary = []
+seed-class-mask-dropped-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 caveat-read-no-recheck-canary = []
 caveat-block-reused-canary = []
@@ -379,7 +399,7 @@ azos_devif = { path = "../../../crates/core/devif" }
 # `cap_seed.rs` decodes a block badge with `azos_drv_api::block`.
 azos_drv_api = { path = "../../../crates/drivers/api" }
 azos_crypto = { path = "../../../crates/core/crypto" }
-azos_topology = { path = "../../../crates/core/topology", features = ["builtin-images"] }
+azos_topology = { path = "../../../crates/core/topology", features = ["sim-sensors", "builtin-images"] }
 # The component manager's failure-contract table, checked against the
 # topology's served endpoints (`compmgr_contracts` in src/lib.rs).
 azos_idl = { path = "../../../crates/core/idl" }
@@ -398,6 +418,8 @@ azos_hwbus = { path = "../../../crates/drivers/hwbus" }
 # `azos_drv_*` (shimmed below — the real one is RV64-only).
 wcet-macro = { path = "../../../crates/core/wcet-macro" }
 azos_limits = { path = "../../../crates/core/limits" }
+# What the component manager's tree sizes a row's arguments by.
+azos_personality = { path = "../../../crates/core/personality" }
 # `ioport_cap.rs` (pulled by #[path]): the ISA's port space.
 azos_arch_api = { path = "../../../arch/api" }
 azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }

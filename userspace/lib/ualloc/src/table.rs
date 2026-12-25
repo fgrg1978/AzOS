@@ -74,7 +74,7 @@ impl<const N: usize> Table<N> {
     #[cfg(not(feature = "table-fixed-canary"))]
     pub fn reserve<S: Sys>(&mut self, sys: &mut S) -> bool {
         let cap = self.capacity();
-        self.used < cap || self.resize(sys, cap.saturating_mul(2).max(S::PAGE / size_of::<Map>()))
+        self.used < cap || self.resize(sys, cap.saturating_mul(2).max(sys.page() / size_of::<Map>()))
     }
 
     #[cfg(feature = "table-fixed-canary")]
@@ -84,8 +84,8 @@ impl<const N: usize> Table<N> {
 
     /// Move the table to a mapping of at least `want` entries; the old mapping goes back.
     fn resize<S: Sys>(&mut self, sys: &mut S, want: usize) -> bool {
-        let Some(bytes) = want.checked_mul(size_of::<Map>()).and_then(|b| b.checked_add(S::PAGE - 1)) else { return false };
-        let bytes = bytes & !(S::PAGE - 1);
+        let page = sys.page();
+        let Some(bytes) = want.checked_mul(size_of::<Map>()).and_then(|b| b.checked_next_multiple_of(page)) else { return false };
         let Some(base) = sys.map(bytes) else { return false };
         self.mappings += 1;
         let n = self.used;
@@ -132,7 +132,7 @@ impl<const N: usize> Table<N> {
             self.ext = 0;
             self.ext_len = 0;
             sys.unmap(old, old_len);
-        } else if (n * 2 * size_of::<Map>()).div_ceil(S::PAGE) * S::PAGE < self.ext_len {
+        } else if (n * 2 * size_of::<Map>()).next_multiple_of(sys.page()) < self.ext_len {
             let _ = self.resize(sys, n * 2);
         }
     }

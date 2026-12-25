@@ -71,12 +71,17 @@ fn made(owner: u32, kind: SocketKind) -> i32 {
     fd
 }
 
-/// HOLDER's handle to socket `fd`.
-fn hold(fd: i32) -> u64 {
-    azos_caps::cap_store::grant::<azos_caps::cap::targets::Socket>(HOLDER, CapPerms::RW, fd as u32)
+/// `tid`'s handle to socket `fd`.
+fn hold_as(tid: u32, perms: CapPerms, fd: i32) -> u64 {
+    azos_caps::cap_store::grant::<azos_caps::cap::targets::Socket>(tid, perms, fd as u32)
         .expect("grant")
         .raw()
-        .user_word(HOLDER)
+        .user_word(tid)
+}
+
+/// HOLDER's handle to socket `fd`.
+fn hold(fd: i32) -> u64 {
+    hold_as(HOLDER, CapPerms::RW, fd)
 }
 
 /// **Canary** `socket-closed-unnamed-canary`: each op gives its own refusal.
@@ -143,6 +148,41 @@ fn both_envelopes_hold() {
     assert_eq!(*ASKED.lock().unwrap(), [OWNER, HOLDER]);
 }
 
+/// HOLDER is a second thread of OWNER's process: what it sends on the process's socket is held to its own envelope too.
+/// **Canary** `egress-thread-unasked-canary`: only the process is asked.
+#[test]
+fn calling_thread_is_asked() {
+    let _g = serial();
+    let _s = scene();
+    socket::set_egress_gate(gate);
+    azos_sched::set_current_proc_tid(OWNER);
+    let fd = made(OWNER, SocketKind::UDP4) as u64;
+    *REFUSED.lock().unwrap() = HOLDER;
+    assert_eq!(super::sys_connect_syscall(fd, ADDR, ADDR_LEN, u64::MAX), Status::Denied.to_syscall_ret(), "the thread's envelope was passed by");
+    *REFUSED.lock().unwrap() = 0;
+    ASKED.lock().unwrap().clear();
+    assert_eq!(super::sys_connect_syscall(fd, ADDR, ADDR_LEN, u64::MAX), 0);
+    assert_eq!(*ASKED.lock().unwrap(), [OWNER, HOLDER]);
+}
+
+/// A join is refused with `Denied`, before any report, by the caller's envelope or the owner's.
+/// **Canary** `mcast-ungated-canary`: nothing is asked, and the join reaches the wire.
+#[test]
+fn join_asks_both_envelopes() {
+    const GROUP: u64 = 0xEF01_0203;
+    let _g = serial();
+    let _s = scene();
+    socket::set_egress_gate(gate);
+    let fd = made(OWNER, SocketKind::UDP4);
+    let h = hold(fd);
+    for (refused, who) in [(HOLDER, "the caller"), (OWNER, "the owner")] {
+        *REFUSED.lock().unwrap() = refused;
+        ASKED.lock().unwrap().clear();
+        assert_eq!(super::sys_mcast_join_typed(h, GROUP), Status::Denied.to_syscall_ret(), "{who}'s envelope was passed by");
+        assert!(ASKED.lock().unwrap().contains(&refused), "{who} was not asked");
+    }
+}
+
 /// A ring 3 caller with no task id is nobody: it owns nothing and uses nothing.
 #[test]
 fn nameless_task_uses_nothing() {
@@ -154,4 +194,175 @@ fn nameless_task_uses_nothing() {
     azos_sched::set_current_task_tid(0);
     assert!(super::socket_use(fd).is_none());
     assert_eq!(super::sys_connect_syscall(fd, ADDR, ADDR_LEN, u64::MAX), -1);
+}
+
+struct LabelScene;
+
+impl Drop for LabelScene {
+    fn drop(&mut self) {
+        azos_ipc::endpoint::label::__reset_for_tests();
+        azos_sched::shim_unbind_domains();
+    }
+}
+
+const READER: u32 = 43;
+
+/// [`scene`] with READER as the caller, in ring 3 and in a Domain, so it has a scope.
+fn label_scene() -> (Scene, LabelScene) {
+    let s = scene();
+    azos_sched::shim_bind_domain(READER, 7);
+    ipc_task_pool::shim_bind(READER, 53);
+    azos_caps::cap_store::reset(READER);
+    azos_sched::set_current_task_tid(READER);
+    azos_sched::set_current_proc_tid(0);
+    (s, LabelScene)
+}
+
+/// A socket READER bound to `port` of this node, and another task's socket that sends to it.
+fn bound_pair(port: u16) -> (i32, i32) {
+    let fd = made(READER, SocketKind::UDP4);
+    assert_eq!(azos_net::socket_bind(fd, &SockAddr::v4(ME, port)), 0);
+    (fd, made(OWNER, SocketKind::UDP4))
+}
+
+/// A socket read adds its label to the reader's scope. A reader whose row keeps its requests apart starts again from a
+/// datagram read off a socket with no peer, but never inside an IPC request, and a connected socket's datagram is an
+/// answer to the reader's own question, so it adds.
+#[test]
+fn socket_read_scopes_reader() {
+    use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE};
+    use azos_ipc::endpoint::label;
+    let _g = serial();
+    let _s = label_scene();
+    let (fd, sender) = bound_pair(7840);
+    let read = || {
+        assert_eq!(socket::socket_sendto(sender, b"data", &SockAddr::v4(ME, 7840)), 4, "a datagram to its own address");
+        assert_eq!(super::sys_recv_syscall(fd as u64, DATA, 4, 0), 4);
+        label::effective(READER)
+    };
+    label::enter(READER, LABEL_AGENT);
+    assert_eq!(read(), LABEL_AGENT, "a clean datagram lowered the scope of the IPC request being served");
+    label::set_apart(READER, true);
+    assert_eq!(read(), LABEL_AGENT, "a reader that keeps requests apart lowered an IPC request's scope");
+    label::leave(READER);
+    label::absorb(READER, LABEL_AGENT);
+    assert_eq!(read(), 0, "a reader that keeps requests apart carried one into the next");
+
+    label::absorb(READER, LABEL_AGENT);
+    super::socket_read_label(READER, fd, Status::Again.to_syscall_ret() as i32, 0);
+    assert_eq!(label::effective(READER), LABEL_AGENT, "an empty queue was taken for a request");
+    let asked = made(READER, SocketKind::UDP4);
+    assert_eq!(azos_net::socket_bind(asked, &SockAddr::v4(ME, 7841)), 0);
+    assert_eq!(socket::socket_connect(asked, &SockAddr::v4(ME, 7841), 0), 0);
+    super::socket_read_label(READER, asked, 4, 0);
+    assert_eq!(label::effective(READER), LABEL_AGENT, "an answer on a connected socket was taken for a request");
+    let stream = made(READER, SocketKind::TCP4);
+    super::socket_read_label(READER, stream, 3, LABEL_REMOTE);
+    assert_eq!(label::effective(READER), LABEL_AGENT | LABEL_REMOTE, "bytes of a stream replaced the scope");
+
+    label::__reset_for_tests();
+    super::socket_read_label(READER, fd, 4, LABEL_REMOTE);
+    label::enter(READER, 0);
+    label::leave(READER);
+    assert_eq!(label::effective(READER), LABEL_REMOTE, "an IPC request washed what the reader took off a socket");
+}
+
+/// This node's TCP up at [`ME`]: a connect to it completes before the call returns. Made before [`scene`], so the
+/// sockets are closed while it stands.
+struct OwnTcp;
+
+impl OwnTcp {
+    fn up() -> OwnTcp {
+        azos_net::shim_tcp_init([2, 0, 0, 0, 0, 1], ME);
+        OwnTcp
+    }
+}
+
+impl Drop for OwnTcp {
+    fn drop(&mut self) {
+        azos_net::shim_tcp_init([0; 6], [0; 4]);
+    }
+}
+
+/// A connection or a datagram a call takes is a request of its own for a reader that keeps them apart. One a ring entry
+/// takes is not: a pass may take several before the reader looks at the first.
+#[test]
+fn ring_entry_never_a_request() {
+    use crate::ioring_ops::KERNEL_IORING_OPS;
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use azos_ipc::endpoint::label;
+    let _g = serial();
+    let _tcp = OwnTcp::up();
+    let _s = label_scene();
+    azos_sched::scheduler::shim_set_task_filter(READER, Some(azos_sched::filter::SyscallFilter::disabled()));
+    let hold = |fd: i32| hold_as(READER, CapPerms::READ, fd);
+    label::set_apart(READER, true);
+    label::absorb(READER, LABEL_AGENT);
+
+    let (fd, sender) = bound_pair(7842);
+    assert_eq!(socket::socket_sendto(sender, b"data", &SockAddr::v4(ME, 7842)), 4);
+    let mut got = [0u8; 4];
+    assert_eq!((KERNEL_IORING_OPS.net_recv)(READER, hold(fd), got.as_mut_slice().into()), Ok(4));
+    assert_eq!(label::effective(READER), LABEL_AGENT, "a ring entry's datagram was taken for a request");
+
+    let listener = made(READER, SocketKind::TCP4);
+    assert_eq!(azos_net::socket_bind(listener, &SockAddr::v4(ME, 7843)), 0);
+    assert_eq!(azos_net::socket_listen_bound(listener), 0);
+    let listener = hold(listener);
+    let dial = || {
+        let to = socket::WireAddr::V4(SockAddr::v4(ME, 7843));
+        assert!(socket::socket_connect_start(made(OWNER, SocketKind::TCP4), &to) >= 0, "a connect to its own address");
+    };
+    dial();
+    assert!(matches!((KERNEL_IORING_OPS.net_accept)(READER, listener), Some(Ok(_))), "nobody had dialled");
+    assert_eq!(label::effective(READER), LABEL_AGENT, "a ring entry's connection was taken for a request");
+    dial();
+    assert!(super::sys_accept_typed(listener) >= 0, "nobody had dialled");
+    assert_eq!(label::effective(READER), 0, "the connection before it was carried into this one");
+}
+
+/// Two programs and a datagram inside the node, each program through its own capability: who reads what WRITER sent has
+/// read what WRITER had read, sent by a call or by a ring entry. A clean sender marks nobody.
+#[test]
+fn localhost_carries_thread_label() {
+    use crate::ioring_ops::KERNEL_IORING_OPS;
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use azos_ipc::endpoint::label;
+    const WRITER: u32 = 44;
+    let _g = serial();
+    let _s = label_scene();
+    azos_sched::shim_bind_domain(WRITER, 8);
+    ipc_task_pool::shim_bind(WRITER, 54);
+    azos_caps::cap_store::reset(WRITER);
+    azos_sched::scheduler::shim_set_task_filter(WRITER, Some(azos_sched::filter::SyscallFilter::disabled()));
+    let server = made(READER, SocketKind::UDP4);
+    assert_eq!(azos_net::socket_bind(server, &SockAddr::v4(ME, 7844)), 0);
+    let server = hold_as(READER, CapPerms::READ, server);
+    let client = made(WRITER, SocketKind::UDP4);
+    let client = hold_as(WRITER, CapPerms::WRITE, client);
+    let to = azos_abi::net::SockAddr::v4(ME, 7844).to_bytes();
+    azos_sched::UserSlice::<u8>::new(ADDR, to.len()).write_from(&to).expect("write");
+    let read = || {
+        azos_sched::set_current_task_tid(READER);
+        assert_eq!(super::sys_recv_typed(server, DATA, 4), 4);
+        label::effective(READER)
+    };
+    let send = || {
+        azos_sched::set_current_task_tid(WRITER);
+        assert_eq!(super::sys_sendto_typed(client, DATA, 4, ADDR), 4);
+    };
+    send();
+    assert_eq!(read(), 0, "a clean datagram marked its reader");
+    label::enter(WRITER, LABEL_AGENT);
+    send();
+    assert_eq!(read(), LABEL_AGENT, "a trip through this node washed the label");
+
+    label::__reset_for_tests();
+    label::enter(WRITER, LABEL_AGENT);
+    azos_sched::set_current_task_tid(WRITER);
+    assert_eq!(super::sys_connect_typed(client, ADDR, ADDR_LEN, u64::MAX), 0);
+    azos_sched::set_current_task_tid(READER);
+    let mut data = *b"ring";
+    assert_eq!((KERNEL_IORING_OPS.net_send)(WRITER, client, data.as_mut_slice().into()), Ok(4));
+    assert_eq!(read(), LABEL_AGENT, "a ring entry sent its owner's data without the label");
 }

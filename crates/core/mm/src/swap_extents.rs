@@ -19,8 +19,10 @@ pub struct Bounds {
 pub trait Extents {
     /// The volume row of the topology the object belongs to.
     fn volume(&self) -> u8;
+    /// The number of the disk the extents are sectors of. [`load`] refuses an area that writes another.
+    fn disk(&self) -> u32;
     fn bounds(&self) -> Bounds;
-    /// The extents in order, as device sectors. More than `out.len()` runs is `Err`.
+    /// The extents in order, as sectors of that disk. More than `out.len()` runs is `Err`.
     fn runs(&self, out: &mut [Run]) -> Result<usize, ()>;
 }
 
@@ -48,18 +50,25 @@ pub enum AttachError {
     OutOfBounds,
     /// Two runs share a sector.
     Overlap,
+    /// The area's block layer drives another disk than the one the extents lie on.
+    OtherDisk,
     /// An area is attached already.
     Busy,
+    /// No memory for the buffer a restore reads into when the pool and the area are full.
+    NoMemory,
     /// The entropy pool gave no key.
     NoKey,
     /// Swap is not built in.
     Off,
 }
 
-/// What the block layer does for a run of the area. The sector is the device's.
+/// What the block layer does for a run of the area. The sector is of the disk [`RunIo::disk`] names.
 pub trait RunIo {
     /// The area changes length (a swap file); an area of fixed extents does not.
     const RESIZABLE: bool = false;
+
+    /// The number of the disk it reads and writes. `None`: no disk yet.
+    fn disk(&self) -> Option<u32>;
 
     fn write(&self, lba: u64, sectors: u32, buf: &[u8]) -> Result<(), ()>;
     fn read(&self, lba: u64, sectors: u32, buf: &mut [u8]) -> Result<(), ()>;
@@ -166,6 +175,9 @@ pub fn load<const N: usize, I: RunIo>(grant: Option<&Grant>, ext: &dyn Extents, 
     let granted = grant.is_some_and(|g| g.volume == ext.volume());
     if !granted && !cfg!(feature = "swap-path-attach-canary") {
         return Err(AttachError::NoAuthority);
+    }
+    if area.io.disk() != Some(ext.disk()) && !cfg!(feature = "swap-other-disk-canary") {
+        return Err(AttachError::OtherDisk);
     }
     let mut runs = [Run { lba: 0, sectors: 0 }; N];
     let n = ext.runs(&mut runs).map_err(|()| AttachError::TooManyRuns)?;

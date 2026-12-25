@@ -41,6 +41,8 @@ canary-logd-unread-slot-emptied = []
 # The typed spawn hands back the task id as the child's handle
 # (`crates/core/libsys/src/domain.rs`).
 spawned-task-is-tid-canary = []
+# The page size is 4 KiB whatever the kernel publishes (`crates/core/rt-core/src/page.rs`).
+page-size-fixed-canary = ["azos_rt_core/page-size-fixed-canary"]
 # A pending revoke is an error and leaves the stale handle (`crates/core/libsys/src/caps.rs`).
 revoke-pending-keeps-stale-canary = []
 # A completion's tag is its place in the CQ (`crates/core/libsys/src/ring.rs`).

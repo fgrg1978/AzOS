@@ -101,6 +101,7 @@ pub(crate) fn ambient_refused(required: bool) -> Option<i64> {
 fn authority(word: u64, need: CapPerms, op: u16) -> Result<Under, i64> {
     let tid = running_tid();
     let handle = crate::caps::open_handle(azos_sched::current_task_tid(), word)?;
+    azos_caps::cap_store::uses(tid, handle);
     let resolved = match resolve_scoped(tid, handle, need, op) {
         Some(Err(CapError::Contained)) if op == NET_CONNECT => azos_caps::cap_store::with_table(tid, |t| {
             if h::link_grant_in(t) { t.get_op_scoped(Cap::<targets::Net>::from_raw(handle), need, op, false) } else { Err(CapError::Contained) }
@@ -156,13 +157,14 @@ fn unspecified(a: &WireAddr) -> bool {
 }
 
 /// Name socket `fd` with a capability of type `T` in `tid`'s table; the socket closes when the table is full. A made object may be
-/// given away: whoever holds it has that one object and no more, `under` the limits it was made with.
+/// given away: whoever holds it has that one object and no more, `under` the capability it was made through and with its limits. The
+/// socket closes too when that capability went meanwhile.
 pub(crate) fn name_socket<T: CapTarget>(tid: u32, fd: i32, under: &Under) -> Result<CapHandle, i64> {
     match azos_caps::cap_store::grant_under::<T>(tid, CapPerms::RW_DELEGATE, fd as u32, under) {
-        Some(cap) => Ok(cap.raw()),
-        None => {
+        Ok(cap) => Ok(cap.raw()),
+        Err(e) => {
             azos_net::socket::socket_close(fd);
-            Err(Status::TableFull.to_syscall_ret())
+            Err(crate::ending::not_made(e))
         }
     }
 }
@@ -263,6 +265,8 @@ fn datagram(word: u64, w: &[u64]) -> i64 {
 /// another role.
 pub(crate) fn net_op(c: &mut Call) -> i64 {
     let (word, w) = (c.word, c.w);
+    // What is being made leaves nothing behind once the network was taken back.
+    let _call = matches!(c.op, NET_CONNECT | NET_LISTEN | NET_DGRAM).then(azos_caps::cap_store::Call::begin);
     match c.op {
         NET_CONNECT => connect(word, &w),
         NET_LISTEN => listen(word, &w),

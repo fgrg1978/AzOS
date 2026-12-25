@@ -1046,31 +1046,66 @@ fn a_clock_row_round_trips() {
 
 // ── swap and volume ────────────────────────────────────────────────────────
 
-const SWAP: &str = "[swap.main]\npartition = 3\n";
-const VOLUME: &str = "[volume.data]\npartition = 2\nmount = \"/data\"\naead = true\n\
-[volume.sys]\npartition = 4\nmount = \"/sys/image\"\nread_only = true\nverity_root = \"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0\"\n";
+/// The partition whose GUID text is `n` and zeros.
+fn gpt(n: u8) -> [u8; 16] {
+    let mut g = [0; 16];
+    g[0] = n;
+    g
+}
+
+const SWAP: &str = "[swap.main]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n";
+const VOLUME: &str = "[volume.data]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/data\"\naead = true\n\
+[volume.sys]\npartition = \"gpt:00000004-0000-0000-0000-000000000000\"\nmount = \"/sys/image\"\nread_only = true\nverity_root = \"a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0\"\n";
+
+/// A kernel that swaps to a partition has the row that says which. Without it the server preset boots with no swap.
+/// Mutations: no `push_swap` in the builder (a server build); a volume in `SWAP_MAIN` as well.
+#[test]
+fn built_in_swap_row() {
+    use azos_topology::builder::SWAP_MAIN;
+    assert_eq!(Some(SWAP_MAIN.partition), azos_devif::block::guid_from_text(azos_limits::MM_SWAP_PARTITION.as_bytes()));
+    assert_eq!(first_difference(&ok(&format!("[swap.main]\npartition = \"gpt:{}\"\n", azos_limits::MM_SWAP_PARTITION)), &{
+        let mut t = ok("");
+        t.push_swap(SWAP_MAIN).unwrap();
+        *t
+    }), None);
+    let rows: Vec<_> = azos_topology::builder::default_minimal().swaps().iter().map(|s| s.partition).collect();
+    let want: &[[u8; 16]] = if azos_limits::MM_SWAP_BACKEND_PARTITION { &[SWAP_MAIN.partition] } else { &[] };
+    assert_eq!(rows, want);
+}
 
 #[test]
 fn a_swap_row_names_a_partition() {
     let t = ok(SWAP);
-    assert_eq!((t.swaps()[0].name.as_str(), t.swaps()[0].partition), ("main", 3));
+    assert_eq!((t.swaps()[0].name.as_str(), t.swaps()[0].partition), ("main", gpt(3)));
     assert_eq!(round_trip(&t), None);
-    assert_eq!(ok("[swap.a]\npartition = 1\n").swaps()[0].partition, 1);
-    assert_eq!(ok("[swap.a]\npartition = 16\n").swaps()[0].partition, 16);
-    assert_eq!(first_difference(&t, &ok(&SWAP.replace("= 3", "= 5"))), Some("swap"));
+    let any_case = ok("[swap.a]\npartition = \"gpt:C12A7328-F81F-11D2-BA4B-00A0C93EC93B\"\n");
+    let text = b"c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    assert_eq!(Some(any_case.swaps()[0].partition), azos_devif::block::guid_from_text(text), "the reading of the grant target `block.gpt.<GUID>`");
+    assert_eq!(first_difference(&t, &ok(&SWAP.replace("gpt:00000003", "gpt:00000005"))), Some("swap"));
     assert_eq!(first_difference(&t, &ok(&SWAP.replace("main", "other"))), Some("swap"));
+}
+
+#[test]
+fn partition_of_any_row_is_used() {
+    let minor = azos_topology::parser::STORAGE_ROOT_MINOR;
+    let caps = leak(format!("format = \"1.{minor}\"\n{SWAP}{VOLUME}[storage]\nroot = \"gpt:00000007-0000-0000-0000-000000000000\"\n"));
+    let (t, r) = parse(caps);
+    assert_eq!(r, Ok(()));
+    for (n, used) in [(2, true), (3, true), (4, true), (7, true), (5, false)] {
+        assert_eq!(t.uses_partition(&gpt(n)), used, "{n}");
+    }
 }
 
 #[test]
 fn a_volume_row_declares_its_mount_and_integrity() {
     let t = ok(VOLUME);
     let (d, s) = (&t.volumes()[0], &t.volumes()[1]);
-    assert_eq!((d.partition, d.mount.as_str(), d.read_only, d.aead, d.verity_root), (2, "/data", false, true, None));
-    assert_eq!((s.partition, s.mount.as_str(), s.read_only, s.aead), (4, "/sys/image", true, false));
+    assert_eq!((d.partition, d.mount.as_str(), d.read_only, d.aead, d.verity_root), (gpt(2), "/data", false, true, None));
+    assert_eq!((s.partition, s.mount.as_str(), s.read_only, s.aead), (gpt(4), "/sys/image", true, false));
     assert_eq!(s.verity_root.map(|r| (r[0], r[31])), Some((0xa1, 0xc0)));
     assert_eq!(round_trip(&t), None);
     for (from, to) in [
-        ("partition = 2", "partition = 5"),
+        ("gpt:00000002", "gpt:00000005"),
         ("\"/data\"", "\"/data2\""),
         ("aead = true\n", ""),
         ("a1a2", "a1a3"),
@@ -1079,8 +1114,8 @@ fn a_volume_row_declares_its_mount_and_integrity() {
         assert_eq!(first_difference(&t, &ok(&VOLUME.replace(from, to))), Some("volume"), "{from}");
     }
     // read_only differs on a volume that has no verity root.
-    let rw = "[volume.d]\npartition = 2\nmount = \"/d\"\n";
-    let ro = "[volume.d]\npartition = 2\nmount = \"/d\"\nread_only = true\n";
+    let rw = "[volume.d]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/d\"\n";
+    let ro = "[volume.d]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/d\"\nread_only = true\n";
     assert_eq!(first_difference(&ok(rw), &ok(ro)), Some("volume"));
 }
 
@@ -1090,26 +1125,27 @@ fn a_malformed_swap_row_is_refused() {
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Swap));
     for (body, want) in [
         ("[swap.a]\n", ParseError::MissingField),
-        ("[swap.a]\npartition = 0\n", bad_row),
-        ("[swap.a]\npartition = 17\n", bad_row),
-        ("[swap.a]\npartition = 256\n", ParseError::BadValue),
-        ("[swap.a]\npartition = -1\n", ParseError::BadValue),
-        ("[swap.a]\npartition = \"3\"\n", ParseError::BadValue),
-        ("[swap.a]\npartition = 3\npartition = 3\n", ParseError::BadValue),
-        ("[swap.a]\npartition = 3\nsize = 3\n", ParseError::UnknownField),
-        ("[swap.a.b]\npartition = 3\n", bad_row),
-        ("[swap.a]\npartition = 3\n[swap.a]\npartition = 4\n", dup_row),
+        // A partition has no number: the order of a table names nothing.
+        ("[swap.a]\npartition = 1\n", ParseError::BadValue),
+        ("[swap.a]\npartition = \"1\"\n", ParseError::BadValue),
+        ("[swap.a]\npartition = \"gpt:1\"\n", ParseError::BadValue),
+        ("[swap.a]\npartition = \"c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"\n", ParseError::BadValue),
+        ("[swap.a]\npartition = \"gpt:00000000-0000-0000-0000-000000000000\"\n", ParseError::BadValue),
+        ("[swap.a]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n", ParseError::BadValue),
+        ("[swap.a]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\nsize = 3\n", ParseError::UnknownField),
+        ("[swap.a.b]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n", bad_row),
+        ("[swap.a]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n[swap.a]\npartition = \"gpt:00000004-0000-0000-0000-000000000000\"\n", dup_row),
         // A partition holds one thing: swap and volume tables together.
-        ("[swap.a]\npartition = 3\n[swap.b]\npartition = 3\n", dup_row),
+        ("[swap.a]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n[swap.b]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n", dup_row),
     ] {
         assert_eq!(refused(body), want, "{body}");
     }
-    let many: String = (0..azos_topology::MAX_SWAPS + 1).map(|i| format!("[swap.s{i}]\npartition = {}\n", i + 1)).collect();
+    let many: String = (0..azos_topology::MAX_SWAPS + 1).map(|i| format!("[swap.s{i}]\npartition = \"gpt:{:08x}-0000-0000-0000-000000000000\"\n", i + 1)).collect();
     assert_eq!(refused(&many), dup_row, "one past the table");
 }
 
-const DATA: &str = "[volume.data]\npartition = 2\nmount = \"/data\"\n";
-const OTHER: &str = "[volume.other]\npartition = 3\nmount = \"/other\"\n";
+const DATA: &str = "[volume.data]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/data\"\n";
+const OTHER: &str = "[volume.other]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\nmount = \"/other\"\n";
 
 /// The volume form: the swap row names a volume row, before or after it in
 /// the file, and leaves that row's partition to it.
@@ -1117,13 +1153,13 @@ const OTHER: &str = "[volume.other]\npartition = 3\nmount = \"/other\"\n";
 fn swap_row_on_a_volume() {
     let t = ok(&format!("[swap.main]\nvolume = \"data\"\n{DATA}"));
     let s = &t.swaps()[0];
-    assert_eq!((s.partition, s.volume.as_str()), (0, "data"));
-    assert_eq!(t.swap_volume(s).map(|v| (v.name.as_str(), v.partition)), Some(("data", 2)));
+    assert_eq!((s.partition, s.volume.as_str()), ([0; 16], "data"));
+    assert_eq!(t.swap_volume(s).map(|v| (v.name.as_str(), v.partition)), Some(("data", gpt(2))));
     assert_eq!(t.admission_check(), Ok(()));
     assert_eq!(round_trip(&t), None);
     let after = ok(&format!("{DATA}[swap.main]\nvolume = \"data\"\n"));
     assert_eq!(after.admission_check(), Ok(()));
-    let mixed = format!("[swap.a]\nvolume = \"data\"\n[swap.b]\nvolume = \"other\"\n[swap.c]\npartition = 4\n{DATA}{OTHER}");
+    let mixed = format!("[swap.a]\nvolume = \"data\"\n[swap.b]\nvolume = \"other\"\n[swap.c]\npartition = \"gpt:00000004-0000-0000-0000-000000000000\"\n{DATA}{OTHER}");
     if azos_topology::MAX_SWAPS >= 3 {
         let both = ok(&mixed);
         assert_eq!(both.admission_check(), Ok(()));
@@ -1144,8 +1180,8 @@ fn swap_needs_exactly_one_form() {
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Swap));
     for (body, want) in [
         ("[swap.a]\n".to_string(), ParseError::MissingField),
-        ("[swap.a]\npartition = 3\nvolume = \"data\"\n".to_string(), ParseError::BadValue),
-        ("[swap.a]\nvolume = \"data\"\npartition = 3\n".to_string(), ParseError::BadValue),
+        ("[swap.a]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\nvolume = \"data\"\n".to_string(), ParseError::BadValue),
+        ("[swap.a]\nvolume = \"data\"\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n".to_string(), ParseError::BadValue),
         ("[swap.a]\nvolume = \"data\"\nvolume = \"data\"\n".to_string(), ParseError::BadValue),
         ("[swap.a]\nvolume = data\n".to_string(), ParseError::BadValue),
         ("[swap.a]\nvolume = \"\"\n".to_string(), bad_row),
@@ -1155,7 +1191,7 @@ fn swap_needs_exactly_one_form() {
         assert_eq!(refused(&body), want, "{body}");
     }
     let mut t = Box::new(Topology::empty());
-    let both = azos_topology::SwapSpec { partition: 3, ..vol_swap("a", "data") };
+    let both = azos_topology::SwapSpec { partition: gpt(3), ..vol_swap("a", "data") };
     assert_eq!(t.push_swap(both), Err(AdmissionError::BadRow(RowKind::Swap)));
     assert_eq!(t.push_swap(vol_swap("a", "data")), Ok(()));
 }
@@ -1196,13 +1232,14 @@ fn swap_volume_is_plain_azvol() {
 fn a_malformed_volume_row_is_refused() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Volume));
     let dup_row = ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Volume));
-    let v = |extra: &str| format!("[volume.a]\npartition = 2\nmount = \"/data\"\n{extra}");
+    let v = |extra: &str| format!("[volume.a]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/data\"\n{extra}");
+    const DATA: &str = "\"gpt:00000002-0000-0000-0000-000000000000\"";
     let zero = "0".repeat(64);
     let root = "ab".repeat(32);
     for (body, want) in [
         ("[volume.a]\nmount = \"/data\"\n".to_string(), ParseError::MissingField),
-        ("[volume.a]\npartition = 2\n".to_string(), ParseError::MissingField),
-        (v("partition = 2\n"), ParseError::BadValue),
+        ("[volume.a]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\n".to_string(), ParseError::MissingField),
+        (v("partition = \"gpt:00000002-0000-0000-0000-000000000000\"\n"), ParseError::BadValue),
         (v("speed = 2\n"), ParseError::UnknownField),
         (v("aead = 1\n"), ParseError::BadValue),
         (v("read_only = yes\n"), ParseError::BadValue),
@@ -1212,31 +1249,31 @@ fn a_malformed_volume_row_is_refused() {
         // A verity root belongs to a volume that cannot change.
         (v(&format!("verity_root = \"{root}\"\n")), bad_row),
         (v(&format!("read_only = false\nverity_root = \"{root}\"\n")), bad_row),
-        ("[volume.a]\npartition = 0\nmount = \"/data\"\n".to_string(), bad_row),
-        ("[volume.a]\npartition = 17\nmount = \"/data\"\n".to_string(), bad_row),
-        ("[volume.a.b]\npartition = 2\nmount = \"/data\"\n".to_string(), bad_row),
+        (v("").replace(DATA, "2"), ParseError::BadValue),
+        ("[volume.a]\npartition = \"gpt:00000000-0000-0000-0000-000000000000\"\nmount = \"/data\"\n".to_string(), ParseError::BadValue),
+        ("[volume.a.b]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/data\"\n".to_string(), bad_row),
     ] {
         assert_eq!(refused(&body), want, "{body}");
     }
     // Mount points.
     for bad in ["", "/", "data", "/data/", "//data", "/a//b", "/a/./b", "/a/..", "/../a", "/fat", "/fat/x", "/a b", "/a#b"] {
-        assert_eq!(refused(&format!("[volume.a]\npartition = 2\nmount = \"{bad}\"\n")), bad_row, "{bad:?}");
+        assert_eq!(refused(&format!("[volume.a]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"{bad}\"\n")), bad_row, "{bad:?}");
     }
     for good in ["/data", "/a/b/c", "/fatty", "/data.1", "/a-b_c"] {
-        let t = ok(&format!("[volume.a]\npartition = 2\nmount = \"{good}\"\n"));
+        let t = ok(&format!("[volume.a]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"{good}\"\n"));
         assert_eq!(t.volumes()[0].mount.as_str(), good);
     }
     let long = format!("/{}", "k".repeat(azos_topology::types::MAX_TARGET_LEN));
-    assert!(refused(&format!("[volume.a]\npartition = 2\nmount = \"{long}\"\n")) != ParseError::MissingField);
+    assert!(refused(&format!("[volume.a]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"{long}\"\n")) != ParseError::MissingField);
     // Names, mounts and partitions are used once across both tables.
-    assert_eq!(refused(&format!("{}[volume.a]\npartition = 3\nmount = \"/other\"\n", v(""))), dup_row);
-    assert_eq!(refused(&format!("{}[volume.b]\npartition = 3\nmount = \"/data\"\n", v(""))), dup_row);
-    assert_eq!(refused(&format!("{}[volume.b]\npartition = 2\nmount = \"/other\"\n", v(""))), dup_row);
-    assert_eq!(refused(&format!("{}[swap.s]\npartition = 2\n", v(""))), ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Swap)));
-    assert_eq!(refused(&format!("[swap.s]\npartition = 2\n{}", v(""))), dup_row);
-    assert_eq!(ok(&format!("[swap.s]\npartition = 3\n{}", v(""))).volumes().len(), 1);
+    assert_eq!(refused(&format!("{}[volume.a]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\nmount = \"/other\"\n", v(""))), dup_row);
+    assert_eq!(refused(&format!("{}[volume.b]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\nmount = \"/data\"\n", v(""))), dup_row);
+    assert_eq!(refused(&format!("{}[volume.b]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/other\"\n", v(""))), dup_row);
+    assert_eq!(refused(&format!("{}[swap.s]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\n", v(""))), ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Swap)));
+    assert_eq!(refused(&format!("[swap.s]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\n{}", v(""))), dup_row);
+    assert_eq!(ok(&format!("[swap.s]\npartition = \"gpt:00000003-0000-0000-0000-000000000000\"\n{}", v(""))).volumes().len(), 1);
     let many: String = (0..azos_topology::MAX_VOLUMES + 1)
-        .map(|i| format!("[volume.v{i}]\npartition = {}\nmount = \"/m{i}\"\n", i + 1))
+        .map(|i| format!("[volume.v{i}]\npartition = \"gpt:{:08x}-0000-0000-0000-000000000000\"\nmount = \"/m{i}\"\n", i + 1))
         .collect();
     assert_eq!(refused(&many), dup_row, "one past the table");
 }
@@ -1247,7 +1284,7 @@ fn a_malformed_volume_row_is_refused() {
 #[test]
 fn an_ext4_volume_row_is_read_only() {
     let bad_row = ParseError::Admission(AdmissionError::BadRow(RowKind::Volume));
-    let v = |extra: &str| format!("[volume.e]\npartition = 2\nmount = \"/ext4\"\n{extra}");
+    let v = |extra: &str| format!("[volume.e]\npartition = \"gpt:00000002-0000-0000-0000-000000000000\"\nmount = \"/ext4\"\n{extra}");
     let t = ok(&v("read_only = true\nformat = \"ext4\"\n"));
     assert_eq!(t.volumes()[0].format, azos_topology::VolumeFormat::Ext4);
     assert_eq!(ok(&v("")).volumes()[0].format, azos_topology::VolumeFormat::Azvol, "azvol unless declared");
@@ -1640,7 +1677,7 @@ fn the_new_rows_are_inside_the_signature() {
         ("level = \"slow\"", "level = \"cautious\""),
         ("ptp_domain = 24", "ptp_domain = 25"),
         ("\"126230400:13\"", "\"126230400:14\""),
-        ("partition = 3", "partition = 5"),
+        ("gpt:00000003", "gpt:00000005"),
         ("mount = \"/data\"", "mount = \"/data2\""),
         ("aead = true", "aead = false"),
         ("read_only = true", "read_only = false"),
@@ -1799,6 +1836,19 @@ fn a_task_row_declares_the_principal_it_acts_as() {
     assert_eq!(first_difference(&t, &u), Some("task principal"));
     let u = ok("[task.A.ELF]\ncaps = []\n[task.B.ELF]\ncaps = []\n");
     assert_eq!(first_difference(&t, &u), Some("task principal"));
+}
+
+/// `requests_apart` is per row and off by default, and the emitter writes it back.
+#[test]
+fn task_row_keeps_requests_apart() {
+    let t = ok("[task.A.ELF]\nrequests_apart = true\ncaps = []\n[task.B.ELF]\ncaps = []\n");
+    assert!(t.row_requests_apart(b"A.ELF"));
+    assert!(!t.row_requests_apart(b"B.ELF"), "the next row inherits it");
+    assert!(!t.row_requests_apart(b"C.ELF"), "a name no row has");
+    assert_eq!(round_trip(&t), None);
+    let u = ok("[task.A.ELF]\ncaps = []\n[task.B.ELF]\ncaps = []\n");
+    assert_eq!(first_difference(&t, &u), Some("task requests_apart"));
+    assert_eq!(refused("[task.A.ELF]\nrequests_apart = yes\ncaps = []\n"), ParseError::BadValue);
 }
 
 #[test]

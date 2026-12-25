@@ -1349,6 +1349,298 @@ impl Net for LinuxAbi {
                 == NET_PAYLOAD as isize
         }
     }
+
+    /// `eth1`. Errors: -1 no such interface, -2xxx and -3xxx the sockets, -4xxx a mapping, -5xxx an option (a kernel without
+    /// `XDP_SOCKETS` already failed at -3xxx), -6xxx `bpf`, -7xxx bind.
+    fn nicq_open(&self) -> Result<[u8; 6], i64> {
+        let (x, mac) = Xsk::open()?;
+        // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
+        unsafe { *XSK.0.get() = Some(x) };
+        Ok(mac)
+    }
+
+    #[inline(always)]
+    fn nicq_push(&self, frame: &[u8]) -> bool {
+        xsk().is_some_and(|x| x.push(frame))
+    }
+
+    #[inline(always)]
+    fn nicq_flush(&self) {
+        if let Some(x) = xsk().filter(|x| x.tx.wants_call()) {
+            // SAFETY: no buffer; the socket stays open.
+            unsafe { syscall6(SYS_SENDTO, x.fd, 0, 0, MSG_DONTWAIT, 0, 0) };
+        }
+    }
+
+    /// A frame comes back once its driver has freed it, which is later than AzOS's "handed to the NIC"; the difference is one ring of
+    /// frames at the end of the lane.
+    #[inline(always)]
+    fn nicq_all_sent(&self) -> bool {
+        xsk().is_some_and(|x| {
+            x.reap();
+            x.n_free == super::bench_core::NICQ_SLOTS
+        })
+    }
+
+    #[inline(always)]
+    fn nicq_pop(&self, buf: &mut [u8; super::bench_core::NICQ_BUF]) -> Option<(usize, usize)> {
+        xsk()?.pop(buf)
+    }
+
+    /// `MSG_DONTWAIT`: AzOS refuses a full ring, so a blocking send would be another algorithm under one label.
+    #[inline(always)]
+    fn egress_send_len(&self, len: usize) -> bool {
+        // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
+        let (fd, ok) = unsafe { *EGRESS.0.get() };
+        let data = &super::bench_core::PPS_DATA[..len];
+        // SAFETY: `data` lives past the call and `len` is its length.
+        ok && unsafe { syscall6(SYS_SENDTO, fd as usize, data.as_ptr() as usize, len, MSG_DONTWAIT, 0, 0) == len as isize }
+    }
+}
+
+// AF_XDP (include/uapi/linux/if_xdp.h, bpf.h, if_link.h).
+pub const SYS_BPF: usize = nr(280, 321);
+pub const SYS_GETSOCKOPT: usize = nr(209, 55);
+const AF_XDP: usize = 44;
+const SOCK_RAW: usize = 3;
+const SOL_XDP: usize = 283;
+const XDP_MMAP_OFFSETS: usize = 1;
+const XDP_RX_RING: usize = 2;
+const XDP_TX_RING: usize = 3;
+const XDP_UMEM_REG: usize = 4;
+const XDP_UMEM_FILL_RING: usize = 5;
+const XDP_UMEM_COMPLETION_RING: usize = 6;
+/// Where each ring is mapped from, in the order of `struct xdp_mmap_offsets`: rx, tx, fill, completion.
+const XDP_PGOFF: [usize; 4] = [0, 0x8000_0000, 0x1_0000_0000, 0x1_8000_0000];
+/// `XDP_COPY | XDP_USE_NEED_WAKEUP`: the kernel copies, as AzOS does, and says when it wants a call.
+const XDP_BIND: u16 = 1 << 1 | 1 << 3;
+const XDP_RING_NEED_WAKEUP: u32 = 1;
+const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
+const BPF_MAP_CREATE: usize = 0;
+const BPF_MAP_UPDATE_ELEM: usize = 2;
+const BPF_PROG_LOAD: usize = 5;
+const BPF_LINK_CREATE: usize = 28;
+const BPF_MAP_TYPE_XSKMAP: u64 = 17;
+const BPF_PROG_TYPE_XDP: u64 = 6;
+const BPF_XDP: u64 = 37;
+const SIOCGIFHWADDR: usize = 0x8927;
+const SIOCGIFINDEX: usize = 0x8933;
+/// Bytes of a frame of the umem. The first [`NICQ_SLOTS`] are for receive, the rest for transmit.
+const UMEM_FRAME: usize = 2048;
+
+/// One ring of the socket: its index words, its flags and its entries.
+#[derive(Clone, Copy)]
+struct XskRing {
+    prod: usize,
+    cons: usize,
+    flags: usize,
+    ring: usize,
+}
+
+impl XskRing {
+    #[inline(always)]
+    fn word(at: usize) -> &'static core::sync::atomic::AtomicU32 {
+        // SAFETY: an aligned word of a ring mapped for the life of the process.
+        unsafe { &*(at as *const core::sync::atomic::AtomicU32) }
+    }
+    /// The next entry to read, if the kernel produced one.
+    #[inline(always)]
+    fn front(&self) -> Option<u32> {
+        use core::sync::atomic::Ordering::{Acquire, Relaxed};
+        let c = Self::word(self.cons).load(Relaxed);
+        (Self::word(self.prod).load(Acquire) != c).then_some(c)
+    }
+    /// Move this side's word past entry `i`.
+    #[inline(always)]
+    fn pass(word: usize, i: u32) {
+        Self::word(word).store(i.wrapping_add(1), core::sync::atomic::Ordering::Release);
+    }
+    /// Entry `i`, `size` bytes each.
+    #[inline(always)]
+    fn entry(&self, i: u32, size: usize) -> *mut u64 {
+        (self.ring + (i as usize % super::bench_core::NICQ_SLOTS) * size) as *mut u64
+    }
+    #[inline(always)]
+    fn wants_call(&self) -> bool {
+        Self::word(self.flags).load(core::sync::atomic::Ordering::Relaxed) & XDP_RING_NEED_WAKEUP != 0
+    }
+}
+
+/// `struct xdp_desc`: address, then length and options.
+const XDP_DESC: usize = 16;
+
+struct Xsk {
+    fd: usize,
+    umem: usize,
+    rx: XskRing,
+    tx: XskRing,
+    fill: XskRing,
+    done: XskRing,
+    /// Transmit frames of the umem nobody has.
+    free: [u64; super::bench_core::NICQ_SLOTS],
+    n_free: usize,
+}
+
+struct XskSlot(core::cell::UnsafeCell<Option<Xsk>>);
+// SAFETY: only the thread that runs the lanes touches the slot.
+unsafe impl Sync for XskSlot {}
+static XSK: XskSlot = XskSlot(core::cell::UnsafeCell::new(None));
+
+/// Single-threaded: the only reference while a lane calls.
+#[allow(clippy::mut_from_ref)]
+fn xsk() -> Option<&'static mut Xsk> {
+    // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
+    unsafe { (*XSK.0.get()).as_mut() }
+}
+
+/// `bpf(cmd, attr)`; the words `attr` leaves out are zero.
+fn bpf(cmd: usize, attr: &[u64]) -> Result<u64, i64> {
+    let mut a = [0u64; 16];
+    a[..attr.len()].copy_from_slice(attr);
+    // SAFETY: `a` and what its words point at live past the call.
+    match unsafe { syscall3(SYS_BPF, cmd, a.as_ptr() as usize, core::mem::size_of_val(&a)) } {
+        r if r < 0 => Err(-6000 + r as i64),
+        r => Ok(r as u64),
+    }
+}
+
+/// Send what arrives on queue 0 of `ifindex` to the socket: `bpf_redirect_map(&map, ctx->rx_queue_index, XDP_PASS)`, attached in the
+/// generic mode, which every driver has.
+fn xdp_attach(ifindex: u32, fd: usize) -> Result<(), i64> {
+    let map = bpf(BPF_MAP_CREATE, &[BPF_MAP_TYPE_XSKMAP | 4 << 32, 4 | 1 << 32])?;
+    let (key, value) = (0u32, fd as u32);
+    bpf(BPF_MAP_UPDATE_ELEM, &[map, &key as *const u32 as u64, &value as *const u32 as u64])?;
+    let insn = |code: u8, regs: u8, off: u16, imm: u32| code as u64 | (regs as u64) << 8 | (off as u64) << 16 | (imm as u64) << 32;
+    let prog = [
+        insn(0x61, 0x12, 16, 0),         // r2 = *(u32 *)(r1 + 16)
+        insn(0x18, 0x11, 0, map as u32), // r1 = map
+        insn(0, 0, 0, 0),
+        insn(0xb7, 0x03, 0, 2),          // r3 = XDP_PASS
+        insn(0x85, 0, 0, 51),            // call bpf_redirect_map
+        insn(0x95, 0, 0, 0),             // exit
+    ];
+    let license = b"Dual MIT/GPL\0";
+    let prog = bpf(BPF_PROG_LOAD, &[BPF_PROG_TYPE_XDP | (prog.len() as u64) << 32, prog.as_ptr() as u64, license.as_ptr() as u64])?;
+    bpf(BPF_LINK_CREATE, &[prog | (ifindex as u64) << 32, BPF_XDP | (XDP_FLAGS_SKB_MODE as u64) << 32]).map(|_| ())
+}
+
+impl Xsk {
+    fn open() -> Result<(Xsk, [u8; 6]), i64> {
+        use super::bench_core::NICQ_SLOTS as N;
+        let step = |code: i64, r: isize| if r < 0 { Err(code + r as i64) } else { Ok(r as usize) };
+        // The socket's own ioctls do not reach the device.
+        // SAFETY: no memory is passed.
+        let ctl = step(-2000, unsafe { syscall3(SYS_SOCKET, 2, 2, 0) })?;
+        let ask = |request: usize, flags: u16| {
+            let mut ifr = [0u8; 40];
+            ifr[..4].copy_from_slice(b"eth1");
+            ifr[16..18].copy_from_slice(&flags.to_ne_bytes());
+            // SAFETY: `ifr` is a whole `struct ifreq`, written in place.
+            let r = unsafe { syscall3(SYS_IOCTL, ctl, request, ifr.as_mut_ptr() as usize) };
+            // No such interface, first of all.
+            if r < 0 { Err(-1i64) } else { Ok(ifr) }
+        };
+        let index = ask(SIOCGIFINDEX, 0)?;
+        let ifindex = u32::from_ne_bytes([index[16], index[17], index[18], index[19]]);
+        let hw = ask(SIOCGIFHWADDR, 0)?;
+        let mac = [hw[18], hw[19], hw[20], hw[21], hw[22], hw[23]];
+        ask(SIOCSIFFLAGS, IFF_UP_RUNNING)?;
+
+        // SAFETY: no memory is passed.
+        let fd = step(-3000, unsafe { syscall3(SYS_SOCKET, AF_XDP, SOCK_RAW, 0) })?;
+        let len = 2 * N * UMEM_FRAME;
+        // SAFETY: a new mapping where the kernel chooses.
+        let umem = step(-4000, unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, usize::MAX, 0) })?;
+        // SAFETY: every caller passes a live value and its size.
+        let set = |what: usize, at: usize, size: usize| step(-5000, unsafe { syscall5(SYS_SETSOCKOPT, fd, SOL_XDP, what, at, size) });
+        // `struct xdp_umem_reg`: address, length, then chunk size and three zeros.
+        let reg = [umem as u64, len as u64, UMEM_FRAME as u64, 0];
+        set(XDP_UMEM_REG, reg.as_ptr() as usize, 32)?;
+        let slots = N as u32;
+        for ring in [XDP_UMEM_FILL_RING, XDP_UMEM_COMPLETION_RING, XDP_RX_RING, XDP_TX_RING] {
+            set(ring, &slots as *const u32 as usize, 4)?;
+        }
+        // `struct xdp_mmap_offsets`: producer, consumer, entries and flags of each ring.
+        let mut off = [[0u64; 4]; 4];
+        let mut size = 128u32;
+        // SAFETY: `off` has the 128 bytes `size` says; both live past the call.
+        step(-5000, unsafe {
+            syscall5(SYS_GETSOCKOPT, fd, SOL_XDP, XDP_MMAP_OFFSETS, off.as_mut_ptr() as usize, &mut size as *mut u32 as usize)
+        })?;
+        let ring = |i: usize, entry: usize| {
+            let o = off[i].map(|v| v as usize);
+            // SAFETY: a new mapping where the kernel chooses.
+            let at = step(-4000, unsafe {
+                syscall6(SYS_MMAP, 0, o[2] + N * entry, PROT_READ_WRITE, MAP_SHARED_POPULATE, fd, XDP_PGOFF[i])
+            })?;
+            Ok::<_, i64>(XskRing { prod: at + o[0], cons: at + o[1], ring: at + o[2], flags: at + o[3] })
+        };
+        let (rx, tx, fill, done) = (ring(0, XDP_DESC)?, ring(1, XDP_DESC)?, ring(2, 8)?, ring(3, 8)?);
+        for i in 0..N as u32 {
+            // SAFETY: the ring has `N` entries, all still this side's.
+            unsafe { *fill.entry(i, 8) = i as u64 * UMEM_FRAME as u64 };
+            XskRing::pass(fill.prod, i);
+        }
+        // `struct sockaddr_xdp`: family and flags, interface, queue 0, no shared umem.
+        let sa = [AF_XDP as u32 | (XDP_BIND as u32) << 16, ifindex, 0, 0];
+        // SAFETY: `sa` is a whole `struct sockaddr_xdp`.
+        step(-7000, unsafe { syscall3(SYS_BIND, fd, sa.as_ptr() as usize, 16) })?;
+        xdp_attach(ifindex, fd)?;
+        let free = core::array::from_fn(|i| ((N + i) * UMEM_FRAME) as u64);
+        Ok((Xsk { fd, umem, rx, tx, fill, done, free, n_free: N }, mac))
+    }
+
+    /// Take back the frames the NIC is done with.
+    #[inline(always)]
+    fn reap(&mut self) {
+        while let Some(i) = self.done.front() {
+            // SAFETY: `front` says the kernel wrote this entry and waits for `pass`.
+            self.free[self.n_free] = unsafe { *self.done.entry(i, 8) };
+            self.n_free += 1;
+            XskRing::pass(self.done.cons, i);
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, frame: &[u8]) -> bool {
+        if self.n_free == 0 { self.reap(); }
+        if self.n_free == 0 { return false; }
+        self.n_free -= 1;
+        let addr = self.free[self.n_free];
+        // As many entries as frames: a free frame has a free entry.
+        let i = XskRing::word(self.tx.prod).load(core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `addr` is a chunk nobody else has, longer than a frame, and the entry is this side's until `pass`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), (self.umem + addr as usize) as *mut u8, frame.len());
+            let d = self.tx.entry(i, XDP_DESC);
+            *d = addr;
+            *d.add(1) = frame.len() as u64;
+        }
+        XskRing::pass(self.tx.prod, i);
+        true
+    }
+
+    #[inline(always)]
+    fn pop(&mut self, buf: &mut [u8]) -> Option<(usize, usize)> {
+        let Some(i) = self.rx.front() else {
+            if self.fill.wants_call() {
+                // SAFETY: no buffer; the socket stays open.
+                unsafe { syscall6(SYS_RECVFROM, self.fd, 0, 0, MSG_DONTWAIT, 0, 0) };
+            }
+            return None;
+        };
+        let d = self.rx.entry(i, XDP_DESC);
+        // SAFETY: `front` says the kernel wrote this entry, two words, and waits for `pass`.
+        let (addr, len) = unsafe { (*d, (*d.add(1) as u32 as usize).min(buf.len())) };
+        // SAFETY: the chunk is this side's until it goes back below, and `len` fits both.
+        unsafe { core::ptr::copy_nonoverlapping((self.umem + addr as usize) as *const u8, buf.as_mut_ptr(), len) };
+        XskRing::pass(self.rx.cons, i);
+        let j = XskRing::word(self.fill.prod).load(core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: as many entries as receive chunks: a chunk in hand has a free entry.
+        unsafe { *self.fill.entry(j, 8) = addr & !(UMEM_FRAME as u64 - 1) };
+        XskRing::pass(self.fill.prod, j);
+        Some((0, len))
+    }
 }
 
 /// The egress lane's socket (`egress_setup`).
@@ -1611,8 +1903,8 @@ pub fn frame_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::ipc::{frame_consume, frame_report, FrameRun, N_FRAMES};
     use super::fail_line;
     use azos_libsys::{BytesProducer, Publish};
-    let len = FRAME_RING_BYTES.next_multiple_of(4096);
-    let va = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0) };
+    // SAFETY: a new mapping where the kernel chooses.
+    let va = unsafe { syscall6(SYS_MMAP, 0, FRAME_RING_BYTES, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0) };
     if va < 0 { fail_line(abi, b"frame mmap shared", va as i64); return; }
     let r = SpscBytes { base: va as usize, cap: FRAME_RING_SLOTS, slot_bytes: FRAME_SLOT_BYTES };
     // Producer side is set up before the fork, as VSSRV does before answering the setup call.

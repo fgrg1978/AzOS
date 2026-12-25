@@ -6,9 +6,11 @@
 
 # The volume a boot writes to: a copy of the built one. A configuration that asks for the board's secret (the code of the
 # first user, the companion link) gets one per copy, as each device has its own, and the text of its label is printed.
+# QEMU_KEEP_VOLUME=1 boots the volume an earlier boot left (the next boot of the same machine); there must be one.
+# QEMU_EXTRA is added to the machine's command line (a second disk, a sound device, a USB stick).
 define qemu_volume
-cp $(SYSTEM_VOLUME) $(QEMU_VOLUME)
-	@if grep -qsxE 'CONFIG_(CONSOLE_FIRST_USER|LINK_PROVISIONING_ENFORCED)=y' '$(SYSTEM_KCONFIG)'; then \
+$(if $(QEMU_KEEP_VOLUME),test -f $(QEMU_VOLUME),cp $(QEMU_MEDIUM) $(QEMU_VOLUME))
+	@if [ -z "$(QEMU_KEEP_VOLUME)" ] && grep -qsxE 'CONFIG_(CONSOLE_FIRST_USER|LINK_PROVISIONING_ENFORCED)=y' '$(SYSTEM_KCONFIG)'; then \
 		code="$$(python3 $(PIN_TOOL) $(QEMU_VOLUME) random --user-code-out -)" && \
 		echo "[QEMU] this device's label, asked of its first user: $$code"; fi
 endef
@@ -21,7 +23,7 @@ qemu: build
 	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),test "$(call QEMU_CONFIG,DRV_NVME)" = y || { echo "[EFI] the system volume is on NVMe: set DRV_NVME"; exit 1; },:)
 	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),test -f "$(OVMF_CODE)" -a -f "$(OVMF_VARS)" || { echo "[EFI] set OVMF_CODE and OVMF_VARS"; exit 1; },:)
 	$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),cp "$(OVMF_VARS)" $(X86_EFI_VARS))
-	$(QEMU_SYSTEM_$(KCONFIG_ISA)) $(if $(QEMU_CMDLINE),-append "$(QEMU_CMDLINE)")
+	$(QEMU_SYSTEM_$(KCONFIG_ISA)) $(QEMU_EXTRA) $(if $(QEMU_CMDLINE),-append "$(QEMU_CMDLINE)")
 
 # Gate 4: native PCI enumeration on QEMU `virt`.
 # `disable-legacy=on` on every virtio-*-pci device matters: without it QEMU's
@@ -244,14 +246,21 @@ LIMINE_DIR ?= $(CURDIR)/third_party/limine
 OVMF_CODE ?= $(firstword $(wildcard \
     $(addsuffix /edk2-x86_64-code.fd,$(shell qemu-system-x86_64 -L help 2>/dev/null)) \
     /usr/share/OVMF/OVMF_CODE.fd))
+# The aarch64 build of the same firmware, for BOOTAA64.EFI (Kconfig A64_EFI_ENTRY).
+A64_EFI_CODE ?= $(firstword $(wildcard \
+    $(addsuffix /edk2-aarch64-code.fd,$(shell qemu-system-aarch64 -L help 2>/dev/null)) \
+    /usr/share/AAVMF/AAVMF_CODE.fd))
+# The riscv64 one, for BOOTRISCV64.EFI (Kconfig RV_EFI_ENTRY); its vars template is beside it.
+RV_EFI_CODE ?= $(firstword $(wildcard \
+    $(addsuffix /edk2-riscv-code.fd,$(shell qemu-system-riscv64 -L help 2>/dev/null)) \
+    /usr/share/qemu-efi-riscv64/RISCV_VIRT_CODE.fd))
 OVMF_VARS ?= $(firstword $(wildcard $(dir $(OVMF_CODE))edk2-i386-vars.fd $(dir $(OVMF_CODE))OVMF_VARS.fd))
-# Own EFI: the PE32+ application already contains the measured kernel.
+# Own EFI: the PE32+ application already contains the measured kernel. It is on the disk the system's files are on.
 X86_EFI_QEMU_ARGS = -M q35 -cpu $(QEMU_X86_64_CPU) -m $(QEMU_RAM) -smp $(QEMU_SMP) -display none -no-reboot \
     -serial stdio -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -drive if=pflash,format=raw,unit=0,readonly=on,file=$(OVMF_CODE) \
     -drive if=pflash,format=raw,unit=1,file=$(X86_EFI_VARS) \
-    -drive file=fat:$(X86_EFI_ESP),format=raw,if=none,id=esp -device ide-hd,drive=esp,bootindex=1 \
-    -drive file=$(QEMU_VOLUME),format=raw,if=none,id=efi-nvme -device nvme,serial=azos-efi,drive=efi-nvme \
+    -drive file=$(QEMU_VOLUME),format=raw,if=none,id=efi-nvme -device nvme,serial=azos-efi,drive=efi-nvme,bootindex=1 \
     $(subst virtio-net-device,virtio-net-pci$(comma)disable-legacy=on,$(QEMU_NIC))
 
 X86_PC_ESP := $(OUT_BUILD)/x86-pc-esp

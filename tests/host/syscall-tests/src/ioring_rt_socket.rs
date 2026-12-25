@@ -42,7 +42,7 @@ fn rt_net_entries_open() {
     azos_net::shim_fwd::arm(azos_net::shim_fwd::Fwd { ip: me, mask: [255, 255, 255, 0], ..Default::default() });
     assert_eq!(azos_net::socket_bind(mine, &azos_net::SockAddr::v4([0; 4], 7774)), 0);
     assert_eq!(azos_net::socket::socket_connect(mine, &azos_net::SockAddr::v4(me, 7774), 0), 0);
-    let rw = grant::<Socket>(s.tid, CapPerms::READ.union(CapPerms::WRITE), mine as u32) as u32;
+    let rw = grant::<Socket>(s.tid, CapPerms::READ.union(CapPerms::WRITE), mine as u32);
     let len = CONNECT_REQ_LEN as u32;
     let req = ConnectReq::new(SockAddr::v4([10, 0, 0, 9], 9000), u64::MAX);
     unsafe { (&mut (*ring).data_buf)[..CONNECT_REQ_LEN].copy_from_slice(&req.to_bytes()) };

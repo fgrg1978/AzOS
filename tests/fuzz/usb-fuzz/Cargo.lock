@@ -45,6 +45,7 @@ dependencies = [
  "azos_common",
  "azos_crng",
  "azos_limits_core",
+ "azos_records",
 ]
 
 [[package]]
@@ -109,6 +110,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_input_wire"
+version = "0.1.0"
+
+[[package]]
 name = "azos_inspect"
 version = "0.1.0"
 
@@ -153,6 +158,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_records"
+version = "0.1.0"
+dependencies = [
+ "azos_limits_core",
+ "azos_rings",
+ "azos_seclog",
+]
+
+[[package]]
 name = "azos_rings"
 version = "0.1.0"
 dependencies = [
@@ -164,6 +178,13 @@ name = "azos_scsi"
 version = "0.1.0"
 dependencies = [
  "azos_drv_api",
+]
+
+[[package]]
+name = "azos_seclog"
+version = "0.1.0"
+dependencies = [
+ "azos_rings",
 ]
 
 [[package]]
@@ -188,8 +209,35 @@ dependencies = [
 name = "azos_usb_fuzz"
 version = "0.0.0"
 dependencies = [
+ "azos_usb_hid_tests",
  "azos_usb_tests",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "azos_usb_hid"
+version = "0.1.0"
+dependencies = [
+ "azos_decision",
+ "azos_devif",
+ "azos_input_wire",
+ "azos_limits_drivers",
+ "azos_rings",
+ "azos_usb",
+]
+
+[[package]]
+name = "azos_usb_hid_tests"
+version = "0.1.0"
+dependencies = [
+ "azos_decision",
+ "azos_devif",
+ "azos_input_wire",
+ "azos_limits",
+ "azos_rings",
+ "azos_usb",
+ "azos_usb_hid",
+ "azos_usb_tests",
 ]
 
 [[package]]

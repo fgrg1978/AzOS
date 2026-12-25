@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2018 Redox OS
+#
+# sysconf(_SC_PAGE_SIZE) answers with the platform's page size. limits.h names
+# none on AzOS: POSIX leaves PAGE_SIZE out where the value varies.
+diff --git a/src/header/unistd/sysconf/linux.rs b/src/header/unistd/sysconf/linux.rs
+--- a/src/header/unistd/sysconf/linux.rs
++++ b/src/header/unistd/sysconf/linux.rs
+@@ -167,3 +167,5 @@
+         _SC_VERSION => _POSIX_VERSION,
+-        _SC_PAGE_SIZE => PAGE_SIZE.try_into().unwrap_or(-1),
++        _SC_PAGE_SIZE => <platform::Sys as platform::Pal>::getpagesize()
++            .try_into()
++            .unwrap_or(-1),
+         _SC_RTSIG_MAX => (signal::SIGRTMAX - signal::SIGRTMIN)

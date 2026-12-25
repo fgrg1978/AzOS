@@ -130,8 +130,7 @@ impl TCache {
         let mut buf = [0usize; MAG];
         let (params, known) = (&mut self.params, &mut self.known);
         let got = w.locked(|h| {
-            let Some(par) = h.cache_params() else { return 0 };
-            *params = Some(par);
+            *params = Some(h.cache_params());
             let got = h.cache_refill(c, &mut buf[..want]);
             for &p in &buf[..got] {
                 if find(known, p).is_none() {

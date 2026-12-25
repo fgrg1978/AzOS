@@ -140,6 +140,8 @@ azos_sched_core = { path = "../../../crates/core/sched-core" }
 azos_abi = { path = "../../../crates/core/abi" }
 # The ask gate `rt_receipt::held_by_row` asks (the real hook, a model gate behind it).
 azos_common = { path = "../../../crates/core/common" }
+# The ACPI root arch/x86_64/src/firmware/acpi.rs reads through.
+azos_uefi = { path = "../../../arch/uefi" }
 # The lock order `topo.rs` tells lockdep.
 azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
 

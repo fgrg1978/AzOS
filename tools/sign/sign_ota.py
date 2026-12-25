@@ -47,7 +47,7 @@ Outputs:
 
 One signed manifest over the kernel (and its `.sig`, made here with the same key
 unless `--kernel-sig` names one), the topology, the configuration and the
-userspace images, followed by the parts: the file `pkg update` hands to the
+userspace images, followed by the parts: the file `azpkg update` hands to the
 installer (`crates/core/ota/src/update.rs` has the wire form). `--epoch` is the
 anti-rollback floor of the whole system: a device that has confirmed epoch N
 refuses a bundle below N. The signature is over a domain tag and the manifest
@@ -79,7 +79,7 @@ def kernel_sig(priv: sigalg.Signer, image: bytes, fw_version: int) -> bytes:
 
 # ── Whole-system update bundle (crates/core/ota/src/update.rs) ───────────────
 
-# The TPM floor is a bit field: epoch n is bit n - 1, so the driver's FLOOR_MAX
+# The TPM floor is a bit field over a few NV indexes, so the driver's FLOOR_MAX
 # is the highest epoch a device with OTA_FLOOR_TPM_NV can confirm. The number
 # is read from the driver, not repeated here.
 TPM_DRIVER = Path(azos_tools.ROOT) / "crates/drivers/tpm/src/tpm.rs"

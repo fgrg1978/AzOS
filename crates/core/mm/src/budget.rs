@@ -88,6 +88,9 @@ pub struct PageBudget {
     grown: AtomicU32,
     /// The limit as declared, before any growth.
     base: AtomicU32,
+    /// Charge and high mark (`charge << 32 | high`) and aging stamp when a pass last took nothing ([`PageBudget::note_dry`]).
+    dry_use: AtomicU64,
+    dry_aged: AtomicU64,
     /// Time the Domain's tasks wait for memory.
     pub stall: crate::stall::Stall,
 }
@@ -237,6 +240,8 @@ impl PageBudget {
             ceiling: AtomicU32::new(0),
             grown: AtomicU32::new(0),
             base: AtomicU32::new(0),
+            dry_use: AtomicU64::new(0),
+            dry_aged: AtomicU64::new(0),
             stall: crate::stall::Stall::new(),
         }
     }
@@ -273,6 +278,7 @@ impl PageBudget {
     /// The limit `limit` and its base, no ceiling, and the growth of the one
     /// before given back to the pool.
     fn declare(&self, limit: u32) {
+        self.dry_use.store(0, Ordering::Relaxed);
         self.limit.store(limit, Ordering::Relaxed);
         self.base.store(limit, Ordering::Relaxed);
         self.ceiling.store(0, Ordering::Relaxed);
@@ -305,6 +311,28 @@ impl PageBudget {
                 || (!cfg!(feature = "storm-no-resume-canary")
                     && self.cut_short.load(Ordering::Relaxed)
                     && used > self.low.load(Ordering::Relaxed)))
+    }
+
+    /// Over `high` with something a pass may still take: not found dry at this same charge, high mark and aging stamp. The
+    /// reclaim task's poll asks this, so a Domain that sits at its mark with nothing to give costs no pass until one moves.
+    /// Canary `reclaim-dry-ignored-canary`: a dry Domain asks for a pass every poll.
+    #[must_use]
+    pub fn wants_pass(&self) -> bool {
+        self.over_high()
+            && (cfg!(feature = "reclaim-dry-ignored-canary")
+                || self.dry_use.load(Ordering::Relaxed) != self.use_mark()
+                || self.dry_aged.load(Ordering::Relaxed) != self.aged.load(Ordering::Relaxed))
+    }
+
+    /// A pass of the Domain's own took nothing with room to store it, or the Domain is locked: none again until its charge,
+    /// its high mark (a new limit) or its pages' aging moves.
+    pub fn note_dry(&self) {
+        self.dry_aged.store(self.aged.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.dry_use.store(self.use_mark(), Ordering::Relaxed);
+    }
+
+    fn use_mark(&self) -> u64 {
+        u64::from(self.used.load(Ordering::Relaxed)) << 32 | u64::from(self.high.load(Ordering::Relaxed))
     }
 
     /// The storm stopped for want of room after freeing pages, so the next one
@@ -426,6 +454,11 @@ impl PageBudget {
     /// open storm. Called by the storm's driver only, after the frame is freed.
     pub fn storm_note_stored(&self, bytes_out: u32) {
         self.discharge(1);
+        self.storm_count_stored(bytes_out);
+    }
+
+    /// [`storm_note_stored`](Self::storm_note_stored) for a page whose charge went already.
+    pub fn storm_count_stored(&self, bytes_out: u32) {
         self.storm_pages.fetch_add(1, Ordering::Relaxed);
         self.storm_out.fetch_add(u64::from(bytes_out), Ordering::Relaxed);
     }
@@ -602,6 +635,62 @@ impl PageBudget {
     }
 }
 
+/// Pages of other Domains' memory one Domain uses, in an account of its own. Only what the Domain maps goes in, and a full
+/// account refuses the map: its own frames and kernel memory are never touched. `limit == 0` is unlimited.
+#[derive(Debug, Default)]
+pub struct Borrowed {
+    used: AtomicU32,
+    limit: AtomicU32,
+}
+
+impl Borrowed {
+    pub const fn new() -> Self {
+        Self { used: AtomicU32::new(0), limit: AtomicU32::new(0) }
+    }
+
+    #[must_use]
+    pub fn used(&self) -> u32 { self.used.load(Ordering::Acquire) }
+
+    #[must_use]
+    pub fn limit(&self) -> u32 { self.limit.load(Ordering::Relaxed) }
+
+    /// [`borrow_limit_for`] derives it from the Domain's frame limit.
+    pub fn set_limit(&self, pages: u32) {
+        self.limit.store(pages, Ordering::Relaxed);
+    }
+
+    /// Count `pages`, all or none. `false` past the ceiling.
+    pub fn charge(&self, pages: u32) -> bool {
+        let limit = self.limit();
+        let fits = |used: u32| used.checked_add(pages).filter(|&next| limit == 0 || next <= limit);
+        self.used.fetch_update(Ordering::AcqRel, Ordering::Relaxed, fits).is_ok()
+    }
+
+    pub fn discharge(&self, pages: u32) {
+        let _ = self.used.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |used| Some(used.saturating_sub(pages)));
+    }
+
+    /// The slot is another Domain's.
+    pub fn reset(&self) {
+        self.used.store(0, Ordering::Release);
+        self.limit.store(0, Ordering::Relaxed);
+    }
+}
+
+/// How many pages of others' memory a Domain with a frame limit of `pages` may use: `pct` percent of it, and at least
+/// `min_kib`. No frame limit, no ceiling.
+#[must_use]
+pub const fn borrow_limit_for(pages: u32, pct: u32, min_kib: u32) -> u32 {
+    let (share, least) = (pages as u64 * pct as u64 / 100, min_kib as u64 / 4);
+    let most = if share > least { share } else { least };
+    match (pages, most) {
+        (0, _) => 0,
+        (_, 0) => 1,
+        (_, n) if n > u32::MAX as u64 => u32::MAX,
+        (_, n) => n as u32,
+    }
+}
+
 /// Kernel objects charged to the Domain they are made for. Fixed pools, so
 /// each object has a constant size, charged when claimed and returned when released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,16 +851,8 @@ impl KmemBudget {
         }
     }
 
-    /// Slot storage for a page already admitted to the frame budget. Only the
-    /// kernel-memory ceiling can refuse the touch. Both ledgers count the frame.
-    pub fn charge_slot_frame(&self, frames: &PageBudget, bytes: u64) -> Result<(), KmemRefusal> {
-        self.charge(KmemClass::PageTable, bytes)?;
-        frames.charge_restore(1);
-        Ok(())
-    }
-
     /// Charge `bytes` whatever the limit says: memory the Domain was promised
-    /// (a reserved page's first table). The ledger may pass its limit.
+    /// (what a reserved page's first touch needs) or must pay for. The ledger may pass its limit.
     /// Canary `kmem-promised-refused-canary`: past the limit it is dropped.
     pub fn charge_unrefused(&self, class: KmemClass, bytes: u64) {
         if bytes == 0 { return; }

@@ -11,6 +11,12 @@ pub mod i2c_txn;
 #[cfg(feature = "i2c-dw")]
 pub mod i2c_dw;
 
+/// The SMBus of a PC's chipset, as bus [`smbus::BUS`].
+#[cfg(feature = "smbus-i801")]
+pub mod smbus;
+#[cfg(feature = "smbus-i801")]
+pub mod smbus_i801;
+
 // The K1 advances an I²C transfer one byte per step.
 #[cfg(feature = "spacemit")]
 pub mod i2c_k1;

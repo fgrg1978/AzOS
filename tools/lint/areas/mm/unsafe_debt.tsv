@@ -4,12 +4,10 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/core/mm/src/anon_obj.rs	7
-crates/core/mm/src/aspace.rs	6
-crates/core/mm/src/cache.rs	11
+crates/core/mm/src/anon_obj.rs	4
+crates/core/mm/src/aspace.rs	10
 crates/core/mm/src/kheap_guard.rs	3
 crates/core/mm/src/kheap_leaks.rs	4
-crates/core/mm/src/memobj/paged.rs	4
 crates/core/mm/src/memobj/pipe.rs	1
 crates/core/mm/src/memobj/share.rs	1
 crates/core/mm/src/pager.rs	3

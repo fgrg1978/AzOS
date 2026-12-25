@@ -109,9 +109,9 @@ mod service {
 
     struct Stand {
         enrolled: bool,
-        verdict: Result<u32, u32>,
+        verdict: Result<u64, u32>,
         /// The answer to the question whether a first user can be made.
-        may_make: Result<u32, u32>,
+        may_make: Result<u64, u32>,
         made: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS], u64)>,
         spawn: Result<u32, isize>,
         verified: Vec<([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS])>,
@@ -149,14 +149,14 @@ mod service {
         fn enrolled(&mut self) -> bool {
             self.enrolled
         }
-        fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32> {
+        fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u64, u32> {
             self.verified.push((user, *credential));
             if self.locked == Some(user) {
                 return Err(1);
             }
             self.verdict
         }
-        fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u32, u32> {
+        fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u64, u32> {
             if user == [0; NAME_WORDS] {
                 return self.may_make;
             }
@@ -212,7 +212,7 @@ mod service {
         assert_eq!(d.borrow().k.verified.len(), 1, "a login against no gate is not even asked");
     }
 
-    fn first(verdict: Result<u32, u32>) -> RefCell<Daemon<Stand>> {
+    fn first(verdict: Result<u64, u32>) -> RefCell<Daemon<Stand>> {
         let mut s = Stand::new(false);
         (s.may_make, s.verdict) = (Ok(0), verdict);
         RefCell::new(Daemon::new(s))
@@ -238,9 +238,14 @@ mod service {
         assert_eq!(c.login(alice(), cred()).unwrap(), status::STARTED);
     }
 
+    /// A busy record store is "not now", never a wrong code.
+    ///
+    /// Mutant `logind-busy-is-refused`.
     #[test]
     fn refused_first_user_asks_again() {
-        for (code, want, then) in [(1, status::REFUSED, state::FIRST_USER), (3, status::NOT_READY, state::FIRST_USER), (7, status::REFUSED, state::LOCKED)] {
+        let answers = [(1, status::REFUSED, state::FIRST_USER), (3, status::NOT_READY, state::FIRST_USER), (6, status::NOT_NOW, state::FIRST_USER),
+                       (7, status::REFUSED, state::LOCKED)];
+        for (code, want, then) in answers {
             let d = first(Err(code));
             let mut c = LoginClient::new(Loop(&d));
             assert_eq!(c.first(alice(), cred(), 7).unwrap(), want, "outcome {code}");

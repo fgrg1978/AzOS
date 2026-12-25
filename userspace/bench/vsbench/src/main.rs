@@ -283,6 +283,9 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threa
     // TCP bulk against a host peer. Only a boot with a NIC and a peer measures it (the TCP pass of `tools/bench/vsbench_compare.sh`). Every other boot prints one line and moves on.
     if lanes.on(b"tcp") { net::tcp_bulk_lanes(abi, floor_ns); }
 
+    // Only when named: it needs a second NIC and a frame source on the host (the `nicq` pass of `tools/bench/vsbench_nicq.sh`).
+    if !lanes.is_all() && lanes.on(b"nicq") { net::nicq_lanes(abi, floor_ns); }
+
     if lanes.on(b"switch") { proc::loaded_switch_lane(abi, floor_ns, unloaded_yield_ns); }
 
     // Only when named: it forks hogs that fill every hart for about a second.
@@ -303,10 +306,17 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threa
 #[cfg(feature = "azos")]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
-    // x86_64: the TSC's rate against this kernel's vDSO ns clock, before any lane reads it.
-    // arch-only: only the TSC's rate is measured (bench_core::TSC_HZ).
-    #[cfg(target_arch = "x86_64")]
-    if !tsc_calibrate(&abi_azos::AzosAbi, azos_libsys::vdso_now_ns) { azos_libsys::exit(1); }
+    // riscv64: the rate the kernel publishes for the `time` CSR. x86_64: the TSC against the vDSO's ns clock, as on Linux.
+    // arch-only: aarch64's counter states its own rate (bench_core::counter_hz).
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let hz = if bench_core::RATE_PUBLISHED {
+            Some(azos_libsys::vdso_counter_hz()).filter(|&hz| hz != 0)
+        } else {
+            bench_core::calibrate_counter(azos_libsys::vdso_now_ns)
+        };
+        if !counter_rate(&abi_azos::AzosAbi, hz) { azos_libsys::exit(1); }
+    }
     run(&abi_azos::AzosAbi);
     azos_libsys::exit(0);
 }
@@ -333,11 +343,11 @@ extern "C" fn linux_main(sp: usize) -> ! {
     }
     // Resolve the vDSO before measuring, while the initial stack is still intact.
     abi_linux::vdso_init(sp);
-    // x86_64: the TSC's rate against CLOCK_MONOTONIC through the trap (AzOS uses its own ns clock the same way).
-    // arch-only: only the TSC's rate is measured (bench_core::TSC_HZ).
-    #[cfg(target_arch = "x86_64")]
-    if !tsc_calibrate(&abi_linux::LinuxAbi,
-                      || <abi_linux::LinuxAbi as Vdso>::clock_syscall(&abi_linux::LinuxAbi)) {
+    // The counter against CLOCK_MONOTONIC through the trap: Linux tells a program neither rate.
+    // arch-only: aarch64's counter states its own rate (bench_core::counter_hz).
+    #[cfg(not(target_arch = "aarch64"))]
+    if !counter_rate(&abi_linux::LinuxAbi, bench_core::calibrate_counter(
+                     || <abi_linux::LinuxAbi as Vdso>::clock_syscall(&abi_linux::LinuxAbi))) {
         abi_linux::drain_console();
         abi_linux::exit(1);
     }
@@ -346,22 +356,20 @@ extern "C" fn linux_main(sp: usize) -> ! {
     abi_linux::exit(0)
 }
 
-/// x86_64: `[VSBENCH] tsc-hz = N`. About 1,000,000,000 under QEMU `-icount shift=0`. Anything else means every lane is on another scale. Refuses the run when the ns clock does not advance.
-// arch-only: only the TSC's rate is measured (bench_core::TSC_HZ).
-#[cfg(target_arch = "x86_64")]
-fn tsc_calibrate(abi: &impl Abi, now_ns: impl Fn() -> u64) -> bool {
-    match bench_core::calibrate_tsc(now_ns) {
-        Some(hz) => {
-            abi.write(b"[VSBENCH] tsc-hz = ");
-            put_u(abi, hz);
-            abi.write(b"\n");
-            true
-        }
-        None => {
-            abi.write(b"[VSBENCH] tsc-calibrate: REFUSED (the ns clock does not advance)\n");
-            false
-        }
-    }
+/// `[VSBENCH] counter-hz = N`, the scale of every lane: about 1,000,000,000 on x86_64 under QEMU `-icount shift=0`, the
+/// machine's timebase on riscv64. Refuses the run without a rate.
+// arch-only: aarch64's counter states its own rate (bench_core::counter_hz).
+#[cfg(not(target_arch = "aarch64"))]
+fn counter_rate(abi: &impl Abi, hz: Option<u64>) -> bool {
+    let Some(hz) = hz else {
+        abi.write(b"[VSBENCH] counter-hz: REFUSED (no rate published, or the ns clock does not advance)\n");
+        return false;
+    };
+    bench_core::set_counter_hz(hz);
+    abi.write(b"[VSBENCH] counter-hz = ");
+    put_u(abi, hz);
+    abi.write(b"\n");
+    true
 }
 
 #[cfg(any(feature = "azos", feature = "linux"))]

@@ -31,6 +31,7 @@ pub mod admit;
 pub mod api;
 pub mod apply;
 pub mod container;
+pub mod driver;
 pub mod index;
 pub mod meta;
 pub mod receipt;
@@ -39,6 +40,7 @@ pub mod step;
 pub mod verify;
 
 pub use admit::{admit, Admitted, Device};
+pub use driver::Driver;
 pub use step::Step;
 pub use container::{key_id, message, Package, ParseError, SigAlg, MESSAGE_LEN};
 pub use meta::{HwClass, Image, Meta, MetaError, MAX_API, MAX_IMAGES};
@@ -114,6 +116,17 @@ pub enum Refusal {
         /// Which received name in that row.
         receive: u16,
     },
+    /// Row `row` is of a class the signer's ceiling does not list.
+    OutsideClass(u16),
+    /// Row `row` names a principal other than its class's.
+    OutsidePrincipal(u16),
+    /// Row `row` asks for a key that is not a package's to choose, or for more of it than a package has.
+    OutsideKey {
+        /// Which of the rows this package added.
+        row: u16,
+        /// Which key.
+        key: azos_topology::PackageKey,
+    },
     /// Row `row` asks for real-time scheduling and the signer may not.
     RealTime(u16),
     /// Row `row` asks for more frames than the signer's ceiling.
@@ -130,6 +143,13 @@ pub enum Refusal {
     DeferredFiller(u16),
     /// Image `n` declares a call no package's program may make.
     Profile(u16),
+    /// Device grant `grant` of row `row` is of no device the package's `[driver]` matches, or the package has no `[driver]`.
+    OutsideMatch {
+        /// Which of the rows this package added.
+        row: u16,
+        /// Which grant in that row.
+        grant: u16,
+    },
     /// The merged topology is refused by admission.
     Admission(AdmissionError),
     /// Refused by the boot-time apply after the installer admitted it.
@@ -164,6 +184,9 @@ impl Refusal {
             Refusal::Rows(e) => (Step::Rows.number(), if cfg!(feature = "pkg-rows-reason-canary") { 0 } else { e.code() as u64 }),
             Refusal::RowsImages => (Step::RowsImages.number(), 0),
             Refusal::OutsideWarrants { row, grant } => (Step::OutsideWarrants.number(), (row as u64) << 12 | (grant as u64 & 0xFFF)),
+            Refusal::OutsideClass(r) => (Step::OutsideWarrants.number(), (r as u64) << 12 | step::WARRANT_CLASS),
+            Refusal::OutsidePrincipal(r) => (Step::OutsideWarrants.number(), (r as u64) << 12 | step::WARRANT_PRINCIPAL),
+            Refusal::OutsideKey { row, key } => (Step::OutsideWarrants.number(), (row as u64) << 12 | step::warrant_key(key)),
             Refusal::RealTime(r) => (Step::RealTime.number(), r as u64),
             Refusal::Frames(r) => (Step::Frames.number(), r as u64),
             Refusal::Admission(e) => (Step::Admission.number(), e.code() as u64),
@@ -176,6 +199,8 @@ impl Refusal {
             Refusal::Boot(apply::BootWhy::StageName) => (Step::Volume.number(), 2),
             Refusal::Boot(apply::BootWhy::Duplicate) => (Step::Volume.number(), 3),
             Refusal::Boot(apply::BootWhy::Binding) => (Step::Volume.number(), 4),
+            Refusal::Boot(apply::BootWhy::NoVolume) => (Step::Volume.number(), 5),
+            Refusal::Boot(apply::BootWhy::Fewer) => (Step::Volume.number(), 6),
             Refusal::Index(w) => (Step::Index.number(), w as u64),
             Refusal::Upgrade(w) => (Step::Upgrade.number(), w as u64),
             Refusal::FloorQuota(q) => (Step::FloorQuota.number(), q as u64),
@@ -184,6 +209,7 @@ impl Refusal {
             Refusal::Required(r) => (Step::Required.number(), r as u64),
             Refusal::DeferredFiller(i) => (Step::DeferredFiller.number(), i as u64),
             Refusal::Profile(i) => (Step::Profile.number(), i as u64),
+            Refusal::OutsideMatch { row, grant } => (Step::OutsideMatch.number(), (row as u64) << 12 | (grant as u64 & 0xFFF)),
         };
         step << 24 | low
     }

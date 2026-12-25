@@ -7,6 +7,7 @@ use azos_abi::cap::{ty, CapType};
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_caps::cap::targets::{File, Port};
+use azos_abi::cap::DirRights;
 use azos_caps::cap::{Cap, CapError, CapPerms};
 use std::sync::Mutex;
 
@@ -119,7 +120,7 @@ fn ring3_caller(tid: u32) -> Scene {
     // An open is made beneath a directory capability (Storage L12); the
     // topology mints it, so the scene does.
     azos_caps::file_cap::reset_for_tests();
-    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
+    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", DirRights::WORK).expect("tree grant");
     DIR.store(dir.raw().user_word(tid), std::sync::atomic::Ordering::Relaxed);
 
     let path = b"F.TXT\0";

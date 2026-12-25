@@ -62,35 +62,22 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
     #[cfg(feature = "pt-protection")]
     if azos_mm::ptprot::keyed() {
         use azos_arch::ArchPlatform;
-        if !azos_arch::ARCH.pt_lock_this_cpu() {
-            azos_records::kerr!("[SMP] FAILED: CPU {} cannot deny writes to the page-table pool (CR4.PKS / IA32_PKRS did not take); halting it", cpu);
-            azos_arch::cpu::halt_forever();
+        if !azos_arch::ARCH.pt_lock_this_cpu() || (last_cpu(cpu) && canary!("ap-ptlock-fail-last")) {
+            crate::boot::smp::refuse_this_cpu(cpu, azos_decision::numbers::CpuFact::PageTableLock, 0, 1);
         }
         kprintln!("[MM] CPU {}: page-table pool write-protected", cpu);
     }
     // The boot CPU's patch, before this CPU's CPUID and its mitigation MSRs.
     super::ext::ucode::this_cpu(cpu);
-    // `wake_harts` waits for this. The hold below would miss that window.
-    crate::boot::smp::refuse_if_it_differs(cpu);
+    // CPUID first: the registers below are written from it. `wake_harts` waits for the verdict, so the hold comes after.
+    crate::boot::smp::park_if_it_differs(cpu);
+    check_protection(cpu);
+    azos_sched::smp::note_cpu_checked(cpu, false);
     // Held here, interrupts off, until every CPU has recorded. No CPU enters the scheduler before that.
     super::ext::hybrid::record_level_this_cpu(cpu);
     azos_arch::ext::hybrid::record_this_cpu(cpu);
     while !CORE_TYPES_RELEASE.load(Ordering::Acquire) {
         core::hint::spin_loop();
-    }
-    let caps = crate::boot_hooks::paging_caps();
-    let _ = azos_arch::mmu::cpu::setup_paging_regs(&caps);
-    let st = azos_arch::mmu::cpu::enable_access_protection(&caps);
-    // CR4.CET and IA32_S_CET are per CPU.
-    let ibt = crate::boot_hooks::enable_ibt();
-    // Per core. A no-op unless the boot CPU wanted it.
-    let split_lock = azos_arch::ext::splitlock::enable_this_cpu();
-    // A CPU whose CPUID lacks a `require`d guard was refused before this point (`cpu_commitments`). Here the register did not take: `wake_harts` already counted it online, and `clac` follows the boot CPU's SMAP.
-    let mine = protection(&st, ibt, split_lock);
-    let boot = BOOT_PROTECTION.load(Ordering::Acquire);
-    if mine != boot {
-        azos_records::kerr!("[SMP] FAILED: CPU {} runs protection {:#x}, the boot CPU {:#x} \
-            (bits: NXE WP PGE PCIDE SMEP SMAP UMIP IBT SPLIT-LOCK PKS)", cpu, mine, boot);
     }
     // IA32_SPEC_CTRL, EFER.AIBRS, DE_CFG, MCU_OPT_CTRL are per CPU. The boot CPU decided.
     azos_arch::ext::mitigations::apply_this_cpu();
@@ -103,6 +90,33 @@ pub extern "C" fn x86_64_secondary_entry(cpu: usize) -> ! {
         }
     }
     crate::boot::smp::secondary_main(cpu)
+}
+
+fn last_cpu(cpu: usize) -> bool {
+    cpu + 1 == azos_percpu::nr_cpu_ids()
+}
+
+/// Set this CPU's paging and protection registers and compare what they read back with the boot CPU's. Returns only for a CPU that may run.
+fn check_protection(cpu: usize) {
+    use azos_arch::cpu::guards::{join, prot, Join};
+    use azos_decision::numbers::CpuFact;
+    let caps = crate::boot_hooks::paging_caps();
+    let _ = azos_arch::mmu::cpu::setup_paging_regs_secondary(&caps);
+    let st = azos_arch::mmu::cpu::enable_access_protection_secondary(&caps);
+    // CR4.CET and IA32_S_CET are per CPU.
+    let ibt = crate::boot_hooks::enable_ibt();
+    // Per core. A no-op unless the boot CPU wanted it.
+    let split_lock = azos_arch::ext::splitlock::enable_this_cpu();
+    let mut mine = protection(&st, ibt, split_lock);
+    if last_cpu(cpu) && canary!("ap-protection-mismatch-last") {
+        mine ^= prot::SMEP;
+    }
+    let boot = BOOT_PROTECTION.load(Ordering::Acquire);
+    match join(mine, boot, azos_limits::X86_AP_PROTECTION_REQUIRED) {
+        Join::Same => {}
+        Join::Differs => crate::boot::smp::note_difference(cpu, CpuFact::ProtectionRegister, mine as u64, boot as u64, true),
+        Join::Refused => crate::boot::smp::refuse_this_cpu(cpu, CpuFact::ProtectionRegister, mine as u64, boot as u64),
+    }
 }
 
 /// Set once. A CPU that comes up later finds it set.
@@ -128,10 +142,11 @@ static BOOT_PROTECTION: AtomicU32 = AtomicU32::new(0);
 /// A CPU's paging and protection readback, one bit each: what a secondary
 /// compares with the boot CPU's.
 fn protection(st: &azos_arch::mmu::PagingState, ibt: bool, split_lock: bool) -> u32 {
-    [st.nxe, st.wp, st.pge, st.pcide, st.smep, st.smap, st.umip, ibt, split_lock, st.pks]
+    use azos_arch::cpu::guards::prot;
+    [(st.nxe, prot::NXE), (st.wp, prot::WP), (st.pge, prot::PGE), (st.pcide, prot::PCIDE), (st.smep, prot::SMEP),
+     (st.smap, prot::SMAP), (st.umip, prot::UMIP), (ibt, prot::IBT), (split_lock, prot::SPLIT_LOCK), (st.pks, prot::PKS)]
         .iter()
-        .enumerate()
-        .fold(0, |w, (i, &on)| w | (on as u32) << i)
+        .fold(0, |w, &(on, bit)| if on { w | bit } else { w })
 }
 
 /// Ticks a secondary must take before it counts as running its timer.
@@ -165,8 +180,11 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     kprintln!("[SMP] Starting {} secondary CPU(s) via INIT-SIPI-SIPI...", num_cpus.saturating_sub(1));
     super::ext::hybrid::record_level_this_cpu(0);
     azos_arch::ext::hybrid::record_this_cpu(0);
+    let from = azos_arch::Cpu::now_ticks(&azos_arch::ARCH);
     // SAFETY: boot CPU, once, after the per-CPU areas and stacks exist.
     let online = unsafe { azos_sched::smp::wake_harts(num_cpus) };
+    let took = azos_arch::Cpu::now_ticks(&azos_arch::ARCH).wrapping_sub(from) / (azos_arch::timer::TICK_HZ / 1_000_000).max(1);
+    kprintln!("[SMP] {} of {} CPU(s) running after {} us", online, num_cpus, took);
     if online != num_cpus {
         azos_records::kwarn!("[SMP] WARNING: only {}/{} CPUs started — degraded to {} online CPU(s)",
             online, num_cpus, online);

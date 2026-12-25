@@ -3,6 +3,7 @@
 //! The decode of one ISA's trap frame, which the generic trap policy reads.
 
 use crate::SyscallFrame;
+pub use azos_abi::exit_note::FaultKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrapClass {
@@ -27,6 +28,9 @@ pub trait Frame: SyscallFrame {
 
     fn fault_is_fetch(&self) -> bool;
 
-    /// `None` is fatal even from user mode (#DF, #MC, SError, FIQ).
-    fn user_kill_status(&self) -> Option<i32>;
+    /// The hardware error this exception reports, if it is one: asked before anything else about the exception.
+    fn hw_error(&self) -> Option<crate::ras::HwError>;
+
+    /// The kind the task's exit note carries. `None`: not the task's, fatal even from user mode (#DF, #MC, a machine's SError, FIQ).
+    fn user_kill_status(&self) -> Option<FaultKind>;
 }

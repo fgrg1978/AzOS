@@ -190,11 +190,12 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         })
     }
 
+    /// `stsValid` qualifies `expect` and `dataAvail` only: a TPM in Ready may leave it clear while it reports a burst (QEMU's TIS does).
     fn wait_burst(&mut self) -> Result<u32, Error> {
         let a = self.timeouts.a_us;
         self.poll(Wait::Burst, a, |t| {
             let s = t.status()?;
-            Ok(if s as u8 & sts::VALID != 0 && sts_burst(s) != 0 { Some(s) } else { None })
+            Ok(if sts_burst(s) != 0 { Some(s) } else { None })
         })
     }
 
@@ -329,7 +330,8 @@ impl<R: TisRegs, C: Clock> Tis<R, C> {
         let mut got = 0;
         while got < buf.len() {
             let s = self.wait_burst()?;
-            if s as u8 & sts::DATA_AVAIL == 0 {
+            let avail = sts::VALID | sts::DATA_AVAIL;
+            if s as u8 & avail != avail {
                 return Err(Error::Truncated);
             }
             let n = (sts_burst(s) as usize).min(buf.len() - got);

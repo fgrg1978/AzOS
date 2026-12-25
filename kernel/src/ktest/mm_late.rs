@@ -52,6 +52,56 @@ azos_ktest::ktest_late! {
     }
 }
 
+// The object table past its boot segment: one Domain's 200 objects grow it, and the reference of a released object
+// never resolves again. Needs a ceiling of 432 or more (MAX_MEMOBJS of the desktop cells).
+// Canary `memobj-table-fixed-canary`: the table stays at its boot segment and an object below 200 is refused.
+azos_ktest::ktest_late! {
+    fn two_hundred_objects_grow_the_table() {
+        use azos_ipc::memobj::{memobj_create_spec, memobj_describe_ref, memobj_release_ref, MemPerms, MemSpec, MAX_MEMOBJS_PER_DOMAIN};
+        const N: usize = 200;
+        if MAX_MEMOBJS_PER_DOMAIN < N + 16 {
+            return azos_ktest::skip!("needs MAX_MEMOBJS of 432 or more");
+        }
+        let tid = azos_sched::scheduler::current_task_tid();
+        let mut refs = [0u32; N];
+        let mut made = 0;
+        let mut why = None;
+        while made < N {
+            match memobj_create_spec(tid, 1, &MemSpec::anon(MemPerms::ReadWrite)) {
+                Ok(r) => {
+                    refs[made] = r;
+                    made += 1;
+                }
+                Err(_) => {
+                    why = Some("an object below 200 was refused");
+                    break;
+                }
+            }
+        }
+        if why.is_none() {
+            let old = refs[0];
+            refs[0] = 0;
+            if memobj_release_ref(tid, old).is_err() {
+                why = Some("the first object was not released");
+            } else {
+                match memobj_create_spec(tid, 1, &MemSpec::anon(MemPerms::ReadWrite)) {
+                    Ok(r) => {
+                        refs[0] = r;
+                        if r == old || memobj_describe_ref(old).is_ok() {
+                            why = Some("the released object's reference resolves again");
+                        }
+                    }
+                    Err(_) => why = Some("no object after a release"),
+                }
+            }
+        }
+        for &r in refs[..made].iter().filter(|&&r| r != 0) {
+            let _ = memobj_release_ref(tid, r);
+        }
+        why.map_or(Ok(()), Err)
+    }
+}
+
 // The runtime entries of swap on extents: a row that does not exist is no swap, and an area is given back only through the row it was attached for.
 azos_ktest::ktest_late! {
     fn swap_ctl_refuses_what_it_cannot_do() {
@@ -406,7 +456,7 @@ azos_ktest::ktest_late! {
             free_frames();
             return Err("no address space for the child");
         };
-        let cloned = pager::fork_clone(a, c).is_ok();
+        let cloned = pager::fork_clone(&azos_sched::group::mm_lock(), a, c).is_ok();
         drop(hold);
         let gave = vmm::translate(cpt, SHARED) == Some(sp);
         let withheld = vmm::translate(cpt, OWN).is_none();
@@ -452,7 +502,7 @@ azos_ktest::ktest_late! {
         unsafe { core::ptr::write_volatile(word, MARK) };
         let spec = azos_sched::MemSpec {
             limit: 0, locked: true, row: ROW, instances: 1, huge_mib: (bytes >> 20) as u16,
-            kmem_kib: 0, ceiling: 0, partition: 0,
+            kmem_kib: 0, ceiling: 0, partition: 0, wide_va: false,
         };
         let Ok(pt) = vmm::create_pagetable() else {
             azos_sched::scheduler::row_arena_release(ROW);
@@ -552,7 +602,7 @@ azos_ktest::ktest_late! {
             let _ = aspace::destroy(a);
             return Err("no address space for the child");
         };
-        let cloned = pager::fork_clone(a, c).is_ok_and(|uncommitted| uncommitted == 0);
+        let cloned = pager::fork_clone(&azos_sched::group::mm_lock(), a, c).is_ok_and(|uncommitted| uncommitted == 0);
         drop(hold);
         let shared = (0..PAGES).all(|i| {
             let va = BASE + i * page;

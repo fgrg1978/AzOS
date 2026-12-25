@@ -11,7 +11,7 @@
 config USERSPACE_RG
     bool "RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep)"
     depends on !HWCLASS_EMBEDDED
-    default y if PRESET_DESKTOP || PRESET_SERVER
+    default y if USE_DESKTOP || PRESET_SERVER
     default n
     help
       ripgrep, a recursive line-oriented search (`rg PATTERN [PATH]`), ported to
@@ -28,7 +28,7 @@ config USERSPACE_RG
 config USERSPACE_FD
     bool "FD.ELF: fd 10.5.2 (third_party/ports/fd-find)"
     depends on !HWCLASS_EMBEDDED
-    default y if PRESET_DESKTOP || PRESET_SERVER
+    default y if USE_DESKTOP || PRESET_SERVER
     default n
     help
       fd, a file finder (`fd PATTERN [PATH]`), ported to the native SDK std
@@ -44,7 +44,7 @@ config USERSPACE_FD
 config USERSPACE_KIBI
     bool "KIBI.ELF: kibi 0.3.3 (third_party/ports/kibi)"
     depends on !HWCLASS_EMBEDDED
-    default y if PRESET_DESKTOP || PRESET_SERVER
+    default y if USE_DESKTOP || PRESET_SERVER
     default n
     help
       kibi, a small text editor (`kibi FILE`), ported to the native SDK std

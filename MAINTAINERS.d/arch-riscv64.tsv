@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch-riscv64: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 config/arch/Kconfig.isa-riscv64	arch-riscv64
+sdk/targets/riscv64gc-unknown-azos.json	arch-riscv64
 sdk/targets/riscv64imac-unknown-azos.json	arch-riscv64
 arch/riscv/**	arch-riscv64
 kernel/src/entry/riscv64/**	arch-riscv64

@@ -12,8 +12,9 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/energy	0	0	0	0	1	0
 crates/drivers/board	8	1	1	0	0	100
-crates/drivers/dtb	123	51	0	0	0	100
+crates/drivers/dtb	36	33	0	0	0	88
 crates/drivers/firmware	0	1	0	0	0	100
 crates/drivers/power	0	0	0	0	1	0
 crates/drivers/soc	0	0	0	0	1	0
 crates/drivers/thermal	0	0	0	0	1	0
+crates/lib/fdt-write	0	0	0	0	1	0

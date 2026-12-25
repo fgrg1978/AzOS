@@ -48,7 +48,7 @@ pub(crate) fn resolve(tid: u32, raw: u64) -> Result<u32, i64> {
             }
         }
     }
-    let Some(handle) = crate::caps::open_handle(tid, raw).ok() else {
+    let Some(handle) = crate::caps::peek_handle(tid, raw) else {
         crate::handlers::note_typed_denial_for(tid, ty::THREAD, CapError::Stale);
         return Err(Status::CapStale.to_syscall_ret());
     };

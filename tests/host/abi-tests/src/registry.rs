@@ -81,12 +81,16 @@ fn serve_class_spares_reserved() {
     assert!(!reserved_op::is_reserved(ENDPOINT_DERIVE));
 }
 
-/// The file classes are numbered and the rest of `Node`'s are free.
+/// The file classes are numbered, and no op of one is served. Mutant `abi-undo-class-unnamed`.
 #[test]
 fn node_classes_are_numbered() {
     let node = CapKind::Node as u8;
-    for (class, name) in (CLASS_PER_KIND..CLASSES).zip([Some("WATCH"), Some("GROUP"), Some("VOLUME"), None, None, None]) {
+    for (class, name) in (CLASS_PER_KIND..CLASSES).zip([Some("WATCH"), Some("GROUP"), Some("VOLUME"), Some("SEND_SEALED"), Some("UNDO"), None]) {
         assert_eq!(op_class::name_of(node, class), name, "class {class}");
+        for n in 0..=255 {
+            let o = azos_abi::invoke::op(CapKind::Node, class, n);
+            assert_eq!(azos_abi::invoke::op_words(o), azos_abi::invoke::OP_UNLISTED, "class {class} op {n}");
+        }
     }
 }
 

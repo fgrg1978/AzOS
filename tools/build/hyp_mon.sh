@@ -48,13 +48,16 @@ sel=()
 [ -n "$FEATS" ] && sel=(--features "$FEATS")
 
 ( cd "$CRATE" && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
-    RUSTFLAGS="-C relocation-model=pic -C jump-tables=no -C link-arg=-Taarch64/hyp-mon.ld" \
+    RUSTFLAGS="-C relocation-model=pic -C jump-tables=no -C link-arg=-Taarch64/hyp-mon.ld -C link-arg=--fix-cortex-a53-843419" \
     CARGO_TARGET_DIR="$TGTDIR" \
     cargo build --release --target "$TARGET" -Z unstable-options --artifact-dir "$stage" \
       -Z build-std=core -Z build-std-features=compiler-builtins-mem ${sel+"${sel[@]}"} )
 
 SR="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin"
 NM="$SR/llvm-nm"; OBJCOPY="$SR/llvm-objcopy"; OBJDUMP="$SR/llvm-objdump"
+
+# Always on here: the monitor has no configuration of its own, and the veneers cost nothing where none is needed.
+python3 "$ROOT/tools/lint/a53_843419.py" "$ELF" || exit 1
 
 # Link invariant: no undefined symbol (a reference to a kernel symbol would be
 # one) and no dynamic relocation (a fully resolved static image).

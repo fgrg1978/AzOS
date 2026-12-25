@@ -8,6 +8,17 @@
 pub mod blk;
 pub mod feature;
 pub mod net;
+pub mod transport;
+
+/// Entries of a queue the driver wants `want` of, has room for `room` of and the device offers `offered` of (`QueueNumMax`): the most
+/// all three allow that is a power of two (split ring, section 2.7), since a legacy device need not offer one. `None`: no queue.
+pub const fn queue_entries(want: usize, room: usize, offered: u32) -> Option<u16> {
+    let most = if (offered as usize) < want { offered as usize } else { want };
+    if most == 0 || want > room || want > 1 << 15 {
+        return None;
+    }
+    Some(1 << most.ilog2())
+}
 
 /// `MagicValue`: "virt" as a little-endian word.
 pub const VIRTIO_MAGIC: u32 = 0x7472_6976;

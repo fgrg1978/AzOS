@@ -7,6 +7,7 @@
 //! A server that declares no failure contract restarts its dependents ([`Strategy::RestForOne`]). `escalate` is not restarted here.
 
 use azos_idl::OnFailure;
+use azos_personality::driver_env::{self, FOREIGN_DRIVER_ENVS};
 
 /// Components at once (Kconfig `COMPMGR_MAX_COMPONENTS`, at most 256: `order` holds `u8` indexes).
 pub const MAX_COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
@@ -14,11 +15,10 @@ pub const MAX_COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
 pub const NAME_MAX: usize = azos_limits::TOPOLOGY_NAME_MAX;
 /// Longest image directory kept (`/pkg/APPS` is 9).
 pub const DIR_MAX: usize = 16;
-/// Most modules one class server is handed (Kconfig `LX_MODULES_PER_SERVER`).
-pub const MODULES_MAX: usize = azos_limits::LX_MODULES_PER_SERVER;
-/// Most arguments a row may carry: a class server's module list, `MODULES_MAX`
-/// entries of at most `MODULE_ARG_MAX` bytes, space separated.
-pub const ARGS_MAX: usize = MODULES_MAX * (azos_abi::syscall_nr::MODULE_ARG_MAX + 1);
+/// Most modules a driver server is handed. 0 when this build serves no foreign driver environment.
+pub const MODULES_MAX: usize = driver_env::modules_per_server(FOREIGN_DRIVER_ENVS);
+/// Most bytes of arguments a row may carry: such a server's module list, space separated.
+pub const ARGS_MAX: usize = driver_env::module_list_bytes(FOREIGN_DRIVER_ENVS);
 /// Largest `burst` an [`Intensity`] may name.
 pub const BURST_MAX: usize = 16;
 
@@ -35,6 +35,7 @@ pub fn sleep_deadline(now: u64, wake_at: Option<u64>, unwatched: bool) -> u64 {
 }
 
 const _: () = assert!(MAX_COMPONENTS <= 256);
+const _: () = assert!(NAME_MAX + 1 + ARGS_MAX + 1 <= azos_limits::SPAWN_ARGS_MAX, "the longest module list does not fit a spawn");
 
 /// 64-bit words of a [`Set`].
 pub const WORDS: usize = MAX_COMPONENTS.div_ceil(64);
@@ -351,7 +352,7 @@ fn valid(r: &Row<'_>) -> Option<Restart> {
     let dir_ok = r.dir.len() <= DIR_MAX && (r.dir.is_empty() || r.dir[0] == b'/');
     let file = if r.dir.is_empty() { FAT_DIR.len() } else { r.dir.len() } + 1 + r.image.len() + 1;
     let located = dir_ok && if r.path.is_empty() { file <= RULE_PATH_MAX } else { declared_path_ok(r.path) };
-    let fits = r.image.len() <= NAME_MAX && r.args.len() <= ARGS_MAX;
+    let fits = r.image.len() <= NAME_MAX && (0..=ARGS_MAX).contains(&r.args.len());
     (!r.image.is_empty() && located && fits).then_some(restart)
 }
 

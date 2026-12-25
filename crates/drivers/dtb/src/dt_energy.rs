@@ -205,7 +205,7 @@ pub unsafe fn dtb_energy(ptr: *const u8) -> Option<DtEnergy> {
     let mut pending_depth = usize::MAX;
     let mut depth = 0usize;
     loop {
-        match unsafe { c.next() } {
+        match c.next() {
             Some(Tok::Begin) => {
                 depth += 1;
                 if depth >= ENERGY_SCAN_DEPTH {
@@ -279,75 +279,73 @@ pub unsafe fn dtb_energy(ptr: *const u8) -> Option<DtEnergy> {
                     continue;
                 }
                 let n = &mut st[depth];
-                unsafe {
-                    if c.name_is(name, b"device_type") {
-                        n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
-                    } else if c.name_is(name, b"compatible") {
-                        let v = c.bytes(off, len);
-                        n.is_table = compatible_has(v, b"operating-points-v2");
-                        n.is_idle = compatible_has(v, b"arm,idle-state") || compatible_has(v, b"riscv,idle-state");
-                    } else if c.name_is(name, b"status") {
-                        n.disabled = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"disabled"[..]);
-                    } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
-                        n.phandle = c.be32(off, 0);
-                    } else if c.name_is(name, b"reg") && (len == 4 || len == 8) {
-                        n.reg = if len == 8 {
-                            ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
-                        } else {
-                            c.be32(off, 0) as u64
-                        };
-                    } else if c.name_is(name, b"opp-shared") {
-                        n.shared = true;
-                    } else if len == 4 && c.name_is(name, b"operating-points-v2") {
-                        n.opp_table = c.be32(off, 0);
-                    } else if len == 4 && c.name_is(name, b"capacity-dmips-mhz") {
-                        n.cap = c.be32(off, 0);
-                    } else if c.name_is(name, b"cpu-idle-states") {
-                        let k = (len / 4).min(DT_ENERGY_CPU_IDLE);
-                        for i in 0..k {
-                            n.idle[i] = c.be32(off, i);
-                        }
-                        n.n_idle = k as u8;
-                    } else if c.name_is(name, b"opp-hz") {
-                        n.hz = if len >= 8 {
-                            ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
-                        } else if len >= 4 {
-                            c.be32(off, 0) as u64
-                        } else {
-                            0
-                        };
-                    } else if c.name_is(name, b"opp-microwatt") {
-                        let mut s = 0u64;
-                        for i in 0..len / 4 {
-                            s = s.saturating_add(c.be32(off, i) as u64);
-                        }
-                        n.uw = s;
-                    } else if c.name_is(name, b"opp-microvolt") {
-                        // `<target>` or `<target min max>` per supply. The first supply is the one read.
-                        n.uv = match len / 4 {
-                            1 => [c.be32(off, 0); 3],
-                            0 | 2 => [0; 3],
-                            _ => [c.be32(off, 0), c.be32(off, 1), c.be32(off, 2)],
-                        };
-                    } else if len == 4 && c.name_is(name, b"entry-latency-us") {
-                        n.entry = c.be32(off, 0);
-                    } else if len == 4 && c.name_is(name, b"exit-latency-us") {
-                        n.exit = c.be32(off, 0);
-                    } else if len == 4 && c.name_is(name, b"min-residency-us") {
-                        n.resid = c.be32(off, 0);
-                    } else if len == 4
-                        && (c.name_is(name, b"arm,psci-suspend-param") || c.name_is(name, b"riscv,sbi-suspend-param"))
-                    {
-                        n.suspend = Some(c.be32(off, 0));
-                    } else if c.name_is(name, b"local-timer-stop") {
-                        n.timer_stop = true;
-                    } else if c.name_is(name, b"idle-state-name") {
-                        let v = c.bytes(off, len);
-                        let s = v.split(|&b| b == 0).next().unwrap_or(&[]);
-                        let k = s.len().min(DT_ENERGY_NAME);
-                        n.name[..k].copy_from_slice(&s[..k]);
-                        n.name_len = k as u8;
+                if c.name_is(name, b"device_type") {
+                    n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
+                } else if c.name_is(name, b"compatible") {
+                    let v = c.bytes(off, len);
+                    n.is_table = compatible_has(v, b"operating-points-v2");
+                    n.is_idle = compatible_has(v, b"arm,idle-state") || compatible_has(v, b"riscv,idle-state");
+                } else if c.name_is(name, b"status") {
+                    n.disabled = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"disabled"[..]);
+                } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
+                    n.phandle = c.be32(off, 0);
+                } else if c.name_is(name, b"reg") && (len == 4 || len == 8) {
+                    n.reg = if len == 8 {
+                        ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
+                    } else {
+                        c.be32(off, 0) as u64
+                    };
+                } else if c.name_is(name, b"opp-shared") {
+                    n.shared = true;
+                } else if len == 4 && c.name_is(name, b"operating-points-v2") {
+                    n.opp_table = c.be32(off, 0);
+                } else if len == 4 && c.name_is(name, b"capacity-dmips-mhz") {
+                    n.cap = c.be32(off, 0);
+                } else if c.name_is(name, b"cpu-idle-states") {
+                    let k = (len / 4).min(DT_ENERGY_CPU_IDLE);
+                    for i in 0..k {
+                        n.idle[i] = c.be32(off, i);
                     }
+                    n.n_idle = k as u8;
+                } else if c.name_is(name, b"opp-hz") {
+                    n.hz = if len >= 8 {
+                        ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
+                    } else if len >= 4 {
+                        c.be32(off, 0) as u64
+                    } else {
+                        0
+                    };
+                } else if c.name_is(name, b"opp-microwatt") {
+                    let mut s = 0u64;
+                    for i in 0..len / 4 {
+                        s = s.saturating_add(c.be32(off, i) as u64);
+                    }
+                    n.uw = s;
+                } else if c.name_is(name, b"opp-microvolt") {
+                    // `<target>` or `<target min max>` per supply. The first supply is the one read.
+                    n.uv = match len / 4 {
+                        1 => [c.be32(off, 0); 3],
+                        0 | 2 => [0; 3],
+                        _ => [c.be32(off, 0), c.be32(off, 1), c.be32(off, 2)],
+                    };
+                } else if len == 4 && c.name_is(name, b"entry-latency-us") {
+                    n.entry = c.be32(off, 0);
+                } else if len == 4 && c.name_is(name, b"exit-latency-us") {
+                    n.exit = c.be32(off, 0);
+                } else if len == 4 && c.name_is(name, b"min-residency-us") {
+                    n.resid = c.be32(off, 0);
+                } else if len == 4
+                    && (c.name_is(name, b"arm,psci-suspend-param") || c.name_is(name, b"riscv,sbi-suspend-param"))
+                {
+                    n.suspend = Some(c.be32(off, 0));
+                } else if c.name_is(name, b"local-timer-stop") {
+                    n.timer_stop = true;
+                } else if c.name_is(name, b"idle-state-name") {
+                    let v = c.bytes(off, len);
+                    let s = v.split(|&b| b == 0).next().unwrap_or(&[]);
+                    let k = s.len().min(DT_ENERGY_NAME);
+                    n.name[..k].copy_from_slice(&s[..k]);
+                    n.name_len = k as u8;
                 }
             }
             Some(Tok::Nop) => {}

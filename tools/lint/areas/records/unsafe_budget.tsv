@@ -14,7 +14,7 @@ crates/core/chaos	0	0	0	0	1	0
 crates/core/decision	1	0	1	0	0	1
 crates/core/inspect	1	1	0	0	0	3
 crates/core/ktest	3	0	0	1	0	66
-crates/core/records	12	1	1	0	0	100
+crates/core/records	12	1	0	0	0	100
 crates/core/trace	26	0	1	0	0	30
 tools/forensic/decision_replay	0	0	0	0	1	-
 userspace/lib/audit	1	0	0	0	0	-

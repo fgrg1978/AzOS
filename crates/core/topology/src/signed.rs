@@ -78,6 +78,11 @@ pub enum SignedRefusal {
         /// `azos_arch_api::qos::Refusal` code.
         why: u8,
     },
+    /// `[storage] root` names another partition than the one the files were
+    /// read from.
+    BootVolume,
+    /// `dtb` names another source of the device tree than the one this boot read.
+    DeviceTree,
     /// The device's counter floor cannot be read, so no counter can be shown to be recent
     /// (Kconfig `TOPOLOGY_FLOOR_REFUSE_UNREADABLE`).
     FloorUnreadable,
@@ -87,8 +92,8 @@ impl SignedRefusal {
     /// The `detail` word of the flight-recorder record: bits 28..31 the step
     /// that refused (1 incomplete, 2 too large, 3 signature, 4 parse,
     /// 5 admission, 6 huge leaves, 7 SCHED.TOM hash, 8 wrong device,
-    /// 9 replay, 10 unbound, 11 unprovisioned, 12 partition,
-    /// 15 floor unreadable), bits 24..27 the
+    /// 9 replay, 10 unbound, 11 unprovisioned, 12 partition, 13 boot volume,
+    /// 14 device tree, 15 floor unreadable), bits 24..27 the
     /// file (1 CAPS, 2 SCHED, 0 none), bits 0..23 the step's own value: the
     /// `present` mask of an incomplete set, the missing-key bits of an unbound
     /// one, the replayed counter (saturated) of a replay, the file's major
@@ -110,6 +115,8 @@ impl SignedRefusal {
             SignedRefusal::Unbound { missing } => (10, SignedFile::Caps as u32, missing as u32),
             SignedRefusal::Unprovisioned => (11, 0, 0),
             SignedRefusal::Partition { row, why } => (12, SignedFile::Caps as u32, (row as u32) << 8 | why as u32),
+            SignedRefusal::BootVolume => (13, SignedFile::Caps as u32, 0),
+            SignedRefusal::DeviceTree => (14, SignedFile::Caps as u32, 0),
             SignedRefusal::FloorUnreadable => (15, 0, 0),
         };
         (step << 28) | (file << 24) | low
@@ -267,6 +274,16 @@ impl core::fmt::Display for Generation {
 pub fn generation(files: &SignedFiles<'_>, key: &[u8]) -> Result<Generation, SignedRefusal> {
     verify_signature(files.caps, files.caps_sig, key).map_err(|e| SignedRefusal::Signature(SignedFile::Caps, e))?;
     Generation::of(files.caps).map_err(|e| SignedRefusal::Parse(SignedFile::Caps, e))
+}
+
+/// The `dtb` key of CAPS.TOM, whose signature has verified, against where this boot's device tree came from (`None`: the machine
+/// has none, and the key says nothing about it). A file without the key takes either.
+pub fn check_tree(caps: &[u8], in_use: Option<crate::parser::DtbSource>) -> Result<(), SignedRefusal> {
+    let binding = parse_binding(caps).map_err(|e| SignedRefusal::Parse(SignedFile::Caps, e))?;
+    match (binding.dtb, in_use) {
+        (Some(want), Some(have)) if want != have => Err(SignedRefusal::DeviceTree),
+        _ => Ok(()),
+    }
 }
 
 /// [`fill_signed`] then `admission_check`: everything a host tool can check

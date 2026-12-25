@@ -486,15 +486,20 @@ pub(crate) fn lock_image() {
     // static is written once before the monitor reads it.
     let r = unsafe {
         let span = |a: &u8, b: &u8| [down(pa_of(a as *const u8 as usize)), up(pa_of(b as *const u8 as usize))];
-        let (ram_pa, ram_len) = azos_mm::pmm::managed_range();
         let d = &mut *core::ptr::addr_of_mut!(LOCK_DESC);
         d.text = span(&_text_start, &_text_end);
         // The monitor's extent ends the rodata range (`.hyp`), and is the monitor's: rodata stops where it starts.
         d.rodata = [down(pa_of(&_rodata_start as *const u8 as usize)), down(pa_of(_hyp_blob_start as *const () as usize))];
         d.ro_after_init = span(&__ro_after_init_start, &__ro_after_init_end);
         d.va = [&_text_start as *const u8 as u64, &_rodata_start as *const u8 as u64, &__ro_after_init_start as *const u8 as u64];
-        d.ram[0] = [down(ram_pa as u64), up((ram_pa + ram_len) as u64)];
-        d.nram = 1;
+        // The monitor maps what is not listed as devices: a hole between two banks is not RAM.
+        let mut banks = [(0u64, 0u64); LOCK_RAM_MAX];
+        let map = *crate::boot::dt_ram::RAM_MAP.lock();
+        let n = azos_dtb::pack_ranges(azos_dtb::ranges_in(map.0.ram(), map.1), &mut banks);
+        for (slot, b) in d.ram.iter_mut().zip(&banks[..n]) {
+            *slot = [down(b.0), up(b.1)];
+        }
+        d.nram = n as u64;
         d.secondary_entry = pa_of(_aarch64_secondary_entry as *const () as usize);
         let sites = &mut *core::ptr::addr_of_mut!(LOCK_SITES);
         let mut n = 0;
@@ -820,12 +825,12 @@ fn smmu_probe() {
 /// real build.
 #[cfg(feature = "hyp-its-probe")]
 fn its_probe() {
-    use azos_arch::irq::{gic, its};
+    use azos_arch::irq::gic;
     use azos_hyp_api::{Kind, INV_ITS};
     if monitor_call(CALL_PROBE, 0)[2] & INV_ITS == 0 {
         kprintln!("[HYP] PROBE FAILED: probe does not report its");
     }
-    let rd = gic::GICR_BASE;
+    let rd = gic::boot_redistributor();
     let before = ring_count(Kind::MmioRefused);
     // SAFETY: the redistributor of cpu 0, mapped by the interrupt driver; the
     // monitor's read-only mapping makes the write its to carry out or refuse.
@@ -846,13 +851,17 @@ fn its_probe() {
     } else {
         kprintln!("[HYP] PROBE FAILED: its_map_vector gave {} / {}", bad_slot, bad_lpi);
     }
-    if !crate::boot::map_mmio_region(its::ITS_BASE, 0x1_0000) {
+    let Some((its, _)) = gic::its_window(0) else {
+        kprintln!("[HYP] PROBE FAILED: no ITS in the device tree");
+        return;
+    };
+    if !crate::boot::map_mmio_region(its, 0x1_0000) {
         kprintln!("[HYP] PROBE FAILED: the ITS window will not map");
         return;
     }
     kprintln!("[HYP] its: writing GITS_CBASER from EL1 (must fault)");
     // SAFETY: the probe's purpose is this write; it must not return.
-    unsafe { azos_arch_api::mmio::write64(its::ITS_BASE + 0x80, 0) };
+    unsafe { azos_arch_api::mmio::write64(its + 0x80, 0) };
     kprintln!("[HYP] PROBE FAILED: GITS_CBASER was written from EL1");
 }
 

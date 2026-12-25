@@ -30,6 +30,45 @@ config I2C_DESIGNWARE
       in the DSDT, which the kernel does not walk yet. Board validation
       pending.
 
+config I2C_SIM
+    # cargo-feature: i2c-sim
+    bool "I2C: simulated IMU, barometer and power monitor (QEMU robot images)"
+    depends on BOARD_QEMU && !I2C_DESIGNWARE && !SOC_SPACEMIT
+    default y if USE_ROBOT
+    default n
+    help
+      Kernel feature `i2c-sim` (crates/drivers/bus/src/i2c.rs, module
+      `sim`): with no I2C controller driver, the kernel answers on its
+      buses for an MPU-6050 at 0x68 and a BMP280 at 0x76 (bus 0) and an
+      INA219 at 0x40 (bus 1), with fixed register contents. Off, a build
+      with no controller driver has no I2C device: a presence probe
+      answers false and every read fails, so a consumer never takes a
+      simulated sample for a real one. Only for QEMU (BOARD_QEMU), and on
+      by default only in the robot preset, whose QEMU images exercise the
+      sensor paths.
+
+config SMBUS_I801
+    # cargo-feature: smbus-i801
+    bool "SMBus: Intel chipset controller (memory modules, board monitors)"
+    depends on ARCH_X86_64 && DRV_PCI
+    default y if USE_GENERIC || USE_DESKTOP || USE_SERVER || USE_GATEWAY || USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE || USE_IOT_HMI || USE_WEARABLE || PRESET_FIRMWARE || PRESET_IA
+    help
+      Kernel feature `smbus-i801` (crates/drivers/bus/src/smbus_i801.rs and
+      smbus.rs). The SMBus host controller of an Intel chipset, from ICH9
+      (QEMU's q35) to Arrow Lake, found by the hardware bus by PCI id. It is
+      I2C bus 4, after the four of the I2C controllers, and is granted like
+      them: the capability `i2c.4.0x50` names one device. A transfer is an
+      SMBus byte or word command, so a write carries at most two bytes after
+      the register. The boot lists the memory modules that answer (0x50 to
+      0x57) with their type. No capability writes to a module's chips:
+      writes to 0x10 to 0x1f, 0x30 to 0x37 and 0x40 to 0x67 (sensors,
+      write protection, up to three voltage regulators, configuration
+      EEPROM, register clock driver) are refused in the kernel, but for the
+      one-byte page select of DDR4 at 0x36 and 0x37. A board monitor at one
+      of those addresses can be read and not written. A controller the
+      firmware left off stays off. The kernel polls and sleeps between looks. n: the bus and its
+      devices do not exist for the system. An AMD FCH is not driven.
+
 config I2C_TXN_QUEUE_DEPTH
     int "I2C: queued transactions per bus"
     range 2 64
@@ -43,8 +82,9 @@ config I2C_TXN_QUEUE_DEPTH
       per bus, and a result keeps its slot until its caller collects it. A
       submission to a full queue, or while every slot holds an uncollected
       result, is refused and counted, never waited for. A synchronous
-      transfer waits at most (this + 1) x (I2C_XFER_TIMEOUT_US +
-      I2C_SERVICE_POLL_US) for a slot and again for its result. Costs about
+      transfer waits for a slot, and again for its result, at most the time
+      of what is queued ahead: I2C_XFER_TIMEOUT_US for every 32 bytes begun
+      and I2C_SERVICE_POLL_US for each transfer. Costs about
       (16 + 48) bytes per entry per bus (4 buses). Raise it when several
       tasks queue on one bus.
 
@@ -81,9 +121,24 @@ config I2C_XFER_TIMEOUT_US
     default 5000
     help
       A queued transaction not finished this long after it started is
-      ended as failed (counted); a stuck bus then feeds the sensor's
+      ended as failed (counted), a longer one after this for every 32 bytes
+      it has; a stuck bus then feeds the sensor's
       staleness check, never a wait. The IMU's 14-byte read is ~1.35 ms of
       wire at 100 kHz. No RAM or instruction cost.
+
+config I2C_TRANSFER_BYTES
+    int "I2C: bytes of one long transfer (I2c::transfer)"
+    range 32 1024
+    default 128 if USE_ROBOT
+    default 1024
+    help
+      The most bytes, sent and read together, one `I2c::transfer` call may
+      move in one bus transaction. Nothing else moves on the bus meanwhile:
+      1024 bytes hold it about 23 ms at 400 kHz and 92 ms at 100 kHz, and
+      any task with an endpoint of a device on that bus may ask for it. A
+      robot's inertial unit shares the bus, so its preset takes 128
+      (about 12 ms at 100 kHz). A longer request is refused before the bus
+      moves. No RAM cost: the kernel's copy lives for the call.
 
 config I2C_SERVICE_POLL_US
     int "I2C: service step period while a transaction is on the wire (us)"

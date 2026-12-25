@@ -285,19 +285,20 @@ pub(super) fn migrate_off(from: usize, to: usize) -> usize {
     }
     let pop = || {
         let mut g = Guard::on(from);
-        g.heap().pop().map(|(fire, slot)| (fire, slot, g.heap().rank_of(slot)))
+        g.heap().pop().map(|(_, slot)| (slot, g.heap().rank_of(slot)))
     };
     // Refused: not this heap's entry any more (the sleeper woke, or sleeps elsewhere).
     let claim = |slot: usize| OWNER[slot].compare_exchange(from as u8, to as u8, Ordering::Relaxed, Ordering::Relaxed).is_ok();
-    let arm = |slot: usize, _: u64, rank| {
+    let arm = |slot: usize, rank: u8| {
         let prev = azos_arch::ARCH.disable_all();
         let _g = Guard::take(to, prev);
         // Read here: the sleeper may have woken and slept again on `to` since the pop, for another instant.
-        let Some(fire) = live_on(to, slot) else { return };
+        let Some(fire) = live_on(to, slot) else { return false };
         // SAFETY: `LOCKS[to]` is held, the exclusion every access to this heap
         // takes (its own CPU's `Guard::local` included); the scope check of
         // `with_mut_on` is the per-CPU one, which a cross-CPU arm cannot satisfy.
         unsafe { (*TIMER_HEAPS.storage().ptr(to)).arm_ranked(slot, fire, rank) };
+        true
     };
     crate::timer_heap::move_sleepers(pop, claim, arm)
 }

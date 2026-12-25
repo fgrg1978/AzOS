@@ -116,7 +116,7 @@ impl Seams {
         idle: IdleGovernor::ShallowOnly,
     };
 
-    /// I4: no model, or `performance`, stays [`Seams::TODAY`]. `balanced` and `endurance` come from the signed topology alone (I5) and take the deadline-floor governor plus TEO. Placement stays `Legacy`. Those two modes pick the same seams.
+    /// I4: no model, or `performance`, stays [`Seams::TODAY`]. `balanced` and `endurance` take the deadline-floor governor plus TEO. Placement stays `Legacy`. Those two modes pick the same seams.
     pub fn select(model: &EnergyModel, mode: EnergyMode) -> Self {
         if !model.is_present() {
             return Self::TODAY;

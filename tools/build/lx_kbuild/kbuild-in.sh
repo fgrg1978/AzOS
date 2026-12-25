@@ -256,6 +256,30 @@ for m in "$@"; do
     esac
 done
 rmdir "/out/$arch/fs" 2>/dev/null || true
+# <arch>/SOURCES: `<module as under /out/<arch>> <path in the pinned tree>` for every
+# tree file a module's objects were compiled from (.mod lists the objects, each
+# object's .cmd its source and headers). tools/build/lx_cve_map.py reads it.
+lx_sources() { # <dir the .mod paths are relative to> <module .ko under it> <name in SOURCES>
+    mod="$1/${2%.ko}.mod"
+    [ -f "$mod" ] || { echo "kbuild-in: $2: no $mod" >&2; exit 1; }
+    : > /work/sources.tmp
+    for obj in $(cat "$mod"); do
+        case "$obj" in /*) ;; *) obj="$1/$obj" ;; esac
+        cmd="$(dirname "$obj")/.$(basename "$obj").cmd"
+        [ -f "$cmd" ] || { echo "kbuild-in: $obj: no $cmd" >&2; exit 1; }
+        tr -s ' \t\\' '\n\n\n' < "$cmd" | sed -n "s|^$src/\(.*[^:]\):*$|\1|p" >> /work/sources.tmp
+    done
+    [ -s /work/sources.tmp ] || { echo "kbuild-in: $2: no source in the tree" >&2; exit 1; }
+    sort -u /work/sources.tmp | sed "s|^|$3 |"
+}
+{
+    lx_sources "/work/glue-$arch" lxbase.ko lxbase.ko
+    for m in "$@"; do
+        case "$m" in fs:*) at=fs/ ;; *) at= ;; esac
+        ko="${m#*=}"
+        lx_sources "$o" "$ko" "$at$(basename "$ko")"
+    done
+} > "/out/$arch/SOURCES"
 cp "$o/.config" "/out/$arch/config"
 cp "$o/include/config/kernel.release" "/out/$arch/kernel.release"
 echo "kbuild-in: $arch: $(cat "$o/include/config/kernel.release")"

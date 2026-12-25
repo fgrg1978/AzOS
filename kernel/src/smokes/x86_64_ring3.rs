@@ -16,6 +16,8 @@ const RESULT_VA: usize = azos_sched::process::LOCKED_ARENA_VA;
 const MARK: u64 = 0x1122_3344_5566_7788;
 const DONE: u64 = 0x600d;
 const BAD: u64 = 0xbad;
+/// First word of the result page the #DB test uses as ring 3's stack.
+const FILL_FROM: usize = 8;
 
 core::arch::global_asm!(
     ".pushsection .rodata.x86_ring3_code, \"a\"",
@@ -121,10 +123,38 @@ core::arch::global_asm!(
     "8:",
     "x86_ring3_code_end:",
     ".popsection",
+    // The stack is the rest of the result page, filled here and never used: one `syscall`, then `int3`, and it must still hold the fill.
+    ".pushsection .rodata.x86_ring3_debug, \"a\"",
+    ".globl x86_ring3_debug_start",
+    ".globl x86_ring3_debug_end",
+    "x86_ring3_debug_start:",
+    "    movabsq ${result}, %r15",
+    "    leaq ${page}(%r15), %rsp",
+    "    movabsq ${mark}, %rax",
+    "    movl ${fill_from}, %ecx",
+    "7:  movq %rax, (%r15,%rcx,8)",
+    "    incl %ecx",
+    "    cmpl ${page} / 8, %ecx",
+    "    jne 7b",
+    "    movl ${getpid}, %eax",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${getpid_e}, %r11",
+    "    jmp *%r11",
+    "8:",
+    "    movq %rax, 0(%r15)",
+    "    int3",
+    "    movq ${bad}, 32(%r15)",
+    "9:  jmp 9b",
+    "x86_ring3_debug_end:",
+    ".popsection",
     result = const RESULT_VA,
     mark = const MARK,
     done = const DONE,
     bad = const BAD,
+    page = const azos_arch::PAGE_SIZE,
+    fill_from = const FILL_FROM,
+    getpid = const azos_abi::syscall_nr::SYS_GETPID,
+    getpid_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_GETPID),
     invoke = const azos_abi::syscall_nr::SYS_INVOKE,
     self_ = const azos_abi::invoke::DOMAIN_SELF.to_word(),
     foreign_entry = const azos_abi::syscall_nr::SYS_FOREIGN_ENTRY,
@@ -145,6 +175,8 @@ core::arch::global_asm!(
 unsafe extern "C" {
     static x86_ring3_code_start: u8;
     static x86_ring3_code_end: u8;
+    static x86_ring3_debug_start: u8;
+    static x86_ring3_debug_end: u8;
 }
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
@@ -171,11 +203,10 @@ fn result(i: usize) -> u64 {
     unsafe { core::ptr::read_volatile(p.add(i)) }
 }
 
-fn setup() -> Result<(), &'static str> {
+fn setup(start: usize, end: usize) -> Result<(), &'static str> {
     let page = |_| pmm::alloc_page().map(|p| p.as_usize()).map_err(|_| "no frame");
     let (code, stack, res) = (page(0)?, page(1)?, page(2)?);
-    let start = (&raw const x86_ring3_code_start) as usize;
-    let len = (&raw const x86_ring3_code_end) as usize - start;
+    let len = end - start;
     // SAFETY: a fresh frame, mapped in the kernel's RAM map; the code block is `len` bytes of .rodata.
     unsafe { core::ptr::copy_nonoverlapping(start as *const u8, addr::phys_to_virt(code) as *mut u8, len) };
     let root = vmm::create_pagetable().map_err(|_| "no page table")?;
@@ -201,7 +232,7 @@ fn setup() -> Result<(), &'static str> {
 
 azos_ktest::ktest_late! {
     fn x86_ring3_syscall_fork_fp() {
-        setup()?;
+        setup((&raw const x86_ring3_code_start) as usize, (&raw const x86_ring3_code_end) as usize)?;
         azos_sched::task_create("x86-ring3", user_task, 0, azos_sched::DEFAULT_PRIORITY);
         crate::ktest::wait("the ring-3 process never wrote its verdict", || result(4) != 0)?;
         if result(4) == BAD {
@@ -224,5 +255,45 @@ azos_ktest::ktest_late! {
             43 => Err("the forked child's XMM0 is not the parent's"),
             _ => Err("the wait wrote another status than the child's 42"),
         }
+    }
+}
+
+static DISARMED: AtomicUsize = AtomicUsize::new(0);
+
+fn watched_task(_: usize) {
+    crate::entry::x86_64::trap::watch_entries(true);
+    user_task(0);
+}
+
+fn disarm_task(_: usize) {
+    crate::entry::x86_64::trap::watch_entries(false);
+    DISARMED.store(1, Ordering::Release);
+}
+
+azos_ktest::ktest_late! {
+    fn x86_debug_trap_own_stack() {
+        use crate::entry::x86_64::trap::{KERNEL_DEBUG_SLOTS, KERNEL_DEBUG_TRAPS};
+        let cpu = i8::from(azos_percpu::cpu_online(1));
+        setup((&raw const x86_ring3_debug_start) as usize, (&raw const x86_ring3_debug_end) as usize)?;
+        DISARMED.store(0, Ordering::Release);
+        let before = KERNEL_DEBUG_TRAPS.load(Ordering::Acquire);
+        KERNEL_DEBUG_SLOTS.store(0, Ordering::Release);
+        azos_sched::task_create_affinity("x86-debug", watched_task, 0, azos_sched::DEFAULT_PRIORITY, cpu);
+        let ran = crate::ktest::wait("the watched ring-3 task made no syscall, or its int3 did not reach the stub", || {
+            result(0) != 0 && KERNEL_DEBUG_SLOTS.load(Ordering::Acquire) == 0b11
+        });
+        azos_sched::task_create_affinity("x86-disarm", disarm_task, 0, azos_sched::DEFAULT_PRIORITY, cpu);
+        crate::ktest::wait("the breakpoints were not cleared", || DISARMED.load(Ordering::Acquire) != 0)?;
+        ran?;
+        if KERNEL_DEBUG_TRAPS.load(Ordering::Acquire) < before + 2 {
+            return Err("fewer than two #DB counted");
+        }
+        if (FILL_FROM..azos_arch::PAGE_SIZE / 8).any(|i| result(i) != MARK) {
+            return Err("a #DB frame was written on ring 3's stack");
+        }
+        if result(4) != 0 {
+            return Err("ring 3 ran on past its int3");
+        }
+        Ok(())
     }
 }

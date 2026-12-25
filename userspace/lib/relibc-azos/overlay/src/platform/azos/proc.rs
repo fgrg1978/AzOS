@@ -87,10 +87,13 @@ pub(crate) fn os_tid_of(tcb: usize) -> OsTid {
 pub(crate) unsafe fn rlct_clone(stack: *mut usize) -> Result<OsTid> {
     // Frames grow down from a 16-byte aligned address. The words stay above it.
     let sp = stack as usize & !15;
-    let tls = unsafe { thread_pointer_for(stack) };
+    // SAFETY: `pthread::create` built `stack` for this thread alone, with the TCB its thread pointer comes from.
+    let made = unsafe {
+        let tls = thread_pointer_for(stack);
+        azos_libsys::thread::create_with_tls(thread_entry, sp, stack as u64, core::ptr::null_mut(), tls)
+    };
     // The TCB names the thread. The native handle is closed immediately.
-    let _ = azos_libsys::thread::create_with_tls(thread_entry, sp, stack as u64, core::ptr::null_mut(), tls)
-        .map_err(errno_of)?;
+    let _ = made.map_err(errno_of)?;
     // words[3] is the new thread's TCB.
     Ok(os_tid_of(unsafe { *stack.add(3) }))
 }
@@ -225,16 +228,16 @@ pub(crate) unsafe fn spawn(
     }
     if cwd != b"/\0" {
         let root = azos_libsys::fs::root().map_err(errno_of)?;
-        use azos_abi::{cap::{CapError, CapPerms}, call_error::FsError};
-        let mut rights = CapPerms::RW;
+        use azos_abi::{cap::{CapError, DirRights}, call_error::FsError};
+        let mut rights = DirRights::ALL;
         let name = azos_libsys::below_root(&cwd);
         let mut dir = azos_libsys::fs::subdir(root, name, rights);
         if matches!(dir, Err(FsError::Denied | FsError::Cap(CapError::MissingPerms))) {
-            rights = CapPerms::READ;
+            rights = DirRights::VIEW | DirRights::LEND;
             dir = azos_libsys::fs::subdir(root, name, rights);
         }
         let dir = dir.map_err(errno_of)?;
-        moves.push(Move::handle(Role::Dir, dir.raw() as u64).with_perms(rights)).map_err(|_| Errno(EMFILE))?;
+        moves.push(Move::handle(Role::Dir, dir.raw() as u64).with_dir_rights(rights)).map_err(|_| Errno(EMFILE))?;
         cwd_dir = Some(dir);
     }
     let mut moved: Vec<Arc<OpenFile>> = Vec::new();
@@ -312,8 +315,9 @@ pub(crate) unsafe fn spawn(
         }
         CHILDREN.lock().push(pure::Child { pid, task, handle: cap.raw() });
     }
-    if let Some(dir) = cwd_dir { let _ = dir.into_raw(); }
-    // File handles moved to the child. Pipe ends were shared and stay here.
+    // The directory was lent: the child has its own handle, and ours closes. File handles moved to the child. Pipe ends were shared
+    // and stay here.
+    drop(cwd_dir);
     for f in moved {
         f.mark_gone();
     }

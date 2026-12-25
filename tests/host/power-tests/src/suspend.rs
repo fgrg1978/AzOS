@@ -23,6 +23,8 @@ struct Script {
     /// Holds of the CPUs not given back.
     held: AtomicU32,
     wake: u32,
+    notify: Result<(), u32>,
+    unnotify_failed: u32,
     masked: Option<u32>,
     freeze: Result<(), ()>,
     quiesce: Result<(), u32>,
@@ -56,6 +58,8 @@ impl Script {
             changing: false,
             held: AtomicU32::new(0),
             wake: 1,
+            notify: Ok(()),
+            unnotify_failed: 0,
             masked: None,
             freeze: Ok(()),
             quiesce: Ok(()),
@@ -129,6 +133,14 @@ impl Platform for Script {
         self.step("dark");
         self.darks.lock().unwrap().pop_front().unwrap_or(Dark::Full)
     }
+    fn notify(&self) -> Result<(), u32> {
+        self.step("notify");
+        self.notify
+    }
+    fn unnotify(&self) -> u32 {
+        self.step("unnotify");
+        self.unnotify_failed
+    }
     fn freeze(&self) -> Result<(), ()> {
         self.step("freeze");
         self.freeze
@@ -196,6 +208,7 @@ mod order {
         assert_eq!(o.code(), 0);
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
+            "notify",
             "freeze",
             "quiesce",
             "save",
@@ -203,6 +216,7 @@ mod order {
             "restore",
             "unquiesce",
             "thaw",
+            "unnotify",
             "record admit state=0x2 blockers=0 reason=0x0",
         ]);
         assert!(s.records().iter().all(|(subject, _)| *subject == DOMAIN), "every record is about the caller's domain");
@@ -217,7 +231,9 @@ mod order {
         assert_eq!(o, Outcome::Refused(Refusal { reason: Reason::FreezeFailed, blockers: 0, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
+            "notify",
             "freeze",
+            "unnotify",
             "record refuse state=0x1 blockers=0 reason=0x7",
         ]);
     }
@@ -230,9 +246,11 @@ mod order {
         assert_eq!(o.code(), Reason::DeviceBusy.code());
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
+            "notify",
             "freeze",
             "quiesce",
             "thaw",
+            "unnotify",
             "record refuse state=0x1 blockers=2 reason=0x8",
         ]);
     }
@@ -243,11 +261,13 @@ mod order {
         assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::SaveFailed, blockers: 0, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
+            "notify",
             "freeze",
             "quiesce",
             "save",
             "unquiesce",
             "thaw",
+            "unnotify",
             "record refuse state=0x1 blockers=0 reason=0x9",
         ]);
     }
@@ -261,6 +281,7 @@ mod order {
         let reason = Reason::EnterFailed.code() as u64 | (-3i32 as u32 as u64) << 8;
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0".to_string(),
+            "notify".into(),
             "freeze".into(),
             "quiesce".into(),
             "save".into(),
@@ -268,6 +289,7 @@ mod order {
             "restore".into(),
             "unquiesce".into(),
             "thaw".into(),
+            "unnotify".into(),
             format!("record refuse state=0x1 blockers=0 reason={reason:#x}"),
         ]);
         assert!(s.boot_added.lock().unwrap().is_empty());
@@ -280,11 +302,100 @@ mod order {
         assert_eq!(run_script(&s), Outcome::Resumed { slept_ns: 0, unresumed: 1 });
         let log = s.log();
         assert_eq!(&log[5..], [
+            "enter",
             "restore",
             "unquiesce",
             "thaw",
+            "unnotify",
             "record admit state=0x2 blockers=1 reason=0x0",
         ]);
+    }
+}
+
+mod notice {
+    use super::pm::notice::{Answer, Drivers, Notified};
+    use super::*;
+
+    /// A ring-3 driver that stays up means no freeze. The kernel's own devices are not touched.
+    /// **Canary** `suspend-skips-notice-canary`: nobody asks the drivers, red.
+    #[test]
+    fn a_busy_driver_refuses_suspend() {
+        let s = Script { notify: Err(1), ..Script::working() };
+        assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::DriverBusy, blockers: 1, detail: 0 }));
+        assert_eq!(s.log(), [
+            "record admit state=0x1 blockers=0 reason=0x0",
+            "notify",
+            "record refuse state=0x1 blockers=1 reason=0x10",
+        ]);
+        assert_eq!(Reason::of(16), Some(Reason::DriverBusy));
+    }
+
+    /// Programs run while the drivers answer: an effect that went live meanwhile refuses, and the drivers come back.
+    #[test]
+    fn a_late_effect_refuses_suspend() {
+        let s = Script { effects: Mutex::new(VecDeque::from([0, 3])), ..Script::working() };
+        assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::EffectLive, blockers: 3, detail: 0 }));
+        assert_eq!(s.log(), [
+            "record admit state=0x1 blockers=0 reason=0x0",
+            "notify", "unnotify",
+            "record refuse state=0x1 blockers=3 reason=0xe",
+        ]);
+    }
+
+    /// The resume counts the devices of both halves that stayed down.
+    #[test]
+    fn lost_devices_are_added_up() {
+        let s = Script { unquiesce_failed: 1, unnotify_failed: 2, ..Script::working() };
+        assert_eq!(run_script(&s), Outcome::Resumed { slept_ns: 0, unresumed: 3 });
+    }
+
+    struct Fake {
+        answers: Vec<Answer>,
+        back: bool,
+        log: Mutex<String>,
+    }
+
+    impl Fake {
+        fn new(answers: &[Answer], back: bool) -> Fake {
+            Fake { answers: answers.to_vec(), back, log: Mutex::new(String::new()) }
+        }
+        fn log(&self) -> String {
+            std::mem::take(&mut *self.log.lock().unwrap())
+        }
+    }
+
+    impl Drivers for Fake {
+        fn suspend(&self, slot: usize) -> Answer {
+            *self.log.lock().unwrap() += &format!("-{slot}");
+            self.answers[slot]
+        }
+        fn resume(&self, slot: usize) -> bool {
+            *self.log.lock().unwrap() += &format!("+{slot}");
+            self.back
+        }
+    }
+
+    /// What went down comes back once, newest first; what had nothing to bring back is left alone.
+    #[test]
+    fn drivers_come_back_in_reverse() {
+        let n = Notified::<4>::new();
+        let d = Fake::new(&[Answer::Down, Answer::Idle, Answer::Down, Answer::Idle], false);
+        assert_eq!(n.down(&d), Ok(()));
+        assert_eq!(d.log(), "-0-1-2-3");
+        assert_eq!(n.up(&d), 2, "neither came back");
+        assert_eq!(d.log(), "+2+0");
+        assert_eq!((n.up(&d), d.log()), (0, String::new()), "once");
+    }
+
+    /// A driver that stays up stops the round. The ones before it come back, and so does it: its suspend may land late.
+    #[test]
+    fn stuck_driver_undoes_the_round() {
+        let n = Notified::<3>::new();
+        let d = Fake::new(&[Answer::Down, Answer::Up, Answer::Down], true);
+        assert_eq!(n.down(&d), Err(1));
+        assert_eq!(d.log(), "-0-1+1+0");
+        assert_eq!(n.up(&d), 0);
+        assert!(d.log().is_empty());
     }
 }
 
@@ -298,7 +409,7 @@ mod partial {
         assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "freeze", "quiesce", "save", "restore", "unquiesce", "thaw",
+            "notify", "freeze", "quiesce", "save", "restore", "unquiesce", "thaw", "unnotify",
             "record refuse state=0x1 blockers=0 reason=0xf",
         ]);
     }
@@ -314,10 +425,10 @@ mod partial {
         assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "freeze", "quiesce", "save",
+            "notify", "freeze", "quiesce", "save",
             "enter", "record admit state=0x503 blockers=0 reason=0x0", "dark",
             "record admit state=0x2804 blockers=0 reason=0x0",
-            "enter", "restore", "unquiesce", "thaw",
+            "enter", "restore", "unquiesce", "thaw", "unnotify",
             "record admit state=0x2 blockers=0 reason=0x0",
         ]);
     }
@@ -338,7 +449,7 @@ mod partial {
         let s = Script {
             wakes: Mutex::new(VecDeque::from([Wake::Partial { root: 2 }])),
             darks: Mutex::new(VecDeque::from([Dark::Idle { up_ms: 9 }])),
-            effects: Mutex::new(VecDeque::from([0, 1])),
+            effects: Mutex::new(VecDeque::from([0, 0, 1])),
             ..Script::working()
         };
         assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
@@ -443,13 +554,13 @@ mod gates {
 
     #[test]
     fn the_reason_codes_are_the_record_format() {
-        for code in 1..=15u8 {
+        for code in 1..=16u8 {
             let r = Reason::of(code).unwrap_or_else(|| panic!("code {code} has no reason"));
             assert_eq!(r.code(), code as u32);
             assert!(!r.name().is_empty());
         }
         assert_eq!(Reason::of(0), None);
-        assert_eq!(Reason::of(16), None);
+        assert_eq!(Reason::of(17), None);
     }
 
     #[test]
@@ -560,6 +671,12 @@ mod records {
         }
         fn stay_dark(&self) -> Dark {
             Dark::Full
+        }
+        fn notify(&self) -> Result<(), u32> {
+            Ok(())
+        }
+        fn unnotify(&self) -> u32 {
+            0
         }
         fn freeze(&self) -> Result<(), ()> {
             Ok(())

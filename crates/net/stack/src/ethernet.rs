@@ -46,22 +46,32 @@ pub fn build(out: &mut [u8], dst: &[u8; 6], src: &[u8; 6], ethertype: u16, paylo
     total
 }
 
+/// Is a frame to `dst` for this host's protocols, on the interface whose address is `mac`? Its own address, broadcast, or a group address (the IP layers check the membership). A NIC's filter is not the check: it may let others through, and a promiscuous one lets all.
+pub fn for_host(dst: &[u8; 6], mac: &[u8; 6]) -> bool {
+    dst == mac || dst[0] & 1 != 0 || cfg!(feature = "l2-foreign-unicast-canary")
+}
+
+/// 33:33 and the low 32 bits of an IPv6 group (RFC 2464 §7).
+pub fn multicast_mac6(group: &[u8; 16]) -> [u8; 6] {
+    [0x33, 0x33, group[12], group[13], group[14], group[15]]
+}
+
 pub const MAC_BROADCAST: [u8; 6] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
 
-/// Send an IPv6 frame whose payload is already at byte 14. True if the driver took it.
+/// Send an IPv6 frame whose payload is already at byte 14. 0 if the driver took it, `ip::SEND_FULL`, or -1.
 /// Multicast maps to 33:33 plus the low 32 bits (RFC 2464). Unicast is broadcast: there is no neighbour cache.
-pub fn send_ipv6(frame: &mut [u8], frame_len: usize, dst_ipv6: &[u8; 16]) -> bool {
+pub fn send_ipv6(frame: &mut [u8], frame_len: usize, dst_ipv6: &[u8; 16]) -> i32 {
     let dst_mac = if dst_ipv6[0] == 0xFF {
-        [0x33, 0x33, dst_ipv6[12], dst_ipv6[13], dst_ipv6[14], dst_ipv6[15]]
+        multicast_mac6(dst_ipv6)
     } else {
         MAC_BROADCAST
     };
     send_ipv6_to_mac(frame, frame_len, &dst_mac)
 }
 
-/// [`send_ipv6`] to a MAC the caller already holds. True if the driver took the frame.
-pub fn send_ipv6_to_mac(frame: &mut [u8], frame_len: usize, dst_mac: &[u8; 6]) -> bool {
-    if frame_len > frame.len() || frame_len < EthHdr::SIZE { return false; }
+/// [`send_ipv6`] to a MAC the caller already holds.
+pub fn send_ipv6_to_mac(frame: &mut [u8], frame_len: usize, dst_mac: &[u8; 6]) -> i32 {
+    if frame_len > frame.len() || frame_len < EthHdr::SIZE { return -1; }
 
     let our_mac = super::net_get_mac();
 
@@ -71,5 +81,5 @@ pub fn send_ipv6_to_mac(frame: &mut [u8], frame_len: usize, dst_mac: &[u8; 6]) -
     frame[12] = et[0];
     frame[13] = et[1];
 
-    super::net_raw_send(&frame[..frame_len]) > 0
+    super::ip::sent(super::net_raw_send(&frame[..frame_len]))
 }

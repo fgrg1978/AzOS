@@ -83,9 +83,8 @@ chaos = []
 pledge-per-tid-canary = []
 # decision (azos_decision/pledge-refuse-paced-canary): a first pledge refusal is paced too.
 pledge-refuse-paced-canary = ["azos_decision/pledge-refuse-paced-canary"]
-# The kernel's canary in the pulled-in `fault.rs`: a memory-limit demand fault
-# killed as SIGSEGV with no record.
-mm-quota-as-segv-canary = []
+# The kernel's canary in the pulled-in `fault.rs`: a first touch that finds no free frame killed as a bad pointer.
+demand-oom-as-segv-canary = []
 # Pulled in by #[path] from crates/core/syscall/src/trap/fault.rs.
 pt-protection = []
 # Pulled in by #[path] from crates/core/sched/src/domain.rs.

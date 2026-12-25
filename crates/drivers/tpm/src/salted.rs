@@ -5,10 +5,11 @@
 use crate::policy::{self, Digest};
 use crate::tis::{Duration, RESP_MAX};
 use crate::root::Binding;
-use crate::tpm::{floor_level, nv_definition, Adopted, Auth, Bound, NvPublic, Tpm, AUTH_MAX, CHAIN_BYTES, COUNTER_BYTES, FLOOR_BYTES, FLOOR_MAX, NV_WRITTEN};
+use crate::tpm::{bank_base, floor_bank, floor_level, floor_spare, nv_definition, Adopted, Auth, Bound, NvPublic, Tpm, AUTH_MAX, CHAIN_BYTES, BANK_OPENED, COUNTER_BYTES, FLOOR_BANKS, FLOOR_BITS,
+    FLOOR_BYTES, FLOOR_MAX, NV_WRITTEN, UNDELETABLE_ATTRS};
 use crate::wire::{self, Cmd, Reader};
 use crate::{Error, Transport};
-use azos_crypto::{aes::Aes128, ct::{ct_eq, secure_zero}, hkdf::hmac_sha256, sha256::sha256};
+use azos_crypto::{aes::Aes128, ct::{ct_eq, scrub_stack, secure_zero}, hkdf::hmac_sha256, sha256::sha256};
 use azos_ecdh::{agree, Agreement, Refused, Zeroizing};
 
 mod pcr;
@@ -36,7 +37,9 @@ const EK_UNIQUE: [u8; 68] = {
     u
 };
 
-fn primary_agreement(body: &[u8], template: &[u8], pinned: &mut Option<policy::Name>, scalar: &[u8; 32]) -> Result<Agreement, Error> {
+fn primary_agreement(body: &[u8], template: &[u8], pinned: &mut Option<policy::Name>, scalar: &[u8; 32], agreement: &mut Agreement)
+    -> Result<(), Error>
+{
     let mut r = Reader::new(wire::session_params(body)?);
     let public = r.tpm2b()?;
     let _creation = (r.tpm2b()?, r.tpm2b()?, r.u16()?, r.u32()?, r.tpm2b()?);
@@ -55,14 +58,14 @@ fn primary_agreement(body: &[u8], template: &[u8], pinned: &mut Option<policy::N
         coordinate[..pad].fill(0);
         coordinate[pad..].copy_from_slice(v);
     }
-    let agreement = agree(scalar, &point).map_err(|e| match e {
+    agree(scalar, &point, agreement).map_err(|e| match e {
         Refused::Scalar => Error::NoEntropy,
         Refused::Peer => Error::Malformed,
     })?;
     if r.remaining() != 0 || *pinned.get_or_insert(name) != name {
         return Err(Error::Integrity);
     }
-    Ok(agreement)
+    Ok(())
 }
 
 fn report(params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
@@ -72,6 +75,12 @@ fn report(params: &[u8], out: &mut [u8]) -> Result<usize, Error> {
 
 fn kdfa(key: &[u8], label: &[u8], newer: &Digest, older: &Digest) -> Digest {
     hmac_sha256(key, &[&1u32.to_be_bytes(), label, newer, older, &256u32.to_be_bytes()])
+}
+
+// Out of line, so what the hash leaves of the shared secret lies where `scrub_stack` zeroes.
+#[inline(never)]
+fn salt_of(agreement: &Agreement) -> Digest {
+    policy::hash(&[&1u32.to_be_bytes(), agreement.shared_x(), b"SECRET\0", &agreement.public_x, &agreement.peer_x])
 }
 
 fn cfb(key: &[u8], newer: &Digest, older: &Digest, data: &mut [u8], encrypt: bool) {
@@ -101,6 +110,69 @@ enum Shape {
     Report,
 }
 
+/// What [`Sealed::floor_carry`] found of a floor index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carried {
+    pub bits: u64,
+    /// It was bound to other PCR values, or a cut had left it aside.
+    pub moved: bool,
+    /// It could not be taken over (the TPM's platform made it undeletable, or the owner has a password): its level still
+    /// reads and holds, and nothing raises it.
+    pub frozen: bool,
+}
+
+impl Carried {
+    pub fn level(&self) -> u32 {
+        floor_level(self.bits.to_be_bytes())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    bits: u64,
+    current: bool,
+    fixed: bool,
+}
+
+/// What [`Sealed::floor_carry_banks`] found of a floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedFloor {
+    pub level: u32,
+    pub whole: bool,
+    pub moved: bool,
+    /// Some bank of it was: the level holds and nothing raises it.
+    pub frozen: bool,
+}
+
+/// The floor the raw bits of the banks prove, and whether none contradicts another. The banks fill in order, each after the
+/// one above it is marked: those above the first that is not full hold a mark at most.
+fn floor_of_banks(banks: &[Option<u64>; FLOOR_BANKS as usize]) -> (u32, bool) {
+    let (mut level, mut whole, mut open) = (0, true, false);
+    for (bank, held) in (0..).zip(banks) {
+        let mark = if bank == 0 { 0 } else { BANK_OPENED };
+        let bits = held.unwrap_or(0);
+        let opened = held.is_some() && bits & u64::from(mark) == u64::from(mark);
+        let inside = if opened { floor_level(bits.to_be_bytes()) - mark } else { 0 };
+        if opened && (inside != 0 || !open) {
+            level = level.max(bank_base(bank) + inside);
+        }
+        whole &= if open { inside == 0 } else { opened };
+        open |= inside + mark < FLOOR_BITS;
+    }
+    (level, whole)
+}
+
+/// What the banks of a floor hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorState {
+    /// The floor is at least this.
+    pub level: u32,
+    /// Undeletable only if every bank read is.
+    pub kind: Adopted,
+    /// No bank contradicts another, so the floor is `level`.
+    pub whole: bool,
+}
+
 pub struct Sealed<'a, T: Transport> {
     tpm: &'a mut Tpm<T>,
     rng: &'a mut Rng<'a>,
@@ -118,10 +190,14 @@ impl<T: Transport> Tpm<T> {
         }
         let mut buf = [0; RESP_MAX];
         let (primary, body) = self.create_salt_key(&mut buf)?;
-        let session = match self.salt_ek {
-            Some(pin) => primary_agreement(body, &EK, &mut Some(pin), &scalar),
-            None => primary_agreement(body, &PRIMARY, &mut self.salt_primary, &scalar),
-        }.and_then(|agreement| self.start_hmac(primary, &agreement, &caller));
+        // The block's end wipes the agreement where it lies. `drop` would wipe a copy.
+        let session = {
+            let mut agreement = Agreement::new();
+            match self.salt_ek {
+                Some(pin) => primary_agreement(body, &EK, &mut Some(pin), &scalar, &mut agreement),
+                None => primary_agreement(body, &PRIMARY, &mut self.salt_primary, &scalar, &mut agreement),
+            }.and_then(|()| self.start_hmac(primary, &agreement, &caller))
+        };
         let flushed = self.flush(primary);
         let (handle, key, nonce) = session?;
         let result = flushed.and_then(|()| op(&mut Sealed { tpm: self, rng, handle, key, nonce }));
@@ -141,7 +217,7 @@ impl<T: Transport> Tpm<T> {
         let mut buf = [0; RESP_MAX];
         let (key, body) = self.create_primary(wire::RH_ENDORSEMENT, &EK, &EK_UNIQUE, &mut buf)?;
         let mut name = None;
-        let checked = primary_agreement(body, &EK, &mut name, &[1; 32]);
+        let checked = primary_agreement(body, &EK, &mut name, &[1; 32], &mut Agreement::new());
         let flushed = self.flush(key);
         checked?;
         flushed?;
@@ -197,8 +273,8 @@ impl<T: Transport> Tpm<T> {
     fn start_hmac(&mut self, primary: u32, agreement: &Agreement, caller: &Digest)
         -> Result<(u32, Zeroizing<Digest>, Digest), Error>
     {
-        let salt = Zeroizing::new(policy::hash(&[&1u32.to_be_bytes(), agreement.shared_x(), b"SECRET\0",
-            &agreement.public_x, &agreement.peer_x]));
+        let salt = Zeroizing::new(salt_of(agreement));
+        scrub_stack();
         let mut c = Cmd::new(wire::ST_NO_SESSIONS, wire::CC_START_AUTH_SESSION);
         c.u32(primary);
         c.u32(wire::RH_NULL);
@@ -511,10 +587,43 @@ impl<T: Transport> Sealed<'_, T> {
         result
     }
 
+    /// The floor over the banks of `index`. A bank somebody undefined, or undefined and defined again empty, leaves the
+    /// others contradicting it: `Integrity`, instead of the lower level it would read as.
     pub fn floor_read_adopted(&mut self, index: u32, binding: &Binding) -> Result<(u32, Adopted), Error> {
-        let mut b = [0; FLOOR_BYTES as usize];
-        let kind = self.load_adopted(index, binding, Bound::Floor, &mut b)?;
-        Ok((floor_level(b), kind))
+        let f = self.floor_state(index, binding)?;
+        if f.whole { Ok((f.level, f.kind)) } else { Err(Error::Integrity) }
+    }
+
+    /// As [`Self::floor_read_adopted`], with what the banks still prove when they contradict each other.
+    pub fn floor_state(&mut self, index: u32, binding: &Binding) -> Result<FloorState, Error> {
+        let mut banks = [None; FLOOR_BANKS as usize];
+        let mut kind = Adopted::Undeletable;
+        for (bank, held) in (0..).zip(&mut banks) {
+            let mut b = [0; FLOOR_BYTES as usize];
+            match self.load_adopted(floor_bank(index, bank), binding, Bound::Floor, &mut b) {
+                Err(Error::Tpm(wire::RC_HANDLE_1)) if bank != 0 => continue,
+                r => if r? == Adopted::Owner { kind = Adopted::Owner },
+            }
+            *held = Some(u64::from_be_bytes(b));
+        }
+        let (level, whole) = floor_of_banks(&banks);
+        Ok(FloorState { level, kind, whole })
+    }
+
+    /// Put the banks back in order at the level they still prove: fill those below it, and define and mark the one it
+    /// is in. For a caller about to raise the floor to a value it verified by other means; a floor that is whole stays as it is.
+    pub fn floor_reopen(&mut self, index: u32, binding: &Binding) -> Result<u32, Error> {
+        let level = self.floor_state(index, binding)?.level;
+        for bank in (0..FLOOR_BANKS).filter(|&b| level >= bank_base(b)) {
+            let at = floor_bank(index, bank);
+            binding.provision(self.tpm, at, Bound::Floor)?;
+            if bank != 0 {
+                self.bank_raise(at, binding.mask(), BANK_OPENED)?;
+            }
+            let mark = if bank == 0 { 0 } else { BANK_OPENED };
+            self.bank_raise(at, binding.mask(), (level - bank_base(bank) + mark).min(FLOOR_BITS))?;
+        }
+        self.floor_read_adopted(index, binding).map(|(now, _)| now)
     }
 
     pub fn counter_read_adopted(&mut self, index: u32, binding: &Binding) -> Result<(u64, Adopted), Error> {
@@ -529,19 +638,41 @@ impl<T: Transport> Sealed<'_, T> {
         Ok((b, kind))
     }
 
-    /// The bound indexes are `AUTHREAD` with an empty auth value: the session's HMAC proves the read.
+    /// The level of one floor index. The bound indexes are `AUTHREAD` with an empty auth value: the session's HMAC proves the read.
     pub fn floor_read(&mut self, index: u32) -> Result<u32, Error> {
         let mut b = [0; FLOOR_BYTES as usize];
         self.load(index, &mut b)?;
         Ok(floor_level(b))
     }
 
-    /// Raise the floor of a [`Bound::Floor`] index to `to` if higher, and read it back: `NV_SetBits` runs under a policy
-    /// session, so its answer is not authenticated: a level other than `to` afterwards (dropped, or saturated higher) is `Integrity`.
-    pub fn floor_raise(&mut self, index: u32, mask: u32, to: u32) -> Result<u32, Error> {
+    /// Raise the floor over the banks of `index` to `to` if higher. Banks fill from the first, each after the next one is
+    /// defined and opened, so whatever stops this leaves a floor between the old one and `to`.
+    pub fn floor_raise(&mut self, index: u32, binding: &Binding, to: u32) -> Result<u32, Error> {
         if to > FLOOR_MAX {
             return Err(Error::BadArgument);
         }
+        let (cur, _) = self.floor_read_adopted(index, binding)?;
+        if to <= cur {
+            return Ok(cur);
+        }
+        for bank in (0..FLOOR_BANKS).filter(|&b| cur < bank_base(b + 1) && to > bank_base(b)) {
+            let full = to >= bank_base(bank + 1);
+            if full && bank + 1 < FLOOR_BANKS {
+                let next = floor_bank(index, bank + 1);
+                binding.provision(self.tpm, next, Bound::Floor)?;
+                self.load_adopted(next, binding, Bound::Floor, &mut [0; FLOOR_BYTES as usize])?;
+                self.bank_raise(next, binding.mask(), BANK_OPENED)?;
+            }
+            let mark = if bank == 0 { 0 } else { BANK_OPENED };
+            let level = if full { FLOOR_BITS } else { to - bank_base(bank) + mark };
+            self.bank_raise(floor_bank(index, bank), binding.mask(), level)?;
+        }
+        Ok(to)
+    }
+
+    /// Raise one [`Bound::Floor`] index to `to` if higher, and read it back: `NV_SetBits` runs under a policy
+    /// session, so its answer is not authenticated: a level other than `to` afterwards (dropped, or saturated higher) is `Integrity`.
+    fn bank_raise(&mut self, index: u32, mask: u32, to: u32) -> Result<u32, Error> {
         let mut b = [0; FLOOR_BYTES as usize];
         let public = self.load(index, &mut b)?;
         let cur = floor_level(b);
@@ -553,6 +684,98 @@ impl<T: Transport> Sealed<'_, T> {
             return Err(Error::Integrity);
         }
         Ok(to)
+    }
+
+    /// One index of a floor, `None` when there is none. One that is not ours under any PCR values is `NvMismatch`.
+    fn floor_slot(&mut self, index: u32, binding: &Binding) -> Result<Option<Slot>, Error> {
+        let mut b = [0; FLOOR_BYTES as usize];
+        let public = match self.load(index, &mut b) {
+            Err(Error::Tpm(wire::RC_HANDLE_1)) => return Ok(None),
+            r => r?,
+        };
+        let kind = Bound::Floor;
+        let current = nv_definition(&public, kind.attrs(), kind.size(), &binding.nv_policy(kind)?).is_ok();
+        if !current && !binding.of_other_pcrs(&public, kind) {
+            return Err(Error::NvMismatch);
+        }
+        Ok(Some(Slot { bits: u64::from_be_bytes(b), current, fixed: public.attrs & UNDELETABLE_ATTRS != 0 }))
+    }
+
+    /// Have `index`, missing or already of `binding`, hold `bits` and read them back.
+    fn floor_put(&mut self, index: u32, binding: &Binding, bits: u64) -> Result<(), Error> {
+        binding.provision(self.tpm, index, Bound::Floor)?;
+        let mut b = [0; FLOOR_BYTES as usize];
+        let public = self.load(index, &mut b)?;
+        if u64::from_be_bytes(b) & bits != bits {
+            self.bound(binding.mask(), wire::CC_NV_SET_BITS, |s, auth| s.nv_set_bits(&public, auth, bits))?;
+            self.load(index, &mut b)?;
+        }
+        if u64::from_be_bytes(b) & bits == bits { Ok(()) } else { Err(Error::Integrity) }
+    }
+
+    /// Take a floor index over when the bound PCRs have changed: the same bits, defined again under `binding`. They are in
+    /// the spare index ([`floor_spare`]) before the old one goes, so a cut anywhere leaves one that holds the level, and the
+    /// following boot ends the move. `None` when there is neither. Whoever could make an index of a level of their own for
+    /// this to carry could already undefine ours, and a level only rises here.
+    pub fn floor_carry(&mut self, index: u32, binding: &Binding) -> Result<Option<Carried>, Error> {
+        let at = self.floor_slot(index, binding)?;
+        if !self.is_salted() {
+            return match at {
+                Some(a) if a.current => Ok(Some(Carried { bits: a.bits, moved: false, frozen: false })),
+                None => Ok(None),
+                _ => Err(Error::NoEntropy),
+            };
+        }
+        let spare = match self.floor_slot(floor_spare(index), binding) {
+            Err(Error::NvMismatch) => None,
+            r => r?,
+        };
+        if at.is_none() && spare.is_none() {
+            return Ok(None);
+        }
+        let bits = at.map_or(0, |a| a.bits) | spare.map_or(0, |s| s.bits);
+        let moved = !at.is_some_and(|a| a.current);
+        let done = self.floor_move(index, binding, bits, at, spare);
+        Ok(Some(Carried { bits, moved, frozen: moved && done.is_err() }))
+    }
+
+    fn floor_move(&mut self, index: u32, binding: &Binding, bits: u64, at: Option<Slot>, spare: Option<Slot>) -> Result<(), Error> {
+        let aside = floor_spare(index);
+        let level = |s: Slot| floor_level(s.bits.to_be_bytes());
+        match (at, spare) {
+            (Some(a), _) if a.current => {}
+            (Some(a), _) if a.fixed => return Err(Error::NvMismatch),
+            (None, _) => {}
+            // Both were left behind: the lower one goes first.
+            (Some(a), Some(s)) if !s.current && level(a) < level(s) => self.tpm.nv_undefine(&[], index)?,
+            (Some(_), s) => {
+                if s.is_some_and(|s| !s.current) {
+                    self.tpm.nv_undefine(&[], aside)?;
+                }
+                self.floor_put(aside, binding, bits)?;
+                self.tpm.nv_undefine(&[], index)?;
+                self.floor_put(index, binding, bits)?;
+                return self.tpm.nv_undefine(&[], aside);
+            }
+        }
+        self.floor_put(index, binding, bits)?;
+        if spare.is_some() { self.tpm.nv_undefine(&[], aside) } else { Ok(()) }
+    }
+
+    /// [`Self::floor_carry`] for every bank of `index` there is, the highest first: with its raw bits, so the mark that says a
+    /// bank was opened goes along. `None` when there is none.
+    pub fn floor_carry_banks(&mut self, index: u32, binding: &Binding) -> Result<Option<CarriedFloor>, Error> {
+        let mut banks = [None; FLOOR_BANKS as usize];
+        let (mut moved, mut frozen) = (false, false);
+        for (bank, held) in (0..FLOOR_BANKS).zip(&mut banks).rev() {
+            if let Some(c) = self.floor_carry(floor_bank(index, bank), binding)? {
+                *held = Some(c.bits);
+                moved |= c.moved;
+                frozen |= c.frozen;
+            }
+        }
+        let (level, whole) = floor_of_banks(&banks);
+        Ok(banks.iter().any(Option::is_some).then_some(CarriedFloor { level, whole, moved, frozen }))
     }
 
     pub fn counter_read(&mut self, index: u32) -> Result<u64, Error> {

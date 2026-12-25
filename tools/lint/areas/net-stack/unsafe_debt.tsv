@@ -10,4 +10,3 @@ crates/net/stack/src/ethernet.rs	1
 crates/net/stack/src/ip.rs	1
 crates/net/stack/src/tcp.rs	7
 crates/net/stack/src/udp.rs	5
-userspace/services/mcpd/src/main.rs	1

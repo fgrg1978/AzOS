@@ -1129,6 +1129,25 @@ impl<P: Params, B: Backing> Slab<P, B> {
     }
 
     /// A snapshot of class `c` ([`MAGC`] for the magazines).
+    fn cpu_objs(&self, cpu: usize, c: usize) -> usize {
+        if cpu >= MAX_CPUS || c >= MAX_CLASSES {
+            return 0;
+        }
+        // SAFETY: a magazine pointer is the sentinel or a live magazine; another CPU may be counting, so the read is volatile.
+        unsafe {
+            let pc = &*self.cpus[cpu].0.get();
+            core::ptr::read_volatile(&(*pc.loaded[c]).n) + core::ptr::read_volatile(&(*pc.prev[c]).n)
+        }
+    }
+
+    /// Objects of class `c` in the calling CPU's magazines: all a [`Self::reclaim`] by this CPU empties.
+    pub fn own_objs(&self, c: usize) -> usize {
+        let t = self.backing.irq_off();
+        let n = self.cpu_objs(self.backing.cpu(), c);
+        self.backing.irq_restore(t);
+        n
+    }
+
     pub fn stats(&self, c: usize) -> ClassStats {
         let g = &Self::G;
         let t = self.backing.irq_off();
@@ -1142,17 +1161,7 @@ impl<P: Params, B: Backing> Slab<P, B> {
         };
         cl.unlock();
         self.backing.irq_restore(t);
-        if c < MAX_CLASSES {
-            let mut cpu = 0;
-            while cpu < MAX_CPUS {
-                unsafe {
-                    let pc = &*self.cpus[cpu].0.get();
-                    s.cpu_objs += core::ptr::read_volatile(&(*pc.loaded[c]).n);
-                    s.cpu_objs += core::ptr::read_volatile(&(*pc.prev[c]).n);
-                }
-                cpu += 1;
-            }
-        }
+        s.cpu_objs = (0..MAX_CPUS).map(|cpu| self.cpu_objs(cpu, c)).sum();
         s
     }
 

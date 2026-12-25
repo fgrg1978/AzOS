@@ -5,7 +5,7 @@
 //! Same for whether `MSD` rises while polling with no interrupt enabled, and when `ITE` rises relative to the ACK.
 
 use super::i2c_k1::*;
-use super::i2c_txn::{Completion, I2cBus, SubmitError};
+use super::i2c_txn::{Completion, End, I2cBus, SubmitError};
 use std::cell::{Cell, RefCell};
 
 // The model's own copy of the reference's offsets and bits (i2c-k1.c).
@@ -515,7 +515,7 @@ fn nack_on_the_address_fails_resets_the_unit_and_the_next_transaction_runs() {
         let gone = q.submit(0x33, &[0x00], 0).unwrap();
         let good = q.submit(PMIC, &[0x10, 0x55], 0).unwrap();
         let c = run(&mut master, &mut q, &m, gone);
-        assert!(!c.ok, "{mode:?}");
+        assert_eq!((c.ok, c.end), (false, if mode == Nak::BedAndAcknak { End::NoAck } else { End::Lost }), "{mode:?}");
         assert_eq!(q.aborts, 1);
         assert_eq!(master.nacks, if mode == Nak::BedAndAcknak { 1 } else { 0 });
         assert_eq!(master.nacks + master.bus_errors, 1);
@@ -585,7 +585,7 @@ fn arbitration_loss_resets_and_does_not_clock_the_bus() {
     let mut master = K1Master::new(true, 0);
     let t = q.submit(0x68, &[0x3B], 4).unwrap();
     let c = run(&mut master, &mut q, &m, t);
-    assert!(!c.ok);
+    assert_eq!((c.ok, c.end), (false, End::Lost));
     assert_eq!(master.arb_lost, 1);
     assert_eq!((master.nacks, master.bus_errors), (0, 0));
     assert_eq!(q.aborts, 1);
@@ -604,7 +604,7 @@ fn a_dead_controller_times_out_and_the_bus_is_clocked_free() {
     let mut master = K1Master::new(true, 0);
     let t = q.submit(0x68, &[0x3B], 2).unwrap();
     let c = run(&mut master, &mut q, &m, t);
-    assert!(!c.ok);
+    assert_eq!((c.ok, c.end), (false, End::TimedOut));
     assert_eq!(q.timeouts, 1);
     assert_eq!(q.aborts, 0, "a timeout is not an abort");
     assert!(!master.is_idle(), "recovery is under way");

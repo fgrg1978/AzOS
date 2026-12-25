@@ -5,6 +5,7 @@
 
 use crate::*;
 use azos_arch::{ArchEntry, Cpu, Interrupts, ARCH};
+use azos_arch_api::vuln::{joins, Joins};
 use azos_decision::numbers::CpuFact;
 use azos_sched::topo::{self, CpuRaw, Level};
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -15,63 +16,104 @@ const _: () = assert!(azos_dtb::DT_TOPO_NONE == topo::NONE);
 // Masks are one word.
 const _: () = assert!(azos_limits::NR_CPUS <= topo::MAX_CPUS);
 
-/// ASID bits, then [`ArchEntry::cpu_commitments`](azos_arch_api::contract).
-static COMMITTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-/// A CPU left offline: the fact that differs + 1, and its value on that CPU.
-static REFUSED: [[AtomicU64; 2]; azos_limits::NR_CPUS as usize] = [const { [const { AtomicU64::new(0) }; 2] }; azos_limits::NR_CPUS as usize];
-/// What a CPU is compared by, in [`COMMITTED`]'s order.
-const FACTS: [(CpuFact, &str); 3] = [
+/// ASID bits, then [`ArchEntry::cpu_commitments`](azos_arch_api::contract), then [`ArchEntry::open_defects`](azos_arch_api::contract).
+static COMMITTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// A CPU that differs: the [`CpuFact`] + 1, its value on that CPU, its value on the boot CPU, and 1 if it runs anyway.
+static DIFFERS: [[AtomicU64; 4]; azos_limits::NR_CPUS as usize] = [const { [const { AtomicU64::new(0) }; 4] }; azos_limits::NR_CPUS as usize];
+/// What the line about a CPU says of each fact found by the CPU itself.
+const FACTS: [(CpuFact, &str); 6] = [
     (CpuFact::AsidBits, "ASID bits"),
     (CpuFact::MustBeEqual, "a value that must be equal"),
     (CpuFact::SelectedFeature, "a selected feature"),
+    (CpuFact::ProtectionRegister, "a protection register"),
+    (CpuFact::PageTableLock, "the page-table pool lock"),
+    (CpuFact::CoreDefect, "the core defects it is open to"),
 ];
 
 /// Boot CPU, before it starts any other.
 pub(crate) fn commit_boot_cpu_facts() {
     use azos_arch::Mmu as _;
     let (equal, have) = ARCH_ENTRY.cpu_commitments();
-    for (slot, v) in COMMITTED.iter().zip([ARCH.asid_bits() as u64, equal, have]) {
+    for (slot, v) in COMMITTED.iter().zip([ARCH.asid_bits() as u64, equal, have, ARCH_ENTRY.open_defects().0]) {
         slot.store(v, Ordering::Release);
     }
 }
 
-/// Parks before the first lock: a CAS may be one of the facts, and no value is the minimum once code has run from it.
+/// The calling CPU differs. The boot CPU says and records it. `runs`: it comes online all the same; else see [`refuse_this_cpu`].
+pub(crate) fn note_difference(cpu: usize, fact: CpuFact, value: u64, boot: u64, runs: bool) {
+    if let Some(slot) = DIFFERS.get(cpu) {
+        slot[1].store(value, Ordering::Relaxed);
+        slot[2].store(boot, Ordering::Relaxed);
+        slot[3].store(runs as u64, Ordering::Relaxed);
+        slot[0].store(fact.code() + 1, Ordering::Release);
+    }
+}
+
+/// The calling CPU stays offline, interrupts masked. The boot CPU reports it. Before [`azos_sched::smp::note_cpu_checked`] says it fits.
+pub(crate) fn refuse_this_cpu(cpu: usize, fact: CpuFact, value: u64, boot: u64) -> ! {
+    let _ = ARCH.disable_all();
+    note_difference(cpu, fact, value, boot, false);
+    azos_sched::smp::note_cpu_checked(cpu, true);
+    ARCH.halt()
+}
+
 pub(crate) fn refuse_if_it_differs(cpu: usize) {
+    park_if_it_differs(cpu);
+    azos_sched::smp::note_cpu_checked(cpu, false);
+}
+
+/// Parks before the first lock: a CAS may be one of the facts, and no value is the minimum once code has run from it.
+/// A CPU that passes is not yet counted as one that fits.
+pub(crate) fn park_if_it_differs(cpu: usize) {
     use azos_arch::Mmu as _;
     if canary!("asym-cpu-refusal-off") {
-        azos_sched::smp::note_cpu_checked(cpu, false);
         return;
     }
-    let (equal, have) = ARCH_ENTRY.cpu_commitments();
+    let (equal, mut have) = ARCH_ENTRY.cpu_commitments();
     let asid = ARCH.asid_bits() as u64;
-    let claimed = cpu + 1 == azos_percpu::nr_cpu_ids() && canary!("asym-cpu-mismatch-last");
+    let last = cpu + 1 == azos_percpu::nr_cpu_ids();
+    let claimed = last && canary!("asym-cpu-mismatch-last");
+    if last && canary!("asym-cpu-feature-last") {
+        have &= !(1u64 << 63 >> have.leading_zeros().min(63));
+    }
     let [want_asid, want_equal, want_have] = [0, 1, 2].map(|i| COMMITTED[i].load(Ordering::Acquire));
     let differs = if (asid < want_asid && ARCH.asid_bits_readable()) || claimed {
-        Some((0, asid))
+        Some((CpuFact::AsidBits, asid, want_asid))
     } else if equal != want_equal {
-        Some((1, equal))
+        Some((CpuFact::MustBeEqual, equal, want_equal))
     } else if want_have & !have != 0 {
-        Some((2, have))
+        Some((CpuFact::SelectedFeature, have, want_have))
     } else {
         None
     };
-    if let (Some((fact, value)), Some(slot)) = (differs, REFUSED.get(cpu)) {
-        slot[1].store(value, Ordering::Relaxed);
-        slot[0].store(fact + 1, Ordering::Release);
-        azos_sched::smp::note_cpu_checked(cpu, true);
-        loop { ARCH.wait_for_interrupt(); }
+    if let Some((fact, value, boot)) = differs {
+        refuse_this_cpu(cpu, fact, value, boot);
     }
-    azos_sched::smp::note_cpu_checked(cpu, false);
+    let (open, required) = ARCH_ENTRY.open_defects();
+    let boot = COMMITTED[3].load(Ordering::Acquire);
+    match joins(open, required, boot) {
+        Joins::Same => {}
+        // One line per CPU: a protection register that differs says more, and this runs a second time after it was noted.
+        Joins::Exposed if DIFFERS.get(cpu).is_some_and(|s| s[0].load(Ordering::Relaxed) == 0) => {
+            note_difference(cpu, CpuFact::CoreDefect, open, boot, true)
+        }
+        Joins::Exposed => {}
+        Joins::Refused => refuse_this_cpu(cpu, CpuFact::CoreDefect, open, boot),
+    }
 }
 
 pub(crate) fn report_refused_cpus() {
     let mut refused = 0;
-    for (cpu, slot) in REFUSED.iter().enumerate() {
+    for (cpu, slot) in DIFFERS.iter().enumerate() {
         let fact = slot[0].load(Ordering::Acquire);
         if fact != 0 {
-            let (i, value) = (fact as usize - 1, slot[1].load(Ordering::Relaxed));
-            let boot = COMMITTED[i].load(Ordering::Acquire);
-            let (fact, name) = FACTS[i];
+            let Some(&(fact, name)) = FACTS.iter().find(|(f, _)| f.code() + 1 == fact) else { continue };
+            let [value, boot, runs] = [1, 2, 3].map(|w| slot[w].load(Ordering::Relaxed));
+            if runs != 0 {
+                azos_records::kwarn!("[SMP] CPU {} runs on: {} differs from the boot CPU ({:#x}, boot {:#x})", cpu, name, value, boot);
+                azos_decision::numbers::record_cpu_refused(azos_decision::Verdict::Admit, cpu as u32, fact, boot, value);
+                continue;
+            }
             azos_records::kerr!("[SMP] CPU {} refused: {} differs from the boot CPU ({:#x}, boot {:#x}): it stays offline", cpu, name, value, boot);
             azos_decision::numbers::record_cpu_refused(azos_decision::Verdict::Refuse, cpu as u32, fact, boot, value);
             refused += 1;

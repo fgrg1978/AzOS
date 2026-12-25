@@ -46,6 +46,9 @@ pub(super) enum Mark {
 }
 const MARKS: usize = Mark::Trigger as usize + 1;
 
+/// Runs whose payers change in one hold of the table lock ([`PageMap::repay`]): as many pages as an eviction looks at.
+pub(super) const REPAY_RUNS: usize = 4;
+
 struct Run {
     /// One slot word per page ([`crate::slot`]): a frame while resident, empty otherwise.
     slots: [u64; RUN],
@@ -408,6 +411,17 @@ impl PageMap {
         if let Some(r) = self.run_mut(i / RUN) {
             r.payer[i % RUN] = row;
         }
+    }
+
+    /// The payers in up to [`REPAY_RUNS`] runs, from number `k` on, become what `to` answers for them. The run to go on from;
+    /// `None`: there is no more.
+    pub(super) fn repay(&mut self, mut k: usize, mut to: impl FnMut(cache_share::Row) -> cache_share::Row) -> Option<usize> {
+        for _ in 0..REPAY_RUNS {
+            k = self.next_run(k)?;
+            self.run_mut(k)?.payer.iter_mut().for_each(|p| *p = to(*p));
+            k += 1;
+        }
+        Some(k)
     }
 
     #[inline]

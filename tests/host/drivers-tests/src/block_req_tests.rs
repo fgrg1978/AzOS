@@ -70,7 +70,7 @@ fn a_request_is_checked_for_shape_and_range() {
 fn a_partition_shifts_every_request_and_refuses_what_leaves_it() {
     let mut p = Part::new(Rec::new(100), 10, 20).unwrap();
     assert_eq!(p.geometry().sectors, 20);
-    assert_eq!(p.medium_start(), Some(10));
+    assert_eq!((p.medium_start(), p.disk_start()), (Some(10), Some((azos_drv_api::block::BOOT_DISK, 10))));
     let mut buf = vec![0u8; 2 * SECTOR];
     p.read(3, &mut buf).unwrap();
     p.write_flagged(18, &buf, FLAG_FUA | FLAG_PREFLUSH).unwrap();
@@ -96,6 +96,20 @@ fn partitions_stack_and_the_window_must_fit() {
     let buf = vec![0u8; SECTOR];
     inner.write(2, &buf).unwrap();
     assert_eq!(inner.write(10, &buf), Err(BlockError::Range));
+}
+
+/// Sectors become the device's logical blocks, whole or not at all.
+#[test]
+fn a_command_names_whole_logical_blocks_or_none() {
+    use azos_drv_api::block::{HwCmd, HwOp};
+    let blocks = |lba, sectors, shift| HwCmd { op: HwOp::Read, lba, sectors, fua: false, segs: &[] }.blocks(shift);
+    assert_eq!(blocks(7, 3, 9), Some((7, 3)));
+    assert_eq!(blocks(16, 24, 12), Some((2, 3)));
+    assert_eq!(blocks(17, 24, 12), None, "starts inside a block");
+    assert_eq!(blocks(16, 23, 12), None, "ends inside a block");
+    for shift in [0, 8, 13, 64, 255] {
+        assert_eq!(blocks(0, 0, shift), None, "2^{shift} B");
+    }
 }
 
 /// `Unsupported` still writes; any other flush failure writes nothing. FUA is refused first.

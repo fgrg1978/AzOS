@@ -5,6 +5,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -41,8 +42,7 @@ impl Kernel for Sys {
         if self.logins.is_none() {
             self.logins = sys::inspect_map(azos_abi::cap::SHM_INSPECT_LOGINS)
                 .ok()
-                // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
-                .and_then(|m| unsafe { Inspector::from_mapped(m, None) }.ok());
+                .and_then(|m| Inspector::from_words(m, None).ok());
         }
         let Some(tree) = self.logins.as_mut() else {
             say("[logind] the logins view cannot be read: taking it that users are enrolled\n");
@@ -57,7 +57,7 @@ impl Kernel for Sys {
         any || r.is_err()
     }
 
-    fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32> {
+    fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u64, u32> {
         // Spelled out, not imported: the seccomp tests' scanner reads a `use` of a `sys::dev` item as a libsys function.
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
@@ -68,7 +68,7 @@ impl Kernel for Sys {
         r
     }
 
-    fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u32, u32> {
+    fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u64, u32> {
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
         let mut copy = *credential;

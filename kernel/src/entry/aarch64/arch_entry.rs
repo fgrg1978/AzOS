@@ -5,6 +5,29 @@ use azos_arch::irq::gic;
 use azos_arch::ArchEntry;
 use core::sync::atomic::Ordering;
 
+/// The [`shared`](azos_arch::cpu::features::shared) extensions this build uses. IESB has no Kconfig policy.
+const SELECTED: u64 = {
+    use azos_arch::cpu::features::shared::*;
+    use azos_arch_api::isa::aarch64 as p;
+    let policies = [
+        (p::LSE, LSE), (p::WFXT, WFXT), (p::TLBIRANGE, TLBIRANGE), (p::RNG, RNG), (p::PAN, PAN),
+        (p::SPECRES, SPECRES | SPECRES2), (p::MPAM, MPAM), (p::PMU, PMU),
+    ];
+    let mut m = IESB | if azos_limits::A64_BTI_ENFORCE && p::BTI.allowed() { BTI } else { 0 };
+    let mut i = 0;
+    while i < policies.len() {
+        if policies[i].0.allowed() {
+            m |= policies[i].1;
+        }
+        i += 1;
+    }
+    m
+};
+
+/// A predictor keyed by `SCXTNUM_EL0`, which every CPU needs once the boot CPU chose it for Domain changes. Past the last bit of
+/// [`shared`](azos_arch::cpu::features::shared).
+const SCXT: u64 = azos_arch::cpu::features::shared::PMU << 1;
+
 pub struct Entry;
 
 impl ArchEntry for Entry {
@@ -100,11 +123,20 @@ impl ArchEntry for Entry {
         crate::boot::spin_patch::patch(text_start, text_end)
     }
     fn cpu_commitments(&self) -> (u64, u64) {
-        use azos_arch_api::isa::{aarch64::PAN, ExtPolicy};
         use azos_arch::ext::qos;
         let regs = azos_arch::cpu::features::read_id_regs();
-        let scxt = qos::scxt_selected() && qos::csv2(regs.pfr0) >= 2;
-        (0, regs.shared_instruction_mask(PAN != ExtPolicy::Never) | ((scxt as u64) << 5))
+        let pauth = if azos_arch_api::isa::aarch64::PAUTH.allowed() { regs.pauth_algorithm() } else { 0 };
+        let scxt = if qos::scxt_selected() && qos::csv2(regs.pfr0) >= 2 { SCXT } else { 0 };
+        (pauth, regs.shared_features() & SELECTED | scxt)
+    }
+
+    /// The mitigations from bit 0, the errata from bit 8. Each CPU applies its own, and one that a `require` leaves open stops the
+    /// machine by itself (`azos_spec_apply`).
+    fn open_defects(&self) -> (u64, bool) {
+        use azos_arch::ext::mitigations as m;
+        let pol = m::policies();
+        let r = m::decide(&m::probe_with_firmware(&pol), &pol);
+        (azos_arch_api::vuln::open_mask(r.rows()) | crate::boot_hooks::open_errata() << 8, r.refusal(&pol).is_some())
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {
@@ -125,13 +157,13 @@ impl ArchEntry for Entry {
         let _ = cpu;
     }
 
-    /// The redistributor is this PE's MPIDR affinity, not the hart index, and the walk stops at `MAX_HARTS` (past that is unmapped Device space). GICv2 has none: `secondary_init` returns 0. `CNTKCTL_EL1` and `TPIDRRO_EL0` are per PE.
+    /// The redistributor is this PE's MPIDR affinity, not the hart index. GICv2 has none: `secondary_init` returns 0. `CNTKCTL_EL1` and `TPIDRRO_EL0` are per PE.
     #[inline(always)]
     fn secondary_irq_init(&self, cpu: usize) {
-        let rd_base = azos_arch::smp::secondary_init(crate::MAX_HARTS);
+        let rd_base = azos_arch::smp::secondary_init();
         crate::boot_hooks::its_attach_cpu(cpu, rd_base);
         gic::enable_ppi_at(rd_base, 0);
-        gic::enable_ppi_at(rd_base, crate::entry::aarch64::TIMER_PPI_ENABLED);
+        gic::enable_ppi_at(rd_base, crate::entry::aarch64::timer_ppi());
         if azos_arch::pmu::irq() != 0 {
             gic::enable_ppi_at(rd_base, azos_arch::pmu::irq());
         }
@@ -141,12 +173,11 @@ impl ArchEntry for Entry {
         azos_arch::pmu::start_this_cpu();
     }
 
-    /// `CNTV_CTL_EL0` and `CNTV_CVAL_EL0` are banked per PE, at the period the boot CPU stored.
+    /// `CNTV_CTL_EL0` and `CNTV_CVAL_EL0` are banked per PE.
     #[inline(always)]
     fn secondary_timer_init(&self, _cpu: usize) {
-        let period = crate::entry::aarch64::TICK_PERIOD.load(Ordering::Relaxed);
-        if period != 0 {
-            crate::entry::aarch64::irq::arm_periodic_timer(period);
+        if crate::entry::aarch64::TICK_ARMED.load(Ordering::Relaxed) {
+            crate::entry::aarch64::irq::arm_periodic_timer();
         }
     }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Interrupt-remapping seam. The kernel installs the VT-d router and calls [`set_on`] once the unit translates; until then every route keeps the compatibility format.
+//! Interrupt-remapping seam. The kernel installs the unit's router and calls [`set_on`] once the unit translates; until then every route keeps the compatibility format.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 

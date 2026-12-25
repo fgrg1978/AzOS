@@ -12,7 +12,8 @@
 #        Every boot must print `[KASLR] image slid to 0x<base>, <N> bits`,
 #        map the image at that base (`[MM] Kernel image mapped at 0x<base>`),
 #        make the RAM map's alias of its text and read-only data read-only and
-#        not executable, unmap that map's alias of its writable sections, reach
+#        not executable, unmap that map's alias of its writable sections, move the
+#        task stacks (`[KASLR] task stacks at step <n>`, not the same in every run), reach
 #        the end of the early boot with no `FAILED:` or exception, and the bases
 #        of the runs must not all be equal (a fixed base is a slide that does
 #        nothing; with 8 bits of entropy at worst, 4 runs agree by chance with
@@ -69,6 +70,7 @@ cut_at_end() {
 }
 fail=0
 bases=""
+steps=""
 
 one_boot() { # one_boot <n>: boots, waits for the end marker or a stop, echoes the log path
     local n="$1" log="$logdir/$isa-$mode-$n.log" pid i=0
@@ -107,7 +109,10 @@ while [ "$n" -le "$runs" ]; do
                 why="the RAM map's alias of the image was not made read-only and not executable"
             elif ! grep -aqE '\[MM\] Image data alias in the RAM map: [0-9]+ pages unmapped' "$log"; then
                 why="the RAM map's alias of the image's writable sections was not unmapped"
+            elif ! stacks="$(tr -d '\r' <"$log" | sed -nE 's/^\[KASLR\] task stacks at step ([0-9]+) of [0-9]+.*/\1/p' | sed -n 1p)" || [ -z "$stacks" ]; then
+                why="the task stacks did not move: $(grep -a '\[KASLR\] task stacks' "$log" | tr -d '\r' | sed -n 1p)"
             else
+                steps="$steps $stacks"
                 bases="$bases $base"
             fi
         fi
@@ -132,6 +137,9 @@ if [ "$fail" = 0 ] && [ "$mode" = slid ]; then
     distinct="$(printf '%s\n' $bases | sort -u | wc -l | tr -d ' ')"
     if [ "$runs" -ge 2 ] && [ "$distinct" -lt 2 ]; then
         echo "KASLR row ($isa, slid): $runs boots, one base ($bases ): the slide is not random"
+        fail=1
+    elif [ "$runs" -ge 2 ] && [ "$(printf '%s\n' $steps | sort -u | wc -l | tr -d ' ')" -lt 2 ]; then
+        echo "KASLR row ($isa, slid): $runs boots, the task stacks always at step$steps"
         fail=1
     else
         echo "KASLR row ($isa, slid): $runs boots, $distinct distinct bases:$bases"

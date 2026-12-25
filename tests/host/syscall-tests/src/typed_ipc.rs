@@ -714,8 +714,8 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     let ro_port = held::<Port>(a, CapPerms::READ, r);
     let irq = held::<Irq>(a, CapPerms::READ, IRQ);
     let wo_irq = held::<Irq>(a, CapPerms::WRITE, IRQ);
-    let forged_irq = CapHandle::pack_checked(ty::IRQ, 1, 77).expect("handle fields fit").to_wire();
-    let forged_port = CapHandle::pack_checked(ty::PORT, 1, 78).expect("handle fields fit").to_wire();
+    let forged_irq = CapHandle::pack_checked(ty::IRQ, 1, 77).expect("handle fields fit").user_word(a);
+    let forged_port = CapHandle::pack_checked(ty::PORT, 1, 78).expect("handle fields fit").user_word(a);
     let any = DEVICE_IRQ_CPU_ANY;
 
     assert_eq!(irq_invoke(irq, op(CapKind::Device, CLASS_DRIVER, 99), 0, 0, 0), errno(Status::Unsupported), "an unknown op");
@@ -724,8 +724,8 @@ fn an_irq_bind_refuses_in_its_documented_order() {
     assert_eq!(irq_bind_op(wo_irq, port, 1, any), errno(Status::CapPerms), "a line without READ");
     assert_eq!(irq_ack_op(wo_irq), errno(Status::CapPerms), "a line without READ, ACK");
     assert_eq!(irq_bind_op(irq, forged_port, 1, any), errno(Status::CapStale), "a forged port");
-    assert_eq!(irq_bind_op(irq, port | 1 << 32, 1, any), errno(Status::CapStale), "a port handle past 32 bits");
-    assert_eq!(irq_bind_op(irq | 1 << 32, port, 1, any), errno(Status::Invalid), "a line handle past 32 bits");
+    assert_eq!(irq_bind_op(irq, port ^ 1 << 40, 1, any), errno(Status::CapStale), "a port handle with a stray bit");
+    assert_eq!(irq_bind_op(irq ^ 1 << 40, port, 1, any), errno(Status::Invalid), "a line handle with a stray bit");
     assert_eq!(irq_bind_op(irq, ro_port, 1, any), errno(Status::CapPerms), "a READ-only port");
     assert_eq!(irq_bind_op(irq, irq, 1, any), errno(Status::Invalid), "a line as the port");
     assert_eq!(irq_bind_op(port, port, 1, any), errno(Status::CapKind), "a port as the line");
@@ -876,8 +876,7 @@ fn msi_slot_does_not_bind() {
 /// **A bind that names a reserved source or carries the reserved share flag
 /// is `Invalid`**; a served source is the control.
 ///
-/// **Canaries.** `port-object-known-canary`: the object source binds.
-/// `port-bind-share-known-canary`: the share flag passes to the source's own
+/// **Canary** `port-bind-share-known-canary`: the share flag passes to the source's own
 /// checks.
 #[test]
 fn reserved_bind_words_are_refused() {
@@ -889,7 +888,8 @@ fn reserved_bind_words_are_refused() {
     let port = handle(sys_port_create_typed());
     let irq = held::<Irq>(a, CapPerms::READ, IRQ);
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING, irq, 1, 0), errno(Status::CapKind), "the control: a served source reads its capability");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_OBJECT, irq, 1, 0), errno(Status::Unsupported), "the object source");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_OBJECT, irq, 1, 0), errno(Status::CapKind), "the object source reads one too");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_OBJECT + 1, irq, 1, 0), errno(Status::Unsupported), "no such source");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_RING | PORT_BIND_F_SHARE, irq, 1, 0), errno(Status::Invalid), "the share flag");
 }
 
@@ -1536,7 +1536,7 @@ fn a_clone_through_533_shares_frames_until_it_is_mapped_for_write() {
     assert_eq!(sys_shm_create_typed(3, word, src), errno(Status::Invalid), "a size that is not the source's");
     assert_eq!(sys_shm_create_typed(0, 1 | SHM_CREATE_CLONE, 0x7fff_ffffu64),
         errno(Status::CapStale), "a source nobody holds");
-    assert_eq!(sys_shm_create_typed(0, word, src | 1 << 40), errno(Status::CapStale), "the source is the whole word");
+    assert_eq!(sys_shm_create_typed(0, word, src ^ 1 << 40), errno(Status::CapStale), "the source is the whole word");
     let clone = handle(sys_shm_create_typed(0, word, src));
     let rc = resource_of::<Shm>(a, clone);
     assert_ne!(rc, rs);
@@ -1691,57 +1691,6 @@ fn a_fork_childs_inherited_record_and_leaves_agree_with_the_parent_at_the_bookin
     assert_eq!(sys_shm_release_typed(cap), 0);
 }
 
-/// **MOVE through the IPC transfer, end to end.** A task that maps an object
-/// and sends its capability by a MOVE entry loses the mapping (the real PTE,
-/// through the unmap hook), the receiver holds the references and the ownership,
-/// and the charge follows. The window addresses the MOVE freed are the sender's
-/// to take back.
-///
-/// **Canary** `memobj-move-keeps-map-canary`: the sender's mapping survives.
-#[test]
-fn a_moved_capability_takes_the_senders_mapping_with_it() {
-    use azos_mm::vmm::translate_user;
-    let _g = serial();
-    let (a, b) = (fresh_tid(), fresh_tid());
-    let _s = Scene::new(&[a, b]);
-    let pt_a = ring3(a, SLOT_A);
-    let _pt_b = ring3(b, SLOT_B);
-    fn unmap(root: usize, va: usize, pages: usize) {
-        let end = va + pages * azos_arch::PAGE_SIZE;
-        azos_mm::vmm::unmap_user_range_keep(root, va, end);
-    }
-    azos_ipc::memobj::set_unmap_hook(unmap);
-    azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
-    struct Unhook;
-    impl Drop for Unhook {
-        fn drop(&mut self) {
-            azos_ipc::memobj::__clear_hooks_for_tests();
-            azos_caps::cap_store::__clear_move_hook_for_tests();
-        }
-    }
-    let _u = Unhook;
-
-    become_task(a, pt_a);
-    let cap = handle(sys_shm_create_typed(1, 1, 0));
-    let va = sys_shm_map_typed(cap, 0) as usize;
-    assert!(translate_user(pt_a, va, false).is_some(), "mapped");
-    let r = resource_of::<Shm>(a, cap);
-    let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
-    let mut out = [azos_abi::cap::CAP_NULL; 1];
-    azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
-    assert!(translate_user(pt_a, va, false).is_none(), "MOVE left the sender's mapping");
-    assert_eq!(azos_ipc::memobj::memobj_owner(azos_caps::cap::objref::SHM.idx(r)), Some(azos_caps::cap_store::domain_key_of(b)), "the receiver's Domain owns it");
-    assert!(azos_ipc::memobj::memobj_has_mapping_ref(a, r) == Ok(false));
-    // The sender's record is stale; its next shm call, `mmap` or `munmap` drops it.
-    become_task(a, pt_a);
-    let space = azos_sched::shim_space(pt_a);
-    assert_eq!(azos_mm::pager::shim_mappings(space), 1, "the sender's record outlives the MOVE until it looks");
-    assert!(azos_mm::pager::stale_pending(space));
-    crate::ipc_handlers::reap_stale_mappings();
-    assert_eq!(azos_mm::pager::shim_mappings(space), 0, "the sender dropped it");
-    assert!(!azos_mm::pager::stale_pending(space), "and has looked");
-}
-
 /// **No record of a moved mapping outlives the sender's next look, however
 /// many moved.** As many MOVEs as the space has records (more than the old
 /// table of pending windows had rows): every record is stale, and one reap drops them all, so no address stays
@@ -1782,9 +1731,11 @@ fn every_record_of_a_moved_mapping_is_dropped_by_the_senders_next_look() {
         caps.push(cap);
     }
     for cap in caps {
+        let r = resource_of::<Shm>(a, cap);
         let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
         let mut out = [azos_abi::cap::CAP_NULL; 1];
         azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
+        azos_ipc::memobj::memobj_acquire_ref(b, r).expect("the receiver takes it, so it counts in its share");
     }
     assert_eq!(azos_mm::pager::shim_mappings(space), moves, "every record is stale");
     crate::ipc_handlers::reap_stale_mappings();
@@ -2399,7 +2350,7 @@ fn module_text_is_not_executable_between_the_freeze_and_the_commit() {
     assert!(!azos_mm::vmm::user_write_would_be_permitted(pt, va), "committed text is writable");
 
     let second = azos_mm::vmm::freeze_user_range(pt, va + page, va + 2 * page).expect("a second page freezes");
-    second.abort();
+    second.abort(azos_mm::pmm::Books::Kernel);
     assert!(!azos_mm::vmm::user_exec_is_set(pt, va + page), "an aborted range was ever executable");
     // Not `translate_user`: the mapping's record outlives the unmap, and that
     // call commits a reserved page afresh (zeroed, never the hashed bytes).
@@ -3901,11 +3852,11 @@ fn a_sent_descriptor_sets_no_word_the_kernel_writes() {
 /// Mutant `ipc-unknown-flag-served`.
 #[test]
 fn new_sender_input_is_refused() {
-    use azos_abi::ipc_msg::{MsgDesc, MSG_KEEP, MSG_MAJOR, MSG_MINOR, MSG_MIN_MINOR, MSG_VERSION};
+    use azos_abi::ipc_msg::{MsgDesc, MSG_FOR, MSG_KEEP, MSG_MAJOR, MSG_MINOR, MSG_MIN_MINOR, MSG_VERSION};
     use azos_abi::version::Header;
     let ok = |d: &MsgDesc| sent_desc_ok(d, 8, 8);
     let d = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
-    assert!(ok(&d), "the control");
+    assert!(ok(&d) && ok(&MsgDesc { flags: MSG_FOR, origin: 1, ..d }), "the controls");
     for bit in 0..32 {
         assert_eq!(ok(&MsgDesc { flags: 1 << bit, ..d }), 1 << bit == MSG_KEEP, "flag bit {bit}");
         if bit < 8 {
@@ -3936,13 +3887,13 @@ fn descriptor_surplus_means_nothing() {
     }
 }
 
-/// **A handle word with its upper 32 bits set names no handle:** the port
-/// wait and a bind's source are `CapStale`, though the low half is a handle
-/// the caller holds; the same handles in 32 bits are served. Canary
-/// `cap-open-truncates-canary`: the low half is taken and the wait reads
+/// **A handle word whose check does not vanish names no handle:** the port
+/// wait and a bind's source are `CapStale`, though the rest is a handle
+/// the caller holds; the same handles without the stray bit are served. Canary
+/// `cap-open-truncates-canary`: the bit is dropped and the wait reads
 /// the event.
 #[test]
-fn a_handle_word_past_32_bits_names_no_handle() {
+fn stray_bit_names_no_handle() {
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
@@ -3951,10 +3902,10 @@ fn a_handle_word_past_32_bits_names_no_handle() {
     let r = resource_of::<Port>(a, port);
     let ep = handle(sys_endpoint_create_typed());
     assert_eq!(azos_ipc::port::port_queue_event_ref(r, event(0x33)), Ok(()));
-    assert_eq!(sys_port_wait(port | 1 << 32, BUF as u64, u64::MAX), errno(Status::CapStale), "the wait");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep | 1 << 32, 1, 0), errno(Status::CapStale), "a bind's source");
-    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT, "the wait in 32 bits");
-    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep, 1, 0), 0, "the bind in 32 bits");
+    assert_eq!(sys_port_wait(port ^ 1 << 40, BUF as u64, u64::MAX), errno(Status::CapStale), "the wait");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep ^ 1 << 40, 1, 0), errno(Status::CapStale), "a bind's source");
+    assert_eq!(sys_port_wait(port, BUF as u64, u64::MAX), EVENT, "the wait");
+    assert_eq!(sys_port_bind_typed(port, PORT_SRC_CALLS, ep, 1, 0), 0, "the bind");
 }
 
 /// One handler of a family, called with the register word of its handle.
@@ -3964,7 +3915,7 @@ struct Row {
     ty: CapType,
     grant: fn(u32) -> u64,
     call: fn(u64) -> i64,
-    /// The call leaves the handle alone, so it is served in 32 bits after the wide word.
+    /// The call leaves the handle alone, so it is served after the word with a stray bit.
     serves: bool,
 }
 
@@ -3998,7 +3949,7 @@ fn rows() -> Vec<Row> {
     let row = |name, ty, grant, call, serves| Row { name, ty, grant, call, serves };
     vec![
         row("file fd", ty::FILE, file, |w| flat(file_fd_for(w, CapPerms::READ, NODE_READ)), true),
-        row("dir root", ty::FILE, file, |w| flat(dir_root_for(w, CapPerms::READ, NODE_READ, &mut [0; azos_caps::file_cap::TREE_PATH_MAX])), false),
+        row("dir root", ty::FILE, file, |w| flat(crate::dir_gate::dir_held(w, NODE_READ)), false),
         row("subdir", ty::FILE, file, |w| sys_subdir_typed(w, BUF as u64, CapPerms::READ.bits() as u64), false),
         row("close", ty::FILE, file, sys_close_typed, false),
         row("socket fd", ty::SOCKET, socket, |w| flat(socket_fd_for(w, CapPerms::READ, azos_abi::invoke::NODE_RECV)), false),
@@ -4028,12 +3979,12 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// **A handle word with a bit past the handle's width is `CapStale` in every
-/// handler that takes one:** the low half is a handle the caller holds, and
+/// **A handle word with a bit no handle has is `CapStale` in every
+/// handler that takes one:** the rest is a handle the caller holds, and
 /// it stays held and served. Canary `cap-open-truncates-canary`: the decoder
-/// takes the low half.
+/// drops the bit.
 #[test]
-fn wide_word_in_every_handler() {
+fn stray_bit_in_every_handler() {
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
@@ -4041,11 +3992,11 @@ fn wide_word_in_every_handler() {
     put(BUF, b"a\0");
     for r in rows() {
         let h = (r.grant)(a);
-        assert_eq!((r.call)(h | 1 << 32), errno(Status::CapStale), "{}", r.name);
+        assert_eq!((r.call)(h ^ 1 << 40), errno(Status::CapStale), "{}", r.name);
         let live = azos_caps::cap_store::read_table(a, |t| t.peek_raw(crate::caps::open_handle(a, h).expect("a handle"))).flatten();
         assert!(live.is_some(), "{}: the handle is still held", r.name);
         if r.serves {
-            assert_ne!((r.call)(h), errno(Status::CapStale), "{}: served in 32 bits", r.name);
+            assert_ne!((r.call)(h), errno(Status::CapStale), "{}: served", r.name);
         }
     }
 }

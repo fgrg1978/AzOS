@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,6 +13,36 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/lint"))
 import check_neverallow  # noqa: E402
+
+
+class NoKey(unittest.TestCase):
+    def test_micro_topology_is_judged_without_a_key(self):
+        root = Path(check_neverallow.ROOT)
+        real, calls = subprocess.run, []
+
+        def run(args, **kwargs):
+            if str(args[1]).endswith("micro_topology.py"):
+                calls.append(args)
+                return real([*args, "--priv", "/nonexistent"], **kwargs)
+            raise AssertionError(args)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = SimpleNamespace(key=(), micro=True, features=[], isa_feature=None, path="", name="micro")
+            with (
+                patch.object(check_neverallow, "CONFIG_DIR", tmp),
+                patch.object(check_neverallow, "configs", return_value=[config]),
+                patch.object(check_neverallow, "run_checker", return_value=(0, "neverallow: ok")) as checker,
+                patch.object(check_neverallow.subprocess, "run", run),
+                patch.object(sys, "argv", ["check_neverallow.py"]),
+            ):
+                check_neverallow.main()
+            files = [Path(f) for f in checker.call_args.args[2]]
+            self.assertEqual([f.name for f in files], ["CAPS.TOM", "SCHED.TOM"])
+            self.assertEqual(files[1].read_bytes(), (root / "micro/topology/SCHED.TOM").read_bytes())
+            self.assertFalse((files[0].parent / "CAPS.SIG").exists())
+            signed = real([sys.executable, str(root / "tools/build/micro_topology.py"), tmp, "--priv", "/nonexistent"], capture_output=True)
+            self.assertNotEqual(signed.returncode, 0, "the micro image's own build still needs its key")
+        self.assertEqual(len(calls), 1)
 
 
 class GeneratorFailure(unittest.TestCase):

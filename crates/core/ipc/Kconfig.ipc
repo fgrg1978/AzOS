@@ -84,7 +84,7 @@ config IPC_RESOLVE_CACHE
 
 config IPC_DEADLINE_CHAIN
     bool "IPC: a call made while serving a call with a deadline is held to that deadline"
-    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
+    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || USE_DESKTOP)
     default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
     default n
     help
@@ -275,8 +275,8 @@ config CAP_SLOT_EXT
     help
       Each capability slot gets a second 64-bit word beside the one every
       check reads (crates/core/caps/src/cap.rs, CapExt): the badge a server
-      sees on a v2 call through an endpoint capability (ext_of), and a
-      reserved field (eight more rights bits). The parent link and the
+      sees on a v2 call through an endpoint capability (ext_of), and
+      eight more rights bits (on a directory: list, append, create and delete). The parent link and the
       expiry live in the slot's warrant (WARRANT_DEPTH_MAX). Two words make
       the slot the 128 bits of a CHERI capability (owner Q9). The v1 fast
       call never reads the second word.
@@ -286,7 +286,8 @@ config CAP_SLOT_EXT
       refused, so a v2 server cannot tell its clients apart by badge. The
       kernel-hosted device interfaces name their resource by badge (a pin,
       an I2C address, a PWM channel, a wheel), so without this a topology
-      row for a device other than resource 0 is not granted.
+      row for a device other than resource 0 is not granted, and neither is
+      a directory whose row names one of the letters l, a, c or d.
 
       Cost: RAM per slot per task slot, as much again as MAX_CAPS_PER_TASK
       costs; the same on every ISA. A grant pays one more store and a fence; a
@@ -317,7 +318,7 @@ config NAMES_LEND_TTL_MS
 
 config DOMAIN_CAP
     bool "A Cap<Domain> also describes and narrows the child (DOMAIN_INFO, DOMAIN_NARROW)"
-    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || PRESET_DESKTOP)
+    default y if !MICRO && (PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_SERVER || USE_DESKTOP)
     default y if !MICRO && (PRESET_GENERIC || PRESET_AUTOMOTIVE || PRESET_FIRMWARE || PRESET_GATEWAY || PRESET_MICROVM)
     default n
     help
@@ -372,7 +373,7 @@ config DOMAIN_DEATH_NOTICE
 config LAZY_START
     bool "Lazy start: a row with start = \"lazy\" is started by its first call"
     depends on INSPECT
-    default y if PRESET_DESKTOP || PRESET_SERVER
+    default y if USE_DESKTOP || PRESET_SERVER
     default n
     help
       A best-effort row that says `start = "lazy"` is not started at boot.

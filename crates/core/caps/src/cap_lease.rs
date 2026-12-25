@@ -15,7 +15,7 @@ impl CapTable {
     /// capability `handle`: a child of it in the warrant tree, rights none, no
     /// caveat, no deadline, never granted to ring 3. `resource` names the mapping group.
     /// `WrongKind` for anything but a descriptor `Cap<File>`, `Revoked` for a source
-    /// already void, `NoSpace` for a full table or a chain at its depth limit.
+    /// already void, `NoSpace` for a full table, `TooDeep` for a chain at its limit.
     /// Caller holds the table's lock.
     pub fn derive_lease(&self, owner_key: u32, handle: CapHandle, resource: u32) -> Result<CapHandle, CapError> {
         let (kind, _, src_resource) = self.peek_raw(handle).ok_or(CapError::Stale)?;
@@ -27,7 +27,7 @@ impl CapTable {
         }
         let sw = self.warrant_of(handle).ok_or(CapError::Stale)?;
         if sw.depth as usize >= WARRANT_DEPTH_MAX {
-            return Err(CapError::NoSpace);
+            return Err(CapError::TooDeep);
         }
         if bounded(&sw) {
             return Err(CapError::MissingPerms);
@@ -36,7 +36,7 @@ impl CapTable {
         let parent = if cfg!(feature = "file-lease-parent-lost-canary") { 0 } else { src_ref };
         let w = Warrant { parent, depth: sw.depth + 1, expiry_ns: 0, flags: sw.flags, caveats: Caveats::NONE };
         let h = self.grant_warranted(ty::FILE_MAP, CapPerms::NONE, resource, CapExt::NONE, w).ok_or(CapError::NoSpace)?;
-        self.warrant(handle.slot() as usize).meta.fetch_or(META_LEASE, core::sync::atomic::Ordering::Relaxed);
+        self.warrant(handle.slot() as usize).meta.fetch_or(META_LOCAL, core::sync::atomic::Ordering::Relaxed);
         Ok(h)
     }
 
@@ -79,15 +79,15 @@ impl CapTable {
             return Ok(h);
         }
         if w.depth as usize > WARRANT_DEPTH_MAX {
-            return Err(CapError::NoSpace);
+            return Err(CapError::TooDeep);
         }
         self.grant_warranted(ty::FILE_MAP, CapPerms::NONE, group, CapExt::NONE, w).ok_or(CapError::NoSpace)
     }
 
-    /// Does a lease hang, or did one hang, under the capability `handle` names?
+    /// Does a lease hang, or did one hang, under the capability `handle` names, an open file?
     pub fn has_leases(&self, handle: CapHandle) -> bool {
         let i = handle.slot() as usize;
-        self.peek_word(handle).is_some() && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_LEASE != 0
+        self.peek_word(handle).is_some_and(|w| CapSlotCell::w_ty_is(w, ty::FILE)) && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_LOCAL != 0
     }
 
     /// Free the lease `handle` names; when it was the last under its source, the
@@ -105,20 +105,18 @@ impl CapTable {
             return;
         }
         let Some(me) = self.slot_ref(src, w) else { return };
-        let more = self.live().any(|(j, c)| {
-            CapSlotCell::w_ty_is(c.word(), ty::FILE_MAP) && self.warrant(j).parent.load(Relaxed) == me
-        });
+        let more = self.live().any(|(j, c)| CapSlotCell::w_occupied(c.word()) && self.warrant(j).parent.load(Relaxed) == me);
         if !more {
-            self.warrant(src).meta.fetch_and(!META_LEASE, Relaxed);
+            self.warrant(src).meta.fetch_and(!META_LOCAL, Relaxed);
         }
     }
 
-    /// Slot `i` (hot word `w`) is being deleted: its leases hang under its own parent.
-    pub(super) fn reparent_leases(&self, i: usize, w: u64) {
+    /// Slot `i` (hot word `w`) is being deleted: what hangs under it here hangs where [`heir`](Self::heir) says.
+    pub(super) fn reparent_local(&self, i: usize, w: u64) {
         let Some(from) = self.slot_ref(i, w) else { return };
-        let to = self.warrant(i).parent.load(core::sync::atomic::Ordering::Relaxed);
+        let to = self.heir(self.warrant(i).parent.load(core::sync::atomic::Ordering::Relaxed), false);
         for (j, cell) in self.live() {
-            if CapSlotCell::w_ty_is(cell.word(), ty::FILE_MAP)
+            if CapSlotCell::w_occupied(cell.word())
                 && self.warrant(j).parent.load(core::sync::atomic::Ordering::Relaxed) == from
             {
                 self.reparent_slot(j, to);

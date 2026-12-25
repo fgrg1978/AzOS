@@ -24,9 +24,6 @@ pub fn kva_to_pa(va: u64) -> u64 {
     crate::mmu::kaslr::kva_to_pa(va)
 }
 
-/// QEMU virt `VIRT_GIC_ITS`. Not read from the DTB.
-pub const ITS_BASE: usize = 0x0808_0000;
-
 /// A model that never sets the bit would hang boot if this waited forever.
 #[cfg(target_arch = "aarch64")]
 pub const ITS_MAX_SPINS: u32 = 1_000_000;
@@ -34,10 +31,8 @@ pub const ITS_MAX_SPINS: u32 = 1_000_000;
 #[cfg(any(target_arch = "aarch64", test))]
 pub const MAX_EVENTS_PER_DEVICE: usize = 8;
 
-#[allow(dead_code, reason = "the ITS reads the queue by physical address")]
 #[cfg(target_arch = "aarch64")]
-#[repr(align(4096))]
-struct CmdQueue([u8; 4096]);
+const QUEUE_BYTES: usize = 4096;
 
 #[cfg(any(target_arch = "aarch64", test))]
 extern crate alloc;
@@ -81,15 +76,17 @@ struct PropTable([u8; gic::lpi_prop_table_size(gic::LPI_ID_BITS)]);
 struct PendTable([u8; 65536]);
 
 #[cfg(target_arch = "aarch64")]
-static mut CMD_QUEUE: CmdQueue = CmdQueue([0; 4096]);
-#[cfg(target_arch = "aarch64")]
 static mut PROP_TABLE: PropTable = PropTable([0; gic::lpi_prop_table_size(gic::LPI_ID_BITS)]);
 #[cfg(target_arch = "aarch64")]
 static mut PEND_TABLE: PendTable = PendTable([0; 65536]);
-/// Linear address of each other CPU's pending table, 0 before [`ItsDriver::attach_cpu`].
+/// Linear and physical address of each other CPU's pending table, 0 before [`ItsDriver::attach_cpu`]. Its redistributor has one, whatever
+/// ITS its LPIs come from.
 #[cfg(target_arch = "aarch64")]
 static PEND_VA: [core::sync::atomic::AtomicUsize; azos_limits::NR_CPUS] =
     [const { core::sync::atomic::AtomicUsize::new(0) }; azos_limits::NR_CPUS];
+#[cfg(target_arch = "aarch64")]
+static PEND_PA: [core::sync::atomic::AtomicU64; azos_limits::NR_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; azos_limits::NR_CPUS];
 /// Collections of a Collection table in memory: one per CPU of the build.
 #[cfg(target_arch = "aarch64")]
 const COLLECTION_BITS: u8 = {
@@ -169,17 +166,18 @@ pub trait ItsRemote: Sync {
     fn map_vector(&self, slot: usize, event_id: u32, lpi: u32) -> bool;
 }
 
-/// Sole owner of the command queue and DMA tables. Dropping the driver keeps
+/// Sole owner of one ITS, its command queue and its DMA tables. Dropping the driver keeps
 /// their backing pinned: the controller may still be reading those pages.
 #[cfg(any(target_arch = "aarch64", test))]
 pub struct DirectIts(());
 
 #[cfg(any(target_arch = "aarch64", test))]
 impl DirectIts {
-    pub fn take() -> Option<Self> {
+    /// ITS `i`, once.
+    pub fn take(i: usize) -> Option<Self> {
         use core::sync::atomic::{AtomicBool, Ordering};
-        static TAKEN: AtomicBool = AtomicBool::new(false);
-        TAKEN.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).ok().map(|_| Self(()))
+        static TAKEN: [AtomicBool; gic::MAX_ITS] = [const { AtomicBool::new(false) }; gic::MAX_ITS];
+        TAKEN.get(i)?.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).ok().map(|_| Self(()))
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -201,11 +199,13 @@ enum Controller {
 pub struct ItsDriver {
     controller: Controller,
     its_base: usize,
+    /// The command queue, by its linear VA. 0 before `init`.
+    queue: usize,
     cmd_write_off: usize,
     /// The boot CPU's redistributor, collection 0.
     target: u64,
-    /// Of every other CPU [`attach_cpu`](ItsDriver::attach_cpu) has taken: its redistributor, and its pending table.
-    others: alloc::vec::Vec<Option<(u64, u64)>>,
+    /// The redistributor of every other CPU [`attach_cpu`](ItsDriver::attach_cpu) has taken.
+    others: alloc::vec::Vec<Option<u64>>,
     /// Collections the ITS can hold.
     collection_limit: usize,
     devices: alloc::vec::Vec<Option<Device>>,
@@ -222,6 +222,7 @@ impl ItsDriver {
         Self {
             controller,
             its_base,
+            queue: 0,
             cmd_write_off: 0,
             target: 0,
             others: alloc::vec::Vec::new(),
@@ -316,8 +317,12 @@ impl ItsDriver {
         let hcc = typer_hcc(typer);
 
         // CBASER before CWRITER: a CBASER write resets CREADR.
-        let cq_pa = kva_to_pa(core::ptr::addr_of!(CMD_QUEUE) as u64);
-        if cq_pa >> 52 != 0 || cq_pa & 4095 != 0 { return Err(ItsError::BaserNotAccepted); }
+        let (cq_pa, cq_va) = (memory.allocate)(QUEUE_BYTES, QUEUE_BYTES).ok_or(ItsError::NoMemory)?;
+        if cq_pa >> 52 != 0 || cq_pa & 4095 != 0 {
+            (memory.release)(cq_pa, QUEUE_BYTES);
+            return Err(ItsError::BaserNotAccepted);
+        }
+        self.queue = cq_va;
         self.write_table_reg(regs::GITS_CBASER, cbaser_value(cq_pa, 0, true), cbaser_took)?;
         unsafe {
             mmio_write64(self.its_base + regs::GITS_CWRITER, 0);
@@ -342,6 +347,7 @@ impl ItsDriver {
         }
 
 
+        // Every ITS targets the boot CPU's redistributor: after the first one its tables are ours, and stay.
         let prop_pa = kva_to_pa(core::ptr::addr_of!(PROP_TABLE) as u64);
         let pend_pa = kva_to_pa(core::ptr::addr_of!(PEND_TABLE) as u64);
         if !gic::enable_lpis_at(rd_base, prop_pa, pend_pa) { return Err(ItsError::Refused); }
@@ -369,7 +375,7 @@ impl ItsDriver {
 
     /// The redistributor of collection `cpu`.
     fn target_of(&self, cpu: u16) -> Option<u64> {
-        if cpu == 0 { Some(self.target) } else { self.others.get(cpu as usize - 1).copied().flatten().map(|(t, _)| t) }
+        if cpu == 0 { Some(self.target) } else { self.others.get(cpu as usize - 1).copied().flatten() }
     }
 
     /// Give `cpu` (not the boot one) a collection of its own, so [`move_event`](Self::move_event) may send events there. Runs on that CPU,
@@ -382,9 +388,10 @@ impl ItsDriver {
             self.others.try_reserve(1).map_err(|_| ItsError::NoMemory)?;
             self.others.push(None);
         }
-        let (pend_pa, fresh) = match self.others[cpu - 1] {
-            Some((_, pa)) => (pa, None),
-            None => {
+        // Only this CPU reads or writes its place, one ITS after another.
+        let (pend_pa, fresh) = match PEND_PA[cpu].load(core::sync::atomic::Ordering::Acquire) {
+            pa if pa != 0 => (pa, None),
+            _ => {
                 let (pa, va) = (memory.allocate)(65536, 65536).ok_or(ItsError::NoMemory)?;
                 if pa >> 52 != 0 || pa & 0xffff != 0 {
                     (memory.release)(pa, 65536);
@@ -399,8 +406,11 @@ impl ItsDriver {
             if fresh.is_some() { (memory.release)(pend_pa, 65536); }
             return Err(ItsError::Refused);
         }
-        if let Some(va) = fresh { PEND_VA[cpu].store(va, core::sync::atomic::Ordering::Release); }
-        self.others[cpu - 1] = Some((target, pend_pa));
+        if let Some(va) = fresh {
+            PEND_VA[cpu].store(va, core::sync::atomic::Ordering::Release);
+            PEND_PA[cpu].store(pend_pa, core::sync::atomic::Ordering::Release);
+        }
+        self.others[cpu - 1] = Some(target);
         self.submit(cmd_mapc(cpu as u16, target, true))?;
         self.submit(cmd_invall(cpu as u16))?;
         self.drain_to(target)
@@ -501,10 +511,10 @@ impl ItsDriver {
     }
 
     fn set_lpi_enabled(idx: usize, enabled: bool) {
-        // SAFETY: the table is the permanently reserved LPI property table; callers pass validated LPIs.
+        // SAFETY: `idx` is inside the table. Another ITS's driver may write beside it, never this byte: an LPI has one owner.
         unsafe {
-            let table = &mut *core::ptr::addr_of_mut!(PROP_TABLE);
-            if let Some(b) = table.0.get_mut(idx) {
+            if idx < gic::lpi_prop_table_size(gic::LPI_ID_BITS) {
+                let b = core::ptr::addr_of_mut!(PROP_TABLE.0).cast::<u8>().add(idx);
                 core::ptr::write_volatile(b, lpi_config_byte(LPI_DEFAULT_PRIORITY, enabled));
             }
             core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
@@ -528,6 +538,46 @@ impl ItsDriver {
         Ok(slot)
     }
 
+    /// Have function `dev` raise `lpi`, beside what it raises already: the EventID its message carries. Asked again, the same one. Not
+    /// through a monitor, which takes no mapping back.
+    pub fn route(&mut self, dev: u32, lpi: u32) -> Result<u32, ItsError> {
+        if let Controller::Remote(_) = self.controller {
+            return Err(ItsError::Refused);
+        }
+        let known = self.devices.iter().position(|d| d.as_ref().is_some_and(|d| d.id == dev && !d.unmapped));
+        let slot = match known {
+            Some(slot) => slot,
+            None => self.map_device(dev)?,
+        };
+        let device = self.devices[slot].as_ref().ok_or(ItsError::Refused)?;
+        let (event, mapped) = event_for(&device.events, device.event_limit, lpi).ok_or(ItsError::InvalidVector)?;
+        if !mapped {
+            self.map_vector(slot, event, lpi)?;
+        }
+        Ok(event)
+    }
+
+    /// Take `lpi` from the function that raises it, and the function out of the ITS with its last one. `Ok(false)`: no function here
+    /// raises it. An error leaves the event in place, and the LPI must not be reissued.
+    pub fn unroute(&mut self, lpi: u32) -> Result<bool, ItsError> {
+        let found = self.devices.iter().enumerate()
+            .find_map(|(slot, d)| Some((slot, d.as_ref()?.events.iter().position(|e| *e == Some(lpi))?)));
+        let Some((slot, event)) = found else { return Ok(false) };
+        let device = self.devices[slot].as_ref().ok_or(ItsError::Refused)?;
+        if device.unmapped || device.events.iter().flatten().count() == 1 {
+            return self.unmap_device(slot).map(|()| true);
+        }
+        let dev = device.id;
+        Self::set_lpi_enabled((lpi - gic::LPI_INTID_BASE) as usize, false);
+        self.submit(cmd_inv(dev, event as u32))?;
+        self.submit(cmd_discard(dev, event as u32))?;
+        self.drain()?;
+        if let Some(d) = self.devices[slot].as_mut() {
+            d.events[event] = None;
+        }
+        Ok(true)
+    }
+
     fn submit(&mut self, cmd: ItsCommand) -> Result<(), ItsError> {
         if self.faulted { return Err(ItsError::Refused); }
         // SAFETY: this driver owns the ITS command queue and registers.
@@ -535,8 +585,7 @@ impl ItsDriver {
             self.faulted = true;
             return Err(ItsError::CommandStalled);
         }
-        let base = core::ptr::addr_of!(CMD_QUEUE) as usize;
-        let ptr = (base + self.cmd_write_off) as *mut u64;
+        let ptr = (self.queue + self.cmd_write_off) as *mut u64;
         unsafe {
             for (i, word) in cmd.iter().enumerate() {
                 core::ptr::write_volatile(ptr.add(i), *word);
@@ -544,7 +593,7 @@ impl ItsDriver {
             // Inner-Shareable tables: `dsb ishst` is the ordering, not a cache clean.
             core::arch::asm!("dsb ishst", options(nostack, preserves_flags));
         }
-        self.cmd_write_off = (self.cmd_write_off + 32) % 4096;
+        self.cmd_write_off = (self.cmd_write_off + 32) % QUEUE_BYTES;
         unsafe {
             mmio_write64(self.its_base + regs::GITS_CWRITER, self.cmd_write_off as u64);
         }
@@ -800,11 +849,13 @@ mod tests {
     }
 
     #[test]
-    fn direct_tables_have_one_owner() {
-        let owner = DirectIts::take().unwrap();
-        assert!(DirectIts::take().is_none());
+    fn each_its_has_one_owner() {
+        let owner = DirectIts::take(0).unwrap();
+        assert!(DirectIts::take(0).is_none());
         drop(owner);
-        assert!(DirectIts::take().is_none());
+        assert!(DirectIts::take(0).is_none());
+        assert!(DirectIts::take(gic::MAX_ITS - 1).is_some(), "another ITS");
+        assert!(DirectIts::take(gic::MAX_ITS).is_none());
     }
 
     #[test]

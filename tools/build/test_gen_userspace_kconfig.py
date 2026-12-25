@@ -38,7 +38,7 @@ import azos_tools  # noqa: E402
 REPO = azos_tools.ROOT
 BOARD_DEFAULT = {
     "GPIODRV", "CONFIG", "OTA",
-    "MLSRV", "NAMESD", "POWER", "SH", "TERMD", "TOOLBOX", "COREUTIL", "TRACECTL", "DECISD", "LOGD", "WHY", "PKGD", "PKG", "RPCSRV",
+    "MLSRV", "NAMESD", "POWER", "SH", "TERMD", "TOOLBOX", "COREUTIL", "TRACECTL", "DECISD", "LOGD", "WHY", "PKGD", "AZPKG", "RPCSRV",
     "COMPMGR", "AUDIOD",
 }
 # FLIGHT, BEHAVIOR, REFLEX, COMPCLI: the robot domain's (`depends = "USE_ROBOT"`), so
@@ -302,6 +302,8 @@ def main():
         # SEC_LOG, which the security posture implies): a board of the general
         # posture leaves it and its image off.
         placed_apart |= {"AUDIT", "USERSPACE_AUDREF"}
+        # The ACPI service needs firmware tables this board does not have.
+        placed_apart |= {"X86_ACPI_SERVICE", "USERSPACE_ACPID"}
         off = {ln[len("CONFIG_"):-2] for ln in lines if v.get(ln[len("CONFIG_"):-2]) != "y"}
         # No `.config` of a non-robot preset can turn the robot domain's programs on.
         placed_apart |= {"USERSPACE_" + s for s in ROBOT_ONLY} | {"USE_ROBOT"}

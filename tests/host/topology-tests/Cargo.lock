@@ -36,6 +36,7 @@ version = "1.0.0"
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -269,6 +270,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_personality"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_records"
 version = "0.1.0"
 dependencies = [
@@ -341,6 +349,7 @@ dependencies = [
  "azos_login",
  "azos_names",
  "azos_packages",
+ "azos_personality",
  "azos_term",
  "azos_topology",
  "ed25519-dalek",
@@ -627,6 +636,7 @@ name = "topology_seed_test_drivers"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_common",
  "azos_devif",
  "azos_drv_api",
  "azos_hwbus",

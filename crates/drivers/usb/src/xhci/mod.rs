@@ -4,9 +4,15 @@
 
 pub mod context;
 pub mod controller;
+pub mod dbc;
 pub mod regs;
 pub mod ring;
+pub mod stream;
 pub mod trb;
+pub mod vector;
 
-pub use controller::{Done, Error, EpSpec, Fault, HcEvent, Owner, PortStatus, TdKind, TdSpec, Xhci};
+pub use controller::{quiesce, Done, Error, EpSpec, Fault, HcEvent, Owner, PortStatus, TdKind, TdSpec, Xhci};
 pub use regs::{Caps, Speed};
+
+/// PCI class code of an xHCI function: serial bus, USB, xHCI.
+pub const PCI_CLASS: u32 = 0x0c_0330;

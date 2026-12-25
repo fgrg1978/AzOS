@@ -6,7 +6,7 @@ gate_rows_abi_a_typed_handle_that_copies_canary() {
 # The ring-3 typed handle (azos_abi::cap::Cap): the canary makes it Copy, so
 # two holders close one slot; the abi-tests probe must go red.
 host_job host_canary_row "abi: a typed handle that copies canary" abi-tests cap-is-copy-canary a_cap_is_not_copy_and_its_view_is
-host_job host_canary_row "handles: wire word past the register canary" abi-tests cap-open-truncates-canary wide_word_is_no_handle
+host_job host_canary_row "handles: wire word past the register canary" abi-tests cap-open-truncates-canary bit_63_is_no_handle
 # A register or word no call names is refused unless zero: the table, the entry, the invoke.
 host_job host_canary_row "abi: unnamed register ignored canary" abi-tests unused-args-ignored-canary unnamed_register_must_be_zero
 host_job host_canary_row "abi: unnamed word ignored canary" abi-tests unused-words-ignored-canary unnamed_word_must_be_zero
@@ -63,6 +63,29 @@ host_job mutant_row "nicq: slot stride read as the frame canary" libsys-nicq-str
 host_job mutant_row "abi: screen role live canary" abi-screen-role-live
 host_job mutant_row "abi: wide address note critical canary" abi-wide-note-critical
 host_job mutant_row "abi: file class number canary" abi-node-class-swapped
+host_job mutant_row "abi: origin sent without its flag canary" msg-origin-without-flag
+host_job mutant_row "abi: message outcome sendable canary" msg-outcome-sendable
+host_job mutant_row "ipc: message made for a call not held canary" made-for-any-call
+host_job mutant_row "ipc: origin of the server between canary" origin-of-the-one-between
+host_job mutant_row "ipc: origin told to every server canary" origin-told-to-all
+host_job mutant_row "ipc: message outcome sent canary" msg-outcome-sent
+host_job mutant_row "abi: message made for nobody canary" msg-for-nobody
+host_job mutant_row "abi: stays-here label ignored canary" label-stays-ignored
+host_job mutant_row "abi: closed launch ignored canary" spawn-closed-ignored
+host_job mutant_row "abi: rehearsal ignored canary" spawn-rehearse-ignored
+host_job mutant_row "abi: revoke deadline ignored canary" revoke-deadline-ignored
+host_job mutant_row "abi: kept budget kind live canary" budget-kept-kind-live
+host_job mutant_row "abi: undo class unnamed canary" abi-undo-class-unnamed
+host_job mutant_row "decisions: record without its launch canary" record-launch-dropped
+host_job mutant_row "decisions: receipt without its launch canary" receipt-launch-dropped
+host_job mutant_row "topology: closed key unknown canary" topo-closed-key-unknown
+host_job mutant_row "topology: place key dropped canary" topo-place-key-dropped
+host_job mutant_row "topology: remote place unknown canary" topo-place-remote-unknown
+host_job mutant_row "abi: remote place as a program canary" place-remote-as-ring3
+host_job mutant_row "abi: remote revoke state canary" revoke-remote-as-pending
+host_job mutant_row "libsys: revoke owed read by one bit canary" libsys-revoke-owed-by-bit
+host_job mutant_row "input: ring closed for a reason canary" input-closed-reason-open
+host_job mutant_row "idl: rehearsal attribute passed on canary" idl-dry-passed-on
 host_job mutant_row "errors: cross-volume rename reads as I/O canary" linux-abi-crossdevice-eio
 host_job mutant_row "port: budget notice as an errno canary" port-code-budget-errno
 host_job mutant_row "port: wait count ignored canary" port-wait-count-ignored
@@ -316,7 +339,7 @@ abi_snapshot_row() { # <label> <args>
 ci_row "abi: snapshot lint" abi_snapshot_row "abi: snapshot lint" ""
 ci_row "abi: snapshot lint canary" abi_snapshot_row "abi: snapshot lint canary" "--self-test"
 ci_row "abi: snapshot stale canary" abi_snapshot_row "abi: snapshot stale canary" "--canary a_stale_table_is_refused --canary every_named_word_is_a_fact"
-ci_row "abi: frozen surface canary" abi_snapshot_row "abi: frozen surface canary" "--canary a_frozen_surface_only_grows --canary a_frozen_surface_stays_frozen --canary a_change_in_both_files_is_refused --canary the_kernels_own_packing_is_no_abi"
+ci_row "abi: frozen surface canary" abi_snapshot_row "abi: frozen surface canary" "--canary a_frozen_surface_only_grows --canary a_frozen_surface_stays_frozen --canary a_change_in_both_files_is_refused --canary a_reopening_needs_its_own_line --canary the_kernels_own_packing_is_no_abi"
 ci_row "abi: idl id unique canary" abi_snapshot_row "abi: idl id unique canary" "--canary duplicate_interface_id_is_refused --canary duplicate_id_across_crates_is_refused"
 } # gate rows
 
@@ -364,4 +387,9 @@ ci_row "abi: handle cast lint canary" handle_cast_row "abi: handle cast lint can
 # gate-slot: domain_host_row 50
 gate_rows_pipe_owner_label_canary() {
 host_job mutant_row "pipe: lock owner by the label's high half canary" pipe-owner-of-label-high
+} # gate rows
+
+# gate-slot: host_cfg_row 821
+gate_rows_sensors_quantity_numbers_canary() {
+host_job mutant_row "sensors: quantity numbers canary" sensor-quantity-dup
 } # gate rows

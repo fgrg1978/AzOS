@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 38
+# api_level 43
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -15,22 +15,39 @@ accounts::enum Refused/Full
 accounts::enum Refused/NoSecret	
 accounts::enum Refused/OldId	
 accounts::enum Refused/OtherName	
+accounts::field Confirmed.added	usize
+accounts::field Confirmed.erased	usize
+accounts::field Confirmed.full	bool
 accounts::field Settled.changed	bool
 accounts::field Settled.refused	[Option<Refused>; MAX_LOGINS]
 accounts::fn Accounts::at_boot	fn at_boot(mut self, rows: &[LoginSpec<'_>], erased: &[ErasedLogin<'_>], draw: impl FnMut(&mut [u8; ...#5d459266dd
+accounts::fn Accounts::at_confirm	fn at_confirm(&mut self, rows: &[LoginSpec<'_>], erased: &[ErasedLogin<'_>], draw: impl FnMut(&mut [u8; SECRET_LEN]) -> bool) -> Confirmed
 accounts::fn Accounts::decode	fn decode(sector: &[u8; 512]) -> Record
 accounts::fn Accounts::encode	fn encode(&self, sector: &mut [u8; 512])
 accounts::fn Accounts::erase	fn erase(&mut self, rows: &[ErasedLogin<'_>]) -> usize
+accounts::fn Accounts::held_by_other_name	fn held_by_other_name(&self, row: &ErasedLogin<'_>) -> bool
 accounts::fn Accounts::holds	fn holds(&self, id: u32, name: &[u8; LOGIN_NAME_MAX]) -> bool
 accounts::fn Accounts::last_id	fn last_id(&self) -> u32
 accounts::fn Accounts::new	const fn new() -> Self
+accounts::fn Accounts::none_held	fn none_held(&self, rows: &[ErasedLogin<'_>]) -> bool
 accounts::fn Accounts::secret	fn secret(&self, id: u32) -> Option<&[u8; SECRET_LEN]>
 accounts::fn Accounts::settle	fn settle(&mut self, rows: &[LoginSpec<'_>], mut draw: impl FnMut(&mut [u8; SECRET_LEN]) -> bool) -> Settled
+accounts::fn Accounts::unnamed	fn unnamed(&self, rows: &[LoginSpec<'_>], erased: &[ErasedLogin<'_>], mut each: impl FnMut(u32, &str))
+accounts::fn Confirmed::changed	fn changed(&self) -> bool
 accounts::fn floor_sector	fn floor_sector(old: &[u8; 512], floor: u64) -> [u8; 512]
 accounts::impl impl Default for Accounts	
 accounts::impl impl Drop for Accounts	
 accounts::struct Accounts	struct Accounts @opaque
+accounts::struct Confirmed	struct Confirmed
 accounts::struct Settled	struct Settled
+adopted::const AT	const AT: usize = first_user::AT + first_user::LEN
+adopted::const LEN	const LEN: usize = BODY + 32
+adopted::fn Adopted::is_caps	fn is_caps(&self, caps: &[u8]) -> bool
+adopted::fn Adopted::is_config	fn is_config(&self, ini: &[u8]) -> bool
+adopted::fn Adopted::of	fn of(config: Option<&[u8]>, caps: Option<&[u8]>) -> Self
+adopted::fn Adopted::open	fn open(sector: &[u8; 512], device: &[u8; DEVICE_ID_LEN], key: &[u8; 32]) -> Option<Self>
+adopted::fn Adopted::seal	fn seal(&self, sector: &mut [u8; 512], device: &[u8; DEVICE_ID_LEN], key: &[u8; 32])
+adopted::struct Adopted	struct Adopted @opaque
 apply::enum RowSched	enum RowSched<'a>
 apply::enum RowSched/Apply { class_name: MaybeStr<'a>, declared: u8, priority: u8}	
 apply::enum RowSched/NoRow	
@@ -87,13 +104,15 @@ boot_admission::fn rt_rows	fn rt_rows(topo: &Topology<'_>) -> u64
 boot_admission::fn undeclared_row_receipt	fn undeclared_row_receipt(e: &AdmissionError, ncpus: usize) -> Option<Receipt>
 boot_admission::struct DeadlineStep	struct DeadlineStep @opaque
 boot_admission::struct Receipt	struct Receipt
+builder::const ACPID_CAPS	const ACPID_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: M...#da0cc28fcd
+builder::const ACPID_ROW	const ACPID_ROW: bool = azos_limits::X86_ACPI_SERVICE && azos_limits::USERSPACE_ACPID
 builder::const AUDIOD_ROW	const AUDIOD_ROW: bool = azos_limits::AUDIOD
-builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#05c45f538e
+builder::const AUDREF_CAPS	const AUDREF_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::MemObj, perms: CapPerms::READ.union(CapPe...#bc1b53328f
 builder::const AUDREF_ROW	const AUDREF_ROW: bool = azos_limits::USERSPACE_AUDREF
 builder::const AUDREF_TREE	const AUDREF_TREE: &[u8] = b"/fat/AUDIT"
 builder::const AUTORUN_SERVER_PRIORITY	const AUTORUN_SERVER_PRIORITY: u8 = AUTORUN_PRIORITY - 1
 builder::const BEHAVIOR_ROW	const BEHAVIOR_ROW: bool = azos_limits::USERSPACE_BEHAVIOR
-builder::const BUILTIN_DEVICE_ROWS	#[cfg(feature = "qemu-devices")] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[(b"virtio-blk", b"...#f422e75fef
+builder::const BUILTIN_DEVICE_ROWS	#[cfg(feature = "qemu-devices")] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[(b"virtio-blk", b"...#63daf39c13
 builder::const BUILTIN_DEVICE_ROWS#2	#[cfg(not(feature = "qemu-devices"))] const BUILTIN_DEVICE_ROWS: &[(&[u8], &[u8])] = &[]
 builder::const BUZZDRV_ROW	const BUZZDRV_ROW: bool = azos_limits::USERSPACE_BUZZDRV
 builder::const BUZZER_START_HOST	const BUZZER_START_HOST: Host = if cfg!(feature = "buzzer-kernel") { Host::Kernel } else { Host::Ring3 }
@@ -105,7 +124,7 @@ builder::const COMPOSITOR_ROW	const COMPOSITOR_ROW: bool = azos_limits::COMPOSIT
 builder::const COMPOSITOR_SAFETY_CALL	const COMPOSITOR_SAFETY_CALL: CapSpec = CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE.un...#12a56fd691
 builder::const DRIVETRAIN	const DRIVETRAIN: bool = cfg!(feature = "profile-actuation") && azos_limits::TOPOLOGY_DRIVETRAIN
 builder::const EXAMPLE_GUEST_ROW	const EXAMPLE_GUEST_ROW: bool = VMMD_ROW && azos_limits::HV_EXAMPLE_GUEST
-builder::const EXT4D_CAPS	const EXT4D_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: M...#d04f97e6dd
+builder::const EXT4D_CAPS	const EXT4D_CAPS: &[CapSpec] = &[CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: M...#617f0ee62f
 builder::const EXT4D_ROW	const EXT4D_ROW: bool = azos_limits::FS_EXT4_RING3
 builder::const FAKE_ENERGY_MODEL	#[cfg(all(feature = "energy-fake-model", not(feature = "energy-fake-balanced")))] const FAKE_ENERGY_...#d79297ed84
 builder::const FAKE_ENERGY_MODEL#2	#[cfg(feature = "energy-fake-balanced")] const FAKE_ENERGY_MODEL: &[u8] = br#" [energy] mode = "bala...#1ee207d81c
@@ -120,7 +139,7 @@ builder::const INPUTD_ROW	const INPUTD_ROW: bool = azos_limits::INPUTD && TERM_I
 builder::const INSPECT_VIEW_PAGES_MAX	const INSPECT_VIEW_PAGES_MAX: usize = 16
 builder::const KEYS_LOGIN_OPS	const KEYS_LOGIN_OPS: u64 = azos_abi::keys_ops::LOGIN_OPS
 builder::const KEYS_SSH_OPS	const KEYS_SSH_OPS: u64 = azos_abi::keys_ops::SSH_OPS
-builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[KIBI_SCRATCH, ROOT_RO, WHY_ENTROP...#6737efa146
+builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[KIBI_SCRATCH, ROOT_RO, WHY_ENTROP...#e5f4122525
 builder::const KIBI_RECEIVES	const KIBI_RECEIVES: &[MaybeStr<'static>] = &[MaybeStr::from_bytes(b"term")]
 builder::const LINK_KEY_NODE_DH_OPS	const LINK_KEY_NODE_DH_OPS: u64 = 1 <<5
 builder::const LOGIND_ROW	const LOGIND_ROW: bool = azos_limits::CONSOLE_LOGIN && azos_limits::USERSPACE_LOGIND
@@ -142,12 +161,13 @@ builder::const RPCQUIC_ROW	const RPCQUIC_ROW: bool = azos_limits::RPC_QUIC
 builder::const RTCDRV_ROW	const RTCDRV_ROW: bool = cfg!(feature = "rtc-ring3") && azos_limits::USERSPACE_RTCDRV
 builder::const SCRATCH_ROOT	const SCRATCH_ROOT: &[u8] = b"/tmp"
 builder::const SERVICE_PRIORITY	const SERVICE_PRIORITY: u8 = 24
-builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX), (TASK_...#40b5ec05db
+builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX), (TASK_...#7f313c347a
 builder::const SH_LAUNCHES_DROPPED	const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT
 builder::const SH_PRIORITY	const SH_PRIORITY: u8 = 26
 builder::const SSHD_ROW	const SSHD_ROW: bool = azos_limits::SSHD
 builder::const STRESS_ROW	const STRESS_ROW: bool = azos_limits::USERSPACE_STRESS && azos_limits::STRESS_RUN
 builder::const TASK_ACCEL_IMAGE	const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF"
+builder::const TASK_ACPID_IMAGE	const TASK_ACPID_IMAGE: &[u8] = b"ACPID.ELF"
 builder::const TASK_AUDIOD_IMAGE	const TASK_AUDIOD_IMAGE: &[u8] = b"AUDIOD.ELF"
 builder::const TASK_AUDREF_IMAGE	const TASK_AUDREF_IMAGE: &[u8] = b"AUDREF.ELF"
 builder::const TASK_BEHAVIOR_IMAGE	const TASK_BEHAVIOR_IMAGE: &[u8] = b"BEHAVIOR.ELF"
@@ -164,6 +184,7 @@ builder::const TASK_HELLOC_IMAGE	const TASK_HELLOC_IMAGE: &[u8] = b"HELLOC.ELF"
 builder::const TASK_HIDDRV_IMAGE	const TASK_HIDDRV_IMAGE: &[u8] = b"HIDDRV.ELF"
 builder::const TASK_INADRV_IMAGE	const TASK_INADRV_IMAGE: &[u8] = b"INADRV.ELF"
 builder::const TASK_INPUTD_IMAGE	const TASK_INPUTD_IMAGE: &[u8] = b"INPUTD.ELF"
+builder::const TASK_INSTALL_IMAGE	const TASK_INSTALL_IMAGE: &[u8] = b"INSTALL.ELF"
 builder::const TASK_KIBI_IMAGE	const TASK_KIBI_IMAGE: &[u8] = b"KIBI.ELF"
 builder::const TASK_LOGD_IMAGE	const TASK_LOGD_IMAGE: &[u8] = b"LOGD.ELF"
 builder::const TASK_LOGIND_IMAGE	const TASK_LOGIND_IMAGE: &[u8] = b"LOGIND.ELF"
@@ -176,7 +197,7 @@ builder::const TASK_NAMESD_IMAGE	const TASK_NAMESD_IMAGE: &[u8] = b"NAMESD.ELF"
 builder::const TASK_NTPD_IMAGE	const TASK_NTPD_IMAGE: &[u8] = b"NTPD.ELF"
 builder::const TASK_OTA_IMAGE	const TASK_OTA_IMAGE: &[u8] = b"OTA.ELF"
 builder::const TASK_PKGD_IMAGE	const TASK_PKGD_IMAGE: &[u8] = b"PKGD.ELF"
-builder::const TASK_PKG_IMAGE	const TASK_PKG_IMAGE: &[u8] = b"PKG.ELF"
+builder::const TASK_PKG_IMAGE	const TASK_PKG_IMAGE: &[u8] = b"AZPKG.ELF"
 builder::const TASK_POWER_IMAGE	const TASK_POWER_IMAGE: &[u8] = b"POWER.ELF"
 builder::const TASK_PTPD_IMAGE	const TASK_PTPD_IMAGE: &[u8] = b"PTPD.ELF"
 builder::const TASK_RG_IMAGE	const TASK_RG_IMAGE: &[u8] = b"RG.ELF"
@@ -200,6 +221,7 @@ builder::const TOOL_PRIORITY	const TOOL_PRIORITY: u8 = 27
 builder::const VMMD_ROW	const VMMD_ROW: bool = azos_limits::HV
 builder::const VMMD_TREE	const VMMD_TREE: &[u8] = b"/fat/VM"
 builder::const VMMD_VCPUS_MAX	const VMMD_VCPUS_MAX: usize = 16
+builder::const VSSRV_ROW	const VSSRV_ROW: bool = azos_limits::USERSPACE_VSSRV || cfg!(feature = "vsbench-row")
 builder::const ZENOH_GW_ROW	const ZENOH_GW_ROW: bool = azos_limits::ZENOH_GW
 builder::enum BootRow	enum BootRow
 builder::enum BootRow/Exited	
@@ -237,7 +259,7 @@ builder::fn vmmd_pages	#[cfg(feature = "builtin-images")] fn vmmd_pages(guests: 
 builder::mod test_rows	#[cfg(feature = "builtin-images")]
 builder::struct BootGap	struct BootGap<'a>
 builder::struct RowFacts	struct RowFacts
-builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#8a125d0467
+builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#d21bdd98ad
 builder::test_rows::enum Sched	enum Sched
 builder::test_rows::enum Sched/Fixed(&'static [u8], u8)	
 builder::test_rows::enum Sched/OfAutorun	
@@ -261,13 +283,20 @@ builder::test_rows::field TestRow.receives_dir	bool
 builder::test_rows::field TestRow.sched	Sched
 builder::test_rows::field TestRow.shell_grant	bool
 builder::test_rows::field TestRow.slot	Slot
+builder::test_rows::fn frames_first_kmem_kib	const fn frames_first_kmem_kib(pages: u32) -> u32
 builder::test_rows::struct GatedCap	struct GatedCap
 builder::test_rows::struct TestRow	struct TestRow
+builder::use image_budgets::PKGD_REQUEST_PAGES	#[cfg(feature = "builtin-images")]
 builder::use image_budgets::{ built_layout, image_or_stand_in, BuiltImage, PKGD_MEM_PAGES, PKG_MEM_PAGES, STAND_IN_IMAGES, TYPE_CHECK, VMMD_MEM_PAGES}	#[cfg(feature = "builtin-images")]
 builder::use net_services::AUTORUN_NET	
+builder::use pkg_ports::PKG_MOUNT	
 builder::use records::LOGD_TREE	
-builder::~image_budgets::const PKGD_MEM_PAGES	const PKGD_MEM_PAGES: u32 = row!(PKGD_ROW, "PKGD", azos_limits::PKGD_WORK_PAGES as u32 + VIEW_MAP + loans(1))
-builder::~image_budgets::const PKG_MEM_PAGES	const PKG_MEM_PAGES: u32 = row!(PKGD_ROW, "PKG", azos_limits::PKG_MAX_KB.div_ceil(4) as u32 + TABLES)
+builder::use sensors::INA219_DECLARED	
+builder::use tools::SWAP_MAIN	
+builder::use view_caps::{LOCKED_POWER_LAUNCH, NET_RESOLVE_OPS}	
+builder::~image_budgets::const PKGD_MEM_PAGES	const PKGD_MEM_PAGES: u32 = row!(PKGD_ROW, "PKGD", PKGD_REQUEST_PAGES + units(1) + azos_limits::PKGD...#fc726f81f3
+builder::~image_budgets::const PKGD_REQUEST_PAGES	const PKGD_REQUEST_PAGES: u32 = { let signed = (azos_crypto::sig::KEY_LEN_MAX + azos_crypto::sig::SI...#ade073a625
+builder::~image_budgets::const PKG_MEM_PAGES	const PKG_MEM_PAGES: u32 = row!(PKGD_ROW, "AZPKG", azos_limits::PKG_MAX_KB.div_ceil(4) as u32 + TABLES)
 builder::~image_budgets::const STAND_IN_IMAGES	const STAND_IN_IMAGES: bool = cfg!(stand_in_images)
 builder::~image_budgets::const TYPE_CHECK	const TYPE_CHECK: bool = cfg!(type_check)
 builder::~image_budgets::const VMMD_MEM_PAGES	const VMMD_MEM_PAGES: u32 = row!(VMMD_ROW, "VMMD", VMMD_WORK_PAGES)
@@ -279,8 +308,13 @@ builder::~image_budgets::~programs::const SHARED_LAYOUT	#[cfg(not(program_layout
 builder::~image_budgets::~programs::fn image_layout	#[cfg(not(program_layouts))] const fn image_layout(_: &[u8]) -> Option<(super::Layout, u64)>
 builder::~image_budgets::~thirdparty::fn image_layout	#[cfg(not(thirdparty_layouts))] const fn image_layout(_: &[u8]) -> Option<(super::Layout, u64)>
 builder::~net_services::const AUTORUN_NET	const AUTORUN_NET: Option<CapSpec> = if cfg!(feature = "captest-row") { None } else if cfg!(any(feat...#d728c2f0b6
+builder::~pkg_ports::const PKG_MOUNT	const PKG_MOUNT: &[u8] = b"/pkg"
 builder::~records::const LOGD_TREE	const LOGD_TREE: &[u8] = b"/fat/LOG"
-crate::const API_LEVEL	const API_LEVEL: u16 = 38
+builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 != 0 && INA219_SHUNT.uohm != 0
+builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
+builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
+builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
+crate::const API_LEVEL	const API_LEVEL: u16 = 43
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -347,6 +381,7 @@ crate::enum RowKind/PressureService
 crate::enum RowKind/Route	
 crate::enum RowKind/Rtc	
 crate::enum RowKind/Sched	
+crate::enum RowKind/Sensor	
 crate::enum RowKind/Swap	
 crate::enum RowKind/Task	
 crate::enum RowKind/Tsn	
@@ -363,6 +398,7 @@ crate::impl impl From<AdmissionError> for TopologyError
 crate::impl impl From<ParseError> for TopologyError	
 crate::impl impl From<VerifyError> for TopologyError	
 crate::mod accounts	
+crate::mod adopted	
 crate::mod apply	
 crate::mod boot_admission	
 crate::mod builder	
@@ -376,24 +412,29 @@ crate::mod loader_admit
 crate::mod memory	
 crate::mod minors	
 crate::mod neverallow	
+crate::mod operator_record	
+crate::mod paired	
 crate::mod parser	
 crate::mod paths	
 crate::mod placement	
 crate::mod signed	
 crate::mod state	
+crate::mod test_signer	
 crate::mod types	
 crate::mod verify	
 crate::use apply::{ring3_priority, RowSched, ServiceEdge}	
+crate::use azos_abi::guid::from_text as guid_from_text	
 crate::use builder::{default_minimal, fill_default_minimal}	#[cfg(feature = "builtin-images")]
 crate::use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD}	
 crate::use memory::{frames_for, units_for, MemReport, MemoryRefusal, RowMem, AUTORUN_ROW, RING3_DEFAULT_PAGES, TOPOLOGY_PAGE}	
 crate::use parser::{parse_binding, parse_caps, parse_caps_filling, parse_sched, Binding, ParseError}	
 crate::use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH}	
 crate::use state::{early_read, get, init, init_with, installed, is_ready, peek, try_init_with, EarlyRead, InitError, Installed, TryInitError}	
-crate::use types::{ CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold, PipelineSpec, PeriodicSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS, SIGNER_WARRANTS_TOTAL, MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec, EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, ClockIdentity, CLOCK_IDENTITIES, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, ErasedLogin, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES}	
-crate::use types::{ dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok, FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, DeviceAllowSpec, DEVICE_ALLOW_REASON_MAX, DEVICE_ALLOW_ROUTE_MAX, IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS, PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX, NicSpec, NumaSpec, GEOFENCE_SOURCE_NAMES, RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH, GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_DEVICE_ALLOW, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES, MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS, NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX}	
+crate::use types::{ CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold, PipelineSpec, PeriodicSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS, DEFAULT_CLASS, PackageKey, PACKAGE_CPU_WEIGHT_MAX, SIGNER_WARRANTS_TOTAL, MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec, EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, ErasedLogin, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES, ClockIdentity, CLOCK_IDENTITIES}	
+crate::use types::{ dev_name_ok, usb_controller_ok, USB_CONTROLLER_MAX, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok, FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, DeviceAllowSpec, DEVICE_ALLOW_REASON_MAX, DEVICE_ALLOW_ROUTE_MAX, IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS, PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX, NicSpec, NumaSpec, GEOFENCE_SOURCE_NAMES, RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH, GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_DEVICE_ALLOW, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES, MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS, NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX}	
 crate::use types::{ClosureSpec, WakeKind, WakeSet, WakeSpec, MAX_WAKE_SOURCES, WAKE_CLOSURE_MAX, WAKE_SET_WORDS}	
-crate::use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY}	
+crate::use types::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, MAX_SENSORS, SHUNT_DROP_UV}	
+crate::use verify::{config_sig_device, verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY}	
 deadline::const DL_CAP_PPM	const DL_CAP_PPM: u32 = if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u32 * (PPM / 100) }
 deadline::const MAX_ADMISSION_CPUS	const MAX_ADMISSION_CPUS: usize = 64
 deadline::const MAX_BOOKINGS	const MAX_BOOKINGS: usize = azos_limits::IRQ_THREADS_MAX
@@ -484,7 +525,6 @@ device_record::fn boot_count_get	fn boot_count_get(sector: &[u8]) -> Option<u64>
 device_record::fn boot_count_put	fn boot_count_put(sector: &mut [u8], count: u64)
 device_record::fn bump_boot_count	fn bump_boot_count(old: &[u8; 512], count: u64) -> [u8; 512]
 device_record::fn device_sector	fn device_sector(old: &[u8; 512], rec: &DeviceRecord) -> [u8; 512]
-device_record::fn floor_sector	fn floor_sector(old: Option<&[u8; 512]>, rec: &DeviceRecord) -> Option<[u8; 512]>
 device_record::fn next_boot_count	fn next_boot_count(sector: &[u8; 512]) -> Option<u64>
 device_record::fn topo_floor_decode	fn topo_floor_decode(sector: &[u8]) -> Option<u64>
 device_record::fn topo_floor_encode	fn topo_floor_encode(floor: u64) -> [u8; TOPO_FLOOR_LEN]
@@ -493,7 +533,6 @@ device_record::struct DeviceRecord	struct DeviceRecord
 device_record::struct PendingFloor	struct PendingFloor @opaque
 emit::const EMIT_FORMAT	const EMIT_FORMAT: u8 = crate::parser::CAPS_FORMAT_MAX
 emit::enum EmitError	enum EmitError
-emit::enum EmitError/EnergyModel	
 emit::enum EmitError/UnnamedCapKind(u8)	
 emit::enum EmitError/Unrepresentable	
 emit::enum EmitError/Write	
@@ -512,6 +551,11 @@ emit::~capdl::impl impl From<EmitError> for CapdlError
 emit::~capdl::impl impl From<core::fmt::Error> for CapdlError	
 first_user::const AT	const AT: usize = 128
 first_user::const LEN	const LEN: usize = BODY + 32
+first_user::enum Made	enum Made
+first_user::enum Made/Busy	
+first_user::enum Made/NextBoot	
+first_user::enum Made/Not	
+first_user::enum Made/Now(Accounts)	
 first_user::enum Record	enum Record
 first_user::enum Record/Nobody	
 first_user::enum Record/User(FirstUser)	
@@ -521,6 +565,7 @@ first_user::field FirstUser.public	[u8; 32]
 first_user::fn FirstUser::open	fn open(record: &[u8; LEN], seal: &[u8; 32]) -> Option<Record>
 first_user::fn FirstUser::seal	fn seal(&self, seal: &[u8; 32]) -> [u8; LEN]
 first_user::fn into_sector	fn into_sector(sector: &mut [u8; 512], record: &[u8; LEN])
+first_user::fn make	fn make(floor: &impl Medium, device: &impl Medium, claim: &paired::Claim, add: impl FnOnce(&mut Accounts) -> Option<[u8; LEN]>) -> Made
 first_user::fn nobody	fn nobody(seal: &[u8; 32]) -> [u8; LEN]
 first_user::fn of_sector	fn of_sector(sector: &[u8; 512]) -> [u8; LEN]
 first_user::struct FirstUser	struct FirstUser
@@ -566,8 +611,10 @@ install::field MissingImage.record	bool
 install::fn FilledBy::admits	fn admits(&self, signer: &[u8], digest: &[u8; 32]) -> bool
 install::fn InstallMode::as_str	const fn as_str(self) -> &'static str
 install::fn InstallMode::from_bytes	fn from_bytes(v: &[u8]) -> Option<Self>
+install::fn closure_in_slot	fn closure_in_slot(topo: &Topology<'_>, root: &[u8], rows: &[MaybeStr<'_>]) -> bool
 install::fn deferred_allowed	const fn deferred_allowed(accepted: bool) -> bool
 install::fn on_missing_image	const fn on_missing_image(holds_boot: bool, to_safe_mode: bool, safe_set: bool) -> MissingImage
+install::fn wake_in_slot	fn wake_in_slot(topo: &Topology<'_>, spec: &WakeSpec<'_>) -> bool
 install::fn within_slot	fn within_slot<'a>(topo: &Topology<'a>, slot: &TaskSpec<'a>, row: &TaskSpec<'a>) -> bool
 install::struct Fill	struct Fill<'c>
 install::struct FilledBy	struct FilledBy<'a>
@@ -615,6 +662,7 @@ memory::field RowMem.limit	u32
 memory::field RowMem.locked	bool
 memory::field RowMem.partition_id	u16
 memory::field RowMem.row	&'a [u8]
+memory::field RowMem.wide_va	bool
 memory::fn TaskSpec::budget_pages	fn budget_pages(&self, default_pages: u32) -> Option<u32>
 memory::fn TaskSpec::is_ring3	fn is_ring3(&self) -> bool
 memory::fn Topology::dma_pool_pages	fn dma_pool_pages(&self, floor_pages: u64) -> u64
@@ -628,25 +676,22 @@ memory::fn program_ceiling	const fn program_ceiling(ram_pages: u64, limit: u64) 
 memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
-minors::const Minor::ALL	const ALL: [Minor; 30] = [Minor::LazyStart, Minor::PeerMeasurement, Minor::SafeKey, Minor::StringHea...#22c9287056
+minors::const Minor::ALL	const ALL: [Minor; 26] = [Minor::LazyStart, Minor::PeerMeasurement, Minor::SafeKey, Minor::StringHea...#0f059db2bf
 minors::const Minor::LATEST	const LATEST: Minor = Minor::ALL[Minor::ALL.len() - 1]
-minors::const RESERVED	const RESERVED: [(u16, &str); 0] = []
+minors::const RESERVED	const RESERVED: [(u16, &str); 10] = [(15, "[signer.NAME] index_keys, index_threshold, stamp_key"), (...#d2a9718195
 minors::enum Minor	#[repr(u16)] enum Minor
 minors::enum Minor/ActuatorKeys = 12	
 minors::enum Minor/CpuShareKeys = 30	
 minors::enum Minor/DeviceAllow = 13	
 minors::enum Minor/DeviceOps = 24	
 minors::enum Minor/EarlyFloor = 19	
-minors::enum Minor/GuestCpuModel = 28	
-minors::enum Minor/GuestImageKeys = 16	
-minors::enum Minor/GuestInitrd = 20	
+minors::enum Minor/FolderClasses = 31	
 minors::enum Minor/ImageKey = 7	
 minors::enum Minor/InstallKeys = 8	
 minors::enum Minor/IrqThreads = 29	
 minors::enum Minor/IrqVectors = 17	
 minors::enum Minor/LazyStart = 1	
 minors::enum Minor/LoginKeys = 6	
-minors::enum Minor/LoginSk = 21	
 minors::enum Minor/NetGrant = 23	
 minors::enum Minor/OperatorRotation = 11	
 minors::enum Minor/PeerMeasurement = 2	
@@ -654,11 +699,10 @@ minors::enum Minor/PressureSection = 9
 minors::enum Minor/RequiredKey = 5	
 minors::enum Minor/SafeKey = 3	
 minors::enum Minor/SensorRows = 22	
-minors::enum Minor/SignerIndexKeys = 15	
+minors::enum Minor/SignerClasses = 35	
 minors::enum Minor/StorageSection = 10	
 minors::enum Minor/StringHeader = 4	
 minors::enum Minor/TaskNodump = 18	
-minors::enum Minor/TaskRuns = 25	
 minors::enum Minor/TaskWideVa = 27	
 minors::enum Minor/UsbHc = 14	
 minors::enum Minor/UsbTransport = 26	
@@ -666,7 +710,7 @@ minors::fn Minor::needs	const fn needs(self) -> &'static str
 minors::fn Minor::number	const fn number(self) -> u16
 minors::fn Minor::read_by	const fn read_by(self, file_minor: u16) -> bool
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP, certifiable: !azos_limits::TOPOLOGY_DEVICE_ALLOW}
-neverallow::const RULES	const RULES: [Rule; 25] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#33a1e955eb
+neverallow::const RULES	const RULES: [Rule; 26] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#7e5fc0c657
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
@@ -698,22 +742,66 @@ neverallow::struct Exception	struct Exception
 neverallow::struct NeverallowRefusal	struct NeverallowRefusal
 neverallow::struct Permit	struct Permit
 neverallow::struct Rule	struct Rule @opaque
+operator_record::const RECORD_AT	const RECORD_AT: usize = 24
+operator_record::const RECORD_END	const RECORD_END: usize = RECORD_AT + 8 + FP_BYTES
+operator_record::enum Record	enum Record
+operator_record::enum Record/Absent	
+operator_record::enum Record/Damaged	
+operator_record::enum Record/Whole([u8; FP_BYTES], u32)	
+operator_record::fn decode	fn decode(sector: &[u8; 512]) -> Record
+operator_record::fn encode	fn encode(sector: &mut [u8; 512], fp: &[u8; FP_BYTES], sequence: u32)
+paired::const CONTENT	const CONTENT: usize = 500
+paired::enum Fault	enum Fault
+paired::enum Fault/Conflict	
+paired::enum Fault/Damaged	
+paired::enum Fault/Unreadable	
+paired::enum Flush	enum Flush
+paired::enum Flush/Durable	
+paired::enum Flush/Failed	
+paired::enum Flush/Unconfirmed	
+paired::field Current.sector	[u8; SECTOR]
+paired::fn Claim::new	const fn new() -> Self
+paired::fn Claim::take	fn take(&self, mut wait: impl FnMut()) -> Claimed<'_>
+paired::fn Claim::try_take	fn try_take(&self) -> Option<Claimed<'_>>
+paired::fn Current::sure	fn sure(&self) -> bool
+paired::fn agrees	fn agrees(m: &impl Medium) -> bool
+paired::fn finish	fn finish(m: &impl Medium) -> Flush
+paired::fn read	fn read(m: &impl Medium) -> Result<Current, Fault>
+paired::fn rewrite	fn rewrite(m: &impl Medium, change: impl FnOnce(&mut [u8; SECTOR])) -> Flush
+paired::fn rewrite_both	fn rewrite_both(m: &impl Medium, change: impl FnOnce(&mut [u8; SECTOR])) -> Flush
+paired::fn seal	fn seal(sector: &mut [u8; SECTOR], generation: u32)
+paired::impl impl Default for Claim	
+paired::impl impl Drop for Claimed<'_>	
+paired::impl impl Drop for Current	
+paired::struct Claim	struct Claim @opaque
+paired::struct Claimed	struct Claimed<'a> @opaque
+paired::struct Current	struct Current @opaque
+paired::trait Medium	trait Medium
+paired::trait Medium/fn flush	fn flush(&self) -> Flush @req
+paired::trait Medium/fn read	fn read(&self, copy: usize, out: &mut [u8; SECTOR]) -> bool @req
+paired::trait Medium/fn write	fn write(&self, copy: usize, data: &[u8; SECTOR]) -> bool @req
 parser::const ACTUATOR_ROW_MINOR	const ACTUATOR_ROW_MINOR: u16 = Minor::ActuatorKeys.number()
 parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
-parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 30
+parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 35
 parser::const CPU_SHARE_ROW_MINOR	const CPU_SHARE_ROW_MINOR: u16 = Minor::CpuShareKeys.number()
 parser::const DEVICE_ALLOW_MINOR	const DEVICE_ALLOW_MINOR: u16 = Minor::DeviceAllow.number()
+parser::const DEVICE_VECTORS_MINOR	const DEVICE_VECTORS_MINOR: u16 = Minor::IrqVectors.number()
 parser::const EARLY_FLOOR_MINOR	const EARLY_FLOOR_MINOR: u16 = Minor::EarlyFloor.number()
 parser::const EFFECT_RAISE_KEY	const EFFECT_RAISE_KEY: &str = "raise_effect"
+parser::const FOLDER_CLASSES_MINOR	const FOLDER_CLASSES_MINOR: u16 = Minor::FolderClasses.number()
 parser::const IMAGE_ROW_MINOR	const IMAGE_ROW_MINOR: u16 = Minor::ImageKey.number()
 parser::const INSTALL_ROW_MINOR	const INSTALL_ROW_MINOR: u16 = Minor::InstallKeys.number()
 parser::const IRQ_THREAD_MINOR	const IRQ_THREAD_MINOR: u16 = Minor::IrqThreads.number()
 parser::const LEGACY_PEER_MEASUREMENT_BELOW	const LEGACY_PEER_MEASUREMENT_BELOW: u16 = Minor::PeerMeasurement.number()
 parser::const NET_GRANT_MINOR	const NET_GRANT_MINOR: u16 = Minor::NetGrant.number()
+parser::const OPERATOR_ROTATION_MINOR	const OPERATOR_ROTATION_MINOR: u16 = Minor::OperatorRotation.number()
+parser::const OPS_CLASS_MINOR	const OPS_CLASS_MINOR: u16 = Minor::DeviceOps.number()
 parser::const OPT_PREFIX	const OPT_PREFIX: &[u8] = b"opt_"
 parser::const PRESSURE_SECTION_MINOR	const PRESSURE_SECTION_MINOR: u16 = Minor::PressureSection.number()
 parser::const REQUIRED_ROW_MINOR	const REQUIRED_ROW_MINOR: u16 = Minor::RequiredKey.number()
 parser::const SAFE_ROW_MINOR	const SAFE_ROW_MINOR: u16 = Minor::SafeKey.number()
+parser::const SIGNER_CLASSES_MINOR	const SIGNER_CLASSES_MINOR: u16 = Minor::SignerClasses.number()
+parser::const STORAGE_ROOT_MINOR	const STORAGE_ROOT_MINOR: u16 = Minor::StorageSection.number()
 parser::const SURFACE	const SURFACE: &str = "topology"
 parser::const VERSION_OF	const VERSION_OF: Version = Version::new(CAPS_FORMAT_MAX as u16, CAPS_FORMAT_MINOR)
 parser::enum DtbSource	enum DtbSource
@@ -764,6 +852,7 @@ parser::fn cap_kind_word	fn cap_kind_word(kind: CapKind) -> Option<&'static str>
 parser::fn check_effect_raise	const fn check_effect_raise(declared: u8, row: u8) -> Result<(), ParseError>
 parser::fn effect_class_word	const fn effect_class_word(word: &[u8]) -> Option<u8>
 parser::fn flight_without_drivetrain	fn flight_without_drivetrain(topology: &Topology<'_>) -> Option<usize>
+parser::fn grant_class_kind	fn grant_class_kind(kind: CapKind, target: &[u8]) -> Option<u8>
 parser::fn motor_write_conflict	fn motor_write_conflict(topology: &Topology<'_>) -> Option<MotorWriteConflict>
 parser::fn parse_binding	fn parse_binding(input: &[u8]) -> Result<Binding, ParseError>
 parser::fn parse_binding_for_posture	fn parse_binding_for_posture(input: &[u8], hardened: bool) -> Result<Binding, ParseError>
@@ -775,7 +864,8 @@ parser::impl impl From<AdmissionError> for ParseError
 parser::struct Binding	struct Binding
 parser::struct MotorWriteConflict	struct MotorWriteConflict
 parser::use azos_rings::version::{FormatError, Version}	
-parser::use grant::{grant_keys, grant_reserved_keys, grant_takes_ops, perm_letters, task_endpoint_prefix, wake_grants, wake_source}	
+parser::use grant::{dir_letters, grant_keys, grant_reserved_keys, grant_takes_ops, perm_letters, task_endpoint_prefix, wake_grants, wake_source}	
+parser::~grant::fn dir_letters	fn dir_letters() -> &'static [(u8, DirRights)]
 parser::~grant::fn grant_keys	fn grant_keys() -> &'static [&'static str]
 parser::~grant::fn grant_reserved_keys	fn grant_reserved_keys() -> &'static [&'static str]
 parser::~grant::fn grant_takes_ops	fn grant_takes_ops(kind: CapKind, target: &[u8]) -> bool
@@ -848,6 +938,8 @@ signed::enum SignedFile/Caps = 1
 signed::enum SignedFile/Sched = 2	
 signed::enum SignedRefusal	enum SignedRefusal
 signed::enum SignedRefusal/Admission(AdmissionError)	
+signed::enum SignedRefusal/BootVolume	
+signed::enum SignedRefusal/DeviceTree	
 signed::enum SignedRefusal/FloorUnreadable	
 signed::enum SignedRefusal/HugeLeaves	
 signed::enum SignedRefusal/Incomplete { present: u8}	
@@ -888,6 +980,7 @@ signed::fn LaunchSet::new	const fn new(safe_mode: bool, minimal: bool, action: S
 signed::fn LaunchSet::withholds	fn withholds(self, topo: &Topology<'_>, cap: &crate::types::CapSpec<'_>) -> bool
 signed::fn SignedRefusal::code	const fn code(&self) -> u32
 signed::fn check_binding	fn check_binding(b: &Binding, sched: &[u8], ctx: &DeviceContext) -> Result<Option<u64>, SignedRefusal>
+signed::fn check_tree	fn check_tree(caps: &[u8], in_use: Option<crate::parser::DtbSource>) -> Result<(), SignedRefusal>
 signed::fn decide	const fn decide(policy: SourcePolicy, candidate: Candidate) -> SourceAction
 signed::fn fill_signed	fn fill_signed<'a>(topo: &mut Topology<'a>, files: &SignedFiles<'a>, key: &[u8], ctx: &DeviceContext) -> Result<Option<u64>, SignedRefusal>
 signed::fn floor_mark	fn floor_mark(caps: &[u8]) -> bool
@@ -925,6 +1018,17 @@ state::impl impl From<crate::AdmissionError> for InitError
 state::impl impl core::ops::Deref for Installed	
 state::struct EarlyRead	struct EarlyRead @opaque
 state::struct Installed	struct Installed @opaque
+test_signer::const NAME	const NAME: &[u8] = b"test"
+test_signer::const TRUSTED	const TRUSTED: bool = generated::TEST_SIGNER_TRUSTED
+test_signer::enum Voice	enum Voice
+test_signer::enum Voice/BuiltIn	
+test_signer::enum Voice/Named(usize)	
+test_signer::enum Voice/NoSigner	
+test_signer::enum Voice/NoVolume	
+test_signer::enum Voice/WithTest(usize)	
+test_signer::fn allowed	fn allowed(id: &[u8; 32], test: Option<[u8; 32]>, trusted: bool) -> bool
+test_signer::fn key_id_of_test	fn key_id_of_test() -> Option<[u8; 32]>
+test_signer::fn voice	fn voice(topo: &Topology<'_>, signed: bool, test: Option<[u8; 32]>) -> Voice
 types::const AUDIO_CHANNELS_MAX	const AUDIO_CHANNELS_MAX: u8 = 32
 types::const AUDIO_RATE_HZ	const AUDIO_RATE_HZ: (u32, u32) = (8_000, 384_000)
 types::const BuildId::MIN_LEN	const MIN_LEN: usize = 8
@@ -935,10 +1039,13 @@ types::const CPU_PERIOD_MAX_US	const CPU_PERIOD_MAX_US: u32 = 1_000_000
 types::const CPU_PERIOD_MIN_US	const CPU_PERIOD_MIN_US: u32 = 5_000
 types::const CPU_WEIGHT_MAX	const CPU_WEIGHT_MAX: u16 = 10_000
 types::const ClockSpec::NONE	const NONE: ClockSpec = ClockSpec { ptp_domain: None, leaps: [LeapEntry { utc_secs: 0, tai_offset: 0...#37fc6f35d8
+types::const DEFAULT_CLASS	const DEFAULT_CLASS: &[u8] = b"best_effort"
 types::const DEVICE_ALLOW_REASON_MAX	const DEVICE_ALLOW_REASON_MAX: usize = 96
 types::const DEVICE_ALLOW_ROUTE_MAX	const DEVICE_ALLOW_ROUTE_MAX: usize = 4
 types::const DEVICE_DRIVER_MAX	const DEVICE_DRIVER_MAX: usize = 32
 types::const DEVICE_SELECT_MAX	const DEVICE_SELECT_MAX: usize = 64
+types::const DEVICE_VECTORS_DEFAULT	const DEVICE_VECTORS_DEFAULT: u16 = 1
+types::const DEVICE_VECTORS_MAX	const DEVICE_VECTORS_MAX: u16 = 2048
 types::const EXPORTS_TOTAL	const EXPORTS_TOTAL: usize = azos_limits::TOPOLOGY_EXPORTS_TOTAL
 types::const FILLS_MAX	const FILLS_MAX: usize = azos_limits::TOPOLOGY_FILLS_MAX
 types::const GEOFENCE_SOURCE_NAMES	const GEOFENCE_SOURCE_NAMES: [&str; 4] = ["gnss", "uwb", "localizer", "external"]
@@ -974,7 +1081,6 @@ types::const NIC_MTU_DEFAULT	const NIC_MTU_DEFAULT: u16 = 1500
 types::const NIC_MTU_RANGE	const NIC_MTU_RANGE: (u16, u16) = (576, 9216)
 types::const NUMA_NODE_MAX	const NUMA_NODE_MAX: u8 = 63
 types::const ONCE_ONLY_ENDPOINTS	const ONCE_ONLY_ENDPOINTS: &[&[u8]] = if cfg!(feature = "lazy-once-only-canary") { &[] } else { &[b"...#49b34db771
-types::const PARTITION_MAX	const PARTITION_MAX: u8 = 16
 types::const PEER_NODES	const PEER_NODES: usize = azos_limits::TOPOLOGY_PEER_NODES
 types::const PROJECTION_PREFIX	const PROJECTION_PREFIX: &[u8] = b"proj-"
 types::const PROXY_PREFIX	const PROXY_PREFIX: &[u8] = b"rpc-"
@@ -986,6 +1092,7 @@ types::const SchedConfig::DEFAULT	const DEFAULT: Self = Self { partition_window_
 types::const TRUST_CLASS_MAX	const TRUST_CLASS_MAX: u8 = u8::MAX - 1
 types::const TSN_LINK_BUDGET_MAX	const TSN_LINK_BUDGET_MAX: u32 = 10_000_000
 types::const TSN_WINDOW_US_MAX	const TSN_WINDOW_US_MAX: u32 = 1_000_000
+types::const USB_CONTROLLER_MAX	const USB_CONTROLLER_MAX: usize = 47
 types::const USB_VOLUME_PATH	const USB_VOLUME_PATH: &[u8] = b"/usb"
 types::const WAKE_SET_WORDS	const WAKE_SET_WORDS: usize = (MAX_TASKS + 1).div_ceil(64)
 types::enum Envelope	#[repr(u8)] enum Envelope
@@ -1103,6 +1210,7 @@ types::field DeviceSpec.cite_required	bool
 types::field DeviceSpec.commit_ns	u64
 types::field DeviceSpec.compensate	MaybeStr<'a>
 types::field DeviceSpec.driver	MaybeStr<'a>
+types::field DeviceSpec.irq_vectors	Option<u16>
 types::field DeviceSpec.lease_fallback	Option<LeaseFallback>
 types::field DeviceSpec.lease_period_us	u64
 types::field DeviceSpec.max_age_us	u64
@@ -1215,7 +1323,7 @@ types::field SignerSpec.mem_pages_max	u32
 types::field SignerSpec.name	MaybeStr<'a>
 types::field SignerSpec.rt	bool
 types::field SwapSpec.name	MaybeStr<'a>
-types::field SwapSpec.partition	u8
+types::field SwapSpec.partition	[u8; 16]
 types::field SwapSpec.volume	MaybeStr<'a>
 types::field TaskSpec.abi	PersonalityId
 types::field TaskSpec.auditor	bool
@@ -1246,6 +1354,7 @@ types::field TaskSpec.mem_pages	u32
 types::field TaskSpec.mem_pages_max	u32
 types::field TaskSpec.name	MaybeStr<'a>
 types::field TaskSpec.nodump	bool
+types::field TaskSpec.package_of	u8
 types::field TaskSpec.partition_id	u16
 types::field TaskSpec.periodic	Option<PeriodicSpec<'a>>
 types::field TaskSpec.place	PlaceSpec
@@ -1255,22 +1364,27 @@ types::field TaskSpec.profile	crate::deadline::SchedProfile
 types::field TaskSpec.receives_count	u32
 types::field TaskSpec.receives_dir	bool
 types::field TaskSpec.receives_start	u32
+types::field TaskSpec.requests_apart	bool
 types::field TaskSpec.required	bool
 types::field TaskSpec.restart	RestartPolicy
 types::field TaskSpec.safe	bool
 types::field TaskSpec.security_boundary	bool
+types::field TaskSpec.sees_origin	bool
 types::field TaskSpec.shadow	bool
 types::field TaskSpec.sqpoll_idle_ms	u32
 types::field TaskSpec.start	bool
 types::field TaskSpec.time_protection	bool
 types::field TaskSpec.timer_slack	bool
 types::field TaskSpec.trust_class	u8
+types::field TaskSpec.wide_va	bool
 types::field TsnSpec.dev	MaybeStr<'a>
 types::field TsnSpec.link_budget	u32
 types::field TsnSpec.name	MaybeStr<'a>
 types::field TsnSpec.window_us	u32
 types::field UsbSpec.authorize	UsbAuthorize
+types::field UsbSpec.bulk_only	bool
 types::field UsbSpec.class	Option<u8>
+types::field UsbSpec.hc	MaybeStr<'a>
 types::field UsbSpec.name	MaybeStr<'a>
 types::field UsbSpec.pid	Option<u16>
 types::field UsbSpec.port	Option<u8>
@@ -1282,7 +1396,7 @@ types::field VolumeSpec.aead	bool
 types::field VolumeSpec.format	VolumeFormat
 types::field VolumeSpec.mount	MaybeStr<'a>
 types::field VolumeSpec.name	MaybeStr<'a>
-types::field VolumeSpec.partition	u8
+types::field VolumeSpec.partition	[u8; 16]
 types::field VolumeSpec.read_only	bool
 types::field VolumeSpec.verity_root	Option<[u8; 32]>
 types::field WakeSpec.holder	MaybeStr<'a>
@@ -1297,7 +1411,6 @@ types::fn BuildId::as_bytes	fn as_bytes(&self) -> &[u8]
 types::fn BuildId::new	fn new(b: &[u8]) -> Option<Self>
 types::fn CapSpec::empty	const fn empty() -> Self
 types::fn CapSpec::grant_perms	const fn grant_perms(&self) -> CapPerms
-types::fn CapSpec::is_bus_device	fn is_bus_device(&self) -> bool
 types::fn ClassSpec::empty	const fn empty() -> Self
 types::fn ClockSpec::is_declared	fn is_declared(&self) -> bool
 types::fn ClockSpec::leaps	fn leaps(&self) -> &[LeapEntry]
@@ -1389,6 +1502,7 @@ types::fn Topology::caps_pool_len	fn caps_pool_len(&self) -> usize
 types::fn Topology::checkpoint	fn checkpoint(&self) -> Checkpoint
 types::fn Topology::classes	fn classes(&self) -> &[ClassSpec<'a>]
 types::fn Topology::classes_len	fn classes_len(&self) -> usize
+types::fn Topology::classes_of	fn classes_of(&self, s: &SignerSpec<'a>) -> &[MaybeStr<'a>]
 types::fn Topology::clear	fn clear(&mut self)
 types::fn Topology::clock	fn clock(&self) -> &ClockSpec
 types::fn Topology::closure_of	fn closure_of(&self, root: &[u8]) -> Option<&ClosureSpec<'a>>
@@ -1440,6 +1554,7 @@ types::fn Topology::neverallow_admission	fn neverallow_admission(&self, env: &cr
 types::fn Topology::nics	fn nics(&self) -> &[NicSpec<'a>]
 types::fn Topology::numa_nodes	fn numa_nodes(&self) -> &[NumaSpec<'a>]
 types::fn Topology::operator_pubkey	fn operator_pubkey(&self) -> [u8; 32]
+types::fn Topology::operator_rotation	fn operator_rotation(&self) -> Option<&Rotation>
 types::fn Topology::parsed	fn parsed(&self) -> bool
 types::fn Topology::peers	fn peers(&self) -> &[PeerSpec<'a>]
 types::fn Topology::pipelines	fn pipelines(&self) -> &[PipelineSpec<'a>]
@@ -1471,7 +1586,6 @@ types::fn Topology::push_route	fn push_route(&mut self, spec: RouteSpec<'a>) -> 
 types::fn Topology::push_signer	fn push_signer(&mut self, name: MaybeStr<'a>, key_id: [u8; 32], rt: bool, mem_pages_max: u32, warran...#1fb09ea385
 types::fn Topology::push_swap	fn push_swap(&mut self, spec: SwapSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::push_task	fn push_task(&mut self, name: MaybeStr<'a>, class_name: MaybeStr<'a>, priority: u8, caps: &[CapSpec<'a>]) -> Result<(), AdmissionError>
-types::fn Topology::push_task_filling	fn push_task_filling(&mut self, name: MaybeStr<'a>, class_name: MaybeStr<'a>, priority: u8, caps: &[...#a8afa2ea61
 types::fn Topology::push_task_profiled	fn push_task_profiled(&mut self, name: MaybeStr<'a>, class_name: MaybeStr<'a>, priority: u8, caps: &...#20f37d7b2b
 types::fn Topology::push_tsn	fn push_tsn(&mut self, spec: TsnSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::push_usb	fn push_usb(&mut self, spec: UsbSpec<'a>) -> Result<(), AdmissionError>
@@ -1488,6 +1602,7 @@ types::fn Topology::row_lends	fn row_lends(&self, row: &TaskSpec<'a>, name: &[u8
 types::fn Topology::row_level	fn row_level(&self, ti: usize) -> u32
 types::fn Topology::row_place	fn row_place(&self, name: &[u8]) -> Option<PlaceSpec>
 types::fn Topology::row_principal	fn row_principal(&self, name: &[u8]) -> Option<PrincipalKind>
+types::fn Topology::row_requests_apart	fn row_requests_apart(&self, name: &[u8]) -> bool
 types::fn Topology::row_timer_slack	fn row_timer_slack(&self, name: &[u8]) -> bool
 types::fn Topology::rtc	fn rtc(&self) -> Option<&RtcSpec<'a>>
 types::fn Topology::sched_config	fn sched_config(&self) -> SchedConfig
@@ -1497,6 +1612,7 @@ types::fn Topology::set_clock_masters	fn set_clock_masters(&mut self, masters: &
 types::fn Topology::set_energy	#[cfg(feature = "energy")] fn set_energy(&mut self, spec: azos_energy::EnergySpec)
 types::fn Topology::set_geofence	fn set_geofence(&mut self, spec: GeofenceSpec) -> Result<(), AdmissionError>
 types::fn Topology::set_last_signer_auditor	fn set_last_signer_auditor(&mut self, on: bool) -> bool
+types::fn Topology::set_last_signer_classes	fn set_last_signer_classes(&mut self, classes: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_abi	fn set_last_task_abi(&mut self, abi: PersonalityId) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_auditor	fn set_last_task_auditor(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_boundary	fn set_last_task_boundary(&mut self, security_boundary: bool, partition_id: u16) -> bool
@@ -1524,24 +1640,31 @@ types::fn Topology::set_last_task_place	fn set_last_task_place(&mut self, place:
 types::fn Topology::set_last_task_principal	fn set_last_task_principal(&mut self, principal: Option<PrincipalKind>) -> bool
 types::fn Topology::set_last_task_receives	fn set_last_task_receives(&mut self, names: &[MaybeStr<'a>]) -> Result<(), AdmissionError>
 types::fn Topology::set_last_task_receives_dir	fn set_last_task_receives_dir(&mut self, on: bool) -> bool
+types::fn Topology::set_last_task_requests_apart	fn set_last_task_requests_apart(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_required	fn set_last_task_required(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_restart	fn set_last_task_restart(&mut self, restart: RestartPolicy) -> bool
 types::fn Topology::set_last_task_safe	fn set_last_task_safe(&mut self) -> Result<bool, AdmissionError>
+types::fn Topology::set_last_task_sees_origin	fn set_last_task_sees_origin(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_shadow	fn set_last_task_shadow(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_sqpoll_idle_ms	fn set_last_task_sqpoll_idle_ms(&mut self, ms: u32) -> bool
 types::fn Topology::set_last_task_start	fn set_last_task_start(&mut self, start: bool) -> bool
 types::fn Topology::set_last_task_time_protection	fn set_last_task_time_protection(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_timer_slack	fn set_last_task_timer_slack(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_trust_class	fn set_last_task_trust_class(&mut self, class: u8) -> bool
+types::fn Topology::set_last_task_wide_va	fn set_last_task_wide_va(&mut self, on: bool) -> bool
 types::fn Topology::set_mission	fn set_mission(&mut self, spec: MissionSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::set_operator_pubkey	fn set_operator_pubkey(&mut self, key: [u8; 32])
+types::fn Topology::set_operator_rotation	fn set_operator_rotation(&mut self, rotation: Option<Rotation>)
 types::fn Topology::set_rtc	fn set_rtc(&mut self, spec: RtcSpec<'a>) -> Result<(), AdmissionError>
 types::fn Topology::set_sched_config	fn set_sched_config(&mut self, cfg: SchedConfig)
+types::fn Topology::set_storage_root	fn set_storage_root(&mut self, guid: [u8; 16])
 types::fn Topology::set_task_start	fn set_task_start(&mut self, name: &MaybeStr<'a>, start: bool) -> bool
 types::fn Topology::signed_peer_pin	fn signed_peer_pin(&self, node: u32) -> Option<&[u8; 32]>
 types::fn Topology::signer_covers	fn signer_covers(&self, s: &SignerSpec<'a>, c: &CapSpec<'_>) -> bool
+types::fn Topology::signer_covers_class	fn signer_covers_class(&self, s: &SignerSpec<'a>, class: &MaybeStr<'_>) -> bool
 types::fn Topology::signer_covers_import	fn signer_covers_import(&self, s: &SignerSpec<'a>, name: &MaybeStr<'_>) -> bool
 types::fn Topology::signers	fn signers(&self) -> &[SignerSpec<'a>]
+types::fn Topology::storage_root	fn storage_root(&self) -> Option<[u8; 16]>
 types::fn Topology::swap_volume	fn swap_volume(&self, swap: &SwapSpec<'a>) -> Option<&VolumeSpec<'a>>
 types::fn Topology::swaps	fn swaps(&self) -> &[SwapSpec<'a>]
 types::fn Topology::tasks	fn tasks(&self) -> &[TaskSpec<'a>]
@@ -1552,6 +1675,8 @@ types::fn Topology::tsns	fn tsns(&self) -> &[TsnSpec<'a>]
 types::fn Topology::usb_decision	fn usb_decision(&self, port: u8, vid: u16, pid: u16, class: u8) -> UsbAuthorize
 types::fn Topology::usb_rules	fn usb_rules(&self) -> &[UsbSpec<'a>]
 types::fn Topology::users	fn users(&self) -> &[UserSpec<'a>]
+types::fn Topology::uses_partition	fn uses_partition(&self, guid: &[u8; 16]) -> bool
+types::fn Topology::vector_ceiling	fn vector_ceiling(&self, matches: impl Fn(&azos_hwbus_match::Pattern<'_>) -> bool) -> u16
 types::fn Topology::volumes	fn volumes(&self) -> &[VolumeSpec<'a>]
 types::fn Topology::wake_closure	fn wake_closure(&self, root: usize) -> WakeSet
 types::fn Topology::wake_set	fn wake_set(&self, w: &WakeSpec<'a>) -> Option<WakeSet>
@@ -1575,6 +1700,7 @@ types::fn lx_server_reads	#[cfg(feature = "foreign-drivers-lx")] fn lx_server_re
 types::fn mount_path_ok	fn mount_path_ok(p: &[u8]) -> bool
 types::fn path_shape_ok	fn path_shape_ok(p: &[u8], max: usize) -> bool
 types::fn same_index_slot	fn same_index_slot(a: &[u8; 32], b: &[u8; 32]) -> bool
+types::fn usb_controller_ok	fn usb_controller_ok(at: &[u8]) -> bool
 types::impl impl Eq for MaybeStr<'_>	
 types::impl impl PartialEq for MaybeStr<'_>	
 types::impl impl core::fmt::Display for IpAddr	
@@ -1634,13 +1760,20 @@ types::use azos_abi::personality::PersonalityId
 types::use azos_limits::{MAX_TASKS, MAX_CAPS_TOTAL}	
 types::use crate::install::{deferred_allowed, FilledBy, InstallMode}	
 types::use irq_thread::{IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS}	
+types::use package::{PackageKey, PACKAGE_CPU_WEIGHT_MAX}	
 types::use pressure::{PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX}	
+types::use sensor::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, SHUNT_DROP_UV}	
+types::~grant_target::fn CapSpec::dir_rights	fn dir_rights(&self) -> Option<DirRights>
+types::~grant_target::fn CapSpec::folder	const fn folder(target: &'a [u8], rights: DirRights) -> Self
+types::~grant_target::fn CapSpec::is_bus_device	fn is_bus_device(&self) -> bool
+types::~grant_target::fn CapSpec::is_folder	fn is_folder(&self) -> bool
 types::~irq_thread::const IRQ_THREAD_PERIOD_RANGE_US	const IRQ_THREAD_PERIOD_RANGE_US: (u32, u32) = (200, 100_000)
-types::~irq_thread::const IrqLineClass::ALL	const ALL: [IrqLineClass; 5] = [IrqLineClass::Console, IrqLineClass::Disk, IrqLineClass::Net, IrqLineClass::Input, IrqLineClass::Sound]
+types::~irq_thread::const IrqLineClass::ALL	const ALL: [IrqLineClass; 6] = [IrqLineClass::Console, IrqLineClass::Disk, IrqLineClass::Net, IrqLin...#3e9b6ff643
 types::~irq_thread::const MAX_IRQ_THREADS	const MAX_IRQ_THREADS: usize = azos_limits::IRQ_THREADS_MAX - 1
 types::~irq_thread::enum IrqLineClass	#[repr(u8)] enum IrqLineClass
 types::~irq_thread::enum IrqLineClass/Console = 0	
 types::~irq_thread::enum IrqLineClass/Disk = 1	
+types::~irq_thread::enum IrqLineClass/Display = 5	
 types::~irq_thread::enum IrqLineClass/Input = 3	
 types::~irq_thread::enum IrqLineClass/Net = 2	
 types::~irq_thread::enum IrqLineClass/Sound = 4	
@@ -1656,6 +1789,14 @@ types::~irq_thread::fn Topology::irq_thread_of	fn irq_thread_of(&self, class: Ir
 types::~irq_thread::fn Topology::irq_threads	fn irq_threads(&self) -> &[IrqThreadSpec]
 types::~irq_thread::fn Topology::push_irq_thread	fn push_irq_thread(&mut self, spec: IrqThreadSpec) -> Result<(), AdmissionError>
 types::~irq_thread::struct IrqThreadSpec	struct IrqThreadSpec
+types::~package::const PACKAGE_CPU_WEIGHT_MAX	const PACKAGE_CPU_WEIGHT_MAX: u16 = 100
+types::~package::enum PackageKey	enum PackageKey
+types::~package::enum PackageKey/CpuWeight	
+types::~package::enum PackageKey/KernelMemory	
+types::~package::enum PackageKey/Partition	
+types::~package::enum PackageKey/TrustClass	
+types::~package::fn Topology::bind_package_row	fn bind_package_row(&mut self, row: usize) -> Result<(), PackageKey>
+types::~package::fn Topology::mark_package_row	fn mark_package_row(&mut self, row: usize, signer: usize)
 types::~pressure::const PRESSURE_TERMINATES_MAX	const PRESSURE_TERMINATES_MAX: usize = 8
 types::~pressure::const VICTIM_PREFIX	const VICTIM_PREFIX: &str = "victim."
 types::~pressure::field PressureSpec.task	MaybeStr<'a>
@@ -1668,6 +1809,25 @@ types::~pressure::fn Topology::pressure_victims	fn pressure_victims(&self, out: 
 types::~pressure::fn Topology::pressure_wait_ms	fn pressure_wait_ms(&self, row: Option<usize>) -> Result<u32, azos_abi::error::Status>
 types::~pressure::fn Topology::set_pressure_service	fn set_pressure_service(&mut self, spec: PressureSpec<'a>) -> Result<(), AdmissionError>
 types::~pressure::struct PressureSpec	struct PressureSpec<'a> @opaque
+types::~sensor::const GNSS_BAUD	const GNSS_BAUD: (u32, u32) = (4_800, 921_600)
+types::~sensor::const I2C_DEVICE_ADDR	const I2C_DEVICE_ADDR: (u8, u8) = (0x08, 0x77)
+types::~sensor::const SHUNT_DROP_UV	const SHUNT_DROP_UV: (u64, u64) = (20_500, 320_000)
+types::~sensor::enum SensorPlace	enum SensorPlace
+types::~sensor::enum SensorPlace/I2c { bus: u8, addr: u8}	
+types::~sensor::enum SensorPlace/Uart { port: u8, baud: u32}	
+types::~sensor::field SensorSpec.chip	SensorChip
+types::~sensor::field SensorSpec.name	MaybeStr<'a>
+types::~sensor::field SensorSpec.place	SensorPlace
+types::~sensor::field SensorSpec.pps_gpio	Option<u8>
+types::~sensor::field SensorSpec.shunt	Option<Shunt>
+types::~sensor::field Shunt.max_current_ma	u32
+types::~sensor::field Shunt.uohm	u32
+types::~sensor::fn Topology::push_sensor	fn push_sensor(&mut self, spec: SensorSpec<'a>) -> Result<(), AdmissionError>
+types::~sensor::fn Topology::sensor	fn sensor(&self, chip: SensorChip) -> Option<&SensorSpec<'a>>
+types::~sensor::fn Topology::sensor_on_i2c	fn sensor_on_i2c(&self, bus: u8, addr: u8) -> Option<&SensorSpec<'a>>
+types::~sensor::fn Topology::sensors	fn sensors(&self) -> &[SensorSpec<'a>]
+types::~sensor::struct SensorSpec	struct SensorSpec<'a>
+types::~sensor::struct Shunt	struct Shunt
 verify::const CONFIG_SIG_DOMAIN	const CONFIG_SIG_DOMAIN: [u8; 16] = *b"AZOS-CFG-SIG-v02"
 verify::const CONFIG_SIG_LEN	const CONFIG_SIG_LEN: usize = 4 + 1 + 1 + 2 + crate::device_record::DEVICE_ID_LEN + 8 + SIG_LEN
 verify::const CONFIG_SIG_MAGIC	const CONFIG_SIG_MAGIC: [u8; 4] = *b"KCFG"
@@ -1685,6 +1845,7 @@ verify::enum VerifyError	enum VerifyError
 verify::enum VerifyError/BadKeyLen	
 verify::enum VerifyError/BadSidecar	
 verify::enum VerifyError/InvalidSignature	
+verify::fn config_sig_device	fn config_sig_device(sidecar: &[u8]) -> Option<[u8; crate::device_record::DEVICE_ID_LEN]>
 verify::fn config_sig_message	fn config_sig_message(device_id: &[u8; crate::device_record::DEVICE_ID_LEN], counter: u64, ini: &[u8]) -> [u8; CONFIG_SIG_MESSAGE_LEN]
 verify::fn verify_config_sig	fn verify_config_sig(ini: &[u8], sidecar: &[u8], device_id: &[u8; crate::device_record::DEVICE_ID_LE...#3929b8d65c
 verify::fn verify_signature	fn verify_signature(toml_bytes: &[u8], sidecar: &[u8], trusted_pubkey: &[u8]) -> Result<(), VerifyError>

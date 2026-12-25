@@ -589,8 +589,8 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
         // Canary `mm-install-after-release-canary`: the mapping of the lookup
         // is believed, so a page `munmap` released is installed after it.
         let found = match t.anon_at(page) {
-            // SAFETY (canary only): the object of the lookup's mapping, which the row keeps alive through the pages it still maps.
-            None if cfg!(feature = "mm-install-after-release-canary") => Some((&m, unsafe { anon_obj::get(h) })),
+            // SAFETY: a name the lookup read from this space. The canary believes that its record is still there.
+            None if cfg!(feature = "mm-install-after-release-canary") => Some((&m, unsafe { anon_obj::get(&*t, h) })),
             f => f,
         };
         let Some((n, o)) = found else { return false };

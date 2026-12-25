@@ -9,7 +9,11 @@ and never reaches one). With the two TCP bulk lanes (`tcp-bulk-tx`,
 `tcp-bulk-rx`, section `tcp`) it is booted under `-smp 1 -icount
 shift=0,sleep=off`, where a lane's ns/op is an instruction count. A change to
 the NIC path may not make them dearer. `nic-egress` is deterministic per
-binary, so it has the tight tolerance; the TCP lanes run against a host peer
+binary, so it has the tight tolerance. `net-pps-64` and `net-pps-1500` are the
+sustained rate of one frame size, refused sends included, so how fast the host
+drains the ring is in them. `nicq-tx-pps` and `nicq-rx-pps` (section `nicq`)
+are the same through a queue the program holds, against a frame source on the
+host. The TCP lanes run against a host peer
 beside the guest and are not bit-exact, so their tolerance is wide
 (`TOLERANCE_PERMILLE`).
 
@@ -30,8 +34,9 @@ import os
 import re
 import sys
 
-LANES = ("nic-egress", "tcp-bulk-tx", "tcp-bulk-rx")
-TOLERANCE_PERMILLE = {"nic-egress": 30, "tcp-bulk-tx": 150, "tcp-bulk-rx": 150}
+LANES = ("nic-egress", "net-pps-64", "net-pps-1500", "tcp-bulk-tx", "tcp-bulk-rx", "nicq-tx-pps", "nicq-rx-pps")
+TOLERANCE_PERMILLE = {"nic-egress": 30, "net-pps-64": 100, "net-pps-1500": 100, "tcp-bulk-tx": 150, "tcp-bulk-rx": 150,
+                       "nicq-tx-pps": 150, "nicq-rx-pps": 150}
 # riscv64 and aarch64 run the TCP pass (a host peer, a pcap) beside the UDP lane;
 # x86_64's microvm line has no NIC at all (the x86 PC phase).
 LANES_BY_ISA = {"rv": LANES, "arm": LANES}

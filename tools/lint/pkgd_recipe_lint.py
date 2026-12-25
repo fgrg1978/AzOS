@@ -15,8 +15,12 @@ same key. What is checked:
   classes  (default, lists included) for each configuration of CLASSES, the command line `make -n` prints
            for each image is run with a recorder in the place of cargo: the features are the kernel's
            (`cargo tree`) that the parser reads (the ML service has none), KCONFIG_CONFIG is the kernel's
-           configuration, and the key is the test key in a development build only, else the named one, else
-           none. The kernel of any other build has no `dev-key` either.
+           configuration, and the key is the test key where the kernel takes it (Kconfig QEMU_DEV_KEYS), else
+           the named one, else none; a board's `BUILD_TYPE=DEV` make with no key named takes the test pair it
+           signs the volume with. The key choice that rebuilds an image says the same. The kernel of any other
+           build has no `dev-key` either.
+  signers  (default) the micro image's topology and the microcode image are signed with the test key for
+           QEMU alone; for another target make asks for the key by name and refuses the test key.
 
   --self-test   a seeded fault of each kind is reported and a matching build is clean
   --record      internal: the recorder
@@ -67,6 +71,7 @@ CLASSES = (
      "CONFIG_EFFECT_WRITE_AHEAD=y\nCONFIG_EFFECT_FRESHNESS=y\n", ()),
     ("board vf2", "robot-sbc-riscv64+vf2", "vf2", "", ()),
     ("board vf2, development", "robot-sbc-riscv64+vf2", "vf2", "CONFIG_BUILD_TYPE_DEV=y\n", ("BUILD_TYPE=DEV",)),
+    ("development vf2 as the .config", "robot-sbc-riscv64+vf2", "riscv64", "CONFIG_BUILD_TYPE_DEV=y\n", ()),
     ("board k1", "robot-sbc-riscv64+k1", "k1", "", ()),
     ("board fleet", "generic-server-riscv64+board-generic", "build-fleet", "", ()),
     ("board rpi5", "robot-sbc-aarch64+rpi5", "rpi5", "", ()),
@@ -171,7 +176,7 @@ def expand(defconfig, extra, path):
     lost = [ln for ln in extra.split() if ln not in text]
     if lost:
         raise CommandFailed(f"{defconfig}: the expansion lost {' '.join(lost)}")
-    return "CONFIG_BUILD_TYPE_DEV=y" in text
+    return "CONFIG_QEMU_DEV_KEYS=y" in text
 
 
 def kernel_features(config):
@@ -181,10 +186,19 @@ def kernel_features(config):
 
 
 def image_lines(goals, out, *variables):
-    """[(program, its cargo line)] of what make would run."""
+    """[(program, its cargo line)] of what make would run, and the key choices it writes."""
     text = run(["make", "-n", *goals, *variables], env=clean_env(AZOS_OUT=out, KCONFIG_CONFIG=os.path.join(out, "k.config")))
-    return [(p, ln) for ln in text.splitlines() if RUNNER.search(ln) and " build --release" in ln
-            for p, (name, _, _) in TRUSTING.items() if name in ln + " "]
+    lines = [(p, ln) for ln in text.splitlines() if RUNNER.search(ln) and " build --release" in ln
+             for p, (name, _, _) in TRUSTING.items() if name in ln + " "]
+    return lines, [ln for ln in text.splitlines() if ln.startswith("printf ") and ".elf.choice" in ln]
+
+
+def choice_faults(label, choices, dev):
+    """A QEMU make's key choices: `dev-key` exactly where the images take the test key."""
+    if not choices:
+        return [f"{label}: make -n writes no key choice"]
+    return [f"{label}: the key choice says {'another key' if dev else 'dev-key'}: {c[:90]}"
+            for c in choices if (' dev-key"' in c) != dev]
 
 
 def record(line):
@@ -220,10 +234,17 @@ def class_faults(label, defconfig, where, extra, variables, seen):
         kernel, faults = kernel_features(config), []
         if not dev and "dev-key" in kernel:
             faults.append(f"{label}: the kernel is built with dev-key")
-        # With a key named and with none: a development build ignores it, any other names it or has none.
-        for named in ((key,) if board else (key, "")):
+        # With a key named and with none: a development build for QEMU ignores it, any other names it or has none; a
+        # board's BUILD_TYPE=DEV make that names none signs with the test pair and embeds its public half.
+        runs = [(key, key)] if board else [(key, key), ("", "")]
+        if board and variables:
+            runs.append(("", os.path.join(ROOT, "tools/keys/test_pub.bin")))
+        for given, named in runs:
             goals = [where] if board else [os.path.join(build, QEMU[where][1], elf) for _, elf, _ in TRUSTING.values()]
-            got = [(p, record(ln)) for p, ln in image_lines(goals, out, *variables, *([f"{KEY}={named}"] if named else []))]
+            lines, choices = image_lines(goals, out, *variables, *([f"{KEY}={given}"] if given else []))
+            got = [(p, record(ln)) for p, ln in lines]
+            if not board:
+                faults += choice_faults(f"{label}, key {named!r}", choices, dev)
             for program, (_, _, parses) in TRUSTING.items():
                 feats = kernel & seen if parses else set()
                 wants = {True: {"config": config, "key": named, "features": feats}}
@@ -236,6 +257,43 @@ def class_faults(label, defconfig, where, extra, variables, seen):
                     faults.append(f"{label}: make -n builds {program} {len(builds)} times (for a board: {kinds})")
                 for g in builds:
                     faults += build_faults(f"{label}: {program}", dict(g, features=set(g["features"])), wants[g["board"]])
+        return faults
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+
+
+def signer_faults():
+    """`make -n` of the micro topology and of the microcode image: the test key for QEMU, a named key or a refusal else."""
+    out = tempfile.mkdtemp(prefix="pkgd-signers-")
+    try:
+        env = clean_env(AZOS_OUT=out, KCONFIG_CONFIG=os.path.join(out, "k.config"))
+        build = os.path.join(out, "build")
+        os.mkdir(build)
+        run(["make", "-s", os.path.join(build, "micro.config")], env=env)
+        x86, pc = os.path.join(build, "x86.config"), os.path.join(build, "pc.config")
+        expand("generic-sbc-x86_64-dev+qemu", "", x86)
+        expand("robot-sbc-riscv64+vf2", "", pc)
+        named = os.path.join(out, "fleet_priv.bin")
+        with open(named, "wb") as f:
+            f.write(os.urandom(32))
+        test = "tools/keys/test_priv.bin"
+        cases = (
+            ("micro on QEMU", ["micro-topology"], (), test),
+            ("micro on another board", ["micro-topology"], ("MICRO_BOARD=esp32",), ""),
+            ("micro on another board, key named", ["micro-topology"], ("MICRO_BOARD=esp32", f"MICRO_PRIV={named}"), named),
+            ("microcode for QEMU", ["ucode"], (f"X86_64_KCONFIG={x86}", "UCODE_INTEL=/dev/null"), test),
+            ("microcode for another board", ["ucode"], (f"X86_64_KCONFIG={pc}", "UCODE_INTEL=/dev/null"), ""),
+            ("microcode, key named", ["ucode"], (f"X86_64_KCONFIG={pc}", "UCODE_INTEL=/dev/null", f"UCODE_PRIV={named}"), named),
+        )
+        faults = []
+        for label, goals, variables, want in cases:
+            text = run(["make", "-n", "-B", *goals, *variables], env=env)
+            signs = re.findall(r"--priv ([^\s\\]+)", text)
+            if signs != ([want] if want else []):
+                faults.append(f"signers: {label}: signs with {signs}, expected {want or 'nothing'}")
+            refuses = re.search(r'\[ -n "" \] \|\| \{ echo "\[\w+\] refusing: no signing key', text) is not None
+            if refuses == bool(want):
+                faults.append(f"signers: {label}: {'refuses a named key' if refuses else 'does not ask for the key by name'}")
         return faults
     finally:
         shutil.rmtree(out, ignore_errors=True)
@@ -264,6 +322,9 @@ def self_test():
         ("another configuration", build_faults("t", dict(good, config="/other"), good)),
         ("the key not named", build_faults("t", dict(good, key=None), good)),
         ("the test key in a release build", build_faults("t", dict(good, features={"energy", "dev-key"}), good)),
+        ("a choice of the test key for a named one", choice_faults("t", ['printf x "h dev-key" | cmp -s - a.elf.choice'], False)),
+        ("a choice of a named key for the test one", choice_faults("t", ['printf x "h key /k" | cmp -s - a.elf.choice'], True)),
+        ("no choice written", choice_faults("t", [], False)),
         ("a kernel feature lost", build_faults("t", dict(good, features=set()), good)),
     )
     bad = [f"self-test: not reported: {what}" for what, faults in seeded if not faults]
@@ -294,13 +355,18 @@ def main(argv):
         faults, done = list_faults(sources, read("mk/images.mk"), {p: read(p) for p in MANIFESTS}, read("mk/userspace.mk")), "lists"
         faults += key_faults(ring3_manifests(), {f"mk/{m}": read(f"mk/{m}") for m in sorted(os.listdir(os.path.join(ROOT, "mk"))) if m.endswith(".mk")})
         if not argv:
-            done = f"{len(CLASSES)} configurations"
+            done = f"{len(CLASSES)} configurations and the signers"
             for c in CLASSES:
                 try:
                     faults += class_faults(*c, features_read(sources))
                 except CommandFailed as e:
                     print(f"pkgd recipe: {c[0]}: {e}")
                     return 2
+            try:
+                faults += signer_faults()
+            except CommandFailed as e:
+                print(f"pkgd recipe: signers: {e}")
+                return 2
     for f in faults:
         print(f"pkgd recipe: {f}")
     print(f"pkgd recipe: {done}, {len(faults)} faults")

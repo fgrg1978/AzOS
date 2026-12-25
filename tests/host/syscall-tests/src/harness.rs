@@ -214,14 +214,15 @@ pub fn op_masked(tid: u32, h: u64, mask: u64) -> u64 {
     caveated(tid, h, azos_caps::cap::caveat::OP_MASK, mask)
 }
 
-/// [`op_masked`] for any caveat: one `kind` caveat of argument `arg`.
+/// [`op_masked`] for any caveat: one `kind` caveat of argument `arg`. A directory keeps its classes.
 pub fn caveated(tid: u32, h: u64, kind: u8, arg: u64) -> u64 {
     use azos_caps::cap::{CapExt, Caveat, Caveats, Warrant};
     let w = Warrant { caveats: Caveats::NONE.with(Caveat::new(kind, arg)).expect("a known caveat"), ..Warrant::ROOT };
     let handle = table_handle(tid, h);
     azos_caps::cap_store::with_table(tid, |t| {
         let (ty, perms, resource) = t.peek_raw(handle).expect("a live capability");
-        t.grant_warranted(ty, perms, resource, CapExt::NONE, w).expect("a free slot and caveat block")
+        let ext = t.dir_rights(handle).map_or(CapExt::NONE, CapExt::of_dir);
+        t.grant_warranted(ty, perms, resource, ext, w).expect("a free slot and caveat block")
     })
     .expect("a live capability table")
     .user_word(tid)
@@ -236,7 +237,7 @@ pub fn classes(classes: &[u8]) -> u64 {
 /// reserved, the board I/O's power monitor the only producer.
 #[cfg(not(feature = "use-robot"))]
 pub mod sensor_rig {
-    use azos_abi::sensor_sample::instance;
+    use azos_devif::sensor::instance;
     use azos_drv_base::sensors::{self, Sensor, Source, POWER_CHANNELS};
     use std::sync::Once;
 
@@ -260,7 +261,7 @@ pub mod sensor_rig {
 /// a chip whose read waits when the I2C stand-in's transfers do.
 #[cfg(feature = "use-robot")]
 pub mod sensor_rig {
-    use azos_abi::sensor_sample::instance;
+    use azos_devif::sensor::instance;
     use azos_drv_base::sensors::{self, ReadError, Sample, Sensor, SensorChip, Source, POWER_CHANNELS};
     use azos_robot_sensors as board;
     use std::sync::Once;

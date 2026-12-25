@@ -6,7 +6,7 @@ use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
 use azos_arch_api::Frame;
 use azos_syscall_api::services::{Cow, Disposition};
-use azos_abi::exit_note::code as es;
+use azos_abi::exit_note::{code as es, ExitNote, FaultKind};
 
 fn pf<F: Frame>(f: &mut F) -> Ended {
     ends(|| page_fault::<Fake, F>(f))
@@ -177,13 +177,13 @@ fn a_cow_out_of_memory_is_named_and_killed_as_a_memory_death() {
     });
 }
 
-/// Canary `mm-quota-as-segv-canary`: a `Faulted(Access)` death with no record.
+/// Canary `demand-oom-as-segv-canary`: a `Faulted(Access)` death with no record.
 #[test]
-fn a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such() {
+fn first_touch_without_frames_named() {
     on_each_isa!(true, false, 0xC000, |f| {
-        with(|s| s.demand_quota = true);
+        with(|s| s.demand_oom = true);
         assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::LIMIT_PAGES));
-        assert!(saw("mm_quota 0xc000"), "{:?}", logged());
+        assert!(saw("demand_oom 0xc000"), "{:?}", logged());
         assert!(!saw("accessed 0x"), "{:?}", logged());
     });
 }
@@ -237,11 +237,11 @@ fn an_isa_may_resolve_a_page_fault_itself() {
 
 #[test]
 fn a_user_exception_kills_with_the_signal_the_cause_names() {
-    for (cause, want) in [(2u64, es::FAULT_INSTRUCTION), (3, es::FAULT_DEBUG), (4, es::FAULT_ALIGNMENT), (5, es::FAULT_ACCESS)] {
+    for (cause, kind) in [(2u64, FaultKind::Instruction), (3, FaultKind::Debug), (4, FaultKind::Alignment), (5, FaultKind::Access)] {
         reset();
         let mut f = RvFrame { scause: cause, ..Default::default() };
-        assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "riscv64 cause {cause}");
-        assert!(saw("print riscv64 user fault") && saw("Killing user task 'tester' (tid 42)"), "{:?}", logged());
+        assert!(matches!(ex(&mut f), Ended::Killed(s) if s == ExitNote::Faulted(kind).code()), "riscv64 cause {cause}");
+        assert!(saw("print riscv64 user fault") && saw(&format!("Killing user task 'tester' (tid 42): {kind:?}")), "{:?}", logged());
     }
     for (ec, want) in [(0u64, es::FAULT_INSTRUCTION), (0x22, es::FAULT_ALIGNMENT), (0x3C, es::FAULT_DEBUG)] {
         reset();
@@ -252,6 +252,26 @@ fn a_user_exception_kills_with_the_signal_the_cause_names() {
         reset();
         let mut f = X86Frame { vector: v, cs: 3, ..Default::default() };
         assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want), "x86_64 vector {v}");
+    }
+}
+
+/// A failed integrity check of the hardware is told apart from a crash, before the task ends. An ordinary fault is not one.
+#[test]
+fn integrity_kill_is_recorded() {
+    for kind in [FaultKind::LandingPad, FaultKind::ShadowStack, FaultKind::PointerAuth, FaultKind::TagCheck] {
+        reset();
+        with(|s| s.arch_exc = Disposition::Kill(ExitNote::Faulted(kind)));
+        let mut f = RvFrame { scause: 18, sepc: 0x1234, ..Default::default() };
+        assert!(matches!(ex(&mut f), Ended::Killed(s) if s == ExitNote::Faulted(kind).code()));
+        let told = at(&format!("integrity_fault {kind:?} pc=0x1234 cause=0x12"));
+        assert!(told.expect("recorded") < at("kill ").unwrap(), "{:?}", logged());
+    }
+    for kind in [FaultKind::Access, FaultKind::Arithmetic, FaultKind::HardwareError] {
+        reset();
+        with(|s| s.arch_exc = Disposition::Kill(ExitNote::Faulted(kind)));
+        let mut f = RvFrame { scause: 13, ..Default::default() };
+        assert!(matches!(ex(&mut f), Ended::Killed(_)));
+        assert!(!saw("integrity_fault"), "{kind:?}: {:?}", logged());
     }
 }
 
@@ -294,7 +314,7 @@ fn an_isa_decides_its_own_exceptions_before_the_policy() {
     assert!(!saw("halt_begin") && !saw("kill"), "{:?}", logged());
     // Kill: x86_64's split lock.
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGNMENT));
+    with(|s| s.arch_exc = Disposition::Kill(ExitNote::Faulted(FaultKind::Alignment)));
     let mut f = X86Frame { vector: 17, cs: 0, ..Default::default() };
     assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGNMENT), "whoever caused it: the hook said kill");
     // Fatal: a failed FP trap, even from user mode.
@@ -307,6 +327,55 @@ fn an_isa_decides_its_own_exceptions_before_the_policy() {
     let mut f = X86Frame { vector: X86Frame::UD, cs: 3, ..Default::default() };
     assert!(matches!(ex(&mut f), Ended::Killed(_)));
     assert!(saw("arch_exception"));
+}
+
+/// The task that met the error ends with its own kind, its frame out of service first, and nothing else stops.
+///
+/// Mutation: call `S::hw_error` after the kill, and the frame goes back to the allocator.
+#[test]
+fn hw_error_ends_one_task() {
+    reset();
+    let mut f = RvFrame { scause: 19, stval: 0x7000, ..Default::default() };
+    let want = ExitNote::Faulted(FaultKind::HardwareError).code();
+    assert!(matches!(ex(&mut f), Ended::Killed(s) if s == want));
+    assert!(saw("hw_error cause=19 addr=User(7000) EndTask"), "{:?}", logged());
+    assert!(at("hw_error").unwrap() < at("kill ").unwrap() && !saw("stop_actuators") && !saw("arch_exception"), "{:?}", logged());
+    assert!(saw("Killing user task 'tester' (tid 42): HardwareError"), "{:?}", logged());
+}
+
+/// The kernel's read of a task's memory met the error: the copy goes on at its refusal, the frame is told, nothing ends or halts.
+/// An error at any other instruction, or without its address, is the kernel's.
+#[test]
+fn hw_error_fails_user_copy() {
+    let kernel = |sepc, stval| {
+        reset();
+        let mut f = RvFrame { scause: 19, stval, sepc, s_mode: true, ..Default::default() };
+        let ended = ex(&mut f);
+        (ended, f.sepc)
+    };
+    let (ended, pc) = kernel(USER_COPY_LOAD, 0x9000);
+    assert!(matches!(ended, Ended::Returned) && pc == USER_COPY_LOST, "{:?}", logged());
+    assert!(saw("hw_error cause=19 addr=Kernel(9000) Resume") && !saw("kill ") && !saw("stop_actuators"), "{:?}", logged());
+    for (sepc, stval) in [(USER_COPY_LOAD + 4, 0x9000), (USER_COPY_LOAD, 0)] {
+        let (ended, pc) = kernel(sepc, stval);
+        assert!(matches!(ended, Ended::Halted) && pc == sepc, "{sepc:#x} {stval:#x}: {:?}", logged());
+    }
+}
+
+/// The kernel's own, or one of unknown extent, stops the actuators and halts; one nothing consumed is told and passed over.
+#[test]
+fn hw_error_severity_decides() {
+    reset();
+    let mut f = RvFrame { scause: 19, s_mode: true, ..Default::default() };
+    assert!(matches!(ex(&mut f), Ended::Halted));
+    assert!(saw("stop_actuators") && !saw("hw_error") && !saw("kill "), "{:?}", logged());
+    for (severity, user, halts) in [(0u64, true, false), (1, false, false), (3, true, true), (2, false, true)] {
+        reset();
+        let mut f = ArmFrame { esr: 0x2F << 26 | severity, lower_el_sync: user, ..Default::default() };
+        let ended = ex(&mut f);
+        assert_eq!(matches!(ended, Ended::Halted), halts, "severity {severity} user {user}");
+        assert_eq!(saw("addr=Unknown Resume"), !halts, "{:?}", logged());
+    }
 }
 
 /// A fault away from the target stays fatal and leaves it armed. A user fault never takes it. The next kernel fault is fatal again.

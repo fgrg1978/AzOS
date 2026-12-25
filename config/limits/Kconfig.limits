@@ -618,8 +618,8 @@ config MAX_CAPS_PER_TASK
     default 1024 if HWCLASS_SERVER
     help
       Most capabilities one task can hold: files, endpoints, ports, memory
-      objects and devices alike.  1024 is what the 10-bit slot field of a
-      handle names (crates/core/abi/src/cap.rs).
+      objects and devices alike.  The slot field of a handle names more
+      (crates/core/abi/src/cap.rs).
 
       A table starts with CAP_CHUNK_SLOTS slots and grows by as many when a
       grant needs them, charged to the task's Domain, so a high value costs
@@ -689,10 +689,12 @@ config WARRANT_DEPTH_MAX
     int "Warrant tree: longest derivation chain below a root capability"
     range 1 15
     default 4 if HWCLASS_EMBEDDED
-    default 8
+    default 12
     help
       Every capability slot records the slot it was derived from (a dup
-      transfer, a badged mint), forming a tree across domains
+      transfer, a badged mint, a file opened through a directory: a
+      session's folder lent to a program, minted deeper, a file of it and
+      its mapping are five links), forming a tree across domains
       (crates/core/caps/src/cap.rs, Warrant). Revoking a warrant revokes the
       whole subtree below it; the subtree sweep is iterative, one pass over
       the tables per level, so it runs at most WARRANT_DEPTH_MAX + 1 passes
@@ -1017,9 +1019,9 @@ config MM_SLOTS_INLINE
       this many pages have their words inside the object; the rest are
       kept in 4 KiB pages of 512 words (the first four through the object,
       the others through one directory page), taken on the first touch of
-      a page they hold. Their frames count even at the frame limit, but the
-      Domain's kernel-memory limit can refuse them. A refused touch ends the
-      task with Limit(Pages) and a SAFETY_MM_QUOTA_FAULT record. Unmapping the
+      a page they hold. The Domain is charged for them past its limits when it
+      has no room, as for a page table: a touch of a page it reserved is never
+      refused, and its later requests are. Unmapping the
       last page covered by a chunk frees the chunk. A small mapping costs no
       page beyond the object, and a large one one or two loads more per
       fault.
@@ -1346,9 +1348,9 @@ config INTERRUPT_STACK_SIZE_KB
     range 2 64
     default 8 if ARCH_RISCV64
     default 8 if ARCH_AARCH64
-    # x86_64: the IST stacks (#DF, NMI, #MC, X86_IST_STACK_SIZE_KB each)
-    # come out of the top of the same area; 20 leaves riscv64's 8 KiB below.
-    default 20 if ARCH_X86_64
+    # x86_64: the IST stacks (#DF, NMI, #MC twice, #DB, X86_IST_STACK_SIZE_KB
+    # each) come out of the top of the same area; 28 leaves riscv64's 8 KiB below.
+    default 28 if ARCH_X86_64
     help
       A dedicated stack per hart for interrupt handlers, separate from the
       task kernel stack.  On rv64 it is WIRED UP: the trap
@@ -1589,6 +1591,37 @@ config KMEM_DEFAULT_PAGES_DIV
       are dense; the default doubles that for slack. A sparse address space
       needs more (a table per touched 2 MiB): declare `kmem_kib` in its row.
 
+config MM_BORROW_PCT
+    int "Memory of other programs one may use: percent of its own limit"
+    range 0 10000
+    default 100
+    help
+      crates/core/mm/src/budget.rs, `Borrowed`. A Domain that maps a memory
+      object another one made counts it (its pages and its metadata) in an
+      account of its own, from the map to the release, whether the maker lives
+      or not. This is the ceiling of that account, in percent of the row's
+      `mem_pages`, and at least MM_BORROW_MIN_KIB. A map past it is refused
+      with Quota; nothing else the Domain does is refused for it, and nothing
+      but its own maps puts a page in it. A row with no `mem_pages` has no
+      ceiling.
+
+      Cost: two words per Domain.
+
+config MM_BORROW_MIN_KIB
+    int "Memory of other programs one may use: at least (KiB)"
+    range 0 67108864
+    default 0      if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default 262144 if USE_DESKTOP || USE_SERVER
+    default 4096   if USE_IOT_HMI || USE_WEARABLE
+    default 65536
+    help
+      See MM_BORROW_PCT. The buffers a service maps for its clients (a frame,
+      a stream) are often larger than what the service itself needs, so a small
+      row may borrow this much. It is a property of the programs, not of the
+      machine: with less memory than this, set it lower or the percent alone
+      never refuses a map. 0, the default from the Separation level on:
+      what a program may borrow follows from its signed row alone.
+
 config IORING_MAX_PARKED
     int "io_ring: entries one ring holds parked (timers, waits, fsyncs)"
     range 1 128
@@ -1822,7 +1855,7 @@ config LOG_QUEUE_ENTRIES
 
 config LOG_QUEUE_SAFETY_RESERVE
     int "Flight-recorder queue slots kept for safety records"
-    range 12 32
+    range 13 32
     default 16
     help
       crates/core/actuation/src/logger.rs: of each queue's
@@ -1885,20 +1918,41 @@ config VIRTIO_BLK_SLOT_KB
       This many KiB of RAM (.bss) per VIRTIO_BLK_INFLIGHT slot.  Larger means
       fewer requests per run.
 
+config VIRTIO_QUEUE_SIZE
+    int "Entries of a virtio queue whose driver has no size of its own"
+    range 16 256
+    default 16 if HWCLASS_EMBEDDED
+    default 64
+    help
+      The request queues of virtio-blk, the event queue of virtio-input (at
+      most 64 of them) and the queue of virtio-rng. The driver asks the
+      device for this many and takes fewer when it offers fewer
+      (QueueNumMax, or queue_size over PCI), so the size in use is the
+      device's or this one, whichever is less. A power of two. virtio-net,
+      virtio-snd and virtio-gpu size their own queues.
+
+      What it buys: a virtio-blk request takes three entries, so one queue
+      of 16 holds five requests and VIRTIO_BLK_INFLIGHT above five needs 32
+      here or a second queue. Cost: a fixed record per entry of
+      virtio-input for each of its four devices, and the per-entry records
+      of every queue when this is above the sizes of virtio-net.
+
 config VIRTIO_BLK_INFLIGHT
-    int "virtio-blk requests in flight at once (1-8)"
-    range 1 8
+    int "virtio-blk requests in flight at once (1-32)"
+    range 1 32
     default 2 if HWCLASS_EMBEDDED
+    default 16 if HWCLASS_DESKTOP
+    default 32 if HWCLASS_SERVER
     default 4
     help
       crates/drivers/virtio/src/virtio/blk.rs: each in-flight request owns
       a staging slot (request header, VIRTIO_BLK_SLOT_KB bounce buffer, status byte)
-      and is a tag of the block request layer (azos_drv_block::queue, at
-      most 8 commands in the device). A request is submitted under its
-      queue's lock and waited for without it (no lock is held
-      across device I/O). A 16-entry virtqueue holds five requests (three
-      descriptors each), so a device with one queue runs at most five of
-      these; more need VIRTIO_BLK_QUEUES.
+      and is a tag of the block request layer (azos_drv_block::queue). A
+      request is submitted under its queue's lock and waited for without it
+      (no lock is held across device I/O). A request takes three
+      descriptors, and each queue is asked for enough entries for all of
+      these; a device that grants fewer runs as many as fit, and the boot
+      line says how many.
 
       Each slot takes VIRTIO_BLK_SLOT_KB of RAM plus a small request record;
       nothing per request beyond the reaper's scan of this many slots.  1
@@ -1924,7 +1978,7 @@ config VIRTIO_BLK_QUEUES
       The driver allocates ring pages only for the queues it sets up.
 
 config DEVICE_TIMEOUT_RESETS
-    int "Resets a block, network or USB host controller gets after a timeout (0-3)"
+    int "Resets a network or USB host controller gets after a timeout (0-3)"
     range 0 3
     default 1
     help
@@ -1934,12 +1988,14 @@ config DEVICE_TIMEOUT_RESETS
       command or a transmit ring past its budget (xHCI: also a host system
       or host controller error it reports) makes the driver stop the
       device, confirm the stop, fail what the device held (block: the
-      command that timed out ends Timeout, the others Reset; no request is
-      retried; NIC: the frames in its ring are dropped; xHCI: every device
+      command that timed out ends Timeout, the others Reset, which the request
+      layer starts again (BLK_RETRIES), but for a flush; NIC: the frames in its ring are dropped; xHCI: every device
       goes away, its transfers end Disconnected, and the ports are
       enumerated again), program it again over the same memory and carry
-      on. This many times per boot; the next timeout latches the device
-      dead until reboot. Each reset and each latch is a block-timeout /
+      on. This many times in any DEVICE_TIMEOUT_WINDOW_S; the next timeout
+      latches the device dead until reboot. A block device is reset every time instead, and
+      dead only when a reset fails, unless BLK_LATCH_RESETS_SPENT gives it
+      this count too. Each reset and each latch is a block-timeout /
       net-timeout / usb-host-fault decision record (action 2 reset, 5 latched
       with its resets spent, 6 the reset did not bring it back).
 
@@ -1952,26 +2008,65 @@ config DEVICE_TIMEOUT_RESETS
       AHCI, the halt, reset and one command round trip on xHCI, then the
       re-enumeration of its devices).
 
+config DEVICE_TIMEOUT_WINDOW_S
+    int "Seconds the resets of a network or USB host controller are counted in (0: the boot)"
+    range 0 31536000
+    default 3600
+    help
+      A reset older than this no longer counts against DEVICE_TIMEOUT_RESETS
+      (crates/drivers/api/src/recovery.rs), the rule SUP_RESTART_INTERVAL_S
+      is for the restarts of a ring-3 driver: a server that is up for months
+      does not lose its only NIC to two faults a season apart, and a device
+      that needs a reset every few minutes is still given up. With the
+      defaults a device is reset once an hour, and one that stops answering
+      twice within an hour is given up. A device that
+      is latched stays latched until reboot, whatever the window.
+      Also the window of BLK_LATCH_RESETS_SPENT.
+
+      0: every reset since boot counts, so with the default
+      DEVICE_TIMEOUT_RESETS a device is reset once and then given up.
+
 config NVME_INFLIGHT
-    int "NVMe commands in flight at once (1-8)"
-    range 1 8
+    int "NVMe commands in flight at once (1-32)"
+    range 1 32
     default 2 if HWCLASS_EMBEDDED
+    default 16 if HWCLASS_DESKTOP
+    default 32 if HWCLASS_SERVER
     default 4
     help
       crates/drivers/block/src/nvme.rs: each in-flight command owns a
-      staging slot (NVME_SLOT_KB of bounce pages and one PRP list page; the
+      staging slot (one run of NVME_SLOT_KB and a PRP list of at most 256 bytes; the
       device is never handed caller memory). A command is published under
       its queue's lock and waited for without it, so up to this many
       commands are in the device at once; the block request layer (the
-      Storage menu) keeps the rest queued until a slot frees.
+      Storage menu) keeps the rest queued until a slot frees. A controller
+      whose queues are shorter (CAP.MQES) runs with fewer.
 
-      Each slot takes NVME_SLOT_KB plus one page of RAM from the page
-      allocator at bring-up (nothing without an NVMe controller).
+      Each slot takes NVME_SLOT_KB of contiguous RAM from the page
+      allocator at bring-up (nothing without an NVMe controller). With memory
+      for fewer, the controller runs with those.
+
+config NVME_CONTROLLERS
+    int "NVMe controllers driven at once (1-8)"
+    range 1 8
+    default 1 if HWCLASS_EMBEDDED
+    default 4 if HWCLASS_SERVER
+    default 2
+    help
+      crates/drivers/block/src/nvme.rs: each controller has its own queues,
+      slots, locks and reset policy. One drives the boot disk or a data disk
+      (BLK_DATA_DISKS), and its first namespace is the disk. A controller
+      past this number is not looked at; if the loader named the boot
+      partition, the boot record says that a disk could not be asked.
+
+      Cost: per controller, a few KiB of state, and the pages of the other
+      NVME_ options once it drives a disk.
 
 config NVME_QUEUES
     int "NVMe I/O queue pairs (1-8, at most one per CPU)"
     range 1 8
     default 2 if HWCLASS_EMBEDDED
+    default 8 if HWCLASS_SERVER
     default 4
     help
       crates/drivers/block/src/nvme.rs: the driver creates the smaller of
@@ -1980,7 +2075,8 @@ config NVME_QUEUES
       (one admin vector and one per queue). Command slot t belongs to queue
       t mod queues and a CPU is given the slots of its own queue first, so
       two CPUs do not share a submission queue while a slot of their own
-      is free. Each queue has its own lock, tail and completion cursor,
+      is free, and as many CPUs start commands at once as there are queues.
+      Each queue has its own lock, tail and completion cursor,
       and its own MSI-X vector, delivered to the CPU of the same number
       where the interrupt controller can (riscv64 IMSIC files, x86_64 local
       APICs; aarch64's ITS has only the boot CPU's collection).
@@ -2005,11 +2101,14 @@ config NVME_SLOT_KB
 config NVME_QUEUE_DEPTH
     int "NVMe I/O queue depth (entries per submission/completion queue)"
     range 4 64
+    default 32 if HWCLASS_DESKTOP
+    default 64 if HWCLASS_SERVER
     default 16
     help
       crates/drivers/block/src/nvme.rs: entries in the I/O submission and
       completion queues. Must exceed NVME_INFLIGHT (one SQ slot is always
-      left empty). 64 is the most one 4 KiB submission queue page holds.
+      left empty). 64 is the most one 4 KiB submission queue page holds. A
+      controller that takes fewer (CAP.MQES) gets queues of that many.
 
       Cost: one page each for the two queues of every pair (NVME_QUEUES)
       whatever the depth.
@@ -2057,7 +2156,8 @@ config E1000E_RX_DESCS
       ring is also the burst the driver absorbs between two polls. The
       hardware wants the ring length in 128-byte units (8 descriptors).
 
-      Each entry takes one descriptor and one receive buffer in .bss.
+      Each entry takes one descriptor and one receive buffer
+      from the page allocator, for each controller found.
 
 config E1000E_TX_DESCS
     int "e1000e transmit ring entries (a multiple of 8)"
@@ -2070,7 +2170,8 @@ config E1000E_TX_DESCS
       Each owns a 2 KiB staging buffer (the device is never handed caller
       memory: a frame is copied in and `post` returns).
 
-      Each entry takes one descriptor and one transmit buffer in .bss.
+      Each entry takes one descriptor and one transmit buffer
+      from the page allocator, for each controller found.
 
 config IGC_RX_DESCS
     int "igc receive ring entries (a multiple of 8)"
@@ -2083,7 +2184,8 @@ config IGC_RX_DESCS
       ring is also the burst the driver absorbs between two polls. The
       hardware wants the ring length in 128-byte units (8 descriptors).
 
-      Each entry takes one descriptor and one receive buffer in .bss.
+      Each entry takes one descriptor and one receive buffer
+      from the page allocator, for each controller found.
 
 config IGC_TX_DESCS
     int "igc transmit ring entries (a multiple of 8)"
@@ -2096,7 +2198,8 @@ config IGC_TX_DESCS
       owns a 2 KiB staging buffer (the device is never handed caller
       memory: a frame is copied in and `post` returns).
 
-      Each entry takes one descriptor and one transmit buffer in .bss.
+      Each entry takes one descriptor and one transmit buffer
+      from the page allocator, for each controller found.
 
 config DWMAC_RX_DESCS
     int "Synopsys DesignWare MAC receive ring entries"
@@ -2138,6 +2241,21 @@ config USB_MAX_DEVICES
       it). Each device holds one device-context page and its endpoint-0
       transfer ring (8 KiB of DMA memory) and about 0.7 KiB of table.
       Only with USB_HOST.
+
+config USB_HC_MAX
+    int "USB controllers driven at once"
+    range 1 8
+    default 1 if HWCLASS_EMBEDDED
+    default 4
+    help
+      kernel/src/boot/usb.rs, crates/drivers/usb/src/seats.rs: a board with
+      two controllers (each with some of its ports) or a PC with one on a
+      card needs all of them driven, or the devices on the others do not
+      exist. Each is a device table, a set of pipe rings (USB_MAX_PIPES) and
+      an event queue in .bss; its DMA memory is allocated when it starts, and
+      it reaches no other controller's. One more is left alone, and the
+      console says so. USB_HC_MAX x USB_MAX_PIPES is at most 256 (the build
+      asserts it). Only with USB_HOST.
 
 config USB_MAX_PIPES
     int "USB pipes open at once (bulk and interrupt, all devices)"
@@ -2189,7 +2307,7 @@ config USB_HID_MAX_IFACES
       interface runs, one 4 KiB DMA page. Only with USB_HID.
 
 config USB_MSC_XFER_KB
-    int "USB mass storage: data staging buffer per disk (KiB, a multiple of 4)"
+    int "USB mass storage: data staging buffer per command (KiB, a multiple of 4)"
     range 4 1024
     default 64
     help
@@ -2200,6 +2318,23 @@ config USB_MSC_XFER_KB
       carries at most this many bytes (the block layer cuts a larger request
       into commands of that size and merges adjacent small ones up to it). Only
       with USB_HOST.
+
+config USB_MSC_MAX
+    int "USB mass storage: disks driven at once"
+    range 1 8
+    default 1 if HWCLASS_EMBEDDED
+    default 4 if HWCLASS_DESKTOP || HWCLASS_SERVER
+    default 2
+    help
+      kernel/src/boot/usb.rs: a stick or a disk plugged in when this many are
+      driven already is left without a driver until it is plugged in again.
+      A device of USB Attached SCSI has one for each of its logical units.
+      Two are what an installation from one stick to another needs. Each has
+      a request queue (NR_CPUS x BLK_QUEUE_DEPTH slots) allocated at boot;
+      its data buffer (USB_MSC_XFER_KB) is allocated while a disk is there.
+      A disk takes three of USB_MAX_PIPES, or five over USB Attached SCSI
+      (USB_STORAGE_UAS), which also has a buffer per command. Only with
+      USB_HOST.
 
 config USB_CDC_BUFS
     int "USB CDC: transfers in flight per direction (bulk buffers)"
@@ -2321,7 +2456,7 @@ config SHARED_SYSIMAGE
     # cargo-feature: sysimage
     bool "Sealed shared system image: one read-only copy of the leaf crates"
     depends on !MICRO
-    default y if (PRESET_DESKTOP || PRESET_SERVER || PRESET_IA) && !HWCLASS_EMBEDDED
+    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
     default y if FOREIGN_DRIVERS_LX && LX_SERVER_SKELETON && LX_MODULE_TOKENS > 1 && !HWCLASS_EMBEDDED && !PRESET_ROBOT && !PRESET_IOT_HMI && !PRESET_WEARABLE
     default n
     help
@@ -2334,8 +2469,10 @@ config SHARED_SYSIMAGE
       SYSIMG.ELF on the volume (and in the OTA set); every client carries a
       note with its SHA-256, the kernel hashes the file at boot against the
       digest the build compiled in and maps exactly that image, or refuses
-      every client. Programs the Rust link does not drive (std SDK programs,
-      relibc, assembly) stay static.
+      every client. The programs on Rust's std (the SDK's) share a second image
+      made the same way, STDIMG.ELF: core, alloc, std and its system layer,
+      stdrt and libsys as the SDK builds them. It exists when the build has two
+      or more of them. relibc and assembly programs stay static.
 
       Off: every program is a static, LTO-linked ELF, as before; the kernel
       maps no window, refuses an image that names one, and links none of
@@ -2360,11 +2497,13 @@ config SYSIMAGE_WINDOW_KIB
     range 256 1024
     default 1024
     help
-      The VA window of the system image, ending where the program's first
+      The VA window of SYSIMG.ELF, ending where the program's first
       2 MiB leaf span ends (image base + 2 MiB - window): no page-table page
       is added, and a client's own text and read-only data must fit below it
       (one that does not stays static). The build fails when the image
-      outgrows it.
+      outgrows it. STDIMG.ELF does not use this number: its window starts one
+      page above the image base, a client's own code follows it, and it may
+      take what is left of the 2 MiB.
 
 config SYSIMAGE_STATIC
     string "Programs that stay static (comma-separated FAT names)"
@@ -2374,7 +2513,7 @@ config SYSIMAGE_STATIC
       More programs of the selection that never depend on the system
       image: they are shipped static, LTO-linked, even with SHARED_SYSIMAGE
       on. COMPMGR.ELF is always static, whatever this says: the component
-      manager starts the system, and it must run when SYSIMG.ELF is missing
+      manager starts the system, and it must run when an image is missing
       or refused. Empty: every other native program the Rust link drives
       is a client.
 
@@ -2403,7 +2542,7 @@ config SYSIMAGE_LX_CORE
 config EXEC_REMOVABLE_REHASH
     bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"
     default y if !SECURITY_GENERAL
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || USE_DESKTOP || PRESET_SERVER
     default n
     depends on USB_STORAGE_VOLUME
     help
@@ -2537,6 +2676,34 @@ config HWBUS_PROTECTED_RANGES
       A PC's firmware map has more ranges than a board's device tree, so a
       desktop and a server start higher. Cost: .bss per entry.
 
+config HWBUS_LINKS
+    int "Hardware bus: links between devices the boot keeps"
+    range 8 1024
+    default 16 if HWCLASS_EMBEDDED
+    default 64 if HWCLASS_SBC
+    default 128 if HWCLASS_DESKTOP
+    default 256 if HWCLASS_SERVER
+    default 64
+    help
+      crates/drivers/hwbus/src/bus.rs, LINKS. A device tree says what each
+      device needs of another: its clock, reset, power domain, supply,
+      pins, GPIO lines, DMA channels and the bus it hangs from. Where both
+      ends have a kernel driver, a boot stage binds the supplier first and a
+      suspend takes the consumer down first. Links past this number are
+      said at boot, and those devices keep the order of the tree.
+
+config HWBUS_HOLDERS
+    int "Hardware bus: processes that can hold one device's registers at once"
+    range 2 16
+    default 8 if HWCLASS_DESKTOP
+    default 8 if HWCLASS_SERVER
+    default 4
+    help
+      crates/drivers/hwbus/src/bus.rs, HOLDERS. The bus keeps who maps a
+      device's registers or has its I/O ports open, and in how many maps, so
+      that a device two processes had is free again when both have ended.
+      One more process than this is refused the map (`TableFull`).
+
 config MAX_MMIO_REGIONS
     int "Device windows the kernel records for replay into task tables"
     range 4 64
@@ -2580,8 +2747,8 @@ config MAX_MMIO_REGIONS
 
 config CANARY_RUNTIME_MAX
     int "Runtime gate canaries: most names the armed set holds"
-    range 64 256
-    default 256
+    range 64 320
+    default 320
     help
       The size of the armed set of the runtime gate canaries
       (CANARY_RUNTIME): kernel/src/canary_rt.rs NAMES may list at most

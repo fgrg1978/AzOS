@@ -73,7 +73,7 @@ config EFFECT_WRITE_AHEAD
       Three more kinds are held to the same rows: a write of a configuration
       key (row kind `config`), a step of applying an update, staging or the
       slot switch (`ota`), and a real-time reservation (`rt_time`, the share of
-      a hart one reservation may take). They cost the same: one probe per
+      a hart a Domain's threads may have booked together). They cost the same: one probe per
       write, per step and per reservation, no record when the row says `full`.
       A refusal is an `envelope-config`, `envelope-ota` or `envelope-rt-time`
       decision record with a receipt.

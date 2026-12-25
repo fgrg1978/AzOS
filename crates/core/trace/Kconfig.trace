@@ -459,7 +459,7 @@ config INSPECT_PUBLIC_PAGES
       nodes, 28 of them the bounded sleeps' `sync/`, plus one node a slot of
       the wake ring, WAKE_RING_ENTRIES, and 22 more of the wake counters),
       plus `system/`, `fs/`, `drivers/` (5 nodes a registry slot, 32 slots),
-      `devices/` (8 nodes a device of the hardware bus) and, with their
+      `devices/` (8 nodes and about 32 value words a device of the hardware bus) and, with their
       Kconfig, `soc/`, `thermal/`, `latency/` and `chaos/`; it fits 24 pages
       of 4 KiB up to 16 CPUs and 40 devices. The boot line `[INSPECT] tree
       published` says how many nodes and words it took. A tree that does not
@@ -589,8 +589,8 @@ config KLOG
 
       Cost: 256 + 320 x KLOG_ENTRIES bytes of kernel-owned pages from the
       page allocator for good (and the decision ring's, DECISION_RECORDS_DEV),
-      256 + 320 x KLOG_EARLY_ENTRIES bytes of the kernel image's .data (the
-      early region is built with its header, so the image carries it),
+      256 + 320 x KLOG_EARLY_ENTRIES bytes of the kernel's .bss (the early
+      region: memory, but no bytes of the image),
       and per line one 320-byte store (the line is formatted once, before
       the console lock, as it already was).
 
@@ -861,18 +861,25 @@ config SEC_LOG_IMAGE_SEEN
 config SEC_LOG_SEAL_S
     int "Sealed security log: seconds between seals" if SEC_LOG
     range 1 86400
+    default 900 if USE_SERVER || USE_DESKTOP
     default 60
     help
       Asked with SEC_LOG only. A seal is taken when this long has passed since
       the last one and records came since; an idle system seals nothing. The
       records since the last seal are the ones a compromised kernel, or
       anyone who can write the log volume, could still rewrite or delete
-      unseen: shorter is a smaller window. On a TPM each seal is two NV
-      writes (TPM2_NV_Increment of the counter, TPM2_NV_Extend of the
-      anchor), one write to each index: an index rated for 100 000 writes
-      lasts about 70 days at one seal a minute, every minute, and the urgent
-      seals come on top (SEC_LOG_URGENT_PER_DAY says how many at most); raise
-      this on a device whose security records never stop.
+      unseen: shorter is a smaller window. The records of a class whose loss
+      hides what spyware does do not wait for it (SEC_LOG_SEAL_URGENT_S).
+      On a TPM each seal is two NV writes (TPM2_NV_Increment of the counter,
+      TPM2_NV_Extend of the anchor), one write to each index: an index rated
+      for 100 000 writes lasts about 70 days at one seal a minute, every
+      minute, and the urgent seals come on top (SEC_LOG_URGENT_PER_DAY says
+      how many at most). A server or a desktop, whose security records
+      never stop, starts at 900: 96 periodic seals a day instead of 1440,
+      and at most 480 a day with the default budgets (an index rated for
+      100 000 writes then lasts at least 208 days under any load). A
+      shorter SEC_LOG_SEAL_WAITING_S costs more: 672 a day at 300, 148
+      days. Every other machine starts at 60.
 
 config SEC_LOG_SEAL_URGENT_S
     int "Sealed security log: seconds before a high-value record is sealed" if SEC_LOG
@@ -883,7 +890,23 @@ config SEC_LOG_SEAL_URGENT_S
       spyware does (every class but the capability denials and their
       reports), or a loss the sealer just declared, is sealed this long after
       it comes, whatever SEC_LOG_SEAL_S says: an urgent seal, at most one
-      every this many seconds and SEC_LOG_URGENT_PER_DAY a day.
+      every this many seconds and SEC_LOG_URGENT_PER_DAY a day. A login that
+      was refused takes no urgent seal: whoever reaches the device can make
+      as many as they like. It waits SEC_LOG_SEAL_WAITING_S at most.
+
+config SEC_LOG_SEAL_WAITING_S
+    int "Sealed security log: seconds a high-value record waits at most" if SEC_LOG
+    range 1 86400
+    default 900
+    help
+      Asked with SEC_LOG only. The high-value records that take no urgent
+      seal (SEC_LOG_SEAL_URGENT_S), refused logins and every one that comes
+      once the day's budget is spent, and a declared loss past its own budget
+      are sealed this long after the last seal, or at SEC_LOG_SEAL_S when that
+      is shorter. No budget limits these seals: at most 86400 / this many a
+      day, the periodic ones among them. At the default a server or a desktop
+      takes no seal for them beyond the periodic ones; a lower number shortens
+      the wait and wears the TPM's indexes sooner.
 
 config SEC_LOG_URGENT_PER_DAY
     int "Sealed security log: urgent seals a day at most" if SEC_LOG
@@ -892,12 +915,13 @@ config SEC_LOG_URGENT_PER_DAY
     help
       Asked with SEC_LOG only. The urgent seals (SEC_LOG_SEAL_URGENT_S) any
       day may take, whatever triggers them (a task opening the microphone in a
-      loop, a remote client failing SSH logins): with the periodic ones, at
-      most 86400 / SEC_LOG_SEAL_S + SEC_LOG_URGENT_PER_DAY seals a day, each
+      loop, a remote client that logs in again and again): with the periodic
+      ones, at most 86400 / the shorter of SEC_LOG_SEAL_S and
+      SEC_LOG_SEAL_WAITING_S + SEC_LOG_URGENT_PER_DAY seals a day, each
       two NV writes on a TPM; the seals that cover a declared loss have a
       budget of their own (SEC_LOG_DECLARATION_SEALS_PER_DAY, which says the
-      wear of all three). Past the budget a high-value record waits for the
-      period's seal.
+      wear of all three). Past the budget a high-value record waits
+      SEC_LOG_SEAL_WAITING_S at most.
 
 config SEC_LOG_DECLARATION_SEALS_PER_DAY
     int "Sealed security log: seals a day that cover a declared loss" if SEC_LOG
@@ -907,11 +931,12 @@ config SEC_LOG_DECLARATION_SEALS_PER_DAY
       Asked with SEC_LOG only. A loss the sealer or the sink declared is
       evidence until a seal covers it, so the sealer seals it within
       SEC_LOG_SEAL_URGENT_S, from this budget, which no high-value trigger
-      spends; past it the declaration waits for the period's seal
-      (SEC_LOG_SEAL_S). With the periodic and the urgent seals, at most
-      86400 / SEC_LOG_SEAL_S + SEC_LOG_URGENT_PER_DAY + this many seals a day,
-      one write to each TPM index each: 1824 at the defaults, so an index rated
-      for 100 000 writes lasts at least 54 days under any load.
+      spends; past it the declaration waits SEC_LOG_SEAL_WAITING_S at most.
+      With the periodic and the urgent seals, at most 86400 / the shorter of
+      SEC_LOG_SEAL_S and SEC_LOG_SEAL_WAITING_S + SEC_LOG_URGENT_PER_DAY + this
+      many seals a day, one write to each TPM index each. At the defaults:
+      1824 with a seal a minute, so an index rated for 100 000 writes lasts at
+      least 54 days under any load; 480 on a server or a desktop, 208 days.
 
 choice
     prompt "Sealed security log: where the seals are committed (SEC_LOG_SEAL)"

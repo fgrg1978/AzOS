@@ -10,6 +10,7 @@ pub mod frame;
 pub mod buddy;
 pub mod zone;
 pub mod pmm;
+pub mod dma_pages;
 pub mod page_owner;
 pub mod retire;
 pub mod scrub;

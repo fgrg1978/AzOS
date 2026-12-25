@@ -25,3 +25,6 @@ tls-tp-unchecked-canary = ["azos_stdrt/tls-tp-unchecked-canary"]
 overflow-checks = true
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(feature, values("v04"))'] }

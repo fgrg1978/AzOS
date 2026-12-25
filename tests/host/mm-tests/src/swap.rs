@@ -868,15 +868,14 @@ fn gpt(cap: u64, ents: &[([u8; 16], u64, u64)]) -> Vec<u8> {
 }
 
 fn parse(d: &[u8]) -> Result<part::Table, part::PartError> {
-    part::parse((d.len() / SECTOR) as u64, &mut |lba, buf| {
+    part::parse((d.len() / SECTOR) as u64, 9, &mut |lba, buf| {
         buf.copy_from_slice(&d[lba as usize * SECTOR..(lba as usize + 1) * SECTOR]);
         Ok(())
     })
 }
 
 #[test]
-fn the_swap_partition_is_found_claimed_and_hidden() {
-    part::reset_for_tests();
+fn swap_type_is_read() {
     // GPT: a data partition and a swap partition.
     let d = gpt(4096, &[(LINUX_DATA, 100, 999), (part::GPT_SWAP_GUID, 1000, 1999)]);
     let t = parse(&d).unwrap();
@@ -884,7 +883,6 @@ fn the_swap_partition_is_found_claimed_and_hidden() {
     assert!(!t.parts[0].is_swap() && t.parts[1].is_swap());
     assert_eq!(t.parts[1].mbr_type, part::MBR_SWAP);
     assert_eq!(t.parts[0].mbr_type, 0, "a GPT data entry still reads 0");
-    assert_eq!(t.swap_index(), Some(1));
 
     // MBR: type 0x82 is swap, 0x83 is not.
     let mut m = vec![0u8; 4096 * SECTOR];
@@ -897,29 +895,7 @@ fn the_swap_partition_is_found_claimed_and_hidden() {
         put32(&mut m, e + 12, *len);
     }
     let tm = parse(&m).unwrap();
-    assert_eq!(tm.swap_index(), Some(1));
-
-    // No swap partition: none to claim.
-    let none = parse(&gpt(4096, &[(LINUX_DATA, 100, 999)])).unwrap();
-    assert_eq!(none.swap_index(), None);
-    assert!(part::publish(&none));
-    assert_eq!(part::claim_swap(), None);
-    part::reset_for_tests();
-
-    // Published: visible until claimed; claimed once; hidden afterwards, and
-    // the numbers of the others do not move.
-    assert!(part::publish(&t));
-    assert_eq!(part::partition(1), Some((1000, 1000)));
-    assert!(part::contains(1, 1000, 1));
-    assert_eq!(part::claim_swap(), Some((1000, 1000)));
-    assert_eq!(part::claim_swap(), None, "the kernel takes it once");
-    assert_eq!(part::count(), 2, "its index stays reserved");
-    assert_eq!(part::partition(1), None, "no capability can name it");
-    assert!(!part::contains(1, 1000, 1));
-    assert_eq!(part::resolve(1, 0, 1), None);
-    assert_eq!(part::partition(0), Some((100, 900)), "the others keep their numbers");
-    assert_eq!(part::extent(1), Some((1000, 1000)), "the kernel's own accounting still sees it");
-    part::reset_for_tests();
+    assert!(!tm.parts[0].is_swap() && tm.parts[1].is_swap());
 }
 
 /// A segment brought back gives its slot up; the slot is discarded once the
@@ -1047,4 +1023,33 @@ fn second_swapin_preserves_discarding_slot() {
     assert!(disk.discards.borrow().iter().any(|d| d.0 == sector_of_slot(first)), "the first slot was discarded too");
     assert_eq!(rig.storm(swap, 1).unwrap().segments, 1);
     assert_eq!(rig.restore(swap, 9, c[0]).unwrap(), page(c[0] as u32));
+}
+
+/// The pages of an object nobody pays for any more leave the ledgers of the Domain that stored them, in the pool and on
+/// swap, so its slot starts clean for whoever is given it. They come back all the same, and a segment that holds one is
+/// written like any other.
+/// Mutants `zpool-disown-keeps-entries`, `zpool-nobody-refuses-swap`, `zpool-nobody-asked-pinned`.
+#[test]
+fn disowned_pages_leave_the_dead() {
+    let disk = Disk::new(SW);
+    let rig = Rig::<P>::new(&disk);
+    let swap = rig.swap();
+    let a = rig.fill_one_segment(1, 7, 0);
+    rig.storm(&swap, 1).unwrap();
+    rig.store(1, 7, 900, 900);
+    rig.store(1, 8, 0, 1);
+    let books = || (rig.pool.borrow().charged(1), rig.pool.borrow().swap_charged(1));
+    let before = books();
+    assert!(before.0 != 0 && before.1 != 0);
+    rig.pool.borrow_mut().disown_obj(7);
+    let left = books();
+    assert!(left.0 != 0 && left.0 < before.0 && left.1 == 0, "only the other object is left: {left:?} of {before:?}");
+    assert_eq!(rig.restore(&swap, 7, a[0]).unwrap(), page(a[0] as u32));
+    assert_eq!(books(), left, "a segment that comes back is charged to nobody");
+    assert!(rig.pool.borrow_mut().remove_obj(7) > 0);
+    assert_eq!(books(), left, "nor gives anything back");
+    let b = rig.fill_one_segment(1, 9, 0);
+    rig.pool.borrow_mut().disown_obj(9);
+    assert_eq!(rig.storm(&swap, 1).unwrap().segments, 1, "a segment with pages of nobody goes to swap");
+    assert_eq!(rig.restore(&swap, 9, b[0]).unwrap(), page(b[0] as u32));
 }

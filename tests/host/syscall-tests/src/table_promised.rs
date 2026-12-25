@@ -2,9 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // `mmap` charges the pages of a range whole, not the tables its first touches build.
 //
-// The slot chunk a page past the object's inline slots needs is charged within
-// the kernel-memory limit: canary `slot-chunk-promised-canary` charges it past the limit and
-// the refused touch goes through.
+// So is the slot chunk a page past the object's inline slots needs: canary `slot-chunk-refused-canary` refuses the touch
+// that needs one past the kernel-memory limit.
 //
 // Canary: `pager::fault_once` walking with `vmm::walk(.., true)` instead of
 // `vmm::walk_level(.., promised)` hands a table to the budget as refusable: the first
@@ -52,17 +51,8 @@ fn a_touch_at_the_limit_gets_its_tables() {
     let a = BRK as usize;
     let b = 2 * 1024 * 1024 + PAGE_SIZE;
     // The page in the next block is past the object's inline slots: it needs
-    // a chunk of slot words (`anon_obj.rs`), kernel memory the reservation did
-    // not count, which the limit refuses: the touch is refused before a table
-    // is built.
+    // a chunk of slot words (`anon_obj.rs`). Neither ledger has room for one.
     azos_sched::shim_set_table_kmem_kib(1);
-    let refused = azos_mm::vmm::handle_user_fault(azos_sched::shim_space(pt), b, azos_mm::vmm::Access::Write);
-    assert_eq!(refused, azos_mm::vmm::UserFault::QuotaRefused, "a slot chunk was charged past the limit");
-    assert_eq!(azos_mm::shim_pages_in_use(), frames, "nothing taken for the refused touch");
-    assert_eq!(azos_sched::shim_user_pages(), REGION_PAGES as u32, "the failed chunk charged no frame");
-    assert_eq!(azos_sched::shim_table_kmem_bytes(), 0);
-    // Give only the kernel-memory ledger room. The reservation still fills the frame budget.
-    azos_sched::shim_set_table_kmem_kib((PAGE_SIZE / 1024) as u32);
     let second = azos_mm::vmm::handle_demand_fault(azos_sched::shim_space(pt), b);
     let first = azos_mm::vmm::handle_demand_fault(azos_sched::shim_space(pt), a);
     assert!(second.is_ok(), "the touch in the next block was refused: {second:?}");
@@ -70,8 +60,10 @@ fn a_touch_at_the_limit_gets_its_tables() {
 
     let built = azos_mm::shim_pages_in_use() - frames - 2;
     assert_eq!(built, 3 + 1, "three tables and a slot chunk for two touches");
-    assert_eq!(azos_sched::shim_user_pages() as usize, REGION_PAGES + built, "each table and the chunk are charged, the tables past the limit");
+    assert_eq!(azos_sched::shim_user_pages() as usize, REGION_PAGES + built, "each table and the chunk are charged past the limit");
     assert_eq!(azos_sched::shim_table_kmem_bytes(), (built * PAGE_SIZE) as u64);
+    let more = sys_mmap(0, PAGE_SIZE as u64, RW, 0, ANON, 0);
+    assert_eq!(more, azos_abi::error::Status::Quota.to_syscall_ret(), "the overshoot refuses the next request");
     assert_eq!(sys_munmap(BRK, (REGION_PAGES * PAGE_SIZE) as u64), 0);
     assert_eq!(azos_sched::shim_user_pages(), 3, "only the page tables remain");
     assert_eq!(azos_sched::shim_table_kmem_bytes(), 3 * PAGE_SIZE as u64);
@@ -80,7 +72,7 @@ fn a_touch_at_the_limit_gets_its_tables() {
 }
 
 #[test]
-fn refused_slot_leaves_ledgers() {
+fn far_slot_paid_and_freed() {
     let _g = serial();
     let pt = space();
     let pages = (azos_mm::anon_obj::NEAR + 1) * azos_mm::anon_obj::PER_CHUNK;
@@ -88,17 +80,9 @@ fn refused_slot_leaves_ledgers() {
     azos_sched::shim_charge_tables(true);
     assert_eq!(sys_mmap(0, (pages * PAGE_SIZE) as u64, RW, 0, ANON, 0), BRK as i64);
     let far = BRK as usize + (pages - 1) * PAGE_SIZE;
-    let frames = azos_mm::shim_pages_in_use();
-    let space = azos_sched::shim_space(pt);
-    // One spare fits. The second must unwind the first, including its frame charge.
+    // A page this far needs a directory page and a chunk, and the limit has room for one.
     azos_sched::shim_set_table_kmem_kib((PAGE_SIZE / 1024) as u32);
-    assert_eq!(azos_mm::vmm::handle_user_fault(space, far, azos_mm::vmm::Access::Write), azos_mm::vmm::UserFault::QuotaRefused);
-    assert_eq!(azos_sched::shim_table_kmem_bytes(), 0);
-    assert_eq!(azos_sched::shim_user_pages(), pages as u32);
-    assert_eq!(azos_mm::shim_pages_in_use(), frames);
-
-    azos_sched::shim_set_table_kmem_kib((2 * PAGE_SIZE / 1024) as u32);
-    assert!(azos_mm::vmm::handle_demand_fault(space, far).is_ok());
+    assert!(azos_mm::vmm::handle_demand_fault(azos_sched::shim_space(pt), far).is_ok());
     let charged = azos_sched::shim_table_kmem_bytes();
     assert_eq!(sys_munmap(BRK, (pages * PAGE_SIZE) as u64), 0);
     let remaining = charged - (2 * PAGE_SIZE) as u64;

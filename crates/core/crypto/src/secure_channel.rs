@@ -172,15 +172,19 @@ pub const fn link_provisioning_enforced() -> bool {
 // 512-byte sector, `LINK_KEY_RECORD_BYTES` (41) meaningful:
 //   offset  size  field
 //   0       4     magic "KLNK"
-//   4       1     version (1)
+//   4       1     version: 1 written by the host tool, 2 made by the machine itself, 0 none yet
 //   5       32    key
 //   37      4     integrity tag (first 4 bytes of SHA-256(bytes 0..37))
-// Written from the host only (`tools/sign/companion_pin_provision.py`); the kernel
-// never writes it. A raw key, a torn write or filesystem data in that sector
+// Written by the host (`tools/sign/companion_pin_provision.py`), or once by the kernel: the installer leaves
+// [`link_key_waiting`] on the disk, and the first boot from it makes the key. A raw key, a torn write or filesystem data in that sector
 // is not a key.
 
 pub const LINK_KEY_MAGIC: [u8; 4] = *b"KLNK";
 pub const LINK_KEY_VERSION: u8 = 1;
+/// The machine made the key itself: nobody holds a label with its first user's code.
+pub const LINK_KEY_MADE_HERE: u8 = 2;
+/// An installed disk whose first boot has yet to make the key. The key's bytes are zeros.
+const LINK_KEY_WAITING: u8 = 0;
 pub const LINK_KEY_RECORD_BYTES: usize = 4 + 1 + PSK_BYTES + 4;
 
 /// Why a reserved sector yields no link key.
@@ -188,12 +192,35 @@ pub const LINK_KEY_RECORD_BYTES: usize = 4 + 1 + PSK_BYTES + 4;
 pub enum LinkKeyFault {
     /// Every byte of the record's span is zero: nothing was provisioned.
     Absent,
+    /// The installer's mark: the machine makes its key now.
+    Waiting,
     /// Anything else that is not a valid record: a short buffer, a wrong
     /// magic or version, a tag that does not match, or an all-zero key.
     Malformed,
 }
 
-/// Decode the link-key record at the start of `data` (a reserved sector).
+fn link_key_record(version: u8, key: &[u8; PSK_BYTES]) -> [u8; LINK_KEY_RECORD_BYTES] {
+    let mut rec = [0u8; LINK_KEY_RECORD_BYTES];
+    rec[..4].copy_from_slice(&LINK_KEY_MAGIC);
+    rec[4] = version;
+    rec[5..5 + PSK_BYTES].copy_from_slice(key);
+    let mut h = Sha256::new();
+    h.update(&rec[..LINK_KEY_RECORD_BYTES - 4]);
+    rec[LINK_KEY_RECORD_BYTES - 4..].copy_from_slice(&h.finalize()[..4]);
+    rec
+}
+
+/// What the installer writes where the key goes.
+pub fn link_key_waiting() -> [u8; LINK_KEY_RECORD_BYTES] {
+    link_key_record(LINK_KEY_WAITING, &[0; PSK_BYTES])
+}
+
+/// The record of a key this machine made for itself.
+pub fn link_key_made_here(key: &[u8; PSK_BYTES]) -> [u8; LINK_KEY_RECORD_BYTES] {
+    link_key_record(LINK_KEY_MADE_HERE, key)
+}
+
+/// Decode the link-key record at the start of `data` (a reserved sector). [`is_link_key_made_here`] says who made it.
 pub fn link_key_record_decode(data: &[u8]) -> Result<[u8; PSK_BYTES], LinkKeyFault> {
     if data.len() < LINK_KEY_RECORD_BYTES {
         return Err(LinkKeyFault::Malformed);
@@ -202,7 +229,10 @@ pub fn link_key_record_decode(data: &[u8]) -> Result<[u8; PSK_BYTES], LinkKeyFau
     if rec.iter().all(|&b| b == 0) {
         return Err(LinkKeyFault::Absent);
     }
-    if rec[0..4] != LINK_KEY_MAGIC || rec[4] != LINK_KEY_VERSION {
+    if rec == link_key_waiting() {
+        return Err(LinkKeyFault::Waiting);
+    }
+    if rec[0..4] != LINK_KEY_MAGIC || !matches!(rec[4], LINK_KEY_VERSION | LINK_KEY_MADE_HERE) {
         return Err(LinkKeyFault::Malformed);
     }
     let body = &rec[..LINK_KEY_RECORD_BYTES - 4];
@@ -218,6 +248,11 @@ pub fn link_key_record_decode(data: &[u8]) -> Result<[u8; PSK_BYTES], LinkKeyFau
         return Err(LinkKeyFault::Malformed);
     }
     Ok(key)
+}
+
+/// Is the valid record at the start of `data` of a key the machine made itself?
+pub fn is_link_key_made_here(data: &[u8]) -> bool {
+    link_key_record_decode(data).map(|mut k| secure_zero(&mut k)).is_ok() && data[4] == LINK_KEY_MADE_HERE
 }
 
 // ── Framing ────────────────────────────────────────────────────────────

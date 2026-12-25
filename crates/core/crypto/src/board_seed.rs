@@ -18,10 +18,12 @@ pub enum Use {
     Dice,
     Keystore,
     Azvol,
+    /// The station address of an interface that brings none ([`crate::nic_mac`]).
+    NicMac,
 }
 
 impl Use {
-    pub const ALL: [Use; 4] = [Use::RobotStatic, Use::Dice, Use::Keystore, Use::Azvol];
+    pub const ALL: [Use; 5] = [Use::RobotStatic, Use::Dice, Use::Keystore, Use::Azvol, Use::NicMac];
 
     pub const fn label(self) -> &'static [u8] {
         match self {
@@ -29,6 +31,7 @@ impl Use {
             Use::Dice => b"dice",
             Use::Keystore => b"keystore",
             Use::Azvol => b"azvol",
+            Use::NicMac => b"nic-mac",
         }
     }
 }

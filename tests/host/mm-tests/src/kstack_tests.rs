@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel-stack slot lists under two flushers: a slot is invalidated once and reaches `free` once.
 
-use crate::kstack_lists::Lists;
+use crate::kstack_lists::{area_step, slot_in, Lists};
 
 const S: usize = 9;
 
@@ -65,4 +65,31 @@ fn all_usable_slots_pending() {
     let slots: Vec<u32> = (1..S as u32).collect();
     let l = parked(&slots);
     assert_eq!(l.npending, S - 1);
+}
+
+/// Canary: `% (steps - 1)` never takes the last place, and `% (steps + 1)` runs past the window.
+#[test]
+fn area_takes_every_step_inside_the_window() {
+    const STEPS: usize = 7;
+    let mut seen = [0usize; STEPS];
+    for w in (0..700).chain(u64::MAX - 699..=u64::MAX) {
+        seen[area_step(w, STEPS)] += 1;
+    }
+    assert!(seen.iter().all(|&n| n > 150), "{seen:?}");
+    assert_eq!(area_step(u64::MAX, 1), 0, "nowhere to move");
+}
+
+#[test]
+fn stack_bytes_name_their_slot_and_guards_name_none() {
+    const SLOTS: usize = 4;
+    const STRIDE: usize = 0x8000;
+    const SIZE: usize = 0x4000;
+    for s in 0..SLOTS {
+        assert_eq!(slot_in(s * STRIDE, SLOTS, STRIDE, SIZE), Some(s));
+        assert_eq!(slot_in(s * STRIDE + SIZE - 1, SLOTS, STRIDE, SIZE), Some(s));
+        assert_eq!(slot_in(s * STRIDE + SIZE, SLOTS, STRIDE, SIZE), None, "the guard above");
+        assert_eq!(slot_in(s * STRIDE + STRIDE - 1, SLOTS, STRIDE, SIZE), None);
+    }
+    assert_eq!(slot_in(SLOTS * STRIDE, SLOTS, STRIDE, SIZE), None, "past the slots");
+    assert_eq!(slot_in(0usize.wrapping_sub(1), SLOTS, STRIDE, SIZE), None, "below them");
 }

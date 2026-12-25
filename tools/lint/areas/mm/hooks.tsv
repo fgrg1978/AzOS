@@ -35,6 +35,8 @@ crates/core/mm/src/path_reserve.rs	DISCHARGE_HOOK	-	trait-pending	MmHooks struct
 crates/core/mm/src/path_reserve.rs	STOP_HOOK	-	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/path_reserve.rs	set_hooks	crates/core/caps/src/senders.rs,crates/core/caps/src/serving.rs,crates/core/ipc/src/dma_bind.rs,crates/core/ipc/src/lend.rs,kernel/src/boot/caps/mod.rs	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/path_reserve.rs	TRY_CHARGE_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pmm.rs	END_PROGRAM_HOOK	-	trait-pending	MmHooks struct of azos_mm
+crates/core/mm/src/pmm.rs	set_end_program_hook	kernel/src/boot/caps/mod.rs	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/ptpool.rs	POOL_WRITER	-	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/ptpool.rs	set_writer_hook	crates/core/mm/src/vmm_boot.rs,kernel/src/entry/aarch64/ext/hyp_monitor.rs	trait-pending	MmHooks struct of azos_mm
 crates/core/mm/src/text_poke.rs	WORD_HOOK	-	trait-pending	MmHooks struct of azos_mm

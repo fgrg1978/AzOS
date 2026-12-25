@@ -29,11 +29,11 @@ def make(args, out):
 def configured_build(tmp):
     cfg = os.path.join(tmp, "system.config")
     cases = (
-        ("riscv64", "disk-system", "qemu-dev.config", 4096, "logd.elf"),
-        ("aarch64", "disk-aarch64-16k-system", "aarch64-16k.config", 16384, "aarch64-16k/logd.elf"),
-        ("x86_64", "disk-x86_64-system", "x86_64.config", 4096, "x86_64/logd.elf"),
+        ("riscv64", "disk-system", "qemu-dev.config", "logd.elf"),
+        ("aarch64", "disk-aarch64-16k-system", "aarch64-16k.config", "aarch64-16k/logd.elf"),
+        ("x86_64", "disk-x86_64-system", "x86_64.config", "x86_64/logd.elf"),
     )
-    for isa, volume, expanded, page, image in cases:
+    for isa, volume, expanded, image in cases:
         out = os.path.join(tmp, isa)
         with open(cfg, "w") as f:
             f.write(f"CONFIG_ARCH_{isa.upper()}=y\nCONFIG_USERSPACE_LOGD=y\n")
@@ -46,8 +46,8 @@ def configured_build(tmp):
         disk = f"{out}/build/{volume}.img"
         kernels = re.findall(r"--no-print-directory kernel-(\w+) (\S+)", plan)
         check(kernels == [(isa, disk)], f"{isa}: configured kernel and system volume (ARCH={other})")
-        sdk = re.findall(r"sdk_build\.py --isa (\S+) --kconfig (\S+) --page-size (\d+)", plan)
-        check(sdk == [(isa, f"{out}/build/{expanded}", str(page))]
+        sdk = re.findall(r"sdk_build\.py --isa (\S+) --kconfig (\S+) --out ", plan)
+        check(sdk == [(isa, f"{out}/build/{expanded}")]
               and 0 <= plan.find("sdk_build.py") < plan.find("--no-print-directory kernel-"),
               f"{isa}: configured native Rust std")
         copied = re.findall(r"^mcopy -i \S+ (\S+) ::LOGD\.ELF", plan, re.M)

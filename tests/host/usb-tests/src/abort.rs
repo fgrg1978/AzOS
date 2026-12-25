@@ -79,7 +79,13 @@ fn a_core_control_that_times_out_is_taken_off_endpoint_0() {
     let slot = rig.hw.slot_of(&h).unwrap() as u8;
     h.borrow_mut().nak_requests.push(PORT_STATUS);
     rig.hw.hub_attach(&h, 1, keyboard());
-    rig.run(1_500);
+    // Up to the end of the first request: the hub is asked again after it.
+    for _ in 0..1_500 {
+        if rig.hw.commands().contains(&SET_TR_DEQUEUE) {
+            break;
+        }
+        rig.run(1);
+    }
     assert!(rig.hw.commands().contains(&STOP_ENDPOINT), "nothing stopped the request");
     assert!(rig.hw.commands().contains(&SET_TR_DEQUEUE));
     let before = rig.hw.xfer_events().iter().filter(|e| (e.0, e.1, e.2) == (slot, 1, 1)).count();
@@ -161,6 +167,7 @@ fn a_dead_controller_keeps_the_memory_it_was_given() {
     rig.hw.stick_hcrst();
     rig.hw.lose_commands(1);
     assert_eq!(rig.usb.open_pipe(claim, 0x81), Err(OpenError::Fault));
+    rig.run(1_100);
     assert!(rig.usb.controller().is_dead());
     rig.usb.controller().mem().free_region(buf);
     assert!(rig.hw.mapped(buf.bus()), "a controller nobody saw stop can still write this");

@@ -129,7 +129,7 @@ check|build|linux|vsbench)
     # 1), so a server that accepted any clean decode would still pass.
     python3 "$here/xz_fixture.py" 1 > "$out/xzother.bin"
     run xz /out/xzother.bin /out/XZOTHER.XZ
-    (cd "$out" && shasum -a 256 riscv64/*.ko aarch64/*.ko x86_64/*.ko riscv64/fs/*.ko aarch64/fs/*.ko x86_64/fs/*.ko XZTEST.XZ XZOTHER.XZ > SHA256SUMS)
+    (cd "$out" && shasum -a 256 riscv64/*.ko aarch64/*.ko x86_64/*.ko riscv64/fs/*.ko aarch64/fs/*.ko x86_64/fs/*.ko riscv64/SOURCES aarch64/SOURCES x86_64/SOURCES XZTEST.XZ XZOTHER.XZ > SHA256SUMS)
     cat "$out/SHA256SUMS"
     ;;
 *)

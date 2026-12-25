@@ -91,6 +91,7 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
+use azos_abi::cap::HandleWord;
 use azos_abi::fs::{DirItems, NodeKind};
 use azos_abi::foreign::{ForeignFrame, REG_NUMBER, REG_RESULT, REG_SP};
 use azos_abi::syscall_nr::PATH_MAX_BYTES;
@@ -165,9 +166,9 @@ pub enum ExecFd {
     Closed,
     Console,
     /// A `Cap<File>` handle (moved).
-    File(u32),
+    File(HandleWord),
     /// A pipe end (shared).
-    Pipe(u32),
+    Pipe(HandleWord),
 }
 
 /// What `execve` asks `SYS_SPAWN_EX` for.
@@ -283,27 +284,27 @@ pub trait Native: NativeIds {
     /// the task's root `Cap<Dir>` (`NODE_OPENAT`). Returns a `Cap<File>` handle.
     fn file_open(&self, path: &[u8], flags: azos_abi::fs::OpenFlags) -> i64;
     /// Read through a `Cap<File>` handle.
-    fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64;
+    fn handle_read(&self, h: HandleWord, buf: &mut [u8]) -> i64;
     /// Write through a `Cap<File>` handle.
-    fn handle_write(&self, h: u32, buf: &[u8]) -> i64;
+    fn handle_write(&self, h: HandleWord, buf: &[u8]) -> i64;
     /// Close a handle of either kind (`SYS_CAP_CLOSE`).
-    fn handle_close(&self, h: u32) -> i64;
+    fn handle_close(&self, h: HandleWord) -> i64;
     /// Make a pipe. Returns read and write end handles. An end may be a token
     /// of the image's own byte pipes; see [`Native::handle_is_pipe`].
-    fn pipe(&self, ends: &mut [u32; 2]) -> i64;
+    fn pipe(&self, ends: &mut [HandleWord; 2]) -> i64;
     /// Read from pipe end `h`. Blocks for a byte, unless `nonblock` (the
     /// descriptor's `O_NONBLOCK`), in which case an empty pipe is `-EAGAIN`
     /// at once. The pipe itself keeps no mode.
-    fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64;
+    fn pipe_read(&self, h: HandleWord, buf: &mut [u8], nonblock: bool) -> i64;
     /// Write to pipe end `h`, blocking or not as [`Native::pipe_read`] does.
     /// `-EPIPE` when no reader is left.
-    fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64;
+    fn pipe_write(&self, h: HandleWord, buf: &[u8], nonblock: bool) -> i64;
     /// Whether `h` is a pipe end. A write to a pipe end with no reader left
     /// raises `SIGPIPE`.
-    fn handle_is_pipe(&self, h: u32) -> bool;
+    fn handle_is_pipe(&self, h: HandleWord) -> bool;
     /// What a call on pipe end `h` would find now, for `poll`. `None` when
     /// `h` names no open end.
-    fn pipe_ready(&self, h: u32) -> Option<PipeReady>;
+    fn pipe_ready(&self, h: HandleWord) -> Option<PipeReady>;
     /// `NODE_STATAT` of absolute, NUL-terminated `path` under the image's
     /// root. The native record, or the native refusal.
     fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64>;
@@ -336,7 +337,7 @@ pub trait Native: NativeIds {
     /// `SYS_EXIT`.
     fn exit(&self, code: i32) -> !;
     /// `NODE_SEEK` on a `Cap<File>` handle: the new offset.
-    fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64;
+    fn handle_seek(&self, h: HandleWord, offset: i64, whence: u32) -> i64;
     /// `DOMAIN_MPROTECT`.
     fn mprotect(&self, addr: u64, len: u64, prot: azos_abi::mem::Prot) -> i64;
     /// `SYS_FUTEX_WAIT` on the word at `addr`. `timeout_ns` is relative;
@@ -454,7 +455,7 @@ enum Kind {
 struct FdEnt {
     kind: Kind,
     /// Native handle. Meaningful for `File` and `Pipe`.
-    handle: u32,
+    handle: HandleWord,
     /// Directory slot. Meaningful for `Dir`.
     dir: u8,
     cloexec: bool,
@@ -1056,7 +1057,7 @@ impl<N: Native> Runtime<N> {
             self.locked(|s| s.threads.remove(pid, tid));
             return neg(le::EAGAIN);
         }
-        self.locked(|s| s.threads.set_handle(pid, tid, r as u32));
+        self.locked(|s| s.threads.set_handle(pid, tid, r as HandleWord));
         i64::from(tid)
     }
 
@@ -1467,11 +1468,11 @@ impl<N: Native> Runtime<N> {
         if h < 0 {
             return lx::errno_from_native(h, le::ENOENT);
         }
-        let ent = FdEnt { kind: Kind::File, handle: h as u32, dir: 0, cloexec, nonblock: req.nonblock, accmode };
+        let ent = FdEnt { kind: Kind::File, handle: h as HandleWord, dir: 0, cloexec, nonblock: req.nonblock, accmode };
         match self.fd_alloc(0, ent, Some(path)) {
             Ok(fd) => fd as i64,
             Err(e) => {
-                let _ = self.native.handle_close(h as u32);
+                let _ = self.native.handle_close(h as HandleWord);
                 e
             }
         }
@@ -1645,7 +1646,7 @@ impl<N: Native> Runtime<N> {
         }
         let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
         let nonblock = flags & lx::oflag::O_NONBLOCK != 0;
-        let mut ends = [0u32; 2];
+        let mut ends = [0; 2];
         let r = self.native.pipe(&mut ends);
         if r < 0 {
             // `pipe` has no EDQUOT: a spent budget is no memory for it.

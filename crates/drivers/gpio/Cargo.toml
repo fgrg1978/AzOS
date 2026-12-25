@@ -15,6 +15,12 @@ soft-expander = []
 # Host canary (tests/host/drivers-tests, gpio_count_tests): a counted pin's
 # take answers edges instead of pulses. Never in a real build.
 gpio-count-canary = []
+# Kconfig GPIO_PL061 (the controllers the hardware bus binds) and GPIO_POWER_KEY (the key on one): src/pl061.rs.
+pl061 = []
+# Host canary of src/pl061.rs: a line is driven through the all-lines data word.
+pl061-mask-canary = []
+# Host canary of src/gpio_jh7110_out.rs: a store of a shared word is not looked at again.
+jh7110-panic-rmw-canary = []
 
 [dependencies]
 azos_drvkit = { workspace = true, features = ["window"] }
@@ -25,6 +31,8 @@ azos_drv_api       = { workspace = true }
 azos_drv_base      = { workspace = true }
 azos_records = { workspace = true }
 azos_time = { workspace = true }
+# The log of each counted line's edges (src/edges.rs).
+azos_rings = { workspace = true }
 # The board controller's pin space (`azos_devif::gpio::BOARD_PINS`).
 azos_devif         = { workspace = true }
 # Kconfig GPIO_CONTROLLERS: the controllers `chips` keeps.

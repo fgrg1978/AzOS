@@ -147,7 +147,7 @@ global_asm!(
     // paid for that with twelve `cfg` sites that compiled the K-C24
     // double-dispatch protection out of every rvv build, the K1's included.
     context_saving_off = const core::mem::offset_of!(azos_sched::task::Task, context_saving),
-    // rvv_ctx_switch's VEC_STATES[] slot and its owner tag; TaskContext.tp
+    // rvv_ctx_switch's area slot and its owner tag; TaskContext.tp
     // is the hart id, not the task. The tid word is private to azos_sched,
     // which asserts it sits right after the TaskContext.
     task_tid_off = const core::mem::size_of::<azos_sched::task::TaskContext>(),

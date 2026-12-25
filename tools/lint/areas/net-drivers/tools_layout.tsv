@@ -2,3 +2,4 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 lint	net_batch_bound_check.py	placed	-
+gate	ptp_l2_peer.py	placed	-

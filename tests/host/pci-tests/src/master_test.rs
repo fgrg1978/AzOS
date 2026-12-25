@@ -119,6 +119,19 @@ fn a_unit_closes_every_posture() {
     }
 }
 
+/// DMA_MASTER_NEEDS_IOMMU: with no unit driven nothing is probed, and the build's fail-closed answer then cuts every
+/// endpoint before the drivers and, nothing being bound, after them too; behind a unit the rule stays out of the way.
+/// **Mutation.** Dropping `!unit_up` refuses every driver behind a unit; dropping `needs_unit` refuses them on every board.
+#[test]
+fn a_required_unit_that_is_absent_refuses_the_drivers() {
+    let table = [((true, false), true), ((true, true), false), ((false, false), false), ((false, true), false)];
+    for ((needs, up), want) in table {
+        assert_eq!(needs_absent_unit(needs, up), want, "needs={needs} up={up}");
+    }
+    let unbound = Standing::new((false, false), false, false);
+    assert!([MasterGate::Before, MasterGate::After].iter().all(|&g| master_off(needs_absent_unit(true, false), g, unbound)));
+}
+
 /// What the gates left mastering with nothing to confine it is told, once each: not a bridge, a function the unit holds, one
 /// that does not master, nor one `standing` skips.
 #[test]
@@ -161,6 +174,129 @@ fn bypass_gates_as_no_unit() {
         assert_eq!(master_off(true, MasterGate::After, st), off, "bound={bound}");
     }
     assert_eq!(Standing::new((true, true), true, false), Standing { unit: true, confined: true, bound: true });
+}
+
+/// Only registers the function decodes, at an address somebody gave it, can be in the firmware's hands.
+#[test]
+fn live_bar_needs_decode() {
+    let probe = |address: u64, command: u16| {
+        let mut bus = FakeBus::new();
+        let mut f = FakeFunction::new();
+        f.set_header(0x8086, 0xa0ed);
+        f.configure_mem_bar(0, true, false, address, 0x1_0000);
+        f.configure_io_bar(2, 0x3000, 0x20, false);
+        f.write_u16(OFF_COMMAND, command);
+        bus.put(3, f);
+        let info = probe_function(&mut bus, Bdf::new(0, 3, 0)).unwrap();
+        (live_bar(&bus, &info, 0).map(|b| (b.address, b.size)), live_bar(&bus, &info, 2))
+    };
+    assert_eq!(probe(0x60_1000_0000, CMD_MEM_SPACE | CMD_IO_SPACE), (Some((0x60_1000_0000, 0x1_0000)), None));
+    assert_eq!(probe(0x60_1000_0000, CMD_IO_SPACE).0, None, "not decoded");
+    assert_eq!(probe(0, CMD_MEM_SPACE).0, None, "never placed");
+}
+
+/// One Express endpoint: its transactions end after `pending` reads of Device Status, or at a reset when `reset_ends` them.
+struct Endpoint {
+    command: u16,
+    header: u8,
+    express: bool,
+    flr: bool,
+    control: u16,
+    pending: std::cell::Cell<u32>,
+    reset_ends: bool,
+    bars: [u32; 6],
+    resets: u32,
+    /// Transactions still pending when it was reset.
+    cut: u32,
+    gone: bool,
+}
+
+const EXP: u16 = 0x40;
+
+impl Endpoint {
+    fn new(pending: u32) -> Endpoint {
+        Endpoint {
+            command: CMD_BUS_MASTER | CMD_MEM_SPACE, header: 0, express: true, flr: true, control: 0x2810,
+            pending: pending.into(), reset_ends: true, bars: [0x4000_000c, 1, 0x5000_0000, 0, 0, 0], resets: 0, cut: 0, gone: false,
+        }
+    }
+    fn stop(&mut self, may_reset: bool) -> Stop {
+        let wait = |us: u32, done: &mut dyn FnMut() -> bool| (0..us / 1000).any(|_| done());
+        stop_function(self, Bdf::new(0, 1, 0), 10_000, may_reset, &wait)
+    }
+}
+
+impl ConfigSpace for Endpoint {
+    fn read32(&self, _: Bdf, offset: u16) -> u32 {
+        match offset {
+            _ if self.gone => u32::MAX,
+            0 => 0x1000_1af4,
+            OFF_COMMAND => (STATUS_CAP_LIST as u32) << 16 | self.command as u32,
+            0x0c => (self.header as u32) << 16,
+            o if (OFF_BAR0..OFF_BAR0 + 24).contains(&o) => self.bars[(o - OFF_BAR0) as usize / 4],
+            OFF_CAP_PTR => EXP as u32,
+            EXP => if self.express { CAP_ID_PCI_EXPRESS as u32 } else { CAP_ID_MSI as u32 },
+            0x44 => (self.flr as u32) << 28,
+            0x48 => {
+                let left = self.pending.get();
+                self.pending.set(left.saturating_sub((left != u32::MAX) as u32));
+                ((left != 0) as u32) << 21 | self.control as u32
+            }
+            _ => 0,
+        }
+    }
+    fn write32(&mut self, _: Bdf, offset: u16, val: u32) {
+        match offset {
+            OFF_COMMAND => self.command = val as u16,
+            0x48 if val & 1 << 15 != 0 => {
+                (self.command, self.control, self.bars) = (0, 0, [0; 6]);
+                self.resets += 1;
+                self.cut = self.pending.get();
+                if self.reset_ends {
+                    self.pending.set(0);
+                }
+            }
+            0x48 => self.control = val as u16,
+            o if (OFF_BAR0..OFF_BAR0 + 24).contains(&o) => self.bars[(o - OFF_BAR0) as usize / 4] = val,
+            _ => {}
+        }
+    }
+}
+
+/// A function is reset once none of its transactions is on its way, and comes back at its addresses with its bus mastering off.
+/// Canary: `stop-no-pending-wait-canary`.
+#[test]
+fn pending_transactions_are_waited_for() {
+    let mut f = Endpoint::new(5);
+    let bars = f.bars;
+    assert_eq!(f.stop(true), Stop::Confirmed);
+    assert_eq!((f.resets, f.cut), (1, 0), "reset, with nothing on its way");
+    assert_eq!((f.bars, f.command, f.control), (bars, CMD_MEM_SPACE, 0x2810));
+}
+
+/// One that never ends them is reset all the same.
+#[test]
+fn stuck_function_is_reset() {
+    let mut f = Endpoint::new(u32::MAX);
+    assert_eq!((f.stop(true), f.resets), (Stop::Confirmed, 1));
+}
+
+/// Nothing is taken as ended without a reset that worked: one the caller cannot wait for, one not offered (idle or not: it keeps
+/// the queues it had), one that changed nothing; nor a function with no Express capability to ask, a bridge, or one that left
+/// the bus. **Mutation.** Any early `Confirmed`.
+#[test]
+fn unproven_stop_is_not_confirmed() {
+    let mut idle = Endpoint::new(0);
+    assert_eq!((idle.stop(false), idle.command), (Stop::NotConfirmed, CMD_MEM_SPACE), "off, but it keeps its queues");
+    assert_eq!(Endpoint { flr: false, ..Endpoint::new(0) }.stop(true), Stop::NotConfirmed);
+    let mut deaf = Endpoint { reset_ends: false, ..Endpoint::new(u32::MAX) };
+    assert_eq!((deaf.stop(true), deaf.resets), (Stop::NotConfirmed, 1), "a reset it ignored");
+    let mut plain = Endpoint { express: false, ..Endpoint::new(0) };
+    assert_eq!((plain.stop(true), plain.command), (Stop::NotConfirmed, CMD_MEM_SPACE), "off, though not shown");
+    let mut bridge = Endpoint { header: HEADER_TYPE_BRIDGE, ..Endpoint::new(0) };
+    assert_eq!(bridge.stop(true), Stop::NotConfirmed);
+    assert_eq!(bridge.command & CMD_BUS_MASTER, CMD_BUS_MASTER, "what sits behind it needs the bit");
+    assert_eq!(Endpoint { gone: true, ..Endpoint::new(0) }.stop(true), Stop::NotConfirmed);
 }
 
 /// A space whose two contexts share one Command register: every update goes through `update_command`, which it can lock.

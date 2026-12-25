@@ -8,7 +8,7 @@ use azos_arch_api::isa::ExtPolicy;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IrNote {
     Silent,
-    /// A VT-d offer the driver may still take: judged after PCI bring-up.
+    /// An offer its driver may still take: judged after PCI bring-up.
     Deferred,
     /// An offer nothing enables, by table name.
     OfferNotTaken(&'static str),
@@ -24,19 +24,19 @@ pub struct IrVerdict {
 }
 
 /// `offer`: the table that offers remapping (`AcpiInfo::intr_remap_offer`). `iommu`: the name of the DMA-remapping unit kind the
-/// tables list (`AcpiInfo::iommu`). `vtd_driver`: the VT-d driver is built and may still take a DMAR offer.
+/// tables list (`AcpiInfo::iommu`). `driver`: is the driver built that may still take the offer of the table so named.
 pub fn ir_verdict(
     offer: Option<&'static str>,
     iommu: Option<&'static str>,
     policy: ExtPolicy,
     iommu_required: bool,
-    vtd_driver: bool,
+    driver: &dyn Fn(&str) -> bool,
 ) -> IrVerdict {
     let strict = policy == ExtPolicy::Require;
     let (refuse, note) = match (offer, iommu) {
         (None, None) if iommu_required => (true, IrNote::NoIommu),
         (None, None) if policy.allowed() => (false, IrNote::NoIommu),
-        (Some("DMAR"), _) if vtd_driver && policy.allowed() => (false, IrNote::Deferred),
+        (Some(table), _) if driver(table) && policy.allowed() => (false, IrNote::Deferred),
         (Some(table), _) => (strict, IrNote::OfferNotTaken(table)),
         (None, Some(name)) if policy.allowed() => (strict, IrNote::NoRemapping(name)),
         (None, _) => (false, IrNote::Silent),

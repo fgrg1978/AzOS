@@ -17,11 +17,23 @@ pub struct Transfer {
     /// Caller tag, copied into the completion.
     pub tag: u32,
     pub dir: Dir,
-    /// Setup packet of a control pipe; ignored otherwise (the setup's direction is used).
+    /// Setup packet of a control pipe (its direction is used). On a pipe with streams: the stream's number ([`Transfer::on_stream`]). Ignored otherwise.
     pub setup: [u8; 8],
     /// Bus address of the buffer, `len` bytes.
     pub buf: u64,
     pub len: u32,
+}
+
+impl Transfer {
+    /// The same transfer on stream `stream` (from 1) of its pipe.
+    pub fn on_stream(mut self, stream: u16) -> Transfer {
+        self.setup = [0; 8];
+        self.setup[..2].copy_from_slice(&stream.to_le_bytes());
+        self
+    }
+    pub fn stream(&self) -> u16 {
+        u16::from_le_bytes([self.setup[0], self.setup[1]])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

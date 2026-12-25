@@ -19,14 +19,26 @@ writable-master-canary = []
 irq-selector-shared-canary = []
 # Host canary (tests/host/topology-tests): an I/O port grant over a bus master's BAR skips the master policy.
 ioport-master-canary = []
+# Host canary (tests/host/topology-tests): ports a firmware table names are granted without the check every other range gets.
+ioport-firmware-unchecked-canary = []
+# A port grant does not ask again, under the lock of its table, about a bus master that came since its first look.
+grant-behind-arrival-canary = []
 # Host canary (tests/host/topology-tests): the refusal at the open of ports writes no record.
 ioport-open-silent-canary = []
 # Host canary (tests/host/topology-tests): a refused line grant writes no decision record.
 line-grant-silent-canary = []
 # Host canary (tests/host/ipc-tests): a given-back MSI vector returns to the pool.
 msi-reissue-canary = []
+# Gate canary: the message of a PCI function is asked for with no requester id.
+msi-no-requester-canary = []
+# Gate canary: a driver binds every vector of its function, whatever its row grants.
+msi-no-ceiling-canary = []
 msi-dispatch-takes-sharer-canary = []
 intx-eject-by-owner-canary = []
+intx-gone-untold-canary = []
+intx-gone-slot-joins-canary = []
+intx-gone-slot-early-canary = []
+intx-open-without-seed-canary = []
 intx-eject-one-per-tick-canary = []
 intx-serve-by-function-canary = []
 intx-failed-bind-frees-place-canary = []
@@ -59,7 +71,8 @@ scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 mint-share-ignored-canary = []
-stale-mask-canary = []
+folder-stays-at-name-canary = []
+folder-change-unwaited-canary = []
 subtree-root-warrant-canary = []
 # Pulled-in source declares it (cap_store.rs `cell_source`); the cfg is kernel-only.
 cap-table-cross-type-canary = []
@@ -77,6 +90,7 @@ ktest = ["azos_irq/ktest"]
 # capability derived from a revoked one is not refused before the sweep frees
 # it. Never in a real build.
 revoke-chain-canary = []
+nicq-eth-always-canary = []
 claim-from-live-canary = []
 claim-owner-first-canary = []
 # `inspect_region.rs`'s gate canary: every view region granted with the public
@@ -101,6 +115,7 @@ call-link-drop-canary = []
 calls-any-binder-canary = []
 io-ring-exit-keeps-charge-canary = []
 port-doorbell-canary = []
+port-object-silent-canary = []
 port-bound-post-fifo-canary = []
 port-ready-scan-canary = []
 port-timer-drift-canary = []
@@ -265,6 +280,7 @@ fork-reserve-live-canary = []
 # Pulled in by #[path] from crates/core/ipc/src/endpoint.rs.
 endpoint-find-then-create-canary = []
 endpoint-device-gen-after-grant-canary = []
+endpoint-block-gen-unchecked-canary = []
 create-rollback-epochless-canary = []
 # Gate canary (ipc-tests): a capability for a named endpoint is granted without checking, under the table lock, that the endpoint is still the one found.
 named-grant-unguarded-canary = []
@@ -274,6 +290,7 @@ serves-rollback-epochless-canary = []
 inspect-admin-check-apart-canary = []
 # Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
 seed-room-ignored-canary = []
+seed-class-mask-dropped-canary = []
 # Pulled in by #[path] from crates/core/caps/src/authority_policy.rs.
 console-authority-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
@@ -308,6 +325,7 @@ azos_bytepipe = { path = "../../../../../crates/core/bytepipe" }
 azos_limits = { path = "../../../../../crates/core/limits" }
 # `dma_bind.rs`: the binding bookkeeping and the domain trait.
 azos_dma = { path = "../../../../../crates/drivers/dma" }
+azos_drv_api = { path = "../../../../../crates/drivers/api" }
 azos_decision = { path = "../../../../../crates/core/decision" }
 # `ioport_cap.rs`: the ISA's port space.
 azos_arch_api = { path = "../../../../../arch/api" }
@@ -329,4 +347,4 @@ azos_mm = { path = "../mm", package = "syscall_test_mm" }
 azos_arch = { path = "../arch", package = "syscall_test_arch" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("packages-call-unbadged-canary", "profile-actuation"))'] }

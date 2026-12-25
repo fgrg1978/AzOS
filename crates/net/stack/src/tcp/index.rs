@@ -213,6 +213,13 @@ pub(crate) mod probe {
         (t.find_conn(&l, lp, &r, rp), lin)
     }
 
+    /// Slots outside `Closed` on a 4-tuple. With two, `find_conn` would answer for either.
+    pub(crate) fn holders(l: IpAddr, lp: u16, r: IpAddr, rp: u16) -> usize {
+        let t = TCP.lock();
+        t.conns.iter().filter(|c| c.state != TcpState::Closed
+            && c.local_ip == l && c.local_port == lp && c.remote_ip == r && c.remote_port == rp).count()
+    }
+
     /// (index, linear search) for a listener.
     pub(crate) fn listener(port: u16, v6: bool) -> (Option<usize>, Option<usize>) {
         let t = TCP.lock();

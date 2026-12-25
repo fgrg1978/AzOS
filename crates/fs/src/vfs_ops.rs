@@ -503,7 +503,7 @@ pub struct OpenFile {
 #[cfg(test)]
 pub fn vfs_opens_reach(n: u64) {
     let mut fs = FS.lock();
-    fs.next_ino = fs.next_ino.max(n as _);
+    fs.last_ino = fs.last_ino.max(n as _);
 }
 
 /// `None` for a descriptor that is not open.

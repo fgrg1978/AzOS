@@ -4,6 +4,8 @@
 
 use core::sync::atomic::Ordering;
 use azos_records::kprintln;
+use azos_sched::hung_chain::{held_up_by, Blame};
+use azos_sync::waitgraph::PI_MAX_DEPTH;
 use azos_time::TIMER_FREQ;
 
 use crate::watchdog::TICK_COUNT;
@@ -76,9 +78,11 @@ pub fn hung_pass(h: &azos_sched::hung::Hung, now: u64, task_ms: u64, cpu_ms: u64
     let reader = azos_console::uart::INPUT_READER.load(Ordering::Acquire);
     let input_wait = |slot, tid| reader != 0 && azos_console::uart::CONSOLE_RX.owner() == reader
         && azos_ipc::ep_queue::waiting_for_input(slot, tid, reader);
-    h.scan(now, task_ms.saturating_mul(per_ms), cpu_ms.saturating_mul(per_ms), input_wait, |f| {
-        hung_report(&f, action, per_ms);
-        found += 1;
+    let task_ticks = task_ms.saturating_mul(per_ms);
+    let link = |tid: u32| h.link(tid, now, input_wait);
+    h.scan(now, task_ticks, cpu_ms.saturating_mul(per_ms), input_wait, |f| {
+        found += u32::from(!f.again);
+        hung_report(&f, action, per_ms, |first| held_up_by(first, PI_MAX_DEPTH, task_ticks, link))
     });
     found
 }
@@ -114,15 +118,23 @@ fn said(outcome: crate::fault_stop::Outcome) -> &'static str {
     }
 }
 
-fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
+/// Whether the hang is settled. Only a restart needs somebody to blame: with one still open the wait is asked about again each pass, and a
+/// line is written once more when that names a task. The other actions are done at the first report.
+fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64, blame: impl Fn(u32) -> Blame) -> bool {
     use azos_sched::hung::Kind;
     let waited_ms = f.waited / per_ms;
     // Printed only: the owner a call names may be an idle shell, so it never drives the action.
     let owner = (f.kind == Kind::Call).then(|| azos_ipc::fastcall::call_owner_of(f.slot)).flatten();
-    let culprit = f.culprit.or_else(|| {
+    let first = f.culprit.or_else(|| {
         let server = azos_ipc::fastcall::call_server_of(f.slot).filter(|_| f.kind == Kind::Call)?;
         azos_sched::tid_for_idx(server)
     });
+    let blamed = first.map_or(Blame::Nobody, blame);
+    let settled = blamed != Blame::NotYet || action != HungAction::Restart;
+    if f.again && !settled {
+        return false;
+    }
+    let culprit = if let Blame::Task(tid) = blamed { Some(tid) } else { None };
     let (what, mark) = match f.kind {
         Kind::Call => ("task blocked on a call", 0),
         Kind::Owner => ("task blocked on an owner", 0),
@@ -160,6 +172,7 @@ fn hung_report(f: &azos_sched::hung::Finding, action: HungAction, per_ms: u64) {
             (acted as u64) << 32 | f.detail as u64,
         ],
     );
+    settled
 }
 
 /// Seconds after boot the mark waits for ([`set_boot_good_hook`]).

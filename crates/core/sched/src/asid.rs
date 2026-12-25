@@ -398,13 +398,15 @@ unsafe fn prepare_switch_slow(next: *mut Task, h: usize) {
         word = tagged;
         (*next).task_satp = word as u64;
     }
-    // Note the hart before the publish fence. A shooter that misses the record still sees the published root, or this walk sees the shooter's store.
+    // Note the hart before the publish fence. A shooter that misses the record still sees the published root, or this hart sees the shooter's store.
     let noted = tlb_gen::note_ran(ARCH.tlb_space_key(word), h);
     // percpu-hint: the switch path: interrupts are off
     // Publish before reading the hart generation. A shooter that misses the publish has already marked this hart stale. aarch64 broadcasts and publishes nothing.
     ARCH.publish_user_root(word);
     let prev = tlb_gen::enter(h, g);
     if prev == g {
+        // Perhaps the first entry here: a shooter that finished before it neither signalled nor marked this hart.
+        ARCH.order_root_walks_local(word);
         tlb_gen::set_switch_flush_word(h, KEEP);
     } else {
         enter_flush(h, prev);

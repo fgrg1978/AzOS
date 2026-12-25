@@ -7,6 +7,7 @@
 //! The class keeps its Kconfig limit, `N`.
 //! [`Instances::get`] returns a [`Lease`], and the op runs with no lock held.
 //! [`Instances::unregister`] stops new leases and waits until the ones out drop, so unbind can then power the controller down.
+//! A driver of several devices keeps the state of each in an [`Arena`] of its own, not in one static a class.
 
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -39,6 +40,47 @@ pub enum UnregisterError {
     NotRegistered,
     /// Ops were still inside controller `instance` when patience ran out. It stays registered.
     InFlight { instance: u32 },
+}
+
+/// The state a driver keeps for one device, in a place of an [`Arena`].
+pub trait DeviceState: Sync + 'static {
+    /// Forget the last device: what a place holds when the arena is made.
+    fn reset(&self);
+}
+
+/// Where one driver keeps the state of up to `N` devices, one place each.
+pub struct Arena<T, const N: usize> {
+    owners: SpinLock<[Option<DeviceId>; N]>,
+    places: [T; N],
+}
+
+impl<T: DeviceState, const N: usize> Arena<T, N> {
+    pub const fn new(places: [T; N]) -> Self {
+        Arena { owners: SpinLock::new([None; N]), places }
+    }
+
+    /// A reset place for `dev`. `Registered` if it has one, `Full` if none is free.
+    fn claim(&'static self, dev: DeviceId) -> Result<&'static T, RegisterError> {
+        let mut owners = self.owners.lock();
+        if owners.contains(&Some(dev)) {
+            return Err(RegisterError::Registered);
+        }
+        let i = owners.iter().position(Option::is_none).ok_or(RegisterError::Full)?;
+        owners[i] = Some(dev);
+        self.places[i].reset();
+        Ok(&self.places[i])
+    }
+
+    fn place(&'static self, dev: DeviceId) -> Option<&'static T> {
+        let i = self.owners.lock().iter().position(|o| *o == Some(dev))?;
+        self.places.get(i)
+    }
+
+    fn release(&self, dev: DeviceId) {
+        for owner in self.owners.lock().iter_mut().filter(|o| **o == Some(dev)) {
+            *owner = None;
+        }
+    }
 }
 
 struct Slot<C: ?Sized + 'static> {
@@ -143,13 +185,65 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
     /// Register `dev`'s controller at the number it had, or else the lowest no device has had.
     pub fn register(&self, dev: DeviceId, ctrl: &'static C) -> Result<u32, RegisterError> {
         let mut slots = self.slots.lock();
-        let i = match slots.iter().position(|s| s.owner == Owner::Device(dev)) {
-            Some(i) if slots[i].ctrl.is_some() => return Err(RegisterError::Registered),
-            Some(i) => i,
-            None => fresh(&slots[..]).ok_or(RegisterError::Full)?,
-        };
-        slots[i] = Slot { owner: Owner::Device(dev), ctrl: Some(ctrl), closing: false };
+        let (i, _) = keep(&mut *slots, dev)?;
+        slots[i].ctrl = Some(ctrl);
         Ok(i as u32)
+    }
+
+    /// [`register`](Self::register) with the controller's state in `arena`. `init` brings the device up in its place, with its
+    /// number kept and before an op can reach it. If it fails, the number and the place are as they were.
+    pub fn register_in<T: DeviceState, E: From<RegisterError>, const M: usize>(
+        &self,
+        dev: DeviceId,
+        arena: &'static Arena<T, M>,
+        class: fn(&'static T) -> &'static C,
+        init: impl FnOnce(&'static T) -> Result<(), E>,
+    ) -> Result<u32, E> {
+        let state = arena.claim(dev)?;
+        let up = self.publish(dev, class(state), || init(state));
+        if up.is_err() {
+            arena.release(dev);
+        }
+        up
+    }
+
+    fn publish<E: From<RegisterError>>(
+        &self,
+        dev: DeviceId,
+        ctrl: &'static C,
+        init: impl FnOnce() -> Result<(), E>,
+    ) -> Result<u32, E> {
+        let (i, new) = keep(&mut *self.slots.lock(), dev)?;
+        let up = init();
+        let mut slots = self.slots.lock();
+        match up {
+            Ok(()) => slots[i].ctrl = Some(ctrl),
+            Err(e) => {
+                if new {
+                    slots[i].owner = Owner::Nobody;
+                }
+                return Err(e);
+            }
+        }
+        Ok(i as u32)
+    }
+
+    /// [`unregister`](Self::unregister), then `down` on the state no op reaches any more, then its place is free.
+    pub fn unregister_in<T: DeviceState, const M: usize>(
+        &self,
+        dev: DeviceId,
+        arena: &'static Arena<T, M>,
+        patience: &mut dyn FnMut() -> bool,
+        down: impl FnOnce(&'static T),
+    ) -> Result<u32, UnregisterError> {
+        let state = arena.place(dev).ok_or(UnregisterError::NotRegistered)?;
+        if cfg!(feature = "arena-free-before-drain-canary") {
+            arena.release(dev);
+        }
+        let i = self.unregister(dev, patience)?;
+        down(state);
+        arena.release(dev);
+        Ok(i)
     }
 
     /// Withdraw `dev`'s controller once no op is inside it, and return that instance.
@@ -188,6 +282,19 @@ impl<C: ?Sized + Sync + 'static, const N: usize> Instances<C, N> {
 
     pub fn count(&self) -> usize {
         self.slots.lock().iter().filter(|s| s.ctrl.is_some()).count()
+    }
+}
+
+/// Keep the number `dev` had, or else the lowest no device has had, with no controller on it yet. `true`: it is new to `dev`.
+fn keep<C: ?Sized + 'static>(slots: &mut [Slot<C>], dev: DeviceId) -> Result<(usize, bool), RegisterError> {
+    match slots.iter().position(|s| s.owner == Owner::Device(dev)) {
+        Some(i) if slots[i].ctrl.is_some() => Err(RegisterError::Registered),
+        Some(i) => Ok((i, false)),
+        None => {
+            let i = fresh(slots).ok_or(RegisterError::Full)?;
+            slots[i] = Slot { owner: Owner::Device(dev), ctrl: None, closing: false };
+            Ok((i, true))
+        }
     }
 }
 

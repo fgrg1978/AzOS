@@ -127,7 +127,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
 }
 
 /// x86_64: rbx, rbp, r12-r15 (r15 carries the record's address); rcx and
-/// r11 are what `sysret` makes them (the return RIP, RFLAGS), not checked.
+/// r11 are what `sysret` makes them (the return RIP, RFLAGS).
 #[cfg(target_arch = "x86_64")]
 fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> isize {
     let rc: isize;
@@ -140,6 +140,7 @@ fn sysabi_probe(nr: u64, a0: u64, a1: u64, r: &mut SysAbiRec, entry: usize) -> i
             "lea r12, [rip + 2f]",
             "jmp r11",
             "2:",
+            "mov [r15 + 224], rcx", "mov [r15 + 232], r11",
             "mov [r15 + 112], rbx", "mov [r15 + 120], rbp", "mov [r15 + 128], r12",
             "mov [r15 + 136], r13", "mov [r15 + 144], r14", "mov [r15 + 152], r15",
             "mov rcx, r15",
@@ -183,8 +184,9 @@ fn sysabi_callee_ok(r: &SysAbiRec) -> bool {
 
 /// Did every clobbered register come back zeroed (SYSCALL_LEAN_ENTRY) or as
 /// the probe set it (the full restore), never anything else, which would be
-/// a value the kernel left? The number register: zero or the number.
+/// a value the kernel left? The number register: zero or the number. x86_64: the pair `sysret` writes.
 fn sysabi_clobbered_clean(r: &SysAbiRec, nr: u64) -> bool {
+    #[cfg(not(target_arch = "x86_64"))]
     let ok = |v: u64| v == 0 || v == SYSABI_Q;
     // clob[0] is riscv64's ra, clob[11] aarch64's x30: the link register into
     // the vDSO entry, not compared.
@@ -193,10 +195,7 @@ fn sysabi_clobbered_clean(r: &SysAbiRec, nr: u64) -> bool {
     #[cfg(target_arch = "aarch64")]
     return ok(r.clob[0]) && (r.clob[1] == 0 || r.clob[1] == nr) && r.clob[2..11].iter().all(|&v| ok(v));
     #[cfg(target_arch = "x86_64")]
-    {
-        let _ = (r, nr, ok);
-        true
-    }
+    return sysret::sysret_pair(r.clob[0], r.clob[1], azos_abi::vdso::syscall_entry(nr) as u64);
 }
 
 pub(crate) fn check_syscall_register_contract() {
@@ -279,7 +278,8 @@ pub(crate) fn check_vdso_call_site() {
     if on {
         report(b"vdso-only: another number's entry is refused (Denied)", rc == -(sys::Status::Denied as isize), rc);
         let code = core::ptr::NonNull::new((sys::vdso_user_base() + azos_abi::vdso::VDSO_CODE_OFFSET) as *mut u8).expect("nonzero");
-        let _ = sys::mem::unmap_anon(code, 0x1000);
+        // SAFETY: the kernel protects the vDSO code page against unmapping.
+        let _ = unsafe { sys::mem::unmap_anon(code, 0x1000) };
         let again = azos_lx_sys::null_call() as isize;
         report(b"vdso-only: the code page survives an unmap", again == NOT_SERVED, again);
     } else {
@@ -326,8 +326,8 @@ fn unknown_syscall() -> isize {
 pub(crate) fn check_inline_dispatch_arms_refuse() {
     // No `Cap<Irq>`: acknowledging or binding an interrupt is refused before
     // the interrupt controller or the bind table is touched (0 / a CPU
-    // otherwise). The handle carries the line's type in its top six bits
-    // (`CapHandle::KIND_SHIFT` = 26) and names a slot this image never granted.
+    // otherwise). The handle carries the line's type in the clear and
+    // names a slot this image never granted.
     // The bind is a `PORT_BIND` on a port: a real one, so the refusal is the line's.
     let Some(forged_irq) = azos_abi::cap::CapHandle::pack_checked(sys::ty::IRQ, 0, 0x1FF).and_then(|h| sys::CapRef::from_raw(h.to_word())) else { return };
     expect_eq(b"irq_ack(forged Irq handle) -> CapStale",

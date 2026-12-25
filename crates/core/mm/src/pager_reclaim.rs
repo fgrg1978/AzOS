@@ -59,6 +59,8 @@ pub struct DomainReclaim<'a> {
     /// The last objects a pinned mapper kept this storm from, so each is recorded once ([`Rule::ReclaimSkip`]).
     skipped: [u32; SKIPPED_MEMORY],
     skipped_at: usize,
+    /// The object the last page stored is of stopped being the Domain's to pay for during the store.
+    settled: bool,
 }
 
 /// Objects remembered as skipped; past that the oldest is forgotten.
@@ -86,6 +88,7 @@ impl<'a> DomainReclaim<'a> {
             held: None,
             skipped: [0; SKIPPED_MEMORY],
             skipped_at: 0,
+            settled: false,
         }
     }
 
@@ -149,7 +152,12 @@ impl Reclaimee for DomainReclaim<'_> {
         }
     }
 
+    fn settled(&self) -> bool {
+        self.settled
+    }
+
     fn store(&mut self, v: Victim) -> Result<u32, zpool::Error> {
+        self.settled = false;
         match v {
             Victim::Anon { .. } => self.store_anon(),
             Victim::Obj { .. } => self.store_obj(),
@@ -214,7 +222,12 @@ impl DomainReclaim<'_> {
                 return Err(e);
             }
         };
-        if memobj::memobj_swap_publish(f.ident, f.idx) {
+        let published = memobj::memobj_swap_publish(f.ident, f.idx, self.key);
+        if published != memobj::Published::Gone {
+            self.settled = published == memobj::Published::OutUnpaid;
+            if self.settled {
+                disown_object(container);
+            }
             f.state = FlightState::Published;
             // A fault that found the page in transit sleeps until a store ends.
             store_ended();

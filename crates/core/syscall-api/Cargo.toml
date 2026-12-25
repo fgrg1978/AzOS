@@ -8,6 +8,7 @@ description = "Syscall service contract: kernel sleep helpers and the trap layer
 
 [dependencies]
 azos_abi = { path = "../abi" }
+azos_arch_api = { path = "../../../arch/api" }
 
 [features]
 # Kernel features of the same names (Kconfig PERSONALITY_LINUX, PERSONALITY_FOREIGN): the return-to-user work hooks of `SyscallServices`.

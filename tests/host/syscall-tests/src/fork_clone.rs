@@ -109,7 +109,7 @@ fn fork(pt: usize) -> usize {
         azos_mm::vmm::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2), "the clone was refused");
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2), "the clone was refused");
     drop(hold);
     child
 }
@@ -152,6 +152,29 @@ fn a_fork_shares_each_anonymous_frame_read_only_on_both_sides() {
     assert_eq!(read(child, base + 2 * PAGE_SIZE), 0);
     assert_ne!(azos_mm::vmm::translate(child, base + 2 * PAGE_SIZE), azos_mm::vmm::translate(pt, base + 2 * PAGE_SIZE));
     exit(child);
+    done(pt);
+}
+
+/// A fork after the first child is gone names a twin of its own, not the one the exit freed.
+/// Mutant `fork-twin-kept`: the twin stays set after the first fork.
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn second_fork_gets_fresh_twin() {
+    use azos_mm::{anon_obj, pager};
+    let _g = serial();
+    let pt = space();
+    let base = map(4);
+    write(pt, base, 0x5A);
+    let first = fork(pt);
+    assert!(pager::shim_object_at(azos_sched::shim_space(first), base).is_some(), "the first child's object");
+    exit(first);
+    let second = fork(pt);
+    let twin = pager::shim_object_at(azos_sched::shim_space(second), base).expect("the second child's object");
+    let fresh = anon_obj::create(1, 1).expect("object");
+    assert_ne!(fresh.id(), twin, "the second child names an object the first one's exit freed");
+    assert_eq!(read(second, base), 0x5A, "the second child reads the parent's page");
+    fresh.destroy(pt);
+    exit(second);
     done(pt);
 }
 
@@ -379,7 +402,7 @@ fn a_copy_on_write_break_waits_for_the_fork_to_end() {
         azos_mm::vmm::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     BREAK_HELD.store(false, std::sync::atomic::Ordering::SeqCst);
     azos_mm::pager::shim_set_held_hook(Some(break_held));
     azos_sched::shim_serial_share(true);
@@ -418,7 +441,7 @@ fn missing_parent_leaf_refuses_fork() {
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
     let reported = azos_sched::shim_clone_invariants();
-    let cloned = fork_regions_to_child(2);
+    let cloned = fork_regions_to_child(&azos_sched::group::mm_lock(), 2);
     drop(hold);
     assert!(!cloned, "the clone shared a frame its parent leaf does not map");
     assert_eq!(azos_sched::shim_clone_invariants(), reported + 1, "the refusal was taken for memory pressure, not reported");
@@ -449,7 +472,7 @@ fn grown_parent_still_forks() {
     azos_sched::shim_set_other_task(2, child, 1);
     azos_mm::budget::set_growth_pool(1 << 20);
     azos_sched::shim_set_other_ceiling(4096);
-    let cloned = fork_regions_to_child(2);
+    let cloned = fork_regions_to_child(&azos_sched::group::mm_lock(), 2);
     drop(hold);
     azos_sched::shim_charge_tables(false);
     assert!(cloned, "the fork was refused: its tables and chunks did not fit the base limit");

@@ -4,7 +4,7 @@
 //! Order: topology `[energy.domain.*]`, then DTB `operating-points-v2` / `idle-states`, then x86_64 CPUID core types,
 //! then the Pi firmware clock range (placeholder power), then none (`azos_energy::resolve`).
 //! A model that fails validation is refused and the machine runs with none. Nothing in E0–E2 acts on a model, so a refusal costs nothing and a halt would.
-//! The mode is the topology's alone (invariant I5).
+//! The mode is the topology's (invariant I5), Kconfig `ENERGY_MODE` when it names none.
 
 use crate::*;
 
@@ -161,6 +161,10 @@ fn install_model(
         },
         tracker.step(), seams.placement, seams.governor, seams.idle,
     );
+    let unstated = model.domains().iter().filter(|d| d.wcet_ref_khz == 0).count();
+    if unstated != 0 && seams.governor != azos_energy::Governor::Fixed && !azos_limits::ENERGY_WCET_UNSTATED_NONE {
+        kprintln!("[ENERGY] {} domain(s) state no wcet_ref_khz: their clock stays at the top (ENERGY_WCET_UNSTATED)", unstated);
+    }
     for (i, d) in model.domains().iter().enumerate() {
         let top = d.opps().last().copied().unwrap_or(azos_energy::Opp::EMPTY);
         kprintln!(
@@ -295,7 +299,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         // afresh for each suspend.
         install_wake_sources();
         azos_sched::scheduler::freezer::set_full_waker(caller);
-        n
+        n + azos_syscall::power::power_key_in_use() as u32
     }
 
     fn masked_wake_line(&self, caller: u32) -> Option<u32> {
@@ -308,6 +312,17 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 
     fn wake_pending(&self) -> bool {
         azos_sched::scheduler::freezer::wake_seen()
+    }
+
+    fn notify(&self) -> Result<(), u32> {
+        if canary!("suspend-notice-skip") {
+            return Ok(());
+        }
+        azos_syscall::suspend_notice::down()
+    }
+
+    fn unnotify(&self) -> u32 {
+        azos_syscall::suspend_notice::up()
     }
 
     fn freeze(&self) -> Result<(), ()> {
@@ -446,7 +461,9 @@ fn enter_firmware() -> Result<(), i32> {
 #[cfg(all(feature = "system-suspend", target_arch = "riscv64"))]
 fn enter_firmware() -> Result<(), i32> {
     use azos_arch::firmware::{system_suspend, ERR_NOT_SUPPORTED, RESUME_ENTRY};
-    Err(RESUME_ENTRY.map_or(ERR_NOT_SUPPORTED as i32, |e| system_suspend(e, 0) as i32))
+    Err(RESUME_ENTRY.map_or(ERR_NOT_SUPPORTED as i32, |e| {
+        crate::entry::riscv64::resume::keep_user_state(|| system_suspend(e, 0)) as i32
+    }))
 }
 
 /// x86_64 S3 is a PM1a control write whose `SLP_TYP` the kernel cannot read (no AML), so it is never attempted.

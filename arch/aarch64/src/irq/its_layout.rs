@@ -69,6 +69,16 @@ pub enum TeardownStep {
     Release,
 }
 
+/// The EventID that raises `lpi` in a function's table of `limit` events, and whether it is mapped already. `None`: every event is
+/// taken, as in a function the kernel drives, whose table has no event to spare.
+pub fn event_for(events: &[Option<u32>], limit: usize, lpi: u32) -> Option<(u32, bool)> {
+    let events = events.get(..limit)?;
+    if let Some(e) = events.iter().position(|e| *e == Some(lpi)) {
+        return Some((e as u32, true));
+    }
+    events.iter().position(|e| e.is_none()).map(|e| (e as u32, false))
+}
+
 pub fn teardown_device<E>(id: u32, events: &[Option<u32>], mut step: impl FnMut(TeardownStep) -> Result<(), E>) -> Result<(), E> {
     if !cfg!(feature = "its-lpi-disable-skip-canary") {
         for (event, lpi) in events.iter().enumerate() {
@@ -109,8 +119,9 @@ pub fn reserve_slot<T>(slots: &mut alloc::vec::Vec<Option<T>>) -> Option<usize> 
     Some(slots.len() - 1)
 }
 
-/// One row of the firmware PCI MSI map. Only the selected ITS is admitted.
-pub fn msi_map_device(map: &[u8], mask: u32, its_phandle: u32, rid: u32) -> Option<u32> {
+/// `(which of the ITSes, DeviceID)` of PCI requester `rid` by the firmware's MSI map: exactly one row covers it, and names one of
+/// the phandles `its` (0: that ITS has none).
+pub fn msi_map_device(map: &[u8], mask: u32, its: &[u32], rid: u32) -> Option<(usize, u32)> {
     if map.is_empty() || map.len() % 16 != 0 { return None; }
     let rid = rid & mask;
     let mut found = None;
@@ -118,8 +129,11 @@ pub fn msi_map_device(map: &[u8], mask: u32, its_phandle: u32, rid: u32) -> Opti
         let cell = |i: usize| u32::from_be_bytes(row[i..i+4].try_into().unwrap());
         let (rid_base, phandle, device_base, length) = (cell(0), cell(4), cell(8), cell(12));
         if let Some(delta) = rid.checked_sub(rid_base).filter(|&n| n < length) {
-            if found.is_some() || phandle != its_phandle { return None; }
-            found = Some(device_base.checked_add(delta)?);
+            if found.is_some() { return None; }
+            let which = its.iter().position(|&p| p != 0 && p == phandle)?;
+            // Canary: the function's messages go to the first ITS.
+            let which = if cfg!(feature = "its-first-only-canary") { 0 } else { which };
+            found = Some((which, device_base.checked_add(delta)?));
         }
     }
     found
@@ -129,6 +143,24 @@ pub fn msi_map_device(map: &[u8], mask: u32, its_phandle: u32, rid: u32) -> Opti
 mod tests {
     use super::*;
     use core::cell::Cell;
+
+    /// A function's vectors take the events of its own table: one asked for twice keeps its event, a full table has none.
+    #[test]
+    fn one_event_per_vector() {
+        let mut events = [None; 8];
+        for lpi in 8192..8195u32 {
+            let (e, mapped) = event_for(&events, 4, lpi).unwrap();
+            assert_eq!((e, mapped), (lpi - 8192, false));
+            events[e as usize] = Some(lpi);
+        }
+        assert_eq!(event_for(&events, 4, 8193), Some((1, true)));
+        events[0] = None;
+        assert_eq!(event_for(&events, 4, 9000), Some((0, false)), "a returned event is taken again");
+        events[0] = Some(9000);
+        events[3] = Some(9001);
+        assert_eq!(event_for(&events, 4, 9002), None, "the function was mapped for four events");
+        assert_eq!(event_for(&events, 9, 9002), None);
+    }
 
     #[test]
     fn readonly_page_refused() {
@@ -254,12 +286,26 @@ mod tests {
     #[test]
     fn firmware_translates_requester_id() {
         let row: [u8; 16] = [0,0,3,0, 0,0,0,7, 0,0,0,32, 0,0,0,16];
-        assert_eq!(msi_map_device(&row, 0xffff, 7, 0x303), Some(35));
-        assert_eq!(msi_map_device(&row, 0xfff8, 7, 0x303), Some(32));
-        assert_eq!(msi_map_device(&row, 0xffff, 7, 0x310), None);
-        assert_eq!(msi_map_device(&row, 0xffff, 8, 0x303), None);
-        assert_eq!(msi_map_device(&row[..12], 0xffff, 7, 0x303), None);
+        assert_eq!(msi_map_device(&row, 0xffff, &[7], 0x303), Some((0, 35)));
+        assert_eq!(msi_map_device(&row, 0xfff8, &[7], 0x303), Some((0, 32)));
+        assert_eq!(msi_map_device(&row, 0xffff, &[7], 0x310), None);
+        assert_eq!(msi_map_device(&row, 0xffff, &[8], 0x303), None);
+        assert_eq!(msi_map_device(&row[..12], 0xffff, &[7], 0x303), None);
         let overlap = [row.as_slice(), row.as_slice()].concat();
-        assert_eq!(msi_map_device(&overlap, 0xffff, 7, 0x303), None);
+        assert_eq!(msi_map_device(&overlap, 0xffff, &[7], 0x303), None);
+    }
+
+    /// Canary `its-first-only-canary`: every function goes to the first ITS.
+    #[test]
+    fn function_reaches_its_own_its() {
+        let row = |rid: u32, phandle: u32, dev: u32| [rid, phandle, dev, 0x100].map(u32::to_be_bytes).concat();
+        // Buses 0 and 1 behind two ITSes with the same DeviceIDs, bus 2 behind one this kernel does not hold, bus 3 behind none.
+        let map = [row(0, 9, 0), row(0x100, 7, 0), row(0x200, 5, 0), row(0x300, 0, 0)].concat();
+        let its = [7, 9, 0];
+        assert_eq!(msi_map_device(&map, 0xffff, &its, 0x008), Some((1, 8)));
+        assert_eq!(msi_map_device(&map, 0xffff, &its, 0x108), Some((0, 8)));
+        assert_eq!(msi_map_device(&map, 0xffff, &its, 0x208), None);
+        assert_eq!(msi_map_device(&map, 0xffff, &its, 0x308), None, "phandle 0 is no ITS");
+        assert_eq!(msi_map_device(&map, 0xffff, &[], 0x008), None);
     }
 }

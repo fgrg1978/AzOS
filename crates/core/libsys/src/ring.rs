@@ -265,7 +265,7 @@ impl Accepts for NetListener {}
 impl Ring<'static> {
     /// The ring `cap` names, page at `va`. Refused, and `cap` closed, when `va` is not a page, `azos_abi::version::check` rejects the header, or [`Geometry::fits`] fails.
     pub(crate) fn adopt(cap: Cap<IoRing>, va: usize) -> Result<Self, RingError> {
-        if va == 0 || va % super::PAGE_SIZE != 0 {
+        if va == 0 || va % super::page_size() != 0 {
             return Err(RingError::Fault);
         }
         let mut ring = Ring {
@@ -608,6 +608,30 @@ impl Ring<'_> {
     #[inline(always)]
     pub fn data_len(&self) -> usize {
         self.data_len as usize
+    }
+
+    /// Copy `bytes` to byte `off` of the data buffer. `false`, and nothing is copied, when they do not fit. While an entry over them is in flight the kernel may take any mix of old and new.
+    pub fn fill(&mut self, off: usize, bytes: &[u8]) -> bool {
+        let fits = self.holds(off, bytes.len());
+        if fits {
+            // SAFETY: inside the data buffer (`holds`), which is mapped user RW while the ring lives. `&mut self`: no other copy of this program runs.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data().add(off), bytes.len()) };
+        }
+        fits
+    }
+
+    /// Copy the data buffer from byte `off` on over `out`. `false`, and nothing is copied, when it ends before `out` does. What an entry reads there is whole once it completed.
+    pub fn copy_out(&self, off: usize, out: &mut [u8]) -> bool {
+        let fits = self.holds(off, out.len());
+        if fits {
+            // SAFETY: as in `fill`, which `&self` keeps out.
+            unsafe { core::ptr::copy_nonoverlapping(self.data().add(off), out.as_mut_ptr(), out.len()) };
+        }
+        fits
+    }
+
+    fn holds(&self, off: usize, len: usize) -> bool {
+        off.checked_add(len).is_some_and(|end| end <= self.data_len())
     }
 
     #[inline(always)]

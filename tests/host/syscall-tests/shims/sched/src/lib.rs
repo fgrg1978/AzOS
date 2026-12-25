@@ -3,7 +3,7 @@
 //! Host stand-in for `azos_sched`. `current_user_pt` and `current_task_tid` say who is calling. `update_user_brk` is the kernel's: `0` reads, anything else sets. `sys_mmap` and `sys_brk` take it as the base, so a `todo!()` here is zero mmap coverage.
 //! The user copies keep the zero-length guard and the kernel-task branch. Whether a user VA is mapped, with USER and the right R/W bit, is the real `azos_mm::uaccess` walk. Every other signature matches the kernel and is `todo!()`. A plausible return would look like proof.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Who `handlers.rs` thinks is calling. `user_pt` of 0 is kernel context, the bypass.
 static CURRENT_USER_PT: AtomicUsize = AtomicUsize::new(0);
@@ -217,7 +217,6 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
     let class = azos_mm::budget::KmemClass::PageTable;
     let bytes = azos_arch::mmu::PAGE_SIZE as u64;
     match what {
-        TableCharge::Slot => TABLE_KMEM.charge_slot_frame(&BUDGET, bytes).is_ok(),
         TableCharge::Take => {
             if !mm_charge(1) { return false; }
             if TABLE_KMEM.charge(class, bytes).is_err() {
@@ -287,11 +286,14 @@ pub fn current_sched_params() -> (u32, u8) {
     (base_priority_of(current_task_tid()), SCHED_CLASS.load(Ordering::SeqCst))
 }
 
-/// Mirrors `scheduler::set_current_sched_params`: the previous base priority comes back.
+/// Mirrors `scheduler::set_current_sched_params`: the previous base priority comes back, and the QoS hint is the class's.
 pub fn set_current_sched_params(priority: u32, class_raw: u8) -> u32 {
     let (before, _) = current_sched_params();
     set_base(current_task_tid(), priority);
     SCHED_CLASS.store(class_raw, Ordering::SeqCst);
+    if let Some(sc) = classes::sc_of(current_task_tid() as usize) {
+        sc.set_qos(azos_abi::syscall_nr::QOS_DEFAULT);
+    }
     before
 }
 
@@ -338,9 +340,14 @@ pub mod sc {
         Rt,
         Fair,
     }
-    pub struct SchedContext;
+    /// The QoS hint of the current task.
+    pub struct SchedContext(pub(super) std::sync::atomic::AtomicU32);
     impl SchedContext {
-        pub fn set_qos(&self, _q: u32) -> bool {
+        pub fn qos(&self) -> u32 {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        pub fn set_qos(&self, q: u32) -> bool {
+            self.0.store(q, std::sync::atomic::Ordering::SeqCst);
             true
         }
     }
@@ -352,7 +359,7 @@ pub mod classes {
         Some(if super::base_priority_of(idx as u32) < super::RT_PRIORITY_THRESHOLD { Class::Rt } else { Class::Fair })
     }
     pub fn sc_of(_idx: usize) -> Option<&'static SchedContext> {
-        static SC: SchedContext = SchedContext;
+        static SC: SchedContext = SchedContext(std::sync::atomic::AtomicU32::new(azos_abi::syscall_nr::QOS_DEFAULT));
         Some(&SC)
     }
 }
@@ -375,7 +382,7 @@ pub mod rt {
             azos_abi::error::Status::Busy
         }
     }
-    pub fn reserve(_idx: usize, _r: Reservation) -> Result<usize, Refusal> {
+    pub fn reserve_where_room(_idx: usize, _r: Reservation) -> Result<usize, Refusal> {
         Ok(0)
     }
     pub fn declare_and_enter(idx: usize, level: u32, _runtime_us: u64, _period_us: u64) -> Result<usize, Refusal> {
@@ -601,8 +608,21 @@ pub fn shim_unbind_domain(tid: u32) {
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(x, _)| *x != tid);
 }
 
+static CAPS_SEE_DOMAINS: AtomicBool = AtomicBool::new(false);
+
+/// Test-only, until [`shim_unbind_domains`]: the capability tables are the bound Domains' own, not one a task.
+pub fn shim_caps_see_domains() {
+    shim_assert_serial("shim_caps_see_domains");
+    CAPS_SEE_DOMAINS.store(true, Ordering::SeqCst);
+}
+
+pub fn caps_see_domains() -> bool {
+    CAPS_SEE_DOMAINS.load(Ordering::SeqCst)
+}
+
 /// Test-only: no task is in a Domain any more (see [`shim_bind_domain`]).
 pub fn shim_unbind_domains() {
+    CAPS_SEE_DOMAINS.store(false, Ordering::SeqCst);
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
@@ -626,6 +646,16 @@ pub mod seed_row {
     pub fn shim_bind_row(tid: u32, row: usize) {
         BOUND.lock().unwrap_or_else(|e| e.into_inner()).push((tid, row));
     }
+
+    pub fn record_row(tid: u32, row: usize) {
+        shim_bind_row(tid, row);
+    }
+}
+
+/// The phase spans of a fork, which this suite does not measure.
+pub mod prof {
+    pub fn t() -> u64 { 0 }
+    pub fn add(_phase: usize, _since: u64) {}
 }
 
 pub fn idx_for_tid(tid: u32) -> Option<usize> {
@@ -685,6 +715,12 @@ pub fn shim_set_exiting(tid: u32, on: bool) {
 /// `0`, none, for any other.
 pub fn task_domain(idx: usize) -> u32 {
     TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(x, _)| *x as usize == idx).map_or(0, |&(_, k)| k)
+}
+
+/// Mirrors `azos_sched::domain_untouched`, over the tasks a test put in the Domain.
+pub fn domain_untouched(key: u32) -> u32 {
+    let members: Vec<u32> = TASK_DOMAINS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|t| t.1 == key).map(|t| t.0).collect();
+    members.into_iter().filter_map(task_aspace).map(azos_mm::pager::untouched_pages).sum::<usize>() as u32
 }
 
 /// Mirrors `azos_sched::tid_domain`: `None` for a task in no domain.
@@ -1178,6 +1214,8 @@ pub mod futex_table;
 pub mod task {
     pub use crate::filter::{SyscallFilter, TaskInit, SYSCALL_FILTER_MAX};
     pub use azos_limits::MAX_TASKS;
+    /// Mirrors `azos_sched::task`'s.
+    pub const DEFAULT_SCHED_CLASS_RAW: u8 = 3;
 }
 
 /// The real Domain table, with the parent links and the subtree policy
@@ -1219,10 +1257,18 @@ pub mod scheduler {
         crate::tid_domain(crate::current_task_tid())
     }
 
-    /// `power.rs` asks the freezer for a full wake: no freeze is ever on here.
+    /// `power.rs` asks the freezer for a full wake. A test says whether a freeze is on.
     pub mod freezer {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static ON: AtomicBool = AtomicBool::new(false);
+
+        pub fn shim_set_on(on: bool) {
+            ON.store(on, Ordering::SeqCst);
+        }
+
         pub fn request_full() -> bool {
-            false
+            ON.load(Ordering::SeqCst)
         }
     }
 
@@ -1827,6 +1873,8 @@ pub mod group {
     }
     /// Re-entrant like the kernel's: only the outermost guard drains the due unpins.
     pub struct MmGuard;
+    // SAFETY: the suite is serial: nobody else cuts a space while a test holds this.
+    unsafe impl azos_mm::pager::MmLock for MmGuard {}
     impl Drop for MmGuard {
         fn drop(&mut self) {
             let depth = MM_DEPTH.with(|d| {

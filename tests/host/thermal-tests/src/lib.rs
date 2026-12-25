@@ -23,8 +23,15 @@ fn by_reg(reg: u64) -> Option<usize> {
     Some(reg as usize)
 }
 
+/// Above every fixture's trips.
+#[cfg(test)]
+const BOUNDS: azos_thermal::dt::Bounds = azos_thermal::dt::Bounds { critical_max_mdeg: 115_000, poll_max_ms: 10_000 };
+
 #[cfg(test)]
 mod x86_pc;
+
+#[cfg(test)]
+mod bounds;
 
 #[cfg(all(test, feature = "fan"))]
 mod fan;
@@ -504,7 +511,7 @@ mod dt {
         let mut dt = unsafe { dtb_thermal(fixture("fan.dtb").as_ptr()) }.expect("readable blob");
         assert_eq!(dt.fans().len(), 3);
         azos_thermal::dt::cpus_by_logical(&mut dt, &by_reg);
-        let b = build(&dt, &crate::model(0), |p, c| (p != 0 && c == 0).then_some(0));
+        let b = build(&dt, &crate::model(0), &crate::BOUNDS, |p, c| (p != 0 && c == 0).then_some(0));
         assert_eq!(b.thermal.zones().len(), 1);
         assert_eq!(b.thermal.zones()[0].maps().len(), 1);
         assert_eq!(b.coolers_dropped, 4);
@@ -566,7 +573,7 @@ mod dt {
         assert_eq!(model.domains().iter().map(|d| d.cpus).collect::<Vec<_>>(), [0b0011, 0b1100]);
         let dt = raw();
         // Sensor cell 0 is sensor 7; cell 9 is a channel the board does not have.
-        let b = build(&dt, &model, |ph, cell| (ph != 0 && cell == 0).then_some(7));
+        let b = build(&dt, &model, &crate::BOUNDS, |ph, cell| (ph != 0 && cell == 0).then_some(7));
         assert_eq!((b.zones_dropped, b.trips_dropped, b.coolers_dropped, b.truncated), (1, 1, 2, false));
         let zs = b.thermal.zones();
         assert_eq!(zs.len(), 1);
@@ -595,7 +602,7 @@ mod dt {
         assert_eq!(model.domains().iter().map(|d| d.cpus).collect::<Vec<_>>(), [0b0110, 0b1001]);
         let mut dt = raw();
         azos_thermal::dt::cpus_by_logical(&mut dt, &booted_on_2);
-        let b = build(&dt, &model, |ph, cell| (ph != 0 && cell == 0).then_some(7));
+        let b = build(&dt, &model, &crate::BOUNDS, |ph, cell| (ph != 0 && cell == 0).then_some(7));
         assert_eq!(
             b.thermal.zones()[0].maps(),
             [
@@ -624,7 +631,7 @@ mod dt {
         let z = &mut dt.zones[0];
         z.maps[1].coolers[0].phandle = a;
         z.maps[1].coolers[1].phandle = b;
-        let built = build(&dt, &model, |ph, cell| (ph != 0 && cell == 0).then_some(7));
+        let built = build(&dt, &model, &crate::BOUNDS, |ph, cell| (ph != 0 && cell == 0).then_some(7));
         // map1 (CPUs 32/33) is dropped and counted: no panic in debug, no wrong domain in release.
         let maps = built.thermal.zones()[0].maps();
         assert!(maps.iter().all(|m| m.domain == 0), "{maps:?}");
@@ -637,11 +644,11 @@ mod dt {
         let blob = fixture("thermal-2zone.dtb");
         let e = unsafe { dtb_energy(blob.as_ptr()) }.unwrap();
         let model = from_dt(&e, &by_reg).unwrap().unwrap();
-        let b = build(&dt, &model, |_, _| None);
+        let b = build(&dt, &model, &crate::BOUNDS, |_, _| None);
         assert_eq!((b.thermal.zones().len(), b.zones_dropped), (0, 2));
         // No energy model: nothing to cool, but the critical trip still protects.
         let none = azos_energy::EnergyModel::NONE;
-        let b = build(&dt, &none, |ph, cell| (ph != 0 && cell == 0).then_some(0));
+        let b = build(&dt, &none, &crate::BOUNDS, |ph, cell| (ph != 0 && cell == 0).then_some(0));
         assert_eq!(b.thermal.zones().len(), 1);
         assert_eq!(b.thermal.zones()[0].maps().len(), 0);
         assert_eq!(b.coolers_dropped, 6);
@@ -702,7 +709,7 @@ mod construction {
     #[test]
     fn the_tree_builds_one_runtime_with_the_zone_the_board_can_read_and_reports_the_rest() {
         let (m, dt, _b) = model_and_dt();
-        let (rt, r) = Runtime::from_dt(&dt, &m, |_| None);
+        let (rt, r) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |_| None);
         // cpu-thermal is kept. blind-thermal names sensor cell 9, which a one-sensor board does not have.
         assert_eq!((r.zones, r.zones_dropped, r.trips_dropped, r.coolers_dropped, r.truncated), (1, 1, 1, 2, false));
         assert_eq!(rt.thermal.zones()[0].name(), b"cpu-thermal");
@@ -721,7 +728,7 @@ mod construction {
             1 => Some(2_000_000), // the top
             _ => None,
         };
-        let (rt, _) = Runtime::from_dt(&dt, &m, boot);
+        let (rt, _) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, boot);
         assert_eq!((rt.dvfs.current(0), rt.dvfs.current(1)), (Some(1), Some(2)));
     }
 
@@ -766,7 +773,7 @@ mod construction {
     #[test]
     fn the_task_sleeps_the_zones_polling_delay_and_wakes_sooner_while_it_cools() {
         let (m, dt, _b) = model_and_dt();
-        let (mut rt, _) = Runtime::from_dt(&dt, &m, |d| Some(m.domains()[d].opps().last().unwrap().freq_khz));
+        let (mut rt, _) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |d| Some(m.domains()[d].opps().last().unwrap().freq_khz));
         // polling-delay 1000 ms idle, 250 ms while a trip is active.
         assert_eq!(rt.poll_interval_ms(), Some(1000));
         let mut hw = Hw { mdeg: 85_000, sets: vec![] };
@@ -786,10 +793,10 @@ mod construction {
         let (m, mut dt, _b) = model_and_dt();
         dt.zones[0].poll_ms = 1;
         dt.zones[0].poll_passive_ms = 1;
-        let (rt, _) = Runtime::from_dt(&dt, &m, |_| None);
+        let (rt, _) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |_| None);
         assert_eq!(rt.poll_interval_ms(), Some(MIN_TICK_MS));
         dt.n_zones = 0;
-        let (rt, r) = Runtime::from_dt(&dt, &m, |_| None);
+        let (rt, r) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |_| None);
         assert_eq!(r.zones, 0);
         assert_eq!(rt.poll_interval_ms(), None);
     }
@@ -797,7 +804,7 @@ mod construction {
     #[test]
     fn a_machine_with_no_energy_model_keeps_the_zone_for_its_critical_trip_and_moves_no_clock() {
         let (_m, dt, _b) = model_and_dt();
-        let (mut rt, r) = Runtime::from_dt(&dt, &EnergyModel::NONE, |_| Some(1));
+        let (mut rt, r) = Runtime::from_dt(&dt, &EnergyModel::NONE, &crate::BOUNDS, |_| Some(1));
         assert_eq!((r.zones, r.coolers_dropped), (1, 6));
         let mut hw = Hw { mdeg: 120_000, sets: vec![] };
         let s = rt.tick(&mut hw, &EnergyModel::NONE, 0, &Inputs::IDLE);
@@ -2895,7 +2902,7 @@ mod k1_tsensor {
         assert_eq!(dt.zones().len(), 5);
         let model = azos_energy::model::EnergyModel::from_source(azos_energy::model::ModelSource::Topology);
         // The board's resolver: `thermal-sensors = <&thermal N>` is channel N.
-        let built = build(&dt, &model, |_, cell| u8::try_from(cell).ok().filter(|&c| c < K1_SENSORS));
+        let built = build(&dt, &model, &crate::BOUNDS, |_, cell| u8::try_from(cell).ok().filter(|&c| c < K1_SENSORS));
         assert_eq!(built.zones_dropped, 0);
         let z = built.thermal.zones();
         let sensors: Vec<u8> = z.iter().map(|z| z.sensor).collect();
@@ -2916,11 +2923,11 @@ mod k1_tsensor {
         let model = azos_energy::dt::from_dt(&energy, &crate::by_reg).unwrap().unwrap();
         assert_eq!(model.domains().len(), 2);
         // Cluster 0 booted at 1.6 GHz, cluster 1 at 819 MHz (the OPP table has 819.0 MHz).
-        let (rt, report) = runtime_from_dt(&dt, &model, |d| Some(if d == 0 { 1_600_000 } else { 819_000 }));
+        let (rt, report) = runtime_from_dt(&dt, &model, &crate::BOUNDS, |d| Some(if d == 0 { 1_600_000 } else { 819_000 }));
         assert_eq!((report.zones, report.zones_dropped), (5, 0), "{report:?}");
         assert_eq!((rt.dvfs.current(0), rt.dvfs.current(1)), (Some(4), Some(1)));
         // The one-sensor rule of the other boards keeps the zone on cell 0 and drops the four channels it cannot name.
-        let (one, r1) = azos_thermal::runtime::Runtime::from_dt(&dt, &model, |_| None);
+        let (one, r1) = azos_thermal::runtime::Runtime::from_dt(&dt, &model, &crate::BOUNDS, |_| None);
         assert_eq!((r1.zones, r1.zones_dropped), (1, 4));
         assert_eq!(one.thermal.zones().len(), 1);
         // The channel of a cell, and nothing past the five.
@@ -3327,7 +3334,7 @@ mod x86_sensor {
         // One map, on the passive trip, over the one CPU of the one domain.
         assert_eq!(z.maps().len(), 1);
         assert_eq!(z.maps()[0].trip, z.trips()[0].phandle);
-        let (rt, report) = Runtime::from_dt(&dt, &m, |_| None);
+        let (rt, report) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |_| None);
         assert_eq!((report.zones_dropped, report.trips_dropped, report.coolers_dropped), (0, 0, 0));
         let maps = rt.thermal.zones()[0].maps();
         assert_eq!((maps.len(), maps[0].trip, maps[0].domain, maps[0].max_state), (1, 0, 0, 3), "capped down to the deepest OPP");
@@ -3338,7 +3345,7 @@ mod x86_sensor {
         use azos_energy::thermal::{LEVEL_CONTAINED, LEVEL_SLOW};
         let m = model(0);
         let dt = package_zone(&m, 75, 85, 100, 1000).unwrap();
-        let (mut rt, report) = Runtime::from_dt(&dt, &m, |_| None);
+        let (mut rt, report) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |_| None);
         assert_eq!((report.zones, report.zones_dropped, report.trips_dropped), (1, 0, 0));
         assert_eq!(rt.poll_interval_ms(), Some(1000));
 

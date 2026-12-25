@@ -43,7 +43,9 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 /// `endpoint.ho_login` and `endpoint.ho_term`. `HOGATE` is a kernel row (no
 /// `.ELF` name) on purpose: it holds `transfer` on endpoints it does not serve,
 /// which the neverallow rule `endpoint-grant-transfer-server-only` refuses a
-/// ring-3 row, and the lookup under test does not depend on the row's ring.
+/// ring-3 row, and the lookup under test does not depend on the row's ring. It serves `endpoint.names`.
+/// `SENSE.ELF` holds one I2C device, which `[sensor.power]` describes.
+/// `FKROW.ELF` and `FKWEAK.ELF` hold a grant of each kind a row narrows (`foreign_fork_tests`).
 /// `SECRET.ELF` is `nodump` and of trust class 7, for the exec tests below, and `autorun` is what the autorun loader joins to an
 /// image's own row.
 /// And the clock's TAI-UTC table (`clock_guards`).
@@ -58,8 +60,12 @@ const CAPS: &str = "format = 1\n\
 [task.HOOTHER.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_other\", perm = \"r\" },\n]\n\
 [task.HOJOB.ELF]\nreceives = [\"ho_term\"]\ncaps = []\n\
 [task.HODIR.ELF]\nreceives_dir = true\ncaps = []\n\
-[task.HOGATE]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_login\", perm = \"w\", transfer = true },\n  { kind = \"endpoint\", target = \"endpoint.ho_term\", perm = \"w\", transfer = true },\n]\n\
+[task.HOGATE]\ncaps = [\n  { kind = \"endpoint\", target = \"endpoint.ho_login\", perm = \"w\", transfer = true },\n  { kind = \"endpoint\", target = \"endpoint.ho_term\", perm = \"w\", transfer = true },\n  { kind = \"endpoint\", target = \"endpoint.names\", perm = \"rw\" },\n]\n\
+[task.SENSE.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"i2c.1.0x40\", perm = \"rw\" },\n]\n\
+[sensor.power]\ncompatible = \"ti,ina219\"\nbus = 1\naddr = \"0x40\"\nshunt_uohm = 10000\nmax_current_ma = 32000\n\
 [task.SECRET.ELF]\nnodump = true\ntrust_class = 7\ncaps = []\n\
+[task.FKROW.ELF]\nimports = [\"ho_term\"]\ncaps = [\n  { kind = \"net\", target = \"connect>10.0.2.0/24:443+listen:8080-8090\", perm = \"rw\" },\n  { kind = \"node\", target = \"/fat\", perm = \"lr\" },\n  { kind = \"endpoint\", target = \"linkkey\", perm = \"r\", ops = 4 },\n  { kind = \"endpoint\", target = \"endpoint.packages\", perm = \"w\" },\n  { kind = \"endpoint\", target = \"endpoint.infer\", perm = \"w\" },\n  { kind = \"endpoint\", target = \"endpoint.login\", perm = \"w\" },\n]\n\
+[task.FKWEAK.ELF]\ncaps = [\n  { kind = \"net\", target = \"listen:8080\", perm = \"rw\" },\n  { kind = \"node\", target = \"/fat\", perm = \"lracwd\" },\n]\n\
 [device.motor.0]\nmatch = \"dt:azos,motor0\"\ndriver = \"MOTORDRV.ELF\"\nsafe_state = \"brake\"\ncommit_ns = 400000\ncompensate = \"stop\"\n\
 [task.autorun]\nnodump = true\nsecurity_boundary = true\ntime_protection = true\ncaps = []\n\
 [policy.autorunself]\ndomain = \"autorun\"\ncreate_ports = false\n\

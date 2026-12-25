@@ -6,29 +6,29 @@ use azos_dma::owned::{confinement, Confinement};
 use azos_dma::{DmaAddr, DmaDomain, DmaError};
 use azos_records::kprintln;
 
-pub(crate) struct Pmm;
+pub(crate) use azos_mm::dma_pages::DmaPages;
 
-/// The allocator counts kernel frames (16 or 64 KiB under those aarch64 granules), not the devices' 4 KiB pages.
-fn frames(len: usize) -> usize {
-    let unit = if cfg!(feature = "dma-pages-4k-unit-canary") { 4096 } else { azos_arch_api::PAGE_SIZE };
-    len.div_ceil(unit)
-}
+/// A storage controller's page. Its structures are aligned to this one, whatever the kernel's is.
+pub(crate) const DEV_PAGE: usize = 4096;
+/// Device pages in one kernel frame.
+pub(crate) const FRAME_PAGES: usize = if cfg!(feature = "dma-frame-per-structure-canary") { 1 } else { azos_arch_api::PAGE_SIZE / DEV_PAGE };
 
-impl azos_dma::PageSource for Pmm {
-    fn alloc(&self, len: usize) -> Option<u64> {
-        let run = match frames(len) {
-            1 => azos_mm::pmm::alloc_page(),
-            n => azos_mm::pmm::alloc_contiguous(n),
-        };
-        run.ok().map(|p| p.0 as u64)
+/// `n` device pages in as few runs, and so as few mappings and frames, as there is memory for: one run, else one per kernel frame.
+/// `take(first, pages)` allocates and maps that many as one run, `first` being the number of its first page. Returns how many it got.
+pub(crate) fn in_runs(n: usize, mut take: impl FnMut(usize, usize) -> bool) -> usize {
+    let mut want = if cfg!(feature = "dma-frame-per-structure-canary") { 1 } else { n };
+    let mut got = 0;
+    while got < n {
+        let pages = want.min(n - got);
+        if take(got, pages) {
+            got += pages;
+        } else if want > FRAME_PAGES {
+            want = FRAME_PAGES;
+        } else {
+            break;
+        }
     }
-    fn alloc_within(&self, len: usize, top: u64) -> Option<Option<u64>> {
-        Some(azos_mm::pmm::alloc_contiguous_below(frames(len), top).ok().map(|p| p.0 as u64))
-    }
-    fn free(&self, pa: u64, len: usize) {
-        // Asked once: between a refusal and a second try another hart can own the frames.
-        azos_mm::pmm::free_run(azos_mm::addr::PhysAddr(pa as usize), frames(len));
-    }
+    got
 }
 
 /// `len` bytes at or below bus address `mask`, mapped by `map`: `(physical, bus)`. A run `map` refused goes back to the
@@ -39,9 +39,9 @@ pub(crate) fn alloc_mapped(
     len: usize,
     map: impl FnOnce(u64) -> Result<DmaAddr, DmaError>,
 ) -> Result<(u64, DmaAddr), DmaError> {
-    let pa = azos_dma::alloc_below(&Pmm, dma.cpu_limit(mask), len)?;
+    let pa = azos_dma::alloc_below(&DmaPages, dma.cpu_limit(mask), len)?;
     map(pa).map(|bus| (pa, bus)).map_err(|e| {
-        azos_dma::free_after_failed_map(&Pmm, pa, len, e);
+        azos_dma::free_after_failed_map(&DmaPages, pa, len, e);
         e
     })
 }

@@ -224,7 +224,7 @@ fn kernel_gates_put_df_nmi_mc_on_ist_and_only_int3_and_into_in_ring3_reach() {
         let dpl = (g[0] >> 45) & 3;
         let kind = (g[0] >> 40) & 0xf;
         assert_eq!(kind, 0xe, "vector {v}: interrupt gate (IF cleared on entry)");
-        assert_eq!(ist, match v { 8 => 1, 2 => 2, 18 => 3, _ => 0 }, "vector {v} IST");
+        assert_eq!(ist, match v { 8 => 1, 2 => 2, 18 => 3, 1 => 4, _ => 0 }, "vector {v} IST");
         assert_eq!(dpl, if v == 3 || v == 4 { 3 } else { 0 }, "vector {v} DPL");
         assert_eq!(idt::gate_handler(g), 0x1000 + v as u64);
     }
@@ -267,7 +267,34 @@ fn asm_stub_lists_match_the_idt_module() {
     assert_eq!(ifs.len(), 2, "the error-code and IST conditions");
     for v in 0..idt::VECTORS {
         assert_eq!(asm_condition(ifs[0], v), idt::has_error_code(v), "vector {v}: error code");
-        assert_eq!(asm_condition(ifs[1], v), idt::ist_for(v) != 0, "vector {v}: IST path");
+        assert_eq!(asm_condition(ifs[1], v) || v == idt::DB || v == idt::MC, idt::ist_for(v) != 0, "vector {v}: IST path");
+    }
+    let lines: Vec<&str> = asm.lines().map(str::trim).collect();
+    let db = lines.iter().position(|l| *l == ".elseif (vec == 1) || (vec == 18)").expect("#DB and #MC have their own entry");
+    assert_eq!(lines[db + 1], "jmp off_ist_entry");
+}
+
+/// The kind a task that faulted ends with. Every vector is one of these.
+#[test]
+fn fault_kinds_name_the_cause() {
+    use azos_arch_api::FaultKind;
+    let named = [
+        (idt::DE, FaultKind::Arithmetic), (idt::MF, FaultKind::Arithmetic), (idt::XM, FaultKind::Arithmetic),
+        (idt::BP, FaultKind::Debug), (idt::DB, FaultKind::Debug), (idt::AC, FaultKind::Alignment),
+        (idt::GP, FaultKind::Access), (idt::SS, FaultKind::Access), (idt::NP, FaultKind::Access),
+        (idt::CP, FaultKind::ShadowStack),
+    ];
+    for v in 0..idt::FIRST_INTERRUPT {
+        let want = match v {
+            idt::DF | idt::MC => None,
+            _ => Some(named.iter().find(|n| n.0 == v).map_or(FaultKind::Instruction, |n| n.1)),
+        };
+        assert_eq!(idt::fault_kind(v, 0), want, "vector {v}");
+    }
+    // #CP: 1 a near return, 2 a far one, 3 a missing ENDBR64, 4 and 5 the shadow stack's tokens; bit 15 an enclave's.
+    for (code, want) in [(1, FaultKind::ShadowStack), (2, FaultKind::ShadowStack), (3, FaultKind::LandingPad),
+                         (4, FaultKind::ShadowStack), (5, FaultKind::ShadowStack), (0x8003, FaultKind::LandingPad)] {
+        assert_eq!(idt::fault_kind(idt::CP, code), Some(want), "#CP code {code:#x}");
     }
 }
 
@@ -309,6 +336,22 @@ fn xcr0_takes_the_largest_set_that_fits() {
     assert_eq!(fp::choose_xcr0(0x3, 1024, sizes), Some((0x3, 576)));
     assert_eq!(fp::choose_xcr0(all, 512, sizes), None);
     assert_eq!(fp::choose_xcr0(0x1, 4096, sizes), None, "no SSE: no x86_64 user state");
+}
+
+#[test]
+fn xcr0_obeys_kconfig() {
+    let sizes = |m: u64| match m {
+        0x3 => 576,
+        0x7 => 832,
+        0xe7 => 2696,
+        _ => usize::MAX,
+    };
+    let cpu = 0xe7;
+    let chosen = |allowed: u64| fp::choose_xcr0(cpu & allowed, 2752, sizes).map(|(m, _)| m);
+    assert_eq!(chosen(fp::allowed_xcr0(true, true, true)), Some(0xe7));
+    assert_eq!(chosen(fp::allowed_xcr0(true, true, false)), Some(0x7), "AVX-512 n: no ZMM");
+    assert_eq!(chosen(fp::allowed_xcr0(true, false, true)), Some(0x3), "AVX n: nothing above SSE");
+    assert_eq!(fp::allowed_xcr0(false, true, true), 0, "XSAVE n: FXSAVE");
 }
 
 #[test]

@@ -161,13 +161,13 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     let plan = Plan::new(info.rate_hz, geo.period_frames, ms);
 
     // Each side sizes its queue from the region.
-    let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::PAGE_SIZE);
+    let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::page_size());
     let (Some(ready), Some(done), Some(arena)) =
         (make("ready queue", 1, SHM_KIND_ANON), make("done queue", 1, SHM_KIND_ANON), make("arena", arena_pages, SHM_KIND_CONTIG))
     else {
         return 1;
     };
-    let Some(slots) = beep::queue_slots(sys::PAGE_SIZE, SLOT_WORDS) else {
+    let Some(slots) = beep::queue_slots(sys::page_size(), SLOT_WORDS) else {
         fail(b"beep", b"a page is too small for a queue");
         return 1;
     };

@@ -11,7 +11,9 @@ pub(crate) fn recover_persistent_state() {
     kprintln!(" Phase G2: Persistent State Recovery");
     kprintln!("========================================");
     {
+        super::identity::make();
         // CONFIG.SIG v2. A provisioned device that loses that authority latches the e-stop.
+        azos_config::cfg_set_dhcp_default(azos_limits::NET_DHCP_DEFAULT);
         load_signed_config();
         azos_config::cfg_apply();
         kprintln!("[CFG] {} entries", azos_config::cfg_count());
@@ -60,6 +62,10 @@ pub(crate) fn recover_persistent_state() {
                                key) — companion link down",
                         crate::reserved_tail::LINK_KEY);
                     link_key_reason = "key sector malformed (no valid link-key record)";
+                }
+                Err(azos_crypto::secure_channel::LinkKeyFault::Waiting) => {
+                    azos_records::kwarn!("[SECCHAN] this machine has not made its key yet: companion link down");
+                    link_key_reason = "the installed machine has not made its key yet";
                 }
                 Err(azos_crypto::secure_channel::LinkKeyFault::Absent) => {
                     azos_records::kwarn!("[SECCHAN] link key absent (reserved sector {} unreadable, \

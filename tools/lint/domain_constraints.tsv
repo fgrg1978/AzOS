@@ -10,7 +10,7 @@
 vocab	update	ab-slots	BOOT_SLOTS=y,OTA_SIG_MANDATORY=y,KEY_ROTATION=y	signed images in two slots with a boot confirmation and a key set the offline root can rotate
 vocab	update	host-replaced	BOOT_SLOTS=n	the host replaces the image; the guest keeps no slots
 vocab	energy	mains	-	mains or a vehicle supply: no energy budget decides the scheduler
-vocab	energy	mixed	-	mains and battery both occur (a laptop, a robot of any type)
+vocab	energy	mixed	-	mains and battery both occur (a desktop that may be a laptop, a robot of any type)
 vocab	energy	battery-first	ENERGY=y	a battery: utilisation tracking and the energy model run
 vocab	assurance	none	-	no external regime
 vocab	assurance	functional-safety	RT_HARD=y	a functional-safety regime (IEC 61508 family, ISO 13849) needs bounded timing
@@ -41,7 +41,8 @@ domain	iot-hmi	P1,P2	ab-slots	battery-first	security-baseline	vendor-signed	repo
 domain	wearable	P1	ab-slots	battery-first	security-baseline	vendor-signed	report-only	intermittent	local-console	none	bootmeta-only
 domain	gateway	P6	ab-slots	mains	security-baseline	vendor-signed	restart-server	lan-wan	console-lockdown	signed-minimal	tpm-nv
 domain	desktop	P2	ab-slots	mixed	security-baseline	vendor-signed	report-only	lan-wan	console-lockdown	signed-minimal	tpm-nv
-domain	ia	P2	ab-slots	mixed	security-baseline	vendor-signed	report-only	lan-wan	console-lockdown	none	tpm-nv
+domain	laptop	P2	ab-slots	battery-first	security-baseline	vendor-signed	report-only	lan-wan	console-lockdown	signed-minimal	tpm-nv
+domain	ia	P2	ab-slots	mixed	security-baseline	vendor-signed	report-only	lan-wan	console-lockdown	signed-minimal	tpm-nv
 domain	server	P3	ab-slots	mains	security-baseline	vendor-signed	restart-server	lan-wan	console-lockdown	signed-minimal	tpm-nv
 domain	microvm	P3	host-replaced	mains	security-baseline	host-vouched	report-only	host-virtual	console-lockdown	none	bootmeta-only
 # ptprot<TAB>domain<TAB>riscv64<TAB>aarch64<TAB>x86_64
@@ -49,7 +50,7 @@ domain	microvm	P3	host-replaced	mains	security-baseline	host-vouched	report-only
 #   none-hv: the hypervisor excludes the key; off: not asked. A Hardened domain is never `off`; a cell that disagrees with the defaults fails.
 # ptboard<TAB>board symbol<TAB>isa<TAB>coverage<TAB>why     (coverage: none-isa, none-cpu, by-cpu)
 ptprot	generic	off	off	off
-ptprot	robot	off	off	off
+ptprot	robot	none-isa	key	key
 ptprot	industrial	off	off	off
 ptprot	automotive	off	off	off
 ptprot	firmware	none-isa	key	key
@@ -57,6 +58,7 @@ ptprot	iot-hmi	none-isa	key	key
 ptprot	wearable	none-isa	key	key
 ptprot	gateway	none-isa	key	key
 ptprot	desktop	none-isa	none-hv	key
+ptprot	laptop	none-isa	none-hv	key
 ptprot	ia	none-isa	none-hv	key
 ptprot	server	none-isa	none-hv	key
 ptprot	microvm	none-isa	key	key
@@ -66,7 +68,9 @@ ptram	wearable	65536	embedded class; no wearable carries more than a few GiB
 ptram	iot-hmi	262144	SBC class; boards stop at tens of GiB, an edge box at a few hundred
 ptram	gateway	262144	SBC class; an edge or telecom box of up to 256 GiB
 ptram	microvm	262144	SBC class; a guest is never larger than a host of that size
+ptram	robot	262144	SBC class; a robot's compute board or edge box of up to 256 GiB
 ptram	desktop	4194304	desktop class; Xeon 600 and Xeon W-3500 take 4 TiB, Threadripper PRO 9000 and Xeon W-2500 2 TiB (vendor spec pages)
+ptram	laptop	4194304	the desktop's target: a laptop holds less, and the pool is sized for the larger
 ptram	ia	4194304	desktop class; Xeon 600 and Xeon W-3500 take 4 TiB, Threadripper PRO 9000 and Xeon W-2500 2 TiB (vendor spec pages)
 ptboard	BOARD_VF2	riscv64	none-isa	JH7110 is riscv64: no supervisor key hardware
 ptboard	BOARD_K1	riscv64	none-isa	SpacemiT K1 is riscv64: no supervisor key hardware

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The sealer's pass over the security ring. Pure, so the kernel `seclog` task and the host tests share one copy.
-//! A seal runs on the first pass, every `seal_s`, `urgent_s` after a high-value record, after a loss, and when forced.
-//! An off-period seal is urgent and draws on its own daily budget, separate from declarations. A TPM takes at most `86400 / seal_s + urgent_per_day + declaration_per_day` seals in a day.
+//! A seal runs on the first pass, every `seal_s`, `urgent_s` after an urgent record, after a loss, and when forced.
+//! An off-period seal is urgent and draws on its own daily budget, separate from declarations. A high-value record that is not urgent, or whose budget
+//! is spent, waits `waiting_s` at most. A TPM takes at most `86400 / min(seal_s, waiting_s) + urgent_per_day + declaration_per_day` seals in a day.
 
 use crate::ack::{Page, CLAIMS};
 use crate::chain::Sealer;
@@ -58,12 +59,13 @@ pub fn land(host: &mut dyn Host, tries: usize, kind: u16, payload: &[u8]) -> Opt
     seq
 }
 
-/// Periods and budgets for one pass (`SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`, `SEC_LOG_URGENT_PER_DAY`, plus the declaration budget), and the timebase rate.
+/// Periods and budgets for one pass (`SEC_LOG_SEAL_S`, `SEC_LOG_SEAL_URGENT_S`, `SEC_LOG_SEAL_WAITING_S`, `SEC_LOG_URGENT_PER_DAY`, plus the declaration budget), and the timebase rate.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub hz: u64,
     pub seal_s: u64,
     pub urgent_s: u64,
+    pub waiting_s: u64,
     pub urgent_per_day: u32,
     pub declaration_per_day: u32,
 }
@@ -112,6 +114,8 @@ pub struct Pass<const LOG: usize> {
     nclaims: usize,
     last_seal: u64,
     urgent_since: Option<u64>,
+    /// A high-value record is waiting that no seal covers yet, urgent or not.
+    waiting: bool,
     /// Start of the day the urgent budget is counting.
     day: u64,
     urgent_used: u32,
@@ -147,6 +151,7 @@ impl<const LOG: usize> Pass<LOG> {
             nclaims: 0,
             last_seal: now,
             urgent_since: None,
+            waiting: false,
             day: now,
             urgent_used: 0,
             declaration_used: 0,
@@ -187,7 +192,9 @@ impl<const LOG: usize> Pass<LOG> {
         if self.s.unsealed() == 0 {
             return None;
         }
-        let period = !self.sealed || now.wrapping_sub(self.last_seal) >= cfg.seal_s * cfg.hz;
+        let since = now.wrapping_sub(self.last_seal);
+        let owed = self.waiting || self.uncovered || self.candidate.is_some();
+        let period = !self.sealed || since >= cfg.seal_s * cfg.hz || (owed && since >= cfg.waiting_s * cfg.hz);
         let wanted = self.candidate.is_some() || self.uncovered || self.urgent_since.is_some_and(|t| now.wrapping_sub(t) >= cfg.urgent_s * cfg.hz);
         if !(force || period || wanted) {
             return None;
@@ -200,8 +207,7 @@ impl<const LOG: usize> Pass<LOG> {
             if now.wrapping_sub(self.day) >= 86_400 * cfg.hz {
                 (self.day, self.urgent_used, self.declaration_used) = (now, 0, 0);
             }
-            let spaced = now.wrapping_sub(self.last_seal) >= cfg.urgent_s * cfg.hz;
-            if !spaced {
+            if since < cfg.urgent_s * cfg.hz {
                 return None;
             }
             let declaration = self.candidate.as_ref().map_or(self.uncovered, |c| c.declaration);
@@ -240,11 +246,13 @@ impl<const LOG: usize> Pass<LOG> {
                     let skipped = self.s.skip_to(env.seq);
                     declared |= self.note_loss(skipped, host);
                     if self.s.fold(&env, &p) {
-                        let class = (env.kind == kind::EVENT).then(|| Event::decode(&p).and_then(|e| e.class.known())).flatten();
+                        let event = (env.kind == kind::EVENT).then(|| Event::decode(&p)).flatten();
+                        let class = event.and_then(|e| e.class.known());
                         self.classes[(env.seq % LOG as u64) as usize] = class.map_or(0, |c| c as u8);
                         if let Some(c) = class {
                             self.folded[c as usize] += 1;
-                            if c.high_value() && self.urgent_since.is_none() {
+                            self.waiting |= c.high_value();
+                            if self.urgent_since.is_none() && event.is_some_and(|e| e.urgent()) {
                                 self.urgent_since = Some(now);
                             }
                         }
@@ -383,6 +391,11 @@ impl<const LOG: usize> Pass<LOG> {
         land(host, LOG, kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode());
     }
 
+    /// The seal being taken covers every record folded so far.
+    fn covered_from_here(&mut self) {
+        (self.urgent_since, self.waiting, self.uncovered) = (None, false, false);
+    }
+
     /// Take a seal. Returns the record's sequence, or `None` while a retry is still due: nothing is published, and the failed extend keeps its counter.
     /// After [`HW_TRIES`] failures, or when `force`d, this seal and every later one are advisory.
     fn seal(&mut self, hw: Option<&mut dyn Hw>, host: &mut dyn Host, now: u64, hz: u64, force: bool) -> Option<u64> {
@@ -393,8 +406,7 @@ impl<const LOG: usize> Pass<LOG> {
             if self.candidate.is_none() {
                 let counter = h.increment()?;
                 self.candidate = Some(Candidate { state: self.s, counter, declaration: self.uncovered });
-                self.urgent_since = None;
-                self.uncovered = false;
+                self.covered_from_here();
             }
             self.candidate.as_ref()?.extend(h, retry)
         });
@@ -417,8 +429,7 @@ impl<const LOG: usize> Pass<LOG> {
             self.s.commit_candidate(&seal, covered);
             seal
         } else {
-            self.urgent_since = None;
-            self.uncovered = false;
+            self.covered_from_here();
             self.s.seal(false, 0, None, self.flags)
         };
         if seal.flags & FLAG_DIVERGED != 0 {

@@ -77,12 +77,12 @@ fn pstore_recovery_follows_the_recorder() {
 #[cfg(feature = "effect-irreversible-durable")]
 mod on {
     use super::*;
-    use crate::effect_gate::{Why, KIND_NET_EGRESS};
+    use crate::effect_gate::{Standing, Why, KIND_NET_EGRESS};
     use crate::medium::PowerCut;
     use crate::tests::fresh_in_place;
 
-    fn restricted(_tid: u32, _kind: u8) -> u8 {
-        3
+    fn restricted(_tid: u32, _kind: u8) -> Standing {
+        Standing::Row(3)
     }
 
     #[test]
@@ -288,7 +288,7 @@ mod off {
         assert_eq!(logger_ring_len(), 0, "a full row records nothing");
         assert!(durable_effects().is_empty());
 
-        fn cautious(_: u32, _: u8) -> u8 { 1 }
+        fn cautious(_: u32, _: u8) -> effect_gate::Standing { effect_gate::Standing::Row(1) }
         effect_gate::set_envelope_probe(cautious);
         issue(&unlink(9), || ()).expect("a cautious row lets an unlink through");
         effect_gate::clear_envelope_probe_for_test();

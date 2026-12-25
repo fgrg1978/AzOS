@@ -22,6 +22,9 @@
 // linker-x86_64.ld ASSERTs its literal against this: a drift fails to link.
 .globl _kernel_va_offset_check
 .set _kernel_va_offset_check, {kva}
+// The linker scripts refuse an image the other CPUs' start tables cannot map.
+.globl _x86_image_max_check
+.set _x86_image_max_check, {image_max}
 .equ KVA_ROOT_SLOT, ((KVA >> 39) & 511)
 .equ KVA_LA57_SLOT, ((KVA >> 48) & 511)
 .equ KVA_PDPT_SLOT, ((KVA >> 30) & 511)

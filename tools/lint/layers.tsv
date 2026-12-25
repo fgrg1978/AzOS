@@ -12,6 +12,7 @@
 0	azos_bytepipe
 0	azos_common
 0	azos_config
+0	azos_fdt_write
 0	azos_hwbus_match
 0	azos_idl
 0	azos_idl_macros
@@ -42,6 +43,7 @@
 1	azos_caps_ipc_api
 1	azos_arch_riscv64
 1	azos_arch_x86_64
+1	azos_uefi
 1	azos_chaos
 1	azos_crng
 1	azos_crypto

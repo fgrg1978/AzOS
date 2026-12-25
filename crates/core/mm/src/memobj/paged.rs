@@ -45,16 +45,6 @@ pub struct PagedInfo {
     pub in_flight: u64,
 }
 
-/// The bytes of a cache frame.
-///
-/// # Safety
-/// This table holds the frame for as long as the slice lives: resident under the table lock, or pinned by `flushing`.
-/// The direct map covers it.
-pub(super) unsafe fn frame_bytes<'a>(phys: usize) -> &'a mut [u8] {
-    // SAFETY: the caller's contract above.
-    unsafe { core::slice::from_raw_parts_mut(crate::addr::phys_to_virt(phys) as *mut u8, azos_arch::PAGE_SIZE) }
-}
-
 pub(super) fn paged_slot(regions: &MemObjTable, r: u32) -> Result<usize, MemObjError> {
     let i = live_index(regions, r)?;
     if regions[i].kind == MemKind::Paged && regions[i].paged.is_some() {
@@ -194,6 +184,17 @@ const EVICT_LOOK: usize = 4 * EVICT;
 /// stream leaves them behind it), written back when none is clean; a full cache gives back anybody's. What is mapped for
 /// writing or pinned stays, so the share is passed only by pages that cannot go. No lock held.
 fn make_cache_room(r: u32, payer: u32, n: usize) {
+    if cache_share::no_row(payer) {
+        for i in 0..slots() {
+            // The slot may be another file's in the next hold: what is passed over then keeps its row until the next sweep.
+            let mut from = Some(0);
+            while let Some(k) = from {
+                let mut regions = MEMOBJS.lock();
+                let o = &mut regions[i];
+                from = if o.paged.is_some() { o.pages.repay(k, cache_share::sweeper()) } else { None };
+            }
+        }
+    }
     match cache_share::over(payer, n) {
         None => {}
         Some(cache_share::NONE) => {
@@ -464,10 +465,11 @@ fn paged_io(r: u32, off: usize, len: usize, write: bool, copy: &mut Move<'_>) ->
                 drop(regions);
                 return if done > 0 { Ok((done, newly)) } else { Err(MemObjError::Busy.into()) };
             } else {
-                // SAFETY: a resident page of the object, with the table locked.
-                let frame = unsafe { frame_bytes(phys) };
                 let at = pos % page;
-                let moved = copy(done, &mut frame[at..at + n]).min(n);
+                // A resident page of the object, with the table locked.
+                let Some(moved) = crate::pmm::with_frame_bytes(phys, |frame| copy(done, &mut frame[at..at + n]).min(n)) else {
+                    return Err(MemObjError::BadArg.into());
+                };
                 due = ahead::used(o, idx).then_some(idx);
                 if write && moved > 0 {
                     newly += usize::from(!o.pages.has(Mark::Dirty, idx));
@@ -601,9 +603,9 @@ fn writeback_run(r: u32, k: usize) -> Result<(usize, usize), PagedError> {
             o.pages.put(Mark::Flushing, idx, true);
             (idx, st.backing, st.key, paged_file_off(&st, idx), st.size, phys)
         };
-        // SAFETY: `Mark::Flushing` is honoured by the clean drop, the forget, the close and the kernel's write; the caller's reference keeps the object, so no last release frees the frame.
-        let src = unsafe { frame_bytes(phys) };
-        let res = crate::pager::write_back_page(backing, &key, off, size, src);
+        // `Mark::Flushing` is honoured by the clean drop, the forget, the close and the kernel's write; the caller's reference keeps the object, so no last release frees the frame.
+        let res = crate::pmm::with_frame_read(phys, |src| crate::pager::write_back_page(backing, &key, off, size, src))
+            .unwrap_or(Err(crate::pager::PageIoError::Io));
         {
             let mut regions = MEMOBJS.lock();
             let i = paged_slot(&regions, r)?;

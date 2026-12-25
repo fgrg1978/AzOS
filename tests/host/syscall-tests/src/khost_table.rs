@@ -32,7 +32,7 @@ fn every_hosted_interface_has_exactly_one_row() {
 
 // Canary: declare `takes_caps: true` for `key::GPIO`'s row (or drop the `Cap` from `Uart::attach`): that line fails.
 #[test]
-fn only_uart_adc_vm_display_memctl_keys_and_sound_requests_may_carry_capability_entries() {
+fn listed_interfaces_take_caps() {
     let listed = |k: u16| {
         k == key::UART
             || k == key::ADC
@@ -41,6 +41,7 @@ fn only_uart_adc_vm_display_memctl_keys_and_sound_requests_may_carry_capability_
             || k == key::MEMCTL
             || k == key::KEYS
             || k == key::FRAME
+            || k == key::I2C
             || k == key::SOUND
     };
     let hosted: Vec<(u16, bool)> = crate::khost::hosted_keys().collect();

@@ -118,7 +118,6 @@ ipc-send-badge-canary = []
 invoke-unknown-op-invalid-canary = []
 ring-restrict-op-honoured-canary = []
 handover-op-honoured-canary = []
-port-object-known-canary = []
 # Gate canary: the reserved debug class is served (answers 0).
 debug-class-live-canary = []
 # Gate canaries of the v1 rule that an unknown value is `Unsupported`: an
@@ -133,6 +132,8 @@ selector-unknown-invalid-canary = []
 schedctl-time-us-canary = []
 # Gate canary: an unmap rounds its address down (`unaligned_unmap_is_refused`).
 munmap-rounds-start-canary = []
+# Gate canary: every system call turns a short loop first (`tools/bench/bench_alarm.py canary`).
+bench-slow-canary = []
 futex-unknown-op-invalid-canary = []
 # Gate canary of the ring calls' register rule: a non-zero `a1`/`a2` of
 # `SYS_RING_SETUP`/`SYS_RING_ENTER` passes.
@@ -268,8 +269,8 @@ hv = ["dep:azos_hv"]
 # Kernel feature `virtio-snd` (Kconfig DRV_VIRTIO_SND): the `Sound` endpoint
 # over the virtio-sound device (`azos_devhost::sound_host`).
 virtio-snd = ["azos_devhost/virtio-snd"]
-# Kernel feature `energy` (Kconfig ENERGY): the `power` endpoint's energy policy
-# operations (`POWER_OP_POLICY_*`) reach `azos_sched::energy`; without it they
+# Kernel feature `energy` (Kconfig ENERGY): the `energypolicy` endpoint's
+# operations (`EnergyPolicy`) reach `azos_sched::energy`; without it they
 # answer `-ENOSYS`.
 energy = ["azos_sched/energy"]
 # ktest builds: the IPC fast path's per-slot hit counters, which only the
@@ -277,8 +278,8 @@ energy = ["azos_sched/energy"]
 ktest = []
 # Kernel feature `chaos`: `trap::irq` counts the timer ticks the ktest `chaos_timer_wake_late_is_not_a_storm` reads (with `ktest`).
 chaos = []
-# Gate canaries of `src/trap` (trap-tests): a memory-limit demand fault killed as SIGSEGV with no record; a refused call of a non-native task answers the native word.
-mm-quota-as-segv-canary = []
+# Gate canaries of `src/trap` (trap-tests): a first touch that finds no free frame killed as a bad pointer; a refused call of a non-native task answers the native word.
+demand-oom-as-segv-canary = []
 personality-refusal-native-word-canary = []
 # Kernel feature `personality-linux` (Kconfig PERSONALITY_LINUX): `src/linux.rs`, the Linux personality's
 # translation, and the spawn paths that start a Linux task.
@@ -318,6 +319,7 @@ child-cap-any-caller-canary = []
 child-cap-ancestry-canary = []
 child-cap-linux-only-canary = []
 spawn-mint-unclaimed-canary = []
+opened-file-is-a-root-canary = []
 spawn-mint-claim-kept-canary = []
 # D6 canary: a child the ring-3 runtime hosts gets no startup block, so the
 # runtime starts on its defaults (the console, `/`) and the descriptors and
@@ -328,6 +330,9 @@ hosted-startup-canary = []
 # refuse a call made where it may not block (under a spinlock). The ktest
 # `kernel_endpoint_call_is_refused_under_a_spinlock` must go red.
 kcall-atomic-canary = []
+# Canary, never in a real build: the kernel asks a ring-3 driver to suspend with a badge that may only observe (syscall-tests
+# `suspend_notice_tests`, ktest `suspend_notice_reaches_a_driver`).
+notice-no-exec-canary = []
 # Canaries, never in a real build (ktests `a_user_call_with_a_deadline_to_a_hung_server_ends_at_it`,
 # `a_user_call_without_a_deadline_takes_the_handoff`): see `azos_devif::call_slot::call_wait_for`.
 call-deadline-handoff-canary = ["azos_devif/call-deadline-handoff-canary"]
@@ -385,9 +390,9 @@ linux-tkill-process-canary = []
 linux-wait-exited-canary = []
 # Canaries: a fork child (`SYS_FOREIGN_FORK`) inherits no
 # descriptor (the hosted runtime's fork rows go red), or keeps every parent
-# handle the way the reverted copy did (ipctest phase C's forked
-# stranger resolves its parent's port, region and ring: the `fork: parent's
-# runtime handles stale in the child canary` rows go red). Never in a real build.
+# handle the way the reverted copy did (the copy of abichild's `foreign-fork`
+# mode resolves its parent's port and region: the `fork: stale parent handles
+# canary` rows go red). Never in a real build.
 native-fork-no-inherit-canary = []
 native-fork-copy-canary = []
 # Canary: native and Linux `mmap` map read-write whatever
@@ -400,6 +405,8 @@ fork-chunks-within-base-canary = []
 clone-invariant-silent-canary = []
 # Host canaries of `ipc_handlers` (syscall-tests typed_ipc.rs).
 shm-partial-map-kept-canary = []
+# Canary (host row, syscall-tests): the pass's deadline does not reach a queued block request.
+ring-block-deadline-dropped-canary = []
 shm-map-no-recheck-canary = []
 buf-sink-rights-ignored-canary = []
 shm-release-record-kept-canary = []
@@ -512,9 +519,21 @@ lx-map-per-id = ["lx-loader"]
 # Kconfig LX_SERVER_PER_DEVICE: a class server serves one device, so a task that
 # verified one leaf may not verify another.
 lx-server-per-device = ["lx-map-per-id"]
-# Canary, never in a real build: a task's module tokens are not
-# dropped at its exit (`tests/host/syscall-tests`, `module_tokens`).
+# Canary, never in a real build: a module token is not dropped
+# with its process (`tests/host/syscall-tests`, `module_tokens`).
 module-token-leak-canary = ["lx-loader"]
+# Canary, never in a real build: a module token is bound to the task that verified,
+# not to its Domain and address space (`tests/host/syscall-tests`, `module_tokens`).
+module-receipt-by-tid-canary = ["lx-loader"]
+# ... a full table evicts a live token.
+module-receipt-evict-canary = ["lx-loader"]
+# ... a token's Domain, or its address space, is not compared.
+module-receipt-cross-domain-canary = ["lx-loader"]
+module-receipt-any-space-canary = ["lx-loader"]
+# ... an exec keeps the old image's token.
+module-token-exec-canary = ["lx-loader"]
+# ... the holder is read before the table's lock.
+module-holder-early-canary = ["lx-loader"]
 # Host canary, never in a real build: a module name with no row in the digest
 # table is admitted (`tests/host/syscall-tests`, `module_tokens::verdict`).
 module-unlisted-canary = ["lx-loader"]
@@ -549,6 +568,10 @@ nicq-no-stamp-flush-canary = []
 # The kick closes its batch only while the queue is still taken (the batch stays
 # open on the stack's NIC when the taker's receive ring fails mid-kick).
 nicq-gated-close-canary = []
+# A NIC with no room loses the frame instead of leaving its slot on the ring (`full_nic_keeps_the_frames` goes red).
+nicq-full-nic-drops-canary = []
+# A transmit descriptor's unknown flag or field is ignored (`unknown_field_is_refused` goes red).
+nicq-unknown-field-canary = []
 # An unconfirmed `SYS_CAP_REVOKE` answers `Busy` and drops the replacement handle (host canary, syscall-tests
 # `pending_revoke_says_so`).
 revoke-pending-drops-handle-canary = []
@@ -588,6 +611,8 @@ digest-recheck-canary = []
 digest-removable-trusted-canary = []
 # image_cache: `forget_fs` drops nothing.
 image-forget-noop-canary = []
+# image_by_name: changed bytes under a shipped name start under its row (the kernel feature of the same name).
+image-digest-skip-canary = []
 # The Robot application domain: the motor and robot-sensor syscalls
 # reach the real robot crates. Off, they reach `src/no_robot.rs` (no motor,
 # no IMU/GPS) and the robot crates are not linked. The kernel's own

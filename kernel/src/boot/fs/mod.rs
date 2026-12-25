@@ -52,6 +52,21 @@ pub(crate) fn fs_wb_wake() {
     }
 }
 
+/// Reads sector 0 until a wait has slept: a disk that answers before the waiter lists itself wakes nobody, and one read proves little.
+/// Bounded, so a disk whose waits never sleep still says 0.
+fn read_until_a_wait_sleeps(s0: &mut [u8; 512], counts: fn() -> (u32, u32)) -> bool {
+    const READS: usize = 64;
+    for _ in 0..READS {
+        if azos_drv_block::blkdev::read_quiet(0, 1, s0).is_err() {
+            return false;
+        }
+        if counts().1 != 0 {
+            break;
+        }
+    }
+    true
+}
+
 /// Writes the FAT32 cache's dirty lines back. Never real-time: an RT task does no block I/O.
 fn fs_writeback_task(_: usize) {
     use core::sync::atomic::Ordering::SeqCst;
@@ -59,7 +74,7 @@ fn fs_writeback_task(_: usize) {
     // One read from task context, then the driver's counts. `taken` > 0 and `slept` > 0: a waiter slept and the line woke it.
     if azos_drv_virtio::virtio::blk::irq_mode() {
         let mut s0 = [0u8; 512];
-        let _ = azos_drv_block::blkdev::read_quiet(0, 1, &mut s0);
+        let _ = read_until_a_wait_sleeps(&mut s0, azos_drv_virtio::virtio::blk::blk_irq_counts);
         let (taken, slept) = azos_drv_virtio::virtio::blk::blk_irq_counts();
         kprintln!("[VIRTIO-BLK] by interrupt: {} taken, {} waits slept", taken, slept);
     }
@@ -67,7 +82,7 @@ fn fs_writeback_task(_: usize) {
     #[cfg(feature = "nvme")]
     if azos_drv_block::nvme::irq_mode() {
         let mut s0 = [0u8; 512];
-        let rd = azos_drv_block::blkdev::read_quiet(0, 1, &mut s0).is_ok();
+        let rd = read_until_a_wait_sleeps(&mut s0, azos_drv_block::nvme::irq_counts);
         let fl = azos_drv_block::blkdev::flush();
         let (taken, slept) = azos_drv_block::nvme::irq_counts();
         kprintln!("[NVME] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x})",
@@ -78,7 +93,7 @@ fn fs_writeback_task(_: usize) {
     #[cfg(feature = "ahci")]
     if azos_drv_block::ahci::irq_mode() {
         let mut s0 = [0u8; 512];
-        let rd = azos_drv_block::blkdev::read_quiet(0, 1, &mut s0).is_ok();
+        let rd = read_until_a_wait_sleeps(&mut s0, azos_drv_block::ahci::irq_counts);
         let fl = azos_drv_block::blkdev::flush();
         let (taken, slept) = azos_drv_block::ahci::irq_counts();
         kprintln!("[AHCI] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x})",

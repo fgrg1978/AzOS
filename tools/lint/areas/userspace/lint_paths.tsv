@@ -3,6 +3,7 @@
 # Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
 user image layout lint	userspace/** third_party/ports/** sdk/** arch/** @kconfig *.ld *.lds *config.toml tools/build/** tools/build/sdk_cargo.py tools/lint/host_cfg_features.py
 accept thread lint	userspace/**
+user page size lint	userspace/** sdk/** crates/core/libsys/** crates/core/libsys-macros/** crates/core/stdrt/** crates/core/rt-core/** tools/lint/host_cfg_features.py
 user images	tools/image/** tools/build/** userspace/** @kconfig
 sdk keys	tools/build/** sdk/** userspace/services/**
 user image ISA	Makefile tools/build/** tests/host/gate-tools-tests/test_configured_build.py userspace/** sdk/** @kconfig

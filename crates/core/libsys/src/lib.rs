@@ -121,8 +121,12 @@ pub mod fs;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ipc;
 pub mod mem;
+#[cfg(all(not(target_arch = "riscv32"), feature = "input-wire"))]
+pub mod input_map;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod net;
+#[cfg(not(target_arch = "riscv32"))]
+pub mod module;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod pi;
 #[cfg(not(target_arch = "riscv32"))]
@@ -138,7 +142,7 @@ pub use task_page::{TaskPage, VdsoSensorValue, VdsoTaskCounters};
 pub mod thread;
 pub mod time;
 pub use azos_abi::call_error;
-pub use azos_abi::cap::{rights, targets, Cap, CapPerms, CapRef, CapTarget, HandleWord};
+pub use azos_abi::cap::{rights, targets, Cap, CapPerms, CapRef, CapTarget, DirRights, HandleWord};
 #[cfg(not(target_arch = "riscv32"))]
 pub use azos_abi::fs::{NodeKind, OpenFlags, Stat};
 #[cfg(not(target_arch = "riscv32"))]
@@ -165,17 +169,17 @@ use azos_abi::syscall_nr::{
     SYS_SLEEP_UNTIL, SLEEP_RELATIVE,
 };
 
-// Sensor type IDs: the badge of a `sensor.<type>` endpoint (`dev::lookup(key::SENSOR, ty)`)
-pub const SENSOR_TYPE_IMU: u64 = azos_abi::sensor_sample::instance::IMU as u64;
-pub const SENSOR_TYPE_ODOM: u64 = azos_abi::sensor_sample::instance::ODOM as u64;
-pub const SENSOR_TYPE_ENCODER: u64 = azos_abi::sensor_sample::instance::ENCODER as u64;
-pub const SENSOR_TYPE_RANGE: u64 = azos_abi::sensor_sample::instance::RANGE as u64;
-pub const SENSOR_TYPE_BATTERY: u64 = azos_abi::sensor_sample::instance::BATTERY as u64;
-pub const SENSOR_TYPE_GPS: u64 = azos_abi::sensor_sample::instance::GPS as u64;
-pub const SENSOR_TYPE_LIDAR: u64 = azos_abi::sensor_sample::instance::LIDAR as u64;
-pub const SENSOR_TYPE_GPIO_FLAGS: u64 = azos_abi::sensor_sample::instance::FLAGS as u64;
-pub const SENSOR_TYPE_CAMERA: u64 = azos_abi::sensor_sample::instance::CAMERA as u64;
-pub const SENSOR_TYPE_POWER: u64 = azos_abi::sensor_sample::instance::POWER as u64;
+// The board's own sensors by instance: the badge of a `sensor.<n>` endpoint (`dev::lookup(key::SENSOR, n)`)
+pub const SENSOR_INSTANCE_IMU: u64 = azos_devif::sensor::instance::IMU as u64;
+pub const SENSOR_INSTANCE_ODOM: u64 = azos_devif::sensor::instance::ODOM as u64;
+pub const SENSOR_INSTANCE_ENCODER: u64 = azos_devif::sensor::instance::ENCODER as u64;
+pub const SENSOR_INSTANCE_RANGE: u64 = azos_devif::sensor::instance::RANGE as u64;
+pub const SENSOR_INSTANCE_BATTERY: u64 = azos_devif::sensor::instance::BATTERY as u64;
+pub const SENSOR_INSTANCE_GPS: u64 = azos_devif::sensor::instance::GPS as u64;
+pub const SENSOR_INSTANCE_LIDAR: u64 = azos_devif::sensor::instance::LIDAR as u64;
+pub const SENSOR_INSTANCE_GPIO_FLAGS: u64 = azos_devif::sensor::instance::FLAGS as u64;
+pub const SENSOR_INSTANCE_CAMERA: u64 = azos_devif::sensor::instance::CAMERA as u64;
+pub const SENSOR_INSTANCE_POWER: u64 = azos_devif::sensor::instance::POWER as u64;
 
 /// The filter profiles of [`domain::filter`].
 pub use azos_abi::invoke::{PROFILE_MINIMAL, PROFILE_UNRESTRICTED};
@@ -204,9 +208,16 @@ pub fn vdso_uptime_ms() -> u64 {
     gate(|| unsafe { vdso_read_u64(24) }, || uptime_ecall() / 1_000_000) // uptime_ms at byte offset 24
 }
 
-/// Frequency of the `time` counter in Hz, or 0 when the kernel publishes none or the page is of another layout major.
+/// Rate of the kernel's clock in Hz ([`uptime`]'s unit), or 0 when the kernel publishes none or the page is of another layout major.
+/// Not the rate of the counter an instruction reads: that is [`vdso_counter_hz`].
 pub fn vdso_timebase_hz() -> u64 {
     gate(page_timebase_hz, || 0)
+}
+
+/// Rate in Hz of the counter ring 3 reads itself (`rdtime`, `cntvct_el0`, `rdtsc`), or 0 where the page gives it no counter.
+pub fn vdso_counter_hz() -> u64 {
+    // SAFETY: the page is mapped at the base for every user task; the word lies in it.
+    gate(|| azos_abi::time::counter_hz(page_timebase_hz(), unsafe { vdso_read_u64(azos_abi::vdso::VDSO_COUNTER_MULT_OFFSET) }), || 0)
 }
 
 fn page_timebase_hz() -> u64 {
@@ -278,7 +289,8 @@ fn counter() -> u64 {
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) c, options(nomem, nostack)); }
     #[cfg(target_arch = "aarch64")]
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) c, options(nomem, nostack)); }
+    // The `isb` orders the read after earlier instructions, as in the kernel's clock.
+    unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c, options(nostack, preserves_flags)); }
     // `CR4.TSD` is clear, so `rdtsc` runs in ring 3.
     #[cfg(target_arch = "x86_64")]
     {
@@ -336,9 +348,10 @@ pub fn vdso_abi_version() -> azos_abi::version::Version {
     azos_abi::version::Version::from_word(vdso_word(azos_abi::vdso::VDSO_ABI_VERSION_OFFSET))
 }
 
-/// The running kernel's page size, from the vDSO word; never below [`PAGE_SIZE`] once [`check_page_word`] holds.
+/// The running kernel's page size, read once at program start; no libsys constant names one.
+#[inline]
 pub fn page_size() -> usize {
-    vdso_word(azos_abi::vdso::VDSO_PAGE_SIZE_OFFSET) as usize
+    azos_rt_core::page::size()
 }
 
 fn vdso_word(offset: usize) -> u32 {
@@ -346,14 +359,9 @@ fn vdso_word(offset: usize) -> u32 {
     unsafe { vdso_read_u32(offset) }
 }
 
-/// Is the kernel's page word one this program can run on (layout 1.2 or newer, a power of two from the floor to 64 KiB)?
-pub fn check_page_word() -> bool {
-    page_word_valid(vdso_layout_version(), page_size() as u32, PAGE_SIZE)
-}
-
-/// Does the running kernel serve this program's ABI (the same major, a minor at least ours) and publish a page size it runs on?
+/// Does the running kernel serve this program's ABI (the same major, a minor at least ours)? Its page size was checked at start ([`page_size`]).
 pub fn abi_matches() -> bool {
-    kernel_serves(vdso_abi_version()) && check_page_word()
+    kernel_serves(vdso_abi_version())
 }
 
 /// The ELF note naming the ABI this program was built against; the loader refuses a mismatch.
@@ -745,9 +753,6 @@ pub use azos_abi::sensor_sample::{sample_is_fresh_ns, SENSOR_SAMPLE_FLAG_SYNTHET
 /// The `a1` on which a `syscall-abi-canary` kernel flips a callee-saved bit on the trap exit.
 pub use azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1;
 
-/// The smallest page this image was built for; the running kernel's is [`page_size`].
-pub use azos_abi::vdso::PAGE_FLOOR as PAGE_SIZE;
-
 // I/O and handles.
 
 /// Largest single transfer the kernel takes (the POSIX layers' `file_read_typed`); a short count is normal.
@@ -874,7 +879,7 @@ fn console_cap() -> Result<azos_abi::cap::HandleWord, call_error::TableError> {
 pub use azos_abi::syscall_nr::{
     PORT_EVENT_CALLS, PORT_EVENT_CALL_NOTICE, PORT_EVENT_CODE_OFFSET, PORT_EVENT_DOORBELL, PORT_EVENT_IRQ,
     PORT_EVENT_NO_SENDERS, PORT_EVENT_RING, PORT_EVENT_PRESSURE, PORT_EVENT_SOURCE_GONE, PORT_EVENT_TIMER, PORT_EVENT_TRIM,
-    PORT_EVENT_LAZY, PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_IRQ, PORT_SRC_LAZY, PORT_SRC_PRESSURE,
+    PORT_EVENT_LAZY, PORT_EVENT_OBJECT, PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_IRQ, PORT_SRC_LAZY, PORT_SRC_OBJECT, PORT_SRC_PRESSURE,
     PORT_SRC_RING, PORT_SRC_TIMER,
 };
 
@@ -1085,9 +1090,18 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, words: [u64; 4]) -> (isize, u6
 
 pub use mem::{SHM_RO, SHM_RW};
 
-/// Map the kernel's introspection region `key` (`SHM_INSPECT_PUBLIC` or `_ADMIN`) read-only: [`map_region`].
-pub fn inspect_map(key: u32) -> Result<(*const u8, usize), call_error::MemError> {
-    map_region(key)
+/// Map the kernel's introspection region `key` (`SHM_INSPECT_PUBLIC`, `_ADMIN` or a view) read-only, for the rest of the
+/// task, as the words the kernel stores: [`map_region`]. A task maps a region once: a second call is `Busy`, so read all of a
+/// view through one mapping. `Invalid` for the key of any other region, which is not written as words.
+pub fn inspect_map(key: u32) -> Result<&'static [core::sync::atomic::AtomicU64], call_error::MemError> {
+    if !azos_abi::cap::is_inspect_key(key) {
+        return Err(call_error::MemError::Invalid);
+    }
+    let (base, bytes) = map_region(key)?;
+    // SAFETY: a page-aligned mapping of `bytes` that lasts until the program itself unmaps it or releases the region
+    // ([`mem::release`]), which no caller of this does; the kernel stores to an introspection region only as aligned 64-bit
+    // words, and a 64-bit atomic load is a plain load, so a read-only page serves it.
+    Ok(unsafe { core::slice::from_raw_parts(base.cast::<core::sync::atomic::AtomicU64>(), bytes / 8) })
 }
 
 /// Map the region the row grants under `key`: its address and size, or the first refusal (no such capability, the
@@ -1095,7 +1109,7 @@ pub fn inspect_map(key: u32) -> Result<(*const u8, usize), call_error::MemError>
 pub fn map_region(key: u32) -> Result<(*const u8, usize), call_error::MemError> {
     let cap = caps::find::<targets::Shm>(key).map_err(|e| call_error::MemError::from_word(e.word()))?;
     let region = mem::acquire(cap)?;
-    Ok((mem::map(cap)?.as_ptr().cast_const(), region.pages * PAGE_SIZE))
+    Ok((mem::map(cap)?.as_ptr().cast_const(), region.pages * page_size()))
 }
 
 // The user shell's calls and the process startup.
@@ -1107,8 +1121,10 @@ pub use azos_abi::ushell::{
 };
 
 /// Read the startup block `SYS_SPAWN_EX` left (`a1` of `_start`), first thing in `_start`; 0 leaves the
-/// defaults. Whether there was a block. One this program cannot read ends it with `EXIT_STARTUP_REFUSED`.
+/// defaults. Whether there was a block. One this program cannot read ends it with `EXIT_STARTUP_REFUSED`. It also takes the page size
+/// ([`page_size`]), once the vDSO is where the block says.
 pub fn startup_init(a1: usize) -> bool {
+    page_size();
     // SAFETY: `a1` is the entry register the kernel passed; `_start` runs before any thread exists.
     match unsafe { azos_rt_core::startup::init(a1, pipe::adopt_role) } {
         Ok(taken) => taken,
@@ -1134,7 +1150,7 @@ pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> Result<usize, call_error
     console_op(invoke_abi::LOG_CONSOLE_WAIT, [buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ns, 0])
 }
 
-/// The power family's operations and limits (`POWER_OP_*`).
+/// The words of the power family's two interfaces.
 pub use azos_abi::power;
 
 /// The kernel tracer's operations, classes and event ids.
@@ -1163,25 +1179,4 @@ pub fn served_endpoint(name: &[u8]) -> Option<u64> {
 /// The flight, behavior, config and OTA families' operations and limits.
 pub use azos_abi::families;
 
-/// Check module FILE bytes `module` against the kernel's digest table under the 8.3 `name`: a
-/// one-shot token for [`module_map_x`], `Refused`, or `Unsupported` without a module loader.
-pub fn module_verify(module: &[u8], name: &[u8]) -> Result<u64, Status> {
-    let r = domain_op(invoke_abi::DOMAIN_MODULE_VERIFY, [
-        module.as_ptr() as u64, module.len() as u64, name.as_ptr() as u64, name.len() as u64,
-    ]);
-    status_of(r).map(|()| r as u64)
-}
-
-/// Turn the caller's relocated module text at `addr` (page-aligned, its own anonymous memory) from
-/// read-write to read-execute, consuming `token`. `Refused` or `Invalid`.
-pub fn module_map_x(token: u64, addr: u64, len: u64) -> Result<(), Status> {
-    status_of(domain_op(invoke_abi::DOMAIN_MODULE_MAP_X, [token, addr, len, 0]))
-}
-
-/// Say that the entry of the native module made executable at `text` returned success: its rollback floor rises. `true` when kept, `false` when the floor
-/// could not be kept and the posture lets the module run, `Refused` when it could not and the module must be unloaded, `Invalid` when none waits at `text`.
-pub fn module_started(text: u64) -> Result<bool, Status> {
-    let r = domain_op(invoke_abi::DOMAIN_MODULE_STARTED, [text, 0, 0, 0]);
-    status_of(r).map(|()| r == 0)
-}
 }

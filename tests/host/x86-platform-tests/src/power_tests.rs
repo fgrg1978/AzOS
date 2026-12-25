@@ -5,6 +5,7 @@
 use super::acpi::{self, Fadt, Gas, FADT_HW_REDUCED, FADT_RESET_REG_SUP};
 use super::acpi_tests::sdt;
 use super::power::{self, PowerIo, Refused};
+use std::collections::HashMap;
 
 fn s5(body: &[u8]) -> Option<(u8, u8)> {
     acpi::find_s5(&sdt(b"DSDT", body))
@@ -283,9 +284,175 @@ fn the_power_ports_are_the_ones_reserved() {
     let mut got = Vec::new();
     let f = Fadt { pm1b_cnt: 0x684, ..q35() };
     power::for_each_io_port(Some(&f), |a, b| got.push((a, b)));
-    assert_eq!(got, [(0x604, 0x605), (0x684, 0x685), (0xB2, 0xB2), (0xCF9, 0xCF9), (0xCF9, 0xCF9), (0x64, 0x64)]);
+    assert_eq!(got, [(0x604, 0x605), (0x684, 0x685), (0xB2, 0xB2), (0xCF9, 0xCF9), (0xCF9, 0xCF9), (0x92, 0x92), (0x70, 0x71), (0xCF8, 0xCFF), (0x64, 0x64)]);
+    got.clear();
+    let f = Fadt { pm1b_evt: 0x680, pm2_cnt: (0x650, 1), pm_tmr_port: 0x608, gpe: [(0x620, 16), (0x630, 8)], ..with_button() };
+    power::for_each_io_port(Some(&f), |a, b| got.push((a, b)));
+    for block in [(STS, EN + 1), (0x680, 0x683), (0x650, 0x650), (0x608, 0x60B), (0x630, 0x637)] {
+        assert!(got.contains(&block), "{block:x?} in {got:x?}");
+    }
+    assert!(!got.iter().any(|&(a, _)| a == 0x620), "block 0 is offered by name or reserved at the offer");
     got.clear();
     let m = Fadt { iapc_boot_arch: 0, ..microvm() };
     power::for_each_io_port(Some(&m), |a, b| got.push((a, b)));
     assert!(got.contains(&(0xCF9, 0xCF9)) && !got.iter().any(|&(a, _)| a == 0x64 || a == 0x604), "{got:?}");
+}
+
+/// PM1 as the hardware has it: a status bit goes when 1 is written to it.
+#[derive(Default)]
+struct Pm1 {
+    regs: HashMap<u16, u16>,
+    /// The SMI port that raises SCI_EN, 0 for a firmware that never does.
+    smi: u16,
+}
+
+const STS: u16 = 0x600;
+const EN: u16 = 0x602;
+const CNT: u16 = 0x604;
+const PWRBTN: u16 = 1 << 8;
+
+impl PowerIo for Pm1 {
+    fn inb(&mut self, port: u16) -> u8 { self.regs.get(&port).copied().unwrap_or(0) as u8 }
+    fn outb(&mut self, port: u16, v: u8) {
+        if port == self.smi && self.smi != 0 {
+            *self.regs.entry(CNT).or_default() |= 1;
+        }
+        self.regs.insert(port, v.into());
+    }
+    fn inw(&mut self, port: u16) -> u16 { self.regs.get(&port).copied().unwrap_or(0) }
+    fn outw(&mut self, port: u16, v: u16) {
+        let r = self.regs.entry(port).or_default();
+        *r = if port == STS { *r & !v } else { v };
+    }
+    fn outl(&mut self, _: u16, _: u32) {}
+    fn write8(&mut self, _: u64, _: u8) {}
+    fn delay_us(&mut self, _: u64) {}
+}
+
+fn with_button() -> Fadt {
+    Fadt { sci_int: 9, pm1a_evt: STS.into(), pm1_evt_len: 4, gpe: [(0x620, 16), (0, 0)], ..q35() }
+}
+
+#[test]
+fn power_key_arms_alone() {
+    let f = with_button();
+    let key = power::power_key(&f).unwrap();
+    assert_eq!(key.ports().collect::<Vec<_>>(), [(STS, EN + 1)]);
+    let mut m = Pm1 { smi: 0xB2, ..Pm1::default() };
+    m.regs.extend([(STS, 0x8131), (EN, 0x0421), (0x628, 0xFF)]);
+    assert!(power::arm_power_key(&f, &key, &mut m));
+    assert_eq!((m.regs[&STS], m.regs[&EN]), (0, PWRBTN), "no status left, one source");
+    assert!((0x628..0x630).all(|p| m.regs[&p] == 0), "every GPE is off");
+    m.regs.insert(STS, PWRBTN);
+    assert!(power::take_power_key(&key, &mut m));
+    assert_eq!(m.regs[&STS], 0, "the line falls");
+    assert!(!power::take_power_key(&key, &mut m), "one press is one press");
+}
+
+/// The line falls although nobody served the event, and what fired can still be read.
+#[test]
+fn fired_event_is_turned_off() {
+    let gpe = power::Gpe::of(&with_button()).unwrap();
+    assert_eq!((gpe.first, gpe.half), (0x620, 8));
+    let mut m = Pm1::default();
+    m.regs.extend([(0x620, 0x80), (0x628, 0x01), (0x621, 0x06), (0x629, 0x0C), (0x62A, 0xFF)]);
+    assert!(gpe.take(&mut m));
+    assert_eq!((m.regs[&0x621], m.regs[&0x629]), (0x06, 0), "off, its status kept");
+    assert_eq!((m.regs[&0x628], m.regs[&0x62A]), (0x01, 0xFF), "a register with nothing pending is left alone");
+    assert!(!gpe.take(&mut m), "the line is another's");
+}
+
+#[test]
+fn event_block_is_whole_pairs() {
+    let of = |blk, len| power::Gpe::of(&Fadt { gpe: [(blk, len), (0, 0)], ..with_button() });
+    assert!(of(0, 16).is_none() && of(0x620, 0).is_none() && of(0x620, 3).is_none() && of(0xFFF8, 16).is_none());
+    assert_eq!(of(0xFFF0, 16).map(|g| (g.half, g.last())), Some((8, 0xFFFF)));
+    assert!(power::Gpe::of(&Fadt { flags: FADT_HW_REDUCED, ..with_button() }).is_none());
+}
+
+/// A table that puts its events over another register is believed about neither: nobody is given the block, and the kernel does not write zeros to the SMI port.
+#[test]
+fn events_over_another_register() {
+    let at = |blk, len| Fadt { pm2_cnt: (0x650, 1), pm_tmr_port: 0x608, gpe: [(blk, len), (0, 0)], ..with_button() };
+    for (blk, len) in [(0xB0, 4), (0xCF8, 8), (0xCF6, 4), (0x92, 2), (0x70, 2), (0x5FE, 4), (0x604, 2), (0x60A, 4), (0x650, 2)] {
+        let f = at(blk, len);
+        assert!(power::Gpe::of(&f).is_none(), "{blk:#x}+{len}");
+        let mut m = Pm1 { smi: 0xB2, ..Pm1::default() };
+        assert!(!power::arm_power_key(&f, &power::power_key(&f).unwrap(), &mut m), "{blk:#x}+{len}");
+        assert!(m.regs.is_empty(), "nothing was written");
+    }
+    for (blk, len) in [(0x40, 4), (0x20, 2), (0xA0, 4), (0xFE, 4), (0x3F8, 8), (0x3F6, 4), (0x3FE, 4)] {
+        for gpe in [[(blk, len), (0, 0)], [(0x620, 16), (blk, len)]] {
+            let f = Fadt { gpe, ..with_button() };
+            let mut m = Pm1 { smi: 0xB2, ..Pm1::default() };
+            assert!(!power::arm_power_key(&f, &power::power_key(&f).unwrap(), &mut m), "{blk:#x}+{len}");
+            assert!(m.regs.is_empty(), "the timer, the interrupt controllers and the console are not written");
+        }
+    }
+    assert!(power::Gpe::of(&at(0x400, 4)).is_some() && power::Gpe::of(&at(0x100, 4)).is_some());
+    let both = |b1| power::Gpe::of(&Fadt { gpe: [(0x620, 16), b1], ..with_button() });
+    assert!(both((0x62F, 2)).is_none() && both((0x630, 2)).is_some(), "the two blocks are apart");
+}
+
+#[test]
+fn unwanted_button_is_silent() {
+    let f = with_button();
+    let mut key = power::fixed_events(&f).unwrap();
+    key.button = false;
+    let mut m = Pm1 { smi: 0xB2, ..Pm1::default() };
+    assert!(power::arm_power_key(&f, &key, &mut m));
+    assert_eq!(m.regs[&EN], 0);
+    m.regs.insert(STS, PWRBTN);
+    assert!(!power::take_power_key(&key, &mut m));
+    assert_eq!(m.regs[&STS], 0, "a stray status is cleared all the same");
+    let control_method = Fadt { flags: acpi::FADT_PWR_BUTTON, ..f };
+    assert!(power::fixed_events(&control_method).is_some_and(|k| !k.button), "the registers are there, the button is not");
+}
+
+#[test]
+fn legacy_firmware_keeps_the_key() {
+    let f = with_button();
+    let mut m = Pm1::default();
+    m.regs.extend([(STS, 1), (EN, 0x0421)]);
+    assert!(!power::arm_power_key(&f, &power::power_key(&f).unwrap(), &mut m));
+    assert_eq!((m.regs[&STS], m.regs[&EN]), (1, 0x0421));
+}
+
+#[test]
+fn power_key_needs_fixed_hardware() {
+    let none = |f: Fadt| power::power_key(&f).is_none();
+    assert!(none(Fadt { flags: FADT_HW_REDUCED, ..with_button() }));
+    assert!(none(Fadt { flags: acpi::FADT_PWR_BUTTON, ..with_button() }), "a control-method button");
+    assert!(none(Fadt { sci_int: 0, ..with_button() }));
+    assert!(none(Fadt { pm1a_evt: 0, ..with_button() }));
+    assert!(none(Fadt { pm1_evt_len: 2, ..with_button() }));
+    assert!(none(Fadt { pm1a_evt: 0xFFFE, ..with_button() }), "past the port space");
+    assert!(none(Fadt { pm1a_evt: u32::MAX, ..with_button() }));
+    assert!(none(Fadt { pm1a_evt: 0x40, ..with_button() }), "over the interval timer");
+    assert!(none(Fadt { pm1a_evt: 0x3FC, ..with_button() }), "over the console");
+}
+
+#[test]
+fn fadt_names_the_event_blocks() {
+    let mut t = sdt(b"FACP", &vec![0; 244 - 36]);
+    t[46..48].copy_from_slice(&9u16.to_le_bytes());
+    t[56..60].copy_from_slice(&0x600u32.to_le_bytes());
+    t[80..84].copy_from_slice(&0x620u32.to_le_bytes());
+    (t[88], t[92]) = (4, 16);
+    let f = acpi::parse_fadt(&t).unwrap();
+    assert_eq!((f.sci_int, f.pm1a_evt, f.pm1b_evt, f.pm1_evt_len, f.gpe), (9, 0x600, 0, 4, [(0x620, 16), (0, 0)]));
+    t[148] = Gas::IO;
+    t[152..160].copy_from_slice(&0x1800u64.to_le_bytes());
+    assert_eq!(acpi::parse_fadt(&t).unwrap().pm1a_evt, 0x1800, "the X_ form wins");
+}
+
+#[test]
+fn sci_line_follows_its_override() {
+    assert_eq!(acpi::sci_line(None, 9), (9, true, true));
+    let mut m = Box::new(acpi::Madt::EMPTY);
+    m.isos[0] = acpi::Iso { bus: 0, source: 9, gsi: 20, flags: 0b1101 };
+    m.n_isos = 1;
+    assert_eq!(acpi::sci_line(Some(&m), 9), (20, true, false), "QEMU q35: level, active high");
+    m.isos[0].flags = 0;
+    assert_eq!(acpi::sci_line(Some(&m), 9), (20, true, true), "an override that says nothing");
 }

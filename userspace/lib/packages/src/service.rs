@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The installer verifies the signed topology and judges candidates against staged packages.
-//! Each request clears the topology before overwriting the buffers it borrows from.
+//! A request works in one piece of memory taken when it arrives and given back when it ends ([`Volume::memory`]).
 
 use azos_crypto::sig::KEY_LEN;
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
@@ -49,6 +49,13 @@ pub const PKG_BUF: usize = azos_limits::PKG_MAX_KB as usize * 1024;
 pub const HEAD_BUF: usize = HEADER_LEN + KEY_LEN_MAX + SIG_LEN_MAX + 2 * META_MAX;
 const CAPS_BUF: usize = azos_limits::TOPOLOGY_CAPS_MAX_KB as usize * 1024;
 const SCHED_BUF: usize = azos_limits::TOPOLOGY_SCHED_MAX_KB as usize * 1024;
+/// Memory to list what is staged with the names it verifies under.
+const LISTED_BYTES: usize = HEAD_BUF + CAPS_BUF + azos_topology::SIDECAR_MAX + SCHED_BUF;
+/// Memory to judge a package, without the package.
+const JUDGE_BYTES: usize = LISTED_BYTES + MAX_STAGED * META_MAX + SUPERSEDE_FILE_MAX + azos_pkg::index::FILE_MAX;
+/// The most memory one request takes.
+pub const REQUEST_MAX: usize = JUDGE_BYTES + PKG_BUF;
+const _: () = assert!(HEAD_BUF + UPDATE_IO + PKG_BUF <= REQUEST_MAX, "an update takes no more than a package");
 /// Directory entries one scan reads before it stops.
 const SCAN_MAX: usize = 4 * MAX_STAGED + 8;
 
@@ -74,6 +81,10 @@ pub struct Read {
 
 /// Machine operations required by the installer.
 pub trait Volume: Store {
+    /// The memory a request works in; dropping it gives it back.
+    type Memory: AsMut<[u8]>;
+    /// Exactly `bytes` of it, zeroed. `None` refuses the request ([`step::NO_MEMORY`]) before it reads or writes a file.
+    fn memory(&mut self, bytes: usize) -> Option<Self::Memory>;
     /// The update bundle, as the stager reads it.
     type Bundle: Source;
     /// The file at `path`, from its start, into `buf`.
@@ -293,54 +304,20 @@ enum Input {
     Loaded(usize),
 }
 
-/// Every buffer of the installer. Large, all zero: place it in a static.
+/// What the installer keeps between requests, and an update's manifests. All zero: place it in a static.
 pub struct Work {
-    pkg: [u8; PKG_BUF],
-    head: [u8; HEAD_BUF],
-    caps: [u8; CAPS_BUF],
-    sig: [u8; azos_topology::SIDECAR_MAX],
-    sched: [u8; SCHED_BUF],
-    arena: [u8; MAX_STAGED * META_MAX],
-    supersede: [u8; SUPERSEDE_FILE_MAX],
-    /// A signer's stored index, read to judge an install against its floor quota.
-    index: [u8; azos_pkg::index::FILE_MAX],
     upd: update::Work,
-    io: [u8; UPDATE_IO],
     /// The running slot's manifest, for the base of a delta update.
     base_mb: [u8; update::MANIFEST_MAX],
     base_msg: [u8; update::MSG_MAX],
     report: Report,
 }
 
-struct Parts<'r> {
-    /// The device and the topology counter floor the signed topology is verified against.
-    ctx: DeviceContext,
-    pkg: &'r mut [u8],
-    head: &'r mut [u8],
-    caps: &'r mut [u8],
-    sig: &'r mut [u8],
-    sched: &'r mut [u8],
-    arena: &'r mut [u8],
-    supersede: &'r mut [u8],
-    index: &'r mut [u8],
-    topo: &'r mut Topology<'r>,
-    report: &'r mut Report,
-}
-
 impl Work {
     /// Empty buffers.
     pub const fn new() -> Self {
         Self {
-            pkg: [0; PKG_BUF],
-            head: [0; HEAD_BUF],
-            caps: [0; CAPS_BUF],
-            sig: [0; azos_topology::SIDECAR_MAX],
-            sched: [0; SCHED_BUF],
-            arena: [0; MAX_STAGED * META_MAX],
-            supersede: [0; SUPERSEDE_FILE_MAX],
-            index: [0; azos_pkg::index::FILE_MAX],
             upd: update::Work::new(),
-            io: [0; UPDATE_IO],
             base_mb: [0; update::MANIFEST_MAX],
             base_msg: [0; update::MSG_MAX],
             report: Report::new(),
@@ -348,30 +325,76 @@ impl Work {
     }
 }
 
-/// The buffers, and the topology emptied: it is about to borrow from them.
-fn parts<'r>(w: &'r mut Work, topo: &'r mut Topology<'static>, ctx: DeviceContext) -> Parts<'r> {
-    topo.clear();
-    // SAFETY: `topo` holds `MaybeStr`s that point into `caps`, `sched` and
-    // `arena`, and nothing else; the service is the only path to either, its
-    // `&mut` keeps them from being reached twice, and the topology was emptied
-    // above before any buffer is handed out to be overwritten. The lifetime it
-    // is handed out with is the request's, so safe code cannot keep a
-    // reference into it past the next `parts()`.
-    let topo = unsafe { core::mem::transmute::<&mut Topology<'static>, &mut Topology<'_>>(topo) };
-    Parts {
-        ctx,
-        pkg: &mut w.pkg,
-        head: &mut w.head,
-        caps: &mut w.caps,
-        sig: &mut w.sig,
-        sched: &mut w.sched,
-        arena: &mut w.arena,
-        supersede: &mut w.supersede,
-        index: &mut w.index,
-        topo,
-        report: &mut w.report,
+/// The first `n` bytes of `mem`, which keeps the rest.
+fn cut<'r>(mem: &mut &'r mut [u8], n: usize) -> &'r mut [u8] {
+    let (first, rest) = core::mem::take(mem).split_at_mut(n);
+    *mem = rest;
+    first
+}
+
+/// [`JUDGE_BYTES`] and a package, cut into what judging one reads.
+struct Bufs<'r> {
+    head: &'r mut [u8],
+    caps: &'r mut [u8],
+    sig: &'r mut [u8],
+    sched: &'r mut [u8],
+    /// The rows of the staged packages.
+    arena: &'r mut [u8],
+    supersede: &'r mut [u8],
+    /// A signer's stored index, read to judge an install against its floor quota.
+    index: &'r mut [u8],
+    /// The rest.
+    pkg: &'r mut [u8],
+}
+
+impl<'r> Bufs<'r> {
+    fn of(mut mem: &'r mut [u8]) -> Self {
+        Self {
+            head: cut(&mut mem, HEAD_BUF),
+            caps: cut(&mut mem, CAPS_BUF),
+            sig: cut(&mut mem, azos_topology::SIDECAR_MAX),
+            sched: cut(&mut mem, SCHED_BUF),
+            arena: cut(&mut mem, MAX_STAGED * META_MAX),
+            supersede: cut(&mut mem, SUPERSEDE_FILE_MAX),
+            index: cut(&mut mem, azos_pkg::index::FILE_MAX),
+            pkg: mem,
+        }
     }
 }
+
+struct Parts<'r> {
+    /// The device and the topology counter floor the signed topology is verified against.
+    ctx: DeviceContext,
+    bufs: Bufs<'r>,
+    topo: &'r mut Topology<'r>,
+}
+
+/// A topology that is emptied when this is dropped.
+struct Emptied<'t>(&'t mut Topology<'static>);
+
+impl Emptied<'_> {
+    fn borrowing<'r>(&'r mut self) -> &'r mut Topology<'r> {
+        // SAFETY: the two types differ in a lifetime only. The topology holds `MaybeStr`s and nothing else, and is empty
+        // here. What the caller fills it with lives for `'r`, and this value, which it cannot outlive, empties it on drop.
+        unsafe { core::mem::transmute::<&mut Topology<'static>, &mut Topology<'_>>(&mut *self.0) }
+    }
+}
+
+impl Drop for Emptied<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// `f` over `mem` and a topology that borrows from it: empty when `f` starts, and again before `mem` can be given back.
+fn with_topology<T>(mem: &mut [u8], topo: &mut Topology<'static>, f: impl for<'r> FnOnce(&'r mut [u8], &'r mut Topology<'r>) -> T) -> T {
+    topo.clear();
+    let mut topo = Emptied(topo);
+    f(mem, topo.borrowing())
+}
+
+/// The reply when there is no memory for the request.
+const NO_MEMORY: [u64; 4] = [status(step::NO_MEMORY, 0), 0, 0, 0];
 
 impl Default for Work {
     fn default() -> Self {
@@ -407,8 +430,13 @@ impl<'w, V: Volume, R: Remote> Service<'w, V, R> {
 
     fn request(&mut self, cap: Cap<PkgMem>, len: u32, mode: Mode) -> [u64; 4] {
         let now = self.vol.now_ns();
-        let Self { vol, work, topo, key, dev, ctx, .. } = self;
-        install_or_admit(vol, parts(work, topo, *ctx), key, dev, Input::Object(cap, len as usize), mode, now, None)
+        let Self { vol, topo, key, dev, ctx, .. } = self;
+        // A longer package than the ceiling is refused by `read_package`, for its length.
+        let Some(mut mem) = vol.memory(JUDGE_BYTES + PKG_BUF.min(len as usize)) else { return NO_MEMORY };
+        with_topology(mem.as_mut(), topo, |mem, topo| {
+            let p = Parts { ctx: *ctx, bufs: Bufs::of(mem), topo };
+            install_or_admit(vol, p, key, dev, Input::Object(cap, len as usize), mode, now, None)
+        })
     }
 }
 
@@ -418,7 +446,8 @@ impl<V: Volume, R: Remote> Service<'_, V, R> {
     fn discard(&mut self, name: &[u8; 12], now: u64) -> [u64; 4] {
         let path = StagePath::of_name(name);
         let word = staged_file_word(name).unwrap_or(0);
-        match self.vol.read_file(&path.bytes(), &mut self.work.head[..]) {
+        let Some(mut head) = self.vol.memory(HEAD_BUF) else { return NO_MEMORY };
+        match self.vol.read_file(&path.bytes(), head.as_mut()) {
             Err(VolErr::Missing) => return [status(step::NOT_STAGED, 0), 0, word, 0],
             Ok(_) => return [status(step::NOT_STAGED, crate::READS), 0, word, 0],
             Err(_) => {}
@@ -452,9 +481,10 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             return self.discard(&name, now);
         }
         let want = words_id(&id);
-        let head = &mut self.work.head[..];
+        let Some(mut mem) = self.vol.memory(HEAD_BUF + SUPERSEDE_FILE_MAX) else { return NO_MEMORY };
+        let (head, supersede) = mem.as_mut().split_at_mut(HEAD_BUF);
         // Keep the old version available if the trial rolls back.
-        let sup_len = match read_supersede(&mut self.vol, &mut self.work.supersede) {
+        let sup_len = match read_supersede(&mut self.vol, supersede) {
             Ok(n) => n,
             Err(()) => return [status(step::IO, io::SUPERSEDE), 0, 0, 0],
         };
@@ -462,7 +492,7 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Ok(ids) => ids,
             Err(e) => return e.reply(receipt::id_prefix(&want)),
         };
-        if supersede_iter(&self.work.supersede[..sup_len]).any(|(o, n)| o == want && staged[..staged_n].contains(&n)) {
+        if supersede_iter(&supersede[..sup_len]).any(|(o, n)| o == want && staged[..staged_n].contains(&n)) {
             return [Refusal::Upgrade(UpgradeWhy::Pending).code(), receipt::id_prefix(&want), 0, 0];
         }
         let mut i = 0;
@@ -496,41 +526,46 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn fetch(&mut self) -> [u64; 4] {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
-        let Self { vol, remote, work, topo, key, dev, ctx } = self;
+        let Self { vol, remote, topo, key, dev, ctx, .. } = self;
+        let Some(mut mem) = vol.memory(REQUEST_MAX) else { return NO_MEMORY };
         // The scan buffer is unused until installation begins.
-        let rows = match vol.read_file(SOURCE, &mut work.head) {
-            Ok(Read { n, more: false }) => &work.head[..n],
-            Ok(_) => return failed(FetchErr::Rows),
-            Err(VolErr::Missing) => return failed(FetchErr::NoSource),
-            Err(_) => return failed(FetchErr::Io),
+        let Bufs { head, pkg, .. } = Bufs::of(mem.as_mut());
+        let rows = match source_rows(vol, head) {
+            Ok(rows) => rows,
+            Err(e) => return failed(e),
         };
-        let n = match remote.get(rows, &mut work.pkg) {
+        let n = match remote.get(rows, pkg) {
             Ok(n) if n <= PKG_BUF => n,
             Ok(_) => return failed(FetchErr::Io),
             Err(FetchErr::TooLarge) => return refuse(vol, Mode::Install, &[0u8; 32], 0, Refusal::Container(ParseError::Length), now),
             Err(e) => return failed(e),
         };
-        install_or_admit(vol, parts(work, topo, *ctx), key, dev, Input::Loaded(n), Mode::Install, now, None)
+        with_topology(mem.as_mut(), topo, |mem, topo| {
+            let p = Parts { ctx: *ctx, bufs: Bufs::of(mem), topo };
+            install_or_admit(vol, p, key, dev, Input::Loaded(n), Mode::Install, now, None)
+        })
     }
 
     fn refresh(&mut self) -> [u64; 4] {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
         let Self { vol, remote, work, topo, key, ctx, .. } = self;
+        let Some(mut mem) = vol.memory(REQUEST_MAX) else { return NO_MEMORY };
         work.report.valid = false;
-        let rows = match vol.read_file(SOURCE, &mut work.head) {
-            Ok(Read { n, more: false }) => &work.head[..n],
-            Ok(_) => return failed(FetchErr::Rows),
-            Err(VolErr::Missing) => return failed(FetchErr::NoSource),
-            Err(_) => return failed(FetchErr::Io),
+        let Bufs { head, pkg, .. } = Bufs::of(mem.as_mut());
+        let rows = match source_rows(vol, head) {
+            Ok(rows) => rows,
+            Err(e) => return failed(e),
         };
-        let n = match remote.get_sibling(rows, INDEX_FILE, &mut work.pkg) {
+        let n = match remote.get_sibling(rows, INDEX_FILE, pkg) {
             Ok(n) if n <= PKG_BUF => n,
             Ok(_) => return failed(FetchErr::Io),
             Err(FetchErr::TooLarge) => return refuse_index(vol, IndexWhy::Length, 0, now),
             Err(e) => return failed(e),
         };
-        refresh_index(vol, parts(work, topo, *ctx), key, n, now)
+        with_topology(mem.as_mut(), topo, |mem, topo| {
+            refresh_index(vol, Parts { ctx: *ctx, bufs: Bufs::of(mem), topo }, &mut work.report, key, n, now)
+        })
     }
 
     fn outdated(&mut self, index: u32, part: u32) -> [u64; 4] {
@@ -570,13 +605,13 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
         let Some(offer) = row.offer() else {
             return refuse(vol, Mode::Install, &row.id, row.signer as u64 + 1, Refusal::Upgrade(UpgradeWhy::NotListed), now);
         };
-        let rows = match vol.read_file(SOURCE, &mut work.head) {
-            Ok(Read { n, more: false }) => &work.head[..n],
-            Ok(_) => return failed(FetchErr::Rows),
-            Err(VolErr::Missing) => return failed(FetchErr::NoSource),
-            Err(_) => return failed(FetchErr::Io),
+        let Some(mut mem) = vol.memory(REQUEST_MAX) else { return NO_MEMORY };
+        let Bufs { head, pkg, .. } = Bufs::of(mem.as_mut());
+        let rows = match source_rows(vol, head) {
+            Ok(rows) => rows,
+            Err(e) => return failed(e),
         };
-        let n = match remote.get_sibling(rows, offer.file(), &mut work.pkg) {
+        let n = match remote.get_sibling(rows, offer.file(), pkg) {
             Ok(n) if n <= PKG_BUF => n,
             Ok(_) => return failed(FetchErr::Io),
             Err(FetchErr::TooLarge) => {
@@ -585,7 +620,10 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
             Err(e) => return failed(e),
         };
         let replace = Replace { id: row.id, installed: row.installed(), entry: offer.entry(row.name()) };
-        let reply = install_or_admit(vol, parts(work, topo, *ctx), key, dev, Input::Loaded(n), Mode::Install, now, Some(&replace));
+        let reply = with_topology(mem.as_mut(), topo, |mem, topo| {
+            let p = Parts { ctx: *ctx, bufs: Bufs::of(mem), topo };
+            install_or_admit(vol, p, key, dev, Input::Loaded(n), Mode::Install, now, Some(&replace))
+        });
         if reply[0] == 0 {
             let r = &mut work.report.rows[at];
             r.set_version(offer.version);
@@ -600,12 +638,13 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     fn update(&mut self, bundle: Cap<PkgMem>, len: u32) -> [u64; 4] {
         let now = self.vol.now_ns();
         let Self { vol, work, key, .. } = self;
+        let Some(mut io) = vol.memory(UPDATE_IO) else { return NO_MEMORY };
         let src = match vol.open_bundle(bundle, len as usize) {
             Ok(s) => s,
             Err(_) => return [status(step::IO, io::READ_PACKAGE), 0, 0, 0],
         };
-        let Work { upd, io, base_mb, base_msg, .. } = &mut **work;
-        stage_update(vol, StageBufs { upd, io, base_mb, base_msg }, key, src, now)
+        let Work { upd, base_mb, base_msg, .. } = &mut **work;
+        stage_update(vol, StageBufs { upd, io: io.as_mut(), base_mb, base_msg }, key, src, now)
     }
 
     /// Fetch an update from [`SOURCE`] into the package buffer and stage it.
@@ -613,14 +652,15 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
         let now = self.vol.now_ns();
         let failed = |e: FetchErr| [status(step::FETCH, e.code()), 0, 0, 0];
         let Self { vol, remote, work, key, .. } = self;
-        let Work { pkg, head, upd, io, base_mb, base_msg, .. } = &mut **work;
-        let rows = match vol.read_file(SOURCE, &mut head[..]) {
-            Ok(Read { n, more: false }) => &head[..n],
-            Ok(_) => return failed(FetchErr::Rows),
-            Err(VolErr::Missing) => return failed(FetchErr::NoSource),
-            Err(_) => return failed(FetchErr::Io),
+        let Work { upd, base_mb, base_msg, .. } = &mut **work;
+        let Some(mut mem) = vol.memory(HEAD_BUF + UPDATE_IO + PKG_BUF) else { return NO_MEMORY };
+        let mut pkg = mem.as_mut();
+        let (head, io) = (cut(&mut pkg, HEAD_BUF), cut(&mut pkg, UPDATE_IO));
+        let rows = match source_rows(vol, head) {
+            Ok(rows) => rows,
+            Err(e) => return failed(e),
         };
-        let n = match remote.get(rows, &mut pkg[..]) {
+        let n = match remote.get(rows, pkg) {
             Ok(n) if n <= PKG_BUF => n,
             Ok(_) => return failed(FetchErr::Io),
             Err(FetchErr::TooLarge) => {
@@ -635,16 +675,71 @@ impl<V: Volume, R: Remote> Packages for Service<'_, V, R> {
     }
 
     fn installed(&mut self, index: u32) -> [u64; 4] {
-        let head = &mut self.work.head[..];
+        let Some(mut head) = self.vol.memory(HEAD_BUF) else { return NO_MEMORY };
         let (mut i, mut n) = (0, 0u32);
         loop {
-            match staged_at(&mut self.vol, head, &mut i) {
+            match staged_at(&mut self.vol, head.as_mut(), &mut i) {
                 Ok(Some((_, pk))) if n == index => return id_words(&pk.id()),
                 Ok(Some(_)) => n += 1,
                 Ok(None) => return [0; 4],
                 Err(e) => return e.reply(0),
             }
         }
+    }
+
+    fn listed(&mut self, index: u32, part: u32) -> [u64; 4] {
+        if part > 1 {
+            return [status(step::BAD_ARG, 1), 0, 0, 0];
+        }
+        let Self { vol, topo, key, ctx, .. } = self;
+        let Some(mut mem) = vol.memory(LISTED_BYTES) else { return NO_MEMORY };
+        with_topology(mem.as_mut(), topo, |mut mem, topo| {
+            let (head, caps, sig) = (cut(&mut mem, HEAD_BUF), cut(&mut mem, CAPS_BUF), cut(&mut mem, azos_topology::SIDECAR_MAX));
+            if let Err(r) = load_topology(vol, caps, sig, mem, topo, key, ctx) {
+                return r;
+            }
+            let (mut i, mut n) = (0, 0u32);
+            loop {
+                match staged_at(vol, head, &mut i) {
+                    Ok(Some((_, pk))) if n == index => {
+                        return listed_row(verify_head(pk, topo).map(|v| (v.meta.name, v.meta.version)), part);
+                    }
+                    Ok(Some(_)) => n += 1,
+                    Ok(None) => return [0; 4],
+                    Err(e) => return e.reply(0),
+                }
+            }
+        })
+    }
+}
+
+/// [`Packages::listed`]'s answer for one staged package: the name and version its verified head carries, or why it
+/// does not verify. A name or a version longer than its words is refused, not cut.
+pub(crate) fn listed_row(head: Result<(&str, &str), Refusal>, part: u32) -> [u64; 4] {
+    let row = |detail| status(step::ROW, detail);
+    match head {
+        Ok((name, version)) if name.len() <= 32 && version.len() <= 24 => match part {
+            0 => {
+                let w = crate::name_words(version.as_bytes()).unwrap_or([0; 4]);
+                [row(crate::LISTED_VERIFIED), w[0], w[1], w[2]]
+            }
+            _ => crate::name_words(name.as_bytes()).unwrap_or([0; 4]),
+        },
+        Ok(_) => listed_row(Err(Refusal::Meta(azos_pkg::MetaError::Value)), part),
+        Err(r) => match part {
+            0 => [row(crate::LISTED_UNVERIFIED), pkg_status(&r), 0, 0],
+            _ => [0; 4],
+        },
+    }
+}
+
+/// Where packages come from: the whole file, or why it cannot be used.
+fn source_rows<'h, V: Volume>(vol: &mut V, head: &'h mut [u8]) -> Result<&'h [u8], FetchErr> {
+    match vol.read_file(SOURCE, head) {
+        Ok(Read { n, more: false }) => Ok(&head[..n]),
+        Ok(_) => Err(FetchErr::Rows),
+        Err(VolErr::Missing) => Err(FetchErr::NoSource),
+        Err(_) => Err(FetchErr::Io),
     }
 }
 
@@ -664,7 +759,7 @@ impl StagePath {
     }
 
     fn of_name(name: &[u8]) -> Self {
-        let mut b = *b"/fat/PKG/00000000.PKG";
+        let mut b = *b"/fat/PKG/00000000.AZP";
         b[9..].copy_from_slice(name);
         Self { b }
     }
@@ -695,7 +790,7 @@ fn stage_path<V: Volume>(vol: &mut V, head: &mut [u8], id: &[u8; 32]) -> Result<
 
 /// Is a directory entry the name a staged package has?
 fn staged_name(n: &[u8]) -> bool {
-    n.len() == 12 && n[8..] == *b".PKG" && n[..8].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
+    n.len() == 12 && n[8..] == *b".AZP" && n[..8].iter().all(|c| c.is_ascii_digit() || (b'A'..=b'F').contains(c))
 }
 
 /// Why what is staged is not known: a status, and the words of the file's name when it is one file that cannot be read.
@@ -791,8 +886,8 @@ fn load_topology<'r, V: Volume>(
 }
 
 /// Verify and store the index, then report staged packages against it.
-fn refresh_index<V: Volume>(vol: &mut V, p: Parts<'_>, key: &[u8; KEY_LEN], n: usize, now: u64) -> [u64; 4] {
-    let Parts { ctx, pkg, head, caps, sig, sched, arena: kept, supersede, topo, report, .. } = p;
+fn refresh_index<V: Volume>(vol: &mut V, p: Parts<'_>, report: &mut Report, key: &[u8; KEY_LEN], n: usize, now: u64) -> [u64; 4] {
+    let Parts { ctx, bufs: Bufs { pkg, head, caps, sig, sched, arena: kept, supersede, .. }, topo } = p;
     if let Err(r) = load_topology(vol, caps, sig, sched, topo, key, &ctx) {
         return r;
     }
@@ -931,7 +1026,8 @@ fn install_or_admit<'r, V: Volume>(
     now: u64,
     replace: Option<&Replace<'_>>,
 ) -> [u64; 4] {
-    let Parts { ctx, pkg: pkg_buf, head, caps: caps_buf, sig: sig_buf, sched: sched_buf, arena, supersede, index: ix_buf, topo, .. } = p;
+    let Parts { ctx, bufs, topo } = p;
+    let Bufs { pkg: pkg_buf, head, caps: caps_buf, sig: sig_buf, sched: sched_buf, arena, supersede, index: ix_buf } = bufs;
     let none = [0u8; 32];
 
     let n = match input {
@@ -1032,8 +1128,15 @@ fn install_or_admit<'r, V: Volume>(
         Ok(a) => a,
         Err(r) => return refuse(vol, mode, &id, signer, r, now),
     };
+    let [rows, first] = crate::RowsReply {
+        rows: a.rows as u32,
+        first_row: a.first_row as u32,
+        filled: a.filled as u32,
+        first_filled: a.first_filled as u32,
+    }
+    .words();
     if mode == Mode::Admit {
-        return [0, receipt::id_prefix(&id), a.rows as u64, a.first_row as u64];
+        return [0, receipt::id_prefix(&id), rows, first];
     }
 
     // Undo an install that cannot be journalled.
@@ -1071,7 +1174,7 @@ fn install_or_admit<'r, V: Volume>(
             let _ = vol.remove(&old.bytes());
         }
     }
-    [0, receipt::id_prefix(&id), a.rows as u64, a.first_row as u64]
+    [0, receipt::id_prefix(&id), rows, first]
 }
 
 /// Floors the device remembers per signer (Kconfig `PKG_INDEX_FLOORS_PER_SIGNER`).
@@ -1156,7 +1259,7 @@ impl Source for Loaded<'_> {
 /// Buffers for the manifest, its parts, copying, and the running slot’s delta base.
 struct StageBufs<'w> {
     upd: &'w mut update::Work,
-    io: &'w mut [u8; UPDATE_IO],
+    io: &'w mut [u8],
     base_mb: &'w mut [u8; update::MANIFEST_MAX],
     base_msg: &'w mut [u8; update::MSG_MAX],
 }

@@ -23,6 +23,10 @@ pub const SOCKET: Layout = Layout::for_slots(azos_limits::MAX_SOCKETS);
 /// `Cap<File>` naming a descriptor (`azos_fs::FILE_REF`). One naming a directory tree is past it and is not packed.
 pub const FILE: Layout = azos_common::slot_ref::file(azos_limits::MAX_FDS);
 
+/// `Cap<Mmio>`: a device of the hardware bus, 12 index bits (Kconfig `HWBUS_MAX_DEVICES` is at most 4096).
+pub const MMIO: Layout = Layout::fixed(12);
+
+const _: () = assert!(MMIO.gen_bits() >= MIN_GEN_BITS, "Mmio: fewer than 16 generation bits");
 const _: () = assert!(PORT.gen_bits() >= MIN_GEN_BITS, "Port: fewer than 16 generation bits");
 const _: () = assert!(SHM.gen_bits() >= MIN_GEN_BITS, "Shm: fewer than 16 generation bits");
 const _: () = assert!(IO_RING.gen_bits() >= MIN_GEN_BITS, "IoRing: fewer than 16 generation bits");
@@ -47,12 +51,19 @@ const _: () = assert!(
 /// A wired IRQ resource has 10 line bits and the generation of the line's binding above them. Bit 31 identifies MSI and is outside
 /// this layout. The generation is only meaningful to the kernel.
 pub const IRQ_LINE_BITS: u32 = 10;
+/// The binding of a PCI function's message: bits 30 and 31, then the number that names the binding alone.
+pub const IRQ_MESSAGE: u32 = azos_abi::cap::retired_resource::IRQ_MSI_LINE | 1 << 30;
+/// What a sweep of every message's handle walks as: line 0, which no controller has and no bind takes.
+pub const IRQ_MESSAGE_SWEEP: u32 = 0;
 static IRQ_SWEEPING: [AtomicU32; 1 << (IRQ_LINE_BITS - 5)] = [const { AtomicU32::new(0) }; 1 << (IRQ_LINE_BITS - 5)];
 
 /// What to purge before a generation repeats: a pool kind's slot, a wired line for an IRQ capability that carries a generation. IRQ
-/// seeds and MSI slots stay live across every wired binding wrap.
+/// seeds and MSI slots stay live across every wired binding wrap. The handles of the messages of PCI functions go together.
 pub(crate) const fn sweep_slot(kind: CapType, resource: u32) -> Option<u32> {
     if kind.raw() == ty::IRQ.raw() {
+        if resource & IRQ_MESSAGE == IRQ_MESSAGE {
+            return Some(IRQ_MESSAGE_SWEEP);
+        }
         if resource >= 1 << IRQ_LINE_BITS && resource & azos_abi::cap::retired_resource::IRQ_MSI_LINE == 0 {
             return Some(resource & ((1 << IRQ_LINE_BITS) - 1));
         }
@@ -75,14 +86,16 @@ pub const fn layout(kind: CapType) -> Option<Layout> {
         ty::DOMAIN => Some(DOMAIN),
         ty::SOCKET | ty::NET_LISTENER | ty::NET_STREAM | ty::NET_DATAGRAM => Some(SOCKET),
         ty::FILE => Some(FILE),
+        ty::MMIO => Some(MMIO),
         _ => None,
     }
 }
 
-/// Does every capability of `kind` store a packed resource? Not `File`: a directory tree is a bare resource.
+/// Does every capability of `kind` store a packed resource, which a table answers for by its index half? Not `File`: a directory
+/// tree is a bare resource. Nor `Mmio`: who names a device by its whole handle asks for that one and for none that took its slot.
 #[inline]
 pub const fn is_packed_kind(kind: CapType) -> bool {
-    layout(kind).is_some() && !matches!(kind, ty::FILE)
+    layout(kind).is_some() && !matches!(kind, ty::FILE | ty::MMIO)
 }
 
 /// Pack for `kind`. A kind that is not packed stores `idx` as is.
@@ -165,8 +178,34 @@ pub(crate) fn sweep_mark(kind: CapType, idx: u32) -> Option<(&'static AtomicU32,
     Some((SWEEPING.get(b / 32)?, 1 << (b % 32)))
 }
 
-/// A move or copy of this capability would outlive the sweep of its index. The caller holds the receiving table lock.
+/// Walks that take back ports or lines by range: a count for each of the two kinds, whose resources are no index.
+static RANGE_WALKS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+
+/// The count of walks over `kind`, `None` for a kind no range walk takes.
+pub(crate) fn range_walks(kind: CapType) -> Option<&'static AtomicU32> {
+    match kind {
+        ty::IRQ => Some(&RANGE_WALKS[0]),
+        ty::IOPORT => Some(&RANGE_WALKS[1]),
+        _ => None,
+    }
+}
+
+/// Does `resource` of an interrupt capability name `line`: a wired one, as its seed or as a binding of it, or a slot (bit 31), which is
+/// its own resource?
+pub(crate) const fn names_line(resource: u32, line: u32) -> bool {
+    if (resource | line) & azos_abi::cap::retired_resource::IRQ_MSI_LINE != 0 {
+        return resource == line;
+    }
+    resource & ((1 << IRQ_LINE_BITS) - 1) == line
+}
+
+/// A move or copy of this capability would outlive the sweep of its index, or a walk over its kind, which takes every interrupt
+/// capability but the handle of a function's message. The caller holds the receiving table lock.
 pub(crate) fn being_swept(kind: CapType, resource: u32) -> bool {
+    let ranged = kind != ty::IRQ || resource & IRQ_MESSAGE != IRQ_MESSAGE;
+    if ranged && range_walks(kind).is_some_and(|w| w.load(Ordering::Relaxed) != 0) {
+        return true;
+    }
     sweep_slot(kind, resource).and_then(|i| sweep_mark(kind, i))
         .is_some_and(|(w, bit)| w.load(Ordering::Relaxed) & bit != 0)
 }

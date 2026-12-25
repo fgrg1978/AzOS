@@ -1,0 +1,17 @@
+[package]
+name = "azos_uefi_tests"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Host-side tests for what the UEFI entries share (arch/uefi): the memory map, the kept ranges, the kernel's place, the device tree's reservation block. Excluded from workspace."
+
+[features]
+runtime-is-free-canary = ["azos_uefi/runtime-is-free-canary"]
+place-lowest-canary = ["azos_uefi/place-lowest-canary"]
+
+[dependencies]
+azos_uefi = { path = "../../../arch/uefi" }
+azos_arch_api = { path = "../../../arch/api" }
+azos_fdt_write = { path = "../../../crates/lib/fdt-write" }
+azos_dtb = { path = "../../../crates/drivers/dtb" }

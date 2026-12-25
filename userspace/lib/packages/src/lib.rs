@@ -121,10 +121,13 @@ pub const ENDPOINT: &str = "endpoint.packages";
 pub struct PkgMem;
 
 /// The Packages interface.
-#[azos_interface(id = 0x504B_4753, level = 2)]
+#[azos_interface(id = 0x504B_4753, level = 5)]
 pub trait Packages {
     /// Would the device take the package in the first `len` bytes of `pkg`
     /// now? Changes nothing.
+    ///
+    /// Reply (`install` and `fetch` too): the status, the package id's first
+    /// eight bytes, and the rows it adds and fills ([`RowsReply`]).
     fn admit(&mut self, pkg: Cap<PkgMem>, len: u32) -> [u64; 4];
     /// Admit the package in the first `len` bytes of `pkg` and stage it,
     /// journalling the decision. Never retried by a transport. If the
@@ -210,7 +213,23 @@ pub trait Packages {
     #[once_only]
     #[on_failure(degrade)]
     fn upgrade(&mut self, name: [u64; 4]) -> [u64; 4];
+    /// What the signed metadata of the `index`-th staged package file says, in
+    /// `installed`'s order, never its file name: its head is verified against
+    /// the signers of the signed topology first. `part` 0 answers
+    /// `[status(step::ROW, LISTED_VERIFIED), version]`, the version as three
+    /// big-endian words (24 bytes, zero padded), or `[status(step::ROW,
+    /// LISTED_UNVERIFIED), the refusal's status, 0, 0]` for a head that does
+    /// not verify; `part` 1 the name as four big-endian words (32 bytes, zero
+    /// padded), all zero for a head that does not verify. All zero past the
+    /// last. No signed topology, or a listing that fails, is a status.
+    #[idempotent]
+    fn listed(&mut self, index: u32, part: u32) -> [u64; 4];
 }
+
+/// Detail of a [`Packages::listed`] row whose head verified.
+pub const LISTED_VERIFIED: u64 = 0;
+/// Detail of a [`Packages::listed`] row whose head does not verify.
+pub const LISTED_UNVERIFIED: u64 = 1;
 
 /// Installer steps (bits 24.. of a status), after the 16 of `azos_pkg`.
 pub mod step {
@@ -245,6 +264,8 @@ pub mod step {
     pub const BAD_ARG: u64 = 41;
     /// A row of the report; the detail is its [`super::standing`].
     pub const ROW: u64 = 42;
+    /// The installer has no memory for the request. Nothing was read, changed or recorded: ask again.
+    pub const NO_MEMORY: u64 = 43;
 }
 
 /// Which access failed, the detail of a [`step::IO`] status.
@@ -404,19 +425,26 @@ pub const UPGRADE_REASONS: [&str; 12] = [
     "the previous upgrade is not confirmed yet",
 ];
 
-/// The names of the steps of a status word, by step number: 1..29 are
+/// What step 13 names in place of a grant, from `azos_pkg::step::WARRANT_CLASS` (0xFFF) down (the host suite holds them together).
+pub const WARRANT_KEYS: [&str; 6] = [
+    "class outside the signer's", "principal outside the class's", "trust class is the kernel's to give",
+    "partition in use by another", "CPU weight past a package's", "kernel memory past the signer's",
+];
+
+/// The names of the steps of a status word, by step number: 1..=30 are
 /// `azos_pkg::Refusal::code`'s, 32.. the installer's [`step`]s. Empty where no
 /// step has the number.
 pub fn step_name(status: u64) -> &'static str {
-    const PACKAGE: [&str; 30] = [
+    const PACKAGE: [&str; 31] = [
         "ok", "container", "algorithm", "signer", "signature", "metadata", "images", "hardware", "abi",
         "interface level", "foreign section", "rows", "rows and images", "warrants", "real time", "frames",
         "admission", "imports", "epoch floor", "boot admission", "unconfirmed trial", "volume", "repository index",
         "upgrade", "floor quota", "receives", "auditor", "required", "deferred filler",
-        "profile",
+        "profile", "driver match",
     ];
     let detail = ((status & 0xFF_FFFF) as usize).wrapping_sub(1);
     match step_of(status) {
+        13 => WARRANT_KEYS.get(0xFFF - (status & 0xFFF) as usize).copied().unwrap_or("warrants"),
         22 => INDEX_REASONS.get(detail).copied().unwrap_or("repository index"),
         23 => UPGRADE_REASONS.get(detail).copied().unwrap_or("upgrade"),
         n if n < PACKAGE.len() => PACKAGE[n],
@@ -430,6 +458,7 @@ pub fn step_name(status: u64) -> &'static str {
         40 => "no index report (run refresh first)",
         41 => "bad argument",
         42 => "row",
+        43 => "not enough memory for the request, nothing changed",
         39 => FETCH_REASONS.get(((status & 0xFF_FFFF) as usize).wrapping_sub(1)).copied().unwrap_or("fetch"),
         38 => DELTA_REASONS.get(((status & 0xFF_FFFF) as usize).wrapping_sub(1)).copied().unwrap_or("delta"),
         n if (UPDATE_STEP_FIRST..UPDATE_STEP_FIRST + UPDATE_STEPS.len()).contains(&n) => {
@@ -483,9 +512,9 @@ pub const READS: u64 = 1;
 /// Set in the word that carries a staged file's name.
 const STAGED_FILE: u64 = 1 << 32;
 
-/// The name `XXXXXXXX.PKG` of a staged file as one word, never 0.
+/// The name `XXXXXXXX.AZP` of a staged file as one word, never 0.
 pub fn staged_file_word(name: &[u8]) -> Option<u64> {
-    let digits = name.strip_suffix(b".PKG").filter(|d| d.len() == 8)?;
+    let digits = name.strip_suffix(b".AZP").filter(|d| d.len() == 8)?;
     digits.iter().try_fold(0u64, |v, &c| match c {
         b'0'..=b'9' => Some(v << 4 | (c - b'0') as u64),
         b'A'..=b'F' => Some(v << 4 | (c - b'A' + 10) as u64),
@@ -504,6 +533,35 @@ pub fn words_staged_file(w: &[u64; 4]) -> Option<[u8; 12]> {
         return None;
     }
     Some(staged::stage_filename(&(w[2] as u32).to_be_bytes()))
+}
+
+/// The rows an admitted package adds and fills, as words 2 and 3 of the `admit` and `install` replies: the rows added and
+/// the first of them in the low halves, the deferred rows filled and the first of them in the high halves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RowsReply {
+    /// Rows the package appends.
+    pub rows: u32,
+    /// The first row appended.
+    pub first_row: u32,
+    /// Deferred rows it fills in place.
+    pub filled: u32,
+    /// The first row filled; meaningful when `filled` is not 0.
+    pub first_filled: u32,
+}
+
+impl RowsReply {
+    /// Words 2 and 3 of the reply.
+    pub fn words(&self) -> [u64; 2] {
+        [
+            u64::from(self.rows) | u64::from(self.filled) << 32,
+            u64::from(self.first_row) | u64::from(self.first_filled) << 32,
+        ]
+    }
+
+    /// The rows words 2 and 3 of a reply stand for.
+    pub fn of(w2: u64, w3: u64) -> Self {
+        Self { rows: w2 as u32, filled: (w2 >> 32) as u32, first_row: w3 as u32, first_filled: (w3 >> 32) as u32 }
+    }
 }
 
 /// A package id as the four big-endian words `remove` and `installed` carry.

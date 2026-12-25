@@ -22,6 +22,9 @@ plic-context-map-canary = []
 # Canaries of `src/user_fp.rs` (the lxhello row `fp state kept across switches`):
 # `riscv-fp-clean-canary` reads every state as unwritten, so none is saved.
 riscv-fp-clean-canary = []
+# Canary of `src/fp.rs` (the row `rvv: vector state isolated`): neither the switch nor a closed region zeroes the
+# vector registers, so the next task reads what the last one left.
+rvv-scrub-canary = []
 # Gate canary for the TLB shootdown (`src/tlb.rs`): skip the remote fence.
 # Never part of a real build; see the `tlb-smoke` rows in tools/gate/ci_check.sh.
 tlb-local-only = []
@@ -47,8 +50,6 @@ canary-stale-vsatp = []
 azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/core" }
 azos_common   = { workspace = true }
 azos_arch_api = { workspace = true }
-# The exit codes `Frame::user_kill_status` answers with.
-azos_abi      = { workspace = true }
 # The logical-CPU <-> hart-id map: SBI, the PLIC and the IMSIC name harts, the
 # kernel names CPUs (`tp` is the logical id).
 azos_percpu   = { workspace = true }

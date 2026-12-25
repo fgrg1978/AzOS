@@ -21,10 +21,10 @@ static ASKED: Mutex<Vec<(u32, u8, u32, u16)>> = Mutex::new(Vec::new());
 static LEVEL: Mutex<u8> = Mutex::new(0);
 /// A holder of TASK's sockets, with a level of its own.
 const GUEST: u32 = 63;
-const GUEST_DOMAIN: u32 = domain(5, 1);
+const GUEST_DOMAIN: u64 = domain(5, 1);
 
-/// A Domain key: index and generation.
-const fn domain(index: u32, gen: u32) -> u32 {
+/// A Domain's label: index and generation, below the times that generation wrapped.
+const fn domain(index: u64, gen: u64) -> u64 {
     gen << 8 | index
 }
 static GUEST_LEVEL: Mutex<u8> = Mutex::new(0);
@@ -48,6 +48,7 @@ impl Drop for Session {
         socket::clear_egress_gate_for_test();
         socket::clear_egress_level_probe_for_test();
         socket::clear_egress_exempt_probe_for_test();
+        socket::clear_owner_ended_probe_for_test();
         ip::arp_txq_reset_for_test();
     }
 }
@@ -374,6 +375,87 @@ fn guest_needs_both_envelopes() {
     assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED, "which is not the owner's");
 }
 
+/// A second thread of the owner's process works for an agent: it is held to its own envelope as well as its leader's, and the leader's clearance is not the thread's.
+/// **Canary** `egress-thread-unasked-canary`: only the leader is asked.
+#[test]
+fn thread_needs_its_own_envelope() {
+    let _s = begin(0);
+    let fd = udp_sock(TASK);
+    let thread = socket::Use::by(fd, TASK, 0).on_thread(GUEST);
+    let who = |from: usize| ASKED.lock().unwrap()[from..].iter().map(|q| q.0).collect::<Vec<_>>();
+    *GUEST_LEVEL.lock().unwrap() = 1;
+    assert_eq!(socket::socket_sendto(thread, b"x", &to(PUBLIC, 53)), EGRESS_REFUSED, "the leader reaches it, the thread does not");
+    assert_eq!(datagrams_to(PUBLIC), 0);
+
+    let from = asked();
+    assert_ne!(socket::socket_sendto(thread, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(who(from), [TASK, GUEST]);
+    assert_ne!(socket::socket_sendto(thread, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(asked(), from + 2, "cleared for both, asked no more");
+
+    *GUEST_LEVEL.lock().unwrap() = 2;
+    assert_ne!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED, "the leader still reaches it");
+    assert_eq!(socket::socket_sendto(thread, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED, "the leader's clearance does not carry the thread");
+}
+
+/// A join puts a report for the group on the wire: held to the owner's envelope and the caller's, as a datagram to the group is. A leave gives the membership back whatever the envelope, and says so on the wire only where it reaches.
+/// **Canary** `mcast-ungated-canary`: a join past both envelopes.
+#[test]
+fn group_membership_asks_the_gate() {
+    const GROUP: [u8; 4] = [239, 1, 2, 3];
+    let igmp_out = || wire::sent().iter().filter(|s| s.proto == igmp::IP_PROTO_IGMP).count();
+    let _s = begin(1);
+    let fd = udp_sock(TASK);
+    let guest = socket::Use::by(fd, GUEST, GUEST_DOMAIN);
+    assert_eq!(socket::socket_mcast_join(fd, &GROUP), Err(socket::McastError::Refused), "the owner does not reach the group");
+    *LEVEL.lock().unwrap() = 0;
+    *GUEST_LEVEL.lock().unwrap() = 1;
+    assert_eq!(socket::socket_mcast_join(guest, &GROUP), Err(socket::McastError::Refused), "the caller does not");
+    assert_eq!(igmp_out(), 0);
+    assert_eq!(socket::socket_mcast_leave(fd, &GROUP), Err(socket::McastError::NotJoined), "a refused join left a membership");
+
+    *GUEST_LEVEL.lock().unwrap() = 0;
+    assert_eq!(socket::socket_mcast_join(guest, &GROUP), Ok(()));
+    assert_eq!(igmp_out(), 1, "the report");
+    *LEVEL.lock().unwrap() = 1;
+    assert_eq!(socket::socket_mcast_leave(fd, &GROUP), Ok(()), "a leave is never refused");
+    assert_eq!(igmp_out(), 1, "no Leave past the envelope");
+    assert_eq!(socket::socket_mcast_leave(fd, &GROUP), Err(socket::McastError::NotJoined), "the membership was given back");
+    *LEVEL.lock().unwrap() = 0;
+    assert_eq!(socket::socket_mcast_join(fd, &GROUP), Ok(()));
+    assert_eq!(socket::socket_mcast_leave(fd, &GROUP), Ok(()));
+    assert_eq!(igmp_out(), 3, "a report and a Leave inside it");
+}
+
+static MOVED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// [`gate`], which hands the socket in [`MOVED`] to [`GUEST`] while it is asked.
+fn moving_gate(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
+    let fd = MOVED.swap(-1, std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        assert_eq!(socket::socket_move_owner(fd, TASK, GUEST), socket::OwnerMove::Moved);
+    }
+    gate(owner, class, dest, port)
+}
+
+/// The gate runs with no lock held. A socket handed to another owner while its owner is asked does not join for the new one, who was never asked.
+/// Mutant `mcast-join-moved-unchecked`: the join lands for the guest, red.
+#[test]
+fn join_holds_for_asked_owner() {
+    const GROUP: [u8; 4] = [239, 1, 2, 4];
+    let igmp_out = || wire::sent().iter().filter(|s| s.proto == igmp::IP_PROTO_IGMP).count();
+    let _s = begin(0);
+    *GUEST_LEVEL.lock().unwrap() = 1;
+    socket::set_egress_gate(moving_gate);
+    let fd = udp_sock(TASK);
+    MOVED.store(fd, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(socket::socket_mcast_join(fd, &GROUP), Err(socket::McastError::Refused), "joined for an owner nobody asked");
+    assert_eq!(socket::socket_owner(fd), Some(GUEST), "the gate did not move the socket");
+    assert_eq!(igmp_out(), 0, "a report left for the group");
+    assert_eq!(socket::socket_mcast_leave(fd, &GROUP), Err(socket::McastError::NotJoined), "the membership landed");
+    assert_eq!(socket::socket_mcast_join(fd, &GROUP), Err(socket::McastError::Refused), "the new owner does not reach the group");
+}
+
 /// The gate as the kernel's: one record per question.
 fn recording_gate(tid: u32, class: DestClass, dest: u32, _port: u16) -> bool {
     azos_decision::record(azos_decision::Rule::EnvelopeEgress, azos_decision::Verdict::Admit, tid, [dest as u64, class as u64, 0]);
@@ -409,6 +491,119 @@ fn holders_in_turns_record_once() {
     let since = azos_decision::total();
     assert_ne!(socket::socket_sendto(socket::Use::by(fd, GUEST, domain(5, 2)), b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
     assert!(records(since) > 0, "a new Domain was let through on the old one's clearance");
+
+    let since = azos_decision::total();
+    assert_ne!(socket::socket_sendto(socket::Use::by(fd, GUEST, 1 << 32 | domain(5, 2)), b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert!(records(since) > 0, "the same key after a wrap was let through on the old one's clearance");
+}
+
+/// The task that has ended, 0 for none.
+static ENDED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn end(tid: u32) {
+    ENDED.store(tid, std::sync::atomic::Ordering::SeqCst);
+    socket::set_owner_ended_probe(|t| t == ENDED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+fn sockets_of(tid: u32) -> usize {
+    (0..socket::MAX_SOCKETS).filter_map(socket::socket_at_for_test).filter(|&fd| socket::socket_owner(fd) == Some(tid)).count()
+}
+
+/// The ring's owner ends while the kernel takes a connection for it from another task's listener. Its number is then given again: the new task owns nothing.
+/// Mutant `socket-stamped-after-exit`: the connection is the new task's.
+#[test]
+fn ended_owner_gets_no_socket() {
+    use super::tcp_options::{handshake, mss};
+    let _s = begin(0);
+    tcp::init([0x02, 0, 0, 0, 0, 0x02], [10, 0, 0, 2]);
+    let lfd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
+    assert_eq!(socket::socket_bind(lfd, &SockAddr::v4([0; 4], 7743)), 0);
+    assert_eq!(socket::socket_listen_bound(lfd), 0);
+    handshake(7743, 41745, 0x4000_5000, &mss(1460), 4096);
+
+    end(GUEST);
+    socket::socket_release_all(GUEST);
+    assert_eq!(socket::socket_accept_owned(lfd, GUEST), socket::ACCEPT_NO_SOCKET);
+    end(0);
+    assert_eq!(sockets_of(GUEST), 0, "the next task with this number was born with a socket");
+    assert!(socket::socket_accept_owned(lfd, TASK) >= 0, "the connection waited for its listener's owner");
+}
+
+/// What the kernel still sends for a task that is gone finds no envelope: nothing leaves, and the socket's owner goes on.
+/// Mutant `egress-admits-ended-task`: it leaves as if it were unrestricted.
+#[test]
+fn ended_user_sends_nothing() {
+    let _s = begin(0);
+    let fd = udp_sock(TASK);
+    end(GUEST);
+    assert_eq!(socket::socket_sendto(socket::Use::by(fd, GUEST, 0), b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(datagrams_to(PRIVATE), 0);
+    assert!(!socket::QueryPass::new(GUEST).admits(&PUBLIC), "nor does its name query");
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), 1, "the owner is alive");
+}
+
+/// What a task was cleared for ends with it: the level of a task that is gone reads as unrestricted, so the clearance would stand for ever.
+/// Mutant `clearance-outlives-task`: both go on.
+#[test]
+fn ended_task_keeps_no_clearance() {
+    let _s = begin(0);
+    let fd = udp_sock(TASK);
+    let guest = socket::Use::by(fd, GUEST, GUEST_DOMAIN);
+    let mut query = socket::QueryPass::new(GUEST);
+    assert_eq!(socket::socket_sendto(guest, b"x", &to(PRIVATE, 53)), 1);
+    assert!(query.admits(&PUBLIC));
+    let before = asked();
+    assert_ne!(socket::socket_sendto(guest, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert!(query.admits(&PUBLIC));
+    assert_eq!(asked(), before, "control: alive, neither is asked again");
+    let left = datagrams_to(PRIVATE);
+
+    end(GUEST);
+    assert_eq!(socket::socket_sendto(guest, b"x", &to(PRIVATE, 53)), EGRESS_REFUSED);
+    assert_eq!(datagrams_to(PRIVATE), left);
+    assert!(!query.admits(&PUBLIC), "a retry of its name query");
+}
+
+/// A task ends with a datagram waiting for ARP and a stream not acknowledged. Its number is given again. What was on its way leaves, and the new task is asked about none of it, holds none of it and cannot be named by the old numbers.
+/// Mutant `socket-outlives-owner`: the sockets are the new task's.
+#[test]
+fn reissued_number_inherits_no_traffic() {
+    use super::tcp_options::{handshake, mss};
+    const SILENT: [u8; 4] = [10, 0, 0, 77];
+    let _s = begin(0);
+    tcp::init([0x02, 0, 0, 0, 0, 0x02], [10, 0, 0, 2]);
+    let lfd = socket::socket_create_owned(azos_abi::net::SocketKind::TCP4, TASK);
+    assert_eq!(socket::socket_bind(lfd, &SockAddr::v4([0; 4], 7744)), 0);
+    assert_eq!(socket::socket_listen_bound(lfd), 0);
+    handshake(7744, 41746, 0x4000_6000, &mss(1460), 4096);
+    let stream = socket::socket_accept_owned(lfd, TASK);
+    assert!(stream >= 0);
+    assert_eq!(socket::socket_send(stream, b"unacknowledged"), 14);
+    let fd = udp_sock(TASK);
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(SILENT, 53)), 1);
+    assert_eq!(ip::arp_txq_stats().0, 1, "control: the datagram waits");
+
+    end(TASK);
+    socket::socket_release_all(TASK);
+    end(0);
+    // The new task under the old number reaches nothing off the node.
+    *LEVEL.lock().unwrap() = 3;
+    let before = asked();
+    let mut reply = vec![0, 1, 8, 0, 6, 4, 0, 2];
+    for part in [&MAC[..], &SILENT[..], &[0x02, 0, 0, 0, 0, 0x02][..], &[10, 0, 0, 2][..]] {
+        reply.extend_from_slice(part);
+    }
+    arp::handle(&reply, &[0x02, 0, 0, 0, 0, 0x02], &[10, 0, 0, 2]);
+    assert_eq!(ip::arp_txq_stats().1, 1, "the datagram admitted before the exit leaves");
+    for s in 1..=8 {
+        azos_drv_irqchip::clint::set_test_time(520_000 + s * 10_000_000);
+        tcp::tcp_tick();
+    }
+    assert_eq!(asked(), before, "the new task was judged for the old one's traffic");
+    assert_eq!(sockets_of(TASK), 0, "the new task was born with sockets");
+    for old in [lfd, stream, fd] {
+        assert_eq!(socket::socket_send(old, b"x"), -1, "{old:#x} still names a socket");
+    }
 }
 
 /// The peer the owner connected to is shown to the guest's envelope before the guest's first send, over either family.
@@ -525,4 +720,21 @@ fn query_reaches_as_a_datagram() {
     *LEVEL.lock().unwrap() = 3;
     assert!(!pass.admits(&PRIVATE), "a tighter level");
     assert!(!socket::QueryPass::new(0).admits(&PRIVATE), "nobody asks");
+}
+
+/// A question asked by a second thread is held to the thread's envelope as well as its leader's.
+/// **Canary** `egress-thread-unasked-canary`: the thread's level is never read.
+#[test]
+fn query_holds_the_thread() {
+    let _s = begin(0);
+    *GUEST_LEVEL.lock().unwrap() = 1;
+    let mut pass = socket::QueryPass::new(TASK).on_thread(GUEST);
+    assert!(!pass.admits(&PUBLIC), "the leader reaches the server, the thread does not");
+    assert!(pass.admits(&PRIVATE));
+    let n = asked();
+    assert!(pass.admits(&PRIVATE));
+    assert_eq!(asked(), n, "asked once");
+    *GUEST_LEVEL.lock().unwrap() = 2;
+    assert!(!pass.admits(&PRIVATE), "the thread's level tightened");
+    assert!(socket::QueryPass::new(TASK).on_thread(TASK).admits(&PUBLIC), "the leader asking alone");
 }

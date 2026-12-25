@@ -56,6 +56,9 @@ unsafe impl Send for SendMem {}
 unsafe impl Send for SendClock {}
 
 impl Memory for SendMem {
+    fn aim(&mut self, index: u8) -> Option<u64> {
+        self.0.aim(index)
+    }
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
         self.0.alloc_region(len, align, mask)
     }
@@ -90,7 +93,7 @@ type Nic = UsbNic<Cdc>;
 
 fn nic_over(rig: &Rig) -> Nic {
     UsbNic::new(
-        azos_usb::class::cdc::CdcNet::new(SendMem(rig.hw.mem()), SendClock(rig.hw.clock()), u64::MAX, &rig.rings[..]),
+        azos_usb::class::cdc::CdcNet::new(SendMem(rig.hw.mem()), SendClock(rig.hw.clock()), &rig.rings[..]),
         kick,
     )
 }
@@ -153,6 +156,19 @@ fn a_function_given_up_on_is_charged_to_its_port_by_the_adapter() {
     assert!(b.nic.inspect(|f| matches!(f.state(), State::Failed(_))));
     b.run(50);
     assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
+}
+
+/// It answers after the reset. Nobody has to pull it out.
+#[test]
+fn given_up_nic_comes_back() {
+    let d = ncm_device(8192, 8192);
+    d.borrow_mut().stall_requests.push(0x80);
+    let mut b = Bench::new(d.clone());
+    assert!(b.nic.inspect(|f| matches!(f.state(), State::Failed(_))));
+    d.borrow_mut().stall_requests.clear();
+    b.until(|b| b.events.contains(&Event::Up), 5_000);
+    assert_eq!(b.events, vec![Event::Up]);
+    assert_eq!(b.rig.usb.stats().misbehaved, 1);
 }
 
 #[test]
@@ -271,4 +287,17 @@ fn frames_waiting_for_the_stack_are_reported_until_they_are_taken() {
     assert_eq!(recv_one(&b.nic, &mut buf), 61);
     assert_eq!(recv_one(&b.nic, &mut buf), 0);
     assert!(!b.nic.rx_pending(), "the stack took them all");
+}
+
+/// Its controller went before the pipes were open. The turn ends, and the detach ends the rest.
+#[test]
+fn turn_ends_without_the_controller() {
+    use azos_usb::class::UsbClass;
+    let mut rig = Rig::new();
+    let nic = nic_over(&rig);
+    let claim = |iface| azos_usb::Claim::new(1, iface, 1).on(1, 1).0;
+    assert_eq!(nic.class().attach(claim(0), 1, 2 << 16 | 6 << 8, 0).code, azos_devif::outcome::OK);
+    assert_eq!(nic.class().attach(claim(1), 1, 10 << 16, 0).code, azos_devif::outcome::OK);
+    assert_eq!(nic.drive(&mut rig.usb), Event::None);
+    assert!(nic.inspect(|f| f.session_wanted().is_some()));
 }

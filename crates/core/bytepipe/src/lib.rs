@@ -221,6 +221,17 @@ impl BytePipe {
         Some(p)
     }
 
+    /// Cached geometry of a flat pipe (the ring-3 table stores these words).
+    pub fn flat_parts(&self) -> Option<(usize, u32)> {
+        self.scatter.is_none().then_some((self.base, self.ring.cap))
+    }
+
+    /// # Safety
+    /// These are the cached words from `flat_parts` of a pipe whose mapping is still live.
+    pub unsafe fn from_flat_parts(base: usize, cap: u32) -> Self {
+        Self { base, ring: SpscStream { base, cap }, scatter: None }
+    }
+
     pub fn header(&self) -> Header {
         Header { base: self.base }
     }

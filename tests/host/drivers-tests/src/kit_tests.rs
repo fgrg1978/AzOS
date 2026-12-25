@@ -208,12 +208,82 @@ fn fake_dma_holds_the_contract() {
     dma_contract(FakeDma::new(0x1000_0000, 64 << 10, true), 64 << 10);
 }
 
-/// The kernel's reach is over `.bss` storage and the host's identity domain.
+/// The kernel's reach is over a run of pages and the host's identity domain.
 /// Canary `kit-dma-no-zero-canary`: the second buffer over the same bytes still holds what the first one left.
 #[test]
 fn kernel_dma_holds_the_contract() {
     static MEM: Storage<{ 64 << 10 }> = Storage::new();
-    dma_contract(&KernelDma::new(Domain::fallback(), &MEM), 64 << 10);
+    dma_contract(&KernelDma::new(Domain::fallback(), &MEM, u64::MAX).unwrap(), 64 << 10);
+}
+
+/// The run is taken when a device comes up over it, once: the next bring-up has the same bytes.
+#[test]
+fn storage_takes_its_pages_once() {
+    static MEM: Storage<8192> = Storage::new();
+    let asked = || azos_mm::pmm::asked_frames().len();
+    let before = asked();
+    let first = KernelDma::new(Domain::fallback(), &MEM, u64::MAX).unwrap().alloc(64, Direction::Bidirectional).unwrap();
+    assert_eq!(azos_mm::pmm::asked_frames()[before..], [2]);
+    let again = KernelDma::new(Domain::fallback(), &MEM, u64::MAX).unwrap().alloc(64, Direction::Bidirectional).unwrap();
+    assert_eq!((asked(), again.cpu()), (before + 1, first.cpu()));
+}
+
+/// A device gets no memory past the bus address it reaches: neither at the first bring-up nor pages another device was given.
+/// Mutants `kit-dma-mask-ignored` (new pages) and `kit-dma-kept-pages-anywhere` (kept ones).
+#[test]
+fn storage_stays_in_reach() {
+    static FAR: Storage<8192> = Storage::new();
+    static MEM: Storage<8192> = Storage::new();
+    const LOW: u64 = 0xffff;
+    assert_eq!(KernelDma::new(Domain::fallback(), &FAR, LOW).err(), Some(DmaError::NoMemory));
+    let top = KernelDma::new(Domain::fallback(), &MEM, u64::MAX).unwrap().alloc(8192, Direction::Bidirectional).unwrap().bus() + 8191;
+    assert!(KernelDma::new(Domain::fallback(), &MEM, top).is_ok());
+    assert_eq!(KernelDma::new(Domain::fallback(), &MEM, top - 1).err(), Some(DmaError::Refused));
+}
+
+/// A domain that does not confirm the flush its unmaps owe, or refuses the unmap itself.
+struct Holds {
+    unmap: Result<(), azos_dma::DmaError>,
+    settle: Result<(), azos_dma::DmaError>,
+}
+
+impl azos_dma::DmaDomain for Holds {
+    fn map(&self, pa: u64, _len: usize, _dir: Direction) -> Result<azos_dma::DmaAddr, azos_dma::DmaError> {
+        Ok(azos_dma::DmaAddr(pa))
+    }
+    fn unmap(&self, _bus: azos_dma::DmaAddr, _len: usize) -> Result<(), azos_dma::DmaError> {
+        self.unmap
+    }
+    fn settle(&self) -> Result<(), azos_dma::DmaError> {
+        self.settle
+    }
+    fn coherent(&self) -> bool {
+        true
+    }
+    fn kind(&self) -> azos_dma::DomainKind {
+        azos_dma::DomainKind::Identity
+    }
+    fn enable(&self) -> Result<(), azos_dma::DmaError> {
+        Ok(())
+    }
+    fn allow_msi(&self, _doorbell: u64) -> Result<(), azos_dma::DmaError> {
+        Ok(())
+    }
+}
+
+/// Memory the domain may still map is not let go, so a controller's place is not given to another over it.
+/// Mutant `kit-dma-refused-unmap-forgotten`.
+#[test]
+fn refused_unmap_keeps_storage() {
+    static MEM: Storage<8192> = Storage::new();
+    let no = Err(azos_dma::DmaError::Iommu);
+    for (unmap, settle, gone) in [(Ok(()), Ok(()), true), (no, Ok(()), false), (Ok(()), no, false)] {
+        let domain: &'static Holds = Box::leak(Box::new(Holds { unmap, settle }));
+        let dma = KernelDma::new(Domain::over(domain), &MEM, u64::MAX).unwrap();
+        let b = dma.alloc(64, Direction::Bidirectional).unwrap();
+        let _ = dma.free(b);
+        assert_eq!(dma.let_go(), gone, "{unmap:?} {settle:?}");
+    }
 }
 
 /// A model of the kernel's side of a ring-3 object bound to a device: `cap` bytes in all, each

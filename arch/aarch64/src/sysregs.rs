@@ -76,15 +76,17 @@ pub fn read_cntfrq_el0() -> u64 {
 }
 
 /// Kernel clock (`CNTPCT - CNTVOFF_EL2`). The vDSO reads this same register.
+/// The read may run ahead of earlier instructions: the `isb` orders it after them, and without `nomem` the compiler keeps it after earlier accesses.
 #[cfg(target_arch = "aarch64")]
 #[inline]
 pub fn read_cntvct_el0() -> u64 {
     let v: u64;
     unsafe {
         core::arch::asm!(
+            "isb",
             "mrs {0}, CNTVCT_EL0",
             out(reg) v,
-            options(nomem, nostack, preserves_flags),
+            options(nostack, preserves_flags),
         );
     }
     v
@@ -394,8 +396,10 @@ pub const SCTLR_EL1_C: u64 = 1 << 2;
 pub const SCTLR_EL1_I: u64 = 1 << 12;
 /// Clear: `pacia`/`autia` are no-ops.
 pub const SCTLR_EL1_ENIA: u64 = 1 << 31;
-/// At EL1, `PACIASP`/`PACIBSP` are not valid `br` targets except through x16/x17 (`BT0` is bit 35). The check itself is the leaf's GP bit.
+/// At EL1, `PACIASP`/`PACIBSP` are not valid `br` targets except through x16/x17. The check itself is the leaf's GP bit.
 pub const SCTLR_EL1_BT1: u64 = 1 << 36;
+/// The same at EL0.
+pub const SCTLR_EL1_BT0: u64 = 1 << 35;
 /// Clear: EL0 tag loads read 0 and tag stores are ignored.
 pub const SCTLR_EL1_ATA0: u64 = 1 << 42;
 /// Set: an exception to EL1 leaves `PSTATE.PAN` alone (reset 0). Clear: every EL0 to EL1 exception sets PAN.
@@ -446,7 +450,11 @@ pub enum El0Abort {
     Paged,
     /// Alignment fault.
     Alignment,
-    /// Anything else (external abort, parity or ECC, tag check, TLB conflict, address size, lockdown): no page-table update changes it.
+    /// Tag check fault (FEAT_MTE).
+    TagCheck,
+    /// External abort, parity or ECC error. `walk`: on a translation table, not on what the task accessed.
+    Hardware { walk: bool },
+    /// Anything else (TLB conflict, address size, lockdown): no page-table update changes it.
     Other,
 }
 
@@ -455,6 +463,9 @@ pub const fn el0_abort(esr: u64) -> El0Abort {
     match esr & 0x3F {
         0x04..=0x0F | 0x2B => El0Abort::Paged,
         ESR_DFSC_ALIGNMENT => El0Abort::Alignment,
+        0x11 => El0Abort::TagCheck,
+        0x10 | 0x18 => El0Abort::Hardware { walk: false },
+        0x12..=0x17 | 0x1B..=0x1F => El0Abort::Hardware { walk: true },
         _ => El0Abort::Other,
     }
 }
@@ -497,7 +508,30 @@ pub const fn serror_verdict(esr: u64, ras: bool, iesb: bool, from_el0: bool) -> 
 }
 
 /// Clears `PSTATE.PAN` for its lifetime. `msr PAN, #imm` is FEAT_PAN and UNDEFINED on Armv8.0.
+/// With [`WINDOW_TCO`] it also sets `PSTATE.TCO`.
 pub struct UserAccess;
+
+/// The kernel heap's tags are on (`mmu::mte`): a window sets `PSTATE.TCO`, since a user frame keeps whatever tags the
+/// heap left on it and the kernel reaches it through a pointer of tag 0. Set once, by the boot CPU, before any task.
+pub static WINDOW_TCO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn window_tco(set: bool) {
+    #[cfg(target_os = "none")]
+    if WINDOW_TCO.load(core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: set only on a boot whose CPUs all have FEAT_MTE2. No `nomem`: the window's accesses stay inside it.
+        unsafe {
+            if set {
+                core::arch::asm!(".arch_extension memtag", "msr TCO, #1", options(nostack, preserves_flags));
+            } else {
+                core::arch::asm!(".arch_extension memtag", "msr TCO, #0", options(nostack, preserves_flags));
+            }
+        }
+    }
+    #[cfg(not(target_os = "none"))]
+    let _ = set;
+}
 
 /// Probe answer, stored once on the boot CPU. `require` and `n` never read it.
 static PAN_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -517,6 +551,19 @@ pub fn pan_in_use() -> bool {
         ExtPolicy::Probe => PAN_PRESENT.load(core::sync::atomic::Ordering::Relaxed),
     }
 }
+
+/// `PSTATE.PAN`, by its number: the name needs `.arch_extension pan`. Undefined without FEAT_PAN, so [`pan_in_use`] first.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub fn pan_set() -> bool {
+    let v: u64;
+    // SAFETY: reads PSTATE. No `nomem`: the read stays on its side of a window's edges.
+    unsafe { core::arch::asm!("mrs {0}, S3_0_C4_C2_3", out(reg) v, options(nostack, preserves_flags)) };
+    v & (1 << 22) != 0
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn pan_set() -> bool { true }
 
 /// Mirrored from `azos_trace::jump`. This crate only sees `azos_arch_api`, and the kernel asserts they agree.
 pub const PAN_SITE_KEY: u32 = 64;
@@ -585,6 +632,7 @@ impl UserAccess {
                 }
             }
         }
+        window_tco(true);
         UserAccess
     }
 }
@@ -600,6 +648,7 @@ impl Drop for UserAccess {
     #[inline(always)]
     fn drop(&mut self) {
         use azos_arch_api::isa::{aarch64::PAN, ExtPolicy};
+        window_tco(false);
         match PAN {
             ExtPolicy::Require => unsafe {
                 core::arch::asm!(

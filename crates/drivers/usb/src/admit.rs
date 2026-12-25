@@ -16,9 +16,24 @@ pub struct Row {
     pub pid: Option<u16>,
     pub class: Option<u8>,
     pub allow: bool,
+    pub on: On,
+    /// A disk it admits is driven as Bulk-Only, whatever else the device offers.
+    pub bulk_only: bool,
 }
 
-/// Why an interface was admitted or refused. The record has [`UsbWhy`].
+/// The controller a row is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum On {
+    /// It names none: any controller, or the first one if it names a port.
+    #[default]
+    Any,
+    /// The one these rows are read for.
+    This,
+    /// Another. It matches nothing, but it is a row: the default for no rows at all does not hold.
+    Other,
+}
+
+/// Why an interface was admitted or refused, and what became of a device that can type ([`crate::confirm`]). The record has [`UsbWhy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Reason {
@@ -30,6 +45,20 @@ pub enum Reason {
     OpenWithoutRows = UsbWhy::OpenWithoutRows as u8,
     /// Too many failures: the port is ignored for a while. The record's class triple is the route.
     PortIgnored = UsbWhy::PortIgnored as u8,
+    /// The code is on the trusted screen.
+    AwaitingConfirm = UsbWhy::AwaitingConfirm as u8,
+    Confirmed = UsbWhy::Confirmed as u8,
+    /// Too many wrong codes, no code in time, or too soon after a refusal.
+    ConfirmRefused = UsbWhy::ConfirmRefused as u8,
+    FirstAtBoot = UsbWhy::FirstAtBoot as u8,
+    /// No trusted screen can show a code.
+    CannotAsk = UsbWhy::CannotAsk as u8,
+    /// A signed row names the device: it may type without a code.
+    NamedByRow = UsbWhy::NamedByRow as u8,
+    /// Let in from an accepted keyboard.
+    Vouched = UsbWhy::Vouched as u8,
+    /// Trusted before a reset of the controller, and never unplugged.
+    KeptOverReset = UsbWhy::KeptOverReset as u8,
 }
 
 impl Reason {
@@ -41,11 +70,28 @@ impl Reason {
             Reason::NoRows => UsbWhy::NoRows,
             Reason::OpenWithoutRows => UsbWhy::OpenWithoutRows,
             Reason::PortIgnored => UsbWhy::PortIgnored,
+            Reason::AwaitingConfirm => UsbWhy::AwaitingConfirm,
+            Reason::Confirmed => UsbWhy::Confirmed,
+            Reason::ConfirmRefused => UsbWhy::ConfirmRefused,
+            Reason::FirstAtBoot => UsbWhy::FirstAtBoot,
+            Reason::CannotAsk => UsbWhy::CannotAsk,
+            Reason::NamedByRow => UsbWhy::NamedByRow,
+            Reason::Vouched => UsbWhy::Vouched,
+            Reason::KeptOverReset => UsbWhy::KeptOverReset,
         }
     }
 
     pub const fn admitted(self) -> bool {
-        matches!(self, Reason::Row | Reason::OpenWithoutRows)
+        matches!(
+            self,
+            Reason::Row
+                | Reason::OpenWithoutRows
+                | Reason::Confirmed
+                | Reason::FirstAtBoot
+                | Reason::NamedByRow
+                | Reason::Vouched
+                | Reason::KeptOverReset
+        )
     }
 }
 
@@ -56,6 +102,8 @@ pub struct Admission {
     open_without_rows: bool,
     /// More rows were offered than fit, so nothing is admitted.
     overflow: bool,
+    /// See [`Admission::beyond_first`].
+    beyond_first: bool,
 }
 
 impl Admission {
@@ -65,11 +113,18 @@ impl Admission {
 
     pub const fn with_default(open_without_rows: bool) -> Self {
         Self {
-            rows: [Row { port: None, vid: None, pid: None, class: None, allow: false }; MAX_ROWS],
+            rows: [Row { port: None, vid: None, pid: None, class: None, allow: false, on: On::Any, bulk_only: false }; MAX_ROWS],
             len: 0,
             open_without_rows,
             overflow: false,
+            beyond_first: false,
         }
+    }
+
+    /// The rows as a controller other than the first reads them. A row that names a port and no controller names one of the first: what it allows there it allows nowhere else, and what it denies there it denies at that port of every controller.
+    pub fn beyond_first(mut self) -> Self {
+        self.beyond_first = true;
+        self
     }
 
     /// Next row, in file order. One row past the cap makes the whole set refuse every device.
@@ -86,6 +141,23 @@ impl Admission {
         &self.rows[..self.len]
     }
 
+    fn matching(&self, port: u8, vid: u16, pid: u16, class: u8) -> Option<&Row> {
+        self.rows().iter().find(|r| {
+            let first_only = self.beyond_first && r.allow && r.on == On::Any;
+            r.on != On::Other && r.port.is_none_or(|n| n == port && !first_only) && r.vid.is_none_or(|v| v == vid) && r.pid.is_none_or(|p| p == pid) && r.class.is_none_or(|c| c == class)
+        })
+    }
+
+    /// The row that admits this interface names its vendor, its product and its class: the administrator's word for that device.
+    pub fn names(&self, port: u8, vid: u16, pid: u16, class: u8) -> bool {
+        !self.overflow && self.matching(port, vid, pid, class).is_some_and(|r| r.allow && r.vid.is_some() && r.pid.is_some() && r.class.is_some())
+    }
+
+    /// [`Row::bulk_only`] of the row that admits this interface.
+    pub fn bulk_only(&self, port: u8, vid: u16, pid: u16, class: u8) -> bool {
+        !self.overflow && self.matching(port, vid, pid, class).is_some_and(|r| r.bulk_only)
+    }
+
     pub fn decide(&self, port: u8, vid: u16, pid: u16, class: u8) -> Reason {
         #[cfg(feature = "canary-admit-all")]
         let _ = (port, vid, pid, class, self.open_without_rows);
@@ -99,18 +171,17 @@ impl Admission {
             if self.len == 0 {
                 return if self.open_without_rows { Reason::OpenWithoutRows } else { Reason::NoRows };
             }
-            for r in self.rows() {
-                if r.port.is_none_or(|n| n == port) && r.vid.is_none_or(|v| v == vid) && r.pid.is_none_or(|p| p == pid) && r.class.is_none_or(|c| c == class) {
-                    return if r.allow { Reason::Row } else { Reason::RowRefuses };
-                }
+            match self.matching(port, vid, pid, class) {
+                Some(r) if r.allow => Reason::Row,
+                Some(_) => Reason::RowRefuses,
+                None => Reason::NoRow,
             }
-            Reason::NoRow
         }
     }
 }
 
 /// `triple` packs the interface class, subclass, and protocol. Receipt id, or 0 when nothing was stored.
-pub fn record(root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
+pub fn record(controller: u8, root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::numbers::record_usb(verdict, root_port as u32, vid_pid, triple, reason.why())
+    azos_decision::numbers::record_usb(verdict, (controller as u32) << 8 | root_port as u32, vid_pid, triple, reason.why())
 }

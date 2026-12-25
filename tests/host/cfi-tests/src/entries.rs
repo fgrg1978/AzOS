@@ -13,6 +13,9 @@ struct Src {
 
 const A64_DIRECT: &str = "reached only by a direct `bl`; BTI checks indirect branches";
 
+const COPY_LOAD: &str = "a load the trap policy knows by its address; nothing branches to it";
+const COPY_LOST: &str = "entered by the return from an exception, no branch does";
+
 const SOURCES: &[Src] = &[
     Src {
         path: "kernel/src/entry/aarch64/asm/boot.S",
@@ -32,6 +35,8 @@ const SOURCES: &[Src] = &[
             ("_vectors_bhb_loop", "the vector table: exceptions enter it, no branch does"),
             ("_vectors_bhb_smc", "the vector table: exceptions enter it, no branch does"),
             ("_vectors_bhb_hvc", "the vector table: exceptions enter it, no branch does"),
+            ("_vectors_v2_smc", "the vector table: exceptions enter it, no branch does"),
+            ("_vectors_v2_hvc", "the vector table: exceptions enter it, no branch does"),
         ],
     },
     Src { path: "kernel/src/entry/aarch64/asm/context_switch.S", isa: Isa::Aarch64, exempt: &[] },
@@ -49,6 +54,21 @@ const SOURCES: &[Src] = &[
         path: "arch/aarch64/src/ext/sha2_ce.rs",
         isa: Isa::Aarch64,
         exempt: &[("azos_sha256_ce_blocks", A64_DIRECT)],
+    },
+    Src {
+        path: "arch/aarch64/src/user_copy.rs",
+        isa: Isa::Aarch64,
+        exempt: &[("azos_user_copy_wide", COPY_LOAD), ("azos_user_copy_byte", COPY_LOAD), ("azos_user_copy_lost", COPY_LOST)],
+    },
+    Src {
+        path: "arch/x86_64/src/user_copy.rs",
+        isa: Isa::X86_64,
+        exempt: &[
+            ("azos_user_copy", "the target of a direct `call`; no indirect branch reaches it"),
+            ("azos_user_copy_wide", COPY_LOAD),
+            ("azos_user_copy_byte", COPY_LOAD),
+            ("azos_user_copy_lost", COPY_LOST),
+        ],
     },
     Src {
         path: "arch/aarch64/src/mmu/boot.rs",

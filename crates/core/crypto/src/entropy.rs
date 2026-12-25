@@ -275,10 +275,14 @@ pub enum SeedTail {
 
 /// Checks the reserved tail against published `(start, sector_count)` extents.
 /// On GPT the backup table occupies space outside those extents.
+///
+/// Capacity, tail and extents count 512-byte sectors on every disk. `block_sectors` is the disk's logical block in them (8 on one of
+/// 4 KiB): a GPT header names blocks, a FAT32 volume counts in 512 bytes or in blocks, as its boot sector says.
 #[must_use]
 pub fn seed_tail_check(
     capacity_sectors: u64,
     tail_sectors: u64,
+    block_sectors: u64,
     partitions: &[(u64, u64)],
     sector0: &[u8],
     sector1: &[u8],
@@ -298,7 +302,7 @@ pub fn seed_tail_check(
             // tail keeps both out of it.
             return match gpt_alternate_lba(sector1) {
                 None => SeedTail::UnknownLayout,
-                Some(alt) if alt >= tail_start => SeedTail::GptBackupReaches,
+                Some(alt) if alt.saturating_mul(block_sectors) >= tail_start => SeedTail::GptBackupReaches,
                 Some(_) => SeedTail::Clear,
             };
         }
@@ -308,13 +312,14 @@ pub fn seed_tail_check(
     if sector0.len() < 512 || sector0[510] != 0x55 || sector0[511] != 0xAA {
         return SeedTail::UnknownLayout;
     }
-    let bytes_per_sec = u16::from_le_bytes([sector0[11], sector0[12]]);
+    let volume_unit = u64::from(u16::from_le_bytes([sector0[11], sector0[12]])) / 512;
     let tot16 = u16::from_le_bytes([sector0[19], sector0[20]]);
     let tot32 = u32::from_le_bytes([sector0[32], sector0[33], sector0[34], sector0[35]]);
-    if bytes_per_sec != 512 || tot16 != 0 || tot32 == 0 {
+    let known = sector0[11] == 0 && (volume_unit == 1 || volume_unit == block_sectors);
+    if !known || volume_unit == 0 || tot16 != 0 || tot32 == 0 {
         return SeedTail::UnknownLayout;
     }
-    if u64::from(tot32) > tail_start {
+    if u64::from(tot32).saturating_mul(volume_unit) > tail_start {
         return SeedTail::FilesystemReaches;
     }
     SeedTail::Clear

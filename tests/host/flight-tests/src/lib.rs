@@ -213,6 +213,32 @@ mod failsafe_tests {
         assert!(!arm_allowed(Some(ARM_LINK_US + 1), 0), "an old link");
     }
 
+    /// **Canary.** `handback-prior-canary`: the pilot ends a landing into whatever mode came before it.
+    #[test]
+    fn handback_is_a_stick_mode() {
+        use super::failsafe::{handback_mode, FlightMode as M};
+        for m in [M::Manual, M::Stabilize, M::AltHold] {
+            assert!(handback_mode(m) == m);
+        }
+        for m in [M::Disarmed, M::PosHold, M::Auto, M::RTL, M::Land] {
+            assert!(handback_mode(m) == M::Stabilize, "{} came back as itself", m.name());
+        }
+    }
+
+    /// **Canary.** `rc-handover-canary`: the controls are handed back with the sticks anywhere.
+    #[test]
+    fn handover_needs_centred_sticks() {
+        let land = LAND_THROTTLE as i32;
+        assert!(sticks_match(0, 0, 0, land, land));
+        assert!(sticks_match(50, -50, 50, land + 100, land));
+        assert!(!sticks_match(51, 0, 0, land, land), "roll off centre");
+        assert!(!sticks_match(0, -51, 0, land, land), "pitch off centre");
+        assert!(!sticks_match(0, 0, 51, land, land), "yaw off centre");
+        assert!(!sticks_match(0, 0, 0, land - 101, land), "throttle below the held one");
+        assert!(!sticks_match(0, 0, 0, land + 101, land), "throttle above the held one");
+        assert!(!sticks_match(500, -500, -500, 0, land), "the gesture itself");
+    }
+
     /// The step records what it published: the same frame does not go out every tick.
     #[test]
     fn one_frame_is_published_once() {

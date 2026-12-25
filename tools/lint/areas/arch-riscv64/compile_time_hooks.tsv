@@ -27,4 +27,5 @@ irq-secondary-seie-canary	pending
 riscv-fp-clean-canary	hot	arch/riscv/src/user_fp.rs: `fp_dirty`, in the context-switch release (`set_current_task`), in a crate `canary!` does not reach
 rv-sum-entry-canary	const	kernel/src/entry/riscv64/asm.rs: a `const` operand of the trap-entry asm (sum_entry_canary)
 rv-sum-switch-canary	const	kernel/src/entry/riscv64/asm.rs: a `const` operand of the context-switch asm (sum_switch_canary)
+rvv-scrub-canary	hot	arch/riscv/src/fp.rs: `rvv_ctx_switch`, called by `context_switch_rvv.S` on every switch, in a crate `canary!` does not reach
 tlb-bound-canary	hot	a site on arch/riscv/src/tlb.rs

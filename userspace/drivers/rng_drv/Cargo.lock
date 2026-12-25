@@ -14,6 +14,7 @@ version = "1.0.0"
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -131,6 +132,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_pci"
+version = "0.1.0"
+dependencies = [
+ "azos_drvkit",
+]
+
+[[package]]
 name = "azos_percpu"
 version = "0.1.0"
 dependencies = [
@@ -152,6 +160,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_virtio_pci"
+version = "0.1.0"
+dependencies = [
+ "azos_dma",
+ "azos_drvkit",
+ "azos_pci",
+ "azos_virtio_proto",
+]
+
+[[package]]
 name = "azos_virtio_proto"
 version = "0.1.0"
 
@@ -161,6 +179,7 @@ version = "0.1.0"
 dependencies = [
  "azos_dma",
  "azos_drvkit",
+ "azos_virtio_pci",
  "azos_virtio_proto",
 ]
 
@@ -251,6 +270,8 @@ dependencies = [
  "azos_inspect_lib",
  "azos_libsys",
  "azos_limits",
+ "azos_pci",
+ "azos_virtio_pci",
  "azos_virtio_rng",
 ]
 

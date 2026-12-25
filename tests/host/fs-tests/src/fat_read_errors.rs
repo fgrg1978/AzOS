@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A read the medium fails is an error at every layer: never a short count, an end of file, an absent name or a page of zeros.
+//! A read the medium fails is an error at every layer: never an end of file, an absent name or a page of zeros. The file system never
+//! answers a short count for it. A descriptor does, for the bytes before the bad place, and the read that starts there is the error.
 
 #![cfg(test)]
 
@@ -86,6 +87,28 @@ fn bad_sector_is_an_error() {
     }
 }
 
+/// A sector that does not read and was written since: the bytes wait in the cache, and a run over it is whole.
+///
+/// **Mutants** `fat-bad-sector-fails-its-run`, `fat-single-read-skips-cache`.
+#[test]
+fn cached_bytes_replace_bad_sector() {
+    let _g = serial();
+    let mut data = content();
+    load(&frag_image());
+    let k = key(b"frag.bin");
+    // The second of the two contiguous clusters the chain starts with.
+    let bad = SECTOR..2 * SECTOR;
+    data[bad.clone()].fill(0xEE);
+    assert_eq!(FAT.write_at(&k, bad.start as u64, &data[bad.clone()]), Ok(SECTOR));
+    let on_medium = disk_peek(cluster_sector(&Geom::default(), CHAIN[1]) as u64).unwrap();
+    assert_ne!(on_medium[..], data[bad], "precondition: only the cache has them");
+    bad_cluster(CHAIN[1]);
+    fat32::fat32_cache_invalidate(cluster_sector(&Geom::default(), CHAIN[0]) as u32);
+    let mut buf = vec![0u8; SIZE];
+    assert_eq!(FAT.read_at(&k, 0, &mut buf), Ok(SIZE));
+    assert!(buf == data);
+}
+
 #[test]
 fn broken_chain_is_an_error() {
     let _g = serial();
@@ -129,7 +152,9 @@ fn every_failed_read_is_io() {
     panic!("the read never finished");
 }
 
-/// **Canary** `vfs-read-error-eof-canary`: 0, the end of the file.
+/// From any start the good bytes come, up to the bad sector exactly, and the ones after it read.
+///
+/// **Canary** `vfs-read-error-eof-canary`: 0, the end of the file. **Mutants** `vfs-bad-sector-hides-the-rest`, `fat-bad-start-is-end`.
 #[test]
 fn bad_sector_fails_vfs_read() {
     let _g = serial();
@@ -137,14 +162,25 @@ fn bad_sector_fails_vfs_read() {
     for flags in [vfs::O_RDONLY, vfs::O_RDWR] {
         load(&img);
         bad_cluster(CHAIN[3]);
+        let (bad, data) = (3 * SECTOR, content());
         let mut t = ScratchFds::new();
         let fd = vfs::vfs_open(&mut t, PATH, flags);
         assert!(fd >= 0, "open");
         let mut buf = vec![0u8; SIZE];
-        assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), SIZE), -1, "flags {flags:#x}");
-        assert_eq!(t.off(fd), 0, "the offset does not move");
-        assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), 2 * SECTOR), 2 * SECTOR as i32);
-        assert!(buf[..2 * SECTOR] == content()[..2 * SECTOR]);
+        for start in [0, 100, SECTOR, bad - 1] {
+            assert_eq!(vfs::vfs_lseek(&mut t, fd, start as i64, vfs::SEEK_SET), start as i64);
+            let n = vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), SIZE);
+            assert_eq!(n, (bad - start) as i32, "flags {flags:#x}, from {start}");
+            assert!(buf[..bad - start] == data[start..bad], "flags {flags:#x}, from {start}");
+            for _ in 0..2 {
+                assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), SIZE), -1, "flags {flags:#x}, at the bad sector");
+                assert_eq!(t.off(fd), bad as u64, "the offset does not move");
+            }
+        }
+        let after = bad + SECTOR;
+        assert_eq!(vfs::vfs_lseek(&mut t, fd, after as i64, vfs::SEEK_SET), after as i64);
+        assert_eq!(vfs::vfs_read(&mut t, fd, buf.as_mut_ptr(), SIZE), (SIZE - after) as i32);
+        assert!(buf[..SIZE - after] == data[after..]);
         assert_eq!(vfs::vfs_close(&mut t, fd), 0);
     }
 }

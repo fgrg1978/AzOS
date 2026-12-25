@@ -127,14 +127,9 @@ fn put_root(i: usize, root: &[u8; ks::KEY_LEN], replace: bool) -> Option<Slot> {
 /// The accounts this device holds, read or made by the boot once the signed topology is in; `None` without a record store.
 static ACCOUNTS: SpinLock<Option<Accounts>> = SpinLock::new(None);
 
-/// Called once by the boot, with the record already on the medium.
+/// Called by the boot, and again when the confirmed boot writes new accounts, with the record already on the medium.
 pub fn install_accounts(accounts: Accounts) {
     *ACCOUNTS.lock() = Some(accounts);
-}
-
-/// A copy of the accounts, `None` without a record store.
-pub(crate) fn held_accounts() -> Option<Accounts> {
-    ACCOUNTS.lock().clone()
 }
 
 /// Whether the device holds the account `id` of `name`. False without a record store.
@@ -149,12 +144,12 @@ fn account_held(row: &azos_topology::LoginSpec<'_>) -> bool {
 }
 
 /// Tie a user's derived key to the account's secret. False, with the key wiped, when the device holds no such account.
-fn bind_to_account(owner: u32, key: &mut [u8; ks::KEY_LEN]) -> bool {
+fn bind_to_account(owner: u64, key: &mut [u8; ks::KEY_LEN]) -> bool {
     // **Canary** `account-key-unbound-canary`: the board's root alone gives a user's key.
     if owner == 0 || cfg!(feature = "account-key-unbound-canary") {
         return true;
     }
-    let bound = ACCOUNTS.lock().as_ref().and_then(|a| a.secret(owner)).map(|s| ks::bind_account(key, s)).is_some();
+    let bound = ACCOUNTS.lock().as_ref().and_then(|a| a.secret(u32::try_from(owner).ok()?)).map(|s| ks::bind_account(key, s)).is_some();
     if !bound {
         secure_zero(key);
     }
@@ -321,7 +316,7 @@ fn login_rows() -> LoginRows<'static> {
 pub(crate) struct Account {
     /// The place of its row.
     pub at: usize,
-    /// The account id: the user's `owner_root`.
+    /// The account's number in the signed row. The principal is the same number, 64 bits wide.
     pub id: u32,
 }
 
@@ -362,7 +357,7 @@ pub(crate) fn login_name_ok(n: &[u8]) -> bool {
 }
 
 /// Consume the one-shot Domain grant for `SPAWN_F_USER`. Root zero denotes the unenrolled system console.
-pub fn take_login_grant(tid: u32) -> Option<u32> {
+pub fn take_login_grant(tid: u32) -> Option<u64> {
     let key = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain)?;
     azos_sched::domain::take_login_grant(key, now_s())
 }
@@ -467,11 +462,7 @@ impl Server {
     }
 
     fn read_message(&self, buf: azos_abi::cap::HandleWord, off: usize, msg: &mut [u8]) -> Result<(), u32> {
-        let len = msg.len();
-        self.0.with_buffer(buf, SIGN_BUF_MIN, off + len, |base| {
-            // SAFETY: `base` addresses at least `off + len` bytes of the object, kernel-mapped, held by the region table's lock for this closure.
-            unsafe { core::ptr::copy_nonoverlapping((base + off) as *const u8, msg.as_mut_ptr(), len) }
-        })
+        self.0.copy_from_buffer(buf, SIGN_BUF_MIN, off, msg)
     }
 
     /// Sign `msg` with `key` into the start of `buf`. The signature is computed with no lock held.
@@ -491,10 +482,7 @@ impl Server {
     }
 
     fn write_signature(&self, buf: azos_abi::cap::HandleWord, sig: &[u8; SIG_BYTES]) -> Result<(), u32> {
-        self.0.with_buffer(buf, SIGN_BUF_MIN, SIG_BYTES, |base| {
-            // SAFETY: as above, for `SIG_BYTES` bytes, the object being read-write.
-            unsafe { core::ptr::copy_nonoverlapping(sig.as_ptr(), base as *mut u8, SIG_BYTES) }
-        })
+        self.0.copy_to_buffer(buf, SIGN_BUF_MIN, sig)
     }
 }
 
@@ -748,7 +736,7 @@ impl azos_devif::Keys for Server {
 
     /// Check the credential against the signed topology's row. Containment does not apply: letting a person in is not a new secret.
     /// The verifier always runs, including for an unlisted name, and the key comparison is constant time. A success arms the caller's Domain grant.
-    fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u32> {
+    fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u64> {
         if !self.0.holds(CapPerms::EXEC) {
             self.0.deny(CapPerms::EXEC);
             return Out::err(outcome::DENIED);
@@ -763,7 +751,7 @@ impl azos_devif::Keys for Server {
     }
 
     /// Make the first user. Containment does not apply, as for a login.
-    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u32> {
+    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64> {
         if !self.0.holds(CapPerms::EXEC) {
             self.0.deny(CapPerms::EXEC);
             return Out::err(outcome::DENIED);
@@ -787,7 +775,7 @@ impl azos_devif::Keys for Server {
     }
 
     /// Arm the Domain grant for the open key session of this task and user.
-    fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u32> {
+    fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u64> {
         if !self.0.holds(CapPerms::WRITE) {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
@@ -902,7 +890,7 @@ pub(crate) fn report_in(
 }
 
 /// The caller checks the grant right before looking up the session.
-pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u32> {
+pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u64> {
     let Some(account) = name_account(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
     let Some(Account { id: owner, .. }) = account else { return Out::err(outcome::DENIED) };
     let open = crate::login_proof::session(tid);
@@ -915,7 +903,7 @@ pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) 
         return Out::err(outcome::DENIED);
     }
     let until = now_s() + azos_limits::LOGIN_GRANT_TTL_S as u64;
-    if azos_sched::domain::arm_login_grant(dom, owner, until) { Out::ok(owner) } else { Out::err(outcome::NOT_READY) }
+    if azos_sched::domain::arm_login_grant(dom, owner.into(), until) { Out::ok(owner.into()) } else { Out::err(outcome::NOT_READY) }
 }
 
 /// [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant of `tid`'s Domain, and with `end_session` the key session if it is `tid`'s.
@@ -933,7 +921,7 @@ pub fn login_task_exit(tid: u32) {
 }
 
 /// [`login_under`] with this build's Kconfig `CONSOLE_FIRST_USER`.
-pub(crate) fn login_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS], cred: &[u8; ks::KEY_LEN]) -> Out<u32> {
+pub(crate) fn login_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS], cred: &[u8; ks::KEY_LEN]) -> Out<u64> {
     login_under(azos_limits::CONSOLE_FIRST_USER, rows, tid, user, cred)
 }
 
@@ -945,7 +933,7 @@ pub(crate) fn login_under(
     tid: u32,
     user: &[u64; NAME_WORDS],
     cred: &[u8; ks::KEY_LEN],
-) -> Out<u32> {
+) -> Out<u64> {
     let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
         return Out::err(outcome::NOT_READY);
     };
@@ -1006,7 +994,7 @@ pub(crate) fn login_under(
         (None, Some(u)) => core::slice::from_ref(&u.public),
         (None, None) => none,
     };
-    let public = ks::login_public(&root, owner, &name, cred);
+    let public = ks::login_public(&root, owner.into(), &name, cred);
     drop(root);
     let mut good = false;
     if let Some(p) = &public {
@@ -1016,9 +1004,9 @@ pub(crate) fn login_under(
     }
     if good && (found.is_some() || made.is_some()) {
         TRIES.lock()[slot] = NO_TRIES;
-        let armed = azos_sched::domain::arm_login_grant(dom, owner, now + azos_limits::LOGIN_GRANT_TTL_S as u64);
+        let armed = azos_sched::domain::arm_login_grant(dom, owner.into(), now + azos_limits::LOGIN_GRANT_TTL_S as u64);
         record_login(Verdict::Admit, owner, fails - 1, LoginWhy::Admitted);
-        return if armed { Out::ok(owner) } else { Out::err(outcome::NOT_READY) };
+        return if armed { Out::ok(owner.into()) } else { Out::err(outcome::NOT_READY) };
     }
     record_login(Verdict::Refuse, 0, fails, LoginWhy::WrongSecret);
     Out::err(outcome::DENIED)

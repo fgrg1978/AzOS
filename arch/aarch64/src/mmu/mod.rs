@@ -25,9 +25,10 @@ pub const PAGE_SIZE: usize = azos_arch_api::PAGE_SIZE;
 
 pub const PAGE_SHIFT: usize = azos_arch_api::PAGE_SHIFT;
 
-pub use pte_fmt::LEVELS;
+/// Trait levels of the build's granule and input range: 3, or 4 for 4 KiB pages at 48 bits.
+pub const LEVELS: usize = GRANULE.levels();
 
-/// 64 KiB at 39 bits would walk two levels, so this build uses 48 bits and the upper half moves.
+/// 64 KiB at 39 bits would walk two levels, so that build uses 48 bits and the upper half moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Granule {
     pub page_shift: usize,
@@ -38,13 +39,18 @@ pub struct Granule {
 pub const GRANULE_4K: Granule = Granule { page_shift: 12, va_bits: 39 };
 pub const GRANULE_16K: Granule = Granule { page_shift: 14, va_bits: 39 };
 pub const GRANULE_64K: Granule = Granule { page_shift: 16, va_bits: 48 };
+/// Kconfig `A64_VA_48`. A fourth level at 4 KiB; three full ones at 16 KiB, which end one bit short.
+pub const GRANULE_4K_WIDE: Granule = Granule { page_shift: 12, va_bits: 48 };
+pub const GRANULE_16K_WIDE: Granule = Granule { page_shift: 14, va_bits: 47 };
 
 impl Granule {
-    /// Panics for a shift VMSAv8-64 does not have.
+    /// Panics for a shift VMSAv8-64 does not have. 64 KiB is wide either way.
     #[inline(always)]
-    pub const fn for_page_shift(shift: usize) -> Granule {
+    pub const fn for_page_shift(shift: usize, wide: bool) -> Granule {
         match shift {
+            12 if wide => GRANULE_4K_WIDE,
             12 => GRANULE_4K,
+            14 if wide => GRANULE_16K_WIDE,
             14 => GRANULE_16K,
             16 => GRANULE_64K,
             _ => panic!("VMSAv8-64 granules are 4, 16 and 64 KiB"),
@@ -67,13 +73,22 @@ impl Granule {
     pub const fn level_size(self, level: usize) -> usize { 1 << self.level_shift(level) }
 
     #[inline(always)]
+    pub const fn levels(self) -> usize { (self.va_bits - self.page_shift).div_ceil(self.index_bits()) }
+
+    #[inline(always)]
     pub const fn root_entries(self) -> usize {
-        1 << (self.va_bits - self.level_shift(LEVELS - 1))
+        1 << (self.va_bits - self.level_shift(self.levels() - 1))
+    }
+    /// First physical address past what the boot tables reach: three levels, under the first slot of a fourth.
+    #[inline(always)]
+    pub const fn boot_reach(self) -> u64 {
+        let three = self.level_shift(3);
+        1 << if self.va_bits < three { self.va_bits } else { three }
     }
     /// Root index is masked to the input range, so a TTBR1 address selects its low alias's slot.
     #[inline(always)]
     pub const fn vpn(self, va: usize, level: usize) -> usize {
-        let mask = if self.root_entries() == self.entries() || level != LEVELS - 1 {
+        let mask = if self.root_entries() == self.entries() || level != self.levels() - 1 {
             self.entries() - 1
         } else {
             self.root_entries() - 1
@@ -115,7 +130,7 @@ impl Granule {
     }
 }
 
-pub const GRANULE: Granule = Granule::for_page_shift(PAGE_SHIFT);
+pub const GRANULE: Granule = Granule::for_page_shift(PAGE_SHIFT, azos_arch_api::WIDE_VA);
 
 pub const BOOT_WINDOW: u64 = 1 << 30;
 
@@ -124,22 +139,14 @@ pub const fn boot_device_window(base_pa: u64) -> u64 {
     if base_pa >= BOOT_WINDOW { 0 } else { base_pa + BOOT_WINDOW }
 }
 
-/// `(first, count)` of level-2 blocks past RAM. The block that holds the end of RAM stays Normal, and so does the image's first block.
-pub const fn boot_tail_blocks(g: Granule, base_pa: u64, ram_end: u64) -> (usize, usize) {
+/// `(level-2 index, address)` of the DRAM window's blocks that `is_ram(start, end)` denies. Never the first: it holds
+/// the image, under a level-3 table.
+pub fn boot_window_holes(g: Granule, base_pa: u64, is_ram: impl Fn(u64, u64) -> bool) -> impl Iterator<Item = (usize, u64)> {
     let block = g.level_size(1) as u64;
-    let blocks = (BOOT_WINDOW / block) as usize;
     let first = g.vpn(base_pa as usize, 1);
-    if ram_end <= base_pa || ram_end >= base_pa + BOOT_WINDOW {
-        return (first, 0);
-    }
-    let mut start = ((ram_end - base_pa + block - 1) / block) as usize;
-    if start == 0 {
-        start = 1;
-    }
-    if start >= blocks {
-        return (first, 0);
-    }
-    (first + start, blocks - start)
+    (1..(BOOT_WINDOW / block) as usize)
+        .map(move |i| (first + i, base_pa + i as u64 * block))
+        .filter(move |&(_, pa)| !is_ram(pa, pa + block))
 }
 /// End of the alias window, or the level-2-aligned `ram_start` when that lies past it.
 pub const fn boot_alias_extension_from(g: Granule, base_pa: u64, ram_start: u64) -> u64 {
@@ -151,6 +158,7 @@ pub const fn boot_alias_extension_from(g: Granule, base_pa: u64, ram_start: u64)
 /// At 16 and 64 KiB one root slot already holds the blocks after the window.
 pub const fn boot_alias_extension_tables(g: Granule, base_pa: u64, ram_start: u64, end: u64) -> usize {
     let from = boot_alias_extension_from(g, base_pa, ram_start);
+    let end = if end < g.boot_reach() { end } else { g.boot_reach() };
     if end <= from {
         return 0;
     }
@@ -176,7 +184,7 @@ pub const fn boot_device_block(g: Granule, base_pa: u64, pa: u64) -> BootBlock {
     if (pa >= base_pa && pa - base_pa < BOOT_WINDOW) || (pa >= dev && pa - dev < BOOT_WINDOW) {
         return BootBlock::Covered;
     }
-    if g.va_bits < 64 && pa >> g.va_bits != 0 {
+    if pa >= g.boot_reach() {
         return BootBlock::OutOfRange;
     }
     let block = pa & !(g.level_size(1) as u64 - 1);
@@ -327,18 +335,16 @@ pub fn attr_bits_with(perms: PagePerms, write_dbm: u64) -> Result<u64, MmuError>
     if perms.dirty {
         attrs |= SW_DIRTY;
     }
+    if perms.guarded && perms.exec {
+        attrs |= GP;
+    }
     Ok(attrs)
 }
 
-/// FEAT_BTI guarded page. Reserved without the extension. [`attr_bits`] never sets it.
+/// FEAT_BTI guarded page. Reserved without the extension: a caller asks for it only where `Mmu::guards_user_text` says so.
 const GP: u64 = 1 << 50;
 pub const fn guarded(word: u64) -> u64 {
     word | GP
-}
-
-/// vDSO `HWCAP_A64_BTI` follows this.
-pub fn user_text_is_guarded() -> bool {
-    matches!(attr_bits(PagePerms::USER_RX), Ok(a) if a & GP != 0)
 }
 
 /// `0xF0` is Normal-Tagged, the type MTE checks. Gates vDSO `HWCAP_A64_MTE`.
@@ -375,6 +381,7 @@ fn perms_from_attr_bits(word: u64) -> PagePerms {
         },
         accessed: word & AF != 0,
         dirty: word & SW_DIRTY != 0,
+        guarded: word & GP != 0,
     }
 }
 
@@ -439,7 +446,7 @@ pub const fn break_cow_with(word: u64, write_dbm: u64) -> u64 {
 /// OR, not subtract: a physical address is never already in the upper half.
 pub const KERNEL_VA_OFFSET: u64 = GRANULE.kernel_va_offset();
 const _: () = assert!(
-    PAGE_SHIFT != 12 || KERNEL_VA_OFFSET == 0xFFFF_FF80_0000_0000,
+    PAGE_SHIFT != 12 || azos_arch_api::WIDE_VA || KERNEL_VA_OFFSET == 0xFFFF_FF80_0000_0000,
     "the 4 KiB build's upper half must stay where arch/aarch64/boot/linker-aarch64.ld links it",
 );
 /// Top of TTBR1's lower half. RAM never reaches it on a board this kernel boots.
@@ -636,6 +643,17 @@ mod tests {
         }
     }
 
+    /// The GP bit is on executable pages only, and a rebuild of the leaf keeps it.
+    #[test]
+    fn guarded_text_round_trips() {
+        for user in [PagePerms::USER_RX, PagePerms::USER_RO, PagePerms::USER_RW] {
+            let word = make_leaf(0x4000_1000, PagePerms { guarded: true, ..user }, 0).unwrap();
+            assert_eq!(word & GP != 0, user.exec, "{user:?}");
+            assert_eq!(perms_of(word).guarded, user.exec);
+            assert_eq!(make_leaf(0x4000_1000, user, 0).unwrap() & GP, 0);
+        }
+    }
+
     #[test]
     fn tcr_e0pd1_is_bit_56_and_touches_nothing_else() {
         assert_eq!(TCR_E0PD1, 1u64 << 56);
@@ -664,10 +682,10 @@ mod tests {
 
     #[test]
     fn boot_alias_extension_counts_the_slots_past_the_window() {
-        let n = |base, start, end| boot_alias_extension_tables(Granule::for_page_shift(12), base, start, end);
+        let n = |base, start, end| boot_alias_extension_tables(Granule::for_page_shift(12, false), base, start, end);
         let gib = 1u64 << 30;
         assert_eq!(n(gib, gib, 2 * gib), 0);
-        assert_eq!(boot_alias_extension_tables(Granule::for_page_shift(14), gib, gib, 6 * gib), 0);
+        assert_eq!(boot_alias_extension_tables(Granule::for_page_shift(14, false), gib, gib, 6 * gib), 0);
         assert_eq!(n(gib, gib, 6 * gib), 4);
         assert_eq!(n(gib, gib, 6 * gib - 4096), 4);
         assert_eq!(n(gib, gib, 9 * gib), 7);

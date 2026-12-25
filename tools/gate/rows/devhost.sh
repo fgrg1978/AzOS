@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: noext_host_row 570
+gate_rows_nvme_a_flush_with_a_declared_cache_is_not_nothing_canary_devhost() {
+host_job host_canary_row "devices: resets counted for the boot canary" drv-api-tests recovery-per-boot-canary \
+    far_faults_never_add_up
+} # gate rows
+
 # gate-slot: sysimage_row 20
 gate_rows_ramfb_slid_row() {
 # ── ramfb on a slid kernel (riscv64, DRV_DISPLAY_RAMFB) ──────────────────
@@ -152,8 +159,7 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
         if ! kbuild "qemu,supall-smoke$extra"; then
             bad; echo "      riscv64 kernel (qemu,supall-smoke$extra) did not build"; return
         fi
-        pristine_disk $AZOS_OUT/build/disk-drv.img $AZOS_OUT/build/disk-drvbase.img
-        cp $AZOS_OUT/build/disk-drv.img.pristine "$img"
+        row_disk $AZOS_OUT/build/disk-drv.img "$img"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -163,11 +169,7 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
         if ! a64_kbuild "qemu,supall-smoke$extra"; then
             bad; echo "      aarch64 kernel (qemu,supall-smoke$extra) did not build"; return
         fi
-        rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-        if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-aarch64-drv.img "$img"
+        row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
         kimg="$CI_LOG_DIR/${tag}-kernel.img"
         cp "$A64_IMG" "$kimg"
         par_ready
@@ -211,9 +213,9 @@ supall_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <exp
     esac
 }
 # `hung_row` (Kconfig HUNG_DETECT, `drv_supervisor::hung_act`): the hung-task
-# detector's action end to end, through the watchdog's own pass. A kernel task
-# waits on an edge owned by the ring-3 buzzer driver; after HUNG_TASK_TIMEOUT_MS
-# (1 s here) the pass reports it and the build's HUNG_ACTION must follow:
+# detector's action end to end, through the watchdog's own pass. The ring-3 buzzer
+# driver is hung and a client's call waits for it; after HUNG_TASK_TIMEOUT_MS
+# (1 s here) the pass reports the call and the build's HUNG_ACTION must follow:
 # `restart` stops the driver and the component manager brings a new one up,
 # `safe stop` latches the e-stop (and, in a second boot of the same disk, the
 # latch is restored from the durable record, action 15). The canary
@@ -245,17 +247,12 @@ hung_row() { # <label> <isa: rv|arm> <action: RESTART|SAFE_STOP> <canary: yes|no
         if ! KCONFIG_CONFIG="$cfg" kbuild "$feats"; then
             bad; echo "      riscv64 kernel ($feats, HUNG_ACTION_$action) did not build"; return
         fi
-        pristine_disk $AZOS_OUT/build/disk-drv.img $AZOS_OUT/build/disk-drvbase.img
-        cp $AZOS_OUT/build/disk-drv.img.pristine "$img"
+        row_disk $AZOS_OUT/build/disk-drv.img "$img"
     else
         if ! AARCH64_CONFIG="$cfg" a64_kbuild "$feats"; then
             bad; echo "      aarch64 kernel ($feats, HUNG_ACTION_$action) did not build"; return
         fi
-        rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-        if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-aarch64-drv.img "$img"
+        row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
         kimg="$CI_LOG_DIR/${tag}-kernel.img"
         cp "$A64_IMG" "$kimg"
     fi
@@ -289,8 +286,8 @@ hung_row() { # <label> <isa: rv|arm> <action: RESTART|SAFE_STOP> <canary: yes|no
         why="kernel panic or fatal exception: $(grep -aiE -m1 'panic|\[FATAL\]|AARCH64-TRAP' "$log")"
     fi
     verdict="$(grep -a "\[HUNGACT\] \(PASS\|FAIL\)" "$log" | tr -d '\r' | sed -n '1p')"
-    if [ -z "$why" ] && ! grep -aq "\[HUNG\] task blocked on an owner" "$log" 2>/dev/null; then
-        why="the pass never reported the waiting task ([HUNG] line missing)"
+    if [ -z "$why" ] && ! grep -aq "\[HUNG\] task blocked on a call" "$log" 2>/dev/null; then
+        why="the pass never reported the waiting call ([HUNG] line missing)"
     fi
     if [ -z "$why" ] && [ "$canary" = yes ]; then
         case "$verdict" in
@@ -374,15 +371,12 @@ aarch64_console_route_row() {
     if ! a64_kbuild "console-route-canary"; then
         bad; echo "      the console-route-canary aarch64 kernel did not build"; return
     fi
-    if [ ! -f $AZOS_OUT/build/disk-aarch64.img ] && ! logged make $AZOS_OUT/build/disk-aarch64.img; then
-        bad; echo "      $AZOS_OUT/build/disk-aarch64.img could not be built"; return
-    fi
     local img_copy="$CI_LOG_DIR/kernel-aarch64-console-route.img"
     local disk_copy="$CI_LOG_DIR/disk-aarch64-console-route.img"
     cp "$A64_IMG" "$img_copy"
     # Own copy: the guest writes this volume, so a shared image breaks the
     # next run that reads it.
-    cp $AZOS_OUT/build/disk-aarch64.img "$disk_copy"
+    row_disk $AZOS_OUT/build/disk-aarch64.img "$disk_copy" || { bad; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
         -kernel "$img_copy" \
@@ -594,7 +588,11 @@ gate_rows_net_queue_nic_loss_canary() {
 # A transmit completion on a frame the dwmac device was never told about (posted, doorbell not
 # rung) stops both engines and latches the NIC.
 host_job host_canary_row "dwmac: foreign tx completion canary" drivers-tests dwmac-tx-announced-canary foreign_tx_done_latches_nic
+host_job host_canary_row "dwmac: link wait at bring-up canary" drivers-tests dwmac-link-wait-canary dwmac_bring_up_without_link
 host_job host_canary_row "net queue: NIC loss canary" drivers-tests net-queue-drop-canary every_frame_posted_through_the_table_arrives_in_order_with_few_doorbells
+host_job host_canary_row "net queue: one NIC a driver canary" drivers-tests net-queue-one-a-driver-canary two_e1000e_get_two_numbers
+host_job host_canary_row "net queue: global poll canary" drivers-tests net-queue-global-poll-canary poll_period_follows_the_nics
+host_job host_canary_row "e1000e: any device id canary" drivers-tests e1000e-any-id-canary only_the_82574l_is_bound
 # A transmit completion on a descriptor the controller was never handed (posted, doorbell not
 # rung) latches the NIC, for both Intel wires and both reclaim paths.
 host_job host_canary_row "e1000e: foreign tx completion canary" drivers-tests nic-tx-announced-canary e1000e_foreign_done_stops_post
@@ -606,6 +604,28 @@ host_job host_canary_row "nic: tx cursor wrap canary" drivers-tests nic-tx-annou
 # A send that finds the transmit ring wedged answers at once and leaves the reset to the poller, for both Intel wires.
 host_job host_canary_row "e1000e: reset left to the poller canary" drivers-tests nic-tx-reset-inline-canary e1000e_reset_left_to_worker
 host_job host_canary_row "igc: reset left to the poller canary" drivers-tests nic-tx-reset-inline-canary igc_reset_left_to_worker
+# Bring-up does not wait for the link, for both Intel wires.
+host_job host_canary_row "e1000e: link wait at bring-up canary" drivers-tests nic-link-wait-canary e1000e_bring_up_without_link
+host_job host_canary_row "igc: link wait at bring-up canary" drivers-tests nic-link-wait-canary igc_bring_up_without_link
+# Receive interrupts stay masked while the poller drains, and are spaced by Kconfig, for both Intel wires.
+host_job host_canary_row "e1000e: receive mask canary" drivers-tests nic-no-rx-mask-canary e1000e_masks_until_drained
+host_job host_canary_row "igc: receive mask canary" drivers-tests nic-no-rx-mask-canary igc_masks_until_drained
+host_job host_canary_row "e1000e: interrupt throttle canary" drivers-tests nic-no-throttle-canary e1000e_throttle_from_kconfig
+host_job host_canary_row "igc: interrupt throttle canary" drivers-tests nic-no-throttle-canary igc_throttle_from_kconfig
+host_job host_canary_row "nic: PCIe master stop canary" drivers-tests nic-no-master-stop-canary reset_stops_the_master
+host_job host_canary_row "nic: filter after reset canary" drivers-tests nic-filter-lost-canary e1000e_filter_survives_a_reset
+host_job host_canary_row "nic: receive copy canary" drivers-tests nic-rx-copy-canary rx_lends_the_dma_buffer
+host_job host_canary_row "nic: stamp unread canary" drivers-tests nic-stamp-unread-canary igb_stamps_reach_our_clock
+host_job host_canary_row "nic: stamp of another frame canary" drivers-tests nic-stamp-unmatched-canary rx_stamp_goes_by_sequence
+host_job host_canary_row "nic: departure latch shared canary" drivers-tests nic-stamp-latch-shared-canary late_departure_stamp_is_nobodys
+# Receive queues of one controller: the hash is back after a reset, and a reset waits for the consumers of the others.
+host_job host_canary_row "nic: hash after reset canary" drivers-tests nic-spread-lost-canary flows_go_to_joined_queues
+host_job host_canary_row "nic: reset under a reader canary" drivers-tests nic-reset-under-reader-canary reset_waits_for_other_readers
+host_job host_canary_row "nic: interrupt before lending canary" drivers-tests nic-lending-late-canary frame_right_after_a_reset
+host_job host_canary_row "nic: stamp latch of one queue canary" drivers-tests nic-stamp-any-queue-canary only_queue_zero_reads_stamps
+host_job mutant_row "nic: live before its stores canary" nic-live-unordered
+host_job mutant_row "nic: joined before its stores canary" nic-join-unordered
+host_job mutant_row "nic: armed before its stores canary" nic-arm-unordered
 } # gate rows
 
 # gate-slot: pid_max_dt_row 140
@@ -661,6 +681,7 @@ gate_rows_gpio_freed_number_reuse_canary() {
 # kept from an acting op.
 host_job host_canary_row "gpio: freed number reuse canary" drivers-tests instances-reuse-canary a_freed_number_is_never_another_devices
 host_job host_canary_row "gpio: unbind drain canary" drivers-tests instances-no-drain-canary an_unbind_waits_for_the_op_inside_the_controller
+host_job host_canary_row "drivers: device place drain canary" drivers-tests arena-free-before-drain-canary a_place_waits_for_the_drain
 host_job host_canary_row "sensor: board block reservation canary" drivers-tests sensor-reserve-canary the_board_block_is_reserved_and_the_thermal_sensors_follow_it
 } # gate rows
 
@@ -715,6 +736,8 @@ host_job host_canary_row "ahci: 32-bit HBA bus limit canary" drivers-tests ahci-
 # DMA pages are counted in kernel frames: only a 16 KiB granule tells them from 4 KiB pages.
 host_job host_feature_row "dma pages: 16K frames counted" drivers-tests page-16k dma_frames_follow_the_granule
 host_job host_canary_row "dma pages: 4K unit canary" drivers-tests page-16k,dma-pages-4k-unit-canary dma_frames_follow_the_granule
+host_job host_feature_row "dma pages: structures share 16K frames" drivers-tests page-16k structures_share_frames
+host_job host_canary_row "dma pages: a frame per structure canary" drivers-tests page-16k,dma-frame-per-structure-canary structures_share_frames
 # The SDHCI host driver (crates/drivers/block/src/mmc.rs), over the model of a
 # controller and a card that stays in its data phase after a failed multi-block
 # transfer (mmc_tests.rs): the failed transfer is stopped with CMD12 as an Abort
@@ -812,6 +835,19 @@ host_job host_canary_row "virtio-gpu: rewritten next frees one request canary" d
     reclaim_spares_other_request
 host_job host_canary_row "virtio-gpu: foreign completion frees nothing canary" drivers-tests virtio-chain-table-walk-canary \
     foreign_completion_stops_display
+# The ring the device may write, and a display that is timed, watched, lost and brought back.
+host_job mutant_row "virtio: shared index read back canary" virtq-reads-shared-index
+host_job mutant_row "virtio: rings the device may write canary" virtq-rings-writable
+host_job mutant_row "virtio-gpu: flush without a fence canary" gpu-flush-unfenced
+host_job mutant_row "virtio-gpu: shown by the newest answer canary" gpu-done-by-newest
+host_job mutant_row "virtio-gpu: room untold canary" gpu-room-untold
+host_job mutant_row "virtio-gpu: still display not asked canary" gpu-still-not-asked
+host_job mutant_row "virtio-gpu: silence believed canary" gpu-silence-believed
+host_job mutant_row "virtio-gpu: reset not confirmed canary" gpu-reset-unconfirmed
+host_job mutant_row "virtio-gpu: back too soon canary" gpu-back-too-soon
+host_job mutant_row "virtio-gpu: held lock untold canary" gpu-held-lock-untold
+host_job mutant_row "virtio-gpu: no back-off canary" gpu-no-back-off
+host_job mutant_row "display: nobody watches canary" display-never-watched
 host_job host_canary_row "virtio-snd: rewritten next frees one period canary" drivers-tests virtio-chain-table-walk-canary \
     reclaim_spares_other_period
 host_job host_canary_row "virtio-snd: foreign control answer stops the device canary" drivers-tests virtio-chain-table-walk-canary \
@@ -844,6 +880,20 @@ host_job host_canary_row "ring-3: dt lossy compatible canary" hwbus-tests dt-los
     a_truncated_or_non_utf8_compatible_is_never_a_listed_peripheral
 host_job host_canary_row "ring-3: window overlap canary" hwbus-tests window-overlap-canary \
     a_window_over_ram_the_kernel_or_a_core_block_is_refused
+host_job host_canary_row "hwbus: handle without generation canary" hwbus-tests handle-no-generation-canary \
+    handle_carries_its_generation
+host_job host_canary_row "hwbus: claims outlive the process canary" hwbus-tests claims-outlive-canary \
+    claims_end_with_the_process
+host_job host_canary_row "hwbus: slot reused while held canary" hwbus-tests slot-reused-while-held-canary \
+    slot_waits_for_its_holder
+host_job host_canary_row "hwbus: device taken under a map canary" hwbus-tests add-under-map-canary \
+    no_device_under_a_map
+host_job host_canary_row "hwbus: port grant behind an arrival canary" topology-tests grant-behind-arrival-canary \
+    arrival_takes_ports_and_line
+host_job host_canary_row "hwbus: links ignored canary" hwbus-tests links-ignored-canary \
+    supplier_binds_first_suspends_last
+host_job host_canary_row "pci: nearest bridge only canary" pci-tests bridge-nearest-canary \
+    bridge_that_lies_is_told
 host_job host_canary_row "ring-3: BAR over a device canary" hwbus-tests window-other-canary \
     lying_function_gets_no_window
 host_job host_canary_row "ring-3: BAR over RAM canary" hwbus-tests window-bus-canary \
@@ -856,8 +906,8 @@ host_job host_canary_row "ring-3: PCI host window canary" hwbus-tests window-mes
     a_pci_host_is_refused
 host_job host_canary_row "ring-3: core block frames canary" hwbus-tests window-frames-canary \
     every_core_frame_is_refused
-host_job host_canary_row "ring-3: a function's other BARs canary" hwbus-tests window-frames-canary \
-    later_bars_are_taken
+host_job host_canary_row "power: suspend notice rights canary" syscall-tests notice-no-exec-canary \
+    round_reaches_every_served_device
 host_job host_canary_row "ring-3: core block canary" hwbus-tests window-blocks-canary \
     unlisted_core_blocks_are_refused
 host_job host_canary_row "ring-3: cut core block canary" hwbus-tests window-blocks-canary \
@@ -875,6 +925,15 @@ host_job host_canary_row "block queue: a tag nobody holds canary" drivers-tests 
     a_completion_for_a_tag_nobody_holds_cuts_the_device_off
 host_job host_canary_row "block queue: a second bind replaces the disk canary" drivers-tests queue-bind-overwrite-canary \
     second_bind_is_refused
+host_job host_canary_row "block queue: a run inside a logical block canary" drivers-tests blk-ignore-logical-size-canary \
+    a_run_inside_a_logical_block_is_refused
+host_job mutant_row "block queue: cut block copy kept canary" blk-cut-block-kept
+host_job host_canary_row "block queue: two small writes in one block canary" drivers-tests blk-rmw-unclaimed-canary \
+    small_writes_in_one_block_do_not_lose_each_other
+host_job host_canary_row "block: a disk without the boot partition is taken canary" drivers-tests boot-part-any-disk-canary \
+    blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue
+host_job host_canary_row "block: the first of two copies of the boot partition is taken canary" drivers-tests boot-part-first-copy-canary \
+    blkdev_over_a_bound_device_is_the_synchronous_facade_of_the_queue
 } # gate rows
 
 # gate-slot: noext_host_row 540
@@ -1217,7 +1276,7 @@ gate_rows_x86_pcspk_row() {
             X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-pcspk" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 ($def) did not build"; return; }
-        fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
+        row_disk $AZOS_OUT/build/disk-x86_64.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; return; }
         par_ready
         X86_MACHINE=q35 x86_qemu "$kimg" "$log" 90 'buzzdrv\] (PC speaker|FAILED)|KERNEL PANIC' -smp 1 \
@@ -1257,7 +1316,7 @@ gate_rows_x86_pcspk_row() {
             || ! grep -q '^CONFIG_HUNG_TASK_TIMEOUT_MS=1000$' "$AZOS_OUT/build/x86_64-${tag}.config"; then
             bad; echo "      the expanded configuration lost HUNG_ACTION_$action or the 1 s timeout"; return
         fi
-        fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
+        row_disk $AZOS_OUT/build/disk-x86_64.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; return; }
         par_ready
         X86_MACHINE=q35 x86_qemu "$kimg" "$log" "$secs" '\[HUNGACT\] (PASS|FAIL)|KERNEL PANIC' -smp 2 ${app[@]+"${app[@]}"} "${dev[@]}" \
@@ -1265,7 +1324,7 @@ gate_rows_x86_pcspk_row() {
         local verdict
         verdict="$(grep -a "\[HUNGACT\] \(PASS\|FAIL\)" "$log" | sed -n '1p')"
         grep -aq 'KERNEL PANIC' "$log" && why="$(grep -a 'KERNEL PANIC' "$log" | sed -n 1p)"
-        [ -z "$why" ] && ! grep -aq "\[HUNG\] task blocked on an owner" "$log" && why="the pass never reported the waiting task ([HUNG] line missing)"
+        [ -z "$why" ] && ! grep -aq "\[HUNG\] task blocked on a call" "$log" && why="the pass never reported the waiting call ([HUNG] line missing)"
         if [ -z "$why" ] && [ "$canary" = yes ]; then
             case "$verdict" in "[HUNGACT] FAIL: action "*) ;; *) why="the canary did not fail the row: '${verdict:-no verdict}'" ;; esac
         elif [ -z "$why" ]; then
@@ -1416,7 +1475,6 @@ gate_rows_killswitch_gpio_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,estop-gpio-smoke"
-        rm -f $AZOS_OUT/build/disk-estopgpio.img
         make_disk $AZOS_OUT/build/disk-estopgpio.img
 
         # `--kernel-drive` is the TCP script with the PKT_ESTOP withheld: the
@@ -1744,8 +1802,7 @@ gate_rows_masked_window_row() {
         log="$CI_LOG_DIR/${slug}.log"; rm -f "$log"
         disk="$CI_LOG_DIR/${slug}-disk.img"
         if [ "$isa" = rv ]; then
-            [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
-            cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-ipctest.img "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
@@ -1755,10 +1812,7 @@ gate_rows_masked_window_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-                bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-            fi
-            cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
             kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 1 \
                 -icount shift=0,sleep=off -nographic -kernel "$kimg" \
@@ -1925,10 +1979,8 @@ lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-ta
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel (--features $feats) did not build"; return; fi
         cp "$A64_IMG" "$kimg"; diskname=$AZOS_OUT/build/disk-aarch64-lx.img
     fi
-    rm -f "$diskname"
     local lxf=""; [ "$mode" = tasks-canary ] && lxf=tasks-clock-canary
-    if ! logged make LXSRV_FEATURES="$lxf" "$diskname"; then bad; echo "      make $diskname failed"; return; fi
-    cp "$diskname" "$disk"
+    row_disk "$diskname" "$disk" LXSRV_FEATURES="$lxf" || { bad; echo "      make $diskname failed"; return; }
     if [ "$mode" = linux-other ]; then
         if ! mcopy -o -i "$disk" "$AZOS_OUT/build/lx/kbuild/XZOTHER.XZ" ::XZTEST.XZ 2>/dev/null; then
             bad; echo "      could not put XZOTHER.XZ on the volume"; return
@@ -2259,4 +2311,109 @@ host_job mutant_row "inadrv: interface by any endpoint canary" ina-iface-by-any-
 gate_rows_console_unreadable_shell_canary() {
 # Who gets the console when the console program cannot be read (tests/host/drivers-tests).
 host_job host_canary_row "console: unreadable shell canary" drivers-tests console-unread-image-canary unread_shell_opens_no_recovery
+} # gate rows
+
+# gate-slot: host_cfg_row 823
+gate_rows_sensors_ina219_unsigned_canary_devhost() {
+host_job mutant_row "sensors: power epoch ignored canary" power-epoch-ignored
+} # gate rows
+
+# gate-slot: host_cfg_row 828
+gate_rows_sensors_power_stale_accepted_canary_devhost() {
+host_job mutant_row "sensors: blind power service canary" power-blind-holds-level
+host_job mutant_row "sensors: over-range forgotten canary" power-overrange-forgotten
+} # gate rows
+
+# gate-slot: aead_link_enforced 11
+gate_rows_drivers_install_target() {
+# The installer's disk, in a build that has it (the plain run leaves the test out).
+test_host_features "drivers(install-target)" "${REPO_ROOT}/tests/host/drivers-tests" "install-target"
+} # gate rows
+
+# gate-slot: drvaz_row 20
+gate_rows_drvaz_a64_row() {
+# ── INA219.AZ in its ring-3 host on aarch64, and the floor posture ──
+#
+# `drvaz_a64_row` builds, in a directory of its own, the aarch64 gate column plus the module placement and
+# BOOT_SLOTS, its drivers volume and image table, and one kernel. Kinds:
+#   load     AZ_MODULE_FLOOR_STRICT=y: verified, loaded, read, and no floor line.
+#   strict   the same kernel, its floor store failing (`canary=az-floor-unkept`): the unkept floor is said, the host ends
+#            on the refusal and no reading passes.
+#   lenient  AZ_MODULE_FLOOR_STRICT=n, the same failure: said, and the module reads on. The strict row's control.
+drvaz_a64_row() { # drvaz_a64_row <label> <kind: load|strict|lenient>
+    local label="$1" kind="$2" strict=y append=""
+    printf "  %-26s" "${label}..."
+    local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+    # The compilers' cache of each kind outlives the row; what the row boots is made in its own directory.
+    local cache="$AZOS_OUT/drvaz-a64-$kind/target"
+    local sub="$ROW_DIR/out" log="$ROW_DIR/${tag}.log" img="$ROW_DIR/volume.img" kimg="$ROW_DIR/kernel.img"
+    [ "$kind" = lenient ] && strict=n
+    [ "$kind" = load ] || append="canary=az-floor-unkept"
+    mkdir -p "$sub/build" "$CI_LOG_DIR"; rm -f "$log" "$img" "$kimg"
+    mkdir -p "$cache" && ln -s "$cache" "$sub/target"
+    local cfg="$sub/build/drvaz-a64.config"
+    { cat "$GATE_AARCH64_CONFIG"; printf '%s\n' CONFIG_AZ_MODULES=y CONFIG_BOARD_IO=y CONFIG_DRV_INA219_PLACEMENT_MODULE=y \
+        CONFIG_BOOT_SLOTS=y CONFIG_CANARY_RUNTIME=y; } >"$cfg"
+    if [ "$strict" = y ]; then echo CONFIG_AZ_MODULE_FLOOR_STRICT=y >>"$cfg"; else echo '# CONFIG_AZ_MODULE_FLOOR_STRICT is not set' >>"$cfg"; fi
+    local want='^CONFIG_AZ_MODULE_FLOOR_STRICT=y$'
+    [ "$strict" = y ] || want='^# CONFIG_AZ_MODULE_FLOOR_STRICT is not set$'
+    if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
+          && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' "$cfg" && grep -qs '^CONFIG_CANARY_RUNTIME=y' "$cfg" \
+          && grep -qsE "$want" "$cfg" \
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" AARCH64_DEFCONFIG="$cfg" \
+               logged make "$sub/build/disk-aarch64-drv.img" "$sub/build/image_hashes_aarch64.rs" \
+          && AZOS_OUT="$sub" CARGO_TARGET_DIR="$sub/target" AARCH64_CONFIG="$cfg" \
+               A64_KERNEL_OUT="$sub/target/aarch64-unknown-none-softfloat/release/kernel" \
+               A64_IMG_OUT="$kimg" \
+               a64_kbuild_out "qemu,ring3-drv-smoke,az-modules"); then
+        bad; echo "      the aarch64 module placement did not build (config, volume, image table or kernel)"; return
+    fi
+    mv "$sub/build/disk-aarch64-drv.img" "$img" || { bad; echo "      no volume in $sub"; return; }
+    mdir -i "$img" ::INA219.AZ >/dev/null 2>&1 || { bad; echo "      the volume carries no INA219.AZ"; rm -f "$img" "$kimg"; return; }
+    par_ready
+    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" ${append:+-append "$append"} \
+        -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+    local pid=$! i=0
+    while [ "$i" -lt 480 ]; do
+        grep -aqE 'DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED' "$log" 2>/dev/null && break
+        grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 0.5
+    done
+    sleep 1
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$img" "$kimg"
+    local why="" unkept='\[AZ\] module .* epoch [0-9]+: its rollback floor was not kept'
+    grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" && why="kernel panic or fatal exception"
+    grep -aqF "[AZ] module verified" "$log" || why="no '[AZ] module verified'"
+    case "$kind" in
+        load)
+            grep -aqF "[inadrv] INA219.AZ loaded" "$log" || why="no '[inadrv] INA219.AZ loaded'"
+            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA" "$log" || why="no '[DRV1] ina219 PASS 7400 mV 1500 mA'"
+            grep -aqE "$unkept" "$log" && why="a floor was said unkept with nothing failing"
+            ;;
+        strict)
+            grep -aqE "$unkept" "$log" || why="the unkept floor was not said"
+            grep -aqF "[inadrv] FAILED: INA219.AZ refused" "$log" || why="the host did not end on the refusal"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with its floor unkept on a strict image"
+            ;;
+        lenient)
+            grep -aqE "$unkept" "$log" || why="the unkept floor was not said"
+            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA" "$log" || why="the module did not read on with its floor unkept"
+            grep -aqF "[inadrv] FAILED" "$log" && why="the host ended on a lenient image"
+            ;;
+    esac
+    rm -rf "${sub:?}"
+    if [ -z "$why" ]; then ok; rm -f "$log"
+    else
+        bad; echo "      $why"
+        grep -aE "\[AZ\]|\[inadrv\]|\[DRV1\] ina219" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's|^|        |'
+        echo "      log kept: $log"
+    fi
+}
+par "aarch64: INA219 as a .az module" drvaz_a64_row "aarch64: INA219 as a .az module" load
+par "aarch64: .az strict floor stops the module" drvaz_a64_row "aarch64: .az strict floor stops the module" strict
+par "aarch64: .az lenient floor runs on" drvaz_a64_row "aarch64: .az lenient floor runs on" lenient
 } # gate rows

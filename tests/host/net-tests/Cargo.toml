@@ -31,6 +31,10 @@ fw-ipv6-canary = []
 nic-queue-blind-canary = []
 # Gate canary (crates/net/stack): SLAAC assigns with no Duplicate Address Detection.
 slaac-no-dad-canary = []
+# Gate canary (host suite `net-tests`): a DISCOVER or Router Solicitation the NIC refused is not sent again.
+link-refused-forgotten-canary = []
+# Gate canary (host suite `net-tests`): a DHCP exchange nobody answered is not tried again.
+dhcp-no-retry-canary = []
 # Gate canary (crates/net/stack): a second TCP listener on a taken port is taken.
 listen-dup-canary = []
 # Gate canary (crates/net/stack): NODE_LISTEN on a UDP socket is taken.
@@ -96,6 +100,10 @@ socket-wrap-no-sweep-canary = []
 socket-guest-closes-canary = []
 # Canary (crates/net/stack): only the socket owner's envelope is asked.
 egress-guest-unasked-canary = []
+# Canary (crates/net/stack): the thread that runs a call is not asked.
+egress-thread-unasked-canary = []
+# Canary (crates/net/stack): a multicast join and leave ask no egress envelope.
+mcast-ungated-canary = []
 # Canary (crates/net/stack): a socket keeps one holder's clearance beside its owner's.
 egress-one-guest-canary = []
 # Canary (crates/net/stack): the lowest free index is always the one used.
@@ -154,6 +162,10 @@ estop-udp-unfiltered-canary = []
 estop-udp-bind-canary = []
 # Gate canary (host suite `net-tests`): a frame whose source cannot be a peer is accepted. Never in a real build.
 martian-source-canary = []
+# Canary (crates/net/stack): a frame to another host's address reaches ARP and IP.
+l2-foreign-unicast-canary = []
+# Canary (crates/net/stack): the NICs are not asked for the all-hosts group.
+rx-filter-no-all-hosts-canary = []
 # Gate canary (host suite `net-tests`): our own addresses and the link broadcast pass as a source. Never in a real build.
 martian-link-terms-canary = []
 # Gate canary (host suite `net-tests`): a frame not unicast to our MAC is routed. Never in a real build.

@@ -378,7 +378,7 @@ mod with_option {
         let (head, rest) = kconfig.split_once("\nif ESTOP_INGRESS\n").expect("the option's block");
         let (rest, after) = rest.split_once("\nendif\n").expect("the end of the option's block");
         let outside = after.lines().filter_map(|l| l.strip_prefix("config "));
-        assert_eq!(outside.collect::<Vec<_>>(), ["ESTOP_DEV_RELEASE", "ESTOP_STALL_GROUND_MS", "ESTOP_STALL_FLIGHT_MS", "ESTOP_STALL_FLIGHT_CUT"]);
+        assert_eq!(outside.collect::<Vec<_>>(), ["ESTOP_DEV_RELEASE", "ESTOP_STALL_GROUND_MS", "ESTOP_STALL_FLIGHT_MS", "ESTOP_LAND_CALM_MS", "ESTOP_STALL_FLIGHT_CUT"]);
         let dev = after.split_once("config ESTOP_DEV_RELEASE\n").unwrap().1.split("\nconfig ").next().unwrap();
         assert!(dev.contains("depends on BUILD_TYPE_DEV\n"));
         assert_eq!(dev.lines().map(str::trim).filter(|l| l.starts_with("default ")).collect::<Vec<_>>(), ["default y if SECURITY_GENERAL", "default n"]);

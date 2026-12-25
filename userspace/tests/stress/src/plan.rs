@@ -149,6 +149,31 @@ pub struct Ledger {
 /// seen, so with one at every look nothing would be.
 pub const CHANGES_MAX: u32 = 4;
 
+/// How long no other program may begin or end before a phase's first look. Services that start at boot after this run come
+/// in a burst, and inside a phase each of their starts would be one of the [`CHANGES_MAX`].
+pub const QUIET_MS: u64 = 2_000;
+
+/// When the other programs last changed, as this run has seen them.
+pub struct Quiet {
+    seen: Option<Others>,
+    since_ms: u64,
+}
+
+impl Quiet {
+    pub const fn new() -> Self {
+        Quiet { seen: None, since_ms: 0 }
+    }
+
+    /// The programs that run at `now_ms`. Have they stood still for [`QUIET_MS`]? The first look starts the count.
+    pub fn see(&mut self, others: Others, now_ms: u64) -> bool {
+        if self.seen != Some(others) {
+            self.seen = Some(others);
+            self.since_ms = now_ms;
+        }
+        now_ms.saturating_sub(self.since_ms) >= QUIET_MS
+    }
+}
+
 impl Ledger {
     pub const fn open(first: Look) -> Self {
         Ledger { first, since: first, last: first, carried: 0, changes: 0 }

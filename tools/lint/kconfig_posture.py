@@ -68,6 +68,8 @@ NOT_A_POLICY = {
     "PMM_PAGE_OWNER": "a diagnostic of a refused free",
     "PMM_BAD_FREE_RECORD_OFFSET": "a development record field, offered with KASLR off only",
     "PT_PROTECTION_ASKED": "derived: whether the boot records the page-table key",
+    "DTB_FIRMWARE_TRUST_TOLD": "derived: whether the boot warns that the firmware's device tree is trusted; DTB_SOURCE is the policy",
+    "BLK_INSTALL_USED_WEAKER": "derived: the two rows of BLK_INSTALL_USED",
 }
 # A protection or a permission no level moves: the reason. The option must exist.
 WITHOUT_LEVEL = {
@@ -93,6 +95,8 @@ BY_BUILD_TYPE = {
     "CRASHDUMP_CORE": "core files of kernel test runs only", "EFFECT_SPECULATION": "asks the same gate earlier",
     "HUNG_ACTION": "availability: a slow host is not a hung task", "OTA_BOOT_GOOD_STEADY_S": "a time under emulation",
     "PANIC_STOP_WAIT_US": "a time under emulation",
+    "SECURITY": "the robot preset is Hardened in a release build and General in its QEMU development cells (owner 22-12): "
+                "tools/lint/check_presets.py SECURITY_DECISION",
 }
 # A source that must know the build type itself: the reason.
 READS_THE_BUILD = {
@@ -178,7 +182,8 @@ def weaker_condition(sym, row):
     else:
         level = f"(BUILD_TYPE_DEV && ({guard(dev)})) || (!BUILD_TYPE_DEV && ({guard(rel)}))"
     parts = [state] + [f"({p})" if "||" in p else p for p in (row["applies"], level) if p]
-    return (f"ARCH_{sorted(row['isas'])[0]} && " if row["isas"] else "") + " && ".join(parts)
+    isas = " || ".join(f"ARCH_{isa}" for isa in sorted(row["isas"]))
+    return (f"({isas}) && " if len(row["isas"]) > 1 else f"{isas} && " if isas else "") + " && ".join(parts)
 
 
 def weaker_rows(table):

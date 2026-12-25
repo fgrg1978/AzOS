@@ -47,7 +47,7 @@ pub fn extend_stack(root: usize, top: usize, stack: usize, old: usize, pages: us
     let mapped = (lo..hi).step_by(PAGE_SIZE).try_for_each(|va| {
         let page = pmm::alloc_page().ok()?;
         if vmm::map(root, va, page.as_usize(), PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW }).is_err() {
-            let _ = pmm::free_page(page);
+            pmm::free_page(page);
             return None;
         }
         mapped_end = va + PAGE_SIZE;

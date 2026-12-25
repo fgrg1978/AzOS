@@ -19,7 +19,7 @@ fn the_default_topology_limits_the_shells_jobs() {
     assert_eq!(p.name.as_str(), "shjobs");
     assert_eq!(p.scope, PolicyScope::Subtree, "a `self` row would leave its jobs unbound");
     assert!(!p.create_endpoints && !p.create_ports, "endpoints and ports are what a job must not create");
-    assert_eq!(p.memobj_max_pages, 0, "no ceiling: PKG.ELF sizes a MemObj by the package");
+    assert_eq!(p.memobj_max_pages, 0, "no ceiling: AZPKG.ELF sizes a MemObj by the package");
 }
 
 /// Canary. Drop the policy loop in `emit::emit_caps`: the file has no row and the comparison reports the policy count.

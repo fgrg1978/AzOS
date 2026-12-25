@@ -36,9 +36,8 @@ a separate call.
 - `ring()` is the doorbell: it announces everything posted and the receive
   buffers re-posted by the last reap.
 - `reap_rx(max, f)` hands up to `max` received frames to `f`, in place in the
-  NIC's own buffers (virtio-net, the DesignWare MAC) or, where `f` may post
-  while the ring's lock would be held (the Intel NICs), or the buffers cannot be
-  lent (USB), with one copy per frame.
+  NIC's own buffers (virtio-net, the DesignWare MAC, the Intel NICs) or, where
+  they cannot be lent (USB), with one copy per frame.
 - `reap_tx()` takes back what the device sent and looks at the ring's budget
   (Kconfig `NET_TX_TIMEOUT_MS`).
 
@@ -52,17 +51,24 @@ departure stamp. Ring depths are Kconfig: `NET_VIRTIO_RXQ_SIZE` and
 `IGC_RX_DESCS`/`IGC_TX_DESCS`, `DWMAC_RX_DESCS`/`DWMAC_TX_DESCS`,
 `USB_CDC_BUFS`.
 
-Each NIC contributes one queue pair (`QUEUES_PER_NIC` is a const, so taking its
-queue takes the NIC). Out of scope: multi-queue virtio-net (the MQ feature and its control
+The table holds `NET_MAX_NICS` controllers (Kconfig), several of one driver included; a number, once given, does
+not move. A controller past the limit is left unused and the console says so.
+
+To the stack and to a ring-3 program each NIC is one queue pair (`QUEUES_PER_NIC`
+is a const, so taking its queue takes the NIC), with one submission ring. Its
+received frames may be in several queues: `reap_rx_on(queue, ..)` reaps one of
+the `queues()` a driver has, and `join(queue, key)` tells the driver that the
+queue has a consumer. Out of scope: multi-queue virtio-net (the MQ feature and its control
 queue).
 
-The vsbench network lanes that reach a driver (`nic-egress`, `tcp-bulk-tx`,
-`tcp-bulk-rx`; `udp-roundtrip` is loopback and never does) have a gate row per
+The vsbench network lanes that reach a driver (`nic-egress`, `net-pps-64`,
+`net-pps-1500`, `tcp-bulk-tx`, `tcp-bulk-rx`, and through a ring-3 queue `nicq-tx-pps`, `nicq-rx-pps`; `udp-roundtrip` is loopback and never does) have a gate row per
 ISA that holds them to a recorded baseline (`tools/bench/net_lane_gate.py`; the
 TCP lanes have a wider tolerance, the host peer runs beside the guest). The baseline is recorded from the tree before the queue pair; one recorded after the change
 would make what it costs the reference. The rows skip until a baseline exists.
 riscv64 (`vsbench_compare.sh`) and aarch64 (`vsbench_aarch64.sh`) run the UDP and TCP lanes against Linux; x86_64 has no
-network lane yet (its microvm line has no NIC). There is no PTP row in the gate for the NIC-queue path.
+network lane yet (its microvm line has no NIC). The gate runs `PTPD.ELF` on an igb's
+queue against a grandmaster on the host (`tools/gate/ptp_l2_peer.py`).
 
 ## Receive path
 
@@ -88,12 +94,24 @@ run another pass soon.
 
 The `net-poll` task (`kernel/src/tasks/net_poll.rs`) runs the passes and
 sleeps until the nearest TCP deadline. A NIC whose receive interrupt reaches
-it (virtio-pci with MSI, the e1000e with MSI, and with Kconfig `NET_RX_IRQ`,
-default on, the virtio-mmio line and the VisionFive 2 MAC) wakes it on
-traffic, and with no deadline it sleeps at most `NET_IRQ_IDLE_CEILING_MS`;
-any other NIC is polled every `NET_POLL_PERIOD_US`. The NIC drivers themselves (virtio-net, e1000e, igc,
+it (virtio-pci, e1000e and igc with MSI, and with Kconfig `NET_RX_IRQ`,
+default on, the virtio-mmio line and the VisionFive 2 MAC) and the USB NIC,
+whose bus another task reaps, wake it on traffic; with no deadline it then sleeps at most
+`NET_IRQ_IDLE_CEILING_MS`. Only while a NIC is present that does neither does
+it run every `NET_POLL_PERIOD_US`: it asks at every pass, so a NIC that leaves
+takes its period with it. The NIC drivers themselves (virtio-net, e1000e, igc,
 the DesignWare MAC, USB CDC-ECM/NCM) and their DMA are described
 in [drivers.md](drivers.md).
+
+A NIC that brings no station address (a blank NVM, firmware that leaves none, a
+USB chip without an EEPROM) gets a locally administered one from
+`azos_crypto::nic_mac`. With Kconfig `NET_MAC_DEVICE` (default on) it is an HMAC
+of where the NIC sits (its device-tree node, PCI function or USB chip) under the
+board seed's `nic-mac` key: this board's own, and the same at every boot.
+Without a seed, or with the option off, it is drawn from the entropy pool at
+each boot. With neither a seed nor entropy the NIC is not used. A PCI NIC comes up
+before the disk that holds the seed, so one without an address waits with its
+engines off until the seed can be read.
 
 Under `IRQ_MODERATION` the virtio NIC's receive interrupts are moderated. One
 controller (`azos_irq::moderation`) measures the frame rate over 5 ms windows and
@@ -104,7 +122,8 @@ quiet NIC is back to an interrupt per frame within two windows per step. It need
 `VIRTIO_F_EVENT_IDX`, and never runs in a boot whose signed topology has real-time
 rows.
 
-Only one pass runs at a time (`rx_owner::PassOwner`). A caller that finds a
+Only one pass of a queue runs at a time (`rx_owner::PassOwner`), so the
+segments of a connection are handled in order. A caller that finds a
 pass in progress leaves a request and returns; the owner runs one more pass
 for it.
 
@@ -121,19 +140,35 @@ the wait.
 What the network path promises under load, and what it does not. Each line
 is a property of the code named above, not a target.
 
-- **One receive context.** A NIC has one queue pair (`QUEUES_PER_NIC` is 1)
-  and the receive pass is one task, `net-poll`, at fair class on one hart.
-  There is no per-CPU receive queue, no receive-side scaling and no steering
-  of a flow to the hart that reads it. The measured lanes (`nic-egress`,
+- **A receive context a queue.** The receive pass of queue 0 of every NIC is
+  one task, `net-poll`, at fair class on one hart. With Kconfig `IGC_RX_QUEUES` above 1 an
+  igc or igb controller hashes the addresses and TCP ports of a frame (UDP: the
+  addresses) with a secret drawn at boot, keeps each flow in one queue, and
+  queue N is drained by its own task on CPU N, side by side with the others. A
+  queue gets flows from the moment its task runs. A real-time CPU gets no
+  queue. The other NICs have one queue, no flow is steered to the hart that
+  reads it, and every NIC sends on one queue. The measured lanes (`nic-egress`,
   `tcp-bulk-tx`, `tcp-bulk-rx`) are the figures of that one context.
 - **Bounded passes.** A pass reads at most `NET_RX_DRAIN_PER_POLL` frames from
   each interface and answers `true` when the budget ran out, so a flood on one
   link delays the others by one budget, not by the flood.
+- **A full transmit ring is back-pressure.** The send that finds it full is
+  refused and wakes `net-poll` once. A NIC that can tell (`NetQueue::tx_room`:
+  e1000e, igc, virtio-net) then interrupts on the next descriptor written back, with that
+  interrupt masked again as soon as it comes; one that cannot is tried again
+  after a millisecond. With a quarter of the ring free the poller wakes the
+  tasks waiting to send on a TCP connection. Until then a TCP send answers
+  "nothing taken", as with a full window, and keeps its bytes. A datagram send,
+  which never waits, answers `Again`: the frame did not leave and may be tried
+  again. A NIC that is down is still an error (-1).
 - **Interrupts only wake.** A receive interrupt (virtio-pci with MSI, e1000e
   with MSI, the virtio-mmio line and the VisionFive 2 MAC with `NET_RX_IRQ`)
-  wakes `net-poll` and does no protocol work. No driver programs interrupt
-  moderation, so a burst costs a wake-up per interrupt the device raises, and
-  no vector is steered to a hart by queue. A NIC with no interrupt that
+  wakes `net-poll` and does no protocol work. The Intel drivers mask receive
+  interrupts from the first one until a pass finds the ring empty, and space
+  them by `E1000E_ITR_US` / `IGC_EITR_US`; the other drivers program no
+  moderation, so a burst costs a wake-up per interrupt the device raises. The
+  vector of an igc receive queue goes to the queue's CPU on riscv64 and x86_64
+  and stays there; on aarch64 the boot CPU takes it and wakes the queue's task. A NIC with no interrupt that
   reaches the task is polled every `NET_POLL_PERIOD_US`. There is no busy-poll
   mode.
 - **A ring-3 queue owns its rate.** A taken NIC queue (below) moves frames
@@ -142,14 +177,13 @@ is a property of the code named above, not a target.
   queue's interrupt to a ring-3 slot (an interrupt-remapping entry or an
   ITS translation per program) and mediating legacy INTx for a program are
   not provided.
-- **Frame sizes.** The stack's MTU is 1,500 bytes (`ip::ETH_MTU`), a driver
-  frame at most 1,514, and a frame on a ring-3 queue at most 1,518 (`nic_queue::FRAME_MAX`,
+- **Frame sizes.** The stack's MTU is 1,500 bytes (`ip::ETH_MTU`), a frame
+  of a driver and one on a ring-3 queue at most 1,518 (`ETH_FRAME_MAX`, `nic_queue::FRAME_MAX`,
   a VLAN tag included) in a 1,544-byte slot. Jumbo frames are not carried
-  anywhere: the slot size is a build constant on both ends of a ring (the
-  kernel lays rings out with it, `nic_queue::ring_bytes` sizes a program's
-  regions by it), although each ring header records its own slot size and the
-  attach reply states the longest frame, so a larger slot is a change of those
-  constants and of the stack's MTU together, not of the ring format.
+  anywhere: the kernel lays rings out with one slot size, and
+  `nic_queue::ring_bytes` sizes a program's regions by it. Each ring header
+  records its slot size and the attach reply states the longest frame and the
+  slot stride, so a program that reads them needs no change for a larger slot.
 - **Measurement.** The lanes above have a baseline and a threshold per ISA
   where the gate has a NIC for the ISA (x86_64 has none yet), and the TCP lanes
   run beside a host peer, so they carry a wider tolerance.
@@ -249,6 +283,20 @@ reaches an IPv4 port bound there by the node's own address, and an IPv6 one is
 reached by nobody. A bind to one of the node's addresses does not narrow a port,
 and one to another host's address is refused.
 
+A frame reaches ARP, IP and IPv6 only when its destination is the interface's
+own address, broadcast or a group address: what a NIC lets through is not the
+check. Packet sockets see every frame.
+
+Each NIC is asked for the groups the host belongs to (`rx_filter.rs`): the IPv4
+groups joined, all-hosts, which every host belongs to and the join table does
+not list, and on the primary interface the IPv6 all-nodes group and the
+solicited-node group of its addresses. The set is written again at each first
+join and last leave. A NIC receives every group while a ring-3 program holds its
+queue, while a packet socket is open, or with `ESTOP_INGRESS_ETH`, because nobody
+says which groups those need. The e1000e and igc drivers filter by a 4096-bit
+hash table, which groups can share, and write it again after a reset. The
+virtio, DesignWare and USB NICs do not filter: every group comes up.
+
 A frame from the wire is dropped when its source address cannot be a peer
 (RFC 1122 section 3.2.1.3): loopback, multicast, class E, the limited or the
 subnet broadcast, an address of one of our interfaces, or `0.0.0.0` (except UDP
@@ -277,7 +325,12 @@ time is re-verified in the background while still being used.
 
 IGMP (`igmp.rs`) implements group membership for UDP sockets and reports
 immediately rather than after a random delay. Joining and leaving are the
-socket operations `NODE_MCAST_JOIN` and `NODE_MCAST_LEAVE`.
+socket operations `NODE_MCAST_JOIN` and `NODE_MCAST_LEAVE`. A join sends a
+report to the group, so it is held to the egress envelopes of the socket's owner
+and of its caller, as a datagram to the group is, and a refusal answers
+`Denied`. A leave always gives the membership back; the Leave message goes out
+only if those envelopes reach the group, and otherwise the router lets the
+membership lapse.
 
 ### Forwarding
 
@@ -442,7 +495,7 @@ and when a USB adapter comes (`dhcp::ask`), until a server answers. It keeps the
 `dhcp::dhcp_maintain`): at T1 (option 58, or half the lease) a REQUEST is
 unicast to the lease's server, at T2 (option 59, or 7/8) broadcast to any, and
 at the lease's end, or on a NAK, the address is dropped and the client starts
-over with a DISCOVER, again each minute while no server answers. A live machine keeps
+over with a DISCOVER, again after 4 s, doubling to 60 s, while no server answers. A live machine keeps
 its address past the end of the lease or a NAK. Each minute it asks any server to lease the same address again, so
 a server that was away for a while does not give it to another host, and
 the first look after the machine stops drops an address still without a lease and asks for another. An image
@@ -557,12 +610,30 @@ Each socket also has an **owner**: the process that created or accepted it, or
 the one a move gave it to. The owner's exit closes the socket, its quota counts
 it, and only its close ends it: any other holder's close gives up the handle and
 leaves the socket open. A move of the capability makes its receiver the owner
-in the same step.
+in the same step. A process that has begun to exit gets no socket, and nothing
+new is admitted by its envelope, also when the kernel still runs an entry of its
+ring: its number can be given to another process later, and no socket carries it
+then.
 
 Both egress envelopes hold: a connect or a send leaves only if the envelope of
 the Domain that calls and the envelope of the socket's owner both admit the
 destination. A connection taken from another Domain's listener is shown to both
-as well.
+as well. The thread that makes the call is asked too, besides its process: a
+thread carries the scope of the request it took, which its leader does not. A
+name query asks the process and the thread in the same way.
+
+What a task reads from a socket adds to its scope, and stays there until the
+task ends: no later read, IPC accept or IPC reply takes it out. A service that
+keeps its requests apart, so that nothing of one reaches the next, says
+`requests_apart = true` in its row. For its threads a datagram read from a
+socket with no peer, or a connection accepted by a call, starts the scope again
+from that request's label. Bytes of a stream and datagrams of a connected socket
+still add. While the thread serves an IPC request the scope only grows, and the
+reply empties it. An io_ring entry never starts a request: one pass may take
+several before the owner looks at the first. Between two sockets of this node
+over IPv4 the reader gets the `remote` and `agent` labels of the thread that
+sent.
+
 A socket keeps the last admitted destination of its owner and of the two other
 Domains that used it last, so users in turns are not asked, or recorded, again.
 With three or more such Domains in turns, each send is asked and recorded.
@@ -683,7 +754,9 @@ Ports are a number or a range, a prefix has no bit past its length, and a dial
 has no local port to name. The constructor checks what it is asked for. A
 `Datagram` and a `Listener` carry the scope of the grant that made them, also
 after they are handed on: each `NET_SENDTO` and `NET_MCAST_JOIN` is held to it,
-and `NET_ACCEPT` closes a connection from outside it. A `Stream` has one peer,
+and `NET_ACCEPT` closes a connection from outside it. The objects fall with the capability they were made
+through, a `Stream` that was accepted with its `Listener`, when that is revoked,
+not when it is closed ([capabilities.md](capabilities.md)). A `Stream` has one peer,
 judged when it was made, and carries none. What is out of scope answers
 `CapPerms` and is recorded as a denial of kind `Net`. Received datagrams are not
 filtered by the scope: the receive names the sender. A grant without a limit has
@@ -947,30 +1020,69 @@ Source: `crates/net/stack/src/nic_queue.rs`, `crates/core/syscall/src/nicq.rs`,
 `crates/core/abi/src/nic_queue.rs`.
 
 A program whose topology row holds a NIC queue (`{ kind = "device", target =
-"nicq.eth1.0", perm = "rw" }`, a `Cap<NicQueue>`: kind `Queue`, class 1) may
+"nicq.pci@1c.0/00.0.0", perm = "rw" }`, a `Cap<NicQueue>`: kind `Queue`, class 1) may
 take it from the stack and run it on a pair of rings, in the netmap and AF_XDP
 shape (Kconfig `NET_NIC_QUEUES`):
 
+- **The NIC** is named by its place: `pci@` and the device and function, in
+  hex, of each step from bus 0 (the kernel prints it when the NIC comes up).
+  A card that fails or is added does not give the grant to another NIC. The
+  other spelling, `eth<N>`, is the interface in the order the NICs came up; it
+  is read only with Kconfig `NET_NICQ_ETH_NAMES`, on by default at the General
+  security level alone. A USB or on-chip NIC has no place of its own yet.
 - **The rings** are two regions the program made (read-write, physically
   contiguous, `SHM_KIND_CONTIG`) and hands to `QUEUE_NICQ_ATTACH`. The kernel
   lays an `azos_rings::region::SpscBytes` ring of 1,544-byte slots into each
   and writes the geometry into its header. Every slot carries an 8-byte
-  descriptor (`nic_queue::Desc`) and a frame of at most 1,518 bytes.
+  descriptor (`nic_queue::Desc`) and a frame of at most 1,518 bytes. The
+  attach replies both sizes (`nic_queue::geometry_word`); a program reads them
+  there.
 - **Receive needs no call per frame.** The receive pass pushes every frame of
   the taken queue on the receive ring with its stamp, instead of handing it to
   the packet sockets, ARP and IP. The reader sleeps on the ring's head word
   and is woken once per pass when it said it may be asleep. A full ring drops
   the newest frame and counts it.
 - **Transmit is a kick** (`QUEUE_NICQ_KICK`, the AF_XDP `sendto`): the kernel
-  pops the transmit ring, checks every frame (an Ethernet header at least, a
+  walks the transmit ring, checks every frame (an Ethernet header at least, a
   slot at most, the interface's own MAC as source) and hands it to the NIC. A
   slot that asks for it (`TX_STAMP`) is answered on the receive ring by a
-  `DESC_TX_DONE` with its departure stamp, or `TX_REFUSED`.
-- **Stamps.** A descriptor says whose stamp the slot carries: `STAMP_HW` for
-  the NIC's own, `STAMP_SW` for the kernel's, read at the driver boundary (the
+  `DESC_TX_DONE` with its departure stamp, or `TX_REFUSED` and the reason
+  (`REFUSED_*`). A descriptor that sets a flag or field the kernel does not
+  serve is refused and answered whether it asked or not. When the NIC has no
+  room the kick ends and the remaining slots stay on the ring for the next one:
+  the call returns the frames the NIC took.
+- **Under load a transmit needs no call either** (Kconfig
+  `NET_NICQ_NEED_WAKEUP`, attach flag `ATTACH_NEED_WAKEUP`, AF_XDP's
+  need-wakeup). A kick that finds more than one frame, or a NIC with no room,
+  hands the ring to `net-poll`, which drains it pass after pass until it is
+  empty. Before it sleeps it sets the ring's consumer-wait word, and the next
+  push answers `Wake`: only then does the program kick (`nicq_publish` in
+  libsys). A program that sends one frame at a time kicks for each and the
+  poller sleeps on. The price is that a frame waits for `net-poll`'s turn on its
+  CPU while the poller has the ring; a kick after every push stays allowed.
+  The poller holds the program to what a kick would: containment stops the ring
+  at the next frame, and its frames wait for the end of it. A capability that
+  carries a caveat checked at each use (a quota, a receipt) is not granted the
+  flag. A ring whose frames are mostly refused goes back to its program, whose
+  next push kicks; when that happens twice in a row, a good frame that lands
+  behind the refused ones waits for that push, a kick, or the poller's own turn.
+  A ring whose head is further ahead than it has slots ends the attachment.
+- **Stamps.** A descriptor says who took the stamp of its slot: `STAMP_HW` the
+  NIC, on the wire, `STAMP_SW` the kernel, at the driver boundary (the
   frame taken off the NIC's receive ring, or just before it is handed to the
-  transmit ring), in nanoseconds of the monotonic clock. No NIC driver in the
-  tree reads hardware stamps yet, so every queue reports `STAMP_SW`.
+  transmit ring). Both are in nanoseconds of the monotonic clock: the kernel
+  reads the NIC's clock and its own together and takes the stamp's age off, so
+  a program needs neither the NIC's clock nor its rate. The attach replies the
+  kinds a queue may give. With Kconfig `NET_HW_TIMESTAMP` the 82576 (QEMU's
+  `igb`) stamps PTP version 2 event messages that arrive and the frames that ask
+  for a departure stamp. It has one latch each way, and a stamp is given to a frame only
+  when it is surely that frame's; in doubt the frame carries the kernel's. A
+  received stamp must have the frame's PTP sequence number, so of two event
+  messages in one burst the second may carry the kernel's; with several receive
+  queues only queue 0, where PTP over Ethernet arrives, reads it. One frame at a time asks for a
+  departure stamp: the first of a kick that wants one, unless an earlier frame
+  that asked has not left yet. The kick waits up to 100 us for it, once.
+  Every other NIC reports `STAMP_SW`.
 - **The stack does not see a taken queue.** Nothing the stack builds leaves by
   it (`net_raw_send` refuses), and none of its frames reach a socket. The
   interface keeps its address and routes. Every NIC the stack drives has one
@@ -1025,9 +1137,28 @@ shape (Kconfig `NET_NIC_QUEUES`):
   record of the task (reason 8, under the task's denial bound); the wait goes ahead. A real-time
   task with no reservation or budget leaves none. Lending the caller's class through the stack
   is a later layer.
-- **The attachment ends** with `QUEUE_NICQ_DETACH`, the owner's exit, or a
-  ring's region going away, and the queue goes back to the stack.
-- **Who uses it.** The PTP daemon (`PTPD.ELF`, Kconfig `PTPD_NIC_QUEUE`):
+- **The holder names its multicast groups** (`QUEUE_NICQ_FILTER`, op class
+  `FILTER_STEER`, which a `nicq.<nic>.<q>` row names in `ops`). A queue receives every
+  group until the first join, then only the groups joined (`NET_NICQ_GROUPS` at
+  most), as far as the NIC filters (e1000e and igc by hash). They go with the
+  attachment. `PTPD.ELF` joins the PTP group and no other.
+- **The attachment is the capability's.** Any thread of the process that holds
+  the queue kicks and detaches; the kernel compares capability tables, never
+  task ids. It ends with `QUEUE_NICQ_DETACH`, with the capability (revoked,
+  closed, expired, moved to another process, or gone with the process), or when a ring's
+  region goes away. From then on nothing is received and no further frame is
+  taken off the transmit ring, not even by a kick already running; the frame it
+  is at and those the NIC already has still leave. The queue goes back to the stack with the next
+  frame or the next pass of `net-poll`, which the revoke wakes, and a
+  `nic-queue` record says so.
+- **A queue does not outlive its NIC.** The capability's resource carries the
+  generation of the interface (`nic_queue::at_generation`), which passes when
+  its NIC is unplugged. The interface keeps its number for the next NIC, but
+  who held the old one's queue gets `CapStale` there; a program started later
+  is granted the new one. A program looks its queue up by name
+  (`nic_queue::resource`) and never sees the generation.
+- **Who uses it.** The PTP daemon (`PTPD.ELF`, Kconfig `PTPD_NIC_PATH` or
+  `PTPD_NIC_QUEUE`):
   IEEE 1588 over Ethernet (Annex F, EtherType 0x88F7) on the queue, every
   timestamp the queue's instead of a clock read after a socket poll. It falls
   back to UDP when the kernel keeps the queue. What one frame costs on the
@@ -1062,8 +1193,8 @@ No hybrid post-quantum key exchange is implemented. The identifiers are reserved
 - `time`: `DeviceTime` returns no time until the system clock has been set, and
   no time means no handshake, rather than trusting a wrong clock.
 - `remote` (feature `packages`): the package source of the installer
-  (`HttpsRemote`). `pkgd` links it and `Packages::fetch` (`pkg fetch`) runs it, though installing what
-  it gets is not available in this release ([services.md](services.md));
+  (`HttpsRemote`). `pkgd` links it and `Packages::fetch` (`azpkg fetch`) runs it, and what
+  it gets is installed on the package volume ([services.md](services.md));
   `tests/host/tls-tests` drives the installer's fetch over it against a pinned
   server on loopback.
 - The program that links the crate registers the entropy hook for `getrandom`;

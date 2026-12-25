@@ -22,7 +22,7 @@ fn holds(check: usize) -> bool {
         BHB_GUEST_EXIT => {
             use azos_arch::firmware::{conduit, Conduit};
             let k = m::AZOS_BHB_K.load(Ordering::Acquire);
-            m::guest_exit_word() == r.bhb_clear.guest_exit_word(conduit() == Conduit::Smc, k)
+            m::guest_exit_word() == m::guest_exit_word_with(r.bhb_clear, r.fw_v2, conduit() == Conduit::Smc, k)
         }
         _ => {
             let vbar: usize;

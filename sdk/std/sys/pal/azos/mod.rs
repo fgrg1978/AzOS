@@ -93,6 +93,7 @@ const KINDS: [(S, K); S::ALL.len()] = [
     (S::LinkLoop, K::FilesystemLoop),
     (S::PeerReset, K::ConnectionReset),
     (S::Unreachable, K::HostUnreachable),
+    (S::TooDeep, K::QuotaExceeded),
 ];
 
 const _: () = {

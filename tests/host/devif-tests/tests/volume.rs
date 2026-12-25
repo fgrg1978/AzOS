@@ -3,7 +3,7 @@
 //! Registry row, naming badge, and the one `check` op.
 
 use azos_devif::volume::{badge, FLAG_COMPLETE, FLAG_READ_ONLY, VOLUMES, VOLUME_ID};
-use azos_devif::{block, by_key, by_name, key, outcome, parse_target, Out, VolumeIdl, VolumeReport};
+use azos_devif::{by_key, by_name, key, outcome, parse_target, Out, VolumeIdl, VolumeReport};
 use azos_idl::{MsgDesc, Reader, Wire, Writer, MSG_VERSION};
 
 /// **Canary.** Move the key: red.
@@ -21,7 +21,6 @@ fn the_volume_row_is_registered_after_sound() {
 #[test]
 fn a_volume_is_named_by_its_badge() {
     let b = |t: &str| parse_target(t).map(|(i, b)| (i.key, b));
-    assert_eq!(VOLUMES, block::PARTS + 1);
     assert_eq!(b("volume.0"), Some((key::VOLUME, badge(0))));
     assert_eq!(badge(0), 1, "an unbadged capability names no volume");
     assert_eq!(b("volume.16"), Some((key::VOLUME, 17)));

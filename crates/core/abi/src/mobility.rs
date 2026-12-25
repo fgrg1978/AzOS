@@ -4,7 +4,9 @@
 //! the call keeps it, and the one class served.
 //!
 //! Class [`PINNED`] (0) is an object that stays on its node for ever, and it
-//! is every object there is today. Any other value is reserved: a creation
+//! is every object there is today. It speaks of the object, not of its bytes: a
+//! message to another node may carry a copy of them. What says that the data stays
+//! is a label (`reserved::LABEL_WIDE_STAYS`). Any other value is reserved: a creation
 //! call that carries one answers `Invalid` and creates nothing, so a later
 //! version can give a class a meaning without an older program having sent it
 //! by accident. The calls that carry the word:

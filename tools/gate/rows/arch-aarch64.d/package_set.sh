@@ -18,12 +18,12 @@ pkgset_package() { # pkgset_package <work>: the old build again, with a second p
       && cp "$p/p.azpkg" "$1/tftp/ACMEV1.PKG"
 }
 pkgset_autorun() { # pkgset_autorun <disk> <path>: `autorun` of its CONFIG.INI, signed again
-    local ini="$1.set.ini" rc=0
-    mcopy -n -i "$1" ::CONFIG.INI "$ini.in" 2>/dev/null \
+    local ini="$1.set.ini" fat="$1@@1M" rc=0 # the boot volume is partition 1, at LBA 2048
+    mcopy -n -i "$fat" ::CONFIG.INI "$ini.in" 2>/dev/null \
       && { printf 'autorun=%s\n' "$2"; sed -e '/^autorun=/d' "$ini.in"; } >"$ini" \
-      && mcopy -o -i "$1" "$ini" ::CONFIG.INI 2>/dev/null \
+      && mcopy -o -i "$fat" "$ini" ::CONFIG.INI 2>/dev/null \
       && pkgup_tool tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$1" --out "$ini.sig" \
-      && mcopy -o -i "$1" "$ini.sig" ::CONFIG.SIG || rc=1
+      && mcopy -o -i "$fat" "$ini.sig" ::CONFIG.SIG || rc=1
     rm -f "${ini:?}" "${ini:?}.in" "${ini:?}.sig"
     return $rc
 }
@@ -43,11 +43,11 @@ pkgset_row() { # pkgset_row <riscv64|aarch64>
     mkdir -p "$work/tftp"
     kimg="$work/kernel"; disk="$work/disk.img"; fifo="$work/in.fifo"; log="$work/boot1.log"
     case "$isa" in
-        riscv64) vol=$AZOS_OUT/build/disk-sh.img; kbuild "qemu" && cp "$KERNEL" "$kimg" ;;
-        *)       vol=$AZOS_OUT/build/disk-aarch64-sh.img; a64_kbuild "qemu" && cp "$A64_IMG" "$kimg" ;;
+        riscv64) vol=$AZOS_OUT/build/disk-sh.img; kbuild "qemu,CONFIG_PKG_VOLUME=y" && cp "$KERNEL" "$kimg" ;;
+        *)       vol=$AZOS_OUT/build/disk-aarch64-sh.img; a64_kbuild "qemu,CONFIG_PKG_VOLUME=y" && cp "$A64_IMG" "$kimg" ;;
     esac || { bad; echo "      the $isa kernel did not build"; return; }
-    PKGUP_SELECT=""
-    if ! { fresh_disk "$vol" && cp "$vol" "$disk" && pkgup_volume "$isa" "$disk" "$work" &&
+    PKGUP_SELECT="CONFIG_PKG_VOLUME=y"
+    if ! { row_disk "$vol" "$disk" && pkgup_volume "$isa" "$disk" "$work" &&
            pkgset_package "$work" && mkfifo "$fifo"; } >"$work/prepare.log" 2>&1; then
         bad; echo "      could not prepare the volume and the package ($work/prepare.log)"; tail -5 "$work/prepare.log"; return
     fi
@@ -56,13 +56,13 @@ pkgset_row() { # pkgset_row <riscv64|aarch64>
     otabun_qemu "$isa" "$kimg" "$disk" "$log" "$fifo" "$work/tftp" || { bad; echo "      QEMU did not start (log: $log)"; return; }
     exec 9>"$fifo"
     otae2e_wait "$log" 'azos\$ ' 150 && otae2e_wait "$log" '\[pkgd\] AzOS package installer' 90 \
-      && otabun_cmd "pkg fetch" 'installed: package|refused: ' 60
+      && otabun_cmd "azpkg fetch" 'installed: package|refused: ' 60
     exec 9>&-; otae2e_stop
     if ! grep -aq 'installed: package' "$log"; then
         bad; echo "      boot 1: the package was not installed: $(grep -a 'refused: ' "$log" | tr -d '\r' | sed -n '$p') (log: $log)"; return
     fi
     { cat "$work/p1.0.0/pkgplus.elf"; printf 'x'; } >"$work/other.elf"
-    mcopy -o -i "$disk" "$work/other.elf" ::PKGPLUS.ELF 2>/dev/null || { bad; echo "      could not write the other program"; return; }
+    mcopy -o -i "$disk@@1M" "$work/other.elf" ::PKGPLUS.ELF 2>/dev/null || { bad; echo "      could not write the other program"; return; }
     n=2
     for path in /pkg/APPS/PKGPLUS.ELF /fat/PKGPLUS.ELF; do
         log="$work/boot$n.log"

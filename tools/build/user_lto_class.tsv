@@ -4,6 +4,7 @@ SYSIMG.ELF	shared
 abichild.elf	other
 abitest.elf	other
 accel.elf	other
+acpid.elf	other
 audiod.elf	hmi
 audref.elf	other
 behavior.elf	other
@@ -24,6 +25,7 @@ hello.elf	other
 hid_drv.elf	other
 ina_drv.elf	other
 inputd.elf	hmi
+install.elf	other
 ipctest.elf	other
 kibi.elf	other
 latbench.elf	other
@@ -42,7 +44,7 @@ namesd.elf	other
 ntest.elf	other
 ntpd.elf	net-stack
 ota.elf	other
-pkg.elf	other
+azpkg.elf	other
 pkgd.elf	other
 power.elf	other
 pressd.elf	other

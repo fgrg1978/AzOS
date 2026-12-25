@@ -22,6 +22,8 @@ pub mod hw {
 
     /// NS16550A UART0.
     pub const UART_BASE:   usize = 0x1000_0000;
+    /// Its PLIC source (`hw/riscv/virt.c`, `VIRT_UART0_IRQ`).
+    pub const UART_IRQ:    u32   = 10;
     /// Platform-level interrupt controller.
     pub const PLIC_BASE:   usize = 0x0C00_0000;
     /// UART compatible QEMU `virt` puts in the DTB (`hw/riscv/virt.c` wires `ns16550a`).
@@ -36,7 +38,7 @@ pub mod hw {
     /// Kernel load address, past OpenSBI's 2 MiB reservation.
     pub const KERNEL_LOAD: usize = RAM_BASE + 0x20_0000;
     /// PLIC source of virtio-mmio slot 0 (`hw/riscv/virt.c` `VIRTIO_IRQ`). Slot `n` is `VIRTIO_IRQ_BASE + n`.
-    /// `boot_hooks::virtio_mmio_line` (Kconfig `NET_RX_IRQ`) and `boot::blk_irq` read this.
+    /// Only a boot given no device tree reads this.
     pub const VIRTIO_IRQ_BASE: u32 = 1;
 
     // GPIO, PWM, and I2C are simulated in QEMU, so they have no MMIO addresses here.
@@ -55,24 +57,18 @@ pub mod hw {
     // `VDSO_USER_BASE` (`crates/core/abi/src/vdso.rs`) must not share a 2 MiB
     // (VPN[1]) slot with a point device this board's kernel identity-maps, and
     // it must sit entirely below RAM. RAM size is not visible here
-    // (`vdso_is_below_ram`). The asserts cover every constant in this module
-    // and every literal length in `kernel/src/entry/riscv64/board_map.rs`.
-    // CLINT (`0x0200_0000`) and the virtio-mmio window (`0x1000_1000`) are
-    // literals there. Copied, not imported: the kernel depends on this crate.
+    // (`vdso_is_below_ram`). The asserts cover every constant in this module.
+    // The virtio-mmio window is copied, not imported: that crate depends on
+    // this one.
     const _: () = {
         use azos_abi::vdso::{vdso_is_below_ram, vdso_shares_a_2mib_slot_with as collides};
-        const CLINT_BASE: usize = 0x0200_0000; // kernel/src/entry/riscv64/board_map.rs literal
-        const CLINT_SIZE: usize = 0x1_0000;
-        const VIRTIO_MMIO_BASE: usize = 0x1000_1000; // kernel/src/entry/riscv64/board_map.rs literal
+        const VIRTIO_MMIO_BASE: usize = 0x1000_1000; // `azos_drv_virtio::virtio::VIRTIO_MMIO_BASE`
         const VIRTIO_MMIO_SIZE: usize = 0x8000;
-        // RAM at 0 (the K1) is the layout where no `VDSO_USER_BASE` fits below
-        // RAM: identity-map megapages own the whole VPN[2] = 0 slot
-        // (`crates/core/sched/src/process.rs`, `USER_STACK_TOP`).
+        // RAM at 0 (the K1) is mapped above the user half (Kconfig RV_LINEAR_HIGH).
         assert!(RAM_BASE == 0 || vdso_is_below_ram(RAM_BASE), "vDSO is not below riscv64 RAM");
         assert!(!collides(UART_BASE, 0x1000), "vDSO shares QEMU riscv64 UART's 2 MiB slot");
         assert!(!collides(PLIC_BASE, 0x40_0000), "vDSO shares QEMU riscv64 PLIC's 2 MiB slot");
         assert!(!collides(FW_CFG_BASE, 0x1000), "vDSO shares QEMU riscv64 fw_cfg's 2 MiB slot");
-        assert!(!collides(CLINT_BASE, CLINT_SIZE), "vDSO shares QEMU riscv64 CLINT's 2 MiB slot");
         assert!(!collides(VIRTIO_MMIO_BASE, VIRTIO_MMIO_SIZE), "vDSO shares QEMU riscv64 virtio-mmio's 2 MiB slot");
     };
 }
@@ -131,7 +127,7 @@ pub mod hw {
     /// GIC INTID of slot 0. SPI 16 is INTID 32 + 16. Slot `n` is `VIRTIO_IRQ_BASE + n`.
     /// The PL011 line uses the same encoding (`azos_console::uart::console_irq`, SPI 1 → INTID 33).
     /// Edge triggered (`hw/arm/virt.c` `create_virtio_devices`).
-    /// `boot_hooks::virtio_mmio_line` reads this (Kconfig `NET_RX_IRQ`).
+    /// Only a boot given no device tree reads this.
     pub const VIRTIO_IRQ_BASE: u32 = 48;
 
     /// PL031 (`hw/arm/virt.c` `VIRT_RTC`, `pl031@9010000`).
@@ -140,8 +136,8 @@ pub mod hw {
     /// PL031 interrupt `<0 2 4>`: SPI 2, INTID 34.
     pub const RTC_IRQ: u32 = 34;
 
-    // Not copied here. `arch/aarch64/src/irq/gic.rs` owns `GICD_BASE`
-    // (0x0800_0000) and `GICR_BASE` (0x080A_0000). GICv3 `intc@8000000`
+    // Not copied here. `arch/aarch64/src/irq/gic.rs` owns `VIRT_GICD`
+    // (0x0800_0000) and `VIRT_GICR` (0x080A_0000). GICv3 `intc@8000000`
     // `reg` is `<0x8000000 0x10000  0x80a0000 0xf60000>`: distributor, then
     // the redistributor region. A second copy would fork numbers this crate
     // does not own. Callers use `azos_arch::irq::gic`.
@@ -166,11 +162,11 @@ pub mod hw {
         );
         assert!(!collides(RTC_BASE, 0x1000), "vDSO shares aarch64 QEMU virt RTC's 2 MiB slot");
         assert!(
-            !collides(azos_arch::irq::gic::GICD_BASE, 0x1_0000),
+            !collides(azos_arch::irq::gic::VIRT_GICD, 0x1_0000),
             "vDSO shares aarch64 QEMU virt GICD's 2 MiB slot",
         );
         assert!(
-            !collides(azos_arch::irq::gic::GICR_BASE, azos_arch::irq::gic::GICR_STRIDE * MAX_HARTS_MIRROR),
+            !collides(azos_arch::irq::gic::VIRT_GICR, azos_arch::irq::gic::GICR_STRIDE * MAX_HARTS_MIRROR),
             "vDSO shares aarch64 QEMU virt GICR's 2 MiB slot",
         );
     };

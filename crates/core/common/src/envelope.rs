@@ -256,7 +256,7 @@ impl OtaOp {
 /// Parts per million of a whole hart.
 pub const RT_PPM: u32 = 1_000_000;
 
-/// `full` is a whole hart, and the scheduler's own admission is the limit. `cautious` is half, `slow` a tenth, `contained` none.
+/// What a Domain may have booked, all its tasks and CPUs together. `full` is not held to its number: the scheduler's own admission is the limit. `cautious` is half, `slow` a tenth, `contained` none.
 pub const RT_CEILING_PPM: [u32; LEVELS as usize] = [RT_PPM, RT_PPM / 2, RT_PPM / 10, 0];
 
 /// A level past the last one uses the last entry.
@@ -264,8 +264,9 @@ pub const fn rt_ceiling_ppm(level: u8) -> u32 {
     RT_CEILING_PPM[if level < LEVELS { level as usize } else { LEVELS as usize - 1 }]
 }
 
+/// May a Domain of `level` have `density_ppm` booked, all its tasks and CPUs together? `full` is held by the scheduler's admission alone.
 pub const fn rt_permitted(level: u8, density_ppm: u32) -> bool {
-    density_ppm <= rt_ceiling_ppm(level)
+    level == 0 || density_ppm <= rt_ceiling_ppm(level)
 }
 
 /// Config and OTA are the calling task's. The hook finds that task. A reservation names the task it admits.

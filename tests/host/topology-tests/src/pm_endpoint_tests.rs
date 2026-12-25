@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Drivers serve `endpoint.pm-<device>`. `POWER.ELF` calls them. The kernel badges that grant with the device key.
+//! Drivers serve `endpoint.pm-<class>-<device>`. `POWER.ELF` calls them. The kernel badges that grant with the class.
 
 use azos_abi::cap::{CapKind, CapPerms};
-use azos_devif::power::runtime::{self, badge_key, ENDPOINT_PREFIX, DEVICES};
+use azos_devif::power::runtime::{self, badge_class, DeviceClass, ENDPOINT_PREFIX};
 
 use crate::cap_seed::seed_one_cap;
 use crate::cap_store;
 use crate::cap_seed_bridge_tests::fresh_tid;
 
-const SERVERS: [(&str, &[u8]); 2] = [("gpio", b"GPIODRV.ELF"), ("ina", b"INADRV.ELF")];
+struct Server {
+    device: &'static str,
+    image: &'static [u8],
+    row: bool,
+    /// Is the caller's grant there without the driver's row?
+    dormant: bool,
+}
+
+const SERVERS: [Server; 3] = [
+    Server { device: "io-gpio", image: b"GPIODRV.ELF", row: azos_limits::USERSPACE_GPIODRV, dormant: true },
+    Server { device: "monitor-ina", image: b"INADRV.ELF", row: azos_topology::builder::INADRV_ROW, dormant: false },
+    Server { device: "io-rng", image: b"RNGDRV.ELF", row: azos_topology::builder::RNGDRV_ROW, dormant: false },
+];
 
 fn grants_of<'a>(
     topo: &'a azos_topology::Topology,
@@ -23,24 +35,22 @@ fn grants_of<'a>(
     })
 }
 
-/// One serving row and one calling row (`POWER.ELF` EXEC). The `ina` pair exists only where the monitor has a ring-3 row.
-/// **Canary.** Rename a device in `runtime::DEVICES`, or drop either row's grant in `builder.rs`: this goes red.
+/// One serving row and one calling row (`POWER.ELF` EXEC), the pair only where the driver has a ring-3 row.
+/// **Canary.** Rename a class in `DeviceClass::name`, or drop either row's grant in `builder.rs`: this goes red.
 #[test]
 fn every_device_has_one_server_row_and_the_power_row_calls_it() {
     let topo = azos_topology::default_minimal();
-    for (name, server) in SERVERS {
-        assert!(DEVICES.contains(&name), "{name} is not in runtime::DEVICES");
-        let target = format!("{ENDPOINT_PREFIX}{name}");
+    for Server { device, image, row, dormant } in SERVERS {
+        let target = format!("{ENDPOINT_PREFIX}{device}");
         let grants: Vec<_> = grants_of(&topo, &target).collect();
-        if name == "ina" && !azos_topology::builder::INADRV_ROW {
+        if !row && !dormant {
             assert!(grants.is_empty(), "{target} is granted though no row serves it: {grants:?}");
             continue;
         }
         let serving: Vec<_> = grants.iter().filter(|(_, p)| p.contains(CapPerms::READ)).collect();
-        let ships = name == "ina" || azos_limits::USERSPACE_GPIODRV;
-        assert_eq!(serving.len(), usize::from(ships), "{target}: one server where its driver ships, got {grants:?}");
-        if ships {
-            assert_eq!(serving[0].0, server, "{target} is served by the device's own driver row");
+        assert_eq!(serving.len(), usize::from(row), "{target}: one server where its driver ships, got {grants:?}");
+        if row {
+            assert_eq!(serving[0].0, image, "{target} is served by the device's own driver row");
         }
         let calling: Vec<_> = grants.iter().filter(|(_, p)| !p.contains(CapPerms::READ)).collect();
         if crate::optional_row(&topo, b"POWER.ELF", azos_limits::USERSPACE_POWER).is_none() {
@@ -54,16 +64,16 @@ fn every_device_has_one_server_row_and_the_power_row_calls_it() {
     for r in topo.tasks() {
         for c in topo.caps_of(r) {
             if c.kind == CapKind::Endpoint && c.target.as_str().starts_with(ENDPOINT_PREFIX) {
-                assert!(runtime::endpoint_key(c.target.as_str()).is_some(), "{} names no device", c.target.as_str());
+                assert!(runtime::endpoint_device(c.target.as_str()).is_some(), "{} names no device", c.target.as_str());
             }
         }
     }
 }
 
-/// The calling badge carries the device key and read|exec, not `WRITE`. Keys differ. The driver's grant is unbadged.
-/// **Canary.** Remove the `grant_badge` arm of `cap_seed.rs`: the badge is 0 and every key lookup fails.
+/// The calling badges carry each device's class and read|exec, not `WRITE`. The driver's grant is unbadged.
+/// **Canary.** Remove the `grant_badge` arm of `cap_seed.rs`: the badges are 0 and no device is found.
 #[test]
-fn the_power_row_is_badged_with_each_devices_key_and_its_classes() {
+fn power_badges_carry_the_classes() {
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let topo = azos_topology::default_minimal();
@@ -72,30 +82,20 @@ fn the_power_row_is_badged_with_each_devices_key_and_its_classes() {
     for c in topo.caps_of(row) {
         let _ = seed_one_cap(tid, c.kind, c.perms, c.target.as_str());
     }
-    let mut keys = Vec::new();
-    for (name, _) in SERVERS {
-        if name == "ina" && !azos_topology::builder::INADRV_ROW {
-            continue;
-        }
-        let key = runtime::device_key(name).unwrap();
-        let found = cap_store::with_table(tid, |t| {
-            t.lookup_where(crate::cap::ty::ENDPOINT, |_, b, _| badge_key(b) == key).map(|h| {
-                let badge = t.ext_of(h).map_or(0, |e| e.badge);
-                badge
-            })
-        })
-        .flatten()
-        .unwrap_or_else(|| panic!("no capability carries the key of {name}"));
-        assert_eq!(
-            (found & 0xFF) as u8,
-            runtime::CLASS_READ | runtime::CLASS_EXEC,
-            "{name}: observe and control, not act for a caller"
-        );
-        keys.push(key);
+    let mut badges = Vec::new();
+    cap_store::with_table(tid, |t| {
+        let _ = t.lookup_where(crate::cap::ty::ENDPOINT, |_, b, _| {
+            badges.push(b);
+            false
+        });
+    })
+    .unwrap();
+    for class in DeviceClass::ALL {
+        let of_class = badges.iter().filter(|b| badge_class(**b) == Some(class));
+        let ops: Vec<_> = of_class.map(|b| *b as u8).collect();
+        let want = SERVERS.iter().filter(|s| (s.row || s.dormant) && s.device.starts_with(class.name())).count();
+        assert_eq!(ops, vec![runtime::CLASS_READ | runtime::CLASS_EXEC; want], "{class:?}: observe and control, not act for a caller");
     }
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!(keys.len(), if azos_topology::builder::INADRV_ROW { 2 } else { 1 }, "one key per device");
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn only_the_calling_grant_of_a_device_endpoint_carries_a_badge() {
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let server = fresh_tid();
-    assert!(seed_one_cap(server, CapKind::Endpoint, CapPerms::READ, "endpoint.pm-gpio").is_some());
+    assert!(seed_one_cap(server, CapKind::Endpoint, CapPerms::READ, "endpoint.pm-io-gpio").is_some());
     assert!(cap_store::with_table(server, |t| {
         t.lookup_where(crate::cap::ty::ENDPOINT, |_, b, _| b != 0).is_none()
     })

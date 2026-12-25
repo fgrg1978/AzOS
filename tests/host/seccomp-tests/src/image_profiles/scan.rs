@@ -278,6 +278,7 @@ pub(super) fn op_names() -> BTreeMap<String, u16> {
             "CLASS_CONNECT" => azos_abi::invoke::CLASS_CONNECT,
             "CLASS_DEBUG" => azos_abi::invoke::reserved_op::CLASS_DEBUG,
             "CLASS_DGRAM" => azos_abi::invoke::CLASS_DGRAM,
+            "CLASS_FILTER_STEER" => azos_abi::invoke::CLASS_FILTER_STEER,
             "CLASS_LISTEN" => azos_abi::invoke::CLASS_LISTEN,
             "CLASS_SERVE" => azos_abi::invoke::CLASS_SERVE,
             "CLASS_READ" => CLASS_READ,
@@ -405,11 +406,11 @@ pub(super) fn libsys_fns() -> Fns {
                 None => name.to_string(),
             };
             let key = if module.is_empty() { name.clone() } else { format!("{module}::{name}") };
-            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), share a bare name. Nothing is lost while neither body issues a call.
+            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), and the copies out of a mapping (`mem::Mapped`, `mem::Loan`) share a bare name. Nothing is lost while neither body issues a call.
             let issues = !syms.is_empty();
             if let Some((had, more)) = fns.get_mut(&key) {
                 assert!(
-                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "give" | "at"),
+                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "give" | "at" | "read"),
                     "libsys defines `{name}` more than once; this scanner would merge \
                      the bodies. Teach it which one the image compiles.",
                 );

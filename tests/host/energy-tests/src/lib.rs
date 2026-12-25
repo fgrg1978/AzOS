@@ -489,6 +489,31 @@ idle = [ { name = "wfi", exit_latency_us = 1, target_residency_us = 1 } ]
         assert_eq!(parse_energy(b"[energy]\n").unwrap(), EnergySpec::DEFAULT);
     }
 
+    /// The mode of a topology that names none is the configuration's. The gate runs this on a robot cell and on a desktop one.
+    #[test]
+    fn unstated_mode_is_the_presets() {
+        let want = if azos_limits::ENERGY_MODE_BALANCED { "balanced" } else { "performance" };
+        assert_eq!(parse_energy(b"").unwrap().mode.as_str(), want);
+        assert_eq!(azos_limits::ENERGY_MODE_BALANCED, azos_limits::PRESET_DESKTOP, "the two cells the gate runs");
+        assert_eq!(parse_energy(b"[energy]\nmode = \"performance\"\n").unwrap().mode, EnergyMode::Performance, "a named one wins");
+    }
+
+    /// The emitter writes what the parser reads: the mode, and every field of the model.
+    /// Canaries `energy-mode-not-emitted`, `energy-wcet-not-emitted`.
+    #[test]
+    fn emitted_energy_reads_back() {
+        let text = String::from_utf8(FAKE.to_vec()).unwrap().replacen("cpus = 2", "cpus = 2\nwcet_ref_khz = 1000000", 1);
+        for mode in ["performance", "balanced", "endurance"] {
+            let spec = parse_energy(text.replacen("balanced", mode, 1).as_bytes()).expect("parses");
+            assert_eq!((spec.mode.as_str(), spec.model.domains()[1].wcet_ref_khz), (mode, 1_000_000));
+            let mut topo: Box<Topology<'static>> = Box::new(Topology::empty());
+            topo.set_energy(spec);
+            let mut out = String::new();
+            azos_topology::emit::emit_sched(&topo, &mut out).expect("writes");
+            assert_eq!(parse_energy(out.as_bytes()), Ok(spec), "{out}");
+        }
+    }
+
     /// `parse_sched` reads the classes AND the energy sections of one file.
     #[test]
     fn parse_sched_carries_the_energy_spec() {
@@ -885,7 +910,7 @@ mod governor {
 
     #[test]
     fn safety_floor_is_the_first_opp_at_the_wcet_reference() {
-        assert_eq!(safety_floor_opp(&dom(0)), 3, "undeclared: the top");
+        assert_eq!(safety_floor_opp(&dom(0)), if azos_limits::ENERGY_WCET_UNSTATED_NONE { 0 } else { 3 }, "nobody stated it");
         assert_eq!(safety_floor_opp(&dom(1)), 0);
         assert_eq!(safety_floor_opp(&dom(375_000)), 1, "first OPP at or above it");
         assert_eq!(safety_floor_opp(&dom(500_000)), 1);
@@ -1267,14 +1292,14 @@ mod policy {
         assert_eq!(p.refused(), 1);
         assert_eq!(p.refused_by(POLICY_REFUSED_HEADROOM as usize), 1);
         let r = p.refusal(0);
-        assert_eq!(r >> 56, POWER_OP_POLICY_HEADROOM, "the setter");
+        assert_eq!(r >> 56, POLICY_SETTER_HEADROOM, "the setter");
         assert_eq!((r >> 48) & 0xFF, POLICY_REFUSED_HEADROOM as u64, "the reason");
         assert_eq!(r & 0xFFFF_FFFF, 5, "the argument");
         assert_eq!(p.set_opp_range(&m, 0, 0, 1, 0), Err(Refusal::SafetyFloor));
         let r = p.refusal(0);
-        assert_eq!((r >> 56, (r >> 48) & 0xFF), (POWER_OP_POLICY_OPP_RANGE, POLICY_REFUSED_SAFETY_FLOOR as u64));
-        assert_eq!(r & 0xFFFF_FFFF, 1 << 16, "the wire argument: domain 0, min 0, max 1");
-        assert_eq!(p.refusal(1) >> 56, POWER_OP_POLICY_HEADROOM, "the older one is still there");
+        assert_eq!((r >> 56, (r >> 48) & 0xFF), (POLICY_SETTER_OPP_RANGE, POLICY_REFUSED_SAFETY_FLOOR as u64));
+        assert_eq!((r & 0xFFFF_FFFF, p.refusal_rest(0)), (0, 1 << 32), "domain 0, min 0, max 1");
+        assert_eq!(p.refusal(1) >> 56, POLICY_SETTER_HEADROOM, "the older one is still there");
         // Wrap: more refusals than the ring holds; the newest LOG_LEN survive.
         for i in 0..(2 * LOG_LEN as u32) {
             let _ = p.set_rate_limit(i);

@@ -13,9 +13,14 @@ pub const PAGE: usize = 4096;
 pub struct Faulted(pub Fault, pub usize);
 
 pub struct Model {
+    /// The kernel's page size.
+    pub page: usize,
     /// Entropy handed out, `None` = the pool refuses.
     pub entropy: Option<u64>,
     pub seed_status: SeedStatus,
+    /// Naps until a busy generator is free.
+    pub busy_naps: u32,
+    pub naps: u32,
     pub notes: Vec<String>,
     /// Every body mapped: (base, len).
     pub mapped: Vec<(usize, usize)>,
@@ -34,24 +39,26 @@ pub struct Model {
 
 impl Model {
     pub fn new(seed: Option<u64>) -> Model {
-        Model { entropy: seed, seed_status: SeedStatus::Strong, notes: vec![], mapped: vec![], guard_pages: vec![], unmapped: vec![], map_budget: usize::MAX, release: false, pressure: false, pressure_asked: 0 }
+        Model { page: PAGE, entropy: seed, seed_status: SeedStatus::Strong, busy_naps: 0, naps: 0, notes: vec![], mapped: vec![], guard_pages: vec![], unmapped: vec![], map_budget: usize::MAX, release: false, pressure: false, pressure_asked: 0 }
     }
 }
 
 impl Sys for Model {
-    const PAGE: usize = PAGE;
+    fn page(&self) -> usize {
+        self.page
+    }
 
     fn map(&mut self, len: usize) -> Option<usize> {
         if self.map_budget == 0 {
             return None;
         }
         self.map_budget -= 1;
-        assert_eq!(len % PAGE, 0, "map length is a page multiple");
-        let total = len + 2 * PAGE;
+        assert_eq!(len % self.page, 0, "map length is a page multiple");
+        let total = len + 2 * self.page;
         // SAFETY: non-zero size, valid power-of-two alignment.
-        let p = unsafe { alloc_zeroed(Layout::from_size_align(total, PAGE).unwrap()) } as usize;
+        let p = unsafe { alloc_zeroed(Layout::from_size_align(total, self.page).unwrap()) } as usize;
         assert_ne!(p, 0);
-        let body = p + PAGE;
+        let body = p + self.page;
         self.guard_pages.push(p);
         self.guard_pages.push(body + len);
         self.mapped.push((body, len));
@@ -64,14 +71,17 @@ impl Sys for Model {
         // Tests leak on purpose: a stale pointer must read the model, not
         // crash the harness.
         if self.release {
-            let (p, total) = (base - PAGE, len + 2 * PAGE);
+            let (p, total) = (base - self.page, len + 2 * self.page);
             // SAFETY: the pointer and layout `map` allocated.
-            unsafe { std::alloc::dealloc(p as *mut u8, Layout::from_size_align(total, PAGE).unwrap()) };
+            unsafe { std::alloc::dealloc(p as *mut u8, Layout::from_size_align(total, self.page).unwrap()) };
         }
     }
 
     fn entropy(&mut self, out: &mut [u8]) -> SeedStatus {
         assert_eq!(out.len(), 32, "one header key and one placement key");
+        if self.naps < self.busy_naps {
+            return SeedStatus::Busy;
+        }
         let Some(mut s) = self.entropy else { return SeedStatus::None };
         for b in out.iter_mut() {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -85,6 +95,10 @@ impl Sys for Model {
     fn pressure(&mut self) -> bool {
         self.pressure_asked += 1;
         self.pressure
+    }
+
+    fn nap(&mut self) {
+        self.naps += 1;
     }
 
     fn note(&mut self, msg: &[u8]) {

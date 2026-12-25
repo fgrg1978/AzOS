@@ -41,6 +41,7 @@ default (its public half, `tools/keys/test_pub.bin`). Run
 
 Usage:
     python3 tools/sign/gen_config_sig.py <file> [--priv tools/keys/test_priv.bin] [--out <file>.SIG]
+        [--kconfig <the image's .config>] [--topology caps|sched] [--allow-test]
     python3 tools/sign/gen_config_sig.py CONFIG.INI --config-sidecar --counter N \
         (--device-id <32 hex> | --image <disk image>) --out CONFIG.SIG
 
@@ -65,6 +66,17 @@ The kernel refuses a bare CONFIG.SIG signature, a counter below the floor
 it recorded, and a device id that is not its own. The policy sidecar
 (POLICY.SIG) is a `DSIG` file, like CAPS.SIG: this flag is for
 CONFIG.INI only. `--image` reads the device id from a provisioned image.
+
+A CAPS.TOM or SCHED.TOM (by name, or `--topology`) larger than the image
+built from `--kconfig` reads (`TOPOLOGY_CAPS_MAX_KB`, `TOPOLOGY_SCHED_MAX_KB`)
+is not signed: that boot refuses it unread and falls back to its built-in
+topology. Without `--kconfig` the limit is unknown: a warning says the size
+was not checked.
+
+The TEST key signs for an emulated board alone: with `--kconfig` naming a
+.config that has no `CONFIG_BOARD_QEMU=y`, the bytes of tools/keys/test_priv.bin
+are refused under any path. `--allow-test` is the development image of a real
+board (`make vf2 BUILD_TYPE=DEV`), as in check_board_keys.py.
 
 Signs <file>'s exact current bytes and writes the `DSIG` sidecar to
 <file>.SIG (or --out). Exits 1 with a message on stderr if the private key
@@ -103,19 +115,37 @@ CONFIG_SIG_MAGIC = b"KCFG"
 CONFIG_SIG_DOMAIN = b"AZOS-CFG-SIG-v02"
 
 
-def boot_ini_max_bytes() -> int:
+TOPOLOGY_LIMITS = {"caps": "TOPOLOGY_CAPS_MAX_KB", "sched": "TOPOLOGY_SCHED_MAX_KB"}
+TOPOLOGY_NAMES = {"CAPS.TOM": "caps", "SCHED.TOM": "sched"}
+
+
+def kconfig_kb(cfg: Path, symbol: str):
+    """`CONFIG_<symbol>` of the .config `cfg`, in bytes; None when the file
+    does not name it."""
+    for line in cfg.read_text().splitlines():
+        if line.startswith(f"CONFIG_{symbol}="):
+            return int(line.split("=", 1)[1]) * 1024
+    return None
+
+
+def boot_ini_max_bytes(kconfig=None) -> int:
     """Kconfig `BOOT_INI_MAX_KB`: the largest CONFIG.INI the kernel reads
     (`kernel/src/boot/config_auth.rs`, through `azos_limits`). A larger file
     is refused unread on the device, so signing one would only make a sidecar
-    no boot can use. Read from `$KCONFIG_CONFIG`, else the workspace
-    `.config`, else the Kconfig tree's own default for an expanded empty
-    config (kconfiglib), so the number is never written down twice."""
+    no boot can use. Read from `kconfig`, else `$KCONFIG_CONFIG`, else the
+    workspace `.config`, else the Kconfig tree's own default for an expanded
+    empty config (kconfiglib), so the number is never written down twice."""
     root = Path(azos_tools.ROOT).resolve()
+    if kconfig is not None:
+        limit = kconfig_kb(kconfig, "BOOT_INI_MAX_KB")
+        if limit is None:
+            raise ValueError(f"{kconfig} names no CONFIG_BOOT_INI_MAX_KB")
+        return limit
     cfg = Path(os.environ.get("KCONFIG_CONFIG", root / ".config"))
     try:
-        for line in cfg.read_text().splitlines():
-            if line.startswith("CONFIG_BOOT_INI_MAX_KB="):
-                return int(line.split("=", 1)[1]) * 1024
+        limit = kconfig_kb(cfg, "BOOT_INI_MAX_KB")
+        if limit is not None:
+            return limit
     except (OSError, ValueError):
         pass
     from kconfiglib import Kconfig
@@ -126,6 +156,45 @@ def boot_ini_max_bytes() -> int:
     finally:
         os.chdir(here)
     return int(kconf.syms["BOOT_INI_MAX_KB"].str_value) * 1024
+
+
+def topology_size_refusal(path: Path, size: int, kind, kconfig):
+    """Why `path` (`size` bytes) must not be signed for the image built from
+    `kconfig`, or None. A topology file over its buffer is refused unread by
+    that boot, which then runs the built-in topology instead: the limit is the
+    image's own, never a .config that happens to lie in the tree. Without
+    `kconfig` the size is not checked and a warning says so."""
+    if kind is None:
+        if kconfig is not None:
+            return f"{path}: --kconfig given but the file is neither CAPS.TOM nor SCHED.TOM (say --topology caps|sched)"
+        return None
+    symbol = TOPOLOGY_LIMITS[kind]
+    if kconfig is None:
+        print(f"warning: {path}: size not checked: the image's limit ({symbol}) is unknown without --kconfig",
+              file=sys.stderr)
+        return None
+    try:
+        limit = kconfig_kb(kconfig, symbol)
+    except (OSError, ValueError) as e:
+        return f"{kconfig}: cannot read {symbol}: {e}"
+    if limit is None:
+        return f"{kconfig} names no CONFIG_{symbol}: the image's limit is unknown"
+    if size > limit:
+        return (f"{path} is {size} bytes; the image built from {kconfig} reads at most {limit} "
+                f"(Kconfig {symbol}), refuses a larger file unread and boots its built-in topology")
+    return None
+
+
+def test_key_refusal(priv: Path, kconfig):
+    """Why the key at `priv` must not sign for the image built from `kconfig`, or None."""
+    test = Path(azos_tools.ROOT) / "tools/keys/test_priv.bin"
+    if kconfig is None or not test.is_file() or not priv.is_file() or priv.read_bytes() != test.read_bytes():
+        return None
+    emulated = "CONFIG_BOARD_QEMU=y" in kconfig.read_text().splitlines()
+    if not emulated:
+        return (f"{kconfig} is not a QEMU board's: the TEST key signs for an emulated board alone "
+                "(name the machine's own key: TOPOLOGY_PRIVKEY_PATH in make, --priv here)")
+    return None
 
 
 def main() -> int:
@@ -150,17 +219,44 @@ def main() -> int:
     p.add_argument("--device-id", default=None, help="sidecar: device id, 32 hex digits")
     p.add_argument("--image", type=Path, default=None,
                    help="sidecar: read the device id from this provisioned disk image")
+    p.add_argument("--kconfig", type=Path, default=None,
+                   help="the .config of the image the file is for: its size limits and its board are checked")
+    p.add_argument("--allow-test", action="store_true",
+                   help="the development image of a real board: the TEST key may sign it")
+    p.add_argument("--topology", choices=sorted(TOPOLOGY_LIMITS), default=None,
+                   help="the file is a CAPS.TOM or SCHED.TOM whatever its name")
     args = p.parse_args()
 
     if not args.file.is_file():
         print(f"error: {args.file} is not a file", file=sys.stderr)
         return 1
+    if args.kconfig is not None and not args.kconfig.is_file():
+        print(f"error: --kconfig {args.kconfig} is not a file", file=sys.stderr)
+        return 1
+    if args.config_sidecar and args.topology is not None:
+        print("error: --config-sidecar signs a CONFIG.INI, not a topology file", file=sys.stderr)
+        return 1
 
-    priv = sigalg.signer(args.priv)
     payload = args.file.read_bytes()
+    if not args.config_sidecar:
+        kind = args.topology or TOPOLOGY_NAMES.get(args.file.name.upper())
+        why = topology_size_refusal(args.file, len(payload), kind, args.kconfig)
+        if why is not None:
+            print(f"error: {why}", file=sys.stderr)
+            return 1
+
+    why = None if args.allow_test else test_key_refusal(args.priv, args.kconfig)
+    if why is not None:
+        print(f"error: {why}", file=sys.stderr)
+        return 1
+    priv = sigalg.signer(args.priv)
 
     if args.config_sidecar:
-        limit = boot_ini_max_bytes()
+        try:
+            limit = boot_ini_max_bytes(args.kconfig)
+        except (OSError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         if len(payload) > limit:
             print(f"error: {args.file} is {len(payload)} bytes; the boot reads at most {limit} "
                   "(Kconfig BOOT_INI_MAX_KB) and refuses a larger CONFIG.INI unread", file=sys.stderr)

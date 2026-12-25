@@ -21,11 +21,12 @@ ci_layer_skips() {
 }
 
 # ci_opt_in <variable> <label>...: does the opt-in variable run these rows (written without a QEMU run)? When not,
-# each label is a recorded skip the allowlist names, never a row that is absent.
+# each label is a recorded skip the allowlist names, never a row that is absent. The core tier runs a row it lists.
 ci_opt_in() {
     local var="$1" k
     shift
     [ "${!var:-0}" = 1 ] && return 0
+    if [ -n "${CI_CORE:-}" ]; then for k; do fast_keeps "$k" && return 0; done; fi
     for k; do
         ci_tier_skips "$k" && continue
         skip_row "$k"; ci_ledger "$k" 0 1

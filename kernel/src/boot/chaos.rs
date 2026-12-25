@@ -378,8 +378,11 @@ mod decision_ktests {
         fn decision_cap_denial_recorded() {
             let seq0 = total();
             let tid = azos_sched::current_task_tid();
-            // A handle nothing minted: a stale-capability denial.
-            let rc = azos_syscall::ipc_handlers::sys_port_destroy_typed(0x00ff_fff0);
+            // A word nothing minted that says it is a port's handle: a stale-capability denial of the kind it claims.
+            let Some(forged) = azos_abi::cap::CapHandle::pack_checked(azos_abi::cap::ty::PORT, 7, 0xff0) else {
+                return Err("the forged handle does not fit the word");
+            };
+            let rc = azos_syscall::ipc_handlers::sys_port_destroy_typed(forged.to_wire());
             if rc >= 0 {
                 return Err("a forged port handle was not refused");
             }

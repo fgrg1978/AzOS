@@ -263,3 +263,26 @@ fn uncounted_task_leaves_nothing() {
     t.task_unready(0, 40);
     assert_eq!(t.sample(1, 100).some, 20, "a second leaving of the same task and a task never counted change nothing");
 }
+
+/// A poll between the birth of a Domain and the clearing of its cell would start it from the former occupant's counters, and see no stall
+/// until it had passed them: the clearing is part of the birth (`domain::create_child_with`).
+///
+/// Mutant `domain-birth-keeps-pressure`.
+#[test]
+fn birth_clears_the_pressure() {
+    let life = include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs");
+    let create = &life[life.find("fn try_task_create_in_state(").expect("the creation path")..];
+    let create = &create[..create.find("PoolGuard::acquire()").expect("the slot is claimed")];
+    assert!(create.contains("crate::domain::create_child_with(p, psi_reset)"));
+    let t = T::new();
+    let mut poll = Tracker::new();
+    let marks = Marks { warn: 1, crit: 400, hyst: 0 };
+    t.ready(1, 0);
+    t.unready(1, 5_000);
+    assert_eq!(poll.look(7, t.sample(1, 5_000), &marks), None);
+    t.reset(1);
+    assert_eq!(poll.look(8, t.sample(1, 5_000), &marks), None, "the baseline of the new Domain");
+    t.ready(1, 5_000);
+    t.unready(1, 5_100);
+    assert_eq!(poll.look(8, t.sample(1, 5_100), &marks), Some((2, 1_000)), "its first stalled window");
+}

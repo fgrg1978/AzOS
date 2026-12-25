@@ -29,6 +29,8 @@ unseeded-keygen-allowed-canary = ["azos_crypto/unseeded-keygen-allowed-canary"]
 canary-runtime = []
 # Gate canary (syscall-tests `socket_window`): a socket number reaches whichever socket has its index now.
 socket-gen-ignored-canary = ["azos_net/socket-gen-ignored-canary"]
+# Gate canary (syscall-tests `suspend_notice_tests`): the kernel's badge may only observe, so no driver suspends its device.
+notice-no-exec-canary = []
 # Gate canary (syscall-tests `socket_gate`): a handle whose socket closed answers what the operation says.
 socket-closed-unnamed-canary = []
 # Gate canary (syscall-tests): a ring entry's send is held to the socket owner's envelope only.
@@ -37,6 +39,10 @@ ring-caller-unasked-canary = []
 socket-guest-closes-canary = ["azos_net/socket-guest-closes-canary"]
 # Gate canary (syscall-tests `socket_gate`): only the socket owner's egress envelope is asked.
 egress-guest-unasked-canary = ["azos_net/egress-guest-unasked-canary"]
+# Gate canary (syscall-tests `socket_gate`): the calling thread's egress envelope is not asked.
+egress-thread-unasked-canary = ["azos_net/egress-thread-unasked-canary"]
+# Gate canary (syscall-tests `socket_gate`): a multicast join asks no egress envelope.
+mcast-ungated-canary = ["azos_net/mcast-ungated-canary"]
 # Gate canary (syscall-tests `socket_window`): a call goes on when its socket was moved after the owner check.
 # Gate canary (syscall-tests `socket_move`): a moved socket keeps its sender's owner stamp.
 socket-move-no-restamp-canary = []
@@ -91,7 +97,6 @@ memobj-retain-known-canary = ["azos_abi/memobj-retain-known-canary"]
 memobj-secret-known-canary = ["azos_abi/memobj-secret-known-canary"]
 memobj-class-known-canary = ["azos_abi/memobj-class-known-canary"]
 port-bind-share-known-canary = ["azos_abi/port-bind-share-known-canary"]
-port-object-known-canary = []
 handover-op-honoured-canary = []
 ring-tail-ignored-canary = ["azos_abi/ring-tail-ignored-canary"]
 ipc-send-badge-canary = []
@@ -163,7 +168,8 @@ subtree-root-warrant-canary = ["azos_ipc/subtree-root-warrant-canary"]
 minted-tree-never-freed-canary = ["azos_ipc/minted-tree-never-freed-canary"]
 minted-exit-kept-canary = ["azos_ipc/minted-exit-kept-canary"]
 mint-share-ignored-canary = ["azos_ipc/mint-share-ignored-canary"]
-stale-mask-canary = ["azos_ipc/stale-mask-canary"]
+folder-stays-at-name-canary = ["azos_ipc/folder-stays-at-name-canary"]
+folder-change-unwaited-canary = ["azos_ipc/folder-change-unwaited-canary"]
 # Mirrors azos_syscall's: the `*_beneath` defaults of the pulled-in file_ops.rs
 # drop the root (`a_seam_without_the_root_serves_only_a_caller_rooted_at_slash` goes red).
 beneath-default-open-canary = []
@@ -234,7 +240,7 @@ dma-ring3-unconfined-canary = ["azos_ipc/dma-ring3-unconfined-canary"]
 # `dma_bind.rs`'s canary: a map whose flush failed twice is unpinned
 # (`a_map_the_unit_did_not_confirm_keeps_its_frames_and_parks_the_device` goes red).
 dma-map-unpin-canary = ["azos_ipc/dma-map-unpin-canary"]
-# `file_cap.rs` `trees_covering_for_write`: a tree wider than /fat/PKG covers it, so
+# `file_cap.rs` `covers`: a tree wider than /fat/PKG covers it, so
 # `only_a_tree_rooted_at_the_installers_subtree_changes_it` goes red.
 reserved-subtree-canary = ["azos_ipc/reserved-subtree-canary"]
 # `dma_bind.rs`'s canary: a refused map writes no decision record
@@ -291,6 +297,7 @@ child-cap-any-caller-canary = []
 child-cap-ancestry-canary = []
 child-cap-linux-only-canary = []
 spawn-mint-unclaimed-canary = []
+opened-file-is-a-root-canary = []
 spawn-mint-claim-kept-canary = []
 # Mirrors azos_syscall's `energy` (the pulled-in power.rs): off here, so the
 # energy policy operations answer -ENOSYS (the host has no governor).
@@ -363,6 +370,10 @@ nicq-no-stamp-flush-canary = []
 # The kick closes its batch only while the queue is still taken (the batch stays
 # open on the stack's NIC when the taker's receive ring fails mid-kick).
 nicq-gated-close-canary = []
+# A NIC with no room loses the frame instead of leaving its slot on the ring (`full_nic_keeps_the_frames` goes red).
+nicq-full-nic-drops-canary = []
+# A transmit descriptor's unknown flag or field is ignored (`unknown_field_is_refused` goes red).
+nicq-unknown-field-canary = []
 # `caps.rs` `sys_cap_revoke`'s canary: an unconfirmed revoke answers `Busy` and drops the replacement
 # (`pending_revoke_says_so` goes red).
 revoke-pending-drops-handle-canary = []
@@ -402,8 +413,11 @@ exec-bounce-no-scrub-canary = []
 digest-recheck-canary = []
 digest-removable-trusted-canary = []
 image-forget-noop-canary = []
+image-digest-skip-canary = []
 # ... and the kept-frames canary of the pulled-in `image_frames.rs`.
 image-share-all-canary = ["azos_mm/image-share-all-canary"]
+# Mirrors the sealed runs of a kernel with system images. Off: none is sealed.
+sealed = ["azos_mm/sealed"]
 mprotect-shared-canary = ["azos_mm/mprotect-shared-canary"]
 protect-mega-single-cas-canary = ["azos_mm/protect-mega-single-cas-canary"]
 rewrite-leaf-store-canary = ["azos_mm/rewrite-leaf-store-canary"]
@@ -418,6 +432,7 @@ page-map-inline-only-canary = ["azos_mm/page-map-inline-only-canary"]
 cache-share-ignored-canary = ["azos_mm/cache-share-ignored-canary"]
 cache-window-split-canary = []
 restore-flip-canary = ["azos_mm/restore-flip-canary"]
+swap-fault-dies-when-full-canary = ["azos_mm/swap-fault-dies-when-full-canary"]
 age-slots-ignored-canary = ["azos_mm/age-slots-ignored-canary"]
 swap-gone-entry-kept-canary = ["azos_mm/swap-gone-entry-kept-canary"]
 # Host canaries (`swap_ctl.rs`): a read-only handle swaps; any row answers a call; a busy area answers refused; a minted handle may be handed on.
@@ -440,11 +455,12 @@ uaccess-mapped-refused-canary = ["azos_mm/uaccess-mapped-refused-canary"]
 fault-foreign-retry-canary = ["azos_mm/fault-foreign-retry-canary"]
 budget-ceiling-ignored-canary = ["azos_mm/budget-ceiling-ignored-canary"]
 budget-pool-ignored-canary = ["azos_mm/budget-pool-ignored-canary"]
+reclaim-dry-ignored-canary = ["azos_mm/reclaim-dry-ignored-canary"]
 budget-keep-grown-canary = ["azos_mm/budget-keep-grown-canary"]
 fault-entry-rewalk-canary = ["azos_mm/fault-entry-rewalk-canary"]
 fork-wait-counted-canary = ["azos_mm/fork-wait-counted-canary"]
 spurious-fault-canary = ["azos_mm/spurious-fault-canary"]
-slot-chunk-promised-canary = ["azos_mm/slot-chunk-promised-canary"]
+slot-chunk-refused-canary = ["azos_mm/slot-chunk-refused-canary"]
 slot-chunk-kept-canary = ["azos_mm/slot-chunk-kept-canary"]
 cow-slot-canary = ["azos_mm/cow-slot-canary"]
 cow-shared-write-canary = ["azos_mm/cow-shared-write-canary"]
@@ -514,6 +530,10 @@ vdso-8cpu-canary = []
 promote-ranged-flush-canary = ["azos_mm/promote-ranged-flush-canary"]
 compact-undo-no-shoot-canary = ["azos_mm/compact-undo-no-shoot-canary"]
 uaccess-mmio-canary = ["azos_mm/uaccess-mmio-canary"]
+# `uaccess_insn`: the ring-3 instruction fetch demands R.
+insn-fetch-read-canary = ["azos_mm/insn-fetch-read-canary"]
+# `mmap_guards`: a device window takes any leaf already at its address.
+mmio-any-leaf-canary = ["azos_mm/mmio-any-leaf-canary"]
 parked-walk-waits-canary = ["azos_mm/parked-walk-waits-canary"]
 # `mmap_guards`: the user teardown offers a reserved or unmanaged frame to pmm.
 teardown-owns-any-canary = ["azos_mm/teardown-owns-any-canary"]
@@ -664,6 +684,10 @@ ipc-hosted-chain-canary = []
 # Mirrors azos_syscall's partition scope canary in the pulled-in
 # block_host.rs: the end of the partition is not checked. Off: the real behaviour.
 block-scope-canary = []
+# Canary (host rows): every failed block request answers `Io`.
+blk-status-collapse-canary = []
+# Canary (host row): the pass's deadline does not reach a queued block request.
+ring-block-deadline-dropped-canary = []
 # Canary (host row, syscall-tests): a block call's bounce buffer is not billed to its Domain.
 block-bounce-unbilled-canary = []
 # Canary (host row, syscall-tests): the submit path's bounce charge is the plain one.
@@ -676,6 +700,8 @@ drivetrain-half-canary = []
 drivetrain-unlanded-stop-canary = []
 # Mirrors azos_syscall's wheel-stop-keeps-command-canary in the pulled-in motor_host.rs.
 wheel-stop-keeps-command-canary = []
+# Mirrors azos_syscall's stop-under-sticks-landed-canary in the pulled-in motor_host.rs.
+stop-under-sticks-landed-canary = []
 # Mirrors azos_syscall's halted-drive-landed-canary in the pulled-in motor_host.rs.
 halted-drive-landed-canary = []
 # Mirrors azos_syscall's link-key-raw-canary in the pulled-in link_key.rs: the
@@ -688,8 +714,19 @@ spawn-measure-skip-canary = []
 # Mirrors azos_syscall's node-key-by-image-canary: `node_dh` keys by the image digest.
 node-key-by-image-canary = []
 # Mirrors azos_syscall's canary of the same name (the pulled-in
-# module_tokens.rs): a dead task's module tokens are kept.
+# module_tokens.rs): a dead host's module token is kept.
 module-token-leak-canary = []
+# ... and its holder: a token is bound to the task that verified, not to its Domain and address space.
+module-receipt-by-tid-canary = []
+# ... a full table evicts a live token.
+module-receipt-evict-canary = []
+# ... a token's Domain, or its address space, is not compared.
+module-receipt-cross-domain-canary = []
+module-receipt-any-space-canary = []
+# ... an exec keeps the old image's token.
+module-token-exec-canary = []
+# ... the holder is read before the table's lock.
+module-holder-early-canary = []
 # ... and its digest-table verdict: a module name with no row is admitted.
 module-unlisted-canary = []
 # Host canary, never in a real build: a module the map lists is admitted whatever
@@ -806,4 +843,4 @@ overflow-checks = true
 # for; a handful of driver/ipc modules it pulls in declare cfg's (qemu, starfive,
 # kani, loom) that this crate's Cargo.toml does not also declare features
 # for. Declared rather than silenced, so the condition stays visible.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("ktest"))', 'cfg(feature, values("starfive"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(fuzzing)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(loom)', 'cfg(feature, values("qemu"))', 'cfg(feature, values("ktest"))', 'cfg(feature, values("starfive"))', 'cfg(feature, values("actuation-smoke"))', 'cfg(feature, values("arp-timing"))', 'cfg(feature, values("portwait-timer-canary"))', 'cfg(feature, values("accept-refusal-canary"))', 'cfg(feature, values("native-fork-copy-canary", "native-fork-no-inherit-canary", "foreign-fork-template-tamper-canary", "foreign-fork-template-noseal-canary"))', 'cfg(fuzzing)'] }

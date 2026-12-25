@@ -60,9 +60,17 @@ impl Rig {
     }
 
     pub fn try_with(cfg: Config) -> Result<Rig, azos_usb::xhci::Error> {
+        Rig::build(cfg, Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new()))))
+    }
+
+    /// A controller whose part of a larger ring table is `rings`.
+    pub fn over(rings: &'static [PipeRings; MAX_PIPES]) -> Rig {
+        Rig::build(Config::default(), rings).expect("controller start")
+    }
+
+    fn build(cfg: Config, rings: &'static [PipeRings; MAX_PIPES]) -> Result<Rig, azos_usb::xhci::Error> {
         let hw = Hw::new(cfg);
         let hc = Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, false)?;
-        let rings: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         let queue: &'static Queue<UsbEvent, EVENT_DEPTH> = Box::leak(Box::new(Queue::new(Full::Backpressure)));
         let usb = Usb::new(hc, rings, queue.producer().unwrap()).expect("usb core");
         Ok(Rig {

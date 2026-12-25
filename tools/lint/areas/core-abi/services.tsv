@@ -12,6 +12,7 @@ crate	azos_abi	base
 crate	azos_bytepipe	base
 crate	azos_common	base
 crate	azos_config	base
+crate	azos_fdt_write	base
 crate	azos_idl	base
 crate	azos_idl_macros	base
 crate	azos_image	base
@@ -36,6 +37,7 @@ crate	azos_arch_aarch64	arch
 crate	azos_arch_api	arch
 crate	azos_arch_riscv64	arch
 crate	azos_arch_x86_64	arch
+crate	azos_uefi	arch
 crate	azos_memory_api	memory	contract
 crate	azos_mm	memory
 crate	azos_irq_time_api	irq-time	contract
@@ -101,6 +103,7 @@ crate	azos_usb	io
 crate	azos_usb_hid	io
 crate	azos_usb_msc	io
 crate	azos_usb_net	io
+crate	azos_virtio_pci	io
 crate	azos_virtio_proto	io
 crate	azos_actuation	boot-security
 crate	azos_crng	boot-security
@@ -138,7 +141,6 @@ crate	azos_robot_bench	outside
 crate	azos_robot_sensors	outside
 crate	azos_rt_core	outside
 crate	azos_safety_core	outside
-crate	azos_telemetry	outside
 path	kernel/src/boot/blk_irq.rs	irq-time
 path	kernel/src/boot/boot_disk.rs	io
 path	kernel/src/boot/dtb_placement.rs	memory
@@ -153,7 +155,6 @@ root	kernel/src/boot/numa.rs	firmware memory nodes: binds arch,diagnostics,io,me
 path	kernel/src/boot/fan.rs	io
 path	kernel/src/boot/fs/	io
 path	kernel/src/boot/hv.rs	outside
-path	kernel/src/boot/input_irq.rs	io
 path	kernel/src/boot/qos.rs	arch
 path	kernel/src/boot/rt/	scheduler
 path	kernel/src/boot/rtc/	irq-time
@@ -178,6 +179,7 @@ root	kernel/src/entry/aarch64/ext/selftests.rs	arch entry: binds arch,memory; re
 root	kernel/src/entry/aarch64/fp.rs	arch entry: binds arch,scheduler (azos_sched::fp::USER_FP)
 root	kernel/src/entry/aarch64/resume.rs	arch entry: binds arch,memory; global_asm and no_mangle symbols of the kernel image
 root	kernel/src/entry/riscv64/ext/sum_switch.rs	arch entry: binds arch,scheduler
+root	kernel/src/entry/riscv64/ext/svadu.rs	arch entry: binds arch,diagnostics,scheduler
 root	kernel/src/entry/riscv64/ext/zicboz.rs	arch entry: binds arch,memory
 root	kernel/src/entry/x86_64/asm.rs	trap-entry and context-switch asm: names the sched Task and TaskContext layouts, binds arch,scheduler
 root	kernel/src/entry/x86_64/ext/apic_route.rs	arch entry: binds arch,io (LAPIC MSI-X routing over the PCI and virtio drivers)
@@ -190,7 +192,14 @@ path	kernel/src/trap/foreign.rs	outside
 path	kernel/src/trap/mod.rs	syscall
 root	kernel/src/az_ring0.rs	driver glue: binds arch,boot-security,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/accounts.rs	account record beside the counter floor: binds boot-security,diagnostics,io,syscall
+root	kernel/src/boot/identity.rs	an installed machine makes its own keys and device id: binds boot-security,diagnostics,io,memory,syscall
+root	kernel/src/boot/record_pair.rs	records kept twice in the reserved tail: binds boot-security,io,memory
+root	kernel/src/boot/floors.rs	counter floors of the reserved tail: binds boot-security,diagnostics,io
+root	kernel/src/boot/line_handlers.rs	driver glue: binds arch,diagnostics,io,irq-time,memory,scheduler
 root	kernel/src/boot/azvol.rs	driver glue: binds boot-security,irq-time,memory,scheduler,syscall
+root	kernel/src/boot/boot_part.rs	boot disk by the partition the loader names: binds arch,diagnostics,io
+root	kernel/src/boot/install_target.rs	a person's word for an installer's disk: binds boot-security,diagnostics,io,irq-time,syscall
+root	kernel/src/boot/trusted_screen.rs	the screen only a person reads: binds io,syscall
 root	kernel/src/boot/caches.rs	boot cache registration: binds caps-ipc,io,memory,scheduler,syscall
 root	kernel/src/boot/can.rs	driver glue: binds irq-time,scheduler
 root	kernel/src/boot/caps/mod.rs	capability hooks registration: binds boot-security,irq-time,memory,scheduler,syscall
@@ -198,6 +207,8 @@ root	kernel/src/boot/chaos.rs	diagnostics glue: binds arch,boot-security,caps-ip
 root	kernel/src/boot/dma.rs	driver glue: binds arch,caps-ipc,irq-time,memory,scheduler
 root	kernel/src/boot/dma/hw/ir.rs	VT-d interrupt remapping router: binds arch,diagnostics,io
 root	kernel/src/boot/driver_records.rs	driver glue: binds caps-ipc,irq-time,memory
+root	kernel/src/boot/dt_ram.rs	early boot, RAM map of a device tree: binds arch,diagnostics,io,memory
+root	kernel/src/boot/dt_source.rs	early boot, whose device tree the machine runs on: binds boot-security,diagnostics,io,memory
 root	kernel/src/boot/early.rs	early boot: binds caps-ipc,io,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/energy.rs	driver glue: binds arch,boot-security,caps-ipc,irq-time,memory,scheduler
 root	kernel/src/boot/entropy.rs	entropy boot: binds arch,io,irq-time,memory,scheduler,syscall
@@ -207,6 +218,8 @@ root	kernel/src/boot/fb.rs	driver glue: binds arch,memory,syscall
 root	kernel/src/boot/fs/mod.rs	driver glue: binds caps-ipc,irq-time,scheduler
 root	kernel/src/boot/fs/readahead.rs	read-ahead thread, a page cache hook run as a task: binds arch,irq-time,memory,scheduler
 root	kernel/src/boot/ipc/mod.rs	IPC hooks registration (user mapping, memory objects, futex words): binds arch,irq-time,memory,scheduler,syscall
+root	kernel/src/boot/gpu_irq.rs	driver glue: binds io,irq-time,syscall
+root	kernel/src/boot/input_irq.rs	driver glue: binds io,irq-time
 root	kernel/src/boot/hwbus.rs	driver glue: binds arch,boot-security,diagnostics,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/inspect.rs	diagnostics glue: binds arch,boot-security,caps-ipc,memory,scheduler,syscall
 root	kernel/src/boot/inspect_metrics.rs	diagnostics glue: binds io,irq-time,memory,scheduler
@@ -220,14 +233,19 @@ root	kernel/src/boot/measure.rs	measured boot: binds boot-security,diagnostics
 root	kernel/src/boot/mod.rs	boot sequence: kernel_main calls every group in order
 root	kernel/src/boot/net.rs	driver glue: binds arch,boot-security,scheduler,syscall
 root	kernel/src/boot/network.rs	driver glue: binds diagnostics,scheduler
+root	kernel/src/boot/numa.rs	memory placement from the firmware: binds arch,io,memory,diagnostics
 root	kernel/src/boot/ota.rs	OTA boot: binds arch,diagnostics,io,irq-time
 root	kernel/src/boot/pci.rs	driver glue: binds arch,irq-time,scheduler
+root	kernel/src/boot/pci_msi.rs	driver glue: binds arch,irq-time,scheduler
 root	kernel/src/boot/percpu.rs	scheduler boot: binds arch,io,memory
 root	kernel/src/boot/pagecache.rs	page cache hooks of the file layer over the syscall file map, caps and scheduler: binds caps-ipc,io,scheduler,syscall
+root	kernel/src/boot/pci_errors.rs	driver glue: binds arch,diagnostics,io,scheduler
 root	kernel/src/boot/persist.rs	driver glue: binds arch,boot-security,irq-time,outside,syscall
 root	kernel/src/boot/ps2_irq.rs	driver glue: binds arch,io
+root	kernel/src/boot/placement.rs	early boot, what KASLR moves besides the image: binds arch,boot-security,diagnostics,memory
 root	kernel/src/boot/pkg_boot.rs	package boot: binds caps-ipc,io
 root	kernel/src/boot/safety_authority.rs	operator key and position sources of the installed topology: binds boot-security,diagnostics,io,outside
+root	kernel/src/boot/refusal_codes.rs	compile-time check of the power family's refusal numbers: binds io,scheduler
 root	kernel/src/boot/robot.rs	robot payload install: binds io,irq-time,outside
 root	kernel/src/boot/rtc.rs	driver glue: binds arch,boot-security,io,syscall
 root	kernel/src/boot/rtc/ring3.rs	driver glue: binds io,scheduler,syscall
@@ -244,6 +262,7 @@ root	kernel/src/boot/fd_claim.rs	descriptor claim glue: binds caps-ipc,diagnosti
 root	kernel/src/boot/seams.rs	vDSO and ring-3 seam registration: binds arch,boot-security,diagnostics,io,irq-time,memory,outside,scheduler,syscall
 root	kernel/src/boot/seclog.rs	security log boot: binds irq-time,scheduler
 root	kernel/src/boot/security.rs	boot security report: binds boot-security,irq-time,scheduler
+root	kernel/src/boot/sensors.rs	driver glue: binds diagnostics,io
 root	kernel/src/boot/smp.rs	scheduler boot: binds arch,boot-security,io,memory
 root	kernel/src/boot/soc.rs	driver glue: binds boot-security,diagnostics,memory
 root	kernel/src/boot/sync/mod.rs	scheduler boot: binds arch,boot-security,irq-time,syscall
@@ -254,6 +273,8 @@ root	kernel/src/boot/topology.rs	topology boot: binds arch,caps-ipc,io,irq-time,
 root	kernel/src/boot/tpm.rs	driver glue: binds arch,boot-security,irq-time,memory,syscall
 root	kernel/src/boot/usb.rs	driver glue: binds arch,boot-security,diagnostics,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/usb/console.rs	driver glue: binds arch,syscall
+root	kernel/src/boot/usb/gate.rs	driver glue: binds boot-security,diagnostics,syscall
+root	kernel/src/boot/usb/irq.rs	driver glue: binds diagnostics,io
 root	kernel/src/boot/usb_hid.rs	driver glue: binds arch,caps-ipc,irq-time,scheduler
 root	kernel/src/boot/usb_ring3.rs	driver glue: binds arch,caps-ipc,irq-time,memory,scheduler,syscall
 root	kernel/src/buzzer.rs	driver glue: binds boot-security,caps-ipc,irq-time,scheduler,syscall
@@ -284,6 +305,11 @@ root	kernel/src/entry/x86_64/arch_entry.rs	arch entry: binds io,irq-time
 root	kernel/src/entry/x86_64/boot_hooks.rs	arch entry: binds io,irq-time,memory,outside,scheduler
 root	kernel/src/entry/x86_64/ext/hv.rs	arch entry: binds memory,outside,syscall
 root	kernel/src/entry/x86_64/ext/hybrid.rs	arch entry: binds io,scheduler
+root	kernel/src/entry/x86_64/ext/acpi_service.rs	arch entry: binds caps-ipc,diagnostics,io,irq-time,memory (what the ACPI service is given)
+root	kernel/src/entry/aarch64/ext/power_key.rs	arch entry: binds diagnostics,io,syscall (the presses the power family counts)
+root	kernel/src/entry/riscv64/ext/imsic_files.rs	arch entry: binds diagnostics,irq-time
+root	kernel/src/entry/riscv64/fp.rs	arch entry: binds diagnostics,scheduler
+root	kernel/src/entry/x86_64/ext/power_key.rs	arch entry: binds diagnostics,syscall (the presses the power family counts)
 root	kernel/src/entry/x86_64/ext/thermal_hw.rs	arch entry: binds io,irq-time,scheduler
 root	kernel/src/entry/x86_64/ext/tsc_watchdog.rs	arch entry: binds boot-security,irq-time,memory,scheduler
 root	kernel/src/entry/x86_64/ext/ucode.rs	arch entry: binds boot-security,memory
@@ -303,17 +329,20 @@ root	kernel/src/tasks/capsweep.rs	capability sweep task: binds caps-ipc,schedule
 root	kernel/src/tasks/contain.rs	containment worker task: binds arch,boot-security,caps-ipc,memory,scheduler
 root	kernel/src/tasks/create.rs	scheduler boot: binds arch,boot-security,io
 root	kernel/src/tasks/decision_console.rs	decision console task: binds irq-time,scheduler
+root	kernel/src/tasks/gnss.rs	driver host task: binds caps-ipc,io,irq-time,syscall
 root	kernel/src/tasks/ina219_host.rs	driver host task: binds irq-time,scheduler
 root	kernel/src/tasks/ina219_kmod.rs	driver host task: binds irq-time,scheduler
 root	kernel/src/tasks/loader.rs	task loader: binds caps-ipc,io,memory,scheduler,syscall
 root	kernel/src/tasks/mod.rs	boot task table: creates the tasks of every group
 root	kernel/src/tasks/net_clients.rs	driver host task: binds irq-time,scheduler,syscall
 root	kernel/src/tasks/net_poll.rs	driver host task: binds irq-time,outside,scheduler,syscall
+root	kernel/src/tasks/pressure_observer.rs	pressure observer: binds caps-ipc,scheduler,syscall
 root	kernel/src/tasks/pressure_observer.rs	pressure listener glue: binds caps-ipc,scheduler,syscall
 root	kernel/src/tasks/sensors.rs	driver host task: binds irq-time,outside,scheduler
 root	kernel/src/tasks/system.rs	scheduler boot: binds arch,diagnostics,io,irq-time,memory,outside
 root	kernel/src/trap/crash.rs	diagnostics glue: binds boot-security,caps-ipc,io,irq-time,memory,scheduler
 root	kernel/src/trap/kernel.rs	kernel-mode trap entry: dispatches into the services
+root	kernel/src/trap/ras.rs	hardware errors: binds arch,caps-ipc,diagnostics,irq-time,memory,scheduler
 lane	syscall	crates/core/syscall/src/trap/syscall.rs	enter,prologue
 lane	fault	crates/core/syscall/src/trap/fault.rs	page_fault,exception
 lane	irq	crates/core/syscall/src/trap/irq.rs	arm,tick_work,resched_exit

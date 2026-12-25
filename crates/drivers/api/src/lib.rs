@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 
-pub const API_LEVEL: u16 = 2;
+pub const API_LEVEL: u16 = 10;
 
 pub mod block;
 pub mod console;

@@ -9,7 +9,7 @@ use crate::ipc_msg::{
 /// The fixed fields come first: the label sits at 36 and the size is 320 bytes. **Canary.** Add a field to `MsgDesc`: the asserts go red.
 #[test]
 fn the_label_keeps_its_offset_and_the_size_is_the_minor_one_size() {
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 320);
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 328);
     assert_eq!(core::mem::size_of::<CapDesc>(), 24);
     assert_eq!(core::mem::offset_of!(MsgDesc, label), 36);
     assert_eq!(core::mem::offset_of!(MsgDesc, clock_id), 32);

@@ -99,7 +99,7 @@ pub fn init_local(cpu: usize) {
     let uid = platform().madt().and_then(|m| m.cpus().get(cpu)).map(|c| c.uid);
     if let Some(m) = platform().madt() {
         for n in m.nmis() {
-            if n.uid == u32::MAX || n.uid == 0xFF || Some(n.uid) == uid {
+            if n.applies_to(uid) {
                 if let Some(slot) = lint.get_mut(n.lint as usize) {
                     // NMI is edge by definition; polarity from MPS INTI flags.
                     *slot = LVT_DM_NMI | if n.flags & 0b11 == 0b11 { LVT_ACTIVE_LOW } else { 0 };

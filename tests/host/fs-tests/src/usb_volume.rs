@@ -4,7 +4,7 @@
 
 use super::{fat32, image::*, serial, usbvol, vfs, vfs_open_close::fresh_volume};
 use azos_drv_api::block::FlushError;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use usbvol::Ejected;
 use vfs::FileSystem as _;
@@ -13,6 +13,7 @@ const AT: &[u8] = b"/usb";
 
 struct Stick {
     img: Mutex<Vec<u8>>,
+    block_shift: AtomicU8,
     pulled: AtomicBool,
     flushes: AtomicU32,
     writes: AtomicU32,
@@ -26,6 +27,7 @@ impl Stick {
     fn leak(img: Vec<u8>) -> &'static Stick {
         Box::leak(Box::new(Stick {
             img: Mutex::new(img),
+            block_shift: AtomicU8::new(azos_drv_api::block::SECTOR_SHIFT),
             pulled: AtomicBool::new(false),
             flushes: AtomicU32::new(0),
             no_flush_from: AtomicU32::new(0),
@@ -41,6 +43,9 @@ impl Stick {
 impl usbvol::Disk for Stick {
     fn sectors(&self) -> u64 {
         (self.img.lock().unwrap().len() / SECTOR) as u64
+    }
+    fn block_shift(&self) -> u8 {
+        self.block_shift.load(Ordering::SeqCst)
     }
     fn read(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
         if self.pulled.load(Ordering::SeqCst) {
@@ -125,6 +130,64 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
 fn no_stick() {
     usbvol::unplugged();
     assert!(!usbvol::mounted());
+}
+
+/// A partition a signed row uses is not the volume's to take, and the others are still looked at.
+#[test]
+fn taken_partition_is_left_out() {
+    use azos_drv_api::partition::{Partition, Scheme, Table, MAX_PARTS};
+    let part = |start| Partition { start, sectors: 8, mbr_type: 0 };
+    let mut t = Table { scheme: Scheme::Gpt, parts: [part(0); MAX_PARTS], guids: [[0; 16]; MAX_PARTS], disk: [9; 16], count: 3 };
+    for i in 0..3 {
+        (t.parts[i], t.guids[i]) = (part(100 + i as u64), [i as u8; 16]);
+    }
+    let free = usbvol::free_of(t, |g| *g == [1; 16] || *g == [0; 16]);
+    assert_eq!(free.count, 2, "one with no GUID has no owner");
+    assert_eq!([free.parts[0].start, free.parts[1].start], [100, 102]);
+}
+
+/// Its table counts in blocks of 4 KiB.
+#[test]
+fn volume_of_4k_disk_mounts() {
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    let mut img = stick_image();
+    img.resize(img.len().next_multiple_of(4096), 0);
+    for at in [446 + 8, 446 + 12] {
+        let sectors = u32::from_le_bytes(img[at..at + 4].try_into().unwrap());
+        img[at..at + 4].copy_from_slice(&sectors.div_ceil(8).to_le_bytes());
+    }
+    let s = Stick::leak(img);
+    s.block_shift.store(12, Ordering::SeqCst);
+    assert_eq!(usbvol::mount(s, AT), Ok(usbvol::Mounted { base: 2048, partitions: 1 }));
+    write_file(b"/usb/A.TXT", b"on the stick");
+    assert_eq!(read_file(b"/usb/A.TXT").as_deref(), Some(&b"on the stick"[..]));
+    no_stick();
+}
+
+/// A stick of 4 KiB blocks as another system formats it: the volume counts in 4096 bytes too.
+/// Canary (by hand): `validate_bpb` taking 512 only: the stick is refused.
+#[test]
+fn native_4k_stick_mounts() {
+    const BASE: usize = 256;
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    let mut img = vec![0u8; BASE * 4096];
+    img[446 + 4] = 0x0C;
+    img[446 + 8..446 + 12].copy_from_slice(&(BASE as u32).to_le_bytes());
+    img[446 + 12..446 + 16].copy_from_slice(&(super::fat_4k::TOTAL as u32).to_le_bytes());
+    img[510] = 0x55;
+    img[511] = 0xAA;
+    img.extend_from_slice(&super::fat_4k::volume(4096, 1));
+    let s = Stick::leak(img);
+    s.block_shift.store(12, Ordering::SeqCst);
+    assert_eq!(usbvol::mount(s, AT), Ok(usbvol::Mounted { base: BASE as u64 * 8, partitions: 1 }));
+    let data: Vec<u8> = (0..4000).map(|i| (i % 253) as u8).collect();
+    write_file(b"/usb/A.BIN", &data);
+    assert_eq!(read_file(b"/usb/A.BIN"), Some(data));
+    no_stick();
 }
 
 /// **Canary.** Point `usbvol::USB_FS` at the boot volume

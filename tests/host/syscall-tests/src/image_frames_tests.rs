@@ -68,7 +68,7 @@ fn start() -> super::harness::SerialGuard {
 fn a_kept_image_shares_code_and_copies_the_rest() {
     let _g = start();
     let (pt, f) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, 64).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), 64).expect("kept");
     assert_eq!((pages.pages(), pages.shared()), (4, 2));
     let pt2 = root();
     assert_eq!(image_frames::map_into(&pages, pt2), Some(4));
@@ -99,7 +99,7 @@ fn a_kept_image_shares_code_and_copies_the_rest() {
 fn shared_text_is_never_writable() {
     let _g = start();
     let (pt, _) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, 64).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), 64).expect("kept");
     let pt2 = root();
     assert_eq!(image_frames::map_into(&pages, pt2), Some(4));
     for va in (CODE_VA..END_VA).step_by(PAGE_SIZE) {
@@ -126,7 +126,7 @@ fn release_keeps_what_is_mapped_and_leaks_nothing() {
     let _g = start();
     let before = azos_mm::shim_pages_in_use();
     let (pt, f) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, 64).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), 64).expect("kept");
     let pt2 = root();
     assert_eq!(image_frames::map_into(&pages, pt2), Some(4));
     image_frames::release(pages);
@@ -143,8 +143,28 @@ fn a_capture_over_budget_keeps_nothing() {
     let _g = start();
     let (pt, _) = loaded();
     let used = azos_mm::shim_pages_in_use();
-    assert!(image_frames::capture(pt, CODE_VA, END_VA, 4).is_none(), "4 pages + records > 4 frames");
+    assert!(image_frames::capture(pt, CODE_VA, END_VA, (0, 0), 4).is_none(), "4 pages + records > 4 frames");
     assert_eq!(azos_mm::shim_pages_in_use(), used);
+}
+
+/// **An image's zeroed pages are not kept**, whichever way the program they come from took them: the next one backs its own.
+#[test]
+fn zeroed_pages_are_not_kept() {
+    let _g = start();
+    let (pt, _) = loaded();
+    let zero = (DATA_VA + PAGE_SIZE, DATA_VA + 9 * PAGE_SIZE);
+    for va in (zero.0..zero.1).step_by(PAGE_SIZE) {
+        azos_mm::vmm::map(pt, va, filled(0), rw()).unwrap();
+    }
+    let pages = image_frames::capture(pt, CODE_VA, zero.1, zero, 64).expect("kept");
+    assert_eq!(pages.pages(), 4);
+    let pt2 = root();
+    assert_eq!(image_frames::map_into(&pages, pt2), Some(4));
+    assert!(azos_mm::vmm::translate_user(pt2, zero.0, false).is_none());
+    image_frames::release(pages);
+    let room = ((zero.1 - CODE_VA) / PAGE_SIZE - 8 + 1) as u32;
+    let kept = image_frames::capture(pt, CODE_VA, zero.1, zero, room).expect("they take no room either");
+    image_frames::release(kept);
 }
 
 fn stamp(epoch: u64, id: u64) -> ContentStamp { ContentStamp { fs: 1, epoch, id, size: 4096 } }
@@ -161,7 +181,7 @@ fn kept_frames_follow_the_write_epoch() {
     let _g = start();
     let before = azos_mm::shim_pages_in_use();
     let (pt, _) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
     image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage::default());
     assert_eq!(image_cache::frames_held(), (5, 1));
     let pin = image_cache::frames_for(&stamp(5, 3)).expect("the same bytes");
@@ -184,7 +204,7 @@ fn kept_frames_keep_their_seal() {
     if image_cache::FRAME_BUDGET == 0 { return; }
     let _g = start();
     let (pt, _) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
     let range = (DATA_VA, END_VA);
     image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage { relro: range, ..KeptImage::default() });
     let pin = image_cache::frames_for(&stamp(5, 3)).expect("the same bytes");
@@ -208,7 +228,7 @@ fn exec_limits_frame_eviction() {
     let (pt, _) = loaded();
     for id in 0..=slots as u64 {
         if id == 2 { assert!(image_cache::frames_for(&stamp(9, 0)).is_some()); }
-        let pages = image_frames::capture(pt, CODE_VA, END_VA, 64).expect("kept");
+        let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), 64).expect("kept");
         image_cache::keep_frames(&stamp(9, id), &[id as u8; 32], pages, KeptImage::default());
     }
     assert_eq!(image_cache::frames_held(), (5 * slots as u32, slots));
@@ -233,7 +253,7 @@ fn changed_kept_frame_drops_image() {
     let _g = start();
     let before = azos_mm::shim_pages_in_use();
     let (pt, f) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
     image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage::default());
     assert_eq!(azos_mm::scrub::check_immutable(16, |_| panic!("nothing changed")), 4);
     assert!(image_cache::frames_for(&stamp(5, 3)).is_some());
@@ -250,6 +270,26 @@ fn changed_kept_frame_drops_image() {
     assert_eq!(azos_mm::shim_pages_in_use(), before + 1, "only the retired frame stays out");
 }
 
+/// **A kept image says which sealed window it was mapped over**: a kernel maps more than one. The window's frames are not kept.
+///
+/// Mutant `kept-image-window-lost`.
+#[cfg(feature = "sealed")]
+#[test]
+fn kept_image_names_its_window() {
+    let _g = start();
+    let (pt, _) = loaded();
+    let plain = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), 64).expect("kept");
+    assert_eq!(plain.sealed_at(), None);
+    let _other = azos_mm::sealed::seal(&[1; PAGE_SIZE], false).expect("sealed");
+    let run = azos_mm::sealed::seal(&[2; 2 * PAGE_SIZE], false).expect("sealed");
+    azos_mm::sealed::map(run, pt, END_VA).expect("mapped");
+    let client = image_frames::capture(pt, CODE_VA, END_VA + 2 * PAGE_SIZE, (0, 0), 64).expect("kept");
+    assert_eq!((client.sealed_at(), client.frames_held()), (Some(run.pa), plain.frames_held()));
+    image_frames::release(client);
+    image_frames::release(plain);
+    azos_mm::vmm::destroy_user_pagetable(pt);
+}
+
 /// **The frames of a dropped image are nobody's to watch.** Their next holder writes them freely.
 ///
 /// Mutant `kept-image-still-watched`.
@@ -258,7 +298,7 @@ fn dropped_image_is_not_watched() {
     if !watches() { return; }
     let _g = start();
     let (pt, _) = loaded();
-    let pages = image_frames::capture(pt, CODE_VA, END_VA, image_cache::FRAME_BUDGET).expect("kept");
+    let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
     image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage::default());
     image_cache::drop_frames();
     assert_eq!(azos_mm::scrub::check_immutable(16, |_| panic!("not an image's any more")), 0);

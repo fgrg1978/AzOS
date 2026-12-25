@@ -4,8 +4,19 @@
 
 use super::virtio::*;
 
+/// The device's size bounds the configured one, and a size that is no power of two goes down to one.
+///
+/// **Mutation.** `virtio-queue-size-fixed`.
+#[test]
+fn queue_takes_the_smaller() {
+    use azos_virtio_proto::queue_entries;
+    assert_eq!([1024, 256, 100, 8, 1].map(|offered| queue_entries(256, 256, offered)), [Some(256), Some(256), Some(64), Some(8), Some(1)]);
+    assert_eq!((queue_entries(16, 256, 1024), queue_entries(48, 256, 1024)), (Some(16), Some(32)));
+    assert_eq!((queue_entries(16, 256, 0), queue_entries(0, 256, 16), queue_entries(512, 256, 1024)), (None, None, None));
+}
+
 /// The leaked rings must outlive the raw pointers in the returned queue.
-fn queue(num: u16) -> Virtq {
+pub(super) fn queue(num: u16) -> Virtq {
     let desc = Box::leak(Box::new(
         core::array::from_fn::<VirtqDesc, VIRTQ_CAPACITY, _>(
             |_| VirtqDesc { addr: 0, len: 0, flags: 0, next: 0 })));
@@ -272,6 +283,71 @@ fn event_idx_irq_follows_used() {
         vq.event_idx = false;
         virtq_set_interrupts(&mut vq, false);
         assert_eq!({ (*vq.avail).flags }, VIRTQ_AVAIL_F_NO_INTERRUPT);
+    }
+}
+
+/// The driver area is the driver's alone, but a device may write there all the same.
+#[test]
+fn published_index_is_private() {
+    unsafe {
+        let mut vq = queue(16);
+        vq.event_idx = true;
+        assert!(virtq_publish(&mut vq, 3));
+        (*vq.avail).idx = 0x1234;
+        assert!(virtq_publish(&mut vq, 5));
+        assert_eq!({ (*vq.avail).idx }, 2);
+        assert_eq!(({ (*vq.avail).ring[0] }, { (*vq.avail).ring[1] }), (3, 5));
+        (*vq.avail).idx = 0x1234;
+        virtq_kick_decision(&mut vq);
+        assert_eq!(vq.kick_idx, 2);
+    }
+}
+
+/// What each map of a domain was asked to let the device do.
+struct Asked(std::sync::Mutex<Vec<azos_dma::Direction>>);
+
+impl azos_dma::DmaDomain for Asked {
+    fn map(&self, pa: u64, _len: usize, dir: azos_dma::Direction) -> Result<azos_dma::DmaAddr, azos_dma::DmaError> {
+        self.0.lock().unwrap().push(dir);
+        Ok(azos_dma::DmaAddr(pa))
+    }
+    fn unmap(&self, _bus: azos_dma::DmaAddr, _len: usize) -> Result<(), azos_dma::DmaError> {
+        Ok(())
+    }
+    fn settle(&self) -> Result<(), azos_dma::DmaError> {
+        Ok(())
+    }
+    fn coherent(&self) -> bool {
+        true
+    }
+    fn kind(&self) -> azos_dma::DomainKind {
+        azos_dma::DomainKind::Identity
+    }
+    fn enable(&self) -> Result<(), azos_dma::DmaError> {
+        Ok(())
+    }
+    fn allow_msi(&self, _doorbell: u64) -> Result<(), azos_dma::DmaError> {
+        Ok(())
+    }
+}
+
+/// Behind an IOMMU the device can write the used ring and nothing else of the queue, after a remap too.
+#[test]
+fn device_writes_used_ring_only() {
+    use azos_dma::Direction::{Bidirectional, ToDevice};
+    static ASKED: Asked = Asked(std::sync::Mutex::new(Vec::new()));
+    let asked = || std::mem::take(&mut *ASKED.0.lock().unwrap());
+    let dma = Dma::over(&ASKED);
+    let mut vq = Virtq::zeroed();
+    unsafe {
+        virtq_alloc_rings(&mut vq, 16, &dma).unwrap();
+        assert_eq!(asked(), [ToDevice, ToDevice, Bidirectional]);
+        assert_eq!(virtq_unmap(&mut vq, &dma, false), Release::Clean);
+        virtq_remap(&mut vq, &dma, false).unwrap();
+        assert_eq!(asked(), [ToDevice, ToDevice, Bidirectional]);
+        // A legacy queue is one block with the used ring in it.
+        virtq_remap(&mut vq, &dma, true).unwrap();
+        assert_eq!(asked(), [Bidirectional]);
     }
 }
 

@@ -17,6 +17,7 @@ const _: () = {
 fn cap_event(e: azos_caps::cap_store::CapEvent) {
     azos_ipc::port::port_cap_event(e);
     azos_syscall::ioport::ioport_cap_event(e);
+    azos_syscall::nicq::nicq_cap_event(e);
 }
 
 fn kmem_charge(key: u32, class: u8, bytes: u64) -> bool {
@@ -45,6 +46,17 @@ fn page_owner_domain() -> u32 {
     azos_sched::scheduler::current_domain().unwrap_or(azos_sched::domain::NONE)
 }
 
+/// The Domain whose books named a frame it does not have ends, told once however many frames it gives back.
+fn end_program(key: u32) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static LAST: AtomicU32 = AtomicU32::new(azos_sched::domain::NONE);
+    if LAST.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    let told = azos_sched::scheduler::domain_end(key, azos_abi::ushell::StopReason::RESOURCE);
+    crate::kprintln!("[MM] a refused free ended Domain {:#x} ({} task(s))", key, told);
+}
+
 fn cap_clock_ns() -> u64 {
     azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
 }
@@ -58,6 +70,7 @@ pub(super) fn install_cap_hooks() {
     azos_mm::path_reserve::set_hooks(
         azos_sched::domain::kmem_charge, azos_sched::domain::kmem_try_charge, azos_sched::domain::kmem_discharge, path_stop,
     );
+    azos_mm::pmm::set_end_program_hook(end_program);
     #[cfg(feature = "page-owner")]
     azos_mm::page_owner::set_owner_hook(page_owner_domain);
     azos_caps::cap::set_clock(cap_clock_ns);

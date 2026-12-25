@@ -5,7 +5,7 @@
 use super::harness::serial;
 use azos_abi::cap::{CapPerms, ty};
 use azos_abi::power::*;
-use azos_devif::{outcome, Out, Power};
+use azos_devif::{outcome, EnergyPolicy, Out, Power};
 use crate::khost::Caller;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -154,7 +154,10 @@ fn the_policy_operations_check_the_right_first() {
     assert_eq!(rw.set_headroom(50).code, outcome::UNSUPPORTED);
     assert_eq!(rw.set_rate_limit(1000).code, outcome::UNSUPPORTED);
     assert_eq!(rw.set_idle_depth(0).code, outcome::UNSUPPORTED);
-    assert_eq!(rw.set_opp_range(300, 0, 1).code, outcome::BAD_ARGUMENT);
+    assert_eq!(rw.set_opp_range(0, 0, 256).code, outcome::BAD_ARGUMENT);
+    assert_eq!(rw.set_parked(POWER_CPU_WORDS - 1, 1).code, outcome::UNSUPPORTED);
+    assert_eq!(rw.set_parked(POWER_CPU_WORDS, 1).code, outcome::BAD_ARGUMENT, "no such word");
+    assert_eq!(rw.set_qos_domains(0, POWER_CPU_WORDS, 1).code, outcome::BAD_ARGUMENT, "no such word");
 }
 
 /// Canary (run). Let `allows` answer `true`: the no-right and read-only rows fail. Host has no CPU 1, so a holder is refused or `UNSUPPORTED`.
@@ -215,6 +218,29 @@ fn sync_needs_write_and_answers_what_the_volumes_did() {
     assert_eq!(rw.sync(), Out::new(outcome::FAULT, 2));
     assert_eq!(CALLS.load(Ordering::SeqCst), 2);
     crate::file_ops::__file_ops_clear_for_tests();
+}
+
+/// A press while the machine sleeps wakes it: reported as a press, the resumed power service would turn it off.
+/// Canary `power-key-wake-counted`: it is counted.
+#[test]
+fn wake_press_is_no_power_off() {
+    use azos_sched::scheduler::freezer::shim_set_on;
+    let _g = serial();
+    let tid = setup();
+    let s = server(tid, CapPerms::READ);
+    let presses = || s.state(POLICY_STATE_POWER_KEY as u32);
+    assert!(!crate::power::power_key_in_use());
+    assert_eq!(presses().code, outcome::UNSUPPORTED);
+    crate::power::power_key_armed();
+    assert!(crate::power::power_key_in_use());
+    crate::power::power_key_pressed();
+    assert_eq!(presses(), Out::ok(1));
+    shim_set_on(true);
+    crate::power::power_key_pressed();
+    shim_set_on(false);
+    assert_eq!(presses(), Out::ok(1), "the wake is no press");
+    crate::power::power_key_pressed();
+    assert_eq!(presses(), Out::ok(2));
 }
 
 /// The tick rate is the pace a stop's reader wakes at: while the drone flies it does not change, whatever the caller's right.

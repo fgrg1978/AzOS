@@ -9,6 +9,24 @@ use azos_drv_api::block::DeviceWait;
 use azos_drvkit::{Ack, Irq};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+/// Where MSI-X vectors are delivered. riscv64 AIA: an IMSIC file address and an interrupt identity per vector (`AiaRoute`).
+/// aarch64 GICv3: `GITS_TRANSLATER` and an ITS EventID per vector, translated to an LPI.
+pub trait MsiRoute {
+    /// Make vectors `0..n` deliverable. `false` = no route on this machine.
+    fn prepare(&mut self, n: u16) -> bool;
+    /// The source has confirmed reset and MSI-X is disabled.
+    fn release_quiesced(&mut self) {}
+    /// The (address, data) pair to program into MSI-X table entry `vec`.
+    fn target(&self, vec: u16) -> (u64, u32);
+    /// Deliveries counted so far for vector `vec`.
+    fn delivered(&self, vec: u16) -> u64;
+    /// The number the kernel interrupt path sees for vector `vec` (`virtio::net::msi_irq`). riscv64 AIA: the IMSIC identity, the MSI data word.
+    /// aarch64 ITS: `intid - LPI_INTID_BASE`, which differs from the EventID when the route maps EventID N to an LPI other than `LPI_INTID_BASE + N`.
+    fn isr_token(&self, vec: u16) -> u32 {
+        self.target(vec).1
+    }
+}
+
 pub struct MsiIrq {
     token: AtomicU32,
     /// Bound and unmasked.

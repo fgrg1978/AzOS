@@ -6,8 +6,6 @@ use core::sync::atomic::Ordering as AOrdering;
 use azos_records::kprintln;
 #[cfg(feature = "boot-selftests")]
 use azos_arch::{timer as arch_timer, Cpu, ARCH};
-#[cfg(feature = "boot-selftests")]
-use crate::boot_hooks::AARCH64_SCHED_HZ;
 
 #[inline(always)]
 pub(crate) fn boot_selftests() {
@@ -40,7 +38,7 @@ fn interrupt_selftests() {
 
     // A bound from `period_ticks` would pass a wrong period. `a64clk-ppi-canary`.
     const TICK_TARGET: u64 = 5;
-    const EXPECTED_MS: u64 = 1000 * TICK_TARGET / AARCH64_SCHED_HZ;
+    let expected_ms = (1000 * TICK_TARGET / azos_time::sched_hz_get()).max(1);
     let ticks_before = crate::entry::aarch64::TICK_COUNT.load(AOrdering::Acquire);
     let target = ticks_before + TICK_TARGET;
     let start_cntvct = ARCH.now_ticks();
@@ -58,14 +56,14 @@ fn interrupt_selftests() {
     // 4x either way: a 16x frequency mixup or a re-arm-after-EOI storm falls outside it.
     if ticks_after < target {
         azos_records::kerr!("[TIMER] FAILED: only {} of {} ticks arrived in {} ms (expected ~{} ms)",
-            ticks_after - ticks_before, TICK_TARGET, elapsed_ms, EXPECTED_MS);
-    } else if elapsed_ms < EXPECTED_MS / 4 || elapsed_ms > EXPECTED_MS * 4 {
+            ticks_after - ticks_before, TICK_TARGET, elapsed_ms, expected_ms);
+    } else if elapsed_ms < expected_ms / 4 || elapsed_ms > expected_ms * 4 {
         azos_records::kerr!("[TIMER] FAILED: {} ticks arrived in {} ms, expected ~{} ms \
                    (period computed wrong, or re-arming too fast/slow)",
-            ticks_after - ticks_before, elapsed_ms, EXPECTED_MS);
+            ticks_after - ticks_before, elapsed_ms, expected_ms);
     } else {
         kprintln!("[TIMER] ticks: {} in {} ms (target {}, expected ~{} ms)",
-            ticks_after - ticks_before, elapsed_ms, TICK_TARGET, EXPECTED_MS);
+            ticks_after - ticks_before, elapsed_ms, TICK_TARGET, expected_ms);
     }
 
     let probe_deadline = ARCH.now_ticks().wrapping_add(live_hz.saturating_mul(2));
@@ -87,7 +85,7 @@ fn interrupt_selftests() {
     } else {
         azos_records::kerr!("[AARCH64-IRQSTACK] FAILED: no interrupt was observed to probe");
     }
-    if !crate::aarch64_irq_stack_intact() {
+    if !crate::boot::irq_stack_magic_intact(crate::boot::BOOT_CPU) {
         azos_records::kerr!("[AARCH64-IRQSTACK] FAILED: hart 0's IRQ-stack magic word was \
                    overwritten (overflow)");
     }

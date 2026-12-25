@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_sync::SpinLock;
 use super::ip;
+use azos_abi::ipc_msg::LABEL_REMOTE;
 
 pub const UDP_MAX_SOCKETS: usize = azos_limits::UDP_MAX_SOCKETS;
 const UDP_RX_SLOTS: usize = azos_limits::UDP_RX_SLOTS;
@@ -50,12 +51,12 @@ struct UdpRxPkt {
     /// IPv4 in the first four bytes, the rest zero, or a full IPv6 address.
     src_ip:   [u8; 16],
     src_port: u16,
-    remote: bool,
+    label:    u32,
 }
 
 impl UdpRxPkt {
     const fn new() -> Self {
-        UdpRxPkt { data: [0u8; UDP_RX_PKT_MAX], len: 0, src_ip: [0; 16], src_port: 0, remote: false }
+        UdpRxPkt { data: [0u8; UDP_RX_PKT_MAX], len: 0, src_ip: [0; 16], src_port: 0, label: 0 }
     }
 }
 
@@ -84,7 +85,7 @@ impl UdpRxBuf {
         self.count = 0;
     }
 
-    fn push(&mut self, src_ip: [u8; 16], src_port: u16, payload: &[u8], remote: bool) {
+    fn push(&mut self, src_ip: [u8; 16], src_port: u16, payload: &[u8], label: u32) {
         // Size first, eviction second. The other order drops an accepted datagram to make room for one we then refuse.
         if payload.len() > UDP_RX_PKT_MAX {
             RX_OVERSIZE_DROPS.fetch_add(1, Ordering::Relaxed);
@@ -102,12 +103,12 @@ impl UdpRxBuf {
         slot.len      = n;
         slot.src_ip   = src_ip;
         slot.src_port = src_port;
-        slot.remote = remote;
+        slot.label    = label;
         self.tail  = (self.tail + 1) % UDP_RX_SLOTS;
         self.count += 1;
     }
 
-    fn pop(&mut self, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, remote: &mut bool) -> i32 {
+    fn pop(&mut self, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, label: &mut u32) -> i32 {
         if self.count == 0 {
             return if cfg!(feature = "udp-recv-zero-canary") { 0 } else { RECV_EMPTY };
         }
@@ -123,7 +124,7 @@ impl UdpRxBuf {
         buf[..n].copy_from_slice(&slot.data[..n]);
         *src_ip   = slot.src_ip;
         *src_port = slot.src_port;
-        *remote = slot.remote;
+        *label    = slot.label;
         self.head  = (self.head + 1) % UDP_RX_SLOTS;
         self.count -= 1;
         n as i32
@@ -304,13 +305,18 @@ pub fn unbind(sock: impl Into<Ref>) {
     if let Some(idx) = t.live(sock.into()) { t.socks[idx].bound = false; }
 }
 
-/// Send to `dst_ip:dst_port`. 0 on success, -1 on error.
+/// Send to `dst_ip:dst_port`. 0 on success, `ip::SEND_FULL` when the NIC has no room for it now, -1 on any other error.
 pub fn sendto(
     sock:     impl Into<Ref>,
     dst_ip:   &[u8; 4],
     dst_port: u16,
     data:     &[u8],
 ) -> i32 {
+    sendto_labeled(sock, dst_ip, dst_port, data, 0)
+}
+
+/// [`sendto`] of data whose provenance is `label`, which a socket of this node reads with it.
+pub(crate) fn sendto_labeled(sock: impl Into<Ref>, dst_ip: &[u8; 4], dst_port: u16, data: &[u8], label: u32) -> i32 {
     let src_port = {
         let t = UDP_SOCKETS.lock();
         let Some(idx) = t.live(sock.into()) else { return -1 };
@@ -318,7 +324,7 @@ pub fn sendto(
     };
 
     let (mac, ip) = (crate::net_get_mac(), crate::net_get_ip());
-    send_raw(&mac, &ip, dst_ip, src_port, dst_port, data)
+    send_from(&mac, &ip, dst_ip, src_port, dst_port, data, label)
 }
 
 pub fn send_raw(
@@ -328,6 +334,18 @@ pub fn send_raw(
     src_port: u16,
     dst_port: u16,
     data:     &[u8],
+) -> i32 {
+    send_from(our_mac, our_ip, dst_ip, src_port, dst_port, data, 0)
+}
+
+fn send_from(
+    our_mac:  &[u8; 6],
+    our_ip:   &[u8; 4],
+    dst_ip:   &[u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    data:     &[u8],
+    label:    u32,
 ) -> i32 {
     let total_len = UDP_HDR_SIZE + data.len();
     if total_len > UDP_MAX_DGRAM { return -1; }
@@ -346,7 +364,7 @@ pub fn send_raw(
         buf[6..8].copy_from_slice(&(if sum == 0 { 0xFFFF } else { sum }).to_be_bytes());
     }
 
-    ip::send(our_mac, our_ip, dst_ip, ip::IP_PROTO_UDP, &buf[..total_len])
+    ip::send_datagram(our_mac, our_ip, dst_ip, &buf[..total_len], label)
 }
 
 /// What a receive answers while nothing is queued: `Again`. `0` is an empty datagram, which UDP allows, and must not read as "nothing yet".
@@ -362,12 +380,12 @@ pub fn recvfrom(
     src_ip:   &mut [u8; 4],
     src_port: &mut u16,
 ) -> i32 {
-    recvfrom_labeled(sock, buf, src_ip, src_port, &mut false)
+    recvfrom_labeled(sock, buf, src_ip, src_port, &mut 0)
 }
 
-pub(crate) fn recvfrom_labeled(sock: impl Into<Ref>, buf: &mut [u8], src_ip: &mut [u8; 4], src_port: &mut u16, remote: &mut bool) -> i32 {
+pub(crate) fn recvfrom_labeled(sock: impl Into<Ref>, buf: &mut [u8], src_ip: &mut [u8; 4], src_port: &mut u16, label: &mut u32) -> i32 {
     let mut wide = [0u8; 16];
-    let n = recvfrom_any(sock, buf, &mut wide, src_port, false, remote);
+    let n = recvfrom_any(sock, buf, &mut wide, src_port, false, label);
     src_ip.copy_from_slice(&wide[..4]);
     n
 }
@@ -379,30 +397,30 @@ pub fn recvfrom6(
     src_ip:   &mut [u8; 16],
     src_port: &mut u16,
 ) -> i32 {
-    recvfrom6_labeled(sock, buf, src_ip, src_port, &mut false)
+    recvfrom6_labeled(sock, buf, src_ip, src_port, &mut 0)
 }
 
-pub(crate) fn recvfrom6_labeled(sock: impl Into<Ref>, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, remote: &mut bool) -> i32 {
-    recvfrom_any(sock, buf, src_ip, src_port, true, remote)
+pub(crate) fn recvfrom6_labeled(sock: impl Into<Ref>, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, label: &mut u32) -> i32 {
+    recvfrom_any(sock, buf, src_ip, src_port, true, label)
 }
 
-fn recvfrom_any(sock: impl Into<Ref>, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, v6: bool, remote: &mut bool) -> i32 {
+fn recvfrom_any(sock: impl Into<Ref>, buf: &mut [u8], src_ip: &mut [u8; 16], src_port: &mut u16, v6: bool, label: &mut u32) -> i32 {
     let mut t = UDP_SOCKETS.lock();
     let Some(idx) = t.live(sock.into()).filter(|&i| t.socks[i].v6 == v6) else { return -1 };
-    t.rx[idx].pop(buf, src_ip, src_port, remote)
+    t.rx[idx].pop(buf, src_ip, src_port, label)
 }
 
 /// [`recvfrom`] without the sender's address.
 pub fn recv(sock: impl Into<Ref>, buf: &mut [u8]) -> i32 {
-    recv_labeled(sock, buf, &mut false)
+    recv_labeled(sock, buf, &mut 0)
 }
 
-pub(crate) fn recv_labeled(sock: impl Into<Ref>, buf: &mut [u8], remote: &mut bool) -> i32 {
+pub(crate) fn recv_labeled(sock: impl Into<Ref>, buf: &mut [u8], label: &mut u32) -> i32 {
     let mut t = UDP_SOCKETS.lock();
     let Some(idx) = t.live(sock.into()) else { return -1 };
     let mut _ip  = [0u8; 16];
     let mut _port = 0u16;
-    t.rx[idx].pop(buf, &mut _ip, &mut _port, remote)
+    t.rx[idx].pop(buf, &mut _ip, &mut _port, label)
 }
 
 pub fn close(sock: i32) {
@@ -467,6 +485,15 @@ pub(crate) fn handle_ingress(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], re
 
 /// `accept_zero` is Kconfig `NET_UDP_ZERO_CSUM_V4`. A zero checksum is refused, not skipped, when it is false.
 pub fn handle_ingress_with(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], remote: bool, accept_zero: bool) {
+    ingress(src_ip, dst_ip, data, remote, if remote { LABEL_REMOTE } else { 0 }, accept_zero);
+}
+
+/// A datagram of this node, with the label its sender's data had.
+pub(crate) fn handle_local(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], label: u32) {
+    ingress(src_ip, dst_ip, data, false, label, ZERO_CSUM_V4);
+}
+
+fn ingress(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], remote: bool, label: u32, accept_zero: bool) {
     let seg = match udp_segment(data) { Some(s) => s, None => return };
 
     // RFC 768: over IPv4 a zero checksum means the sender computed none. RFC 1122 §4.1.3.4 lets the receiver discard such datagrams, so the posture decides. DHCP and TFTP servers may send that way.
@@ -480,10 +507,10 @@ pub fn handle_ingress_with(src_ip: &[u8; 4], dst_ip: &[u8; 4], data: &[u8], remo
         if super::tcp::tcp_checksum(pseudo, seg) != 0 { return; }
     }
 
-    dispatch(src_ip, seg, remote);
+    dispatch(src_ip, seg, remote, label);
 }
 
-fn dispatch(src_ip: &[u8; 4], seg: &[u8], remote: bool) {
+fn dispatch(src_ip: &[u8; 4], seg: &[u8], remote: bool, label: u32) {
     let hdr = unsafe { &*(seg.as_ptr() as *const UdpHdr) };
     let dst_port = u16::from_be_bytes(hdr.dst_port);
     let src_port = u16::from_be_bytes(hdr.src_port);
@@ -514,7 +541,7 @@ fn dispatch(src_ip: &[u8; 4], seg: &[u8], remote: bool) {
             let mut wide = [0u8; 16];
             wide[..4].copy_from_slice(src_ip);
             if from_peer(&t.socks[i], &t.peer6[i], wide, src_port) && !ip::hidden(t.socks[i].node_only, remote) {
-                t.rx[i].push(wide, src_port, payload, remote);
+                t.rx[i].push(wide, src_port, payload, label);
             }
             return;
         }
@@ -544,7 +571,7 @@ pub fn udpv6_rx(src_ipv6: &[u8; 16], dst_ipv6: &[u8; 16], data: &[u8]) {
                 && from_peer(&t.socks[i], &t.peer6[i], *src_ipv6, src_port)
                 && !ip::hidden(t.socks[i].node_only, true)
             {
-                t.rx[i].push(*src_ipv6, src_port, payload, true);
+                t.rx[i].push(*src_ipv6, src_port, payload, LABEL_REMOTE);
             }
             return;
         }

@@ -15,5 +15,6 @@ tools/gate/rows/gate.tsv	buildq, compile plan
 tools/gate/rows/gate.tsv	defconfig menu, prompt
 tools/gate/rows/gate.tsv	lint selection
 tools/gate/preset_boot_green.tsv	defconfig menu, prompt
+tools/gate/preset_release.tsv	defconfig menu, prompt
 tools/gate/rows_for_diff.py	buildq, compile plan
 tools/gate/rows_for_diff.py	lint selection

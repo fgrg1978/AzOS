@@ -14,9 +14,7 @@ use crate::ml::{self, Caller, MlOutcome, TensorMem, OUTPUT_BYTES, POISON_BITS};
 /// Helper stack: the call descriptor and the frames under it.
 const STACK_BYTES: usize = 8 * 1024;
 
-#[repr(C, align(16))]
-struct Stack([u8; STACK_BYTES]);
-static mut STACK: Stack = Stack([0; STACK_BYTES]);
+static STACK: sys::Claim<sys::thread::Stack<STACK_BYTES>> = sys::Claim::new(sys::thread::Stack::new());
 
 /// `READINGS` and `DEADLINE_NS` are stored before `REQ` is published. The helper writes `RESULT`, then sets `DONE` to that same `REQ`.
 static REQ: AtomicU32 = AtomicU32::new(0);
@@ -27,53 +25,29 @@ static READINGS: AtomicU32 = AtomicU32::new(0);
 static DEADLINE_NS: AtomicU64 = AtomicU64::new(0);
 static RESULT: AtomicU32 = AtomicU32::new(0);
 
-/// One page this task created and mapped.
-struct Page {
-    cap: azos_abi::cap::HandleWord,
-    base: *mut u32,
-}
-
-impl Page {
-    fn new() -> Option<Page> {
-        let (cap, va) = sys::mem::create_mapped(1, sys::SHM_RW).ok()?;
-        Some(Page { cap: cap.into_raw(), base: va.as_ptr().cast() })
-    }
-}
-
 struct Client {
     ep: azos_abi::cap::HandleWord,
-    input: Page,
-    output: Page,
+    input: sys::mem::Mapped,
+    output: sys::mem::Mapped,
 }
 
-static mut CLIENT: Option<Client> = None;
+static CLIENT: sys::Lock<Option<Client>> = sys::Lock::new(None);
 
-/// The service maps these same pages, so every access is volatile.
-struct Mem<'a>(&'a Client);
+struct Mem<'a>(&'a mut Client);
 
 impl TensorMem for Mem<'_> {
     fn prepare(&mut self, input: [u32; 4]) -> bool {
-        // SAFETY: each page is one mapped page this task owns until exit; the stores stay inside the first 16 and 12 bytes.
-        unsafe {
-            for (i, w) in input.iter().enumerate() {
-                self.0.input.base.add(i).write_volatile(w.to_le());
-            }
-            for i in 0..OUTPUT_BYTES / 4 {
-                self.0.output.base.add(i).write_volatile(POISON_BITS.to_le());
-            }
-        }
-        true
+        self.0.input.write_words(&input) && self.0.output.write_words(&[POISON_BITS; OUTPUT_BYTES / 4])
     }
 
     fn output(&mut self) -> Option<[u32; 3]> {
-        // SAFETY: as in `prepare`.
-        Some(unsafe { core::array::from_fn(|i| u32::from_le(self.0.output.base.add(i).read_volatile())) })
+        let mut words = [0; 3];
+        self.0.output.read_words(&mut words).then_some(words)
     }
 }
 
 extern "C" fn helper(_: u64, _: u64, _: u64) -> ! {
-    // SAFETY: written once by `start` before this thread exists, never again.
-    let c = unsafe { (*core::ptr::addr_of!(CLIENT)).as_ref() }.expect("client set before the helper starts");
+    let mut c = CLIENT.lock().take().expect("client set before the helper starts");
     let mut seen = 0u32;
     loop {
         let req = REQ.load(Ordering::Acquire);
@@ -83,11 +57,13 @@ extern "C" fn helper(_: u64, _: u64, _: u64) -> ! {
         }
         seen = req;
         let r = READINGS.load(Ordering::Relaxed);
+        let input = Cap::<sys::dev::infer::Tensor>::from_raw(c.input.cap().raw());
+        let output = Cap::<sys::dev::infer::Tensor>::from_raw(c.output.cap().raw());
         let a = ml::infer_once(
             Ep(c.ep),
-            &mut Mem(c),
-            Cap::<sys::dev::infer::Tensor>::from_raw(c.input.cap),
-            Cap::<sys::dev::infer::Tensor>::from_raw(c.output.cap),
+            &mut Mem(&mut c),
+            input,
+            output,
             ml::BEHAVIOR_MODEL_REF,
             DEADLINE_NS.load(Ordering::Relaxed),
             r as u16,
@@ -141,12 +117,10 @@ pub fn start() -> Link {
         ml::Grant::Unheld => return Link::Down,
         ml::Grant::Held(h) => h as isize,
     };
-    let (Some(input), Some(output)) = (Page::new(), Page::new()) else { return Link::Down };
-    // SAFETY: single-threaded until the thread below starts; written once.
-    unsafe { CLIENT = Some(Client { ep: ep as azos_abi::cap::HandleWord, input, output }) };
-    // The stack is the helper's alone and its top is 16-aligned.
-    let top = core::ptr::addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(helper, top, 0, core::ptr::null_mut()).is_err() {
+    let (Ok(input), Ok(output)) = (sys::mem::mapped(16), sys::mem::mapped(OUTPUT_BYTES)) else { return Link::Down };
+    *CLIENT.lock() = Some(Client { ep: ep as azos_abi::cap::HandleWord, input, output });
+    if STACK.take().is_none_or(|s| sys::thread::create(helper, s, 0).is_err()) {
+        drop(CLIENT.lock().take());
         return Link::Down;
     }
     Link::Up

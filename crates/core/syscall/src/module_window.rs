@@ -44,7 +44,7 @@ pub fn contains(start: usize, end: usize) -> bool {
 }
 
 /// May the calling task place memory in the window? Only with the module
-/// loader, and only while it holds a live module token.
+/// loader, and only while its process holds a live module token.
 pub fn caller_may_place() -> bool {
     #[cfg(feature = "module-loader")]
     {

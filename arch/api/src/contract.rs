@@ -53,6 +53,9 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     /// x86_64: a CR3 write drops only the incoming PCID.
     fn flush_tlb_all_contexts_local(&self) {}
 
+    /// Before the root-register write: later walks of `word` on this CPU see every page-table store it already sees. riscv64 only: a `satp` write orders no walk.
+    fn order_root_walks_local(&self, _word: usize) {}
+
     /// A zero word leaves the current root where zero is not a valid root.
     fn install_user_root_local(&self, word: usize);
 
@@ -125,16 +128,31 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
 
     const ELF_MACHINE: u16;
 
+    /// The words, zeros after the last, of a user program that stores at `at` (page aligned), then at address 0.
+    fn store_then_fault(at: u32) -> [u32; 6];
+
+    /// The ELF `e_flags` bits an image may carry to run here: what it may be compiled for beyond the ISA's base. An image with any other bit is refused at load. 0 where the psABI defines none.
+    fn user_elf_flags(&self) -> u32;
+
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64;
 
     const KERNEL_HALF_IN_USER_ROOT: bool;
 
     const KERNEL_ROOT_SEPARATE: bool;
 
+    /// First physical address with no identity mapping: a device window is dereferenced at its own number.
+    const DEVICE_REACH: usize;
+
+    /// One past the last user address, where the user half holds nothing of the kernel's above the board's user ceiling.
+    /// 0 on riscv64 and aarch64: device windows (and on riscv64 RAM) sit there at their physical addresses.
+    fn user_half_end(&self) -> usize {
+        0
+    }
+
     /// x86_64 SysV: `rsp` is 8 mod 16, as after a `call`.
     const TASK_ENTRY_SP_BIAS: usize;
 
-    /// riscv64 with RAM at 0: the identity map owns the low addresses a user image would use.
+    /// riscv64 with RAM mapped at its own address: from 0, it owns the low addresses a user image would use.
     const KERNEL_BELOW_USER_CEILING: bool;
 
     fn kernel_task_root(&self, kernel_pt: usize) -> u64;
@@ -192,6 +210,18 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
     type UserAccess;
 
     fn user_access(&self) -> Self::UserAccess;
+
+    /// This CPU is inside a [`user_access`](Self::user_access) window. `false` where the hardware has no such gate, or the image leaves it off.
+    fn user_access_open(&self) -> bool;
+
+    /// `n` bytes out of a user's frame, given up at a memory error in it: `false`, and `dst` holds the start of them.
+    ///
+    /// # Safety
+    /// `dst` and `src` are valid for `n` bytes and do not overlap.
+    unsafe fn user_copy(&self, dst: *mut u8, src: *const u8, n: usize) -> bool;
+
+    /// Where [`user_copy`](Self::user_copy) goes on from a memory error taken at `pc`. `None`: `pc` is not one of its loads.
+    fn user_copy_recovery(&self, pc: usize) -> Option<usize>;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -203,15 +233,50 @@ pub enum ThreadPointer {
     KernelWritten,
 }
 
+/// Who named the RAM the kernel boots on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemorySource {
+    Firmware,
+    /// Kconfig `RAM_SIZE`, at the base the board's RAM starts at.
+    Kconfig,
+    /// The boot stops: a guessed range could be the firmware's own memory, or no memory.
+    Nobody,
+}
+
+impl MemorySource {
+    /// `(start, size, source)` where the firmware names no RAM. `allowed` is Kconfig `BOOT_RAM_FALLBACK`.
+    pub const fn without_firmware(allowed: bool, base: usize, mib: usize) -> (usize, usize, Self) {
+        if allowed { (base, mib << 20, Self::Kconfig) } else { (0, 0, Self::Nobody) }
+    }
+
+    /// Whether the range is checked against the image and the devices. `asked` is Kconfig `FW_MEM_VET`, which speaks for the firmware's word only.
+    pub const fn vetted(self, asked: bool) -> bool {
+        asked || !matches!(self, Self::Firmware)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FirmwareMemory {
     pub mem_start: usize,
     pub mem_size: usize,
-    pub from_firmware: bool,
+    pub source: MemorySource,
     pub cpu_count: usize,
     /// Boot CPU is logical 0 whatever its hardware id. The others follow the table.
     pub cpu_map: azos_percpu::CpuMap,
     pub cpu_source: &'static str,
+}
+
+/// Where a firmware loaded the kernel from. The GUIDs are as on the medium.
+#[derive(Clone, Copy, Debug)]
+pub struct BootPartition {
+    pub partition: [u8; 16],
+    /// The disk's own GUID, where the boot protocol gives it.
+    pub disk: Option<[u8; 16]>,
+    /// The disk's controller as `(device, function)` from PCI bus 0 down, and how many of them count. 0: not said.
+    pub path: [(u8, u8); 4],
+    pub steps: usize,
+    /// The disk's port on that controller, for a disk on a SATA HBA and not behind a port multiplier.
+    pub sata_port: Option<u16>,
 }
 
 #[derive(Clone, Copy)]
@@ -221,8 +286,9 @@ pub struct MsiHooks {
     pub free: fn(u32),
     /// riscv64: an IMSIC file is enabled by its own hart; another hart is asked by mailbox and IPI, so the identity is on a moment later.
     pub enable: fn(u32, u32) -> bool,
-    /// Address and data a function writes to raise `vector` on `cpu`. `rid` is its requester id; riscv64 and aarch64 ignore it,
-    /// x86_64 binds a remapping-table entry to it and refuses [`MSI_RID_NONE`] once interrupt remapping is on.
+    /// Address and data a function writes to raise `vector` on `cpu`. `rid` is its requester id. riscv64 needs it behind an IOMMU,
+    /// where the function writes to its MSI window; aarch64 maps an event of that function in the ITS and refuses [`MSI_RID_NONE`]; x86_64 binds a remapping-table entry to it and refuses
+    /// [`MSI_RID_NONE`] once interrupt remapping is on. Asked again for a vector, the same message or the one for its new CPU.
     pub message: fn(vector: u32, cpu: u32, rid: u32) -> Option<(u64, u32)>,
 }
 
@@ -260,6 +326,11 @@ pub trait ArchEntry {
 
     /// Byte count written, or `None`. Called before paging, with the firmware's physical pointer.
     fn kernel_cmdline(&self, fw_table: usize, out: &mut [u8]) -> Option<usize>;
+
+    /// The partition the firmware loaded this image from. After [`firmware_table`](Self::firmware_table). `None` where the boot protocol does not say: the loader may name it on the command line.
+    fn boot_partition(&self) -> Option<BootPartition> {
+        None
+    }
 
     fn irqchip_probe(&self, fw: &Self::Firmware);
 
@@ -324,6 +395,10 @@ pub trait ArchEntry {
 
     /// `(must be equal, must all be present)`. No lock and no atomic read-modify-write.
     fn cpu_commitments(&self) -> (u64, u64);
+
+    /// The core defects the calling CPU is open to ([`crate::vuln::open_mask`], in an order that is the same on every CPU), and
+    /// whether a `require`d choice is among them. Where one plan serves every CPU, what this one needs beyond it is open too. No lock.
+    fn open_defects(&self) -> (u64, bool);
 
     fn wake_secondaries(&self, num_cpus: usize);
 

@@ -7,7 +7,7 @@
 //! `a_second_row_is_served` red.
 
 use azos_personality::driver_env::{
-    fault, in_a_window, modules_per_server, single, token_slots, windows, Fault, ForeignDriverEnv, Licence, ModuleFormat,
+    fault, in_a_window, module_list_bytes, modules_per_server, single, token_slots, windows, Fault, ForeignDriverEnv, Licence, ModuleFormat,
     ModuleWindow, FOREIGN_DRIVER_ENVS,
 };
 
@@ -27,6 +27,7 @@ const fn env(name: &'static str, base: usize, size: usize, tokens: usize, per_se
         window: ModuleWindow { base, size },
         tokens,
         modules_per_server: per_server,
+        module_arg_max: 29,
         licence: Licence::Gpl2Only,
     }
 }
@@ -44,6 +45,16 @@ fn a_second_row_is_served() {
     assert_eq!(single(w), None);
     assert_eq!(token_slots(envs), 6, "each row's tokens, side by side");
     assert_eq!(modules_per_server(envs), 12, "the longest list of any row");
+    assert_eq!(module_list_bytes(envs), 12 * 30, "and its bytes, a separator with each entry");
+}
+
+/// A native build has no row: what is sized by the table takes no room.
+#[test]
+fn no_environment_takes_no_room() {
+    assert_eq!((modules_per_server(&[]), module_list_bytes(&[]), token_slots(&[])), (0, 0, 0));
+    if cfg!(not(feature = "foreign-drivers-lx")) {
+        assert_eq!(module_list_bytes(FOREIGN_DRIVER_ENVS), 0);
+    }
 }
 
 #[test]

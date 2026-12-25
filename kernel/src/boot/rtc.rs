@@ -29,20 +29,8 @@ pub(crate) use ring3::{install, start};
 pub(crate) const SUBJECT_RTC: u16 = 0xff00;
 
 // arch-only: port I/O exists only on x86_64.
-/// CMOS index and data ports handed to the driver.
 #[cfg(all(target_arch = "x86_64", not(feature = "rtc-ring3")))]
-struct PcPorts;
-
-// arch-only: port I/O exists only on x86_64.
-#[cfg(all(target_arch = "x86_64", not(feature = "rtc-ring3")))]
-impl azos_drvkit::PortIo for PcPorts {
-    fn inb(&self, port: u16) -> u8 {
-        azos_arch::cpu::inb(port)
-    }
-    fn outb(&self, port: u16, v: u8) {
-        azos_arch::cpu::outb(port, v)
-    }
-}
+use azos_drv_base::ports::PcPorts;
 
 /// The PCF8563 over the kernel's I2C master.
 #[cfg(all(feature = "rtc-pcf8563", not(feature = "rtc-ring3")))]

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-# crates/core/devhost/Kconfig.wakelocks — Device runtime PM wakelocks
+# crates/core/devhost/Kconfig.wakelocks — Device runtime PM: wakelocks and the power service
 
 config DEVICE_WAKELOCKS
     int "Device runtime PM: wakelocks live at once, per device"
@@ -22,3 +22,24 @@ config DEVICE_WAKELOCK_TTL_MAX_MS
       or forgets lapses at its deadline (recorded); a longer ttl is refused
       (BAD_ARGUMENT). The idle timeout of each device is policy, not
       configuration: POWER.ELF applies the energy preset's.
+
+config POWER_DEVICES
+    int "Power service: ring-3 devices it manages"
+    range 1 64
+    default 8
+    help
+      How many devices POWER.ELF keeps idle timeouts for: one per DevicePower
+      endpoint its topology row may call (endpoint.pm-<class>-<device>). A row
+      that grants more is told on the console at every start; the devices past
+      this number never suspend by themselves. A system suspend reaches every
+      device, whatever this says.
+
+config POWER_DEVICE_ANSWER_MS
+    int "System suspend: longest wait for one ring-3 driver to suspend or resume its device (milliseconds)"
+    range 10 60000
+    default 2000
+    help
+      The kernel asks the ring-3 drivers one after another. One that does not
+      answer in this time refuses the suspend (DriverBusy). The kernel refuses a call its server's
+      reservation cannot meet, so the value must be above the longest relative
+      deadline of a driver's reservation (1 second, RNGDRV.ELF).

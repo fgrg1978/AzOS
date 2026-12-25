@@ -8,5 +8,12 @@ publish = false
 
 [dependencies]
 
+[features]
+# Host canaries (tests/host/drivers-tests `virtio_transport_tests`): FEATURES_OK is not read back; a device an IOMMU cannot
+# confine is taken; a configuration the device changed during the read is taken.
+features-ok-unread-canary = []
+platform-access-optional-canary = []
+config-torn-canary = []
+
 [lints]
 workspace = true

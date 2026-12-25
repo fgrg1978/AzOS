@@ -90,6 +90,7 @@ dependencies = [
  "azos_limits",
  "azos_lx_loader",
  "azos_personality",
+ "azos_relobj",
 ]
 
 [[package]]

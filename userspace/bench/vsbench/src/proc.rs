@@ -192,6 +192,7 @@ pub(crate) fn pipe_chain_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
             }
             Some(false) => {}
             None => {
+                for (r, w) in rq.into_iter().chain(rp) { abi.pipe_close(r, w); }
                 fail_line(abi, b"pipe-chain-3 fork", -1);
                 return;
             }
@@ -211,6 +212,8 @@ pub(crate) fn pipe_chain_lane(abi: &(impl Abi + Proc + Shell), floor_ns: u64) {
     let mut i = 0u64;
     let t = batch(N_PIPE_PP, || { trip(i); i += 1; });
     trip(IPC_SENTINEL);
+    // A process holds a few pipes at most, and the lanes after this one open their own.
+    for (r, w) in rq.into_iter().chain(rp) { abi.pipe_close(r, w); }
     if bad != 0 {
         fail_line(abi, b"pipe-chain-3 wrong or missing answers", -(bad as i64));
         return;

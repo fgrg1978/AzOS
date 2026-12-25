@@ -17,7 +17,6 @@ const PATH: &[u8] = b"/fat/INA219.AZ\0";
 const NAME: &[u8] = b"INA219.AZ";
 /// The module file buffer: the topology row's budget for it.
 const FILE_MAX: usize = 32 * 1024;
-const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
 /// The handle the module's I2C grant carries: this host serves one device.
 const I2C_HANDLE: u32 = 1;
 
@@ -60,6 +59,14 @@ extern "C" fn azk_i2c_read(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool 
 }
 
 #[no_mangle]
+extern "C" fn azk_i2c_row(dev: u32, out: *mut u32) -> bool {
+    let Some(row) = (dev == I2C_HANDLE).then(|| on_bus(|bus| bus.row()).flatten()).flatten() else { return false };
+    // SAFETY: the module passes `ROW_WORDS` exclusive, writable words.
+    unsafe { core::slice::from_raw_parts_mut(out, sys::dev::i2c::ROW_WORDS) }.copy_from_slice(&row.words());
+    true
+}
+
+#[no_mangle]
 extern "C" fn azk_now_us() -> u64 {
     sys::vdso_now_ns() / 1000
 }
@@ -88,7 +95,7 @@ pub struct Proc;
 
 impl Platform for Proc {
     fn verify(&mut self, file: &[u8], name: &[u8]) -> Option<u64> {
-        sys::module_verify(file, name).ok().filter(|&t| t != 0)
+        sys::module::verify(file, name).ok().filter(|&t| t != 0)
     }
     fn map(&mut self, at: u64, len: u64) -> bool {
         NonNull::new(at as usize as *mut u8)
@@ -106,17 +113,19 @@ impl Platform for Proc {
         }
     }
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
-        sys::module_map_x(token, at, len).is_ok()
+        sys::module::map_x(token, at, len).is_ok()
     }
     fn unmap(&mut self, at: u64, len: u64) {
         if let Some(p) = NonNull::new(at as usize as *mut u8) {
-            let _ = sys::mem::unmap_anon(p, len as usize);
+            // SAFETY: the driver mapping owner has finished using the range.
+            let _ = unsafe { sys::mem::unmap_anon(p, len as usize) };
         }
     }
     fn kit(&mut self, name: &[u8]) -> Option<u64> {
         let f: usize = match name {
             b"azk_i2c_write" => azk_i2c_write as *const () as usize,
             b"azk_i2c_read" => azk_i2c_read as *const () as usize,
+            b"azk_i2c_row" => azk_i2c_row as *const () as usize,
             b"azk_now_us" => azk_now_us as *const () as usize,
             b"azk_log" => azk_log as *const () as usize,
             b"azk_abort" => azk_abort as *const () as usize,
@@ -142,7 +151,7 @@ impl Platform for Proc {
         HARDENING
     }
     fn started(&mut self, text: u64) -> bool {
-        sys::module_started(text) == Ok(true)
+        sys::module::started(text) == Ok(true)
     }
     fn strict_floor(&self) -> bool {
         azos_limits::AZ_MODULE_FLOOR_STRICT
@@ -172,7 +181,7 @@ impl Chip {
         let len = read_file(PATH, file).ok_or(Refusal::Unsigned)?;
         let base = azos_limits::AZ_MODULE_WINDOW_BASE as u64;
         let size = azos_limits::AZ_MODULE_WINDOW_SIZE as u64;
-        let mut chip = Chip { host: Host::new(Proc, ISA, place::RING3, grant::I2C, base, size, PAGE), stats: [0; 4] };
+        let mut chip = Chip { host: Host::new(Proc, ISA, place::RING3, grant::I2C, base, size, sys::page_size() as u64), stats: [0; 4] };
         BUS.store(bus, Ordering::Release);
         let r = chip.host.load(&file[..len], NAME, &class::EXPORTS).map(|_| ());
         BUS.store(core::ptr::null_mut(), Ordering::Release);
@@ -234,13 +243,13 @@ impl Chip {
         if unsafe { read(rec.as_mut_ptr(), rec.len()) } != POWER_DATA_SIZE {
             return Out::err(outcome::NOT_READY);
         }
-        Out::ok(Sample::new(&rec, 0, acq_ns))
+        Out::ok(azos_devif::powermon::sample(&rec, acq_ns))
     }
 
     /// `PowerMon::stats`.
     pub fn power_stats(&self) -> Out<PowerStats> {
         let w = self.stats;
-        Out::ok(PowerStats { samples: w[0] as u32, failures: w[1] as u32, configured: w[2] != 0, charge_ma_us: w[3] })
+        Out::ok(PowerStats { samples: w[0] as u32, failures: w[1] as u32, configured: w[2] != 0, charge_ma_us: w[3] as i64 })
     }
 }
 

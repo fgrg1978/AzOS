@@ -18,8 +18,12 @@ fn main() {
     println!("cargo:rustc-link-arg-bins=--image-base={:#x}", azos_abi::foreign::RUNTIME_BASE);
     println!("cargo:rustc-link-arg-bins=-e_start");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
-        for arg in ["-zmax-page-size=4096", "--no-eh-frame-hdr", "-znorelro"] {
+        let page = if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") { "-zmax-page-size=65536" } else { "-zmax-page-size=4096" };
+        for arg in [page, "--no-eh-frame-hdr", "-znorelro"] {
             println!("cargo:rustc-link-arg-bins={arg}");
+        }
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            println!("cargo:rustc-link-arg-bins=--fix-cortex-a53-843419");
         }
     }
 }

@@ -431,6 +431,12 @@ mod tests {
             Inspector::new(Region::from_atomics(&p), Some(Region::from_atomics(&p))).is_err(),
             "the public region as the admin one"
         );
+        assert_eq!(Inspector::from_words(&a, None).err(), Some(Error::WrongClass { found: 1 }));
+        assert_eq!(Inspector::from_words(&p, Some(&p[..])).err(), Some(Error::WrongClass { found: 0 }));
+        assert_eq!(Inspector::from_words(&p[..4], None).err(), Some(Error::BadRegion));
+        let mut both = Inspector::from_words(&p, Some(&a[..])).unwrap();
+        assert!(both.has_admin(), "the admin words open as the admin region");
+        assert!(matches!(both.read("tasks/17/name").unwrap(), Some((Source::Admin, _))));
 
         let mut public_only = Inspector::new(Region::from_atomics(&p), None).unwrap();
         assert!(!public_only.has_admin());

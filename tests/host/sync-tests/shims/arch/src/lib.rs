@@ -164,7 +164,7 @@ pub mod cpu {
         super::HART.with(|c| c.get()).unwrap_or_else(super::lease)
     }
 
-    /// Same bit position as the kernel's `arch/riscv/src/cpu.rs`.
+    /// Same bit position as the kernel's `arch/riscv/src/cpu/mod.rs`.
     pub const SSTATUS_SIE: usize = 1 << 1;
 
     /// Stands in for `csrr {}, sstatus`. Only the SIE bit is modelled — it is
@@ -208,6 +208,17 @@ pub mod cpu {
 // ──────────────────────────────────────────────────────────────────────────
 
 pub use azos_arch_api::{InterruptState, Interrupts};
+
+/// What lockdep asks of the platform contract. No user memory on the host, so no window to it.
+pub trait ArchPlatform {
+    fn user_access_open(&self) -> bool;
+}
+
+impl ArchPlatform for HostArch {
+    fn user_access_open(&self) -> bool {
+        false
+    }
+}
 
 /// Host stand-in for the ISA singleton the kernel calls `ARCH`.
 pub struct HostArch;

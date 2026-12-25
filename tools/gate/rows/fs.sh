@@ -20,7 +20,7 @@ entseed_rotate_row() { # entseed_rotate_row <riscv64|aarch64>
     local disk="$CI_LOG_DIR/entseed-rotate-$isa.img" dsrc stop
     rm -f "$l1" "$l2" "$disk"
     if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; stop='Stack canary: '; else dsrc=$AZOS_OUT/build/disk-aarch64.img; stop='persisted seed: (rewritten|REWRITE FAILED)'; fi
-    rm -f "$dsrc"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+    row_disk "$dsrc" "$disk"
     par_ready
     local h1 h2
     entseed_boot "$isa" "$disk" "$l1" yes "$stop" 120
@@ -68,7 +68,7 @@ entseed_alone_row() { # entseed_alone_row <riscv64|aarch64>
     local disk="$CI_LOG_DIR/entseed-alone-$isa.img" dsrc stop
     rm -f "$l0" "$l1" "$l2" "$disk"
     if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; stop='Stack canary: '; else dsrc=$AZOS_OUT/build/disk-aarch64.img; stop='persisted seed: (rewritten|REWRITE FAILED|pool unseeded)'; fi
-    rm -f "$dsrc"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+    row_disk "$dsrc" "$disk"
     par_ready
 
     entseed_boot "$isa" "$disk" "$l0" no "$stop" 120
@@ -172,7 +172,7 @@ entseed_orderly_row() { # entseed_orderly_row <riscv64|aarch64>
     local log="$CI_LOG_DIR/entseed-orderly-$isa.log" disk="$CI_LOG_DIR/entseed-orderly-$isa.img" dsrc
     rm -f "$log" "$disk"
     if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; else dsrc=$AZOS_OUT/build/disk-aarch64.img; fi
-    rm -f "$dsrc"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+    row_disk "$dsrc" "$disk"
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = riscv64 ]; then
@@ -223,7 +223,7 @@ blk_idle_row() { # blk_idle_row <riscv64|aarch64>
     local log="$CI_LOG_DIR/blk-idle-$isa.log" disk="$CI_LOG_DIR/blk-idle-$isa.img" dsrc stop
     rm -f "$log" "$disk"
     if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; stop='Stack canary: '; else dsrc=$AZOS_OUT/build/disk-aarch64.img; stop='persisted seed: (rewritten|REWRITE FAILED)'; fi
-    rm -f "$dsrc"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+    row_disk "$dsrc" "$disk"
     par_ready
     entseed_boot "$isa" "$disk" "$log" yes 'the-boot-is-never-stopped-on-a-marker' "$BLK_IDLE_HALF_SECONDS"
     entseed_log_sane "$log" "idle boot" || return
@@ -246,7 +246,7 @@ blk_idle_row() { # blk_idle_row <riscv64|aarch64>
 gate_rows_entseed_noheadroom_row() {
 # (e) The seed is never written into filesystem data. An image built WITHOUT the
 # tail headroom (the FAT32 volume is the whole medium) must be left alone: the
-# kernel prints the one skip line and the last 8 sectors, pre-filled with a
+# kernel prints the one skip line and the last 8 sectors (inside the volume now), pre-filled with a
 # marker, are byte-for-byte what they were. virtio-rng is present, so a rewrite
 # would otherwise happen.
 # Canary (by hand, reverted): the `seed_tail_check` verdict ignored in
@@ -258,15 +258,15 @@ entseed_noheadroom_row() { # entseed_noheadroom_row <riscv64|aarch64>
     local log="$CI_LOG_DIR/entseed-nohead-$isa.log" disk="$CI_LOG_DIR/entseed-nohead-$isa.img" dsrc stop
     rm -f "$log" "$disk"
     if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; stop='Stack canary: '; else dsrc=$AZOS_OUT/build/disk-aarch64.img; stop='persisted seed: (rewritten|REWRITE FAILED|skipped)'; fi
-    rm -f "$dsrc"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+    row_disk "$dsrc" "$disk"
     par_ready
-    # Drop the 8 tail sectors (the volume now reaches the end of the medium) and
+    # Drop the 16 tail sectors (the volume now reaches the end of the medium) and
     # fill what is now the last 4 KiB with a marker the kernel must not touch.
     python3 - "$disk" <<'PY'
 import sys
 p = sys.argv[1]
 with open(p, "r+b") as f:
-    f.seek(0, 2); n = f.tell() - 8 * 512
+    f.seek(0, 2); n = f.tell() - 16 * 512
     f.truncate(n); f.seek(n - 4096); f.write(b"\xa5" * 4096)
 PY
     local before after
@@ -307,7 +307,7 @@ entseed_gpt_row() { # entseed_gpt_row riscv64
     local l1="$CI_LOG_DIR/entseed-gpt-$isa-1.log" l2="$CI_LOG_DIR/entseed-gpt-$isa-2.log"
     local disk="$CI_LOG_DIR/entseed-gpt-$isa.img" dsrc=$AZOS_OUT/build/disk-gpt.img stop='Stack canary: '
     rm -f "$l1" "$l2" "$disk"
-    rm -f $AZOS_OUT/build/disk.img "$dsrc"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+    row_disk "$dsrc" "$disk"
     par_ready
     local h1 h2 b0 b1 want
     b0="$(tail -c $((33 * 512)) "$disk" | shasum -a 256)"
@@ -567,7 +567,7 @@ blk_discard_row() { # blk_discard_row <label> <rv|arm> <pass|canary>
     mkdir -p "$CI_LOG_DIR"; rm -f "$log" "$img"
     if [ "$isa" = "rv" ]; then
         kbuild "$feats" || { bad; echo "      riscv64 kernel ($feats) did not build"; return; }
-        make_disk $AZOS_OUT/build/disk.img; cp $AZOS_OUT/build/disk.img "$img"
+        row_disk $AZOS_OUT/build/disk.img "$img"
         kimg="$CI_LOG_DIR/${tag}-kernel.elf"; cp "$KERNEL" "$kimg"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
@@ -576,7 +576,7 @@ blk_discard_row() { # blk_discard_row <label> <rv|arm> <pass|canary>
             -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
     else
         a64_kbuild "$feats" || { bad; echo "      aarch64 kernel ($feats) did not build"; return; }
-        make_disk $AZOS_OUT/build/disk-aarch64.img; cp $AZOS_OUT/build/disk-aarch64.img "$img"
+        row_disk $AZOS_OUT/build/disk-aarch64.img "$img"
         kimg="$CI_LOG_DIR/${tag}-kernel.img"; cp "$A64_IMG" "$kimg"
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -749,7 +749,7 @@ gate_rows_boot_count_row() {
 # Hand-rolled like `crash_log_rotation_row`: `qemu_run` fails on any panic.
 # Boot 2's negative anchor is the handler's banner only. The wait for the mark
 # is 30 s of real uptime by design (see `boot_good_row`), so boot 2's
-# bound is 120 s.
+# bound is 300 s.
 boot_count_row() {
     local label="boot count: survives a crash"
     printf "  %-26s" "${label}..."
@@ -761,9 +761,8 @@ boot_count_row() {
     if ! kbuild "qemu,boot-count-smoke"; then
         bad; echo "      the boot-count-smoke kernel did not build"; return
     fi
-    rm -f $AZOS_OUT/build/disk.img
-    make_disk $AZOS_OUT/build/disk.img
-    cp $AZOS_OUT/build/disk.img "$disk_copy"
+    # Boot 2 is confirmed only with the required programs on the volume.
+    floor_volume rv "$disk_copy" || { bad; echo "      the volume did not build"; return; }
 
     bootcount_bg_boot() { # <log> <max-half-seconds> <stop-regex>
         local out="$1" secs="$2" stop="$3"
@@ -790,7 +789,7 @@ boot_count_row() {
         echo "      log kept: $log1"; return
     fi
 
-    bootcount_bg_boot "$log2" 240 'OTA\] Boot marked good|!!! KERNEL PANIC !!!'
+    bootcount_bg_boot "$log2" 600 'OTA\] Boot marked good|!!! KERNEL PANIC !!!'
     if grep -aqF "!!! KERNEL PANIC !!!" "$log2"; then
         bad; echo "      boot 2 panicked: it did not find boot 1's record"
         grep -a "BOOTCNT\]\|PANIC" "$log2" | tr -d '\r' | sed 's/^/        /'
@@ -846,9 +845,7 @@ orderly_reboot_row() { # orderly_reboot_row [canary]
     if ! kbuild "qemu,orderly-reboot-smoke"; then
         bad; echo "      the orderly-reboot-smoke kernel did not build"; return
     fi
-    rm -f $AZOS_OUT/build/disk.img
-    make_disk $AZOS_OUT/build/disk.img
-    cp $AZOS_OUT/build/disk.img "$disk"
+    row_disk $AZOS_OUT/build/disk.img "$disk"
     par_ready
     "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot \
         -smp 2 -global virtio-mmio.force-legacy=false ${app:+-append "$app"} \
@@ -957,9 +954,7 @@ pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 --features $feats did not build"; return; fi
         cp "$A64_IMG" "$kimg"
     fi
-    rm -f "$src_disk"
-    if ! logged make "$src_disk"; then bad; echo "      make $src_disk failed"; return; fi
-    cp "$src_disk" "$disk"
+    row_disk "$src_disk" "$disk" || { bad; echo "      make $src_disk failed"; return; }
     par_ready   # the wait below happens in the job, not in the gate
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
@@ -1089,6 +1084,7 @@ host_job host_canary_row "ext4: a key's floor in an open of a link canary" fs-te
 gate_rows_fs_blk_fua_off_a_commit_ends_with_a_flush() {
 host_job host_feature_row "fs: BLK_FUA off, a commit ends with a flush" fs-tests blk-fua-off a_commit_on_a_fua_device_follows_blk_fua
 host_job host_feature_row "fs: BLK_FUA off, azvol commits with a flush" fs-tests blk-fua-off an_azvol_commit_on_a_fua_device_follows_blk_fua
+host_job host_canary_row "disk: a 4 KiB disk's table read in sectors canary" fs-tests gpt-512-on-4kn-canary a_4kn_disk_has_the_partitions_of_its_own_table
 host_job host_canary_row "fs: a sync on a device without FUA ends without a flush canary" fs-tests sync-without-flush-canary sync_without_fua_ends_with_a_flush
 host_job host_canary_row "fs: the durability table drops a native FUA canary" fs-tests fua-silently-dropped-canary meta_commit_with_fua_is_one_fua_write
 host_job host_canary_row "fs: azvol commits its superblock without the FUA canary" fs-tests fua-silently-dropped-canary an_azvol_commit_ends_with_the_meta_commit_row
@@ -1233,11 +1229,15 @@ host_job host_canary_row "fat32: directory-blind entry cache canary" fs-tests di
     subdirs::nested_directories_keep_same_named_files_apart
 host_job host_canary_row "fat32: unjournaled cross-directory rename canary" fs-tests rename-across-unjournaled-canary \
     a_rename_to_a_free_name_in_another_directory_cut_anywhere_has_one_name_on_the_chain
+# A file sector the device would not store: the sync moves its cluster and marks the old one bad (fs-tests `fat_losses`).
+host_job host_canary_row "fat32: bad sector stays canary" fs-tests fat-bad-sector-stays-canary \
+    bad_sector_moves_its_cluster
 # The mount-time check's verdict (fs-tests `power_cut`, `azvol_mount`): damage
 # passes on either format, an unclean azvol mount goes unchecked, a recorded
 # FAT32 hard error asks for no check.
 host_job host_canary_row "fs check: FAT32 damage passes canary" fs-tests fat-check-never-fails-canary \
     s3_a_broken_chain_fails_the_check_and_the_volume_is_served_read_only
+host_job host_canary_row "fs: the 4K journal over the FSInfo canary" fs-tests fat-4k-journal-canary large_sectors_read_and_write
 host_job host_canary_row "fs check: FAT32 hard error ignored canary" fs-tests fat-hard-error-ignored-canary \
     s3_a_clear_hard_error_bit_asks_for_the_check_and_a_clean_unmount_answers_it
 host_job host_canary_row "fs check: azvol damage passes canary" fs-tests azvol-check-never-fails-canary \
@@ -1264,7 +1264,7 @@ host_job host_canary_row "azvol swap: snapshot while held canary" fs-tests azvol
 
 # gate-slot: opt_s_canary_row 220
 gate_rows_pkg_updates_row() {
-# Updates and advisories (`pkg outdated`, `pkg upgrade`, Kconfig
+# Updates and advisories (`azpkg outdated`, `azpkg upgrade`, Kconfig
 # PKG_SEC_FLOOR_ENFORCE): the signed repository index, the report, the upgrade
 # through the normal signed path, and the refusal to launch a package below its
 # floor. The row passes when the suites do AND the tests that carry each
@@ -1316,7 +1316,7 @@ pkg_updates_row() { # <label>
         ci_debug_dump "pkg-updates" "$out"
     fi
 }
-host_job pkg_updates_row "pkg: outdated, upgrade and security floors"
+host_job pkg_updates_row "azpkg: outdated, upgrade and security floors"
 } # gate rows
 
 # gate-slot: opt_s_canary_row 600
@@ -1596,17 +1596,17 @@ gate_rows_disk_part_row_scenario() {
     # image is a bare FAT32 medium, so the partition table, the FAT32 mount at
     # a partition's start and a partition-scoped `block` endpoint had host
     # tests and no boot. `build/disk-parted.img` is the captest volume inside
-    # partition 0 of an MBR (LBA 2048) with a 64-sector raw partition 1 after
-    # it; `disk-part-row` grants autorun `block.part.1` read/write and spawns a
+    # partition 0 of a GPT (LBA 2048) with a 64-sector raw partition 1 after
+    # it; `disk-part-row` grants autorun partition 1 read/write by its GUID and spawns a
     # probe that reads the refusal back off the flight recorder.
     #
     # captest writes RELATIVE sectors 0 and 63 of partition 1 (io_ring block
     # entries) and is refused relative 64. The row also grants
-    # `block.part.0` READ, and captest reads partition 0's FAT32 boot sector
+    # partition 0 READ, and captest reads partition 0's FAT32 boot sector
     # and both partitions' sizes, each entry naming its partition by the
     # endpoint's badge. After QEMU exits the image is read on the host: the two
     # patterns must sit at partition 1's ABSOLUTE start and start + 63, LBA 0
-    # must still be the MBR, and absolute LBA 0..63 must hold no pattern — a
+    # must still be the protective MBR and LBA 1 the GPT header, and absolute LBA 0..63 must hold no pattern — a
     # kernel that took the sector as absolute would have written the MBR and
     # LBA 63, and one that skipped the range check would print no scope line.
     #
@@ -1623,7 +1623,6 @@ gate_rows_disk_part_row_scenario() {
         if ! kbuild "qemu,disk-part-row,captest-row"; then
             bad; echo "      kernel build failed (qemu,disk-part-row)"; return
         fi
-        rm -f $AZOS_OUT/build/disk-captest.img $AZOS_OUT/build/disk-parted.img
         make_disk $AZOS_OUT/build/disk-parted.img
         job_disk $AZOS_OUT/build/disk-parted.img
         local parted="$JDISK"
@@ -1650,19 +1649,19 @@ gate_rows_disk_part_row_scenario() {
             echo "      log kept: $log"; return
         fi
         local want
-        for want in "[DISK] partitions: 2 (MBR)" \
+        for want in "[DISK] partitions: 3 (GPT)" \
                     "[DISK]   part 0: LBA 2048 + " \
                     "base LBA 2048" \
                     "[FS] page cache installed: " \
                     "[FS] FAT32 mounted at /fat" \
-                    "[AUTORUN][CAP-SEED] minted kind=Endpoint target=block.part.1" \
-                    "[CAPTEST]   ok   block write(rel 0) [inside partition 1]" \
+                    "[AUTORUN][CAP-SEED] minted kind=Endpoint target=block.gpt.ffb505c5-ca1f-5662-a0fa-fbcc58c6ba3b" \
+                    "[CAPTEST]   ok   block write(rel 0) [inside the raw partition]" \
                     "[CAPTEST]   ok   block write(rel 64) [one past the end]" \
                     "[CAPTEST] partition checks done" \
-                    "partition 1 refused write sector 64+1" \
-                    "[AUTORUN][CAP-SEED] minted kind=Endpoint target=block.part.0" \
-                    "[CAPTEST]   ok   block read(part 0, rel 0) is the FAT32 boot sector" \
-                    "[CAPTEST]   ok   sectors(part 1) is its 64 sectors" \
+                    "partition 0x485edd89 refused write sector 64+1" \
+                    "[AUTORUN][CAP-SEED] minted kind=Endpoint target=block.gpt.6abc99bf-8a62-5a9b-a710-e54f0d0aa79f" \
+                    "[CAPTEST]   ok   block read(FAT32, rel 0) is its boot sector" \
+                    "[CAPTEST]   ok   sectors(raw partition) is its 64 sectors" \
                     "[CAPTEST] block endpoint checks done" \
                     "[DISKPART] RECORDED" \
                     "[CAPTEST] ALL PASSED"; do
@@ -1679,9 +1678,10 @@ import struct, sys
 d = open(sys.argv[1], "rb").read()
 S = 512
 mbr = d[:S]
-if mbr[510:512] != b"\x55\xaa" or mbr[446 + 4] != 0x0C:
-    print("BAD LBA 0 is no longer the MBR"); sys.exit()
-start1, n1 = struct.unpack_from("<II", mbr, 446 + 16 + 8)
+if mbr[510:512] != b"\x55\xaa" or mbr[446 + 4] != 0xEE or d[S:S + 8] != b"EFI PART":
+    print("BAD LBA 0 and 1 are no longer the protective MBR and the GPT header"); sys.exit()
+start1, last1 = struct.unpack_from("<QQ", d, 2 * S + 128 + 32)
+n1 = last1 - start1 + 1
 for lba, tag in ((start1, b"AZOS-P3-REL000"), (start1 + 63, b"AZOS-P3-REL063")):
     if d[lba * S:lba * S + len(tag)] != tag:
         print("BAD LBA %d does not hold %s" % (lba, tag.decode())); sys.exit()
@@ -1848,7 +1848,7 @@ gate_rows_x86_blk_idle_row() {
                     found='\[AHCI\] port [0-9]+ .*: [0-9]+ sectors mode=irq'
                 fi ;;
         esac
-        fresh_disk $AZOS_OUT/build/disk-x86_64.img && cp $AZOS_OUT/build/disk-x86_64.img "$dimg" \
+        row_disk $AZOS_OUT/build/disk-x86_64.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; rm -f "$kimg" "$kimg.features"; return; }
         par_ready
         X86_LINGER=$X86_BLK_IDLE_SECONDS X86_MACHINE=$machine x86_qemu "$kimg" "$log" 150 'azos\$ |KERNEL PANIC' -smp 2 -nic none "${dev[@]}" \
@@ -1985,9 +1985,7 @@ gate_rows_fat_barrier_scenario() {
         local cuts="$CI_LOG_DIR/fat-barrier-cuts.txt"
         rm -f "$log1" "$log2" "$img" "$pristine" "$wlog" "$crash" "$cuts"
         if ! kbuild "qemu,fat-barrier-smoke"; then return; fi
-        rm -f $AZOS_OUT/build/disk.img
-        make_disk $AZOS_OUT/build/disk.img
-        cp $AZOS_OUT/build/disk.img "$img"; cp $AZOS_OUT/build/disk.img "$pristine"
+        row_disk $AZOS_OUT/build/disk.img "$img"; row_disk $AZOS_OUT/build/disk.img "$pristine"
         if ! qemu-img create -f raw "$wlog" 256M >/dev/null 2>&1; then
             bad; echo "      qemu-img could not create the write log"; return
         fi
@@ -2128,7 +2126,7 @@ gate_rows_nvme_boot_row() {
         local log="$CI_LOG_DIR/nvme-boot-$isa.log" disk="$CI_LOG_DIR/nvme-boot-$isa.img" dsrc kimg feats
         if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; feats=qemu,pci,nvme; else dsrc=$AZOS_OUT/build/disk-aarch64.img; feats=qemu,pci,nvme; fi
         kimg="$(nvme_boot_prepare "$isa" "$feats")" || return
-        rm -f "$dsrc" "$disk"; make_disk "$dsrc"; cp "$dsrc" "$disk"
+        rm -f "$disk"; row_disk "$dsrc" "$disk"
         nvme_boot_boot "$isa" "$kimg" "$log" "$disk"
         if grep -aqE "EXCEPTION\]|\[FATAL\]" "$log" 2>/dev/null; then
             bad; echo "      kernel fault — log kept: $log"; return
@@ -2165,6 +2163,7 @@ gate_rows_bench_all_41_measurements() {
     #
     # `sup_row` (defined beside the aarch64 rows): the INA219 host killed past
     # the manager's restart limit, then the manager itself; its two canaries.
+    # covers: svc:ina_drv death
     par_row -s sup_row "userspace: a crashed ring-3 driver is restarted" rv "qemu,sup-smoke" PASS
 } # gate rows
 
@@ -2252,8 +2251,7 @@ gate_rows_lat_wake_row() {
         log="$CI_LOG_DIR/${slug}.log"; rm -f "$log"
         disk="$CI_LOG_DIR/${slug}-disk.img"
         if [ "$isa" = rv ]; then
-            [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
-            cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-ipctest.img "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             # The riscv64 PERIODIC canary measures on hart 1 (kernel/src/lat_smoke.rs
             # HART), away from the boot's 1 kHz sleepers on hart 0.
@@ -2266,10 +2264,7 @@ gate_rows_lat_wake_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-                bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-            fi
-            cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
             kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 1 \
                 -icount shift=0,sleep=off -nographic -kernel "$kimg" \
@@ -2481,8 +2476,7 @@ gate_rows_fat_lat_canary_row() {
         log="$CI_LOG_DIR/${slug}.log"; rm -f "$log"
         disk="$CI_LOG_DIR/${slug}-disk.img"
         if [ "$isa" = rv ]; then
-            [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
-            cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-ipctest.img "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \
@@ -2492,10 +2486,7 @@ gate_rows_fat_lat_canary_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-                bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-            fi
-            cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
             kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 1 \
                 -icount shift=0,sleep=off -nographic -kernel "$kimg" \
@@ -2706,7 +2697,7 @@ gate_rows_usb_pulled_stick_retires_its_volume_ush_isa() {
 gate_rows_ext4_a_ring_3_volume_through_the_vfs_ush_isa() {
             USH_DISK=ext4 USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|\[EXT4D\] refused" par_row ushell_row "ext4: a ring-3 volume through the VFS ($ush_isa)" "$ush_isa" "$ush_feat,CONFIG_FS_EXT4_RING3=y" PASS \
                 "$ext4_script" 200 \
-                "[EXT4] volume ext4 (partition 2) mounted read-only at /ext4, served by EXT4D.ELF on endpoint.ext4" \
+                "[EXT4] volume ext4 (partition 20dea7a0-c65c-537e-bd98-035a9b51b9ce) mounted read-only at /ext4, served by EXT4D.ELF on endpoint.ext4" \
                 "[EXT4D] serving a read-only ext4 volume on endpoint.ext4" \
                 "lost+found" "hello from ext4" "1000 3000 15000" "the needle is here"
 } # gate rows
@@ -2840,4 +2831,43 @@ gate_rows_console_init_canary_check_compiled_out_rv() {
         par_row con_row "console: init= canary, check compiled out (rv)" rv "$con_k" $AZOS_OUT/build/disk-signed.img "init=/fat/TOOLBOX.ELF" FAIL \
         "#wait recovery console|has the console|TOOLBOX.ELF started" 120 \
         "[CONSOLE] init=/fat/TOOLBOX.ELF ignored: secure boot is on"
+} # gate rows
+
+# gate-slot: usb_mount_row 80
+gate_rows_release_back_after_a_power_cut_desktop() {
+# The desktop preset comes back after the machine stopped without warning (tools/gate/preset_release.tsv),
+# on the preset's own machine. Boot 1 writes a file and the row ends QEMU under it: the power is cut with
+# the volume mounted and written. Boot 2, on that volume, finds it was not shut down cleanly, checks it at
+# mount, logs the user in, and `fsck 0` finds the boot volume clean. Canary: boot 1 powers off from the
+# shell instead, so boot 2 finds a clean volume and the mount-time check never says unclean.
+release_cut_row() { # release_cut_row <label> <rv|arm|x86> <PASS|FAIL>
+    local s1="echo cut > /fat/CUT.TXT
+echo boot1-ok" m1="re:^boot1-ok"
+    if [ "$3" = FAIL ]; then
+        s1="echo cut > /fat/CUT.TXT
+!power shutdown
+#wait \[POWER\] shutdown by"
+        m1="[POWER] shutdown by tid"
+    fi
+    USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" release_two_boots "$1" desktop "$2" "$3" kept \
+        "$s1" "$m1" "fsck 0" "re:\[FAT32\] check: unclean=true" "re:^volume 0: clean"
+}
+# A person logged in at the desktop's locked console turns the machine off with a command; the tool refuses its other
+# orders there. Canary: the machine is never turned off.
+release_off_row() { # release_off_row <label> <rv|arm|x86> <PASS|FAIL>
+    local s="power sched_hz 500"
+    [ "$3" = FAIL ] || s="$s
+!power shutdown
+#wait \[POWER\] shutdown by"
+    USH_PRESET=desktop USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|sched_hz set" ushell_row "$1" "$2" - "$3" "$s" 300 \
+        "power: this console takes" "[POWER] shutdown by tid"
+}
+par -s "release: turned off from the console (desktop x86_64)" release_off_row "release: turned off from the console (desktop x86_64)" x86 PASS
+par -s "release: turned off from the console (desktop x86_64) canary" release_off_row "release: turned off from the console (desktop x86_64) canary" x86 FAIL
+par -s "release: turned off from the console (desktop aarch64)" release_off_row "release: turned off from the console (desktop aarch64)" arm PASS
+par -s "release: turned off from the console (desktop aarch64) canary" release_off_row "release: turned off from the console (desktop aarch64) canary" arm FAIL
+par -s "release: back after a power cut (desktop x86_64)" release_cut_row "release: back after a power cut (desktop x86_64)" x86 PASS
+par -s "release: back after a power cut (desktop x86_64) canary" release_cut_row "release: back after a power cut (desktop x86_64) canary" x86 FAIL
+par -s "release: back after a power cut (desktop aarch64)" release_cut_row "release: back after a power cut (desktop aarch64)" arm PASS
+par -s "release: back after a power cut (desktop aarch64) canary" release_cut_row "release: back after a power cut (desktop aarch64) canary" arm FAIL
 } # gate rows

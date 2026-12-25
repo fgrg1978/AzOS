@@ -4,7 +4,7 @@
 //! The kernel consumes the installer's `SNAPDEL.REQ` at boot. Package trials read the boot counters maintained by OTA.
 
 /// The staging volume's mount point (a `[volume.NAME]` row of the topology).
-pub const STAGE_MOUNT: &[u8] = b"/pkg";
+pub const STAGE_MOUNT: &[u8] = azos_topology::builder::PKG_MOUNT;
 /// Applied programs, `APPS/NAME.ELF`, written by the kernel into the volume root.
 pub const APPS_DIR: &[u8] = b"APPS";
 /// Appended `ProvenanceRecord` wire records.
@@ -303,6 +303,10 @@ pub enum BootWhy {
     /// stands twice in the package with other calls ([`binding_conflict`]), or
     /// its file name in `APPS/` is another package's.
     Binding,
+    /// No package was judged: the volume the topology declares did not open or its state does not read, and the last confirmed boot had packages on it.
+    NoVolume,
+    /// The volume opened with fewer packages than the last confirmed boot had, and its journal does not say they were removed.
+    Fewer,
 }
 
 /// Would binding `images` to `owner` give a program's SHA-256 a second owner,

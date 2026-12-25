@@ -1,10 +1,59 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-# crates/drivers/net/Kconfig.nic — NIC link-wait and descriptor tuning
+# crates/drivers/net/Kconfig.nic — NIC descriptor and interrupt tuning
 
 #
 # Each option maps to the corresponding driver being
 # compiled in.  Board dependencies are encoded via `depends on BOARD_*`.
+
+config NET_MAC_DEVICE
+    bool "A NIC without a station address gets the same one at every boot"
+    default y
+    help
+      kernel/src/boot/network.rs, crates/core/crypto/src/nic_mac.rs. Some
+      controllers come with no Ethernet address: a blank NVM, a board whose
+      firmware leaves none, a USB chip without an EEPROM.
+      y: the address is derived from the board seed and from where the
+      controller sits, so it is this board's own, the same at every boot (its
+      DHCP lease and firewall rows stay good) and says nothing about the board
+      to whoever sees it. Without a provisioned seed it is a random one.
+      n: a random address at every boot, for a machine that would rather not
+      be recognised by its network than keep its lease.
+      Either way the address is marked locally administered, and with neither
+      a seed nor entropy the controller is not used.
+
+config NET_MAX_NICS
+    int "Network controllers driven at once (1-8)"
+    range 1 8
+    default 2 if HWCLASS_EMBEDDED
+    default 8 if HWCLASS_SERVER
+    default 4
+    help
+      crates/drivers/net/src/net_queue.rs: the table every NIC is numbered
+      in, whatever drives it (board Ethernet, e1000e, igc, virtio-net, USB),
+      and the controllers one PCI driver brings up. A controller past this
+      number is left unused, and the console says so. The stack takes at
+      most NET_MAX_INTERFACES of them.
+
+      Each place takes its state in .bss, once per PCI NIC driver compiled
+      in. The rings and buffers of an Intel NIC come from the page allocator
+      when the controller is found.
+
+config NET_HW_TIMESTAMP
+    bool "NICs stamp PTP frames themselves"
+    depends on DRV_IGC
+    default y
+    help
+      crates/drivers/net/src/stamp.rs: the 82576 (QEMU's `-device igb`)
+      latches its clock when a PTP version 2 event message arrives and when
+      a frame that asks leaves. On a ring-3 NIC queue those frames then
+      carry the NIC's stamp (STAMP_HW), converted to the monotonic clock, in
+      place of the one the kernel takes when it reads the ring, which is late
+      by the interrupt and the poller's wake. A program that asks for a
+      departure stamp waits up to 100 us in the kick for it. The I225/I226
+      write their stamps into the packet buffer, which the driver does not
+      read: they keep the kernel's, as every other NIC. n: the kernel's
+      stamp everywhere.
 
 config E1000E_EXT_DESC
     bool "e1000e extended descriptors (RFCTL.EXTEN receive, DEXT transmit)"
@@ -17,27 +66,45 @@ config E1000E_EXT_DESC
       formats on both. The frames on the wire are the same; this picks which
       of the two layouts the controller is told to speak.
 
-config E1000E_LINK_WAIT_MS
-    int "e1000e: milliseconds to wait for link at bring-up (0 = do not wait)"
-    range 0 10000
-    default 2000
+config E1000E_ITR_US
+    int "e1000e: least microseconds between two interrupts (0 = no throttle)"
+    range 0 8000
+    default 0 if RT_HARD || RT_MIXED
+    default 50
     help
-      crates/drivers/net/src/e1000e.rs: after the controller is reset and
-      the link is set up, bring-up waits this long for STATUS.LU. A cable
-      that is not plugged in costs the whole wait once at boot; the NIC is
-      then up with its link down and frames are refused until the link
-      comes (a link-status interrupt, or the next poll). The reset after a
-      wedged transmit ring does not wait.
+      crates/drivers/net/src/e1000e.rs: the controller's ITR
+      register (units of 256 ns), written at bring-up. The first interrupt after a quiet spell is not delayed; the
+      next one comes no sooner than this. A larger value costs fewer
+      wake-ups under load and adds up to that much delay to a frame that
+      follows another. Receive interrupts are also masked while the poller
+      drains the ring, whatever this says.
 
-config IGC_LINK_WAIT_MS
-    int "igc: milliseconds to wait for link at bring-up (0 = do not wait)"
-    range 0 10000
-    default 4000
+config IGC_RX_QUEUES
+    int "igc: receive queues of a controller, a CPU each (1-4)"
+    range 1 4
+    default 1
     help
-      crates/drivers/net/src/igc.rs: after the controller is reset and the
-      link is set up, bring-up waits this long for STATUS.LU. The I225
-      negotiates 2.5 Gb/s in two to four seconds; a cable that is not
-      plugged in costs the whole wait once at boot, and the NIC is then up
-      with its link down: frames are refused until the link comes (a
-      link-status interrupt, or the next poll). The reset after a wedged
-      transmit ring does not wait.
+      crates/drivers/net/src/pci_nic.rs, igc.rs: the controller hashes the
+      addresses and TCP ports of a frame and keeps each flow in one of these
+      queues. Queue N has its own ring and its own poller on CPU N, so the
+      flows of a loaded link are received by several CPUs. Its interrupt
+      (MSI-X) goes to that CPU on riscv64 and x86_64, and on aarch64 to the
+      boot CPU, which wakes the poller. Fewer are used on a machine with
+      fewer CPUs or vectors; a real-time CPU gets no queue. Sending is on one
+      queue whatever this says. 1: one queue and one interrupt, for every CPU.
+
+      Each queue takes IGC_RX_DESCS descriptors and buffers from the page
+      allocator, for each controller found.
+
+config IGC_EITR_US
+    int "igc: least microseconds between two interrupts (0 = no throttle)"
+    range 0 8000
+    default 0 if RT_HARD || RT_MIXED
+    default 50
+    help
+      crates/drivers/net/src/igc.rs: the controller's EITR
+      register of vector 0, written at bring-up. The first interrupt after a quiet spell is not delayed; the
+      next one comes no sooner than this. A larger value costs fewer
+      wake-ups under load and adds up to that much delay to a frame that
+      follows another. Receive interrupts are also masked while the poller
+      drains the ring, whatever this says.

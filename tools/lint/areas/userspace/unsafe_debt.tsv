@@ -11,7 +11,7 @@ crates/core/libsys/src/device.rs	6
 crates/core/libsys/src/domain.rs	5
 crates/core/libsys/src/fs.rs	2
 crates/core/libsys/src/ipc.rs	7
-crates/core/libsys/src/lib.rs	50
+crates/core/libsys/src/lib.rs	36
 crates/core/libsys/src/lock.rs	4
 crates/core/libsys/src/mem.rs	8
 crates/core/libsys/src/pipe.rs	2
@@ -38,4 +38,3 @@ sdk/std/sys/pal/azos/mod.rs	2
 sdk/std/sys/pal/azos/os.rs	1
 sdk/std/sys/thread/azos.rs	3
 sdk/std/sys/thread_local/key/azos.rs	3
-userspace/services/namesd/src/main.rs	1

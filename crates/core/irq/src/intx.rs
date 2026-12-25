@@ -228,11 +228,14 @@ impl<const L: usize, const S: usize> Mediator<L, S> {
         }
     }
 
+    /// The place `function` holds now.
+    pub fn place_of(&self, function: u32) -> Option<u32> {
+        self.find(function).and_then(|(li, si)| self.lines[li].as_ref()?.sharers[si]).map(|s| s.place)
+    }
+
     /// `place` is the place `function` holds now.
     pub fn holds(&self, function: u32, place: u32) -> bool {
-        self.find(function)
-            .and_then(|(li, si)| self.lines[li].as_ref()?.sharers[si])
-            .is_some_and(|s| s.place == place)
+        self.place_of(function) == Some(place)
     }
 
     /// A new budget window: every sharer gets `policy.budget` back, and one silenced for want of budget may raise the line again. A line

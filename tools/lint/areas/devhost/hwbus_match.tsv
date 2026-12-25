@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# hwbus_match: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
+# api_level 4
+crate::const API_LEVEL	const API_LEVEL: u16 = 4
+crate::mod pattern	
+crate::use pattern::*	
+pattern::const ANY	const ANY: u32 = u32::MAX
+pattern::const RESERVED_KINDS	const RESERVED_KINDS: [&str; 2] = ["usb", "usbclass"]
+pattern::enum Pattern	enum Pattern<'a>
+pattern::enum Pattern/Acpi(&'a str)	
+pattern::enum Pattern/Dt(&'a str)	
+pattern::enum Pattern/Pci { vendor: u32, device: u32, class: u32, class_mask: u32 }	
+pattern::enum Pattern/Virtio(u32)	
+pattern::fn Pattern::covers	fn covers(&self, other: &Pattern<'_>) -> bool
+pattern::fn Pattern::overlaps	const fn overlaps(&self, other: &Pattern<'_>) -> bool
+pattern::fn Pattern::parse	fn parse(s: &'a str) -> Option<Pattern<'a>>
+pattern::fn Pattern::pci	const fn pci(vendor: u32, device: u32) -> Self
+pattern::fn Pattern::pci_class	const fn pci_class(class: u32, mask: u32) -> Self
+pattern::fn first_overlap	fn first_overlap<A, B, PA, PB>(a: &[A], b: &[B], pa: PA, pb: PB) -> Option<(usize, usize)> where PA:...#30fc0fe84d
+pattern::format Pattern::parse	{ let (kind, rest) = s.split_once(': ')?; match kind { "pci" => { let (v, d) = rest.split_once(': ')...#163d316ce0
+pattern::format dec	{ if s.is_empty() || s.len()> 9 { return None; } let mut v = 0u32; for b in s.bytes() { if !b.is_asc...#4abae2fdc2
+pattern::format hex	{ if s.is_empty() || s.len()> 8 { return None; } let mut v = 0u32; for b in s.bytes() { let d = (b a...#b767d7b01b
+pattern::format hex_or_any	{ if s == "*" { Some(ANY) } else { hex(s, max) } }

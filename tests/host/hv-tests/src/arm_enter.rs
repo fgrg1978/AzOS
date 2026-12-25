@@ -56,16 +56,20 @@ fn the_stub_answers_four_calls_of_its_service_and_nothing_between() {
 
 #[test]
 fn features_come_from_their_own_fields() {
-    assert_eq!(world::features_from_ids(0, 0, 0), 0);
+    assert_eq!(world::features_from_ids(0, 0, 0, 0), 0);
     // APA (bit 4), API (bit 8), GPA (bit 24), GPI (bit 28): any of the four.
     for isar1 in [1u64 << 4, 1 << 8, 1 << 24, 1 << 28] {
-        assert_eq!(world::features_from_ids(isar1, 0, 0), feat::PAUTH, "{isar1:#x}");
+        assert_eq!(world::features_from_ids(isar1, 0, 0, 0), feat::PAUTH, "{isar1:#x}");
     }
     // Neighbouring fields do not count (DPB at bit 0, LRCPC at 20, FRINTTS at 32).
-    assert_eq!(world::features_from_ids(1 | 1 << 20 | 1 << 32, 0, 0), 0);
-    assert_eq!(world::features_from_ids(0, 1 << 32, 0), feat::SVE);
-    assert_eq!(world::features_from_ids(0, 0, 1 << 24), feat::SME);
-    assert_eq!(world::features_from_ids(1 << 4, 1 << 32, 1 << 24), feat::PAUTH | feat::SVE | feat::SME);
+    assert_eq!(world::features_from_ids(1 | 1 << 20 | 1 << 32, 0, 0, 0), 0);
+    for isar2 in [1 << 8, 1 << 12] {
+        assert_eq!(world::features_from_ids(0, isar2, 0, 0), feat::PAUTH, "QARMA3 alone: {isar2:#x}");
+    }
+    assert_eq!(world::features_from_ids(0, !0xFF00, 0, 0), 0, "ISAR2 neighbours");
+    assert_eq!(world::features_from_ids(0, 0, 1 << 32, 0), feat::SVE);
+    assert_eq!(world::features_from_ids(0, 0, 0, 1 << 24), feat::SME);
+    assert_eq!(world::features_from_ids(1 << 4, 0, 1 << 32, 1 << 24), feat::PAUTH | feat::SVE | feat::SME);
 }
 
 #[test]

@@ -3,7 +3,7 @@
 //! `In`, `Out`, and `Log`. A failure is a [`Status`], never an `errno`.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::native::{caps, pipe};
 use crate::start::{cap, role, start_of, Lent, Role};
@@ -42,9 +42,6 @@ pub fn write(out: Role, buf: &[u8]) -> Result<usize, Status> {
     }
 }
 
-/// Bytes read of a file lent as input, from where the spawner stood in it. `std` holds its input lock around [`read`].
-static INPUT_READ: AtomicU64 = AtomicU64::new(0);
-
 /// Bytes read. `0` is end of input. The console cannot be read (`BadHandle`, as for a role that was not lent):
 /// only the terminal server's profile lists `LOG_CONSOLE_WAIT`.
 pub fn read(buf: &mut [u8]) -> Result<usize, Status> {
@@ -56,10 +53,11 @@ pub fn read(buf: &mut [u8]) -> Result<usize, Status> {
             if let Some(terminal) = terminal() {
                 return read_terminal(terminal, &mut buf[..len as usize]);
             }
-            let done = INPUT_READ.load(Ordering::Relaxed);
+            let place = azos_rt_core::startup::file_cursor(Role::In).ok_or(Status::BadHandle)?;
+            let done = place.load(Ordering::Relaxed);
             let at = start_of(Role::In).saturating_add(done);
             let n = answer(invoke(h, inv::NODE_READ, [buf.as_mut_ptr() as u64, len, at, 0]).0)?;
-            INPUT_READ.store(done + n as u64, Ordering::Relaxed);
+            place.store(done + n as u64, Ordering::Relaxed);
             Ok(n)
         }
     }

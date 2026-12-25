@@ -18,6 +18,11 @@ pub const TRAP_ECALL_FROM_M: usize = 11;
 pub const TRAP_INSTR_PAGE_FAULT: usize = 12;
 pub const TRAP_LOAD_PAGE_FAULT: usize = 13;
 pub const TRAP_STORE_PAGE_FAULT: usize = 15;
+pub const TRAP_SOFTWARE_CHECK: usize = 18;
+pub const TRAP_HARDWARE_ERROR: usize = 19;
+/// `stval` of a software-check exception: what failed.
+pub const SWCHECK_LANDING_PAD: u64 = 2;
+pub const SWCHECK_SHADOW_STACK: u64 = 3;
 
 pub const INTERRUPT_BIT: usize = 1 << 63;
 
@@ -127,14 +132,41 @@ impl azos_arch_api::Frame for TrapFrame {
         self.scause as usize == TRAP_INSTR_PAGE_FAULT
     }
 
-    fn user_kill_status(&self) -> Option<i32> {
-        use azos_abi::exit_note::code as es;
-        Some(match self.scause as usize {
-            0 | 4 | 6 => es::FAULT_ALIGNMENT,
-            1 | 5 | 7 => es::FAULT_ACCESS,
-            3 => es::FAULT_DEBUG,
-            _ => es::FAULT_INSTRUCTION,
+    /// Cause 19: the hart was about to use corrupted data. `stval` is the address when the hart gives one.
+    fn hw_error(&self) -> Option<azos_arch_api::ras::HwError> {
+        use azos_arch_api::ras::{BadAddr, Context, HwError, Severity};
+        (self.scause == 19).then(|| HwError {
+            severity: Severity::Recoverable,
+            context: if self.came_from_user() { Context::User } else { Context::Kernel },
+            addr: match self.stval as u64 {
+                0 => BadAddr::Unknown,
+                va if self.came_from_user() => BadAddr::User(va),
+                va => BadAddr::Kernel(va),
+            },
+            syndrome: self.scause as u64,
         })
+    }
+
+    fn user_kill_status(&self) -> Option<azos_arch_api::FaultKind> {
+        Some(fault_kind_of(self.scause as usize, self.stval))
+    }
+}
+
+/// The kind of an exception from U-mode that no page-table update resolves.
+/// `stval` only tells the software checks apart and goes no further.
+pub const fn fault_kind_of(scause: usize, stval: u64) -> azos_arch_api::FaultKind {
+    use azos_arch_api::FaultKind;
+    match scause {
+        TRAP_INSTR_MISALIGNED | TRAP_LOAD_MISALIGNED | TRAP_STORE_MISALIGNED => FaultKind::Alignment,
+        TRAP_INSTR_ACCESS_FAULT | TRAP_LOAD_ACCESS_FAULT | TRAP_STORE_ACCESS_FAULT => FaultKind::Access,
+        TRAP_BREAKPOINT => FaultKind::Debug,
+        TRAP_SOFTWARE_CHECK => match stval {
+            SWCHECK_LANDING_PAD => FaultKind::LandingPad,
+            SWCHECK_SHADOW_STACK => FaultKind::ShadowStack,
+            _ => FaultKind::Instruction,
+        },
+        TRAP_HARDWARE_ERROR => FaultKind::HardwareError,
+        _ => FaultKind::Instruction,
     }
 }
 
@@ -174,6 +206,8 @@ pub fn cause_str(cause: usize) -> &'static str {
             TRAP_INSTR_PAGE_FAULT => "Instruction page fault",
             TRAP_LOAD_PAGE_FAULT => "Load page fault",
             TRAP_STORE_PAGE_FAULT => "Store/AMO page fault",
+            TRAP_SOFTWARE_CHECK => "Software check",
+            TRAP_HARDWARE_ERROR => "Hardware error",
             _ => "Unknown exception",
         }
     }

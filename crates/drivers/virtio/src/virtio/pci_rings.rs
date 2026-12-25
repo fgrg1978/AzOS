@@ -23,7 +23,7 @@ impl Default for Rings {
 impl Rings {
     /// The next zeroed page, as its kernel address and physical address.
     pub fn take(&mut self) -> Result<(usize, u64), ()> {
-        let pa = azos_mm::pmm::alloc_page().map_err(|_| ())?.0;
+        let pa = azos_dma::PageSource::alloc(&azos_mm::dma_pages::DmaPages, PAGE).ok_or(())? as usize;
         self.pa[self.taken] = pa as u64;
         self.taken += 1;
         Ok((super::dma_page_ptr(pa), pa as u64))
@@ -47,7 +47,7 @@ impl Rings {
         let settled = dma.settle().is_ok();
         for (pa, g) in self.pa[..self.taken].iter().zip(gone) {
             if g && settled {
-                let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(*pa as usize));
+                azos_dma::PageSource::free(&azos_mm::dma_pages::DmaPages, *pa, PAGE);
             } else {
                 azos_dma::note_leak(PAGE);
             }

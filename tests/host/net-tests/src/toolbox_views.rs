@@ -7,6 +7,8 @@ mod host;
 mod ntp_view;
 #[path = "../../../../userspace/services/toolbox/src/clock_cmd.rs"]
 mod clock_cmd;
+#[path = "../../../../userspace/services/toolbox/src/sensor_view.rs"]
+mod sensor_view;
 
 use azos_devif::clock::{SOURCE_NTP, STATE_SYNCED, STATE_UNSET};
 use azos_devif::{Address, ClockStatus, NtpStatus};
@@ -95,4 +97,32 @@ fn clock_step_takes_unix_seconds() {
         assert_eq!(clock_cmd::parse_secs(bad), None, "{:?}", String::from_utf8_lossy(bad));
     }
     assert_eq!(clock_cmd::why(azos_devif::outcome::BAD_ARGUMENT), b"the clock cannot hold that time");
+}
+
+/// A sensor's line is made from what the sensor says of its channels: signs, scales and what follows what.
+#[test]
+fn sensor_line_uses_the_scale() {
+    use azos_abi::sensor_sample::{quantity, SENSOR_SAMPLE_FLAG_OVERRANGE};
+    use azos_devif::sensor::{Channel, Sample};
+    let ch = |quantity, width, signed, num, den| Channel { quantity, width, signed, num, den, ..Channel::default() };
+    let chans = [
+        ch(quantity::VOLTAGE, 2, false, 1, 1_000),
+        ch(quantity::CURRENT, 4, true, 1, 1_000),
+        ch(quantity::ACCELERATION, 2, true, 980_665, 100_000_000),
+        ch(quantity::COUNT, 1, false, 1, 1),
+        ch(9_999, 1, false, 1, 1),
+        ch(quantity::COUNT, 8, false, 1, 1),
+    ];
+    let mut rec = Vec::new();
+    rec.extend(7_405u16.to_le_bytes());
+    rec.extend((-50i32).to_le_bytes());
+    rec.extend((-1_000i16).to_le_bytes());
+    rec.extend([200, 3]);
+    let s = Sample::new(&rec, SENSOR_SAMPLE_FLAG_OVERRANGE, 1);
+    let mut out = String::new();
+    sensor_view::write_line(&mut out, 9, &s, |i| chans.get(i as usize).copied()).unwrap();
+    assert_eq!(
+        out,
+        "sensor.9  voltage 7.405 V  current -0.050 A  acceleration -9.8066500 m/s2  count 200  quantity 9999 3  (over range)\n"
+    );
 }

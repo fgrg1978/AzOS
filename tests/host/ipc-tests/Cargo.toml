@@ -56,6 +56,7 @@ lazy-claim-keeps-posted-canary = []
 # Gate canary (crates): a kernel-hosted endpoint is looked for and created under two holds of the pool.
 endpoint-find-then-create-canary = []
 endpoint-device-gen-after-grant-canary = []
+endpoint-block-gen-unchecked-canary = []
 create-rollback-epochless-canary = []
 # Gate canary (ipc-tests): a capability for a named endpoint is granted without checking, under the table lock, that the endpoint is still the one found.
 named-grant-unguarded-canary = []
@@ -65,6 +66,7 @@ serves-rollback-epochless-canary = []
 inspect-admin-check-apart-canary = []
 # Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
 seed-room-ignored-canary = []
+seed-class-mask-dropped-canary = []
 ioring-unknown-op-invalid-canary = []
 # Gate canary (`queued`): a block entry of a real-time ring owner is not asked of the block gate.
 ioring-block-gate-skipped-canary = []
@@ -80,7 +82,7 @@ ioring-retire-leaves-entry-canary = []
 ring-reserved-op-honoured-canary = []
 # A vacated ring leaves its handoff and flush hints behind.
 ioring-vacate-keeps-handoff-canary = []
-# Declared for the pulled file_cap.rs (`trees_covering_for_write`); its canary runs in syscall-tests.
+# Declared for the pulled file_cap.rs (`covers`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 # Mirrors azos_ipc's pass deadline canary (the pulled-in io_ring.rs reads no deadline).
 ring-deadline-canary = []
@@ -91,7 +93,8 @@ scratch-reach-canary = []
 minted-tree-never-freed-canary = []
 minted-exit-kept-canary = []
 mint-share-ignored-canary = []
-stale-mask-canary = []
+folder-stays-at-name-canary = []
+folder-change-unwaited-canary = []
 subtree-root-warrant-canary = []
 # Declared for the pulled endpoint.rs's `calls_set_link` canary (syscall-tests runs it).
 calls-any-binder-canary = []
@@ -114,6 +117,10 @@ ktest = []
 # Host canary: a given-back MSI vector returns to the pool, and any slot's bind may take it
 # (`a_given_back_msi_vector_is_reissued_only_to_its_own_slot` goes red).
 msi-reissue-canary = []
+# Gate canary: the message of a PCI function is asked for with no requester id.
+msi-no-requester-canary = []
+# Gate canary: a driver binds every vector of its function, whatever its row grants.
+msi-no-ceiling-canary = []
 # Host canaries: the shared-line mediator delivers to every sharer, and keeps a sharer that answered without a delivery.
 intx-mediator-deliver-all-canary = ["azos_irq/intx-mediator-deliver-all-canary"]
 intx-false-claim-keeps-line-canary = ["azos_irq/intx-false-claim-keeps-line-canary"]
@@ -123,6 +130,10 @@ intx-move-skips-line-canary = ["azos_irq/intx-move-skips-line-canary"]
 # Host canary: a message-signalled dispatch on vector N also takes a sharer whose line is N.
 msi-dispatch-takes-sharer-canary = []
 intx-eject-by-owner-canary = []
+intx-gone-untold-canary = []
+intx-gone-slot-joins-canary = []
+intx-gone-slot-early-canary = []
+intx-open-without-seed-canary = []
 intx-eject-one-per-tick-canary = []
 intx-serve-by-function-canary = []
 intx-failed-bind-frees-place-canary = []
@@ -132,6 +143,8 @@ msi-slot-unbounded-canary = []
 msi-out-leak-canary = []
 # Host canary (tests/host/ipc-tests): a delivery of a kept vector no binding holds is not counted.
 msi-stray-silent-canary = []
+# Host canary: two tasks bind one vector of a PCI function.
+msi-vector-shared-canary = ["azos_irq/msi-vector-shared-canary"]
 # Host canaries (tests/host/ipc-tests, the line table's): the wait of a port that acknowledges on wait acknowledges nothing; every line in service on the port.
 irq-ack-on-wait-skip-canary = ["azos_irq/irq-ack-on-wait-skip-canary"]
 irq-ack-on-wait-stale-binding-canary = ["azos_irq/irq-ack-on-wait-stale-binding-canary"]
@@ -181,6 +194,7 @@ port-overflow-silent-canary = []
 # `crates/core/ipc/src/port.rs`'s doorbell canary: no wake reaches a doorbell
 # source (`a_doorbell_reaches_the_ports_bound_to_its_word` goes red).
 port-doorbell-canary = []
+port-object-silent-canary = []
 # Bound producers post to the port's bounded queue again, not to the entry the bind reserved: a full queue loses the event (`full_queue_keeps_irq` goes red).
 port-bound-post-fifo-canary = []
 # Gate canary (ipc-tests `port`): a take scans the source table for a ready entry again (`take_visits_one_entry` goes red).

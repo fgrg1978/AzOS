@@ -31,6 +31,19 @@ pub trait FileOps: Sync {
 
     fn close(&self, fd: i32) -> i64;
 
+    /// Take `fd`, whose authority was taken back, from whoever holds it: no step of a transfer on it begins from here on.
+    /// `false` when it is closed. Waits for no step.
+    fn withdraw(&self, fd: i32) -> bool {
+        let _ = self.close(fd);
+        false
+    }
+
+    /// Close what [`withdraw`](Self::withdraw) took, by the index of its descriptor: `false` while a step of a transfer on it is under
+    /// way. The close itself may wait for a device.
+    fn close_withdrawn(&self, _at: u32) -> bool {
+        true
+    }
+
     /// One transfer at `place`; `Invalid` for a read at the end, or an offset through a descriptor opened to append.
     fn read(&self, fd: i32, place: Place, dst: &mut [u8]) -> i64;
 
@@ -123,6 +136,10 @@ pub trait FileOps: Sync {
     }
 
     fn rmdir(&self, _root: &[u8], _path: &[u8]) -> i64 { -1 }
+
+    /// Where the volume of `path` takes names that differ in case for one, as FAT does: the length of its mount's own path, which is
+    /// compared as it is.
+    fn names_fold(&self, _path: &[u8]) -> Option<usize> { None }
 
     fn rename(&self, _root: &[u8], _from: &[u8], _to: &[u8]) -> i64 { -1 }
 

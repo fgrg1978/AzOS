@@ -330,6 +330,10 @@ impl Mmu for Aarch64 {
     #[inline]
     fn pte_guarded(&self, word: u64) -> u64 { crate::mmu::guarded(word) }
 
+    fn guards_user_text(&self) -> bool {
+        azos_arch_api::isa::aarch64::BTI.gate(crate::cpu::features::detect().bti)
+    }
+
     fn pte_make_gcs_leaf(&self, pa: usize) -> Result<u64, MmuError> {
         // Without FEAT_GCS the GCS nibble is a reserved encoding: no such page.
         if azos_limits::A64_S1PIE_NEVER || !crate::mmu::pie::on() || !crate::cpu::features::read_id_regs().gcs() {

@@ -130,7 +130,7 @@ fn a_fork_gives_the_child_only_the_ranges_that_say_so() {
     let (child, hold) = azos_mm::vmm::fork_cow_shared_held(space_ref, false).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2), "the clone was refused");
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2), "the clone was refused");
     drop(hold);
 
     assert_eq!(azos_mm::vmm::translate(child, va_shared), Some(shared), "the child lacks the range that says so");

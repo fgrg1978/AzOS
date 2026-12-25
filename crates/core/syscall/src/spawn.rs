@@ -200,6 +200,7 @@ pub fn spawn_path_ex(
             Source::Kept(p) => (p.digest, true),
             Source::Read(i, _) => (i.digest, i.hit),
         };
+        let digest = crate::image_by_name::bound_digest(path, digest);
         let t_policy = census::now();
         cs.add(census::READ, t_entry, t_policy);
 
@@ -539,18 +540,6 @@ pub(crate) fn reseat_caps(tid: u32, key: &str, kept: &Kept<'_>, between: impl Fn
     row_seed::reseat(topo, tid, row, kept, between, |grant, outcome| say_refused(tid, grant, outcome))
 }
 
-/// A kernel-hosted endpoint goes only to a task whose filter lists its interface. The topology names the `autorun` row, not an image, so without this the companion-link key would follow CONFIG.INI.
-#[cfg(feature = "personality-foreign")]
-pub(crate) fn withheld(spec: &azos_topology::CapSpec, f: &azos_sched::filter::SyscallFilter) -> bool {
-    if spec.kind != azos_abi::cap::CapKind::Endpoint {
-        return false;
-    }
-    match azos_devif::parse_target(spec.target.as_str()) {
-        Some((iface, _)) => !f.iface_listed(iface.key),
-        None => row_seed::infer_call_withheld(spec) && !f.iface_listed(azos_devif::key::INFER),
-    }
-}
-
 /// What a spawn or a Linux `execve` prints of a grant the minter refused: less authority than the row declares.
 fn say_refused(tid: u32, grant: Grant<'_>, outcome: Option<SeedOutcome>) {
     if outcome != Some(SeedOutcome::Refused) {
@@ -581,6 +570,7 @@ pub fn refusal(e: SpawnError) -> i64 {
     match e {
         SpawnError::OverBudget => azos_abi::error::Status::Quota.to_syscall_ret(),
         SpawnError::Abi => azos_abi::error::Status::AbiVersion.to_syscall_ret(),
+        SpawnError::Isa => azos_abi::error::Status::IsaFeature.to_syscall_ret(),
         _ => -1,
     }
 }

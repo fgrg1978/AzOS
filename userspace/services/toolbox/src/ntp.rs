@@ -7,7 +7,7 @@
 //! (`Net::ntp_status`, `Clock::status`).
 
 use super::host::write_v4;
-use azos_devif::clock::{SOURCE_NTP, SOURCE_PTP, STATE_SYNCED};
+use azos_devif::clock::{SOURCE_GNSS, SOURCE_NTP, SOURCE_PTP, STATE_SYNCED};
 use azos_devif::{ClockStatus, NtpStatus};
 use core::fmt::{self, Write};
 
@@ -36,6 +36,7 @@ pub fn write_report(w: &mut dyn Write, ntp: &NtpStatus, clock: Option<&ClockStat
         let source = match c.source {
             SOURCE_NTP => "ntp",
             SOURCE_PTP => "ptp",
+            SOURCE_GNSS => "gnss",
             _ => "none",
         };
         writeln!(

@@ -40,6 +40,16 @@ pub fn unmap_and_free<S: PageSource>(domain: &dyn DmaDomain, src: &S, pa: u64, b
     r
 }
 
+/// Unmap `bus` from memory nothing gives back to an allocator (an image static, an object the kernel keeps). A failed unmap or flush
+/// leaves the device a translation: the `len` bytes are counted and must never get another owner.
+pub fn unmap_kept(domain: &dyn DmaDomain, bus: DmaAddr, len: usize) -> Result<(), DmaError> {
+    let r = domain.unmap(bus, len).and_then(|()| domain.settle());
+    if r.is_err() {
+        note_leak(len);
+    }
+    r
+}
+
 /// Return the `len` bytes at `pa` to `src` after `map` failed with `why`. [`DmaError::MaybeMapped`] may still be live, so the block stays out and is counted.
 pub fn free_after_failed_map<S: PageSource>(src: &S, pa: u64, len: usize, why: DmaError) {
     if why == DmaError::MaybeMapped && !free_anyway() && !cfg!(feature = "map-failed-frees-canary") {

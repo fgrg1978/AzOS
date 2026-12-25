@@ -4,53 +4,25 @@
 
 use crate::*;
 
-/// Polls TCP, UDP, ARP, and DHCP off the behaviour loop.
-///
-/// Blocks on a timer. `task_yield` returns at once when nothing outranks the
-/// caller, so a yield loop at priority 12 spun and held the hart.
-///
-/// Same body on every ISA. Periods use `timebase::freq()` (`CNTFRQ_EL0` on
-/// aarch64), not the board's Kconfig word for that counter.
-///
-/// The mode is chosen once, from `net_queue::irq_driven()` and `is_ready()`.
-/// `net_init()` has already picked the backend. Every mode sleeps until the
-/// nearest TCP deadline (`tcp::next_deadline`: delayed ACK, RTO, SYN/FIN
-/// retry, persist, TIME-WAIT, keep-alive). A closer deadline armed elsewhere
-/// arrives through [`net_timer_kick`].
-/// - Polled NIC: sleep at most `net_poll_interval`.
-/// - IRQ NIC (virtio MSI/MSI-X, virtio-mmio, `NET_RX_IRQ`, or e1000e MSI):
-///   [`net_msi_wake`] on RX. With no TCP deadline, sleep up to the self-heal ceiling.
-/// - No NIC: same as IRQ. Loopback to our own address still has deadlines.
-///   [`start_net_poll`] does not create the task when nothing is bound. The
-///   mode stays for a NIC that later disappears.
+/// The network receive path and its timers, in one task that sleeps until the nearest TCP deadline (`tcp::next_deadline`).
+/// While a NIC is here whose frames nobody announces (`net_queue::polled`), it sleeps at most `NET_POLL_PERIOD_US`. Otherwise a
+/// NIC's interrupt ([`net_msi_wake`]), the USB task ([`net_rx_kick`]) or a closer deadline ([`net_timer_kick`]) wakes it.
 #[cfg(feature = "net")]
 pub(crate) fn net_poll_task(_: usize) {
     kprintln!("[NET-POLL] Phase U1: dedicated network polling task started");
     #[cfg(feature = "nicq-cost-probe")]
     crate::smokes::nicq_cost_probe();
 
-    // Poll mode only. `NET_POLL_PERIOD_US` (default 1 ms) is a floor, not a rate.
-    // `wake_expired_timers` runs from the scheduler tick (`sched_hz`, default
-    // 100). A 1 ms deadline means the first tick after that. Compare with
-    // `sched_hz`. The tickless timer arms the real deadline when it can.
     let hz = azos_time::freq();
-    let net_poll_interval: u64 = hz * azos_limits::NET_POLL_PERIOD_US / 1_000_000;
-    // IRQ mode or no NIC, and no TCP deadline: only an RX MSI or
-    // [`net_timer_kick`] brings work. A self-heal bound, not a poll period.
-    // Same ceiling as an idle non-boot hart (`IDLE_HART_CEILING_US`).
-    // `NET_IRQ_IDLE_CEILING_MS`, default 60 s.
-    let net_idle_ceiling_irq_mode: u64 = hz * azos_limits::NET_IRQ_IDLE_CEILING_MS / 1000;
+    // A floor, not a rate: the deadline is met by the first tick after it, unless the timer is tickless.
+    let poll_period = hz * azos_limits::NET_POLL_PERIOD_US / 1_000_000;
+    // A self-heal bound for a lost wake.
+    let idle_ceiling = hz * azos_limits::NET_IRQ_IDLE_CEILING_MS / 1000;
 
     NET_POLL_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     // The hooks were installed at boot (`install_net_hooks`). This marks that the receive path has a consumer.
     azos_net::wait::note_poller_started();
-    let irq_mode = azos_drv_net::net_queue::irq_driven();
-    let no_nic = !azos_drv_net::net_queue::is_ready();
-    // Arm the timer only while `tcp_tick` has a deadline. In IRQ mode an RX
-    // MSI brings the frames. With no NIC, nothing arrives.
-    // gate canary `netpoll-idle-timer-canary` keeps the poll period anyway.
-    let tick_on_demand = (irq_mode || no_nic) && !cfg!(feature = "netpoll-idle-timer-canary");
-    if no_nic {
+    if !azos_drv_net::net_queue::is_ready() {
         kprintln!("[NET-POLL] no NIC ready: no poll timer, tcp_tick only while a connection needs it");
     }
 
@@ -59,12 +31,14 @@ pub(crate) fn net_poll_task(_: usize) {
     // pulled this task out of its timer sleep. `early` means it ran before
     // that timer. It can still lose the CPU for longer than that.
     let mut rx_seen = azos_drv_net::net_queue::rx_irq_count();
-    let mut announced = !azos_drv_net::net_queue::irq_driven();
-    let mut moderation = if irq_mode { rx_moderation() } else { None };
+    let mut announced = false;
+    let mut moderation = if azos_drv_net::net_queue::polled() { None } else { rx_moderation() };
 
     loop {
         // Deadlines armed while this pass runs are seen below. They need no kick.
         azos_net::tcp::poll_running();
+        // Queues whose ring-3 holder lost its capability: the revoke woke this task.
+        azos_syscall::nicq::reap();
         let more = azos_net::net_poll();
         // Retransmit, TIME-WAIT, keep-alive. One TX batch, so those
         // retransmissions share doorbells.
@@ -74,6 +48,8 @@ pub(crate) fn net_poll_task(_: usize) {
         // shows up in `tcp::next_deadline`.
         azos_net::ipv6::ipv6_tick();
         azos_net::net_tx_batch_end(batch);
+        // The transmit rings ring-3 programs left to this task, until they are empty or their NIC is full.
+        let more = more | azos_syscall::nicq::tx_pass();
         if more {
             // Stopped at `NET_RX_DRAIN_PER_POLL` with frames possibly still queued.
             // In IRQ mode, RX interrupts stay off during a drain, so nothing else
@@ -89,17 +65,16 @@ pub(crate) fn net_poll_task(_: usize) {
             Some(Moderated::Wait(us)) => Some(hz * u64::from(us) / 1_000_000),
             Some(Moderated::Interrupt) | None => None,
         };
-        // Nearest TCP deadline, on the kernel timer. Capped by the poll period
-        // on a polled NIC, or by the self-heal ceiling with RX interrupts or
-        // no NIC. A 40 ms delayed ACK leaves at 40 ms, not on the next 100 ms tick.
+        // Gate canary `netpoll-idle-timer-canary` keeps the period anyway.
+        let polled = azos_drv_net::net_queue::polled() || cfg!(feature = "netpoll-idle-timer-canary");
         // While the NIC waits for several frames before it interrupts, the first of them waits no longer than the moderation's bound.
-        let ceiling = now + wait.unwrap_or(if !tick_on_demand { net_poll_interval } else { net_idle_ceiling_irq_mode });
+        let ceiling = now + wait.unwrap_or(if polled { poll_period } else { idle_ceiling });
         let dl = match azos_net::tcp::next_deadline() {
             Some(d) => d.max(now + 1).min(ceiling),
             None => ceiling,
         };
-        if !azos_net::tcp::poll_sleep_until(dl) {
-            // Someone armed a nearer deadline. Run again.
+        if !azos_net::tcp::poll_sleep_until(dl) || !azos_syscall::nicq::tx_sleep() {
+            // Someone armed a nearer deadline, or pushed on a ring this task drains. Run again.
             continue;
         }
         NET_POLL_ITERS.fetch_add(1, Ordering::Relaxed);
@@ -193,7 +168,67 @@ pub(crate) fn start_net_poll() -> bool {
     // Print the bound the tick grants. The line is not a measured rate.
     kprintln!("[SCHED] Created net-poll task (IO-wait, <= sched_hz={} Hz) [hart {}]",
               azos_time::sched_hz_get(), cpu);
+    start_queue_polls();
     true
+}
+
+/// Secret of the receive hash, one for every NIC. Written before the tasks that read it are created.
+#[cfg(feature = "net")]
+static RSS_KEY: azos_sync::SpinLock<[u8; 40]> = azos_sync::SpinLock::new([0; 40]);
+
+/// A poller for each receive queue past the first that some NIC has, on the CPU its interrupt goes to. A real-time CPU gets none, and
+/// no NIC then sends frames to that queue.
+#[cfg(feature = "net")]
+fn start_queue_polls() {
+    use azos_drv_net::net_queue::{queues, MAX_NICS};
+    let most = (0..MAX_NICS).map(queues).max().unwrap_or(0);
+    if most < 2 {
+        return;
+    }
+    azos_net::net_random_fill(&mut *RSS_KEY.lock());
+    for queue in 1..most {
+        if azos_sync::qsbr::rt_cpus() >> queue & 1 != 0 {
+            kprintln!("[NET-POLL] CPU {} is real-time: receive queue {} stays idle", queue, queue);
+            continue;
+        }
+        if azos_sched::task_create_if_room("net-poll-q", queue_poll_task, queue, azos_sched::NET_POLL_PRIORITY, queue as i8).is_none() {
+            azos_records::kwarn!("[NET-POLL] no room for the task of receive queue {}: it stays idle", queue);
+        }
+    }
+}
+
+/// The receive passes of one queue past the first. Flows go to it from the moment it runs, not before.
+#[cfg(feature = "net")]
+fn queue_poll_task(queue: usize) {
+    let ceiling = azos_time::freq() * azos_limits::NET_IRQ_IDLE_CEILING_MS / 1000;
+    QUEUE_TID[queue].store(azos_sched::current_task_tid(), Ordering::Release);
+    let key = *RSS_KEY.lock();
+    azos_drv_net::net_queue::join(queue, &key);
+    let mut announced = false;
+    loop {
+        if azos_net::net_poll_queue(queue) {
+            azos_sched::task_yield();
+            continue;
+        }
+        if !announced && azos_net::rx_queue_frames(queue) != 0 {
+            announced = true;
+            kprintln!("[NET-POLL] receive queue {} takes frames on CPU {}", queue, azos_sched::smp::current_cpu_id());
+        }
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + ceiling));
+    }
+}
+
+/// Tids of [`queue_poll_task`], by queue. 0: not running.
+static QUEUE_TID: [core::sync::atomic::AtomicU32; azos_drv_net::net_queue::RX_QUEUES] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; azos_drv_net::net_queue::RX_QUEUES];
+
+/// The vector of receive queue `queue` came (`net_queue::pci_msi_irq`): wake its poller. Whether a task was dispatched.
+pub(crate) fn net_queue_wake(queue: usize) -> bool {
+    if queue == 0 {
+        return net_msi_wake();
+    }
+    let tid = QUEUE_TID.get(queue).map_or(0, |t| t.load(Ordering::Acquire));
+    tid != 0 && azos_sched::scheduler::wake_task_by_tid(tid, &|r| matches!(r, azos_sched::WaitReason::Timer(_)))
 }
 
 /// Tid of `net_poll_task`, stored by the task. 0 means it is not running.
@@ -230,6 +265,11 @@ pub(crate) fn install_net_hooks() {
     // A ring-3 NIC queue (`QUEUE_NICQ_ATTACH`) delivers into the program's ring.
     // The queue the link peer's route leaves by stays with the kernel.
     azos_net::nic_queue::set_hooks(azos_syscall::nicq::rx_sink, azos_syscall::nicq::rx_end, link_peer);
+    azos_ipc::cap_seed::set_nic_by_place(nic_by_place);
+    if azos_limits::SECURITY_WEAKER_NET_NICQ_ETH_NAMES {
+        azos_records::kwarn!("[NET] grants may name a NIC queue by eth<N>, which follows the order the NICs came up in: weaker than this security level");
+        crate::boot::isa::record_hardening(azos_decision::Guard::NicByOrder, 0, false);
+    }
     // `ESTOP_INGRESS_ETH` / `_UDP`: e-stop frames, under ARP and IP or ahead of
     // the socket table, and STATUS back out.
     #[cfg(any(feature = "estop-ingress-eth", feature = "estop-ingress-udp"))]
@@ -253,6 +293,12 @@ fn estop_udp_tx(to: Option<([u8; 4], u16)>, frame: &[u8]) -> bool {
     let port = azos_net::udp::ESTOP_INGRESS_PORT;
     let (ip, dst_port) = to.unwrap_or(([255; 4], port));
     azos_net::estop_tap::send_udp(port, &ip, dst_port, frame)
+}
+
+/// The interface of the NIC a grant names by its place (`pci@02.0`).
+#[cfg(feature = "net")]
+fn nic_by_place(name: &str) -> Option<u8> {
+    azos_net::ip::iface_by_nic(azos_drv_net::net_queue::by_place(azos_drv_net::place::Place::parse(name)?)?)
 }
 
 /// Link peer for `azos_net::nic_queue`: the companion the behaviour engine
@@ -282,9 +328,7 @@ fn net_timer_kick() {
     NET_TIMER_KICKS.fetch_add(woke as u32, Ordering::Relaxed);
 }
 
-/// Frames showed up on a NIC with no interrupt. USB net is the case: the
-/// `usb` task reaps them. Wake the poller. After a boot with interrupt-driven
-/// NICs, or with none, it sleeps until a TCP deadline or the self-heal ceiling.
+/// Frames wait on the USB NIC: the `usb` task reaps the bus and wakes the poller, which has no period for that NIC.
 /// Same wake as [`net_msi_wake`], stamped if the task is not asleep yet.
 #[cfg(feature = "usb-net")]
 pub(crate) fn net_rx_kick() {

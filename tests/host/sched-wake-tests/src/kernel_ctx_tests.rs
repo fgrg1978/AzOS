@@ -14,11 +14,12 @@ const K1: (usize, usize) = (0, 0x8000_0000);
 const CRASH_VA: usize = 0x14fb8;
 
 #[test]
-fn the_crash_address_is_refused_on_every_board_but_k1() {
+fn crash_address_refused_every_board() {
     for (name, (ram, top), riscv) in [
         ("qemu riscv64", QEMU_RV, true),
         ("qemu aarch64", QEMU_ARM, false),
         ("vf2", VF2, true),
+        ("k1", K1, false),
         ("x86_64", X86, false),
     ] {
         let f = floor(ram, top, riscv);
@@ -47,11 +48,13 @@ fn a_range_that_crosses_the_ceiling_is_a_user_range() {
 }
 
 #[test]
-fn k1_keeps_the_old_behaviour_and_x86_does_not() {
-    // K1: riscv64 with RAM at 0, kernel memory below any ceiling: no floor.
+fn ram_at_zero_keeps_floor() {
+    // RAM from 0 mapped at its own address (a small riscv64 board): kernel memory below any ceiling, no floor.
     assert_eq!(floor(K1.0, K1.1, true), 0);
     assert!(addr_ok(CRASH_VA, floor(K1.0, K1.1, true)));
-    // x86_64 reports RAM at 0 too, and has a higher-half kernel: floor kept.
-    assert_eq!(floor(X86.0, X86.1, false), 0x8000_0000);
-    assert!(!addr_ok(CRASH_VA, floor(X86.0, X86.1, false)));
+    // Mapped above the user half (the K1's RV_LINEAR_HIGH, x86_64's direct map): the ceiling holds.
+    for (ram, top) in [K1, X86] {
+        assert_eq!(floor(ram, top, false), 0x8000_0000);
+        assert!(!addr_ok(CRASH_VA, floor(ram, top, false)));
+    }
 }

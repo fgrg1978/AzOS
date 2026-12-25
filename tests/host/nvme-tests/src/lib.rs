@@ -18,6 +18,7 @@ fn cap_decode_fields() {
     assert_eq!(c.dstrd, 3);
     assert!(c.nvm_command_set);
     assert_eq!((c.mps_min_shift, c.mps_max_shift), (12, 16));
+    assert!(!c.weighted && decode_cap(raw | 1 << 17).weighted && !decode_cap(raw | 1 << 18).weighted, "AMS bit 17, not the vendor's 18");
 }
 
 #[test]
@@ -275,6 +276,9 @@ fn queue_creation_encoding() {
     assert_eq!(sq.0[10], 31 << 16 | 1);
     assert_eq!(sq.0[11], 1 << 16 | 1);
     assert_eq!(sq.prp1(), 0xa000);
+    // QPRIO 2:1: 00b urgent, 10b medium. CC.AMS 13:11.
+    assert_eq!((sq.at_priority(QueuePriority::Urgent), sq.at_priority(QueuePriority::Medium).0[11]), (sq, 1 << 16 | 0b10 << 1 | 1));
+    assert_eq!(cc_enable() | CC_AMS_WEIGHTED, 0x0046_0801);
 }
 
 #[test]
@@ -376,7 +380,9 @@ fn controller_decode() {
     id[77] = 5;
     id[525] = 1;
     let c = decode_controller(&id);
-    assert_eq!(c, Controller { namespaces: 3, mdts: 5, volatile_write_cache: true, dataset_management: false, rtd3e_us: 0 });
+    assert_eq!(c, Controller { namespaces: 3, mdts: 5, volatile_write_cache: true, dataset_management: false, rtd3e_us: 0, abort_limit: 0 });
+    id[258] = 3;
+    assert_eq!(decode_controller(&id).abort_limit, 3, "ACL is byte 258");
     id[88..92].copy_from_slice(&8_000_000u32.to_le_bytes());
     assert_eq!(decode_controller(&id).rtd3e_us, 8_000_000, "RTD3E is bytes 91:88, little-endian");
     id[520] = 1 << 2;
@@ -389,6 +395,20 @@ fn controller_decode() {
     assert!(!decode_controller(&id).volatile_write_cache);
 }
 
+/// SN is bytes 23:04 of Identify Controller, NGUID 119:104 and EUI64 127:120 of Identify Namespace.
+#[test]
+fn disk_identity_fields() {
+    let mut id = [0u8; 4096];
+    id[3] = b'x';
+    id[4..24].copy_from_slice(b"S5XX1234            ");
+    id[24] = b'M';
+    assert_eq!(&serial_number(&id), b"S5XX1234            ");
+    let mut id = [0xFFu8; 4096];
+    id[104..120].copy_from_slice(&[7; 16]);
+    id[120..128].copy_from_slice(&[9; 8]);
+    assert_eq!(namespace_ids(&id), ([7; 16], [9; 8]));
+}
+
 #[test]
 fn namespace_uses_formatted_lbaf() {
     let mut id = [0u8; 4096];
@@ -398,9 +418,42 @@ fn namespace_uses_formatted_lbaf() {
     id[132..136].copy_from_slice(&(12u32 << 16 | 8).to_le_bytes());
     id[26] = 1;
     let n = decode_namespace(&id);
-    assert_eq!(n, Namespace { blocks: 0x2_0000, lba_shift: 12, metadata_bytes: 8 });
+    assert_eq!(n, Namespace { blocks: 0x2_0000, lba_shift: 12, flbas: 1, metadata_bytes: 8 });
     id[26] = 0;
     assert_eq!(decode_namespace(&id).lba_shift, 9);
+}
+
+/// Capacity is counted in 512-byte sectors, and no word of the device overflows or panics.
+#[test]
+fn namespace_capacity_is_in_sectors_and_an_odd_format_is_refused() {
+    let ns = |blocks, lba_shift, metadata_bytes| Namespace { blocks, lba_shift, flbas: 0, metadata_bytes }.sectors();
+    assert_eq!(ns(100, 9, 0), Some(100));
+    assert_eq!(ns(100, 12, 0), Some(800));
+    assert_eq!(ns(100, 12, 8), None, "metadata");
+    assert_eq!(ns(0, 12, 0), None, "empty");
+    assert_eq!(ns(u64::MAX / 4, 12, 0), None, "more sectors than a u64");
+    for shift in [0, 8, 13, 64, 255] {
+        assert_eq!(ns(100, shift, 0), None, "2^{shift} B");
+    }
+}
+
+/// Mutation: answer 1 whatever the list says.
+#[test]
+fn the_first_active_namespace_is_the_one_the_list_names() {
+    let list = |ids: &[u32]| {
+        let mut l = [0u8; 4096];
+        for (i, id) in ids.iter().enumerate() {
+            l[4 * i..4 * i + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        l
+    };
+    assert_eq!(first_namespace(&list(&[3, 7]), 8), Some(3));
+    assert_eq!(first_namespace(&list(&[1]), 1), Some(1));
+    assert_eq!(first_namespace(&list(&[]), 8), None);
+    assert_eq!(first_namespace(&list(&[9]), 8), None, "above NN");
+    assert_eq!(first_namespace(&list(&[u32::MAX]), u32::MAX), None, "the broadcast ID");
+    let s = identify(5, 0, CNS_ACTIVE_NAMESPACES, 0x8000_1000);
+    assert_eq!((s.0[1], s.0[10]), (0, 2));
 }
 
 #[test]
@@ -444,6 +497,22 @@ fn a_flush_answered_invalid_opcode_is_nothing_to_flush_only_without_a_volatile_c
     assert!(answers_none(CmdKind::Discard, STATUS_INVALID_OPCODE, true), "Dataset Management is optional");
     assert!(!answers_none(CmdKind::Data, STATUS_INVALID_OPCODE, false));
     assert!(!answers_none(CmdKind::Flush, 0x004, false), "another status is not the opcode answer");
+}
+
+/// Status code type 2h, NVMe base specification "Media and Data Integrity Errors".
+/// Mutation: drop the type from the match (generic 0x81 then blames the medium).
+#[test]
+fn only_media_and_integrity_statuses_blame_the_data() {
+    for st in [0x280, 0x281] {
+        assert_eq!(data_fault(st), Some(DataFault::Medium), "{st:#x}");
+    }
+    for st in [0x282, 0x283, 0x284] {
+        assert_eq!(data_fault(st), Some(DataFault::Integrity), "{st:#x}");
+    }
+    // Compare Failure, Access Denied, an unwritten block, and the same codes under other types.
+    for st in [0, 0x285, 0x286, 0x287, 0x080, 0x081, 0x180, 0x182, 0x781] {
+        assert_eq!(data_fault(st), None, "{st:#x}");
+    }
 }
 
 /// A controller whose `RDY` drops after `after` polls.
@@ -504,7 +573,118 @@ fn no_doorbell_is_rung_while_the_controller_is_being_reset() {
     assert!(!may_ring(false, false));
 }
 
-const ADMIN_LISTED: [&str; 6] = ["identify", "set_number_of_queues", "create_io_cq", "create_io_sq", "delete_io_sq", "delete_io_cq"];
+/// **Discriminates.** Canary: `canary-dnr-ignored`.
+#[test]
+fn a_failure_is_retried_unless_the_controller_says_not_to() {
+    let cqe = |status: u32, dnr: u32| Cqe { dw3: status << 17 | dnr << 31, ..Cqe::default() };
+    assert!(cqe(0x281, 0).may_retry(), "an unrecovered read may pass");
+    assert!(!cqe(0x281, 1).may_retry(), "Do Not Retry");
+    assert!(!cqe(0, 0).may_retry(), "it did not fail");
+    assert_eq!(cqe(0x281, 1).status(), 0x281, "DNR is not part of the status");
+}
+
+/// Identify Controller with `states` of `(non-operational, entry us, exit us)`.
+fn sleeper(states: &[(bool, u32, u32)]) -> [u8; 4096] {
+    let mut id = [0u8; 4096];
+    (id[263], id[265]) = (states.len() as u8 - 1, 1);
+    for (i, (idle, entry, exit)) in states.iter().enumerate() {
+        let psd = &mut id[2048 + 32 * i..][..32];
+        psd[3] = (*idle as u8) << 1;
+        psd[4..8].copy_from_slice(&entry.to_le_bytes());
+        psd[8..12].copy_from_slice(&exit.to_le_bytes());
+    }
+    id
+}
+
+/// From each state the controller goes to the next one down that wakes in time. Never to one that serves commands, nor to one that does not say how long it takes.
+#[test]
+fn only_states_within_the_ceiling() {
+    let id = sleeper(&[(false, 0, 0), (false, 0, 0), (true, 2_000, 3_000), (true, 5_000, 45_000)]);
+    let to = |state: u64, ms: u64| state << 3 | ms << 8;
+    let deep = power_transitions(&id, 50_000).unwrap();
+    assert_eq!(deep[..5], [to(2, 250), to(2, 250), to(3, 2_500), 0, 0]);
+    let light = power_transitions(&id, 49_999).unwrap();
+    assert_eq!(light[..5], [to(2, 250), to(2, 250), 0, 0, 0], "a wake-up of 50 ms under a ceiling of less");
+    assert_eq!((power_transitions(&id, 4_999), power_transitions(&id, 0)), (None, None));
+    assert_eq!(power_transitions(&sleeper(&[(false, 1, 1), (true, 0, 0), (true, 5, 0)]), 50_000), None, "a latency that is not reported");
+    let mut no = id;
+    no[265] = 0;
+    assert_eq!(power_transitions(&no, 50_000), None, "the controller does not do it by itself");
+    let mut long = id;
+    long[263] = 0xFF;
+    assert!(power_transitions(&long, 50_000).is_some(), "more states than there are entries");
+    let s = set_power_transitions(3, 0x8000_1000);
+    assert_eq!((s.0[10], s.0[11], s.prp1()), (0x0c, 1, 0x8000_1000));
+}
+
+/// CDW10 of Abort: the queue in 15:0, the command in 31:16. Mutation: swap them.
+#[test]
+fn an_abort_names_a_queue_and_a_command() {
+    let s = abort(9, 3, 0xABCD);
+    assert_eq!((s.cid(), s.nsid(), s.0[10]), (9, 0, 0xABCD_0003));
+}
+
+/// What erases one namespace and nothing else. `id` is Identify Controller.
+/// Mutants `nvme-sanitize-others-erased`, `nvme-format-others-erased`, `nvme-unlisted-namespaces-ignored`.
+#[test]
+fn erase_reaches_one_namespace() {
+    const BLOCKS: Option<OwnErase> = Some(OwnErase::Sanitize(SanitizeHow::Blocks));
+    const KEY: Option<OwnErase> = Some(OwnErase::Sanitize(SanitizeHow::Key));
+    const FORMAT: Option<OwnErase> = Some(OwnErase::Format);
+    // CMIC, OACS, SANICAP, FNA.
+    let set = |cmic, oacs, sanicap, fna| {
+        let mut id = [0u8; 4096];
+        (id[76], id[256], id[328], id[524]) = (cmic, oacs, sanicap, fna);
+        decode_erase(&id)
+    };
+    // Alone in its subsystem, and with others beside it.
+    let both = |s: EraseSet| (s.own_erase(true), s.own_erase(false));
+    assert_eq!(both(set(0, 0b10, 0b111, 0)), (BLOCKS, FORMAT));
+    assert_eq!(both(set(0, 0, 0b101, 0)), (KEY, None));
+    assert_eq!(both(set(0, 0, 0b100, 0)), (None, None), "an overwrite");
+    for fna in [0b01, 0b10, 0b11] {
+        assert_eq!(both(set(0, 0b10, 0, fna)), (FORMAT, None), "a format of all of them");
+    }
+    assert_eq!(both(set(0, 0b10, 0, 0b100)), (FORMAT, FORMAT));
+
+    let (plain, lists, shared) = (set(0, 0, 2, 0), set(0b10, 0b1000, 2, 0), set(0b10, 0, 2, 0));
+    assert_eq!((plain.alone(true, None), plain.alone(false, None)), (true, false));
+    assert_eq!((lists.alone(true, Some(true)), lists.alone(true, Some(false)), lists.alone(false, Some(true))), (true, false, false));
+    assert!(!lists.alone(true, None), "the list that would say so did not read");
+    assert!(!shared.alone(true, None), "another controller may have some");
+    let mut list = [0u8; 4096];
+    assert!(!lists_one(&list));
+    list[0] = 7;
+    assert!(lists_one(&list));
+    list[5] = 1;
+    assert!(!lists_one(&list));
+}
+
+/// The layouts of the four commands of an erase, and the log that says how far it is.
+/// Mutants `nvme-sanitize-no-way-back`, `nvme-format-keeps-data`, `nvme-sanitize-failure-is-done`.
+#[test]
+fn erase_encoding() {
+    let s = sanitize(5, SanitizeHow::Blocks);
+    assert_eq!((s.opcode(), s.cid(), s.nsid(), s.0[10]), (0x84, 5, 0, 0b1010));
+    assert_eq!((sanitize(5, SanitizeHow::Key).0[10], leave_sanitize_failure(5).0[10]), (0b1100, 1));
+    // The format it has now: index 1, or 17 with its upper bits in FLBAS 6:5. User data erase in SES.
+    let f = format_erase(6, 3, 0b0001);
+    assert_eq!((f.opcode(), f.nsid(), f.0[10]), (0x80, 3, 1 << 9 | 1));
+    assert_eq!(format_erase(6, 3, 0b0010_0001).0[10], 1 << 12 | 1 << 9 | 1);
+    let l = get_log(7, LID_SANITIZE, SANITIZE_LOG_BYTES as u32, 0x9000_1000);
+    assert_eq!((l.opcode(), l.nsid(), l.prp1(), l.0[10]), (0x02, u32::MAX, 0x9000_1000, 7 << 16 | 0x81));
+    let state = |status: u8| {
+        let mut log = [0u8; SANITIZE_LOG_BYTES];
+        (log[0], log[1], log[2], log[3]) = (0x34, 0x12, status, 0xFF);
+        sanitize_state(&log)
+    };
+    // Bits 7:3 count the passes of an overwrite.
+    assert_eq!([0, 1, 2, 3, 4].map(|s| state(0xA8 | s).unwrap()),
+        [SanitizeState::Never, SanitizeState::Done, SanitizeState::Running(0x1234), SanitizeState::Failed, SanitizeState::Done]);
+    assert_eq!((state(5), state(7)), (None, None));
+}
+
+const ADMIN_LISTED: [&str; 8] = ["set_power_transitions", "abort", "identify", "set_number_of_queues", "create_io_cq", "create_io_sq", "delete_io_sq", "delete_io_cq"];
 
 /// **Discriminates.** NVMe 1.4 admin opcodes 0x10 (Firmware Commit), 0x11 (Firmware Image Download) and the vendor range from 0xC0 are not the opcode of any admin constructor or constant.
 #[test]
@@ -516,9 +696,26 @@ fn admin_set_has_no_firmware() {
         create_io_sq(1, 1, 8, 0, 1).opcode(),
         delete_io_sq(1, 1).opcode(),
         delete_io_cq(1, 1).opcode(),
+        abort(1, 1, 1).opcode(),
+        set_power_transitions(1, 0).opcode(),
+        get_log(1, LID_SANITIZE, 32, 0).opcode(),
+        sanitize(1, SanitizeHow::Key).opcode(),
+        leave_sanitize_failure(1).opcode(),
+        format_erase(1, 1, 0).opcode(),
     ];
-    assert_eq!(admin, [0x06, 0x09, 0x05, 0x01, 0x00, 0x04]);
-    let consts = [OP_ADMIN_DELETE_SQ, OP_ADMIN_CREATE_SQ, OP_ADMIN_DELETE_CQ, OP_ADMIN_CREATE_CQ, OP_ADMIN_IDENTIFY, OP_ADMIN_SET_FEATURES];
+    assert_eq!(admin, [0x06, 0x09, 0x05, 0x01, 0x00, 0x04, 0x08, 0x09, 0x02, 0x84, 0x84, 0x80]);
+    let consts = [
+        OP_ADMIN_DELETE_SQ,
+        OP_ADMIN_CREATE_SQ,
+        OP_ADMIN_DELETE_CQ,
+        OP_ADMIN_CREATE_CQ,
+        OP_ADMIN_IDENTIFY,
+        OP_ADMIN_SET_FEATURES,
+        OP_ADMIN_ABORT,
+        OP_ADMIN_GET_LOG,
+        OP_ADMIN_FORMAT,
+        OP_ADMIN_SANITIZE,
+    ];
     for op in admin.into_iter().chain(consts) {
         assert!(op != 0x10 && op != 0x11 && op < 0xC0, "admin opcode {op:#x}");
     }
@@ -538,6 +735,13 @@ fn bring_up_uses_listed_admin() {
         calls += 1;
     }
     assert!(calls >= 4, "the scan found {calls} admin calls");
+    // What destroys data is sent from one place, for an installer's erase.
+    let (before, own) = nvme.split_once("impl OwnErase for Nvme {").expect("the erase");
+    let (own, after) = own.split_once("\n}\n").unwrap();
+    for name in ["sanitize(", "format_erase(", "leave_sanitize_failure"] {
+        assert_eq!(own.matches(&format!("proto::{name}")).count(), 1, "{name}");
+        assert!(![before, after].iter().any(|s| s.contains(&format!("proto::{name}"))), "{name} outside the erase");
+    }
     assert_eq!(nvme.matches("fn admin(").count(), 1);
     assert!(!nvme.contains("pub fn admin(") && !nvme.contains("pub(crate) fn admin("));
     for file in [nvme, include_str!("../../../../crates/drivers/block/src/nvme_boot.rs"), include_str!("../../../../crates/drivers/block/src/nvme_route.rs")] {
@@ -557,6 +761,8 @@ fn leased_drivers_disarm_on_release() {
         ("ahci", include_str!("../../../../crates/drivers/block/src/ahci_boot.rs")),
         ("virtio-snd", include_str!("../../../../crates/drivers/virtio/src/virtio/snd.rs")),
         ("virtio-net", include_str!("../../../../crates/drivers/virtio/src/virtio/net.rs")),
+        ("virtio-blk", include_str!("../../../../crates/drivers/virtio/src/virtio/blk.rs")),
+        ("virtio-gpu", include_str!("../../../../crates/drivers/virtio/src/virtio/gpu.rs")),
     ];
     for (name, src) in sources {
         let leases = src.matches("Lease::new(").count();

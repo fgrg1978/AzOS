@@ -3,15 +3,62 @@
 # crates/drivers/usb/Kconfig.usb — USB host stack and class drivers
 
 config USB_POLL_MS
-    int "USB service period (ms): how often the usb task drains the controller"
+    int "USB service period (ms): how often the usb task looks at a controller nobody announces"
     range 1 1000
     default 10
     help
       kernel/src/boot/usb.rs: the `usb` task calls the USB core's service
       (events, port changes, enumeration, pipe submissions and completions)
-      this often while the controller is polled (no MSI-X route yet). A
-      device is noticed within one period of a plug; a transfer a class
-      driver queued starts within one period. Only with USB_XHCI or USB_DWC2.
+      at least this often. An xHCI on PCI interrupts (MSI-X, or MSI) and is
+      served at once; the period then only times what is under way (it is
+      USB_WATCHDOG_MS while nothing is), and after three interrupts lost in a row the controller is
+      polled. Polled from the start: a DWC2, an xHCI of the device tree, and
+      one no message route reaches. There a device is noticed, and a
+      transfer answered, within one period. Only with USB_XHCI or USB_DWC2.
+
+config USB_WATCHDOG_MS
+    int "USB: longest sleep of the usb task while nothing is under way (ms)"
+    range 10 10000
+    default 1000
+    help
+      kernel/src/boot/usb.rs, crates/drivers/usb/src/rest.rs: with every
+      controller interrupting, no transfer that may time out, no device being
+      set up and no key held, the usb task sleeps until an interrupt, and
+      wakes this often in case one was lost. The debug console
+      (USB_XHCI_DBC) looks this often whether another machine is there. Longer: fewer wakeups of an idle
+      machine. Shorter: a key whose interrupt was lost waits less; after one
+      loss the period is USB_POLL_MS until an interrupt comes again. Only
+      with USB_XHCI.
+
+config USB_AUTOSUSPEND_MS
+    int "USB: milliseconds a keyboard is silent before its port is suspended (0: never)"
+    range 0 3600000
+    default 2000 if USE_WEARABLE || USE_IOT_HMI || PRESET_LAPTOP
+    default 0
+    help
+      crates/drivers/usb/src/usbcore/power.rs. A keyboard on a root port of an
+      xHCI that can wake its port (it says so in its configuration), with no
+      key held and nothing said for this long, is suspended: no more traffic
+      or power for polling it, and the controller may idle. The next key wakes
+      it, about 30 ms later. Never a mouse, which would lose its first
+      movement, a keyboard behind a hub or one still asked for its code
+      (USB_HID_CONFIRM), nor a disk or a network adapter.
+      WARNING: some keyboards lose the key that wakes them, so the first
+      letter after a pause is missing; one that does not wake at all is reset
+      and left on. So 0 is the default, except in the presets that run from
+      a battery (wearable, IoT/HMI, laptop). Set 0 there too if a key is lost. Only
+      with USB_XHCI and USB_HID.
+
+config USB_XHCI_IMOD_NS
+    int "xHCI: nanoseconds between two interrupts at least (interrupt moderation)"
+    range 0 16383750
+    default 40000
+    help
+      crates/drivers/usb/src/xhci/controller.rs programs it in steps of
+      250 ns. Events that come closer together share an interrupt: fewer
+      wakeups of the usb task under load, and that much more latency for a
+      key or a completion at worst. 0: every event may interrupt. Only with
+      USB_XHCI.
 
 config USB_ADMIT_WITHOUT_ROWS
     bool "USB: devices bind class drivers when the topology has no [usb.*] row"
@@ -62,8 +109,9 @@ config USB_FAULT_STRIKES
       crates/drivers/usb/src/usbcore/budget.rs. How many times a class driver
       may give up on a device on the same physical port, within
       USB_FAULT_WINDOW_S of the previous strike, before the port is ignored
-      for USB_FAULT_BAN_S. 1 bans on the first. Read only with USB_FAULT_BAN;
-      the core reads it in every USB build, so it is always defined.
+      for USB_FAULT_BAN_S. 1 bans on the first. With or without
+      USB_FAULT_BAN, a disk its driver gave up on is reset and enumerated
+      again fewer than this many times within that window.
 
 config USB_FAULT_WINDOW_S
     int "USB: seconds a strike against a port is remembered"
@@ -75,7 +123,8 @@ config USB_FAULT_WINDOW_S
       port's next one comes later than this after it, so devices that fail
       once a day never add up. Longer remembers a slow offender, at the cost
       of banning a port that failed for unrelated reasons weeks apart.
-      Read only with USB_FAULT_BAN; always defined, as the core reads it.
+      Read with USB_FAULT_BAN, and with or without it for the resets of a
+      device its driver gave up on (USB_FAULT_STRIKES).
 
 config USB_FAULT_BAN_S
     int "USB: seconds a banned port is ignored"
@@ -88,6 +137,28 @@ config USB_FAULT_BAN_S
       a clean budget. It is also the time a port is ignored after it used up
       its enumeration attempts (a device or hub that never answers), with or
       without USB_FAULT_BAN.
+
+config USB_HID_BOOT_MS
+    int "USB keyboard: milliseconds after the USB host starts that count as boot"
+    range 0 60000
+    default 3000
+    help
+      crates/drivers/usb/src/confirm.rs. The first keyboard, and the first
+      serial console, found within this time of the USB host's first turn was
+      present at boot and needs no code. It covers a keyboard behind a hub, whose ports power up after
+      the host starts; a longer time lets a device plugged in just after boot
+      pass for the machine's own. 0 asks every keyboard for a code.
+      Only with USB_HID_CONFIRM.
+
+config USB_HID_CONFIRM_S
+    int "USB keyboard: seconds to type the code"
+    range 10 600
+    default 60
+    help
+      crates/drivers/usb/src/confirm.rs. How long the code of a device
+      plugged in after boot stays on the trusted screen. When it runs out the
+      device is refused until it is plugged in again. A wrong code brings a
+      new one and does not extend the time. Only with USB_HID_CONFIRM.
 
 config USB_HID_REPEAT_DELAY_MS
     int "USB keyboard: milliseconds a key is held before it repeats"
@@ -133,15 +204,41 @@ config USB_MSC_TIMEOUT_MS
       its status) that has not finished after this long is recalled and the
       stick goes through Reset Recovery; the command then runs once more, and
       a second timeout (or one of the recovery's own control requests) fails
-      the disk: every command it holds ends in an I/O error and no new one is
-      started until the stick is unplugged. It is also how long a unit may
-      take to become ready (spinning up, or reporting a medium change) before
-      it is given up on at plug time. Only with USB_HOST.
+      the disk: the command it holds ends in an I/O error, and the device is
+      reset and comes back as a new disk, fewer than USB_FAULT_STRIKES times
+      within USB_FAULT_WINDOW_S. It is also how long a unit may take to
+      become ready (spinning up, or reporting a medium change) before it is
+      given up on at plug time, or a command to a disk that spun down fails.
+      A cache flush has USB_MSC_FLUSH_TIMEOUT_MS. Only with USB_HOST.
+
+config USB_MSC_FLUSH_TIMEOUT_MS
+    int "USB mass storage: milliseconds a cache flush may take"
+    range 1000 300000
+    default 60000
+    help
+      crates/drivers/usb/src/class/msc.rs: SYNCHRONIZE CACHE writes back all
+      the device still holds, which on a slow stick after a long copy takes
+      far longer than any other command. Below what the device needs, the
+      flush at the end of an installation fails and the disk is reset. An
+      orderly power-off has USB_MSC_POWEROFF_MS instead. Only with USB_HOST.
+
+config USB_MSC_POWEROFF_MS
+    int "USB mass storage: milliseconds an orderly power-off gives all the disks"
+    range 1000 300000
+    default 20000
+    help
+      kernel/src/boot/usb.rs, crates/drivers/usb/src/class/msc.rs: one limit
+      for everything a power-off or a reboot still does on USB disks: the
+      mounted volume written back and every cache flushed, all disks side by
+      side. A disk that has not answered by then is not recovered or reset;
+      the console names it and the machine goes down. Longer saves the
+      writes of a slow stick after a big copy; shorter turns a machine with
+      a broken one off sooner. Only with USB_HOST.
 
 config USB_MSC_MEDIUM_CHANGE
     bool "USB mass storage: a medium change retires the mount and re-identifies the unit"
     default y if !SECURITY_GENERAL
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER
+    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE || PRESET_GATEWAY || USE_DESKTOP || PRESET_SERVER
     default n
     depends on USB_STORAGE
     help
@@ -212,9 +309,52 @@ config USB_XHCI
       controller is found by the hardware bus: a PCI function of class
       0C:03:30, a device-tree node `generic-xhci`, or `snps,dwc3` with
       `dr_mode = "host"` (any other mode is a gadget port and is refused).
-      Events are drained by the `usb` kernel task (polled); an MSI-X route
-      is a test-week item. QEMU: `-device qemu-xhci`.
+      The `usb` kernel task drains the events: woken by MSI-X or MSI on PCI,
+      polled where neither reaches and on the device tree (USB_POLL_MS).
+      QEMU: `-device qemu-xhci`.
       n: no controller is driven and the USB core has nothing to run on.
+
+config USB_XHCI_DBC
+    # cargo-feature: usb-xhci-dbc
+    bool "xHCI Debug Capability: the console over a USB 3 debug cable"
+    default n
+    depends on USB_XHCI && !CONSOLE_LOCKDOWN
+    help
+      Kernel feature `usb-xhci-dbc` (crates/drivers/usb/src/xhci/dbc.rs,
+      kernel/src/boot/usb/dbc.rs). A PC or a board with no serial port has a
+      console all the same: most xHCI controllers can show themselves as a
+      USB device on one of their USB 3 ports. Join that port to another
+      machine with a USB 3 A-to-A debug cable (no VBUS wire). On Linux the
+      `usb_debug` driver makes a serial port of it. It carries what the
+      console says from the start of the controller on (the newest
+      USB_XHCI_DBC_BYTES until somebody reads), works without the USB host
+      stack, and a kernel that halts sends its last lines itself. The first
+      controller that has the capability is used; the others are said to
+      have none, or are left alone. The port is not a host port while the
+      cable is in it.
+      Security: whoever plugs a cable in reads the console, as on a serial
+      port. Only output, unless USB_XHCI_DBC_INPUT. Not with CONSOLE_LOCKDOWN.
+      QEMU's controller has no such capability.
+      n: no code, and the capability stays off.
+
+config USB_XHCI_DBC_INPUT
+    bool "xHCI Debug Capability: take input from the other machine"
+    default n
+    depends on USB_XHCI_DBC && RECOVERY_CONSOLE
+    help
+      kernel/src/boot/usb/dbc.rs. y: what the other machine sends is typed at
+      the console, as on a serial port, with nothing asked first: for a
+      machine that is being repaired. n: no transfer is ever queued for it, so
+      none of it reaches memory.
+
+config USB_XHCI_DBC_BYTES
+    int "xHCI Debug Capability: bytes of console output kept for the reader"
+    range 512 262144
+    default 16384
+    help
+      kernel/src/boot/usb/dbc.rs: the ring the output waits in. When nobody
+      reads, the oldest bytes make room, so a machine that connects late sees
+      the last of them. Only with USB_XHCI_DBC.
 
 config USB_DWC2
     # cargo-feature: usb-dwc2
@@ -309,6 +449,42 @@ config USB_HID_REFUSE_COMPOSITE
       n: such a device binds. A keyboard with vendor-specific interfaces (a
       gaming keyboard's lighting) is not affected.
 
+config USB_HID_CONFIRM
+    bool "USB: a keyboard or serial console plugged in after boot must type a code"
+    default y if USE_GENERIC || USE_DESKTOP || USE_SERVER || USE_GATEWAY || USE_IOT_HMI || USE_WEARABLE
+    default n
+    depends on USB_HID || USB_CDC_CONSOLE
+    help
+      crates/drivers/usb/src/confirm.rs, crates/drivers/usb-hid/src/guard.rs.
+      y: the first keyboard present at boot works (USB_HID_BOOT_MS); any
+      other sends no key until a person types on it the six digits the
+      trusted screen shows, then Enter, within USB_HID_CONFIRM_S. This stops
+      a device that poses as a keyboard to type commands: it can copy the ids
+      of an allowed keyboard, but it cannot read the screen. Keys typed
+      before that go nowhere, modifiers and the Secure Attention chord
+      included; a pointer works at once. A device plugged in after boot that
+      becomes the console (USB_CDC_CONSOLE) is asked too, and gets no output
+      before. A keyboard plugged in again is asked again; one on a root port
+      that never left it stays accepted over a reset of the controller (one
+      behind a hub is asked, nobody can tell whether it left). Three wrong
+      codes in a row from one root port refuse the device and show no code
+      for that port for a minute, twice as long after each further refusal.
+      Devices are asked one at a time, the root port asked longest ago
+      first, and the screen names the port. A USB hub shares its port's
+      turn and attempts. A device that has keys and
+      cannot type digits (a presenter, a security key that types) is let in
+      by a signed `[usb.*]` row with its vid, its pid and class 3, or for as
+      long as it stays plugged in by typing the code on an accepted
+      keyboard (USB, PS/2 or virtio) with Ctrl and Alt held. The code
+      typed there without them has reached a program and is replaced.
+      Decisions are records of the rule
+      `usb-authorize` (reasons 10 to 17). The code is on the trusted plane of
+      the screen (HMI_TRUSTED_PLANE) or, without one, on the board's UART;
+      where neither can show it, the device is refused. Both placements of the driver
+      (DRV_USB_HID_PLACEMENT) pass the same check in the kernel. n: a
+      keyboard types as soon as it is plugged in. Default n for the Robot,
+      Industrial and Automotive presets.
+
 choice DRV_USB_HID_PLACEMENT
     prompt "USB HID class driver: placement"
     depends on USB_HID
@@ -358,15 +534,16 @@ config USB_RING3
       `usb-ring3`: the region and the door task of kernel/src/boot/usb_ring3.rs.
 
 config USB_HID_RING3_WINDOW_KB
-    int "USB HID driver in ring 3: DMA window (KiB)"
+    int "USB HID driver in ring 3: DMA window of each controller (KiB)"
     depends on DRV_USB_HID_PLACEMENT_RING3
     range 64 4096
     default 64
     help
-      The memory the controller reaches for the ring-3 HID driver: one page
+      The memory one controller reaches for the ring-3 HID driver, and no
+      other controller does; there are USB_HC_MAX such slices. One page
       per interface for its descriptor and report buffers (USB_HID_MAX_IFACES
       of them) fits well below the default. Rounded up to 64 KiB, the largest
-      page the kernel maps for a device, so the window is one mapping.
+      page the kernel maps for a device, so a slice is one mapping.
 
 config USB_STORAGE
     # cargo-feature: usb-storage
@@ -379,22 +556,55 @@ config USB_STORAGE
       adapter crates/drivers/usb-msc/src/usb_msc.rs, kernel/src/boot/usb.rs).
       The mass-storage class driver of the USB host: an interface of class 8,
       subclass 6, protocol 0x50 (Bulk-Only Transport) becomes a block device
-      behind the request layer: INQUIRY, TEST UNIT READY, READ CAPACITY(10),
-      READ(10), WRITE(10) and SYNCHRONIZE CACHE(10), one command at a time
-      (the transport has no tags), 512-byte blocks, media up to 2 TiB. A
-      stick of USB Attached SCSI (protocol 0x62) is detected and declined.
+      behind the request layer: INQUIRY, TEST UNIT READY, READ CAPACITY,
+      READ, WRITE (the 16-byte commands past 2^32 blocks) and SYNCHRONIZE
+      CACHE(10), one command at a time (Bulk-Only has no tags), logical
+      blocks of 512 bytes to 4 KiB. A drive on a SuperSpeed port that also
+      has USB Attached SCSI is driven that way (USB_STORAGE_UAS).
       It has a request queue of its own and never replaces the boot block
-      device. One disk at a time; a command that outlives USB_MSC_TIMEOUT_MS,
+      device. USB_MSC_MAX disks at a time; a command that outlives USB_MSC_TIMEOUT_MS,
       or a transport error (a phase error, a CSW that does not match), goes
       through Reset Recovery (the bulk pipes reopened, Bulk-Only Mass Storage
       Reset, both halts cleared) and runs again, once; a second failure, or a
-      recovery the stick refuses, fails the disk until it is unplugged. The
+      recovery the stick refuses, fails the disk, and the device is reset and
+      enumerated again (USB_MSC_TIMEOUT_MS). The
       kernel prints the disk when it is ready, then mounts its volume at /usb
       (USB_STORAGE_VOLUME) or reads its sector 0. An orderly power-off sends
       it SYNCHRONIZE CACHE. QEMU:
       `-device qemu-xhci -drive if=none,id=u,file=disk.img
       -device usb-storage,drive=u`.
       n: the class driver is not registered and a stick is only listed.
+
+config USB_STORAGE_UAS
+    bool "USB mass storage: USB Attached SCSI where the drive has it"
+    default n
+    depends on USB_STORAGE
+    help
+      crates/drivers/usb/src/class/msc/uas.rs. y: a drive on a SuperSpeed
+      port with a USB Attached SCSI setting (protocol 0x62) and bulk streams,
+      behind an xHCI that has them too, takes USB_STORAGE_UAS_TAGS commands
+      at once and in any order; Bulk-Only makes each wait for the one before
+      it. Many bridges get it wrong: the first transport error or command
+      that times out ends its use for that device, which goes on as Bulk-Only
+      with the commands it held (the console says so), or is reset when it
+      has no such setting. A bridge known to be bad is kept off it by a
+      signed row, `[usb.NAME]` with its vid, its pid and
+      transport = "bulk-only". On a high-speed port, behind a DWC2 or without
+      streams a drive with both is Bulk-Only, and one with USB Attached SCSI
+      alone is left without a driver. QEMU: `-device qemu-xhci
+      -device usb-uas,id=u -device scsi-hd,bus=u.0,drive=d`.
+      n: every drive is Bulk-Only.
+
+config USB_STORAGE_UAS_TAGS
+    int "USB Attached SCSI: commands a drive is given at once"
+    range 1 8
+    default 4
+    help
+      crates/drivers/usb/src/class/msc.rs: each has a stream on the drive's
+      pipes and a data buffer of USB_MSC_XFER_KB, allocated while such a
+      drive is there. A drive or a controller with fewer streams gets fewer.
+      Never more than USB_PIPE_DEPTH (the build asserts it). Only with
+      USB_STORAGE_UAS.
 
 config USB_STORAGE_VOLUME
     # cargo-feature: usb-storage-volume
@@ -474,7 +684,7 @@ config USB_SMSC95XX
       USB network function up holds it), with DHCP when CONFIG.INI asks for
       it, as a CDC function would. The MAC address is the device tree's
       `local-mac-address` of the `usb424,ec00` node (the Pi firmware fills it
-      in), else a locally administered one from the entropy pool. Not
+      in), else a locally administered one (NET_MAC_DEVICE). Not
       driven: link-state tracking (the NIC is up while the function is
       present), checksum offload, multicast hash filtering, the EEPROM,
       suspend. QEMU has no LAN95xx model: the driver is exercised by
@@ -516,7 +726,8 @@ config USB_CDC_CONSOLE
       Security: a device that presents itself as a CDC-ACM function can type at
       the console, as a USB keyboard can (USB_HID); and the console's output,
       which can carry anything the system prints, goes to whatever answers as
-      that function. Off by default; turn it on for a machine whose USB ports
+      that function. With USB_HID_CONFIRM only the one present at boot does
+      that at once; a later one first types a code. Off by default; turn it on for a machine whose USB ports
       are not reachable by strangers, or whose console shell is not logged in.
       Needs a device that answers CDC-ACM (see USB_CDC for how it is tested).
       n: the serial function is a plain uart.2 port.

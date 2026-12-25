@@ -6,7 +6,9 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use azos_devif::fs::REGION_GUID_BYTES;
 use azos_devif::{IdlError, IdlResult, MsgDesc, Transport};
+use azos_drv_api::partition::GuidText;
 use azos_records::{kprintln, kwarn};
 use azos_fs::endpoint::{EndpointFs, Link, REGION_BYTES};
 use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
@@ -18,6 +20,10 @@ use crate::call_task::CallTask;
 const ENDPOINT: &[u8] = b"ext4";
 /// How long a client waits for the server: Kconfig `FS_EXT4_RING3_REPLY_MS`.
 const REPLY_MS: u64 = azos_limits::FS_EXT4_RING3_REPLY_MS as u64;
+
+/// The region holds what a call moves, and ends with the GUID of the partition to serve.
+const REGION_PAGES: usize = (REGION_BYTES + REGION_GUID_BYTES).div_ceil(azos_arch::PAGE_SIZE);
+const REGION_LEN: usize = REGION_PAGES * azos_arch::PAGE_SIZE;
 
 static FS: EndpointFs = EndpointFs::new(azos_fs::vfs::FS_TYPE_EXT4);
 static LINK: KernelLink = KernelLink;
@@ -75,12 +81,12 @@ impl KernelLink {
     /// Copy `len` bytes at `off`. Bytes are taken once: ring 3 may write the region at any time.
     fn copy(&self, off: usize, buf: *mut u8, len: usize, into_region: bool) -> bool {
         let base = REGION.load(Ordering::Acquire);
-        if base == 0 || off.checked_add(len).is_none_or(|end| end > REGION_BYTES) {
+        if base == 0 || off.checked_add(len).is_none_or(|end| end > REGION_LEN) {
             return false;
         }
         let at = (base + off) as *mut u8;
         // SAFETY: `[off, off + len)` lies inside the kernel-owned region of
-        // `REGION_BYTES` bytes created once and never freed; `buf` is the
+        // `REGION_LEN` bytes created once and never freed; `buf` is the
         // caller's slice of `len` bytes; the two do not overlap.
         unsafe {
             if into_region {
@@ -126,8 +132,7 @@ pub(crate) fn install_region() {
     if !azos_topology::get().is_some_and(|t| t.volumes().iter().any(|v| v.format == VolumeFormat::Ext4)) {
         return;
     }
-    let pages = REGION_BYTES.div_ceil(azos_arch::PAGE_SIZE);
-    let Some((obj, phys)) = memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
+    let Some((obj, phys)) = memobj_create_kernel(REGION_PAGES, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
         kwarn!("[EXT4] no memory for the shared region: the ext4 volume is not served");
         return;
     };
@@ -149,8 +154,12 @@ pub(crate) fn install_mounts() {
         kwarn!("[EXT4] volume {}: no shared region, not mounted at {}", row.name.as_str(), at);
         return;
     }
-    if azos_drv_block::partition::partition(u32::from(row.partition) - 1).is_none() {
-        kprintln!("[EXT4] volume {}: partition {} is not on this medium, not mounted", row.name.as_str(), row.partition);
+    let guid = GuidText(&row.partition);
+    if azos_drv_block::registry::find(&row.partition).is_none() {
+        kprintln!("[EXT4] volume {}: partition {} is on no disk, or on two, not mounted", row.name.as_str(), guid);
+        return;
+    }
+    if !LINK.put(REGION_LEN - REGION_GUID_BYTES, &row.partition) {
         return;
     }
     FS.attach(&LINK);
@@ -158,7 +167,7 @@ pub(crate) fn install_mounts() {
         Ok(()) => kprintln!(
             "[EXT4] volume {} (partition {}) mounted read-only at {}, served by EXT4D.ELF on endpoint.ext4",
             row.name.as_str(),
-            row.partition,
+            guid,
             at
         ),
         Err(()) => kwarn!("[EXT4] volume {}: the mount table is full, not mounted at {}", row.name.as_str(), at),

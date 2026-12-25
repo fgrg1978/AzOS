@@ -20,7 +20,8 @@ use azos_power::*;
 
 use crate::kern::Kern;
 use crate::policy::*;
-use battery::{Estimator, Sample};
+use azos_devif::powermon::Record;
+use battery::Estimator;
 use degrade::{select, watch, Row, Rows};
 
 fn opp(f: u32, c: u16, p: u32) -> Opp {
@@ -83,17 +84,17 @@ impl PowerPolicy for Sim {
     fn set_power_cap(&mut self, d: u32, mw: u32) -> u32 {
         self.0.set_power_cap(d, mw)
     }
-    fn set_parked(&mut self, mask: u64) -> u32 {
-        self.0.set_parked(mask)
+    fn set_parked(&mut self, word: u32, bits: u64) -> u32 {
+        self.0.set_parked(word, bits)
     }
-    fn set_qos_domains(&mut self, class: u32, domains: u32) -> u32 {
-        self.0.set_qos_domains(class, domains)
+    fn set_qos_domains(&mut self, class: u32, word: u32, bits: u64) -> u32 {
+        self.0.set_qos_domains(class, word, bits)
     }
     fn report_battery(&mut self, soc: u32, level: u32) -> u32 {
         self.0.report_battery(soc, level)
     }
     fn state(&self, sel: u32) -> u64 {
-        self.0.policy.state_word(&self.0.model, EnergyMode::Balanced, |_| 255, sel as u64).unwrap_or(WORD_ERR)
+        self.0.policy.state_word(&self.0.model, EnergyMode::Balanced, |_| 255, sel).unwrap_or(WORD_ERR)
     }
     fn stats(&self, sel: u32) -> u64 {
         self.0.policy.stats_word(0, 0, sel as u64).unwrap_or(WORD_ERR)
@@ -113,28 +114,17 @@ fn plan_on(sim: &mut Sim, base: Preset, level: u8) -> (Plan, Outcome, Vec<Decisi
 }
 
 /// Pack voltage (mV) for `tenths` of a percent at rest, with `current_ma` flowing. Inverse of the model's curve.
-fn volts(tenths: i32, current_ma: u32) -> u32 {
+fn volts(tenths: i32, current_ma: i32) -> u32 {
     let cell = (3_000..=4_200u32).find(|v| battery::ocv_tenths(*v) >= tenths).unwrap();
-    cell * battery::CELLS - current_ma * battery::R_INT_MOHM / 1_000
+    (i64::from(cell * battery::CELLS) - i64::from(current_ma) * battery::R_INT_MOHM / 1_000) as u32
 }
 
-fn sample(tenths: i32, current_ma: u32, mah_used: u32) -> Sample {
-    Sample { voltage_mv: volts(tenths, current_ma), current_ma, mah_used }
+fn sample(tenths: i32, current_ma: i32, charge_mah: i32) -> Record {
+    Record { voltage_mv: volts(tenths, current_ma), current_ma, charge_mah, epoch: 1, overrange: false }
 }
 
 mod charge {
     use super::*;
-
-    #[test]
-    fn the_record_is_read_little_endian_and_a_short_one_is_refused() {
-        let rec = [0x10, 0x20, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12, 55, 0, 0, 0];
-        assert_eq!(
-            Sample::parse(&rec),
-            Some(Sample { voltage_mv: 0x2010, current_ma: 0x1234, mah_used: 0x1234_5678 })
-        );
-        assert_eq!(Sample::parse(&rec[..7]), None);
-        assert_eq!(Sample::parse(&[]), None);
-    }
 
     #[test]
     fn the_voltage_curve_is_monotonic_and_bounded() {
@@ -211,14 +201,60 @@ mod charge {
         assert!((69..=70).contains(&soc), "pulled to the curve: {soc}");
     }
 
+    /// The monitor restarted: another epoch, its count from 0. Canary `power-epoch-ignored`: the count that fell reads as
+    /// charge that came back.
     #[test]
     fn a_monitor_that_started_over_is_anchored_again() {
         let mut e = Estimator::new();
         e.update(sample(900, 1_000, 0));
         e.update(sample(800, 1_000, 500));
-        // The driver restarted: its count went back to 10.
-        let soc = e.update(sample(400, 1_000, 10));
+        let soc = e.update(Record { epoch: 2, ..sample(400, 1_000, 10) });
         assert!((38..=42).contains(&soc), "{soc}");
+    }
+
+    /// A pack that charges gains what the count says, and the drop correction takes the charger's push off the voltage.
+    #[test]
+    fn a_charging_pack_gains() {
+        let mut e = Estimator::new();
+        assert_eq!(e.update(sample(500, -1_000, 0)), 50);
+        assert_eq!(e.update(sample(500, -1_000, -360)), 60);
+        for k in 1..60 {
+            e.update(sample(1_000, -1_000, -360 - k * 100));
+        }
+        assert_eq!(e.update(sample(1_000, 1_000, -360 - 5_900 + 360)), 90, "a full pack discharges from full");
+    }
+
+    /// One mAh a sample is less than a tenth of a percent: the steps add up all the same.
+    #[test]
+    fn small_steps_add_up() {
+        let mut e = Estimator::new();
+        for mah in 0..=360 {
+            e.update(sample(1_000, 1_000, mah));
+        }
+        assert_eq!(e.update(sample(1_000, 1_000, 360)), 90);
+    }
+
+    /// The count is a lower bound after an over-range sample: the first full rest takes the voltage whole, not a step
+    /// towards it. Canary `power-overrange-forgotten`.
+    #[test]
+    fn overrange_ends_at_the_next_rest() {
+        let run = |overrange| {
+            let mut e = Estimator::new();
+            e.update(sample(900, 1_000, 0));
+            e.update(Record { overrange, ..sample(900, 3_200, 36) });
+            (0..battery::REST_SAMPLES).map(|_| e.update(sample(500, 0, 36))).last().unwrap()
+        };
+        assert_eq!((run(true), run(false)), (50, 84));
+    }
+
+    /// An over-range sample is not a pack at rest.
+    #[test]
+    fn overrange_is_not_rest() {
+        let mut e = Estimator::new();
+        e.update(sample(900, 1_000, 0));
+        for _ in 0..40 {
+            assert_eq!(e.update(Record { overrange: true, ..sample(100, 0, 0) }), 90);
+        }
     }
 }
 
@@ -606,7 +642,7 @@ mod budgets {
     fn budget_parking_refused_for_admitted_work_parks_nothing() {
         let mut sim = Sim::new(false);
         sim.0.admitted_ppm = 100_000;
-        sim.0.policy.set_parked(&sim.0.model, 0b0010, &[0; 64]).unwrap();
+        sim.0.policy.set_parked(&sim.0.model, 0, 0b0010, &[0; 64]).unwrap();
         let m = Machine::read(&sim).unwrap();
         let b = Budget { power_cap_pct: 100, park: 1, efficient_qos: 0 };
         let mut log = Vec::new();
@@ -641,7 +677,7 @@ mod budgets {
         let m = Machine::read(&sim).unwrap();
         let before = budget_signature(&sim, &m);
         assert_eq!(budget_signature(&sim, &m), before);
-        sim.0.policy.set_parked(&sim.0.model, 0b1000, &[0; 64]).unwrap();
+        sim.0.policy.set_parked(&sim.0.model, 0, 0b1000, &[0; 64]).unwrap();
         assert_ne!(budget_signature(&sim, &m), before);
     }
 }
@@ -697,7 +733,7 @@ mod drain {
             Run { sim: Sim::new(true), est: Estimator::new(), level: 0, trace: Vec::new() }
         }
 
-        fn period(&mut self, s: Sample) -> degrade::Watch {
+        fn period(&mut self, s: Record) -> degrade::Watch {
             let rows = Rows::load(&self.sim).unwrap();
             let w = watch(&mut self.sim, &rows, &mut self.est, self.level, Some(s));
             if w.level != self.level {
@@ -717,7 +753,7 @@ mod drain {
         let mut levels = vec![0u8];
         for k in 0..=100u32 {
             let used = k * 36; // 1 % of 3600 mAh per step
-            let w = r.period(sample(1_000 - 10 * k as i32, 1_000, used));
+            let w = r.period(sample(1_000 - 10 * k as i32, 1_000, used as i32));
             assert_eq!(w.verdict, Some(Verdict::Applied), "{k} % drawn");
             if *levels.last().unwrap() != w.level {
                 levels.push(w.level);
@@ -790,6 +826,37 @@ mod drain {
         let w = watch(&mut sim, &rows(), &mut est, 2, None);
         assert_eq!(w, degrade::Watch { level: 2, soc: None, verdict: None });
         assert_eq!(sim.0.policy.soc_pct(), NONE_U8, "nothing was reported");
+    }
+
+    /// **A dead monitor is not a full pack.** With no reading to believe, the level holds until the kernel finds the last
+    /// report too old, then goes to the strictest row, once: the silence after it is what keeps the kernel's reserve. A
+    /// monitor that comes back is believed again. Canary `power-blind-holds-level`.
+    #[test]
+    fn silent_monitor_ends_at_the_strictest_row() {
+        let mut r = Run::new();
+        assert_eq!(r.period(sample(900, 1_000, 0)).level, 0);
+        let lost = |r: &mut Run| {
+            let rows = Rows::load(&r.sim).unwrap();
+            watch(&mut r.sim, &rows, &mut r.est, r.level, None)
+        };
+        let still = degrade::Watch { level: 0, soc: None, verdict: None };
+        assert_eq!(lost(&mut r), still, "a missed reading or two");
+        assert!(r.sim.0.policy.check_report_age(LIMITS.report_timeout_ticks + 1));
+        let w = lost(&mut r);
+        assert_eq!(w, degrade::Watch { level: 3, soc: Some(90), verdict: Some(Verdict::Applied) }, "the last charge, no other");
+        r.level = w.level;
+        assert_eq!(lost(&mut r), degrade::Watch { level: 3, soc: None, verdict: None }, "said once");
+        assert!(r.sim.0.policy.reserve_active(), "and the report is still too old");
+        assert_eq!(r.period(sample(900, 1_000, 0)).level, 0);
+    }
+
+    /// A monitor that never answered leaves no charge to repeat: the pack is taken as empty.
+    #[test]
+    fn monitor_that_never_spoke_is_empty() {
+        let mut sim = Sim::new(false);
+        assert!(sim.0.policy.check_report_age(LIMITS.report_timeout_ticks + 1));
+        let w = watch(&mut sim, &rows(), &mut Estimator::new(), 0, None);
+        assert_eq!((w.level, w.soc), (3, Some(0)));
     }
 
     #[test]

@@ -6,6 +6,5 @@
 # path	sites
 crates/drivers/cam-ring/src/pool.rs	6
 crates/drivers/ina219/az/src/lib.rs	14
-crates/drivers/sensor/src/lidar.rs	4
 kernel/src/tasks/cam_capture.rs	1
 kernel/src/tasks/ina219_kmod.rs	3

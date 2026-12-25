@@ -97,6 +97,9 @@ impl DmaBuf {
 }
 
 pub trait Memory {
+    /// Turn a class driver's memory to controller `index` ([`crate::class::Claim::controller`]): regions are mapped for it and for no other, so its devices reach none of another's buffers.
+    /// Called with no region held. Returns the highest bus address it reaches. `None`: there is no such controller.
+    fn aim(&mut self, index: u8) -> Option<u64>;
     /// Zeroed, contiguous `len` bytes, a multiple of 4 KiB. Aligned to `align`, mapped, and under `mask`.
     /// Cleaned so a non-snooping device sees the zeroes. `None` when none is free.
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf>;

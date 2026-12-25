@@ -124,9 +124,28 @@ pub fn isolated_cpus() -> usize {
     ISOLATED_CPUS.load(Ordering::Acquire) as usize
 }
 
-/// The real-time CPUs of this boot: [`NOCBS_CPUS`] and `isolcpus`.
+/// The CPU kept for the system out of a real-time set that named every CPU
+/// (Kconfig SCHED_ALL_RT_REFUSE), as a mask. It stays a no-callback CPU for
+/// the quiescent-state rules, which read [`NOCBS_CPUS`]; only the placement
+/// of kernel tasks ([`rt_cpus`]) gives it back.
+static KEPT_CPU: AtomicU64 = AtomicU64::new(0);
+
+pub const ALL_RT: core_::AllRt = core_::AllRt::of_kconfig(azos_limits::SCHED_ALL_RT_REFUSE, azos_limits::SCHED_ALL_RT_WATCH);
+
+/// [`ALL_RT`] for the real-time set `rt` of this boot's possible CPUs.
+pub fn all_rt_plan(rt: usize) -> core_::AllRtPlan {
+    core_::all_rt_plan(ALL_RT, azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible)
+}
+
+/// Before any placed kernel task is created, as [`set_isolated_cpus`].
+pub fn keep_for_system(cpu: Option<usize>) {
+    KEPT_CPU.store(cpu.filter(|&c| c < 64).map_or(0, |c| 1 << c), Ordering::Release);
+}
+
+/// The real-time CPUs of this boot: [`NOCBS_CPUS`] and `isolcpus`, less the
+/// CPU kept for the system.
 pub fn rt_cpus() -> usize {
-    core_::rt_set(NOCBS_CPUS, ISOLATED_CPUS.load(Ordering::Acquire))
+    core_::rt_set(NOCBS_CPUS, ISOLATED_CPUS.load(Ordering::Acquire)) & !(KEPT_CPU.load(Ordering::Acquire) as usize)
 }
 
 /// Whether `cpu` is an RT CPU (RCU_NOCBS_CPUS, or a CPU that may run

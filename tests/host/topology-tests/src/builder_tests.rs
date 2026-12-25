@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+use azos_abi::cap::DirRights;
 use azos_topology::{default_minimal, MaybeStr};
 
 /// The topology the kernel installs has one writer per motor, and the
@@ -286,7 +287,7 @@ fn board_service_registry_declares_the_three_real_board_images() {
         for c in caps {
             use azos_abi::cap::{CapKind, CapPerms};
             if name == b"GPIODRV.ELF" {
-                assert_eq!((c.kind, c.perms, c.target), (CapKind::Endpoint, CapPerms::READ, MaybeStr::from_bytes(b"endpoint.pm-gpio")));
+                assert_eq!((c.kind, c.perms, c.target), (CapKind::Endpoint, CapPerms::READ, MaybeStr::from_bytes(b"endpoint.pm-io-gpio")));
             } else {
                 assert_eq!((c.kind, c.perms, c.target), (CapKind::Node, CapPerms::READ, MaybeStr::from_bytes(b"/")));
             }
@@ -413,9 +414,10 @@ fn default_topology_has_autorun_motor_and_driver_registry_grants() {
     assert_eq!((fr[0].perms, fr[0].transfer), (CapPerms::READ, false), "a camera frame is read, never written or passed on");
     assert_eq!(fr[0].target, MaybeStr::from_bytes(b"frame.0"));
     let motors = if crate::AUTORUN_DRIVETRAIN { 2 } else { 0 };
-    // `disk.part.1` RW and `disk.part.0` READ under
-    // `disk-part-row` only (partition-scoped block gate row).
-    let disk = if cfg!(feature = "disk-part-row") { 2 } else { 0 };
+    // The gate image's two partitions under `disk-part-row` only, the data disk's
+    // under `disk-data-row` only, and the right to ask for a blank disk under
+    // `disk-install-row` only.
+    let disk = if cfg!(feature = "disk-part-row") { 2 } else { 0 } + cfg!(feature = "disk-data-row") as usize + cfg!(feature = "disk-install-row") as usize;
     assert_eq!(
         caps.len(),
         motors + disk + crate::AUTORUN_COMMANDER.len()
@@ -441,22 +443,27 @@ fn default_topology_has_autorun_motor_and_driver_registry_grants() {
         .map(|c| (c.target.as_str(), c.perms))
         .collect();
     assert_eq!(devices, crate::canary_device_grants());
-    // The partition grants: exactly `block.part.1` RW and `block.part.0`
+    // The partition grants: exactly the raw partition RW and the FAT32 one
     // READ under `disk-part-row`, and no block endpoint of any kind in
     // any other build.
     let disks: Vec<_> = caps.iter()
         .filter(|c| c.kind == CapKind::Endpoint && c.target.as_str().starts_with("block."))
         .collect();
     assert_eq!(disks.len(), disk, "a block grant outside the disk-part-row build");
-    if let [d1, d0] = disks[..] {
-        assert_eq!((d1.perms, d1.target.as_str()), (CapPerms::RW, "block.part.1"));
-        assert_eq!((d0.perms, d0.target.as_str()), (CapPerms::READ, "block.part.0"));
+    for d in &disks {
+        assert!(azos_devif::parse_target(d.target.as_str()).is_some(), "a target the seed cannot read");
     }
-    // The root directory (Storage L12), read-only and never transferable:
-    // every row reads beneath it, and it writes nothing.
+    if let [d1, d0] = disks[..] {
+        assert_eq!((d1.perms, d1.target.as_str()), (CapPerms::RW, "block.gpt.ffb505c5-ca1f-5662-a0fa-fbcc58c6ba3b"));
+        assert_eq!((d0.perms, d0.target.as_str()), (CapPerms::READ, "block.gpt.6abc99bf-8a62-5a9b-a710-e54f0d0aa79f"));
+        let used = |guid: &str| t.uses_partition(&azos_topology::guid_from_text(guid.as_bytes()).unwrap());
+        assert!(used("ffb505c5-ca1f-5662-a0fa-fbcc58c6ba3b") && !used("ffb505c5-ca1f-5662-a0fa-fbcc58c6ba3c"));
+    }
+    // The root directory (Storage L12): every row reads beneath it, and it writes nothing. `LEND` lends a directory below it to
+    // the programs this row starts; no message carries one (`cap-tests` `tree_move_reserves_nothing`).
     let roots: Vec<_> = caps.iter().filter(|c| c.kind == CapKind::Node && c.target.as_str() == "/").collect();
     assert_eq!(roots.len(), 1, "exactly one root directory grant");
-    assert!(roots[0].perms == CapPerms::READ && !roots[0].transfer);
+    assert_eq!(roots[0].dir_rights(), Some(DirRights::VIEW | DirRights::LEND));
     // The directory trees ring 3 may change, WRITE, never
     // transferable, and only under the canary (a board grants no tree).
     let trees: Vec<_> = caps.iter().filter(|c| {
@@ -565,7 +572,7 @@ fn ring3_driver_rows_grant_one_service_and_one_device() {
     // The endpoint it serves `PowerMon` on, and the one for `DevicePower`
     // (the power service).
     assert_eq!((caps[1].kind, caps[1].perms, caps[1].target.as_str()), (CapKind::Endpoint, CapPerms::READ, azos_devif::powermon::ENDPOINT));
-    assert_eq!((caps[2].kind, caps[2].perms, caps[2].target.as_str()), (CapKind::Endpoint, CapPerms::READ, "endpoint.pm-ina"));
+    assert_eq!((caps[2].kind, caps[2].perms, caps[2].target.as_str()), (CapKind::Endpoint, CapPerms::READ, "endpoint.pm-monitor-ina"));
     assert!(task.mem_pages > 0, "the driver has an image budget");
 }
 

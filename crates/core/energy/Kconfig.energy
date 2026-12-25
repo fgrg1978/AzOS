@@ -29,7 +29,7 @@ config INFSRV_ENERGY_WINDOW_MS
 config ENERGY
     # cargo-feature: energy
     bool "Energy-aware scheduling: utilisation tracking and the energy model"
-    default y if PRESET_WEARABLE || PRESET_IOT_HMI || PRESET_DESKTOP || PRESET_SERVER
+    default y if PRESET_WEARABLE || PRESET_IOT_HMI || USE_DESKTOP || PRESET_SERVER
     help
       Energy-aware scheduling. Emits the kernel cargo feature `energy`
       (tools/build/kconfig_to_cargo.py).
@@ -67,7 +67,7 @@ config ENERGY
         state it picks (PSCI CPU_SUSPEND, SBI hart_suspend, x86 mwait; `wfi`
         at depth 0). User space can change the governor, the
         OPP range of each domain, the headroom, the rate limit and an
-        idle-depth limit at run time (the `power` endpoint;
+        idle-depth limit at run time (the `energypolicy` endpoint;
         `POWER.ELF serve` applies a profile); the kernel refuses a value
         below the real-time deadline floor or the WCET reference OPP and
         records the refusal. Cost, measured
@@ -79,9 +79,64 @@ config ENERGY
       first) and n on the others (robot, industrial, automotive, firmware,
       gateway, generic: the clock stays where firmware left it).
 
-      The energy MODE (performance / balanced / endurance) is not a Kconfig
-      symbol: the signed topology chooses it (`[energy] mode`, invariant
-      I5), and every built-in profile topology says `performance`.
+      The energy MODE (performance / balanced / endurance) is the
+      topology's (`[energy] mode`, invariant I5). ENERGY_MODE is the one an
+      image runs in when its topology names none.
+
+choice ENERGY_MODE
+    prompt "Energy mode of a topology that names none"
+    depends on ENERGY
+    default ENERGY_MODE_BALANCED if USE_DESKTOP || PRESET_SERVER || PRESET_IOT_HMI || PRESET_WEARABLE
+    default ENERGY_MODE_PERFORMANCE
+    help
+      The built-in topology takes this mode, and so does a signed one with no
+      `[energy] mode`; one that names a mode has that. The mode acts only on a
+      machine with an energy model.
+
+    config ENERGY_MODE_PERFORMANCE
+        bool "Performance: the boot clock, wfi, load placement"
+        help
+          The clock stays where the firmware left it and an idle CPU only
+          waits: the latency of a wake-up is the least and does not vary.
+          What a robot or a machine under a control loop runs.
+    config ENERGY_MODE_BALANCED
+        bool "Balanced: the clock follows the demand, idle CPUs sleep"
+        help
+          The deadline-floor governor and the idle governor. Admitted
+          real-time work is never slowed (the deadline floor) and a CPU does
+          not sleep past its next deadline; best-effort work wakes later than
+          in performance mode.
+    config ENERGY_MODE_ENDURANCE
+        bool "Endurance: as balanced, and the power service caps every domain"
+        help
+          The kernel's part is that of balanced; the power service then
+          applies its endurance profile (a lower clock cap, parked CPUs).
+endchoice
+
+choice ENERGY_WCET_UNSTATED
+    prompt "Safety clock floor where the energy model states none"
+    depends on ENERGY
+    default ENERGY_WCET_UNSTATED_NONE if USE_DESKTOP || PRESET_SERVER || PRESET_IOT_HMI || PRESET_WEARABLE
+    default ENERGY_WCET_UNSTATED_TOP
+    help
+      A domain of the energy model may state the clock at which the time
+      bounds of the safety path were measured (`wcet_ref_khz`), and no
+      governor goes below it. Only a topology can state it: a model from a
+      device tree, from CPUID or from the firmware does not.
+
+    config ENERGY_WCET_UNSTATED_TOP
+        bool "The fastest clock"
+        help
+          Nobody measured the safety path below the fastest clock, so the
+          governor never leaves it: balanced saves power only in idle until
+          the topology states the clock.
+    config ENERGY_WCET_UNSTATED_NONE
+        bool "No floor of its own"
+        depends on !PRESET_ROBOT && !PRESET_INDUSTRIAL && !PRESET_AUTOMOTIVE
+        help
+          The machine has no safety path with a time bound. The deadline floor
+          of admitted real-time work still holds the clock up.
+endchoice
 
 # ---------------------------------------------------------------------------
 # Thermal framework (zones, trips, cooling by OPP capping)
@@ -93,7 +148,7 @@ config THERMAL
     depends on SOC_FRAMEWORKS || !SOC_STARFIVE
     # The Raspberry Pi's sensor and ARM clock are the VideoCore firmware's.
     depends on RPI_FIRMWARE || !ARCH_AARCH64
-    default y if ENERGY && !HWCLASS_EMBEDDED && (PRESET_ROBOT || PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || PRESET_SERVER)
+    default y if ENERGY && !HWCLASS_EMBEDDED && (PRESET_ROBOT || PRESET_IOT_HMI || PRESET_GATEWAY || USE_DESKTOP || PRESET_SERVER)
     help
       Emits the kernel cargo feature `thermal` (tools/build/kconfig_to_cargo.py).
       crates/core/energy (thermal, opp) decides, crates/drivers/thermal
@@ -169,7 +224,8 @@ config THERMAL_TASK_PRIORITY
     help
       Read only with ENERGY. kernel/src/boot/thermal.rs, `thermal`: the task that reads the zones,
       caps the clocks and applies the energy governor's choices (with ENERGY
-      alone, on a board with a clock to move, it only applies them). Never real-time, and pinned to a CPU outside
+      alone, on a board with a clock to move, it only applies them). Not real-time (but see
+      SCHED_ALL_RT_WATCH when every CPU is), and pinned to a CPU outside
       RCU_NOCBS_CPUS and the topology's isolcpus, so a real-time task never
       waits for it and it never touches a timer a real-time task owns. A
       smaller number runs it sooner under CPU load; it should run before the
@@ -178,6 +234,19 @@ config THERMAL_TASK_PRIORITY
 
       Cost: one stack, and per wake-up one sensor read (a register read on the
       JH7110, a mailbox round trip on a Pi) per zone that is due.
+
+config THERMAL_POLL_MAX_MS
+    int "Longest time between two temperature reads (ms)"
+    range 100 60000
+    default 10000
+    help
+      Read only with THERMAL. The firmware's device tree says how often each
+      zone is read, and nothing else would notice one that says once a month:
+      a longer `polling-delay` or `polling-delay-passive` is cut to this, with
+      a `[THERMAL]` warning at boot. The x86_64 package's delay
+      (THERMAL_X86_POLL_MS) is held to it too.
+
+      Cost: none; one comparison per zone at boot.
 
 config THERMAL_X86_PASSIVE_C
     int "x86_64 package: passive trip (degrees Celsius)"
@@ -236,7 +305,7 @@ config FAN
     # x86_64's fans sit behind the embedded controller and ACPI (or a Super
     # I/O chip), with no device tree to describe them: another driver.
     depends on !ARCH_X86_64
-    default y if THERMAL && (PRESET_SERVER || PRESET_DESKTOP || PRESET_GATEWAY || PRESET_INDUSTRIAL)
+    default y if THERMAL && (PRESET_SERVER || USE_DESKTOP || PRESET_GATEWAY || PRESET_INDUSTRIAL)
     help
       Emits the kernel cargo feature `fan` (azos_energy::fan, the fan maps
       of azos_energy::thermal, azos_thermal::dt and runtime). The device
@@ -347,6 +416,29 @@ config ENERGY_PELT_PERIOD_US
       of them (32.8 ms at the default). No effect without ENERGY or with
       ENERGY_UTIL_WINDOW.
 
+config ENERGY_MAX_DOMAINS
+    int "Performance domains of the energy model"
+    range 1 32
+    default 4
+    help
+      How many groups of CPUs that share one clock the model, the frequency
+      governor and the thermal framework hold. A big.LITTLE part has two or
+      three; a server whose CPUs each have a clock of their own (Intel HWP,
+      AMD CPPC) needs one per CPU. A machine with more is refused a model
+      (`TooManyDomains`) and runs without one. Each domain costs a copy of
+      ENERGY_MAX_OPPS operating points in every copy of the model, a few of
+      which are on a boot stack: raise it for the machine, not in advance.
+      No effect without ENERGY.
+
+config ENERGY_MAX_OPPS
+    int "Operating points of a performance domain"
+    range 2 64
+    default 16
+    help
+      A device tree table or a topology row with more is refused; a clock
+      range from the firmware is cut into this many steps. No effect without
+      ENERGY.
+
 config ENERGY_BATTERY_RESERVE_PCT
     int "Battery reserve (percent of charge)"
     range 1 50
@@ -360,8 +452,7 @@ config ENERGY_BATTERY_RESERVE_PCT
       declares `[degrade.NAME]` rows has a battery for it to apply to. No
       effect without ENERGY. A product sets it per image (its defconfig).
 
-      The default is an assumed value, not a derived number: 10 is where the
-      INA219 driver's failsafe already lands (`FAILSAFE_LAND_PCT`); no
+      The default is an assumed value, not a derived number: no
       discharge model of a pack and no measured safe stop supports it. A
       product that needs another has to measure the energy of its safe stop.
 
@@ -375,7 +466,9 @@ config ENERGY_BATTERY_REPORT_TIMEOUT_MS
       kernel cannot tell a full pack from an empty one by it: past this age the
       kernel holds the battery reserve (lowest legal OPP, floors still win)
       until the next accepted report. Counted from boot, so a service that
-      never starts is held the same way. The service reports every 2 s
+      never starts is held the same way. It is also how long the service waits
+      for a battery monitor that gives no reading before it takes the strictest
+      `[degrade.NAME]` row. The service reports every 2 s
       (SERVE_PERIOD_MS in userspace/services/power) and the kernel may fire
       its sleep late, so the least is 3 s. Only a machine whose topology
       declares `[degrade.NAME]` rows has a report to age. No effect without

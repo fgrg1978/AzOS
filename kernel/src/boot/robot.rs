@@ -86,13 +86,6 @@ pub(crate) fn install_robot_payload_and_sensors(dtb_ptr: usize) {
     kprintln!("========================================");
 
     #[cfg(feature = "use-robot")]
-    azos_imu::imu_init(0, azos_imu::MPU6050_ADDR);
-    #[cfg(feature = "use-robot")]
-    azos_baro::baro_init(0, azos_baro::BMP280_ADDR);
-    #[cfg(feature = "use-robot")]
-    azos_gps::gps_init(1, 9600);
-
-    #[cfg(feature = "use-robot")]
     let _ = azos_drv_sensor::rangefinder::us_init(4);
     #[cfg(feature = "use-robot")]
     let _ = azos_drv_sensor::rangefinder::tof_init(2);

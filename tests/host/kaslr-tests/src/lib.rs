@@ -586,9 +586,11 @@ mod aarch64_mmu;
 mod aarch64_layout {
     use super::*;
     use crate::aarch64_mmu::kaslr as a64;
-    use crate::aarch64_mmu::{Granule, GRANULE_16K, GRANULE_4K, GRANULE_64K};
+    use crate::aarch64_mmu::{Granule, GRANULE_16K, GRANULE_16K_WIDE, GRANULE_4K, GRANULE_4K_WIDE, GRANULE_64K};
 
-    const GRANULES: [(Granule, &str); 3] = [(GRANULE_4K, "4K"), (GRANULE_16K, "16K"), (GRANULE_64K, "64K")];
+    const GRANULES: [(Granule, &str); 5] = [
+        (GRANULE_4K, "4K"), (GRANULE_16K, "16K"), (GRANULE_64K, "64K"), (GRANULE_4K_WIDE, "4K wide"), (GRANULE_16K_WIDE, "16K wide"),
+    ];
 
     #[test]
     fn the_layout_matches_the_documented_table() {
@@ -598,6 +600,8 @@ mod aarch64_layout {
         assert_eq!((l16.window_bytes, l16.align, l16.no_cross), (256 * GIB, 32 * MIB, 64 * GIB));
         let l64 = a64::layout_for(GRANULE_64K);
         assert_eq!((l64.window_bytes, l64.align, l64.no_cross), (128 * 1024 * GIB, 512 * MIB, 4096 * GIB));
+        let wide = a64::layout_for(GRANULE_4K_WIDE);
+        assert_eq!((wide.window_bytes, wide.align, wide.no_cross), (128 * 1024 * GIB, 2 * MIB, GIB));
         for (g, name) in GRANULES {
             let l = a64::layout_for(g);
             assert!(l.is_valid(), "{name}");
@@ -818,6 +822,33 @@ mod riscv64_layout {
         for i in 0..256 {
             assert_eq!(root[i] & 0xFF, if exec.contains(&i) { rv::BOOT_LEAF } else { rv::BOOT_DATA_LEAF });
         }
+    }
+
+    /// Kconfig RV_LINEAR_HIGH: RAM is reached from the start of the upper half, and the low half keeps programs and devices.
+    #[test]
+    fn linear_map_above_user_half() {
+        let (mut root, mut l1) = ([0u64; 512], [0u64; 512]);
+        rv::fill_boot_root(&mut root, &mut l1, 0x8000_0000, 0xFFFF_FFF0_0000_0000, 0x20_0000, 15);
+        let before = root;
+        rv::fill_linear(&mut root, 0);
+        assert_eq!(root, before, "the identity adds nothing");
+        rv::fill_linear(&mut root, rv::UPPER_HALF);
+        for gib in 0..192usize {
+            assert_eq!(root[256 + gib], rv::boot_gigapage(gib, false), "RAM GiB {gib}, not executable");
+        }
+        assert_eq!(root[..256], before[..256], "the low half");
+        assert_eq!(root[448..], before[448..], "the image window");
+    }
+
+    #[test]
+    fn ram_image_windows_disjoint() {
+        let end = rv::LAYOUT.window_start.wrapping_add(rv::LAYOUT.window_bytes);
+        assert_eq!(end, 0, "the image window ends the address space");
+        // The two layouts, whichever this build picked.
+        assert_eq!(rv::LINEAR_OFFSET != 0, rv::LAYOUT.window_start != rv::UPPER_HALF);
+        assert_eq!(rv::UPPER_HALF + rv::LINEAR_BYTES, 0xFFFF_FFF0_0000_0000);
+        let low = rv::ram_ceiling(1 << 30);
+        assert!(low as u64 <= rv::LINEAR_BYTES.max(1 << 38) - (1 << 30), "room for the stacks or the patcher's alias");
     }
 
     #[test]

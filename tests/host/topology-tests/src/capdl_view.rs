@@ -6,7 +6,7 @@
 
 use azos_abi::cap::{CapKind, CapPerms};
 use azos_topology::emit::{emit_capdl, emit_grant_schema, CapdlError};
-use azos_topology::parser::{cap_kind_word, grant_keys, grant_reserved_keys, perm_letters};
+use azos_topology::parser::{cap_kind_word, dir_letters, grant_keys, grant_reserved_keys, perm_letters};
 use azos_topology::signed::{generation, Generation, SignedFile, SignedFiles, SignedRefusal};
 use azos_topology::{parse_caps, parse_sched, AdmissionError, CapSpec, MaybeStr, ParseError, Topology};
 use ed25519_dalek::Signer;
@@ -64,12 +64,15 @@ fn capdl_view_lists_every_cap() {
         assert_eq!(lines.len(), caps.len(), "{name}");
         for (i, c) in caps.iter().enumerate() {
             let object = format!("{} \"{}\"", cap_kind_word(c.kind).unwrap(), c.target.as_str());
-            let perm: String = perm_letters().iter().filter(|(_, r)| c.perms.contains(*r)).map(|(l, _)| *l as char).collect();
+            let perm: String = match c.dir_rights() {
+                Some(rights) => dir_letters().iter().filter(|(_, r)| rights.meets(*r)).map(|(l, _)| *l as char).collect(),
+                None => perm_letters().iter().filter(|(_, r)| c.perms.contains(*r)).map(|(l, _)| *l as char).collect(),
+            };
             let mut want = format!("{i}: {object} ({})", if perm.is_empty() { "-" } else { perm.as_str() });
-            if c.transfer {
+            if c.transfer && !c.is_folder() {
                 want += " transfer";
             }
-            if c.ops != 0 {
+            if c.ops != 0 && !c.is_folder() {
                 want += &format!(" ops {:#x}", c.ops);
             }
             assert_eq!(lines.iter().filter(|l| **l == want).count(), 1, "{name}: {want}");

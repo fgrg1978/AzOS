@@ -5,7 +5,7 @@
 
 The kernel keeps a persisted entropy seed in a reserved sector past the end of
 the FAT32 volume (`kernel/src/reserved_tail.rs`: the last TAIL_SECTORS
-= 8 sectors of the medium, or the AzOS records partition of a GPT medium,
+sectors of the medium, or the AzOS records partition of a GPT medium,
 `tools/image/azos_records.py`; `ENTROPY_SEED` = 1 is the sector this tool
 touches). At every boot it mixes that seed into the entropy pool and
 replaces it with fresh pool output. A board with no entropy device has no other
@@ -24,7 +24,7 @@ Record format (one sector; see `crates/core/crypto/src/entropy.rs`):
     69  4   first 4 bytes of SHA-256(magic || version || seed)
 
 Only an image FILE is handled (the size comes from the file). The image must
-carry the tail headroom (`make` builds one: 8 sectors past the FAT32 volume),
+carry the tail headroom (`make` builds one: TAIL_SECTORS sectors past the FAT32 volume),
 or be a GPT image with a records partition (`make_parted_disk.py --gpt`);
 without it the kernel refuses to touch the tail, so this tool refuses to write
 a sector that lies inside the FAT32 volume it can see at sector 0.

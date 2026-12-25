@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Prints the 64 hex digits of a `[login.NAME]` row's `ssh_key`. Derivation is `azos_crypto::keystore::login_public`, the credential `azos_login::credential`, so this is what the `login` op of `keys` compares.
-//! `--seed` is the board's 32-byte link key (reserved tail sector 0, the 8th sector from the end). `--id` is that row's `id`: the account's for ever, whatever the row's place.
+//! `--seed` is the board's 32-byte link key (reserved tail sector 0, the 16th sector from the end of a medium without a GPT). `--id` is that row's `id`: the account's for ever, whatever the row's place.
 
 use std::process::ExitCode;
 

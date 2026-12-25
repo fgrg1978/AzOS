@@ -41,6 +41,10 @@ the current challenge all along so the dead-man stays fed:
   4. the operator's warrant for B: STATUS must turn unlatched;
   5. a STOP (arming C) and the warrant for B sent again: still latched;
   6. the operator's warrant for C: unlatched.
+A robot whose operator key changes while it runs: `--wait-line FILE TEXT` starts
+the sequence once the boot log FILE holds TEXT, `--refused-priv` signs the
+forged warrant of step 3 with a key the robot no longer obeys, and
+`--nonce-base` lifts every nonce above the floor an earlier boot left.
 The warrant is `AZOS-RELEASE-v3 || 1 || device id || 0 || 0 0 || arming (8) ||
 nonce (8)`, signed with the `cryptography` package (imported only for this
 sequence).
@@ -169,6 +173,9 @@ def main():
     ap.add_argument("--boot-wait", type=float, default=180.0)
     ap.add_argument("--sequence", choices=("deadman", "flood", "release"), default="deadman")
     ap.add_argument("--operator-priv", help="the operator's 32-byte Ed25519 private key (release)")
+    ap.add_argument("--refused-priv", help="release: the key whose warrant must be refused (default: a signature of zeros)")
+    ap.add_argument("--nonce-base", type=int, default=0, help="release: the nonces start above this one")
+    ap.add_argument("--wait-line", nargs=2, metavar=("FILE", "TEXT"), help="start the sequence once FILE holds TEXT")
     a = ap.parse_args()
     sys.stdout.reconfigure(line_buffering=True)
 
@@ -195,6 +202,15 @@ def main():
     if st.status["flags"] & LATCHED:
         return fail("the robot is latched before any stop")
 
+    if a.wait_line:
+        path, text = a.wait_line
+        end = time.monotonic() + a.boot_wait
+        while text.encode() not in open(path, "rb").read():
+            if time.monotonic() >= end:
+                return fail(f"the boot never said '{text}'")
+            st.poll(time.monotonic() + 0.5)
+        print(f"estop-inject: the boot said '{text}'")
+
     if a.sequence == "deadman":
         st.send(st.frame(STOP, st.status["arming"], reason=0x5A, bad=True))
         if st.wait_flags(LATCHED, LATCHED, 1.5):
@@ -207,7 +223,7 @@ def main():
         return fail("heartbeats echoing the current challenge did not arm the dead-man")
     print("estop-inject: the dead-man armed")
     if a.sequence == "release":
-        return release(st, fail, fresh_heartbeat, a.operator_priv)
+        return release(st, fail, fresh_heartbeat, a.operator_priv, a.refused_priv, a.nonce_base)
     return flood(st, fail, fresh_heartbeat) if a.sequence == "flood" else deadman(st, fail)
 
 
@@ -267,7 +283,7 @@ def flood(st, fail, fresh_heartbeat):
     return 0
 
 
-def release(st, fail, fresh_heartbeat, priv_path):
+def release(st, fail, fresh_heartbeat, priv_path, refused_path, base):
     """Stops, a stale warrant, a forged one, the right one, a replay, the right one again."""
     if not priv_path:
         return fail("--operator-priv is required for the release sequence")
@@ -276,11 +292,12 @@ def release(st, fail, fresh_heartbeat, priv_path):
     except ImportError:
         return fail("the release sequence signs with the 'cryptography' package: pip install --require-hashes -r tools/build/requirements-build.txt")
     operator = Ed25519PrivateKey.from_private_bytes(open(priv_path, "rb").read())
+    refused = Ed25519PrivateKey.from_private_bytes(open(refused_path, "rb").read()) if refused_path else None
 
-    def warrant(arming, nonce):
+    def warrant(arming, nonce, key=operator):
         msg = (RELEASE_CONTEXT + bytes([1]) + st.device + bytes([0]) + bytes(2)
                + arming.to_bytes(8, "big") + nonce.to_bytes(8, "big"))
-        return operator.sign(msg)
+        return key.sign(msg)
 
     def stop_until(cond, what):
         end = time.monotonic() + 3.0
@@ -318,18 +335,18 @@ def release(st, fail, fresh_heartbeat, priv_path):
     if not stop_until(lambda: st.status["flags"] & LATCHED, "a STOP did not latch the robot"):
         return 1
     a = st.status["arming"]
-    stale = warrant(a, 1)
+    stale = warrant(a, base + 1)
     if not stop_until(lambda: st.status["arming"] > a, "a STOP on the held latch did not move the arming"):
         return 1
     b = st.status["arming"]
-    if not hold(st.release(a, 1, stale)):
+    if not hold(st.release(a, base + 1, stale)):
         return fail(f"the operator's warrant for arming {a} released the latch at arming {b}")
     print(f"estop-inject: the warrant for arming {a} was refused at arming {b}")
-    if not hold(st.release(b, 2, bytes(64))):
+    if not hold(st.release(b, base + 2, warrant(b, base + 2, refused) if refused else bytes(64))):
         return fail("a RELEASE whose signature is not the operator's released the latch")
-    print("estop-inject: a RELEASE with a forged signature was refused")
-    right = warrant(b, 3)
-    if not released_by(b, 3, right):
+    print(f"estop-inject: a RELEASE {'signed with the key no longer obeyed' if refused else 'with a forged signature'} was refused")
+    right = warrant(b, base + 3)
+    if not released_by(b, base + 3, right):
         return fail(f"the operator's warrant for arming {b} did not release the latch")
     print(f"estop-inject: the operator's warrant for arming {b} released the latch")
     if st.status["flags"] & DEADMAN_FIRED:
@@ -337,10 +354,10 @@ def release(st, fail, fresh_heartbeat, priv_path):
     if not stop_until(lambda: st.status["flags"] & LATCHED, "a STOP after the release did not latch"):
         return 1
     c = st.status["arming"]
-    if not hold(st.release(b, 3, right)):
+    if not hold(st.release(b, base + 3, right)):
         return fail(f"the warrant for arming {b}, sent again, released the latch at arming {c}")
     print(f"estop-inject: the warrant for arming {b}, sent again, was refused at arming {c}")
-    if not released_by(c, 4, warrant(c, 4)):
+    if not released_by(c, base + 4, warrant(c, base + 4)):
         return fail(f"the operator's warrant for arming {c} did not release the latch")
     print(f"estop-inject: the operator's warrant for arming {c} released the latch")
     print("estop-inject: PASS")

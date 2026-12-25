@@ -5,6 +5,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -20,11 +21,9 @@ mod mouse;
 mod secure;
 mod service;
 
-use azos_abi::cap::{CapPerms, SHM_CONSOLE_SCREEN, SHM_INPUT_EVENTS};
-use azos_input_wire::event::{REGION_BYTES, RING_CAP};
-use azos_input_wire::screen::Viewer;
+use azos_abi::cap::CapPerms;
 use azos_libsys as sys;
-use azos_rings::region::SpscRing;
+use sys::input_map::EventRing;
 use azos_login::{ended, status, LoginClient, LoginCall};
 use azos_term::MsgDesc;
 use input::Input;
@@ -68,21 +67,9 @@ impl Console for Uart {
     }
 }
 
-/// Map the memory object the row grants under `key`.
-fn map_region(key: u32) -> Option<(usize, usize)> {
-    sys::map_region(key).ok().map(|(base, len)| (base as usize, len))
-}
-
 /// The input consumer, if the row grants the ring. The screen is optional.
-fn open_input() -> Option<Input<SpscRing>> {
-    let (ring, len) = map_region(SHM_INPUT_EVENTS)?;
-    // The drop counter sits past the ring. A shorter region is not this one.
-    if len < REGION_BYTES {
-        return None;
-    }
-    // SAFETY: a mapping of the kernel's screen region, held for the life of the program. `Viewer::open` checks it is one.
-    let screen = map_region(SHM_CONSOLE_SCREEN).and_then(|(va, len)| unsafe { Viewer::open(va as *mut u8, len) });
-    Some(Input::new(SpscRing { base: ring, cap: RING_CAP }, screen))
+fn open_input() -> Option<Input<EventRing>> {
+    Some(Input::new(sys::input_map::open_events()?, sys::input_map::open_screen()))
 }
 
 /// Login over the call right on `endpoint.login`. The kernel mints that right only on a gated console (the signed topology enrols a user, or the build takes nobody but a first one).
@@ -132,19 +119,12 @@ impl Gate for LoginGate {
     }
 }
 
-struct ServiceCell(core::cell::UnsafeCell<Service<Uart, LoginGate>>);
-// SAFETY: one thread.
-unsafe impl Sync for ServiceCell {}
-
-static SERVICE: ServiceCell =
-    ServiceCell(core::cell::UnsafeCell::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted })));
-
-/// `Busy`: some other task already owns console input.
+static SERVICE: sys::Claim<Service<Uart, LoginGate>> =
+    sys::Claim::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted }));
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
-    // SAFETY: the one reference, for the life of the program.
-    let svc = unsafe { &mut *SERVICE.0.get() };
+    let Some(svc) = SERVICE.take() else { sys::exit(70) };
 
     // Claim console input now, not on the first real read. Any wait with a buffer claims it, so a zero timeout claims and returns at once. A byte already typed is kept.
     let mut one = [0u8; 1];

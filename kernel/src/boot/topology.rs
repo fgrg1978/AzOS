@@ -5,6 +5,7 @@
 use azos_arch::Cpu as _;
 use azos_decision::numbers::{FloorRecord, FloorWhy};
 use azos_topology::device_record::StoredFloor;
+use super::record_pair::{read_pair, Paired};
 use crate::*;
 
 // REQ-015
@@ -71,6 +72,9 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
         if action == SourceAction::Signed { "signed files" } else { "built-in topology" },
         ticks, ticks_to_ns(ticks),
     );
+    if let Some(t) = azos_topology::get() {
+        say_package_signers(t, action == SourceAction::Signed);
+    }
     // A signed topology was admitted, with its memory reserved, before it
     // was published (`signed_candidate`). The built-in one is admitted here,
     // the same way, and halts the board if it does not fit.
@@ -80,11 +84,11 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
         }
     }
     // `[sched] isolcpus`: the load balancer leaves those CPUs alone.
-    if let Some(t) = azos_topology::get() {
-        let absent = azos_sched::scheduler::fairq::set_isolated_cpus(t.sched_config().isolcpus as u64);
-        if absent != 0 {
-            azos_records::kwarn!("[TOPO] isolcpus names CPUs past NR_CPUS {}: {:#x} isolate nothing", azos_limits::NR_CPUS, absent);
-        }
+    // Also with no topology: RCU_NOCBS_CPUS alone may name every CPU.
+    let isolcpus = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as u64);
+    let absent = azos_sched::scheduler::fairq::set_isolated_cpus(isolcpus);
+    if absent != 0 {
+        azos_records::kwarn!("[TOPO] isolcpus names CPUs past NR_CPUS {}: {:#x} isolate nothing", azos_limits::NR_CPUS, absent);
     }
     declare_endpoints();
     // The topology's static routes, now that the interfaces they name exist.
@@ -95,6 +99,18 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
                    what the topology says", e.file(), e.line);
     }
     (azos_topology::installed().unwrap_or_else(|| halt_without_topology()), action)
+}
+
+/// Whose packages this device admits, said once at boot: a development image says that it trusts the TEST key.
+fn say_package_signers(t: &azos_topology::Topology<'_>, signed: bool) {
+    use azos_topology::test_signer::{key_id_of_test, voice, Voice};
+    match voice(t, signed, key_id_of_test()) {
+        Voice::NoVolume => {}
+        Voice::BuiltIn => kprintln!("[PKG] the built-in topology admits no package: a signed topology names the signers"),
+        Voice::NoSigner => kprintln!("[PKG] the signed topology names no package signer: no package installs"),
+        Voice::WithTest(n) => kprintln!("[PKG] {} package signer(s), one of them the TEST key: a development image trusts it", n),
+        Voice::Named(n) => kprintln!("[PKG] {} package signer(s)", n),
+    }
 }
 
 /// Create every endpoint the topology grants, unclaimed, in row order,
@@ -330,29 +346,35 @@ pub(crate) fn read_topo_floor() -> u64 {
     stored_floor().judged_by(azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE)
 }
 
-/// The record in reserved tail sector `TOPOLOGY_FLOOR_SECTOR`.
+/// The floor in the current copy of its record.
 fn stored_floor() -> StoredFloor {
-    if !super::config_auth::tail_writable() {
-        return StoredFloor::Unreadable;
+    match read_pair(Paired::TopologyFloor) {
+        Ok(cur) => StoredFloor::of(Some(&cur.sector)),
+        Err(_) => StoredFloor::Unreadable,
     }
-    // Only the floor: the account secrets share the sector.
-    let mut sector = [0u8; azos_topology::device_record::TOPO_FLOOR_LEN];
-    let read = crate::reserved_tail::read(azos_limits::TOPOLOGY_FLOOR_SECTOR as u32, &mut sector);
-    StoredFloor::of(read.is_ok().then_some(&sector[..]))
 }
 
-/// The reserved tail is not ours (a partition or the filesystem reaches it, or its layout is unknown), or
-/// the floor sector does not read, holds no record or was erased.
+/// The reserved tail is not ours (a partition or the filesystem reaches it, or its layout is unknown), or neither copy of the
+/// floor can be used, holds a record or is left.
 fn floor_unreadable() {
-    let why = crate::reserved_tail::verdict();
+    let (why, fault) = (crate::reserved_tail::verdict(), read_pair(Paired::TopologyFloor).err());
     if azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE {
-        azos_records::kerr!("[TOPO] topology counter floor unreadable (reserved tail: {:?}): every signed topology is \
-                   refused until tools/sign/device_provision.py --set-topo-floor writes it again", why);
+        azos_records::kerr!("[TOPO] topology counter floor unreadable (reserved tail: {:?}, copies: {:?}): every signed topology is \
+                   refused until tools/sign/device_provision.py --set-topo-floor writes it again", why, fault);
     } else {
-        azos_records::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}); \
-                   the floor is 0 for this boot: an older signed topology is accepted", why);
+        azos_records::kwarn!("[TOPO] WARNING: topology counter floor unreadable (reserved tail: {:?}, copies: {:?}); \
+                   the floor is 0 for this boot: an older signed topology is accepted", why, fault);
     }
     azos_decision::numbers::record_floor(FloorRecord::Topology, 0, 0, FloorWhy::Unreadable);
+}
+
+/// Hand `take` the volume's CAPS.TOM if its signature verifies. For the first boot of an installed disk, before any topology.
+pub(super) fn with_medium_caps<R>(take: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    let (mut caps, mut sig) = (alloc::vec![0u8; CAPS_MAX], alloc::vec![0u8; SIG_READ]);
+    let (FileRead::Read(n), FileRead::Read(m)) =
+        (read_whole(azos_topology::CAPS_TOML_PATH, &mut caps), read_whole(azos_topology::CAPS_SIG_PATH, &mut sig)) else { return take(None) };
+    let (caps, sig) = (&caps[..n], &sig[..m]);
+    take(azos_topology::verify_signature(caps, sig, &azos_topology::TRUSTED_PUBKEY).is_ok().then_some(caps))
 }
 
 /// What the volume holds, installed into the topology slot if it passes:
@@ -402,6 +424,10 @@ fn signed_candidate(
             sched: &(&*(&raw const SCHED_BUF))[..sched_len],
         }
     };
+    // A set this machine took over from its medium names the medium's device.
+    let medium = super::identity::adopted().filter(|a| a.is_caps(files.caps));
+    let named = medium.and_then(|_| azos_topology::parse_binding(files.caps).ok()?.device);
+    let ctx = &azos_topology::signed::DeviceContext { device_id: ctx.device_id.map(|own| named.unwrap_or(own)), ..*ctx };
     let mut counter = None;
     // The staged packages ride on the signed candidate: merged before the
     // kernel's check, so the check judges what will run. A candidate the check
@@ -415,6 +441,8 @@ fn signed_candidate(
     let mut outcome = azos_topology::try_init_with(
         |t| {
             counter = azos_topology::signed::fill_signed(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx)?;
+            check_boot_volume(t)?;
+            azos_topology::signed::check_tree(files.caps, super::dt_source::in_use())?;
             #[cfg(feature = "pkg-boot-apply")]
             {
                 staged = super::pkg_boot::apply(t);
@@ -430,11 +458,13 @@ fn signed_candidate(
     #[cfg(feature = "pkg-boot-apply")]
     let refused = matches!(&outcome, Err(e) if !matches!(e, TryInitError::AlreadyInit));
     #[cfg(feature = "pkg-boot-apply")]
-    if let (true, Some(s)) = (refused, staged.take()) {
+    // `take` only for a refusal: an accepted candidate keeps its packages for `finish`.
+    if let Some(s) = if refused { staged.take() } else { None } {
         outcome = azos_topology::try_init_with(
             |t| {
                 counter = azos_topology::signed::fill_signed(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx)?;
-                Ok(())
+                check_boot_volume(t)?;
+                azos_topology::signed::check_tree(files.caps, super::dt_source::in_use())
             },
             |t| admit(t, num_cpus, Mode::Candidate),
         );
@@ -469,6 +499,14 @@ fn signed_candidate(
         }
     };
     (candidate, caps_len, sched_len, counter)
+}
+
+/// `[storage] root`: the volume these files were read from is the partition they were signed for.
+fn check_boot_volume(t: &azos_topology::Topology<'_>) -> Result<(), azos_topology::signed::SignedRefusal> {
+    match t.storage_root() {
+        Some(root) if super::boot_part::mounted() != Some(root) => Err(azos_topology::signed::SignedRefusal::BootVolume),
+        _ => Ok(()),
+    }
 }
 
 /// Who [`admit`] answers to.
@@ -750,7 +788,7 @@ fn admit_partitions(topo: &azos_topology::Topology<'static>, mode: Mode) -> Resu
             kprintln!("[QOS] row {} partition {}: NOT isolated (why {})", r.subject - 1, r.numbers[0], r.numbers[2]);
         }
     });
-    let tp_rows = topo.tasks().iter().filter(|t| t.time_protection).count();
+    let tp_rows = topo.tasks().iter().filter(|t| t.time_protection && t.package_of == 0).count();
     if tp_rows != 0 {
         if azos_sched::timeprot::ON {
             kprintln!("[TP] {} time-protected row(s); flush mechanisms on this CPU: {:#x} (1 L1D, 2 branch), pad {} ns",
@@ -817,7 +855,7 @@ fn may_fork(t: &azos_topology::TaskSpec<'_>) -> bool {
 /// `mem_start + mem_size` for display and for the W^X "outside the image"
 /// sweep range — both ISAs' `kernel_main` compute this from `mem_size`
 /// straight off a DTB `/memory` node, several times each (the "RAM
-/// detected"/"RAM fallback" `kprintln!` arms, then again once each for the
+/// detected"/"assumed from Kconfig" `kprintln!` arms, then again once each for the
 /// two `strip_exec_outside_image`/`verify_no_exec_outside_image` calls).
 /// A hostile `mem_size` (e.g. `usize::MAX`) can carry that raw addition
 /// past `usize::MAX`; under this kernel's release profile

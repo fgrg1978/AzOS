@@ -10,10 +10,10 @@ use azos_arch_api::{MemType, PagePerms};
 /// Read is always set on aarch64.
 fn all_perms() -> Vec<PagePerms> {
     let mut v = Vec::new();
-    for bits in 0..32u32 {
+    for bits in 0..64u32 {
         for mem in [MemType::WB, MemType::WC, MemType::NC, MemType::Device] {
             let (write, exec, user) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-            v.push(PagePerms { read: true, write, exec, user, mem, accessed: bits & 8 != 0, dirty: bits & 16 != 0 });
+            v.push(PagePerms { read: true, write, exec, user, mem, accessed: bits & 8 != 0, dirty: bits & 16 != 0, guarded: bits & 32 != 0 });
         }
     }
     v

@@ -27,8 +27,8 @@ pub struct SyscallFilter {
     pub audit: bool,
     /// Not `pub`: a writer outside this file could set `bits` and not `allowed`.
     pub(crate) bits: [u32; BITMAP_WORDS],
-    /// Bit `k`: kernel-hosted endpoint with host key `k` (`azos_devif::key`, `1..32`). The syscall list cannot name that once a device is an endpoint op.
-    pub ifaces: u32,
+    /// Bit `k`: kernel-hosted endpoint with host key `k` (`azos_devif::key`, from 1), in word `k / 32`. The syscall list cannot name that once a device is an endpoint op.
+    pub ifaces: [u32; IFACE_WORDS],
     /// Bit `c` of entry `k`: ops of class `c` on handles of kind `k`. The syscall list cannot name that once operations are `SYS_INVOKE` ops.
     pub ops: [u16; FILTER_OP_KINDS],
 }
@@ -36,15 +36,16 @@ pub struct SyscallFilter {
 /// Kinds a filter's `ops` can hold (`azos_abi::invoke::OP_KINDS`).
 pub const FILTER_OP_KINDS: usize = 16;
 
-/// Host keys a filter's `ifaces` word can hold (`azos_devif::key` is dense from 1).
-pub const FILTER_IFACE_KEYS: u16 = 32;
+/// Host keys a filter's `ifaces` can hold (`azos_devif::key` is dense from 1).
+pub const FILTER_IFACE_KEYS: u16 = 32 * IFACE_WORDS as u16;
+const IFACE_WORDS: usize = 2;
 
-// `Task` tripwires add `SYSCALL_FILTER_SIZE` to the frozen offset of `syscall_filter`. With 128 entries: count 258, audit 259, bits 260, size 340 (96 entries: 194/195/196/276).
+// `Task` tripwires add `SYSCALL_FILTER_SIZE` to the frozen offset of `syscall_filter`. With 128 entries: count 258, audit 259, bits 260, size 384 (96 entries: 194/195/196/320).
 pub const SYSCALL_FILTER_COUNT_OFFSET: usize = 2 + 2 * SYSCALL_FILTER_MAX;
 pub const SYSCALL_FILTER_AUDIT_OFFSET: usize = SYSCALL_FILTER_COUNT_OFFSET + 1;
 pub const SYSCALL_FILTER_BITS_OFFSET: usize = (SYSCALL_FILTER_AUDIT_OFFSET + 1 + 3) & !3;
 pub const SYSCALL_FILTER_IFACES_OFFSET: usize = SYSCALL_FILTER_BITS_OFFSET + 4 * BITMAP_WORDS;
-pub const SYSCALL_FILTER_OPS_OFFSET: usize = SYSCALL_FILTER_IFACES_OFFSET + 4;
+pub const SYSCALL_FILTER_OPS_OFFSET: usize = SYSCALL_FILTER_IFACES_OFFSET + 4 * IFACE_WORDS;
 pub const SYSCALL_FILTER_SIZE: usize = SYSCALL_FILTER_OPS_OFFSET + 2 * FILTER_OP_KINDS;
 const _: () = assert!(
     core::mem::size_of::<SyscallFilter>() == SYSCALL_FILTER_SIZE,
@@ -90,7 +91,7 @@ pub struct SlotFilter {
     count: AtomicU8,
     audit: AtomicBool,
     bits: [AtomicU32; BITMAP_WORDS],
-    ifaces: AtomicU32,
+    ifaces: [AtomicU32; IFACE_WORDS],
     ops: [AtomicU16; FILTER_OP_KINDS],
 }
 
@@ -105,7 +106,7 @@ impl SlotFilter {
             count: AtomicU8::new(0),
             audit: AtomicBool::new(false),
             bits: [const { AtomicU32::new(0) }; BITMAP_WORDS],
-            ifaces: AtomicU32::new(0),
+            ifaces: [const { AtomicU32::new(0) }; IFACE_WORDS],
             ops: [const { AtomicU16::new(0) }; FILTER_OP_KINDS],
         }
     }
@@ -121,7 +122,7 @@ impl SlotFilter {
             count: self.count.load(Relaxed),
             audit: self.audit.load(Relaxed),
             bits: core::array::from_fn(|i| self.bits[i].load(Relaxed)),
-            ifaces: self.ifaces.load(Relaxed),
+            ifaces: core::array::from_fn(|i| self.ifaces[i].load(Relaxed)),
             ops: core::array::from_fn(|i| self.ops[i].load(Relaxed)),
         }
     }
@@ -138,7 +139,9 @@ impl SlotFilter {
         }
         self.count.store(f.count, Relaxed);
         self.audit.store(f.audit, Relaxed);
-        self.ifaces.store(f.ifaces, Relaxed);
+        for (dst, &src) in self.ifaces.iter().zip(&f.ifaces) {
+            dst.store(src, Relaxed);
+        }
         self.enabled.store(f.enabled, Release);
     }
 
@@ -175,7 +178,7 @@ impl SlotFilter {
         if key >= FILTER_IFACE_KEYS {
             return FilterVerdict::Deny;
         }
-        self.verdict(self.ifaces.load(Relaxed) & (1 << key) != 0)
+        self.verdict(self.ifaces[key as usize / 32].load(Relaxed) & (1 << (key & 31)) != 0)
     }
 
     #[inline]
@@ -207,7 +210,7 @@ impl SyscallFilter {
             count: 0,
             audit: false,
             bits: [0; BITMAP_WORDS],
-            ifaces: 0,
+            ifaces: [0; IFACE_WORDS],
             ops: [0; FILTER_OP_KINDS],
         }
     }
@@ -217,7 +220,7 @@ impl SyscallFilter {
         if !self.enabled {
             return FilterVerdict::Allow;
         }
-        if key < FILTER_IFACE_KEYS && (self.ifaces >> key) & 1 != 0 {
+        if self.names_iface(key) {
             FilterVerdict::Allow
         } else if self.audit && key < FILTER_IFACE_KEYS {
             FilterVerdict::Audit
@@ -253,12 +256,17 @@ impl SyscallFilter {
 
     /// Seeding asks this, not [`Self::iface_verdict`]: a capability is not granted because the image is in audit mode.
     pub fn iface_listed(&self, key: u16) -> bool {
-        !self.enabled || (key < FILTER_IFACE_KEYS && (self.ifaces >> key) & 1 != 0)
+        !self.enabled || self.names_iface(key)
+    }
+
+    #[inline]
+    fn names_iface(&self, key: u16) -> bool {
+        self.ifaces.get(key as usize / 32).is_some_and(|w| w >> (key & 31) & 1 != 0)
     }
 
     pub fn allow_iface(&mut self, key: u16) {
         if key < FILTER_IFACE_KEYS {
-            self.ifaces |= 1u32 << key;
+            self.ifaces[key as usize / 32] |= 1u32 << (key & 31);
         }
     }
 
@@ -336,9 +344,12 @@ impl SyscallFilter {
         if !self.enabled {
             return *by;
         }
-        let mut out = Self { enabled: true, audit: self.audit && by.audit, ifaces: self.ifaces & by.ifaces, ..Self::disabled() };
+        let mut out = Self { enabled: true, audit: self.audit && by.audit, ..Self::disabled() };
         for &n in self.allowed[..(self.count as usize).min(SYSCALL_FILTER_MAX)].iter().filter(|&&n| by.is_allowed(n)) {
             out.allow(n);
+        }
+        for (o, (a, b)) in out.ifaces.iter_mut().zip(self.ifaces.iter().zip(&by.ifaces)) {
+            *o = a & b;
         }
         for (o, (a, b)) in out.ops.iter_mut().zip(self.ops.iter().zip(&by.ops)) {
             *o = a & b;

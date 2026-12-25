@@ -29,12 +29,11 @@ fn net_hdr_size(dev: &VirtioDev) -> usize {
     if dev.version == 1 { NET_HDR_LEGACY } else { NET_HDR_MODERN }
 }
 
-const RX_BUF_SIZE: usize = 1526; // 1514 ETH + 12 VirtIO net hdr (with padding)
+const RX_BUF_SIZE: usize = NET_HDR_MODERN + ETH_FRAME_MAX;
 /// Each posted RX buffer needs one descriptor.
 const NUM_RX_BUFS: usize = azos_limits::NET_VIRTIO_RXQ_SIZE as usize;
 
-/// Max Ethernet frame we will transmit (no jumbo frames).
-const TX_BUF_SIZE: usize = 1514;
+const TX_BUF_SIZE: usize = ETH_FRAME_MAX;
 /// The payload descriptor indexes its staging buffer until completion. Each frame also needs a header descriptor.
 const NUM_TX_BUFS: usize = azos_limits::NET_VIRTIO_TXQ_SIZE as usize;
 const EVENT_IDX_WANTED: bool = azos_limits::NET_VIRTIO_EVENT_IDX;
@@ -161,11 +160,11 @@ static NET: PerTest<SpinLock<NetState>> = PerTest(|| {
 
 /// Both transports share a recovery budget because the driver serves one interface.
 #[cfg(not(test))]
-static RECOVERY: Recovery = Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8);
+static RECOVERY: Recovery = Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8, azos_limits::DEVICE_TIMEOUT_WINDOW_S as u32);
 #[cfg(test)]
 static RECOVERY: PerTest<Recovery> = PerTest(|| {
     thread_local! {
-        static HERE: &'static Recovery = Box::leak(Box::new(Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8)));
+        static HERE: &'static Recovery = Box::leak(Box::new(Recovery::new(Class::Net, "virtio-net", azos_limits::DEVICE_TIMEOUT_RESETS as u8, azos_limits::DEVICE_TIMEOUT_WINDOW_S as u32)));
     }
     HERE.with(|r| *r)
 });
@@ -402,9 +401,7 @@ pub fn transport() -> &'static str {
     }
 }
 
-use super::VIRTIO_MMIO_BASE;
-use super::VIRTIO_MMIO_STRIDE;
-use super::VIRTIO_MMIO_COUNT as VIRTIO_MMIO_SLOTS;
+use super::slots::SLOTS;
 
 /// Bind the MMIO network device at `base`. Only one NIC can own the interface across both transports.
 pub fn init_at(base: usize) -> Result<(), ()> {
@@ -482,6 +479,7 @@ pub fn suspend() -> Result<(), ()> {
     net.ready = false;
     net.suspended = true;
     TX_WATCHED.store(false, Ordering::Relaxed);
+    TX_STOPPED.store(false, Ordering::Release);
     Ok(())
 }
 
@@ -558,7 +556,8 @@ pub fn post(data: &[u8]) -> Result<(), ()> {
     if !net.ready {
         return Err(());
     }
-    if net.tx_cb_on && net.txq.free_count >= 2 {
+    // While someone waits for room, the interrupt is the poller's to turn off.
+    if net.tx_cb_on && net.txq.free_count >= 2 && !TX_STOPPED.load(Ordering::Relaxed) {
         net.tx_cb_on = false;
         irqs(&mut net, Q_TX, false);
     }
@@ -651,11 +650,35 @@ fn tx_foreign(net: &mut NetState, id: impl core::fmt::Display) {
 /// poller's [`reap_tx`] takes `NET` only then.
 static TX_WATCHED: AtomicBool = AtomicBool::new(false);
 
+/// A send found no room, and [`reap_tx`] has not found a quarter of the ring free since.
+static TX_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// The poller's half of a full ring, after a reclaim: room, or the completion interrupt armed for the next one (with EVENT_IDX it is
+/// good for one).
+fn look_for_room(net: &mut NetState) {
+    let short = |net: &NetState| net.txq.free_count < (net.txq.num / 4).max(2);
+    if short(net) && net.irq {
+        net.tx_cb_on = true;
+        irqs(net, Q_TX, true);
+        // What completed since the reclaim raised nothing. A budget found spent here is found again at the next look.
+        let _ = tx_reclaim(net);
+    }
+    if net.ready && short(net) {
+        return;
+    }
+    if net.tx_cb_on {
+        net.tx_cb_on = false;
+        irqs(net, Q_TX, false);
+    }
+    TX_STOPPED.store(false, Ordering::Release);
+}
+
 /// `NetQueue::reap_tx`: look at the transmit ring between sends, so its
 /// budget runs out for a sender that sends seldom too (`TxWatch`).
 pub fn reap_tx() -> Option<u64> {
     TX_RESET_DUE.store(false, Ordering::Relaxed);
-    if !TX_WATCHED.load(Ordering::Relaxed) {
+    let stopped = TX_STOPPED.load(Ordering::Relaxed);
+    if !TX_WATCHED.load(Ordering::Relaxed) && !stopped {
         return None;
     }
     let mut net = NET.lock();
@@ -666,6 +689,9 @@ pub fn reap_tx() -> Option<u64> {
         drop(net);
         tx_timed_out(held, waited);
         return None;
+    }
+    if stopped {
+        look_for_room(&mut net);
     }
     net.watch.running().then(|| {
         azos_time::now() + TX_LOOK_US * azos_time::TIMER_FREQ / 1_000_000
@@ -781,6 +807,7 @@ pub fn set_kick_every_frame(on: bool) {
 #[cold]
 fn tx_ring_full(net: &mut NetState) {
     net.tx_dropped = net.tx_dropped.saturating_add(1);
+    TX_STOPPED.store(true, Ordering::Release);
     if net.irq && !net.tx_cb_on {
         net.tx_cb_on = true;
         irqs(net, Q_TX, true);
@@ -946,7 +973,7 @@ fn reset_due(held: u64, waited: u64) {
 #[cold]
 fn tx_timed_out(held: u64, waited: u64) {
     let ms = waited.saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
-    match RECOVERY.timed_out(held, ms) {
+    match RECOVERY.timed_out(held, ms, (azos_time::now() / azos_time::TIMER_FREQ.max(1)) as u32) {
         Verdict::Reset => {
             azos_records::kerr!("[NET] virtio-net: {} frames sat {} ms in the transmit ring: resetting the device", held, ms);
             let ok = {
@@ -992,6 +1019,7 @@ fn reset_locked(net: &mut NetState) -> bool {
     net.rx_irq_on = true;
     net.watch.clear();
     TX_WATCHED.store(false, Ordering::Relaxed);
+    TX_STOPPED.store(false, Ordering::Release);
     net.tx_wedged = false;
     post_rx_buffers(net);
     // SAFETY: the RX queue was just given to the device again.
@@ -1031,7 +1059,7 @@ fn reset_pci(net: &mut NetState) -> bool {
     let ei = net.rxq.event_idx;
     let Some(dev) = net.pci.as_mut() else { return false };
     let want = VIRTIO_NET_F_MAC | if EVENT_IDX_WANTED { VIRTIO_F_EVENT_IDX } else { 0 };
-    if dev.begin(&azos_time::Timebase, want, super::pci::VIRTIO_F_ACCESS_PLATFORM_HI_BIT).is_err()
+    if dev.begin(&azos_time::Timebase, u64::from(want), net.dma.translated()).is_err()
         || (dev.driver_features_low() & VIRTIO_F_EVENT_IDX != 0) != ei
     {
         return false;
@@ -1067,6 +1095,7 @@ fn stop_locked(net: &mut NetState) {
     }
     net.ready = false;
     TX_WATCHED.store(false, Ordering::Relaxed);
+    TX_STOPPED.store(false, Ordering::Release);
 }
 
 /// Hand RX descriptor `desc_idx` (already filled in) back to the device:
@@ -1090,7 +1119,7 @@ static MMIO_IRQ_BASE: AtomicUsize = AtomicUsize::new(0);
 /// Interrupts [`mmio_irq`] accepted.
 static MMIO_IRQ_COUNT: AtomicU32 = AtomicU32::new(0);
 
-/// The MMIO NIC's transport slot in the `VIRTIO_MMIO_*` window and that
+/// The MMIO NIC's transport slot ([`super::slots`]) and that
 /// slot's register base, or `None` (no NIC, or the NIC is virtio-pci).
 /// The kernel turns the slot into its interrupt line per ISA.
 pub fn mmio_slot() -> Option<(usize, usize)> {
@@ -1099,11 +1128,7 @@ pub fn mmio_slot() -> Option<(usize, usize)> {
         return None;
     }
     let base = net.dev.base as usize;
-    let off = base.checked_sub(VIRTIO_BASE)?;
-    if off % VIRTIO_MMIO_STRIDE != 0 || off / VIRTIO_MMIO_STRIDE >= VIRTIO_MMIO_SLOTS {
-        return None;
-    }
-    Some((off / VIRTIO_MMIO_STRIDE, VIRTIO_BASE + off))
+    Some((SLOTS.at(base)?, base))
 }
 
 /// The line the MMIO NIC was wired to, if any (`enable_mmio_irq`): the
@@ -1170,9 +1195,7 @@ pub fn info() {
     );
 }
 
-const VIRTIO_BASE: usize = VIRTIO_MMIO_BASE;
-
-use azos_drv_api::net::{NetError, NetQueue};
+use azos_drv_api::net::{NetError, NetQueue, ETH_FRAME_MAX};
 
 pub struct VirtioNetQueue;
 
@@ -1219,6 +1242,10 @@ impl NetQueue for VirtioNetQueue {
     fn reap_tx(&self) -> Option<u64> {
         reap_tx()
     }
+
+    fn tx_room(&self) -> Option<bool> {
+        Some(!TX_STOPPED.load(Ordering::Acquire))
+    }
 }
 
 #[cfg(all(feature = "pci", target_os = "none"))]
@@ -1260,7 +1287,7 @@ where
     R: super::pci::msix_selftest::MsiRoute,
 {
     use super::pci::msix_selftest::{settle, Lease};
-    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(disarm);
+    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(&disarm);
     let r = init_pci_on(cfg, info, window, &mut lease);
     settle(&mut lease, cfg, info, r.is_ok());
     r
@@ -1305,10 +1332,8 @@ where
         }
         let table = kernel_bar(table_base);
         for vec in 0..NUM_VECTORS as u16 {
-            let (addr, data) = route.target(vec);
-            // The message is a DMA write to the doorbell: a translating
-            // domain must let it through.
-            dma.allow_msi(addr).map_err(|_| PciNetError::Dma)?;
+            // The message is a DMA write: a translating domain has its say in it.
+            let (addr, data) = dma.message(route.target(vec)).map_err(|_| PciNetError::Dma)?;
             azos_pci::program_msix_entry(&table, &m, vec, addr, data, false);
         }
         // Read one entry back so a table the device ignores shows up here
@@ -1330,7 +1355,7 @@ where
         return Err(PciNetError::NoVirtioCaps);
     }
     let want = VIRTIO_NET_F_MAC | if EVENT_IDX_WANTED { VIRTIO_F_EVENT_IDX } else { 0 };
-    dev.begin(&azos_time::Timebase, want, super::pci::VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(PciNetError::Negotiate)?;
+    dev.begin(&azos_time::Timebase, u64::from(want), dma.translated()).map_err(PciNetError::Negotiate)?;
     let ei = dev.driver_features_low() & VIRTIO_F_EVENT_IDX != 0;
     dev.set_msix_config_vector(if irq { VEC_CONFIG } else { VIRTIO_PCI_NO_VECTOR });
 
@@ -1535,6 +1560,34 @@ mod tests {
         assert_eq!(net.txq.free_count as usize, NUM_TX_BUFS - 2, "chain A is freed once");
     }
 
+    /// A full ring keeps the completion interrupt on until a quarter is free, and finds what completed before it was armed.
+    /// Mutant `virtio-net-room-at-once`: one free slot is enough.
+    #[test]
+    fn full_ring_waits_for_room() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut net = ready_net();
+        net.irq = true;
+        TX_STOPPED.store(false, Ordering::Relaxed);
+        let frames = NUM_TX_BUFS / 2;
+        for _ in 0..frames {
+            assert_eq!(tx_push(&mut net, &[0xA5; 60]), Ok(()));
+        }
+        assert_eq!(VirtioNetQueue.tx_room(), Some(true));
+        assert_eq!(tx_push(&mut net, &[0xA5; 60]), Err(()));
+        assert_eq!(VirtioNetQueue.tx_room(), Some(false));
+        let head = |net: &NetState, i: usize| unsafe { (*net.txq.avail).ring[i] } as usize;
+        let quiet = |net: &NetState| unsafe { (*net.txq.avail).flags } & VIRTQ_AVAIL_F_NO_INTERRUPT != 0;
+        for i in 0..(frames / 4).max(1) {
+            assert_eq!(VirtioNetQueue.tx_room(), Some(false), "{i} frames free wake the senders");
+            assert!(!quiet(&net), "nothing will say when the ring drains");
+            let id = head(&net, i);
+            complete(&mut net, id);
+            look_for_room(&mut net);
+        }
+        assert_eq!(VirtioNetQueue.tx_room(), Some(true));
+        assert!(quiet(&net), "every completion interrupts");
+    }
+
     /// A send that finds the transmit budget spent answers at once and leaves the verdict to `reap_tx` (the poller).
     /// The host has no register file to reset, so the budget is already spent: the verdict is the latch.
     /// Canary `virtio-net-reset-inline-canary`: the sender's call runs the verdict.
@@ -1545,8 +1598,9 @@ mod tests {
         azos_drv_api::net::set_tx_kick(crate::pci_nic_tests::kick);
         *NET.lock() = ready_net();
         TX_RESET_DUE.store(false, Ordering::Relaxed);
+        let now_s = (azos_time::now() / azos_time::TIMER_FREQ.max(1)) as u32;
         for _ in 0..azos_limits::DEVICE_TIMEOUT_RESETS {
-            assert_eq!(RECOVERY.timed_out(0, 0), Verdict::Reset);
+            assert_eq!(RECOVERY.timed_out(0, 0, now_s), Verdict::Reset);
             RECOVERY.reset_done(true, 0, 0);
         }
         {

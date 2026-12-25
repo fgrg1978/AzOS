@@ -27,8 +27,13 @@ fn pwm_channels() -> usize {
     }
 }
 
+#[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
+fn no_controller_i2c() -> &'static str {
+    if cfg!(feature = "i2c-sim") { "simulated" } else { "without devices (no controller driver)" }
+}
+
 /// Does not call `robot_init`. riscv64 runs it after `payload_init`, and both entries call it immediately after this returns.
-/// Without `i2c_init`, the simulated MPU-6050 stays unregistered and `WHO_AM_I` reads `Io`.
+/// Without `i2c_init` (and Kconfig I2C_SIM), no simulated device is registered and `WHO_AM_I` reads `Io`.
 #[inline(always)]
 pub(crate) fn install_board_hw() {
     register_sensors();
@@ -46,6 +51,8 @@ pub(crate) fn install_board_hw() {
     // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
     #[cfg(all(feature = "energy", target_arch = "aarch64"))]
     super::hwbus::bind(&["rpi-mbox"]);
+    #[cfg(feature = "gpio-power-key")]
+    super::hwbus::bind(&["gpio-pl061"]);
     // K1 I2C and PWM, one node per channel. GPIO was bound in `bind_safety`. The DMA controller has no consumer.
     #[cfg(feature = "spacemit")]
     super::hwbus::bind(&["i2c", #[cfg(feature = "board-io")] "pwm"]);
@@ -55,10 +62,11 @@ pub(crate) fn install_board_hw() {
     #[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
     azos_drv_bus::i2c::i2c_init();
     #[cfg(all(any(feature = "starfive", feature = "spacemit"), not(any(feature = "i2c-dw", feature = "spacemit"))))]
-    kprintln!("[HW] GPIO {}, PWM {}, I2C ({} buses) simulated",
+    kprintln!("[HW] GPIO {}, PWM {}, I2C ({} buses) {}",
         if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
         pwm_state(),
-        azos_drv_bus::i2c::I2C_BUS_COUNT);
+        azos_drv_bus::i2c::I2C_BUS_COUNT,
+        no_controller_i2c());
     #[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "i2c-dw", feature = "spacemit")))]
     kprintln!("[HW] GPIO {}, PWM {}, I2C {} of {} buses bound",
         if azos_drv_gpio::gpio::gpio_has_hardware() { "bound" } else { "ABSENT" },
@@ -66,10 +74,11 @@ pub(crate) fn install_board_hw() {
         azos_drv_bus::i2c::i2c_buses_attached(),
         azos_drv_bus::i2c::I2C_BUS_COUNT);
     #[cfg(not(any(feature = "starfive", feature = "spacemit", feature = "i2c-dw")))]
-    kprintln!("[HW] GPIO ({} pins), PWM ({} ch), I2C ({} buses) ready",
+    kprintln!("[HW] GPIO ({} pins), PWM ({} ch), I2C ({} buses) {}",
         azos_drv_gpio::gpio::GPIO_MAX_PINS,
         pwm_channels(),
-        azos_drv_bus::i2c::I2C_BUS_COUNT);
+        azos_drv_bus::i2c::I2C_BUS_COUNT,
+        no_controller_i2c());
     // DesignWare I2C off the VisionFive 2 (Pi 5, a PC): GPIO and PWM stay simulated.
     #[cfg(all(feature = "i2c-dw", not(feature = "starfive")))]
     kprintln!("[HW] GPIO ({} pins), PWM ({} ch) simulated, I2C {} of {} buses bound",
@@ -86,20 +95,22 @@ fn register_sensors() {
     }
     azos_actuation::providers::devices();
     #[cfg(feature = "board-io")]
-    if azos_drv_base::sensors::attach_board(azos_abi::sensor_sample::instance::POWER, &azos_drv_sensor::ina219::POWER_SENSOR).is_err() {
+    if azos_drv_base::sensors::attach_board(azos_devif::sensor::instance::POWER, &azos_drv_sensor::ina219::POWER_SENSOR).is_err() {
         panic!("sensors: the power monitor was refused its instance");
     }
 }
 
-/// Publish the partition table once the block device is up and before any task exists, so a topology can mint a partition-scoped `Cap<Disk>`.
+/// Publish the boot disk's partition table once the block device is up and before any task exists, so a topology can mint a partition-scoped `Cap<Disk>`.
 /// A `mkfs.fat` superfloppy has the FAT32 boot sector at LBA 0, so this publishes nothing. A malformed table publishes nothing either.
 pub(crate) fn publish_partitions() {
     use azos_drv_block::partition::{parse, publish, Scheme, SECTOR};
     let cap = azos_drv_block::blkdev::capacity_sectors();
     let mut read = |lba: u64, buf: &mut [u8; SECTOR]| azos_drv_block::blkdev::read(lba, 1, buf);
-    match parse(cap, &mut read) {
+    match parse(cap, azos_drv_block::blkdev::block_shift(), &mut read) {
         Ok(t) => {
-            publish(&t);
+            if publish(&t) {
+                azos_drv_block::registry::publish(azos_drv_block::registry::Disk::Boot, &t);
+            }
             match t.scheme {
                 Scheme::None => kprintln!("[DISK] partitions: none (no table)"),
                 Scheme::Mbr | Scheme::Gpt => {

@@ -49,7 +49,7 @@ mod stage;
 mod snap;
 
 use azvol::{DevError, FormatOptions, Kind, Volume, BLOCK_SIZE};
-use stage::{Files, OpenFlags, Paths, Platform, Stage, Unlinked, STAGE_MOUNT};
+use stage::{locate, package_dir, Files, OpenFlags, Paths, Platform, Stage, Tree, Unlinked, PATH_MAX, STAGE_MOUNT};
 
 const SECTOR: usize = 512;
 
@@ -179,13 +179,12 @@ struct World {
     no_stat: BTreeSet<Vec<u8>>,
 }
 
-/// `/pkg/x/y` as `x/y`, or `None` when `path` is not on the native volume.
-fn vol_path(path: &[u8]) -> Option<&[u8]> {
-    let rest = path.strip_prefix(STAGE_MOUNT)?;
-    match rest.first() {
-        None => Some(rest),
-        Some(b'/') => Some(&rest[1..]),
-        Some(_) => None,
+/// `/pkg/x/y` as `x/y`, by the installer's own mapping, or `None` when `path` is not on the native volume.
+fn vol_path(path: &[u8]) -> Option<Vec<u8>> {
+    let mut name = [0u8; PATH_MAX];
+    match locate(b"/fat", path, &mut name)? {
+        (Tree::Package, n) => Some(if n == 2 && name[0] == b'.' { Vec::new() } else { name[..n - 1].to_vec() }),
+        (Tree::Boot, _) => None,
     }
 }
 
@@ -215,7 +214,7 @@ impl Files for EngineFiles {
         let h = file_word(w.next);
         if let Some(rel) = vol_path(path) {
             let v = w.vol.as_mut()?;
-            let (parent, name) = split(rel);
+            let (parent, name) = split(&rel);
             let dir = v.lookup_path(parent).ok()?;
             let ino = match v.lookup(dir, name) {
                 Ok(e) => e.ino,
@@ -305,7 +304,7 @@ impl Files for EngineFiles {
         let mut w = self.0.borrow_mut();
         if let Some(rel) = vol_path(path) {
             let Some(v) = w.vol.as_mut() else { return Unlinked::Failed };
-            let (parent, name) = split(rel);
+            let (parent, name) = split(&rel);
             let Ok(dir) = v.lookup_path(parent) else { return Unlinked::Missing };
             return match v.unlink(dir, name) {
                 Ok(()) => Unlinked::Done,
@@ -322,7 +321,7 @@ impl Files for EngineFiles {
             return Err(());
         }
         if let Some(rel) = vol_path(path) {
-            return match w.vol.as_mut().map(|v| v.lookup_path(rel)) {
+            return match w.vol.as_mut().map(|v| v.lookup_path(&rel)) {
                 Some(Ok(_)) => Ok(true),
                 None | Some(Err(azvol::Error::NotFound | azvol::Error::NotDir)) => Ok(false),
                 Some(Err(_)) => Err(()),
@@ -335,7 +334,7 @@ impl Files for EngineFiles {
         let mut w = self.0.borrow_mut();
         if let Some(rel) = vol_path(path) {
             let Some(v) = w.vol.as_mut() else { return false };
-            let (parent, name) = split(rel);
+            let (parent, name) = split(&rel);
             return v.lookup_path(parent).ok().is_some_and(|d| v.create(d, name, Kind::Dir, 0o755).is_ok());
         }
         w.boot_dirs.insert(path.to_vec());
@@ -346,7 +345,7 @@ impl Files for EngineFiles {
         let mut w = self.0.borrow_mut();
         if let Some(rel) = vol_path(dir) {
             let v = w.vol.as_mut().ok_or(())?;
-            let d = v.lookup_path(rel).map_err(|_| ())?;
+            let d = v.lookup_path(&rel).map_err(|_| ())?;
             let Some(e) = v.readdir(d).map_err(|_| ())?.into_iter().nth(index) else { return Ok(None) };
             name[..e.name.len()].copy_from_slice(&e.name);
             return Ok(Some(e.name.len()));
@@ -386,6 +385,11 @@ impl azos_packages::update::Source for MemBundle {
 struct TestPlatform(Rc<RefCell<World>>);
 
 impl Platform for TestPlatform {
+    type Memory = Vec<u8>;
+    fn memory(&mut self, bytes: usize) -> Option<Vec<u8>> {
+        Some(vec![0; bytes])
+    }
+
     type Bundle = MemBundle;
 
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr> {
@@ -487,7 +491,7 @@ fn durable(img: Vec<u8>) -> (Vec<[u8; 32]>, Vec<ProvenanceRecord>) {
         if size > 0 {
             assert_eq!(v.read(e.ino, 0, &mut data).unwrap(), size);
         }
-        if e.name.ends_with(b".PKG") {
+        if e.name.ends_with(b".AZP") {
             staged.push(azos_pkg::Package::parse(&data).expect("a staged file is a whole package").id());
         } else if e.name == b"JOURNAL.BIN" {
             assert_eq!(data.len() % PROVENANCE_SIZE, 0, "the journal ends in the middle of a record");
@@ -623,12 +627,12 @@ fn the_library_paths_are_mapped_to_the_volume_and_the_boot_sets_stay_on_the_boot
     let mut p = Paths::new(EngineFiles(a.world.clone()));
     assert!(p.on_volume());
     // A staged package and the journal: the volume.
-    p.write_file(b"/fat/PKG/0A0B0C0D.PKG", b"pkg").unwrap();
+    p.write_file(b"/fat/PKG/0A0B0C0D.AZP", b"pkg").unwrap();
     // A whole-system update's slot directory: the boot volume.
     p.write_file(b"/fat/PKG/SYS_B/KERN.BIN", b"kernel").unwrap();
     p.write_file(b"/fat/PKG/SYS_A", b"x").unwrap();
     let w = a.world.borrow();
-    assert!(!w.boot.contains_key(&b"/fat/PKG/0A0B0C0D.PKG"[..]));
+    assert!(!w.boot.contains_key(&b"/fat/PKG/0A0B0C0D.AZP"[..]));
     assert_eq!(w.boot.get(&b"/fat/PKG/SYS_B/KERN.BIN"[..]).map(|v| &v[..]), Some(&b"kernel"[..]));
     assert!(w.boot.contains_key(&b"/fat/PKG/SYS_A"[..]));
     drop(w);
@@ -643,7 +647,7 @@ fn the_library_paths_are_mapped_to_the_volume_and_the_boot_sets_stay_on_the_boot
     let mut name = [0u8; NAME_BUF];
     use azos_packages::update::Store as _;
     let n = p.entry(b"/fat/PKG", 0, &mut name).unwrap().unwrap();
-    assert_eq!(&name[..n], b"0A0B0C0D.PKG");
+    assert_eq!(&name[..n], b"0A0B0C0D.AZP");
     drop(p);
     // Only the volume's root lists it.
     let staged_names = {
@@ -652,7 +656,7 @@ fn the_library_paths_are_mapped_to_the_volume_and_the_boot_sets_stay_on_the_boot
         let root = v.root();
         v.readdir(root).unwrap().into_iter().map(|e| e.name).collect::<Vec<_>>()
     };
-    assert_eq!(staged_names, vec![b"0A0B0C0D.PKG".to_vec()]);
+    assert_eq!(staged_names, vec![b"0A0B0C0D.AZP".to_vec()]);
     // Names of other directories sharing a prefix are not the library's.
     let mut p = Paths::new(EngineFiles(a.world.clone()));
     p.write_file(b"/fat/PKGX", b"not under the stage directory").unwrap();
@@ -677,6 +681,35 @@ fn unanswered_name_is_not_missing() {
     assert_eq!(p.open_read(b"/fat/NONE.TOM"), Err(IoErr::Missing));
 }
 
+/// Each path is a name beneath the directory of its own volume, and beneath no other.
+/// Mutant `pkg-volume-has-no-name`: `/pkg` is on no volume.
+#[test]
+fn a_path_is_named_beneath_its_own_volume() {
+    let at = |path: &[u8]| {
+        let mut out = [0xffu8; PATH_MAX];
+        locate(b"/fat", path, &mut out).map(|(tree, n)| (tree, out[..n].to_vec()))
+    };
+    assert_eq!(at(STAGE_MOUNT), Some((Tree::Package, b".\0".to_vec())));
+    assert_eq!(at(b"/pkg/JOURNAL.BIN"), Some((Tree::Package, b"JOURNAL.BIN\0".to_vec())));
+    assert_eq!(at(b"/fat"), Some((Tree::Boot, b".\0".to_vec())));
+    assert_eq!(at(b"/fat/PKG/SYS_B/KERN.BIN"), Some((Tree::Boot, b"PKG/SYS_B/KERN.BIN\0".to_vec())));
+    for elsewhere in [&b"/"[..], b"/pkgx/A", b"/fatx", b"/tmp/pkg", b"pkg/A", b""] {
+        assert_eq!(at(elsewhere), None, "{elsewhere:?}");
+    }
+    let long = |n: usize| [&b"/pkg/"[..], &vec![b'A'; n]].concat();
+    assert_eq!(at(&long(PATH_MAX - 1)).map(|(_, name)| name.len()), Some(PATH_MAX));
+    assert_eq!(at(&long(PATH_MAX)), None, "the NUL has no room");
+}
+
+/// The package volume is the granted directory on an azvol volume. Two of them name none.
+#[test]
+fn the_package_directory_is_the_one_on_azvol() {
+    let (fat, tmpfs, azvol) = (1, 2, 4);
+    assert_eq!(package_dir([("own", fat), ("slots", fat), ("packages", azvol)]), Some("packages"));
+    assert_eq!(package_dir([("own", fat), ("unmounted", tmpfs)]), None);
+    assert_eq!(package_dir([("a", azvol), ("b", azvol)]), None);
+}
+
 /// **Canary**: `dir_exists` answering for `/fat/PKG` on the boot volume stages
 /// a package the kernel's apply never reads.
 #[test]
@@ -689,7 +722,7 @@ fn with_no_volume_an_install_is_refused_because_nothing_would_apply_it() {
     assert_eq!(r[0], azos_packages::status(step::IO, azos_packages::io::NO_STAGE_DIR), "{r:?}");
     assert_eq!(step_name(r[0]), "no package volume mounted at /pkg");
     let w = a.world.borrow();
-    assert!(!w.boot.keys().any(|k| k.ends_with(b".PKG")), "nothing is staged on the boot volume");
+    assert!(!w.boot.keys().any(|k| k.ends_with(b".AZP")), "nothing is staged on the boot volume");
     assert!(!w.boot.contains_key(&b"/fat/PKG/JOURNAL.BIN"[..]), "and no decision is written for it");
 }
 

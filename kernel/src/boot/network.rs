@@ -4,6 +4,25 @@
 
 use crate::*;
 
+/// The station address of an interface that brings none, for where it sits: the board's own from its seed, or a new one when no
+/// seed can be read or Kconfig `NET_MAC_DEVICE` is off. After `recover_persistent_state`, which installs the seed's reader.
+#[cfg(any(feature = "net", feature = "usb-smsc95xx"))]
+pub(crate) fn fallback_station(selector: &[u8]) -> Option<[u8; 6]> {
+    use azos_crypto::nic_mac::{station, Source};
+    use azos_syscall::link_key::{seed_key, Use};
+    let mut key = if azos_limits::NET_MAC_DEVICE { seed_key(Use::NicMac) } else { None };
+    let got = station(key.as_ref(), selector, |mac| azos_crypto::rng::fill(mac));
+    if let Some(k) = &mut key {
+        azos_crypto::ct::secure_zero(k);
+    }
+    let (source, mac) = got?;
+    kprintln!("[NET] no station address: using {}", match source {
+        Source::BoardSeed => "one derived from the board seed",
+        Source::Random => "a random one until the next boot",
+    });
+    Some(mac)
+}
+
 #[inline(always)]
 pub(crate) fn start_network() {
     if !super::network_allowed() {

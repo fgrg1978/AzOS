@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! SHA-256 trial policy for the keystore NV index and the release's rollback floor.
 
-use crate::tpm::{FLOOR_BYTES, FLOOR_INDEX, FLOOR_MAX, FLOOR_POLICY_ATTRS, NV_WRITTEN, PCR_COUNT, UNDELETABLE_ATTRS};
+use crate::tpm::{FLOOR_BITS, FLOOR_BYTES, FLOOR_INDEX, FLOOR_POLICY_ATTRS, NV_WRITTEN, PCR_COUNT, UNDELETABLE_ATTRS};
 use crate::{wire, Error};
 use azos_crypto::sha256::{sha256, Sha256};
 pub use azos_crypto::sha256::Digest;
@@ -166,7 +166,7 @@ pub fn approved(kernel_pcr: u8, image: &Digest, epoch: Option<u32>, key: &Name) 
     let stage = stage(kernel_pcr, image)?;
     match epoch {
         None => Ok(stage),
-        Some(e) if e <= FLOOR_MAX => Ok(or(&approved_branches(&stage, e, key))),
+        Some(e) if e <= FLOOR_BITS => Ok(or(&approved_branches(&stage, e, key))),
         _ => Err(Error::BadApproval),
     }
 }

@@ -5,16 +5,21 @@
 
 use azos_crypto::ct;
 use azos_crypto::entropy::{seed_tail_check, SeedTail};
+use azos_crypto::secure_channel::{link_key_record_decode, LinkKeyFault, LINK_KEY_RECORD_BYTES};
 use azos_records::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// 8 sectors (4 KiB).
-pub const TAIL_SECTORS: u32 = 8;
+/// 16 sectors (8 KiB). `tools/image/azos_records.py` and `mk/vars.mk` say the same.
+pub const TAIL_SECTORS: u32 = 16;
 
 /// Named offsets, so a later consumer cannot reuse the literal. Companion-link key.
 pub const LINK_KEY: u32 = 0;
 pub const ENTROPY_SEED: u32 = 1;
 pub const DEVICE: u32 = 2;
+/// The second copies of the paired sectors (`boot/record_pair.rs`), 4 KiB or more from the first where the store starts on a 4 KiB boundary, so one torn flash
+/// page does not take both.
+pub const DEVICE_COPY: u32 = 8 + DEVICE;
+pub const FLOOR_COPY: u32 = 8 + DEVICE + 1;
 
 /// First tail sector, or the first sector of the records partition. 0 before [`verdict`]: sector 0 is the MBR. A tail refusal is asked again.
 static BASE: AtomicU64 = AtomicU64::new(0);
@@ -38,9 +43,10 @@ pub fn verdict() -> SeedTail {
     if azos_drv_block::blkdev::read(0, 1, &mut s0).is_err() {
         return SeedTail::UnknownLayout;
     }
-    // Primary GPT header. Looked at only when sector 0 is a protective MBR. Unreadable: empty.
+    let per = (1u64 << azos_drv_block::blkdev::block_shift()) / azos_drv_block::partition::SECTOR as u64;
+    // Primary GPT header, on logical block 1. Looked at only when sector 0 is a protective MBR. Unreadable: empty.
     let mut s1 = [0u8; 512];
-    let s1: &[u8] = if azos_drv_block::blkdev::read(1, 1, &mut s1).is_ok() { &s1 } else { &[] };
+    let s1: &[u8] = if azos_drv_block::blkdev::read(per, 1, &mut s1).is_ok() { &s1 } else { &[] };
     let mut parts = [(0u64, 0u64); 16];
     let mut np = 0usize;
     for i in 0..azos_drv_block::partition::count().min(parts.len() as u32) {
@@ -49,7 +55,7 @@ pub fn verdict() -> SeedTail {
             np += 1;
         }
     }
-    let v = seed_tail_check(cap, u64::from(TAIL_SECTORS), &parts[..np], &s0, s1);
+    let v = seed_tail_check(cap, u64::from(TAIL_SECTORS), per, &parts[..np], &s0, s1);
     if v == SeedTail::Clear {
         BASE.store(cap - u64::from(TAIL_SECTORS), Ordering::Release);
     }
@@ -69,7 +75,7 @@ fn records_verdict(cap: u64, index: u32, start: u64, sectors: u64) -> SeedTail {
         return SeedTail::RecordsRefused;
     }
     let mut read = |lba: u64, buf: &mut [u8; SECTOR]| azos_drv_block::blkdev::read(lba, 1, buf);
-    if let Err(e) = verify_backup(cap, &mut read) {
+    if let Err(e) = verify_backup(cap, azos_drv_block::blkdev::block_shift(), &mut read) {
         azos_records::kwarn!("[DISK] records partition {} refused: backup GPT {:?}", index, e);
         // A failed read says nothing about the table: asked again next time.
         if e != azos_drv_block::partition::PartError::Io {
@@ -103,11 +109,10 @@ pub fn read(offset: u32, out: &mut [u8]) -> Result<(), ()> {
 /// First of the sectors the package index marks and floors span: the last two banks of `PKG_INDEX_MARK_SECTORS` sectors.
 pub const PKG_MARK_FIRST: u32 = TAIL_SECTORS - 2 * azos_limits::PKG_INDEX_MARK_SECTORS as u32;
 
-/// The sectors a single owner writes whole. The topology floor's sector is not here: it shares its bytes with the account record, so
-/// [`rewrite_floor_sector`] is the only way to write it, and a caller that names it does not compile.
+/// The sectors a single owner writes whole. The device record's and the topology floor's are not here: each shares its bytes with another
+/// record and is kept twice, so `boot::record_pair` is the only way to write them ([`write_copy`]).
 #[derive(Clone, Copy, Debug)]
 pub enum Whole {
-    Device,
     EntropySeed,
     /// Sector `n` of the package index marks, counted from [`PKG_MARK_FIRST`].
     PkgMark(u32),
@@ -116,7 +121,6 @@ pub enum Whole {
 impl Whole {
     fn offset(self) -> Result<u32, ()> {
         match self {
-            Whole::Device => Ok(DEVICE),
             Whole::EntropySeed => Ok(ENTROPY_SEED),
             Whole::PkgMark(n) if n < 2 * azos_limits::PKG_INDEX_MARK_SECTORS as u32 => Ok(PKG_MARK_FIRST + n),
             Whole::PkgMark(_) => Err(()),
@@ -138,17 +142,22 @@ fn write_at(offset: u32, data: &[u8]) -> Result<(), ()> {
     done
 }
 
-const FLOOR_SECTOR: u32 = azos_limits::TOPOLOGY_FLOOR_SECTOR as u32;
-
-/// Read the floor sector, change it and write it back, flushed. A sector that does not read is not written: it would lose the other record.
-pub(crate) fn rewrite_floor_sector(change: impl FnOnce(&mut [u8; 512])) -> azos_drv_block::blkdev::Durability {
-    use azos_drv_block::blkdev::Durability;
-    let mut sector = [0u8; 512];
-    if read(FLOOR_SECTOR, &mut sector).is_err() {
-        return Durability::Failed;
+/// The seed an installed machine made, over the installer's mark and over nothing else.
+pub(crate) fn write_made_seed(rec: &[u8; LINK_KEY_RECORD_BYTES]) -> Result<(), ()> {
+    let mut now = [0u8; LINK_KEY_RECORD_BYTES];
+    read(LINK_KEY, &mut now)?;
+    if link_key_record_decode(&now) != Err(LinkKeyFault::Waiting) {
+        return Err(());
     }
-    change(&mut sector);
-    let wrote = write_at(FLOOR_SECTOR, &sector).is_ok();
-    azos_crypto::ct::secure_zero(&mut sector);
-    if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed }
+    write_at(LINK_KEY, rec)
+}
+
+pub const FLOOR_SECTOR: u32 = azos_limits::TOPOLOGY_FLOOR_SECTOR as u32;
+
+/// One copy of a sector kept twice, for `boot::record_pair` alone. Any other sector is refused.
+pub(crate) fn write_copy(offset: u32, data: &[u8; 512]) -> Result<(), ()> {
+    match offset {
+        DEVICE | DEVICE_COPY | FLOOR_SECTOR | FLOOR_COPY => write_at(offset, data),
+        _ => Err(()),
+    }
 }

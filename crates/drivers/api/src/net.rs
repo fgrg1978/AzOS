@@ -14,6 +14,14 @@ pub enum NetError {
     QueueFull,
 }
 
+/// The multicast frames a NIC hands up. Its own address and broadcast always come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxFilter<'a> {
+    AllMulticast,
+    /// Frames to these addresses. A NIC may let others through (a hash table has collisions), never fewer.
+    Groups(&'a [[u8; 6]]),
+}
+
 /// One NIC queue pair. A call tries once and returns. The doorbell fires only when asked ([`TxDoorbell`], in `azos_drv_net::net_queue`).
 pub trait NetQueue: Send + Sync {
     /// Bring-up has finished.
@@ -27,10 +35,49 @@ pub trait NetQueue: Send + Sync {
     /// Hand up to `max` received frames to `f`, oldest first. The slice lasts only for that call.
     /// A driver that owns its receive buffers lends them in place and posts them back after, without ringing. `f` may post.
     fn reap_rx(&self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize;
+    /// Receive queues that can have a consumer each. Queue 0 is [`reap_rx`](Self::reap_rx)'s.
+    fn queues(&self) -> usize {
+        1
+    }
+    /// [`reap_rx`](Self::reap_rx) of one queue. Frames of one flow stay in one queue.
+    fn reap_rx_on(&self, queue: usize, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
+        if queue == 0 { self.reap_rx(max, f) } else { 0 }
+    }
+    /// The consumer of `queue` runs, so flows may go there. `key` is the secret of the hash that spreads them.
+    fn join(&self, _queue: usize, _key: &[u8; 40]) {}
     /// Reclaim sent frames and apply the transmit budget (`recovery::TxWatch`, Kconfig `NET_TX_TIMEOUT_MS`). Past the budget the device is reset.
     /// While frames are still out, returns the tick by which the ring has to be looked at again (`recovery::TX_LOOK_US` from now). `None` means the ring is idle. The default has nothing to watch.
     fn reap_tx(&self) -> Option<u64> {
         None
+    }
+    /// After [`NetError::QueueFull`]: has the transmit ring room for a batch again? While it says `false` the device raises an
+    /// interrupt, or the poller looks each period, so [`reap_tx`](Self::reap_tx) runs when it changes. `None`: this NIC cannot tell.
+    fn tx_room(&self) -> Option<bool> {
+        None
+    }
+    /// A received frame wakes the network poller: by the NIC's interrupt, or by the task that reaps its bus. `false`: the poller has to look every period.
+    fn wakes_poller(&self) -> bool {
+        false
+    }
+    /// This NIC stamps frames on the wire itself: some that arrive, and one that asks ([`post_stamped`](Self::post_stamped)).
+    fn stamps(&self) -> bool {
+        false
+    }
+    /// [`post`](Self::post) a frame whose departure the NIC should stamp. The number that [`tx_left_at`](Self::tx_left_at) takes; `None` when the NIC will not stamp this one.
+    fn post_stamped(&self, frame: &[u8]) -> Result<Option<u32>, NetError> {
+        self.post(frame).map(|_| None)
+    }
+    /// After [`ring`](Self::ring): when the frame `ticket` left, in monotonic ns. It waits a bounded time. `None` when the NIC does not say, never another frame's.
+    fn tx_left_at(&self, _ticket: u32) -> Option<u64> {
+        None
+    }
+    /// Inside [`reap_rx_on`](Self::reap_rx_on)'s `f`: when the frame came, in monotonic ns, if the NIC stamped it.
+    fn rx_came_at(&self, _queue: usize) -> Option<u64> {
+        None
+    }
+    /// Take the filter, which holds across a reset. `false`: this NIC does not filter, and every multicast frame comes up.
+    fn set_rx_filter(&self, _filter: RxFilter<'_>) -> bool {
+        false
     }
 }
 
@@ -106,5 +153,5 @@ impl TxDoorbell {
     }
 }
 
-/// Biggest frame a backend hands up: Ethernet header plus a 1500-byte payload. No FCS, no VLAN tag.
-pub const ETH_FRAME_MAX: usize = 1514;
+/// Longest frame every backend sends and hands up: Ethernet header, a VLAN tag and a 1500-byte payload. No FCS.
+pub const ETH_FRAME_MAX: usize = 1518;

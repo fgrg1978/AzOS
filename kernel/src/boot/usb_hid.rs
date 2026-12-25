@@ -5,12 +5,13 @@
 //! The other producers run in an interrupt with interrupts off. This task must mask interrupts for the push: those ring locks are taken that way, and an interrupt on the same hart would spin forever. The reader is woken afterwards ([`super::console_rx_wake`]).
 
 use azos_arch::Interrupts;
-use azos_drv_input::events;
+use azos_drv_input::{events, vouch};
 use azos_drv_input::keymap::{route, Keymap, Route, EV_KEY};
 use azos_input_wire::event::pack;
 use azos_sync::kmutex::Mutex;
 use azos_usb::class::UsbClassDirect;
 use azos_usb_hid::driver::MAX_BINDS;
+use azos_usb_hid::guard::Guard;
 #[cfg(not(feature = "usb-hid-ring3"))]
 use azos_usb_hid::{HidClass, Policy};
 use azos_usb_hid::Sink;
@@ -45,6 +46,8 @@ impl Sink for KernelSink {
             events::attention();
         }
         match r {
+            // A digit for the code on the trusted screen goes to no program.
+            _ if vouch::KEYS.key(ty, code, value) => {}
             // A full console ring, or one not live yet, drops the byte, as the UART path does. The user types it again.
             Route::Byte(b) => {
                 events::observe(pack(ty, code, value), true);
@@ -83,6 +86,8 @@ pub(crate) struct Hid {
     pub(crate) class: UsbClassDirect<HidClass<'static>>,
     #[cfg(feature = "usb-hid-ring3")]
     pub(crate) class: UsbClassDirect<azos_usb_hid::ring3::Proxy<'static>>,
+    /// Holds the keys of a device plugged in after boot.
+    guard: Guard,
     pub(crate) sink: KernelSink,
     /// Interfaces whose reports were flowing at the last turn, to print a change.
     running: usize,
@@ -114,6 +119,7 @@ const fn driver() -> UsbClassDirect<azos_usb_hid::ring3::Proxy<'static>> {
 /// The one HID driver of the one USB host. Static: it is about 15 KiB.
 pub(crate) static HID: Mutex<Hid> = Mutex::new(Hid {
     class: driver(),
+    guard: Guard::new(),
     sink: KernelSink::new(),
     running: 0,
     #[cfg(feature = "usb-hid-ring3")]
@@ -129,8 +135,8 @@ impl Hid {
         M: azos_usb::hw::Memory,
         C: azos_usb::hw::Clock,
     {
-        let now_ms = azos_time::now().saturating_mul(1000) / azos_time::TIMER_FREQ;
-        self.class.0.poll(usb, now_ms, &mut self.sink);
+        let now_ms = super::usb::now_ms();
+        self.class.0.poll(usb, now_ms, &mut self.guard.over(&mut super::usb::gate::GATE.lock(), &mut self.sink, now_ms));
         let running = self.class.0.running();
         if running != self.running {
             kprintln!("[USB-HID] {} interface(s) delivering reports", running);
@@ -151,13 +157,17 @@ pub(crate) fn install_region() {
     HID.lock().placed = super::usb_ring3::create(azos_ipc::kregion::Region::UsbHid, LAYOUT, "HID");
 }
 
-/// The controller is up: map the window for it and start serving the driver.
+/// Controller `index` is up: map its slice of the window. The first one mapped starts the door.
 #[cfg(feature = "usb-hid-ring3")]
-pub(crate) fn arm(domain: &dyn azos_dma::DmaDomain, mask: u64) {
+pub(crate) fn arm(index: usize, domain: &dyn azos_dma::DmaDomain, mask: u64) {
     let mut h = HID.lock();
     let Some(p) = h.placed else { return };
-    let Some(window) = p.window(domain, mask, "HID") else { return };
-    h.class.0.arm(p.view, window);
+    let Some(window) = p.window(index, domain, mask, "HID") else { return };
+    let first = (0..azos_usb::HC_MAX as u8).all(|k| h.class.0.bridge().window(k).is_none());
+    h.class.0.arm(p.view, index as u8, window);
+    if !first {
+        return;
+    }
     DOOR.arm(&p);
     azos_sched::task_create("usb-hid-door", door_task, 0, azos_sched::DEFAULT_PRIORITY);
 }
@@ -170,16 +180,14 @@ fn door_task(_arg: usize) {
 #[cfg(feature = "usb-hid-ring3")]
 impl Hid {
     /// After the core's service: admit what is new, run the bridge, take the driver's events, and wake the driver and the console reader.
-    pub(crate) fn poll<R, M, C>(&mut self, usb: &mut azos_usb::usbcore::Usb<'static, R, M, C>)
-    where
-        R: azos_usb::hw::Regs,
-        M: azos_usb::hw::Memory,
-        C: azos_usb::hw::Clock,
-    {
+    pub(crate) fn poll(&mut self, usb: &mut dyn azos_usb::class::Controllers) {
         let Some(p) = self.placed else { return };
-        let turn = self.class.0.poll(usb, &mut self.sink);
+        let turn = self.class.0.poll(usb, &mut self.guard.over(&mut super::usb::gate::GATE.lock(), &mut self.sink, super::usb::now_ms()));
         if let Some(addr) = turn.wake_driver {
             azos_ipc::port::notify_wake_kernel(p.obj, (addr - p.view.base) as u32, 1);
+        }
+        if turn.lost != 0 {
+            azos_records::kwarn!("[USB-HID] {} answer(s) for a removed device dropped: the ring-3 driver did not read them", turn.lost);
         }
         if turn.cut_off {
             azos_records::kwarn!("[USB-HID] the ring-3 driver broke its region's contract: its pipes are closed and it is offered nothing more");

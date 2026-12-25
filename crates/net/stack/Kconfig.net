@@ -444,7 +444,7 @@ config NET_NIC_QUEUES
     default y
     help
       crates/net/stack/src/nic_queue.rs, crates/core/syscall/src/nicq.rs: a
-      program whose topology row holds a NIC queue (`nicq.eth1.0`) may take
+      program whose topology row holds a NIC queue (`nicq.pci@02.0.0`) may take
       it from the kernel's stack and run it on a pair of rings it made, in
       the netmap and AF_XDP shape: what arrives on the queue is pushed on
       its receive ring with a timestamp, what it pushes on its transmit ring
@@ -455,14 +455,56 @@ config NET_NIC_QUEUES
       the stack drives has one queue pair, so taking it takes the NIC. The
       frames of one kick share a doorbell; a frame that asked for a stamp is
       announced at once. Stamps are
-      the kernel's, read at the driver boundary, and flagged so: no NIC
-      driver in the tree reads the hardware's yet.
+      the kernel's, read at the driver boundary, or the NIC's own where it
+      takes them (NET_HW_TIMESTAMP), and each frame says which.
 
       n: the attach answers -ENOSYS.
 
       Cost: one byte per interface (.bss), one attachment record per
       interface (.bss, the same on riscv64, aarch64 and x86_64) and, per frame
       of a taken queue, a copy into the ring instead of the stack's work.
+
+config NET_NICQ_ETH_NAMES
+    bool "A grant may name a NIC queue by eth<N>"
+    depends on NET_NIC_QUEUES
+    default y if SECURITY_GENERAL
+    default n
+    help
+      crates/core/ipc/src/cap_seed.rs: `nicq.eth1.0` in a topology row is the
+      second NIC that came up, so a card that fails or is added gives the
+      grant to another NIC. n: only a NIC's place on its bus names it
+      (`nicq.pci@02.0.0`), and a row with `eth<N>` gets no queue. y above the
+      General security level is said at boot and recorded.
+config NET_NICQ_GROUPS
+    int "Multicast groups a ring-3 program may name on its NIC queue"
+    range 1 64
+    default 8
+    help
+      crates/net/stack/src/nic_queue.rs: the L2 groups one taken queue joins
+      with `QUEUE_NICQ_FILTER`. From the first join the NIC is asked for these
+      groups alone; one more than this is refused (`TableFull`). A PTP slave
+      over Ethernet needs one.
+
+      One address (.bss) per group and interface (NET_MAX_INTERFACES).
+
+config NET_NICQ_NEED_WAKEUP
+    bool "The network poller drains ring-3 transmit rings under load (nic_queue::ATTACH_NEED_WAKEUP)"
+    depends on NET_NIC_QUEUES
+    default y
+    help
+      crates/core/syscall/src/nicq.rs, kernel/src/tasks/net_poll.rs: a program
+      that attaches with `ATTACH_NEED_WAKEUP` pushes frames without a call while
+      the net-poll task drains its transmit ring, and kicks only when the ring
+      says nobody does (AF_XDP's XDP_USE_NEED_WAKEUP). A kick that finds more
+      than one frame hands the ring to net-poll, which keeps it until it is
+      empty. A frame then waits for net-poll's turn on its CPU, a fair-class
+      task: a program that needs its frame out within its own call kicks after
+      every push, which stays allowed.
+
+      n: the attach grants no flag, and every batch is one kick.
+
+      Cost: one word (.bss) and, per pass of net-poll with such a ring, one
+      lock and one ring look, the same on riscv64, aarch64 and x86_64.
 
 # ---------------------------------------------------------------------------
 # ARP, DNS and UDP tables (were literals in crates/net/stack)
@@ -658,6 +700,18 @@ config FIREWALL_TCP_TIMEOUT_S
 # ---------------------------------------------------------------------------
 # Forwarding and NAT (crates/net/stack/src/ip.rs `forward`, nat.rs)
 # ---------------------------------------------------------------------------
+
+config NET_DHCP_DEFAULT
+    bool "Ask the network for an address when CONFIG.INI does not say"
+    default y if PRESET_DESKTOP || PRESET_LAPTOP || PRESET_SERVER || PRESET_IA
+    default n
+    help
+      What a CONFIG.INI without a `dhcp` line means. Set, the machine asks
+      for a DHCP lease at boot, unless `net_ip` gives it an address of its
+      own. Not set, it keeps the static address. `dhcp=0` and `dhcp=1` in
+      CONFIG.INI always decide.
+
+      Cost when set: the exchange at boot, and its renewals.
 
 config NET_IP_FORWARD
     bool "Forward IPv4 packets between interfaces"
@@ -908,8 +962,8 @@ config NET_TX_TIMEOUT_MS
       virtio-net, e1000e and igc (crates/drivers/api/src/recovery.rs,
       TxWatch): frames that sit in the transmit ring this long with the
       device taking none of them are a wedged NIC. The driver then resets
-      it and programs it again, DEVICE_TIMEOUT_RESETS times per boot, and
-      latches it dead after that (net-timeout decision record). Measured in
+      it and programs it again, DEVICE_TIMEOUT_RESETS times in any
+      DEVICE_TIMEOUT_WINDOW_S, and latches it dead after that (net-timeout decision record). Measured in
       time the guest ran: a host that stopped the guest does not count.
       Linux's netdev watchdog default is the same 5 s.
 

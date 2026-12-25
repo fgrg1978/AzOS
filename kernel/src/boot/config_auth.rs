@@ -13,6 +13,7 @@ use azos_topology::device_record::DeviceRecord;
 use azos_topology::floors::FloorKind;
 
 use super::topology::{read_whole, FileRead};
+use super::record_pair::{read_pair, rewrite_pair, Paired};
 
 /// `BOOT_INI_MAX_KB` bounds the whole file; a longer file is `TooLarge` before verification.
 const CFG_READ_MAX: usize = azos_limits::BOOT_INI_MAX_KB * 1024;
@@ -35,19 +36,14 @@ pub(crate) fn read_device_record() -> Option<DeviceRecord> {
     r
 }
 
+/// The next read is from the disk: the machine has just made its record.
+pub(super) fn forget_device_record() {
+    *DEVICE_RECORD.lock() = None;
+}
+
 /// The record with its floor raised, as the device now holds it.
 pub(crate) fn note_floor_raised(rec: DeviceRecord) {
     *DEVICE_RECORD.lock() = Some(Some(rec));
-}
-
-/// The whole device sector (the record and the boot counter beside it).
-pub(crate) fn read_device_sector() -> Option<[u8; 512]> {
-    if !tail_writable() {
-        return None;
-    }
-    let mut sector = [0u8; 512];
-    crate::reserved_tail::read(crate::reserved_tail::DEVICE, &mut sector).ok()?;
-    Some(sector)
 }
 
 /// Persist and flush the incremented boot number on the first request of the boot.
@@ -59,20 +55,32 @@ pub(crate) fn boot_count() -> u64 {
     if DONE.swap(true, Ordering::AcqRel) {
         return COUNT.load(Ordering::Acquire);
     }
-    let Some(old) = read_device_sector() else { return 0 };
-    let Some(n) = azos_topology::device_record::next_boot_count(&old) else {
+    let Ok(old) = read_pair(Paired::Device) else { return 0 };
+    let Some(n) = azos_topology::device_record::next_boot_count(&old.sector) else {
         azos_records::kwarn!("[CFG] boot counter in the device sector is torn: this boot keeps no count");
         return 0;
     };
-    let sector = azos_topology::device_record::bump_boot_count(&old, n);
-    let durable = crate::reserved_tail::write(crate::reserved_tail::Whole::Device, &sector).is_ok()
-        && azos_drv_api::block::Durability::of(true, azos_drv_block::blkdev::flush())
-            == azos_drv_api::block::Durability::Durable;
-    if !durable {
+    let written = rewrite_pair(Paired::Device, false, |s| *s = azos_topology::device_record::bump_boot_count(s, n));
+    if written != azos_drv_api::block::Durability::Durable {
         return 0;
     }
     COUNT.store(n, Ordering::Release);
     n
+}
+
+/// Give the launches of this boot their number ([`azos_sched::domain::set_boot`]). Before the first user task.
+pub(crate) fn number_launches() {
+    let number = match boot_count() {
+        0 => {
+            let mut drawn = [0u8; 4];
+            if !(azos_crypto::entropy::seeded() && azos_crypto::entropy::fill(&mut drawn)) {
+                drawn = (azos_time::now() as u32).to_le_bytes();
+            }
+            u32::from_le_bytes(drawn)
+        }
+        kept => kept as u32,
+    };
+    azos_sched::domain::set_boot(number);
 }
 
 /// The device record as read this boot (`None` until the first read). The boot-good path of sys-wdt
@@ -80,12 +88,15 @@ pub(crate) fn boot_count() -> u64 {
 static DEVICE_RECORD: azos_sync::SpinLock<Option<Option<DeviceRecord>>> = azos_sync::SpinLock::new(None);
 
 fn read_device_record_uncached() -> Option<DeviceRecord> {
-    if !tail_writable() {
-        return None;
+    match read_pair(Paired::Device) {
+        Ok(cur) => DeviceRecord::decode(&cur.sector),
+        Err(why) => {
+            if tail_writable() {
+                azos_records::kerr!("[CFG] the device record cannot be used: {:?} (both copies looked at)", why);
+            }
+            None
+        }
     }
-    let mut sector = [0u8; 512];
-    crate::reserved_tail::read(crate::reserved_tail::DEVICE, &mut sector).ok()?;
-    DeviceRecord::decode(&sector)
 }
 
 /// Latch e-stop and record lost config authority; the flight recorder must already be armed.
@@ -142,10 +153,24 @@ fn check_of(r: Result<u64, azos_topology::ConfigSigError>) -> ConfigSigCheck {
     }
 }
 
+/// Hand `take` the volume's CONFIG.INI if its signature verifies for the device it names, whichever that is.
+pub(super) fn with_medium_config<R>(take: impl FnOnce(Option<&[u8]>) -> R) -> R {
+    // SAFETY: Phase G2, on the boot hart, before `load_signed_config` reads the same files into the same buffers.
+    let (ini, sig) = unsafe { (&mut *(&raw mut CFG_BUF), &mut *(&raw mut CFG_SIG_BUF)) };
+    let (FileRead::Read(n @ 1..), FileRead::Read(m)) = (read_whole(b"/fat/CONFIG.INI", ini), read_whole(b"/fat/CONFIG.SIG", sig)) else {
+        return take(None);
+    };
+    let (ini, sig) = (&ini[..n], &sig[..m]);
+    let good = azos_topology::config_sig_device(sig)
+        .is_some_and(|id| azos_topology::verify_config_sig(ini, sig, &id, &azos_topology::TRUSTED_PUBKEY).is_ok());
+    take(good.then_some(ini))
+}
+
+static mut CFG_BUF: [u8; CFG_READ_MAX] = [0u8; CFG_READ_MAX];
+static mut CFG_SIG_BUF: [u8; SIG_READ_MAX] = [0u8; SIG_READ_MAX];
+
 /// Load verified CONFIG.INI or factory defaults and report the kill switch.
 pub(crate) fn load_signed_config() {
-    static mut CFG_BUF: [u8; CFG_READ_MAX] = [0u8; CFG_READ_MAX];
-    static mut CFG_SIG_BUF: [u8; SIG_READ_MAX] = [0u8; SIG_READ_MAX];
     // SAFETY: Phase G2 runs once, on the boot hart, before any other task.
     let buf = unsafe { &mut *(&raw mut CFG_BUF) };
     let sig_buf = unsafe { &mut *(&raw mut CFG_SIG_BUF) };
@@ -154,7 +179,7 @@ pub(crate) fn load_signed_config() {
         Some(r) => {
             kprintln!("[CFG] device {:02x}{:02x}{:02x}{:02x}.. config counter floor {}",
                 r.device_id[0], r.device_id[1], r.device_id[2], r.device_id[3], r.floor);
-            DeviceFloor::Provisioned(r.floor)
+            DeviceFloor::Provisioned(if canary!("cfg-floor-skip") { 0 } else { r.floor })
         }
         None => {
             kprintln!("[CFG] no device record in the reserved tail — device not provisioned, \
@@ -184,8 +209,12 @@ pub(crate) fn load_signed_config() {
             FileRead::TooLarge => ConfigSigCheck::BadFormat,
             FileRead::Read(sn) => match rec {
                 None => ConfigSigCheck::NoDeviceId,
-                Some(r) => check_of(azos_topology::verify_config_sig(
-                    ini, &sig_buf[..sn], &r.device_id, &azos_topology::TRUSTED_PUBKEY)),
+                Some(r) => {
+                    let sig = &sig_buf[..sn];
+                    let medium = super::identity::adopted().filter(|a| a.is_config(ini));
+                    let id = medium.and_then(|_| azos_topology::config_sig_device(sig)).unwrap_or(r.device_id);
+                    check_of(azos_topology::verify_config_sig(ini, sig, &id, &azos_topology::TRUSTED_PUBKEY))
+                }
             },
         }
     };

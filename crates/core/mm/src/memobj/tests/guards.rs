@@ -261,13 +261,55 @@ fn rekey_reserve_refuses_cleanly() {
     assert_eq!(azos_sched::shim_charged_domain(from), 2);
     kmem_fake::set_limit(to, 0);
     let held = memobj_rekey_reserve(from, to).expect("room now");
-    assert_eq!(held, RekeyBill { meta: meta_bytes(2) });
+    assert_eq!(held, RekeyBill { meta: meta_bytes(2), borrowed: 0 });
     assert_eq!(azos_sched::shim_charged_domain(to), pages_to, "adoption will charge the pages");
     memobj_rekey_release(to, held);
     assert_eq!((kmem_fake::used(to, KMEM_MEMOBJ_META), azos_sched::shim_charged_domain(to)), (0, pages_to));
     memobj_release_all(B);
     kmem_fake::forget(from);
     kmem_fake::forget(to);
+}
+
+/// What the successor borrows goes with it to the joined Domain, and no more than fits there.
+/// Mutant `memobj-rekey-loan-forgotten`.
+#[test]
+#[cfg(feature = "driver-swap")]
+fn rekey_carries_the_loans() {
+    let _g = setup();
+    let _h = Hooks::install();
+    let (from, to) = (holder_key(B).unwrap(), holder_key(A).unwrap());
+    let r = memobj_create_ref(C, 2, MemPerms::ReadWrite).expect("a client's");
+    memobj_acquire_ref(B, r).expect("the successor maps it");
+    azos_sched::shim_set_borrow_limit(A, payer::cost(2) - 1);
+    assert_eq!(memobj_rekey_reserve(from, to), None);
+    assert_eq!((azos_sched::shim_borrowed(A), azos_sched::shim_borrowed(B)), (0, payer::cost(2)));
+    azos_sched::shim_set_borrow_limit(A, 0);
+    let held = memobj_rekey_reserve(from, to).expect("room now");
+    assert!(memobj_rekey(from, to, held, || true));
+    assert_eq!((azos_sched::shim_borrowed(A), azos_sched::shim_borrowed(B)), (payer::cost(2), 0));
+    azos_sched::shim_set_shared(A, Some(false));
+    memobj_release_all(A);
+    assert_eq!(azos_sched::shim_borrowed(A), 0);
+    memobj_release_all(C);
+}
+
+/// A ring names the Domain a buffer counts for by its key, so the key does not change while one is registered.
+/// Mutant `memobj-rekey-strands-buffer`.
+#[test]
+#[cfg(feature = "driver-swap")]
+fn rekey_refused_with_a_buffer() {
+    let _g = setup();
+    let _h = Hooks::install();
+    let (from, to) = (holder_key(B).unwrap(), holder_key(A).unwrap());
+    let r = memobj_create_ref(B, 2, MemPerms::ReadWrite).expect("the successor's");
+    let key = memobj_buffer_pin(B, r, 0, &mut [0; 1]).expect("registered");
+    let held = memobj_rekey_reserve(from, to).expect("room");
+    assert!(!memobj_rekey(from, to, held, || panic!("adopted with a buffer registered")));
+    memobj_buffer_unpin(r, key);
+    let held = memobj_rekey_reserve(from, to).expect("room");
+    assert!(memobj_rekey(from, to, held, || true));
+    azos_sched::shim_set_shared(A, Some(false));
+    memobj_release_all(A);
 }
 
 /// The kernel's Up host, real Domain table and real scheduler adoption.
@@ -589,7 +631,7 @@ fn far_page_index_is_refused() {
     let r = memobj_create_spec(A, 1, &swappable).expect("create");
     let key = memobj_describe_ref(r).unwrap().charge_key;
     assert_eq!(memobj_swap_take(r, 64, key), Take::Not);
-    assert!(!memobj_swap_publish(r, 70));
+    assert_eq!(memobj_swap_publish(r, 70, 0), Published::Gone);
     assert!(!memobj_swap_put_back(r, 64, 0x1000));
     assert!(!memobj_restore_install(r, 100, 0x1000));
     assert_eq!(all_pages(64), u64::MAX);

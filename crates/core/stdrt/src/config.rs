@@ -21,8 +21,6 @@ const fn flag(s: &str) -> bool {
     b[0] == b'1'
 }
 
-pub use azos_abi::vdso::PAGE_FLOOR as PAGE_SIZE;
-
 pub const USER_ALLOC_QUARANTINE_KB: usize = num(env!("AZOS_USER_ALLOC_QUARANTINE_KB"));
 pub const USER_ALLOC_QUARANTINE_SLOTS: usize = num(env!("AZOS_USER_ALLOC_QUARANTINE_SLOTS"));
 pub const USER_ALLOC_BLOCK_KB: usize = num(env!("AZOS_USER_ALLOC_BLOCK_KB"));

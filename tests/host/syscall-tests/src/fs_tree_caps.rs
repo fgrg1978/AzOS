@@ -3,7 +3,7 @@
 // mkdirat, unlinkat, renameat and truncateat need a `Cap<File>` with WRITE over the directory tree the name joins to. Admitted: the filesystem answers -77. Refused: `Denied`, the filesystem is not called, and a `File` denial is recorded.
 
 use super::harness::{serial, table_handle, UserHandle};
-use azos_abi::cap::{CapKind, CapPerms, ty};
+use azos_abi::cap::{CapKind, CapPerms, DirRights, ty};
 use azos_abi::error::Status;
 use azos_abi::fs::OpenFlags;
 use azos_arch_api::PagePerms;
@@ -98,8 +98,8 @@ fn paths(page: *mut u8, a: &[u8], b: &[u8]) -> (u64, u64) {
     (SCRATCH as u64, (SCRATCH + 0x800) as u64)
 }
 
-fn grant(tid: u32, root: &str, perms: CapPerms) {
-    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant");
+fn grant(tid: u32, root: &str, rights: DirRights) {
+    azos_caps::file_cap::file_tree_grant_cap(tid, root, rights).expect("tree grant");
 }
 
 fn eacces() -> i64 { Status::Denied.to_syscall_ret() }
@@ -115,7 +115,7 @@ fn truncateat(d: u64, n: u64) -> i64 { sys_truncateat(d, n, 0) }
 /// each refusal recorded as a `File` denial with the write bit. The names
 /// are beneath a read-only root directory, which names but does not write.
 ///
-/// **Canary.** Make `fs_tree_gate` return `Ok(())` for ring 3: every call
+/// **Canary.** Make `dir_gate::allow_change` return `Ok(())` for ring 3: every call
 /// reaches the filesystem and answers -77.
 #[test]
 fn without_a_tree_capability_every_tree_call_is_refused_and_recorded() {
@@ -123,7 +123,7 @@ fn without_a_tree_capability_every_tree_call_is_refused_and_recorded() {
     let _u = Uninstall;
     let tid = 0x7A00_0001;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
+    let root = dir(tid, "/", DirRights::VIEW);
     let (a, b) = paths(page, b"fat/A.TXT", b"fat/B.TXT");
     assert_eq!(mkdirat(root, a), eacces());
     assert_eq!(unlinkat(root, a), eacces());
@@ -139,7 +139,7 @@ fn without_a_tree_capability_every_tree_call_is_refused_and_recorded() {
 /// `nosuch`, `nosuch/x` and `tmp/../nosuch` are refused before the
 /// filesystem is asked, so the refusal says nothing about existence.
 ///
-/// **Canary.** Make `fs_tree_gate` return `Ok(())` for ring 3: the three reach
+/// **Canary.** Make `dir_gate::allow_change` return `Ok(())` for ring 3: the three reach
 /// the filesystem and answer -77.
 #[test]
 fn a_name_under_no_write_tree_is_refused_before_the_filesystem() {
@@ -147,9 +147,9 @@ fn a_name_under_no_write_tree_is_refused_before_the_filesystem() {
     let _u = Uninstall;
     let tid = 0x7A00_000B;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    grant(tid, "/fat", CapPerms::RW);
-    grant(tid, "/tmp", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    grant(tid, "/fat", DirRights::WORK);
+    grant(tid, "/tmp", DirRights::WORK);
     let (a, _) = paths(page, b"nosuch", b"");
     assert_eq!(rmdirat(root, a), eacces());
     let (a, _) = paths(page, b"nosuch/x", b"");
@@ -173,8 +173,8 @@ fn a_write_tree_admits_its_entries_and_nothing_outside() {
     let _u = Uninstall;
     let tid = 0x7A00_0002;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    grant(tid, "/fat", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    grant(tid, "/fat", DirRights::WORK);
 
     let (a, b) = paths(page, b"fat/A.TXT", b"fat/sub/B.TXT");
     assert_eq!(mkdirat(root, a), FS_ANSWER);
@@ -216,8 +216,8 @@ fn a_tree_holder_reaches_the_filesystem_by_the_spelling_the_check_judged() {
     let _u = Uninstall;
     let tid = 0x7A00_00A1;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    grant(tid, "/tmp", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    grant(tid, "/tmp", DirRights::WORK);
 
     let (a, b) = paths(page, b"tmp//a", b"./tmp///b");
     assert_eq!(mkdirat(root, a), FS_ANSWER);
@@ -247,8 +247,8 @@ fn a_name_cannot_climb_above_its_directory() {
     let _u = Uninstall;
     let tid = 0x7A00_0003;
     let page = ring3(tid);
-    let d = dir(tid, "/tmp/a", CapPerms::RW);
-    grant(tid, "/tmp", CapPerms::RW);
+    let d = dir(tid, "/tmp/a", DirRights::WORK);
+    grant(tid, "/tmp", DirRights::WORK);
     let einval = Status::Invalid.to_syscall_ret();
     for p in [&b"../b"[..], b"x/../../b", b"/tmp/b", b"..", b"./../b"] {
         let (n, _) = paths(page, p, b"");
@@ -265,7 +265,7 @@ fn a_name_cannot_climb_above_its_directory() {
     assert_eq!(mkdirat(d, n), FS_ANSWER);
     assert_eq!(calls(), vec!["mkdir /tmp/a /tmp/a/y"]);
 
-    let r = dir(tid, "/fat", CapPerms::READ);
+    let r = dir(tid, "/fat", DirRights::VIEW);
     let (n, _) = paths(page, b"A.TXT", b"");
     assert_eq!(mkdirat(r, n), eacces(), "a READ tree admitted a mkdir");
 }
@@ -278,8 +278,8 @@ fn a_name_cannot_climb_above_its_directory() {
 /// covering tree is tried, a masked one does not hide another.
 ///
 /// **Canary.** Resolve the covering tree with the held probe again in
-/// `fs_tree_gate` (`holds_kind_where(ty::FILE, WRITE, ..)` instead of
-/// `held_tree_for`): the masked tree admits the unlink.
+/// `dir_gate::judge` (`t.dir_rights(handle)` alone, without
+/// `t.get_op`): the masked tree admits the unlink.
 #[test]
 fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     use super::harness::{classes, op_masked};
@@ -288,8 +288,8 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     let _u = Uninstall;
     let tid = 0x7A00_0008;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    let full = dir(tid, "/tmp", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    let full = dir(tid, "/tmp", DirRights::WORK);
     op_masked(tid, full, classes(&[CLASS_FS_OPEN]));
     let gone = azos_caps::cap_store::with_table(tid, |t| t.revoke_raw(table_handle(tid, full as u64)));
     assert_eq!(gone, Some(true), "the unmasked tree was not revoked");
@@ -302,7 +302,7 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     assert_eq!(truncateat(root, a), refused);
     assert_eq!(calls(), vec!["open / /tmp/A 0x6"], "a masked tree op reached the filesystem");
 
-    dir(tid, "/tmp", CapPerms::RW);
+    dir(tid, "/tmp", DirRights::WORK);
     assert_eq!(unlinkat(root, a), FS_ANSWER, "an unmasked tree beside the masked one");
     assert_eq!(calls(), vec!["unlink / /tmp/A"]);
 }
@@ -322,8 +322,8 @@ fn a_dot_or_dot_dot_entry_is_refused_for_the_tree_ops() {
     let _u = Uninstall;
     let tid = 0x7A00_0009;
     let page = ring3(tid);
-    let d = dir(tid, "/tmp/a", CapPerms::RW);
-    grant(tid, "/", CapPerms::RW);
+    let d = dir(tid, "/tmp/a", DirRights::WORK);
+    grant(tid, "/", DirRights::WORK);
     let einval = Status::Invalid.to_syscall_ret();
     for p in [&b"."[..], b"..", b"x/..", b"x/.", b"./", b"x/../"] {
         let (n, ok) = paths(page, p, b"y");
@@ -352,7 +352,7 @@ fn a_name_longer_than_the_copy_is_too_long() {
     let _u = Uninstall;
     let tid = 0x7A00_000A;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::WORK);
     unsafe { core::ptr::write_bytes(page, b'a', 4096) };
     let toolong = Status::NameTooLong.to_syscall_ret();
     assert_eq!(mkdirat(root, SCRATCH as u64), toolong);
@@ -364,15 +364,15 @@ fn a_name_longer_than_the_copy_is_too_long() {
 /// recorded); a caller without the tree still gets `Denied`.
 ///
 /// **Canary.** Delete the `untyped_write_contained()` check in
-/// `fs_tree_gate`: the holder's mkdir reaches the filesystem (-77).
+/// `dir_gate::allow_change`: the holder's mkdir reaches the filesystem (-77).
 #[test]
 fn a_tree_holder_is_contained_while_degraded() {
     let _g = serial();
     let _u = Uninstall;
     let tid = 0x7A00_0004;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    grant(tid, "/fat", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    grant(tid, "/fat", DirRights::WORK);
     let (a, b) = paths(page, b"fat/A.TXT", b"other/B");
     azos_caps::cap::degraded_set(true);
     let held = mkdirat(root, a);
@@ -392,7 +392,7 @@ fn kernel_tasks_need_no_tree_capability() {
     let _u = Uninstall;
     let tid = 0x7A00_0005;
     let _ = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
+    let root = dir(tid, "/", DirRights::VIEW);
     azos_sched::set_current_user_pt(0);
     let p = b"anywhere/X\0".as_ptr() as u64;
     assert_eq!(mkdirat(root, p), FS_ANSWER);
@@ -413,7 +413,7 @@ fn a_tree_capability_is_not_a_descriptor() {
     let _u = Uninstall;
     let tid = 0x7A00_0006;
     let _ = ring3(tid);
-    let cap = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW)
+    let cap = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", DirRights::WORK)
         .expect("tree grant")
         .raw()
         .user_word(tid);
@@ -428,7 +428,7 @@ fn a_tree_capability_is_not_a_descriptor() {
 }
 
 /// **The topology target is refused, not guessed at**: relative, `..`, too
-/// long, or asking for DUP. Two spellings of one tree are one entry.
+/// long, or asking for nothing. Two spellings of one tree are one entry.
 #[test]
 fn tree_targets_are_validated_and_interned_once() {
     let _g = serial();
@@ -436,13 +436,12 @@ fn tree_targets_are_validated_and_interned_once() {
     let tid = 0x7A00_0007;
     let _ = ring3(tid);
     use azos_caps::file_cap::{file_tree_grant_cap as g, tree_resource, TREE_PATH_MAX};
-    assert!(g(tid, "fat", CapPerms::RW).is_none(), "relative");
-    assert!(g(tid, "/fat/../etc", CapPerms::RW).is_none(), "..");
-    assert!(g(tid, "/fat/./x", CapPerms::RW).is_none(), ".");
-    assert!(g(tid, "/fat", CapPerms::RW_DELEGATE).is_none(), "DUP");
-    assert!(g(tid, "/fat", CapPerms::NONE).is_none(), "no permission");
+    assert!(g(tid, "fat", DirRights::WORK).is_none(), "relative");
+    assert!(g(tid, "/fat/../etc", DirRights::WORK).is_none(), "..");
+    assert!(g(tid, "/fat/./x", DirRights::WORK).is_none(), ".");
+    assert!(g(tid, "/fat", DirRights::NONE).is_none(), "no permission");
     let long = format!("/{}", "x".repeat(TREE_PATH_MAX));
-    assert!(g(tid, &long, CapPerms::RW).is_none(), "too long");
+    assert!(g(tid, &long, DirRights::WORK).is_none(), "too long");
     assert_eq!(tree_resource(b"/fat/"), tree_resource(b"//fat"));
     assert_ne!(tree_resource(b"/fat"), tree_resource(b"/tmp"));
 }
@@ -470,8 +469,8 @@ fn of(w: u64) -> OpenFlags {
 }
 
 /// The raw handle of a tree capability, granted as the topology grants it.
-fn dir(tid: u32, root: &str, perms: CapPerms) -> u64 {
-    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().user_word(tid)
+fn dir(tid: u32, root: &str, rights: DirRights) -> u64 {
+    azos_caps::file_cap::file_tree_grant_cap(tid, root, rights).expect("tree grant").raw().user_word(tid)
 }
 
 fn ecapperms() -> i64 { Status::CapPerms.to_syscall_ret() }
@@ -487,7 +486,7 @@ fn a_read_directory_admits_only_a_read_only_open() {
     let _u = Uninstall;
     let tid = 0x7A00_0101;
     let page = ring3(tid);
-    let d = dir(tid, "/fat", CapPerms::READ);
+    let d = dir(tid, "/fat", DirRights::VIEW);
     let (a, _) = paths(page, b"CAPS.SIG", b"");
     assert_eq!(super::sys_file_openat_typed(d, a, READ), FS_ANSWER);
     assert_eq!(calls(), vec!["open /fat /fat/CAPS.SIG 0x1".to_string()]);
@@ -512,9 +511,9 @@ fn a_read_only_root_writes_only_beneath_a_write_tree() {
     let _u = Uninstall;
     let tid = 0x7A00_0107;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    dir(tid, "/fat", CapPerms::RW);
-    dir(tid, "/tmp", CapPerms::READ);
+    let root = dir(tid, "/", DirRights::VIEW);
+    dir(tid, "/fat", DirRights::WORK);
+    dir(tid, "/tmp", DirRights::VIEW);
     let open = |name: &[u8], flags: u64| {
         let (n, _) = paths(page, name, b"");
         super::sys_file_openat_typed(root, n, flags)
@@ -551,8 +550,8 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
     let _u = Uninstall;
     let tid = 0x7A00_00B1;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    dir(tid, "/fat", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    dir(tid, "/fat", DirRights::WORK);
     let reserved = azos_limits::FS_PKG_DIR_RESERVED;
     let want = |reserved: bool| if reserved { eacces() } else { FS_ANSWER };
     let (a, b) = paths(page, b"fat/PKG/JOURNAL.BIN", b"fat/PKG/SNAPDEL.REQ");
@@ -591,8 +590,8 @@ fn only_a_tree_rooted_at_the_installers_subtree_changes_it() {
     // The installer's own row: a tree on /fat/PKG.
     let tid = 0x7A00_00B2;
     let page = ring3(tid);
-    let root = dir(tid, "/", CapPerms::READ);
-    dir(tid, "/fat/PKG", CapPerms::RW);
+    let root = dir(tid, "/", DirRights::VIEW);
+    dir(tid, "/fat/PKG", DirRights::WORK);
     let (a, b) = paths(page, b"fat/PKG/JOURNAL.BIN", b"fat/PKG/SNAPDEL.REQ");
     assert_eq!(unlinkat(root, a), FS_ANSWER);
     assert_eq!(renameat(root, a, b), FS_ANSWER);
@@ -616,7 +615,7 @@ fn a_write_directory_admits_changing_opens_with_its_own_root() {
     let _u = Uninstall;
     let tid = 0x7A00_0102;
     let page = ring3(tid);
-    let d = dir(tid, "/fat//LOGS/", CapPerms::RW);
+    let d = dir(tid, "/fat//LOGS/", DirRights::WORK);
     let (a, x) = paths(page, b"LOG.TXT", b"../ESCAPE");
     assert_eq!(super::sys_file_openat_typed(d, a, WRITE | CREATE | TRUNCATE), FS_ANSWER);
     assert_eq!(super::sys_file_openat_typed(d, x, READ_WRITE), Status::Invalid.to_syscall_ret());
@@ -654,7 +653,7 @@ fn a_writing_open_is_contained_while_degraded() {
     let _u = Uninstall;
     let tid = 0x7A00_0104;
     let page = ring3(tid);
-    let d = dir(tid, "/fat", CapPerms::RW);
+    let d = dir(tid, "/fat", DirRights::WORK);
     let (a, _) = paths(page, b"LOG.TXT", b"");
     azos_caps::cap::degraded_set(true);
     let w = super::sys_file_openat_typed(d, a, WRITE);
@@ -678,8 +677,8 @@ fn the_personality_opens_beneath_the_covering_tree() {
     let _u = Uninstall;
     let tid = 0x7A00_0105;
     let _ = ring3(tid);
-    dir(tid, "/fat", CapPerms::RW);
-    dir(tid, "/tmp", CapPerms::READ);
+    dir(tid, "/fat", DirRights::WORK);
+    dir(tid, "/tmp", DirRights::VIEW);
     assert_eq!(super::file_open_typed_kpath(b"/fat/F.TXT", of(READ_WRITE)), FS_ANSWER);
     assert_eq!(super::file_open_typed_kpath(b"/fat/SUB/F.TXT", of(READ)), FS_ANSWER);
     assert_eq!(super::file_open_typed_kpath(b"/tmp/T.TXT", of(READ)), FS_ANSWER);
@@ -712,7 +711,7 @@ fn the_root_directory_is_the_tree_on_slash() {
         "another tree was interned first");
     let none = super::sys_cap_lookup(ty::FILE.raw() as u64, azos_abi::invoke::ROOT_DIR_RESOURCE as u64);
     assert!(none < 0, "a row with no `/` grant found a root: {none}");
-    let root = dir(tid, "/", CapPerms::READ);
+    let root = dir(tid, "/", DirRights::VIEW);
     let found = super::sys_cap_lookup(ty::FILE.raw() as u64, azos_abi::invoke::ROOT_DIR_RESOURCE as u64);
     assert_eq!(found as u64, root);
     let mut buf = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
@@ -735,7 +734,7 @@ fn stat_listing_and_statfs_name_the_directory_they_are_rooted_at() {
     let _u = Uninstall;
     let tid = 0x7A00_0107;
     let page = ring3(tid);
-    let d = dir(tid, "/fat/x", CapPerms::READ);
+    let d = dir(tid, "/fat/x", DirRights::VIEW);
     let (a, _) = paths(page, b"f/g\0", b"");
     let out = (SCRATCH + 0x1000) as u64;
     assert_eq!(sys_statat(d, a, out), FS_ANSWER);
@@ -760,7 +759,7 @@ fn the_ops_that_change_the_tree_name_the_directory_they_are_rooted_at() {
     let _u = Uninstall;
     let tid = 0x7A00_0109;
     let page = ring3(tid);
-    let d = dir(tid, "/fat/x", CapPerms::RW);
+    let d = dir(tid, "/fat/x", DirRights::WORK);
     let (a, b) = paths(page, b"f\0", b"g\0");
     assert_eq!(mkdirat(d, a), FS_ANSWER);
     assert_eq!(unlinkat(d, a), FS_ANSWER);
@@ -808,8 +807,8 @@ fn a_seam_without_the_root_serves_only_a_caller_rooted_at_slash() {
     let tid = 0x7A00_0108;
     let page = ring3(tid);
     crate::file_ops::set_file_ops(&PLAIN);
-    let sub = dir(tid, "/fat/x", CapPerms::READ);
-    let root = dir(tid, "/", CapPerms::READ);
+    let sub = dir(tid, "/fat/x", DirRights::VIEW);
+    let root = dir(tid, "/", DirRights::VIEW);
     let (a, b) = paths(page, b"f\0", b"fat/x/f\0");
     let out = (SCRATCH + 0x1000) as u64;
     assert_eq!(sys_statat(sub, a, out), eacces());
@@ -838,7 +837,7 @@ fn the_personality_stats_and_lists_beneath_the_covering_tree() {
     let _u = Uninstall;
     let tid = 0x7A00_010A;
     let _ = ring3(tid);
-    dir(tid, "/fat", CapPerms::READ);
+    dir(tid, "/fat", DirRights::VIEW);
     let root = super::KpathRoot::covering(b"/fat/F.TXT", NODE_STATAT).expect("the tree covers its entry");
     assert_eq!(root.stat(b"/fat/F.TXT"), Err(FS_ANSWER));
     let root = super::KpathRoot::covering(b"/fat", NODE_READDIR).expect("the tree covers its own root");

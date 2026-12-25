@@ -19,7 +19,6 @@ Documentation/storage.md	BLK_DISCARD	the Linux block-layer request flag
 Documentation/memory.md	BLK_DISCARD	the Linux block-layer request flag
 Documentation/storage.md	VIRTIO_BLK_F_MQ	a virtio-blk feature bit of the virtio specification
 Documentation/design/lx-driver-slices.md	IRQF_PERCPU	a Linux kernel interrupt flag
-Documentation/lx-limits.md	EXPORT_SYMBOL_GPL	the Linux kernel macro
 Documentation/config.md	*MY_TABLE_ENTRIES	a made-up name in the how-to for a new limit
 Documentation/drivers.md	KCONFIG_SYMBOL	a placeholder in a driver-registration example
 Documentation/design/static-topology.md	Topology::set_last_task_	a wildcard: the setters set_last_task_*
@@ -48,3 +47,5 @@ Documentation/network.md	IPV6_ADDRFORM	a Linux socket option the personality ref
 Documentation/linux.md	AT_BASE	an auxiliary vector entry of the Linux ELF start, which the loader leaves at 0
 Documentation/time.md	EFI_TIME	the UEFI structure crates/drivers/rtc/src/efi.rs decodes
 Documentation/time.md	SECOND_TO_STS	bit 1 of TCO2_STS, which crates/drivers/wdt/src/wdt_itco.rs lists as SECOND_TO
+Documentation/building.md	EFI_RNG_PROTOCOL	the UEFI protocol
+Documentation/security.md	EFI_RNG_PROTOCOL	the UEFI protocol

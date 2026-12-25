@@ -8,5 +8,4 @@ crates/core/ota/src/secure_boot.rs	2
 kernel/src/boot/config_auth.rs	4
 kernel/src/boot/livepatch.rs	2
 userspace/lib/packages/src/service.rs	1
-userspace/services/pkg/src/main.rs	2
-userspace/services/pkgd/src/main.rs	5
+userspace/services/azpkg/src/main.rs	2

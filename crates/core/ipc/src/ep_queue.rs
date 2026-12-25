@@ -43,12 +43,16 @@
 //! behind the `target_os = "none"` switch, so `tests/host/ipc-fast-tests`
 //! runs its tests on the host with the substitutes at the bottom.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use azos_abi::ipc_msg::endpoint_word;
 
 use crate::port_link::{LinkSet, PortLink};
 
+#[path = "ep_queue/message.rs"]
+mod message;
+pub use message::{served, Payload, Served, Told};
+use message::{get_msg, put_msg, put_request, unstage, FITS_REGS, REPLY_MARK, V2Msg};
 #[path = "ep_queue/retained.rs"]
 pub mod retained;
 #[path = "ep_queue/group.rs"]
@@ -188,15 +192,16 @@ struct Rec {
     words: [AtomicU64; WORDS],
     /// Handle the capability moved with the request took in the server's
     /// table, 0 for none. A record: the move happened in the caller's trap.
-    moved_cap: AtomicU32,
+    moved_cap: AtomicUsize,
     /// The task the caller's priority was lent to for this call, or
     /// [`NO_DONEE`]. Taken (reset) by whichever retires the call first.
     donee: AtomicU32,
-    /// The completion code of a call in state DONE.
-    status: AtomicI32,
-    /// The next record in the endpoint's send queue (`NIL` at the tail).
-    next: AtomicU32,
+    /// The completion code of a call in state DONE, and the next record in the endpoint's send queue (`NIL` at the tail).
+    tail: rec_tail::Tail,
 }
+
+#[path = "rec_tail.rs"]
+mod rec_tail;
 
 /// N11, per record: the badge of the endpoint capability a v2 call
 /// went through, valid only while `gen` is the record tag's generation (a
@@ -210,6 +215,8 @@ struct Badge {
 
 static BADGES: [Badge; RECS] = [const { Badge { badge: AtomicU32::new(0), gen: AtomicU64::new(NO_BADGE_GEN) } }; RECS];
 
+static V2MSGS: [V2Msg; RECS] = [const { V2Msg::new() }; RECS];
+
 impl Rec {
     const fn new() -> Self {
         Rec {
@@ -217,10 +224,9 @@ impl Rec {
             caller: AtomicU32::new(0),
             server: AtomicU32::new(0),
             words: [const { AtomicU64::new(0) }; WORDS],
-            moved_cap: AtomicU32::new(0),
+            moved_cap: AtomicUsize::new(0),
             donee: AtomicU32::new(NO_DONEE),
-            status: AtomicI32::new(0),
-            next: AtomicU32::new(NIL),
+            tail: rec_tail::Tail::new(),
         }
     }
 }
@@ -412,11 +418,11 @@ pub fn more_queued(idx: usize) -> bool {
 
 #[inline(always)]
 fn push_send(q: &mut Queue, i: usize) {
-    rec(i).next.store(NIL, Ordering::Relaxed);
+    rec(i).tail.set_next(NIL);
     if q.send_tail == NIL {
         q.send_head = i as u32;
     } else {
-        rec(q.send_tail as usize).next.store(i as u32, Ordering::Relaxed);
+        rec(q.send_tail as usize).tail.set_next(i as u32);
     }
     q.send_tail = i as u32;
 }
@@ -425,7 +431,7 @@ fn push_send(q: &mut Queue, i: usize) {
 #[inline(always)]
 fn pop_send(q: &mut Queue) -> usize {
     let i = q.send_head as usize;
-    let n = rec(i).next.load(Ordering::Relaxed);
+    let n = rec(i).tail.next();
     q.send_head = n;
     if n == NIL {
         q.send_tail = NIL;
@@ -443,10 +449,10 @@ fn unlink_send(q: &mut Queue, i: usize) {
     }
     let mut p = q.send_head;
     while p != NIL {
-        let n = rec(p as usize).next.load(Ordering::Relaxed);
+        let n = rec(p as usize).tail.next();
         if n == i as u32 {
-            let after = rec(i).next.load(Ordering::Relaxed);
-            rec(p as usize).next.store(after, Ordering::Relaxed);
+            let after = rec(i).tail.next();
+            rec(p as usize).tail.set_next(after);
             if q.send_tail == i as u32 {
                 q.send_tail = p;
             }
@@ -744,7 +750,7 @@ pub fn represent(ep: usize, gen: u32, old: u32) -> Result<(usize, usize), Handov
         }
         r.server.store(0, Ordering::Relaxed);
         r.tag.store(tag(g, ep as u64, S_PENDING), Ordering::Release);
-        r.next.store(q.send_head, Ordering::Relaxed);
+        r.tail.set_next(q.send_head);
         if q.send_head == NIL {
             q.send_tail = i as u32;
         }
@@ -800,7 +806,7 @@ pub fn rebind(
                 }
             }
         }
-        p = r.next.load(Ordering::Relaxed);
+        p = r.tail.next();
     }
     q.owner = new;
     q.old = UNCLAIMED;
@@ -832,7 +838,7 @@ pub fn complete_refused(ep: usize, server: u32, mut done: impl FnMut(Completed))
             }
             let mut p = q.send_head;
             while p != NIL && rec(p as usize).donee.load(Ordering::Relaxed) != DONEE_REFUSED {
-                p = rec(p as usize).next.load(Ordering::Relaxed);
+                p = rec(p as usize).tail.next();
             }
             if p == NIL {
                 q.refused = 0;
@@ -1010,7 +1016,7 @@ pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed))
 fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool, dying: u32) -> Completed {
     let r = rec(i);
     let t = r.tag.load(Ordering::Relaxed);
-    r.status.store(code, Ordering::Relaxed);
+    r.tail.set_status(code);
     let donee = take_donee(r);
     let moved = if pending { r.moved_cap.swap(0, Ordering::Relaxed) } else { 0 };
     // A queued v2 call's every capability, not only the first (`moved`).
@@ -1021,7 +1027,7 @@ fn complete_locked(i: usize, ep: usize, code: i32, server: u32, pending: bool, d
         handle: make_handle(i, tag_gen(t)),
         donee,
         server,
-        moved_cap: moved as azos_abi::cap::HandleWord,
+        moved_cap: moved,
         n_v2_caps,
         v2_caps,
     }
@@ -1139,7 +1145,7 @@ fn call_in<const GROUP: bool>(
     for (d, s) in r.words.iter().zip(words) {
         d.store(s, Ordering::Relaxed);
     }
-    r.moved_cap.store(azos_abi::cap::handle_cell(moved_cap), Ordering::Relaxed);
+    r.moved_cap.store(moved_cap, Ordering::Relaxed);
     r.donee.store(donee, Ordering::Relaxed);
     r.tag.store(tag(g, ep as u64, S_PENDING), Ordering::Relaxed);
     let was_empty = q.send_head == NIL;
@@ -1279,7 +1285,7 @@ fn take_locked<const V1: bool>(
     for (d, s) in w.iter_mut().zip(r.words.iter()) {
         *d = s.load(Ordering::Relaxed);
     }
-    let moved = r.moved_cap.load(Ordering::Relaxed) as azos_abi::cap::HandleWord;
+    let moved = r.moved_cap.load(Ordering::Relaxed);
     Some((make_handle(i, tag_gen(t)), r.caller.load(Ordering::Relaxed), w, moved, word_of(ep, q.gen)))
 }
 
@@ -1776,7 +1782,7 @@ pub fn collect(handle: u64, caller: u32) -> Collected {
             }
             Collected::Reply(w, donee)
         }
-        S_DONE => Collected::Done(r.status.load(Ordering::Relaxed), donee),
+        S_DONE => Collected::Done(r.tail.status(), donee),
         _ => return Collected::Nothing,
     };
     free(i, tag_gen(t));
@@ -1992,7 +1998,7 @@ pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
         unlink_send(&mut q, idx);
     }
     let refused = tag_state(t) == S_DONE
-        && matches!(r.status.load(Ordering::Relaxed), V1_ACCEPT | DEADLOCK);
+        && matches!(r.tail.status(), V1_ACCEPT | DEADLOCK);
     let strands = pending || refused;
     let (n_v2_caps, v2_caps) = if strands { take_v2_caps(idx, tag_gen(t)) } else { (0, [0; V2_CAPS]) };
     if tag_state(t) == S_ACCEPTED {
@@ -2009,7 +2015,7 @@ pub fn release_caller(idx: usize, tid: u32) -> Option<Completed> {
         } else {
             0
         },
-        moved_cap: if strands { r.moved_cap.load(Ordering::Relaxed) as azos_abi::cap::HandleWord } else { 0 },
+        moved_cap: if strands { r.moved_cap.load(Ordering::Relaxed) } else { 0 },
         n_v2_caps,
         v2_caps,
     };
@@ -2113,6 +2119,7 @@ pub fn delegate(
         return Delegated::Gone;
     }
     r.server.store(to, Ordering::Relaxed);
+    unstage(i, tag_gen(t));
     // Counted while some record's holder is not its endpoint's server.
     match (holder_serves, q.serves(to)) {
         (true, false) => {
@@ -2490,131 +2497,6 @@ pub const V2_CAPS: usize = azos_limits::IPC_MSG_MAX_CAPS as usize;
 #[cfg(not(target_os = "none"))]
 pub const V2_CAPS: usize = 8;
 
-/// A v2 message as it waits in its record: the inline words and the
-/// receiver's handles of the capabilities moved with it (the move happened
-/// in the sender's trap, before the message was published).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Payload {
-    /// Inline words used, `0..=V2_WORDS`.
-    pub n_words: u8,
-    /// Capability handles used, `0..=V2_CAPS`.
-    pub n_caps: u8,
-    /// Inline data.
-    pub words: [u64; V2_WORDS],
-    /// The receiver's handles.
-    pub caps: [azos_abi::cap::HandleWord; V2_CAPS],
-    /// The caller's deadline (`MsgDesc::deadline`): absolute ns on
-    /// `clock_id`, 0 = none. Carried so the server reads it (deadline
-    /// inheritance); an answer carries none.
-    pub deadline: u64,
-    /// The clock `deadline` is on (`ClockId` raw value, 0 = MONO).
-    pub clock_id: u32,
-    /// The provenance label (`MsgDesc::label`): the sender's own principal
-    /// already ORed in by the syscall layer. Travels with the message in
-    /// both directions, so the server reads the union in the request and the
-    /// caller in the answer (innovation B4).
-    pub label: u32,
-    /// The kernel's flags of the message (`MSG_LATE` on an answer): set by the
-    /// syscall layer, never copied from what a task sent.
-    pub flags: u32,
-}
-
-impl Payload {
-    /// No words, no capabilities, no deadline, no label, no flag.
-    pub const EMPTY: Self = Payload {
-        n_words: 0, n_caps: 0, words: [0; V2_WORDS], caps: [0; V2_CAPS], deadline: 0, clock_id: 0, label: 0, flags: 0,
-    };
-
-    /// What a sent descriptor carries: the words its count names, never one past them, and `got`, the receiver's
-    /// handles of the capabilities that moved. `label` has the sender's principal added.
-    #[inline(always)]
-    pub fn of(d: &azos_abi::ipc_msg::MsgDesc, got: &[azos_abi::cap::CapHandle], label: u32) -> Self {
-        let mut p = Payload { n_words: d.n_words, n_caps: got.len() as u8, label, ..Self::EMPTY };
-        for (w, s) in p.words.iter_mut().zip(d.words.iter()).take(d.n_words as usize) {
-            *w = *s;
-        }
-        for (c, h) in p.caps.iter_mut().zip(got.iter()) {
-            *c = h.to_word();
-        }
-        p
-    }
-}
-
-/// Per record, beside it like [`BADGES`]: the v2 request (valid while `gen`
-/// is the record's generation) and then the v2 answer (`gen` with
-/// [`REPLY_MARK`]). One slot serves both: the request is read on accept,
-/// before any answer can be staged. A v1 call never writes it.
-struct V2Msg {
-    gen: AtomicU64,
-    counts: AtomicU32,
-    words: [AtomicU64; V2_WORDS],
-    caps: [core::sync::atomic::AtomicUsize; V2_CAPS],
-    deadline: AtomicU64,
-    clock_id: AtomicU32,
-    label: AtomicU32,
-}
-
-static V2MSGS: [V2Msg; RECS] = [const {
-    V2Msg {
-        gen: AtomicU64::new(NO_BADGE_GEN),
-        counts: AtomicU32::new(0),
-        words: [const { AtomicU64::new(0) }; V2_WORDS],
-        caps: [const { core::sync::atomic::AtomicUsize::new(0) }; V2_CAPS],
-        deadline: AtomicU64::new(0),
-        clock_id: AtomicU32::new(0),
-        label: AtomicU32::new(0),
-    }
-}; RECS];
-
-/// Marks a [`V2Msg`] that holds an answer, not a request.
-const REPLY_MARK: u64 = 1 << 63;
-
-/// [`V2Msg::counts`] bit: a register-form accept may take this request (it
-/// fits the registers: see [`stamp_msg`]).
-const FITS_REGS: u32 = 1 << 16;
-
-/// [`V2Msg::counts`] bit: the message is an answer given after its ceiling. It is
-/// `MSG_LATE` (bit 29 of the descriptor's flags, `KERNEL_FLAG_SHIFT`) in `Payload::flags`.
-const LATE_BIT: u32 = 17;
-const KERNEL_FLAG_SHIFT: u32 = 29;
-
-fn put_msg(m: &V2Msg, p: &Payload, gen: u64) {
-    let nw = (p.n_words as usize).min(V2_WORDS);
-    let nc = (p.n_caps as usize).min(V2_CAPS);
-    for (d, s) in m.words.iter().zip(p.words.iter()).take(nw) {
-        d.store(*s, Ordering::Relaxed);
-    }
-    for (d, s) in m.caps.iter().zip(p.caps.iter()).take(nc) {
-        d.store(*s, Ordering::Relaxed);
-    }
-    m.deadline.store(p.deadline, Ordering::Relaxed);
-    m.clock_id.store(p.clock_id, Ordering::Relaxed);
-    m.label.store(p.label, Ordering::Relaxed);
-    // The one kernel flag a message carries (`MSG_LATE`, bit 29) rides in a spare bit
-    // of `counts`, so a message costs no word more.
-    let late = if cfg!(feature = "ipc-flag-drop-canary") { 0 } else { (p.flags >> KERNEL_FLAG_SHIFT) & 1 };
-    m.counts.store(nw as u32 | (nc as u32) << 8 | late << LATE_BIT, Ordering::Relaxed);
-    m.gen.store(gen, Ordering::Relaxed);
-}
-
-fn get_msg(m: &V2Msg) -> Payload {
-    let c = m.counts.load(Ordering::Relaxed);
-    let mut p = Payload::EMPTY;
-    p.deadline = m.deadline.load(Ordering::Relaxed);
-    p.clock_id = m.clock_id.load(Ordering::Relaxed);
-    p.label = m.label.load(Ordering::Relaxed);
-    p.flags = ((c >> LATE_BIT) & 1) << KERNEL_FLAG_SHIFT;
-    p.n_words = ((c & 0xff) as usize).min(V2_WORDS) as u8;
-    p.n_caps = (((c >> 8) & 0xff) as usize).min(V2_CAPS) as u8;
-    for (d, s) in p.words.iter_mut().zip(m.words.iter()).take(p.n_words as usize) {
-        *d = s.load(Ordering::Relaxed);
-    }
-    for (d, s) in p.caps.iter_mut().zip(m.caps.iter()).take(p.n_caps as usize) {
-        *d = s.load(Ordering::Relaxed);
-    }
-    p
-}
-
 /// Before a v2 call by the task in slot `caller_idx`: its message, beside
 /// the badge [`stamp_badge`] writes (same rule: written while the record is
 /// free, published by [`call`]'s hold of the queue lock). `fits_regs`: the
@@ -2623,7 +2505,7 @@ fn get_msg(m: &V2Msg) -> Payload {
 /// such an accept takes it instead of refusing it.
 pub fn stamp_msg(caller_idx: usize, p: &Payload, fits_regs: bool) {
     let (Some(r), Some(m)) = (RECORDS.get(caller_idx), V2MSGS.get(caller_idx)) else { return };
-    put_msg(m, p, tag_gen(r.tag.load(Ordering::Relaxed)));
+    put_request(m, p, tag_gen(r.tag.load(Ordering::Relaxed)));
     if fits_regs {
         m.counts.fetch_or(FITS_REGS, Ordering::Relaxed);
     }
@@ -3937,6 +3819,7 @@ mod tests {
         // queue carries any `clock_id`; the syscall layer refuses non-MONO).
         p.deadline = 0x1000_0000_0000 + seed;
         p.clock_id = 0x0300_0000 + seed as u32;
+        (p.origin, p.request) = (0xA0 + seed, 0xB0 + seed);
         p
     }
 
@@ -4058,6 +3941,9 @@ mod tests {
         assert_eq!(accept_msg(h, SERVER), Some(req));
         assert_eq!(warrant_peer(h, SERVER), Some((tid, true)));
         assert_eq!(warrant_peer(h, WORKER), None);
+        let told = served(h, SERVER).expect("in service");
+        assert_eq!((told.caller, told.told.map(|t| (t.label, t.origin, t.request))), (tid, Some((payload(0x10).label, 0xA0 + 0x10, 0xB0 + 0x10))));
+        assert_eq!(served(h, WORKER), None);
         let rsp = payload(0x77);
         assert!(!stage_reply(h, WORKER, &rsp), "a non-holder stages nothing");
         assert!(stage_reply(h, SERVER, &rsp));
@@ -4075,6 +3961,39 @@ mod tests {
         let _ = reply(h2, SERVER, false, RSP);
         let _ = collect(h2, tid);
         assert_eq!(take_reply(idx, h2), None, "a v1 answer stages nothing");
+    }
+
+    /// **An answer staged and not published takes nothing of the call it was for**: whoever holds the call then reads its label, origin
+    /// and request, and the caller gets the answer of the one that gives it.
+    ///
+    /// **Canary (mutants `told-by-the-message-slot`, `answer-writes-over-told`, `staged-answer-outlives-its-holder`).** The next holder
+    /// takes the call for a register-form one, or for one of the answer's label, and the caller gets the first answer.
+    #[test]
+    fn staged_answer_leaves_the_call() {
+        let _e = env();
+        let ask = |i: usize| {
+            let (idx, tid) = client(i);
+            stamp_badge(idx, 5);
+            stamp_msg(idx, &Payload { label: 0b1010, n_caps: 0, caps: [0; V2_CAPS], ..payload(0x10) }, false);
+            let h = call(idx, tid, EP, GEN, SERVER, SERVER_IDX, REQ, 0, NO_DONEE).unwrap();
+            assert_eq!(accept_v2(SERVER_IDX, SERVER).unwrap().0, h);
+            assert!(stage_reply(h, SERVER, &Payload { label: 0b0100, ..payload(0x77) }));
+            (idx, tid, h)
+        };
+        let said = |h, holder| served(h, holder).and_then(|s| s.told).map(|t| (t.label, t.origin, t.request));
+        let request = Some((0b1010, 0xA0 + 0x10, 0xB0 + 0x10));
+
+        let (idx, tid, h) = ask(0);
+        assert_eq!(delegate(h, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+        assert_eq!(said(h, WORKER), request);
+        assert!(matches!(reply_warrant(h, WORKER, RSP), Reply::Woke { .. }));
+        assert_eq!(collect(h, tid), Collected::Reply(RSP, NO_DONEE));
+        assert_eq!(take_reply(idx, h), None, "the words of the one that answered are the whole answer");
+
+        let (_, _, h) = ask(1);
+        handover();
+        assert_eq!(represent(EP, GEN, SERVER), Ok((0, 1)), "an answered request is not served again");
+        assert_eq!(said(h, SERVER), request);
     }
 
     // ── The v1 accept refuses a v2 call ───────────────────────

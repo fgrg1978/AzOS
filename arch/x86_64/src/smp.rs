@@ -268,7 +268,52 @@ fn acked(arg: usize) -> bool {
     X86_AP_BOOT.ack.load(Ordering::Acquire) == arg as u64 + 1
 }
 
-/// INIT, then up to two STARTUPs. `%rdi = arg`, no stack. The entry sets its own.
+fn send_init(apic_id: u32) -> bool {
+    let sent = crate::irq::apic::send_raw(apic_id, encode::icr_init());
+    if sent {
+        crate::irq::apic::send_raw(apic_id, encode::icr_init_deassert());
+    }
+    sent
+}
+
+/// Waiting for a STARTUP since [`prepare_starts`], whose delay has passed. Boot CPU only.
+static RESET: [AtomicBool; azos_limits::NR_CPUS] = [const { AtomicBool::new(false) }; azos_limits::NR_CPUS];
+
+/// INIT for every CPU below `cpus` but this one, then one wait for all of them: [`hart_start`] is left with the STARTUP, microseconds each.
+/// The STARTUPs stay one at a time, because the CPUs share [`X86_AP_BOOT`] and its stack.
+pub fn prepare_starts(cpus: usize) {
+    let p = platform();
+    if p.trampoline_pa.is_none() {
+        return;
+    }
+    let me = crate::irq::apic::id();
+    let mut any = false;
+    for (cpu, reset) in RESET.iter().enumerate().take(cpus).skip(1) {
+        if p.apic_id(cpu).is_some_and(|id| id != me && send_init(id)) {
+            reset.store(true, Ordering::Relaxed);
+            any = true;
+        }
+    }
+    if any {
+        crate::timer::udelay(azos_limits::X86_AP_INIT_DELAY_US);
+    }
+}
+
+/// `true` once the AP has read the block, `false` after `us` microseconds.
+fn wait_ack(arg: usize, us: u64) -> bool {
+    let deadline = crate::timer::tsc_after_us(us);
+    loop {
+        if acked(arg) {
+            return true;
+        }
+        if crate::cpu::rdtsc() >= deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// INIT unless [`prepare_starts`] sent it, then up to two STARTUPs. `%rdi = arg`, no stack. The entry sets its own.
 pub fn hart_start(cpu: usize, entry: usize, arg: usize) -> Result<(), HartStartError> {
     let p = platform();
     let apic_id = p.apic_id(cpu).ok_or(HartStartError::InvalidHartId)?;
@@ -279,24 +324,21 @@ pub fn hart_start(cpu: usize, entry: usize, arg: usize) -> Result<(), HartStartE
     let sipi = encode::icr_sipi(page).ok_or(HartStartError::Other(-2))?;
     publish(entry, arg);
 
-    if !crate::irq::apic::send_raw(apic_id, encode::icr_init()) {
-        return Err(HartStartError::Denied);
+    // Once: a CPU that ran since needs its own INIT.
+    if !RESET.get(cpu).is_some_and(|r| r.swap(false, Ordering::Relaxed)) {
+        if !send_init(apic_id) {
+            return Err(HartStartError::Denied);
+        }
+        crate::timer::udelay(azos_limits::X86_AP_INIT_DELAY_US);
     }
-    crate::irq::apic::send_raw(apic_id, encode::icr_init_deassert());
-    crate::timer::udelay(azos_limits::X86_AP_INIT_DELAY_US);
     for _ in 0..2 {
         crate::irq::apic::send_raw(apic_id, sipi);
-        crate::timer::udelay(azos_limits::X86_AP_SIPI_DELAY_US);
-        if acked(arg) {
+        if wait_ack(arg, azos_limits::X86_AP_SIPI_DELAY_US) {
             return Ok(());
         }
     }
-    let deadline = crate::timer::tsc_after_us(azos_limits::X86_AP_START_TIMEOUT_MS.saturating_mul(1000));
-    while crate::cpu::rdtsc() < deadline {
-        if acked(arg) {
-            return Ok(());
-        }
-        core::hint::spin_loop();
+    if wait_ack(arg, azos_limits::X86_AP_START_TIMEOUT_MS.saturating_mul(1000)) {
+        return Ok(());
     }
     Err(HartStartError::Other(-3))
 }
@@ -399,6 +441,8 @@ pub unsafe fn stop_current() -> isize {
     // Before the save: VMX root would block the INIT that parks the CPU, and CR4.VMXE would come back on resume.
     #[cfg(target_os = "none")]
     crate::hv::leave_this_cpu();
+    #[cfg(target_os = "none")]
+    crate::ext::mce::release(cpu);
     // SAFETY: `slot` returned this CPU's own area.
     unsafe { (*area).pending.store(1, Ordering::Release) };
     // SAFETY: `area` is this CPU's own slot; the asm stores into it only.
@@ -425,9 +469,7 @@ pub fn cpu_parked(cpu: usize) -> bool {
 
 /// Wait-for-SIPI via INIT. `false` if the APIC id is unknown or out of reach.
 pub fn park_init(cpu: usize) -> bool {
-    let Some(apic_id) = platform().apic_id(cpu) else { return false };
-    crate::irq::apic::send_raw(apic_id, encode::icr_init())
-        && crate::irq::apic::send_raw(apic_id, encode::icr_init_deassert())
+    platform().apic_id(cpu).is_some_and(send_init)
 }
 
 /// APIC id known, and the trampoline page [`hart_start`] needs is present.

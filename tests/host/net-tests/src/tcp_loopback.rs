@@ -49,9 +49,9 @@ fn own_address_byte_and_close() {
     let s = tcp::TcpHandle::accept(PORT).expect("accept");
     assert_eq!(c.send_data_with_yield(b"A", || panic!("local data waited for ARP")), 1);
     let mut buf = [0u8; 4];
-    let mut remote = false;
-    assert_eq!(tcp::recv_labeled(s, &mut buf, &mut remote), 1, "the byte is there when send returns");
-    assert!(!remote, "an internal stream did not cross the wire");
+    let mut label = 0;
+    assert_eq!(tcp::recv_labeled(s, &mut buf, &mut label), 1, "the byte is there when send returns");
+    assert_eq!(label, 0, "an internal stream did not cross the wire");
     assert_eq!(buf[0], b'A');
     assert_eq!(s.send_data(b"BC"), 2);
     assert_eq!(c.recv(&mut buf), 2, "and the answer");
@@ -93,6 +93,93 @@ fn own_address_connect_not_pending() {
     assert!(socket_tcp_conn(c).is_some_and(|h| h.state() == tcp::TcpState::Established), "the socket holds the connection");
     socket_close(c);
     socket_close(l);
+}
+
+/// What an agent wrote, or what came over a wire, is still that after a trip through this node's own address. The other kinds stay out.
+#[test]
+fn localhost_keeps_data_labels() {
+    use crate::socket::{self, SockAddr, Use, WireAddr};
+    use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE, LABEL_USER};
+    use azos_abi::net::SocketKind;
+    let _g = begin();
+    let mut buf = [0u8; 8];
+    let mut from = SockAddr::v4([0; 4], 0);
+    let to = |port| SockAddr::v4(OUR_IP, port);
+
+    let server = socket::socket_create(SocketKind::UDP4);
+    assert_eq!(socket::socket_bind(server, &to(7319)), 0);
+    let client = socket::socket_create(SocketKind::UDP4);
+    let said = |label| Use::by(client, 1, 0).carrying(label);
+    assert_eq!(socket::socket_sendto(said(LABEL_AGENT | LABEL_USER), b"a", &to(7319)), 1);
+    assert_eq!(socket::socket_sendto(said(LABEL_USER), b"u", &to(7319)), 1);
+    assert_eq!(socket::socket_connect(client, &to(7319), 0), 0);
+    assert_eq!(socket::socket_send(said(LABEL_REMOTE), b"r"), 1);
+    for label in [LABEL_AGENT, 0, LABEL_REMOTE] {
+        assert_eq!(socket::socket_recvfrom_labeled(server, &mut buf, &mut from), (1, label), "each datagram its own");
+    }
+    socket::socket_close(client);
+    socket::socket_close(server);
+
+    let l = socket::socket_create(SocketKind::TCP4);
+    assert_eq!(socket::socket_listen(l, PORT), 0);
+    let c = socket::socket_create(SocketKind::TCP4);
+    assert_eq!(bounded("connect", || socket::socket_connect_start(c, &WireAddr::V4(to(PORT)))), 0);
+    let s = socket::socket_accept(l);
+    assert!(s >= 0, "accept");
+    assert_eq!(socket::socket_send(c, b"1"), 1);
+    assert_eq!(socket::socket_recv_labeled(s, &mut buf), (1, 0));
+    assert_eq!(socket::socket_send(Use::by(c, 1, 0).carrying(LABEL_AGENT), b"2"), 1);
+    assert_eq!(socket::socket_recv_labeled(s, &mut buf), (1, LABEL_AGENT));
+    assert_eq!(socket::socket_send_with_yield(Use::by(c, 1, 0).carrying(LABEL_REMOTE), b"3", || {}), 1);
+    assert_eq!(socket::socket_recv_labeled(s, &mut buf), (1, LABEL_AGENT | LABEL_REMOTE), "a stream keeps what it had");
+    assert_eq!(socket::socket_send(s, b"4"), 1);
+    assert_eq!(socket::socket_recv_labeled(c, &mut buf), (1, 0), "the other direction is another stream");
+    for fd in [c, s, l] { socket::socket_close(fd); }
+}
+
+/// A connection in TIME-WAIT never answers for a new one on the same four numbers: the new connection takes the slot
+/// out of TIME-WAIT first, so one slot holds the four numbers and the new stream has its own sender's labels.
+#[test]
+fn reused_tuple_has_one_sender() {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use tcp::index::probe::holders;
+    let _g = begin();
+    let me = tcp::IpAddr::V4(OUR_IP);
+    let l = tcp::TcpHandle::listen(PORT).expect("listen");
+    let c = bounded("connect", || tcp::TcpHandle::connect(OUR_IP, PORT, 0)).expect("connect");
+    let s = tcp::TcpHandle::accept(PORT).expect("accept");
+    let port = c.local_port();
+    let mut buf = [0u8; 4];
+    let mut label = 0;
+    tcp::label_sent(c, LABEL_AGENT);
+    assert_eq!(c.send_data_with_yield(b"A", || {}), 1);
+    assert_eq!(tcp::recv_labeled(s, &mut buf, &mut label), 1);
+    assert_eq!(label, LABEL_AGENT);
+    c.close();
+    s.close();
+    assert!(c.state() == tcp::TcpState::TimeWait, "precondition: {}", st(c.state()));
+
+    let again = bounded("connect", || tcp::TcpHandle::connect(OUR_IP, PORT, port)).expect("TIME-WAIT holds the numbers");
+    let fresh = tcp::TcpHandle::accept(PORT).expect("accept");
+    assert_eq!(holders(me, port, me, PORT), 1, "the connection in TIME-WAIT still holds the four numbers");
+    assert_eq!(holders(me, PORT, me, port), 1);
+    assert_eq!(again.send_data_with_yield(b"B", || {}), 1);
+    label = 0;
+    assert_eq!(tcp::recv_labeled(fresh, &mut buf, &mut label), 1);
+    assert_eq!(label, 0, "the connection in TIME-WAIT answered for the new one");
+    for h in [again, fresh, l] { h.close(); }
+}
+
+/// The connection that sent the data is gone: nobody can say what it was.
+#[test]
+fn data_without_sender_is_suspect() {
+    use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE};
+    let _g = begin();
+    let (idx, ours, theirs) = establish(7320, 41320, 0x4000_0000);
+    tcp::handle_ingress(&PEER_IP, &OUR_IP, &segment(41320, 7320, theirs, ours, 0x18, 4096, b"x"), false, false);
+    let mut label = 0;
+    assert_eq!(tcp::recv_labeled(idx, &mut [0u8; 4], &mut label), 1);
+    assert_eq!(label, LABEL_AGENT | LABEL_REMOTE);
 }
 
 mod two_harts {

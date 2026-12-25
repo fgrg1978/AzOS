@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Intel e1000e (`DRV_E1000E`): the 82574L and PCH LAN parts (I217, I218, I219). [`E1000eWire`] is the register map igc also uses.
-//! Not here: the I219 ME/LANPHYPC/ULP sequence and the Skylake descriptor-ring flush. The MAC is whatever the NVM load left in `RAL0`/`RAH0`.
+//! Intel e1000e (`DRV_E1000E`): the 82574L. [`E1000eWire`] is the register map igc also uses.
+//! The PCH LAN parts (I217, I218, I219) are refused: their ME/LANPHYPC/ULP sequence and descriptor-ring flush are not here. The MAC is whatever the NVM load left in `RAL0`/`RAH0`.
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("e1000e descriptors are little-endian words read as native u64s");
+
+/// `E1000_DEV_ID_82574L`: the one part [`E1000eWire`]'s bring-up is for.
+pub const DEVICE_ID_82574L: u16 = 0x10d3;
+
+/// Whether this driver brings `device` up.
+pub fn drives(device: u16) -> bool {
+    device == DEVICE_ID_82574L || cfg!(feature = "e1000e-any-id-canary")
+}
 
 pub const REG_CTRL: usize = 0x0000;
 pub const REG_STATUS: usize = 0x0008;
 pub const REG_EECD: usize = 0x0010;
 pub const REG_ICR: usize = 0x00c0;
+/// `E1000_ITR`: the least time between two interrupts, in units of 256 ns. 0: none.
+pub const REG_ITR: usize = 0x00c4;
 pub const REG_IMS: usize = 0x00d0;
 pub const REG_IMC: usize = 0x00d8;
 /// Interrupt block at 0xc0: the 8254x's, kept by the 82574 and the 82576 (QEMU `igb`).
@@ -37,6 +47,10 @@ pub const REG_RAL0: usize = 0x5400;
 pub const REG_RAH0: usize = 0x5404;
 
 pub const CTRL_SLU: u32 = 1 << 6;
+/// `CTRL.GIO_MASTER_DISABLE`: stop PCIe master requests. First step of a reset.
+pub const CTRL_GIO_MASTER_DISABLE: u32 = 1 << 2;
+/// `STATUS.GIO_MASTER_ENABLE`: still set while a master request is pending.
+pub const STATUS_GIO_MASTER_ENABLE: u32 = 1 << 19;
 pub const CTRL_FRCSPD: u32 = 1 << 11;
 pub const CTRL_FRCDPX: u32 = 1 << 12;
 pub const CTRL_RST: u32 = 1 << 26;
@@ -52,8 +66,14 @@ pub const RCTL_EN: u32 = 1 << 1;
 pub const RCTL_MPE: u32 = 1 << 4;
 pub const RCTL_BAM: u32 = 1 << 15;
 pub const RCTL_SECRC: u32 = 1 << 26;
-/// Receive enabled, broadcast and all multicast, CRC stripped. `BSIZE`/`BSEX` 0 is a 2048-byte buffer.
-pub const RCTL_RUN: u32 = RCTL_EN | RCTL_BAM | RCTL_MPE | RCTL_SECRC;
+/// Receive enabled, broadcast, CRC stripped. Multicast is `RCTL_MPE` or the table ([`mta_slot`]). `BSIZE`/`BSEX` 0 is a 2048-byte buffer.
+pub const RCTL_RUN: u32 = RCTL_EN | RCTL_BAM | RCTL_SECRC;
+
+/// The table's word and bit for `mac`: bits 47:36 of the address, what `RCTL.MO` 0 selects. 4096 bits, so groups collide and the stack still checks.
+pub const fn mta_slot(mac: &[u8; 6]) -> (usize, u32) {
+    let hash = (mac[4] as usize >> 4) | (mac[5] as usize) << 4;
+    (hash / 32, 1 << (hash % 32))
+}
 
 pub const TCTL_EN: u32 = 1 << 1;
 pub const TCTL_PSP: u32 = 1 << 3;
@@ -69,6 +89,8 @@ pub const RFCTL_EXTEN: u32 = 1 << 15;
 pub const EECD_AUTO_RD: u32 = 1 << 9;
 pub const RAH_AV: u32 = 1 << 31;
 
+/// A transmit descriptor was written back.
+pub const ICR_TXDW: u32 = 1 << 0;
 pub const ICR_LSC: u32 = 1 << 2;
 pub const ICR_RXDMT0: u32 = 1 << 4;
 pub const ICR_RXO: u32 = 1 << 6;
@@ -79,8 +101,6 @@ pub const IMS_RUN: u32 = ICR_RX | ICR_LSC;
 /// Bytes of one descriptor, in every format.
 pub const DESC_BYTES: usize = 16;
 pub const BUF_SIZE: usize = 2048;
-/// The largest frame `send` takes: header plus 1500 bytes of payload.
-pub const TX_FRAME_MAX: usize = 1514;
 /// The programmed ring length is a multiple of 128 bytes.
 pub const RING_MULTIPLE: usize = 128 / DESC_BYTES;
 
@@ -297,6 +317,11 @@ pub const fn link_from_status(status: u32) -> Link {
     Link { up: true, mbps }
 }
 
+/// [`REG_ITR`] for interrupts `us` microseconds apart.
+pub const fn itr_word(us: u32) -> u32 {
+    us * 1000 / 256
+}
+
 pub const fn icr_wakes_rx(icr: u32) -> bool {
     icr & ICR_RX != 0
 }
@@ -325,6 +350,8 @@ impl crate::pci_nic::Wire for E1000eWire {
         ctl: REG_TXDCTL,
     };
     const IRQ: crate::pci_nic::IrqRegs = IRQ_REGS;
+    /// Kconfig `E1000E_ITR_US`.
+    const THROTTLE: (usize, u32) = (REG_ITR, itr_word(azos_limits::E1000E_ITR_US as u32));
 
     #[inline(always)]
     fn rx_status(hi: u64) -> RxStatus {
@@ -348,10 +375,10 @@ pub use device::*;
 #[cfg(feature = "e1000e")]
 mod device {
     use super::*;
-    use crate::pci_nic::{storage_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
+    use crate::net_queue::MAX_NICS;
+    use crate::pci_nic::{init_in_free_place, storage_for, Chip, IrqRegs, Nic, NicError, Regs, Wire};
     use azos_drv_base::kit_irq::MsiIrq;
     use azos_drv_virtio::virtio::kit_dma::{KernelBuf, Storage};
-    use azos_drv_api::net::{NetError, NetQueue};
     use azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute;
     use azos_pci::{BarWindow, ConfigSpace, FunctionInfo};
 
@@ -359,25 +386,24 @@ mod device {
     const RX_N: usize = azos_limits::E1000E_RX_DESCS as usize;
     const TX_N: usize = azos_limits::E1000E_TX_DESCS as usize;
 
-    static MEM: Storage<{ storage_for(RX_N, TX_N) }> = Storage::new();
-    static NIC: Nic<E1000eWire, KernelBuf, MsiIrq, RX_N, TX_N> = Nic::new(KernelBuf::IDLE, MsiIrq::new());
+    static MEM: [Storage<{ storage_for(RX_N, TX_N) }>; MAX_NICS] = [const { Storage::new() }; MAX_NICS];
+    /// A place each, whose rings are allocated when a controller comes up in it.
+    pub static NICS: [Nic<E1000eWire, KernelBuf, MsiIrq, RX_N, TX_N>; MAX_NICS] = [const { Nic::new(KernelBuf::IDLE, MsiIrq::new()) }; MAX_NICS];
 
     impl Chip for E1000eWire {
         type Model = ();
-        /// Kconfig `E1000E_LINK_WAIT_MS`.
-        const LINK_WAIT_US: u64 = azos_limits::E1000E_LINK_WAIT_MS as u64 * 1000;
 
-        fn identify(_info: &FunctionInfo) -> Result<(), NicError> {
-            Ok(())
+        fn identify(info: &FunctionInfo) -> Result<(), NicError> {
+            if drives(info.device) { Ok(()) } else { Err(NicError::UnknownDevice) }
         }
 
         fn irq_regs(_model: ()) -> IrqRegs {
             IRQ_REGS
         }
 
-        /// Mask, stop both engines, drain DMA, then `CTRL.RST` (it clears itself).
-        fn reset(r: &Regs<Self>, _info: &FunctionInfo, _model: ()) -> Result<(), NicError> {
-            r.quiesce();
+        /// Stop the PCIe master, mask, stop both engines, drain DMA, then `CTRL.RST` (it clears itself).
+        fn reset(r: &Regs<Self>, info: &FunctionInfo, _model: ()) -> Result<(), NicError> {
+            r.quiesce(info);
             if !r.reset_via(CTRL_RST) {
                 return Err(NicError::ResetTimeout);
             }
@@ -386,7 +412,7 @@ mod device {
             Ok(())
         }
 
-        fn start_queues(r: &Regs<Self>, rx_ring_bus: u64, tx_ring_bus: u64, rx_n: usize, tx_n: usize) {
+        fn start_queues(r: &Regs<Self>, rx_ring_bus: u64, tx_ring_bus: u64, _rx_queues: usize, rx_n: usize, tx_n: usize) {
             // Transmit ring, then receive ring, then the engines.
             r.describe_ring(&Self::TX, tx_ring_bus, tx_n);
             r.zero_ring(&Self::TX);
@@ -395,7 +421,7 @@ mod device {
             r.describe_ring(&Self::RX, rx_ring_bus, rx_n);
             r.zero_ring(&Self::RX);
             r.wr(REG_RXDCTL, r.rd(REG_RXDCTL) | XDCTL_GRAN | XDCTL_QUEUE_ENABLE);
-            // The 82574 and the PCH parts leave the queue-enable bit sticky.
+            // The 82574 leaves the queue-enable bit sticky.
             r.await_queues();
             r.wr(REG_RXCSUM, 0);
             if EXT {
@@ -417,62 +443,59 @@ mod device {
         info: &FunctionInfo,
         window: &mut BarWindow,
         route: &mut R,
+        mask: u64,
     ) -> Result<(), NicError>
     where
         C: ConfigSpace,
         R: MsiRoute,
     {
-        NIC.init_pci(cfg, info, window, route, &MEM)
+        init_in_free_place(&NICS, &MEM, cfg, info, window, route, 1, mask)
+    }
+
+    pub fn name_station(source: &dyn Fn(&[u8]) -> Option<[u8; 6]>) {
+        for n in &NICS {
+            n.name_station(source);
+        }
     }
 
     #[inline]
-    pub fn msi_irq(token: u32) -> bool {
-        NIC.msi_irq(token)
+    pub fn msi_irq(token: u32) -> Option<usize> {
+        NICS.iter().find_map(|n| n.msi_irq(token))
     }
 
-    pub fn msi_token() -> Option<u32> {
-        NIC.msi_token()
+    pub fn msi_tokens(each: &mut dyn FnMut(u32)) {
+        for n in &NICS {
+            n.msi_tokens(each);
+        }
     }
 
     pub fn irq_driven() -> bool {
-        NIC.irq_driven()
+        NICS.iter().any(|n| n.irq_driven())
     }
 
     pub fn rx_irq_count() -> u32 {
-        NIC.rx_irq_count()
-    }
-
-    pub struct E1000eNetQueue;
-
-    impl NetQueue for E1000eNetQueue {
-        #[inline]
-        fn post(&self, frame: &[u8]) -> Result<usize, NetError> {
-            NIC.post(frame)
-        }
-        #[inline]
-        fn ring(&self) {
-            NIC.ring()
-        }
-        #[inline]
-        fn reap_rx(&self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
-            NIC.reap_rx(max, f)
-        }
-        fn mac(&self) -> [u8; 6] {
-            NIC.mac()
-        }
-        fn is_ready(&self) -> bool {
-            NIC.is_ready()
-        }
-        #[inline]
-        fn reap_tx(&self) -> Option<u64> {
-            NIC.reap_tx()
-        }
+        NICS.iter().fold(0, |sum, n| sum.wrapping_add(n.rx_irq_count()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Canary `e1000e-any-id-canary`: an I219 passes for an 82574L.
+    #[test]
+    fn only_the_82574l_is_bound() {
+        for id in [0x153a, 0x15b8, 0x15e3, 0] {
+            assert!(!drives(id), "{id:#x}");
+        }
+        let mut bound = 0;
+        for line in include_str!("../hwbus.ids").lines().filter(|l| l.split_whitespace().next() == Some("e1000e")) {
+            let id = line.split_whitespace().nth(1).and_then(|s| s.strip_prefix("pci:8086:")).expect("an Intel id");
+            assert!(drives(u16::from_str_radix(id, 16).expect("a hex device id")), "{line}");
+            bound += 1;
+        }
+        assert_eq!(bound, 1);
+    }
 
     #[test]
     fn rx_status_reads_each_format_where_the_manual_puts_it() {
@@ -715,12 +738,22 @@ mod tests {
     fn programmed_values() {
         assert_eq!(RING_MULTIPLE, 8);
         assert_eq!(ring_bytes(64), 1024);
-        assert_eq!(RCTL_RUN, 1 << 1 | 1 << 4 | 1 << 15 | 1 << 26);
+        assert_eq!(RCTL_RUN, 1 << 1 | 1 << 15 | 1 << 26, "no MPE: multicast comes by the filter");
         assert_eq!(TCTL_RUN, 0x0100_000a | 15 << 4 | 63 << 12);
         assert_eq!(TIPG_COPPER, 0x0060_2008);
         assert_eq!(IMS_RUN, 0x80 | 0x10 | 0x40 | 0x04);
+        assert_eq!(itr_word(50), 195, "Linux e1000e's 1e9 / (20000 * 256)");
+        assert!(itr_word(8000) <= 0xffff, "Kconfig's largest fits the field");
         assert!(icr_wakes_rx(ICR_RXT0));
         assert!(!icr_wakes_rx(ICR_LSC), "a link change alone is not a frame");
+    }
+
+    #[test]
+    fn mta_slot_is_the_datasheets() {
+        // Linux e1000_hash_mc_addr's example, filter type 0: ...:34:56 is 0x563.
+        assert_eq!(mta_slot(&[0x01, 0xaa, 0x00, 0x12, 0x34, 0x56]), (0x563 / 32, 1 << (0x563 % 32)));
+        assert_eq!(mta_slot(&[0x33, 0x33, 0, 0, 0, 1]), (0, 1 << 16));
+        assert_eq!(mta_slot(&[0xff; 6]), (MTA_DWORDS - 1, 1 << 31));
     }
 
     /// pci_nic maps all its DMA through the function's domain; an id without `dma` is blocked when failing closed.

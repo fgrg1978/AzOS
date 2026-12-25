@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Volumes the kernel mounts, one `volume.<n>` endpoint each. The badge names the volume, and a request names none.
-//! `volume.0` is the boot volume (FAT32, `/fat`). `volume.<p>` is the `[volume.NAME]` row on partition `p` (1-based). [`Volume::check`] counts and writes nothing.
+//! `volume.0` is the boot volume (FAT32, `/fat`). `volume.<n>` is the topology's `n`-th `[volume.NAME]` row, from 1. [`Volume::check`] counts and writes nothing.
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Reader, Wire, Writer};
@@ -9,10 +9,10 @@ use azos_idl::{azos_interface, Reader, Wire, Writer};
 /// Interface id, ASCII "VOLU".
 pub const VOLUME_ID: u32 = 0x564F_4C55;
 
-/// The boot volume plus one per partition of the block layer's table (`crate::block::PARTS`).
-pub const VOLUMES: u32 = crate::block::PARTS + 1;
+/// The boot volume plus the most `[volume.NAME]` rows a topology can declare (Kconfig `TOPOLOGY_MAX_VOLUMES`).
+pub const VOLUMES: u32 = 17;
 
-/// Badge of volume `n` (0 the boot volume, `p` the row on partition `p`): `n + 1`, so an unbadged capability names none.
+/// Badge of volume `n` (0 the boot volume, then the rows in the topology's order): `n + 1`, so an unbadged capability names none.
 pub const fn badge(n: u32) -> u32 {
     n + 1
 }

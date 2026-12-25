@@ -12,5 +12,7 @@
 # RISC-V IOMMU as a PCI function: class 0x0806 (system peripheral, IOMMU),
 # any programming interface (QEMU `-device riscv-iommu-pci`).
 riscv-iommu      pciclass:080600:ffff00   boot   if=IOMMU_RISCV
+# A hypervisor's virtio-iommu (virtio 1.2 section 5.13, device 23; QEMU `-device virtio-iommu-pci`).
+virtio-iommu     pci:1af4:1057            boot   if=IOMMU_VIRTIO
 # Arm SMMUv3 in the device tree (QEMU `virt,iommu=smmuv3`: `smmuv3@9050000`).
 smmuv3           dt:arm,smmu-v3           boot   if=IOMMU_SMMUV3

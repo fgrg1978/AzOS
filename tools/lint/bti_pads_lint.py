@@ -5,8 +5,8 @@
 
 The compiler puts `bti` pads in what it emits (`-Z branch-protection=bti`);
 hand-written assembly (.S files and `global_asm!` blocks) does not get them.
-With BTI enforced on the kernel's text (Kconfig `A64_BTI_ENFORCE`) an indirect
-branch to an instruction that is not a pad raises a Branch Target Exception,
+With BTI enforced on the kernel's text (Kconfig `A64_BTI_ENFORCE`), and on ring 3's
+wherever the CPU has it, an indirect branch to an instruction that is not a pad raises a Branch Target Exception,
 so the assembly must carry its own. Three rules:
 
   paired   `adr`/`adrp xN, LABEL` followed within a few lines by `br xN` or
@@ -38,7 +38,8 @@ import azos_tools  # noqa: E402
 ROOT = azos_tools.ROOT
 LIST = "tools/lint/bti_pads.tsv"
 SCAN = ("kernel/src/entry/aarch64/**/*.S", "kernel/src/entry/aarch64/**/*.rs", "arch/aarch64/src/**/*.rs",
-        "crates/drivers/lx/emul/src/switch/aarch64.rs")
+        "crates/drivers/lx/emul/src/switch/aarch64.rs", "userspace/**/*.rs", "userspace/**/*.S", "crates/core/libsys/src/**/*.rs",
+        "crates/core/stdrt/src/**/*.rs", "crates/core/rt-core/src/**/*.rs")
 NO_PAD = re.compile(r"^exception\b")
 PAD_J = re.compile(r"^(hint\s+#(36|38)\b|bti\s+(j|jc)\b)")
 PAD_C = re.compile(r"^(hint\s+#(34|38|25)\b|bti\s+(c|jc)\b|paciasp\b)")
@@ -49,7 +50,7 @@ BR = re.compile(r"^(br|blr)\s+(x\d+)\b")
 SKIP = re.compile(r"^(\.|//|;|#|$)")
 GLOBL = re.compile(r"^\.glob(?:a)?l\s+([A-Za-z_][\w$.]*)")
 SECTION = re.compile(r"^\.(pushsection|section)\s+([^\s,]+)(.*)$")
-RUST = ("kernel/src/**/*.rs", "arch/**/*.rs", "crates/**/*.rs")
+RUST = ("kernel/src/**/*.rs", "arch/**/*.rs", "crates/**/*.rs", "userspace/**/*.rs")
 
 
 def lines_of(path):

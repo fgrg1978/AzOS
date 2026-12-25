@@ -675,7 +675,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         self.slot_ix(slot)?;
         for s in specs {
             let ix = s.ep as usize;
-            if !(MAX_DEVICES..MAX_EPS).contains(&ix) || s.dci < 2 {
+            if !(MAX_DEVICES..MAX_EPS).contains(&ix) || s.dci < 2 || s.streams != 0 {
                 return Err(Error::Invalid);
             }
             let (ty, dir_in) = match s.ep_type {
@@ -746,7 +746,7 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         let (buf, len, dir_in) = match spec.kind {
             TdKind::Control { buf, len, dir_in, .. } => (buf, len as u32, dir_in),
             TdKind::Data { buf, len, dir_in } => (buf, len, dir_in),
-            TdKind::Isoch { .. } => return Err(Error::Invalid),
+            TdKind::Isoch { .. } | TdKind::Stream { .. } => return Err(Error::Invalid),
         };
         let control = matches!(spec.kind, TdKind::Control { .. });
         if control != (self.eps[ix].ty == EPTYPE_CONTROL) || (!control && dir_in != self.eps[ix].dir_in) {

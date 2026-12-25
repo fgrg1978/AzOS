@@ -90,6 +90,10 @@ impl Host for Sys {
         }
     }
 
+    fn note_loss(&mut self, ring: &Ring) {
+        EventRing::drop_one(ring.base);
+    }
+
     fn close_ring(&mut self, ring: &Ring) {
         EventRing::close(ring.base);
     }

@@ -4,6 +4,9 @@
 
 pub const ROBOT_TYPE_ID: usize = 0;
 
+/// Kconfig `CANARY_RUNTIME`: off, as in a deployment.
+pub const CANARY_RUNTIME: bool = false;
+
 /// Kconfig `SAFETY_COMMS_TIMEOUT_S`, at its default. The safety layer scales it by `TIMER_FREQ`.
 pub const SAFETY_COMMS_TIMEOUT_S: usize = 5;
 

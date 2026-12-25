@@ -3,7 +3,7 @@
 // The layouts Documentation/capabilities.md and the capability model print are the ones the code has.
 
 use azos_abi::cap::{slot_word, ty, CapHandle, CapPerms};
-use azos_abi::registry::word32;
+use azos_abi::registry::word64;
 
 const PAGE: &str = include_str!("../../../../Documentation/capabilities.md");
 const MODEL: &str = include_str!("../../../../Documentation/design/capability-model.md");
@@ -18,9 +18,10 @@ fn row<'a>(page: &'a str, field: &str) -> Vec<&'a str> {
 #[test]
 fn handle_layout_matches_the_docs() {
     for (field, shift, bits) in [
-        ("type", word32::TYPE_SHIFT, word32::TYPE_BITS),
-        ("generation", word32::GEN_SHIFT, word32::GEN_BITS),
-        ("slot", word32::SLOT_SHIFT, word32::SLOT_BITS),
+        ("type", word64::TYPE_SHIFT, word64::TYPE_BITS),
+        ("check", word64::CHECK_SHIFT, word64::CHECK_BITS),
+        ("generation", word64::GEN_SHIFT, word64::GEN_BITS),
+        ("slot", word64::SLOT_SHIFT, word64::SLOT_BITS),
     ] {
         let span = format!("{}..{shift}", shift + bits - 1);
         assert_eq!(row(PAGE, field), [&span, field, &bits.to_string()]);

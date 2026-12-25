@@ -403,6 +403,22 @@ pub mod i2c {
             None => todo!("MMIO stand-in: not reached by any test in this crate"),
         }
     }
+    /// What an installed probe sees of an `i2c_transfer`: bus, address, bytes to send, room for the answer.
+    pub type I2cTransferProbe = fn(u8, u8, &[u8], &mut [u8]) -> azos_devif::Out<u32>;
+    static TRANSFER_PROBE: std::sync::Mutex<Option<I2cTransferProbe>> = std::sync::Mutex::new(None);
+
+    pub fn set_i2c_transfer_probe(p: Option<I2cTransferProbe>) {
+        *TRANSFER_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    pub fn i2c_transfer(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> azos_devif::Out<u32> {
+        let p = *TRANSFER_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+        match p {
+            Some(f) => f(bus, addr, wr, rd),
+            None => todo!("MMIO stand-in: not reached by any test in this crate"),
+        }
+    }
+
     /// What an installed probe sees of an `i2c_write`: the bus, the address
     /// and the payload slice the caller passed.
     pub type I2cWriteProbe = fn(u8, u8, &[u8]) -> i32;
@@ -863,8 +879,13 @@ pub mod timebase {
 /// The `azos_time` stand-in: the clock the shim already pins.
 pub use timebase::{now, sched_hz_get, sched_hz_set, vdso_ns, TIMER_FREQ};
 
+#[path = "../../../../../../crates/drivers/power/src/pm/notice.rs"]
+pub mod pm_notice;
+
 /// `crate::power`: the suspend, as a counter.
 pub mod pm {
+    pub use super::pm_notice as notice;
+
     /// Suspends taken, for a test that wants to see one did (or did not) run.
     pub static SUSPENDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -951,6 +972,82 @@ pub mod shim_fwd {
 #[path = "../../../../../../crates/drivers/block/src/partition.rs"]
 pub mod partition;
 
+/// The names of every disk's partitions, the real file.
+#[path = "../../../../../../crates/drivers/block/src/registry.rs"]
+pub mod registry;
+
+/// The installer's disk, the real file, over the disks below.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../../../crates/drivers/block/src/install.rs"]
+pub mod install;
+
+/// One blank disk, as a test arms it: data disk 3.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+pub mod data_disks {
+    use crate::install::{Blank, Erase, Why};
+    use crate::registry::Disk;
+    use azos_drv_api::block::HwCaps;
+    use std::sync::Mutex;
+
+    /// The disk, and how many partitions its table names once it is written.
+    static BLANK: Mutex<Option<(Blank, usize)>> = Mutex::new(None);
+    pub fn arm_blank(b: Option<(Blank, usize)>) {
+        *BLANK.lock().unwrap_or_else(|e| e.into_inner()) = b;
+    }
+    fn armed() -> Option<(Blank, usize)> {
+        *BLANK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Life;
+    impl Life {
+        pub(crate) fn disk(self) -> Disk {
+            Disk::Data(3)
+        }
+    }
+    pub(crate) struct Hw(u64);
+    impl Hw {
+        pub(crate) fn caps(&self) -> HwCaps {
+            HwCaps { sectors: self.0, block_shift: 9, max_sectors: 8, max_discard_sectors: 0, fua: false }
+        }
+    }
+    pub(crate) fn offered() -> impl Iterator<Item = (Life, Blank)> {
+        armed().into_iter().map(|(b, _)| (Life, b))
+    }
+    pub(crate) fn of(_: Life) -> Option<(Hw, ())> {
+        armed().map(|(b, _)| (Hw(b.sectors), ()))
+    }
+    pub(crate) fn name_again(_: Life) -> Result<usize, Why> {
+        armed().map(|(_, n)| n).filter(|&n| n != 0).ok_or(Why::Table)
+    }
+    pub(crate) fn held(_: Life) -> bool {
+        false
+    }
+    pub(crate) fn still_blank(_: Life) -> bool {
+        true
+    }
+    pub(crate) enum Step {
+        Running(u16),
+        Over(Erase),
+    }
+    /// What each turn of an erase answers, the last first. Empty: over at once, as on a disk with no command of its own.
+    static TURNS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+    pub fn arm_turns(t: &[u16]) {
+        *TURNS.lock().unwrap_or_else(|e| e.into_inner()) = t.to_vec();
+    }
+    /// The armed disk is a blank one once it is over.
+    pub(crate) fn erase(_: Life, first: bool) -> Step {
+        if let Some(part) = TURNS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Step::Running(part);
+        }
+        if let Some((b, _)) = BLANK.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            b.used = false;
+        }
+        Step::Over(if first { Erase::Edges } else { Erase::Whole })
+    }
+    pub(crate) fn leave(_: Life) {}
+}
+
 /// The block layer's write observer, the real file (FATCACHE):
 /// `block_io` reports its sectors through `blkdev::note_external_write`.
 /// No observer is installed in this crate, so the report is a no-op here.
@@ -959,10 +1056,22 @@ pub mod write_observer;
 
 /// Mirrors the one `azos_drv_block::blkdev` entry `handlers.rs` names.
 pub mod blkdev {
+    use crate::registry::Disk;
+    use azos_drv_api::block::BlockError;
+
+    /// The disk each raw transfer and each queued request went to, in order.
+    static DISKS: std::sync::Mutex<Vec<Disk>> = std::sync::Mutex::new(Vec::new());
+    fn to(disk: Disk) {
+        DISKS.lock().unwrap_or_else(|e| e.into_inner()).push(disk);
+    }
+    pub fn take_disks() -> Vec<Disk> {
+        core::mem::take(&mut *DISKS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     pub const RT_OP_READ: u8 = 0;
     pub const RT_OP_WRITE: u8 = 1;
     /// The real one asks the kernel's refusal hook; the host has no RT task.
-    pub fn rt_io_check(_op: u8, _sector: u64) -> Result<(), azos_drv_api::block::BlockError> {
+    pub fn rt_io_check(_op: u8, _sector: u64) -> Result<(), BlockError> {
         Ok(())
     }
     /// `blkdev::shutdown` (the orderly power-off's disk step): recorded.
@@ -987,7 +1096,7 @@ pub mod blkdev {
     /// What a test arms to stand in for the device: `(write, absolute sector,
     /// sector count, bytes)`. On a read the probe fills the bytes; on a write
     /// it sees what the caller handed over.
-    pub type BlkProbe = fn(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()>;
+    pub type BlkProbe = fn(write: bool, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError>;
     static PROBE: std::sync::Mutex<Option<BlkProbe>> = std::sync::Mutex::new(None);
     pub fn set_blk_probe(p: Option<BlkProbe>) {
         *PROBE.lock().unwrap_or_else(|e| e.into_inner()) = p;
@@ -998,10 +1107,12 @@ pub mod blkdev {
     }
     /// `blkdev::read_raw` / `write_raw`: the device stand-ins, through the
     /// armed probe.
-    pub fn read_raw(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+    pub fn read_raw(disk: Disk, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
+        to(disk);
         blk_probe()(false, sector, count, buf)
     }
-    pub fn write_raw(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
+    pub fn write_raw(disk: Disk, sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
+        to(disk);
         let mut copy = buf.to_vec();
         blk_probe()(true, sector, count, &mut copy)
     }
@@ -1017,7 +1128,7 @@ pub mod blkdev {
     #[derive(Clone, Copy, Debug)]
     pub struct RawTicket(u32);
 
-    struct RawReq { id: u32, owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: usize }
+    struct RawReq { id: u32, owner: u32, write: bool, sector: u64, count: u32, buf: usize, start_by: u64 }
     struct RawLayer { max: Option<u32>, full: bool, next: u32, q: Vec<RawReq> }
     static RAW: std::sync::Mutex<RawLayer> = std::sync::Mutex::new(RawLayer { max: None, full: false, next: 1, q: Vec::new() });
 
@@ -1032,29 +1143,30 @@ pub mod blkdev {
         RAW.lock().unwrap_or_else(|e| e.into_inner()).q.iter().map(|r| (r.owner, r.write, r.sector, r.count)).collect()
     }
     /// The start-by time of every queued, uncollected request.
-    pub fn raw_within() -> Vec<u64> {
-        RAW.lock().unwrap_or_else(|e| e.into_inner()).q.iter().map(|r| r.within_ns).collect()
+    pub fn raw_start_by() -> Vec<u64> {
+        RAW.lock().unwrap_or_else(|e| e.into_inner()).q.iter().map(|r| r.start_by).collect()
     }
-    pub fn raw_max_sectors() -> Option<u32> {
+    pub fn raw_max_sectors(_disk: Disk) -> Option<u32> {
         RAW.lock().unwrap_or_else(|e| e.into_inner()).max
     }
     /// # Safety
     /// `buf` stays valid until `wait_raw` returns for the ticket.
-    pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: *mut u8) -> Result<RawTicket, ()> {
+    pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by: u64) -> Result<RawTicket, ()> {
         let mut l = RAW.lock().unwrap_or_else(|e| e.into_inner());
         if l.max.is_none() || l.full {
             return Err(());
         }
+        to(disk);
         let id = l.next;
         l.next += 1;
-        l.q.push(RawReq { id, owner, write, sector, count, within_ns, buf: buf as usize });
+        l.q.push(RawReq { id, owner, write, sector, count, buf: buf as usize, start_by });
         Ok(RawTicket(id))
     }
     /// The device runs the request now: the probe sees the buffer.
-    pub fn wait_raw(t: RawTicket) -> Result<(), ()> {
+    pub fn wait_raw(t: RawTicket) -> Result<(), BlockError> {
         let r = {
             let mut l = RAW.lock().unwrap_or_else(|e| e.into_inner());
-            let i = l.q.iter().position(|r| r.id == t.0).ok_or(())?;
+            let i = l.q.iter().position(|r| r.id == t.0).ok_or(BlockError::Io)?;
             l.q.remove(i)
         };
         let len = r.count as usize * 512;

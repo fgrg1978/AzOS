@@ -5,16 +5,18 @@
 //! A forged word can be named without a `Cap` that would close the grant.
 
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use azos_abi::call_error::DeviceError;
 use azos_abi::cap::targets::{self, Irq, Mmio, NicQueue, Port, Shm};
 use azos_abi::cap::{ioport_range, Cap, CapPerms, CapRef, CapTarget};
 use azos_abi::invoke::{
     DEVICE_DMA_MAP, DEVICE_DMA_UNMAP, DEVICE_IOPORT_ENABLE, DEVICE_IRQ_ACK, DEVICE_IRQ_CPU_ANY, DEVICE_MMIO_MAP,
-    PORT_BIND, QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK,
+    DEVICE_CONFIG_BYTES, DEVICE_WINDOW_CONFIG,
+    PORT_BIND, QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_FILTER, QUEUE_NICQ_KICK,
 };
-use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, SYS_CAP_INFO, SYS_MO_MAP};
-use azos_rings::region::SpscBytes;
+use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, PORT_SRC_MSI, SYS_CAP_INFO, SYS_MO_MAP};
+use azos_rings::region::{Publish, SpscBytes};
 
 use super::{invoke, syscall2, syscall4};
 
@@ -143,6 +145,51 @@ impl IoPorts {
         #[cfg(not(target_arch = "x86_64"))]
         let _ = (port, v);
     }
+
+    /// One `in` of 1, 2 or 4 `bytes` from `port`; `None` when they are not all in this range, or for another size.
+    pub fn read(&self, port: u16, bytes: u8) -> Option<u32> {
+        if !self.holds(port, bytes) {
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let v: u32;
+            // SAFETY: a port read of a range the kernel opened.
+            unsafe {
+                match bytes {
+                    1 => return Some(u32::from(self.inb(port))),
+                    2 => core::arch::asm!("in ax, dx", "movzx eax, ax", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags)),
+                    _ => core::arch::asm!("in eax, dx", in("dx") port, out("eax") v, options(nomem, nostack, preserves_flags)),
+                }
+            }
+            Some(v)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        None
+    }
+
+    /// One `out` of the low `bytes` of `v`. `false` as [`read`](Self::read) answers `None`.
+    pub fn write(&self, port: u16, bytes: u8, v: u32) -> bool {
+        if !self.holds(port, bytes) {
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: a port write to a range the kernel opened.
+        unsafe {
+            match bytes {
+                1 => self.outb(port, v as u8),
+                2 => core::arch::asm!("out dx, ax", in("dx") port, in("ax") v as u16, options(nomem, nostack, preserves_flags)),
+                _ => core::arch::asm!("out dx, eax", in("dx") port, in("eax") v, options(nomem, nostack, preserves_flags)),
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = v;
+        true
+    }
+
+    fn holds(&self, port: u16, bytes: u8) -> bool {
+        matches!(bytes, 1 | 2 | 4) && self.first <= port && u32::from(port) + u32::from(bytes) - 1 <= u32::from(self.last)
+    }
 }
 
 /// A NIC queue run on two rings ([`nicq_attach`]). Drop detaches it and releases the rings; the queue's grant stays.
@@ -157,6 +204,10 @@ pub struct NicRings {
     mac: [u8; 6],
     frame_max: usize,
     stamp: u8,
+    /// The kernel granted `nic_queue::ATTACH_NEED_WAKEUP`.
+    polled: bool,
+    /// The last kick was refused. The ring asks for a kick once, so without this no later push would.
+    owed: AtomicBool,
 }
 
 impl NicRings {
@@ -172,7 +223,8 @@ impl NicRings {
         self.rx
     }
 
-    /// The transmit ring: the kernel drains it at each kick.
+    /// The transmit ring: the kernel drains it at each kick, and between them as [`nicq_publish`] says. The kernel laid it out:
+    /// push with `BytesProducer::attach`, never `new`.
     #[inline(always)]
     pub fn tx(&self) -> SpscBytes {
         self.tx
@@ -190,7 +242,7 @@ impl NicRings {
         self.frame_max
     }
 
-    /// The stamp that receive descriptors carry (`azos_abi::nic_queue::STAMP_HW` or `STAMP_SW`).
+    /// The stamps that descriptors may carry (`azos_abi::nic_queue::STAMP_SW`, and `STAMP_HW` when the NIC stamps itself).
     #[inline(always)]
     pub fn stamp(&self) -> u8 {
         self.stamp
@@ -222,14 +274,31 @@ pub fn nicq(resource: u32) -> Result<CapRef<'static, NicQueue>, DeviceError> {
     view_of::<NicQueue>(resource)
 }
 
-/// Map `dev`'s register window, writable when `access` has `WRITE`, and return its base.
+/// Map `dev`'s window 0, writable when `access` has `WRITE`, and return its base. [`mmio_map_part`] says how much of a long one.
 /// `Cap(Denied)` when the grant does not carry that access; `NoDevice` when a kernel driver or another process has the device.
 #[inline(always)]
 pub fn mmio_map(dev: &Device, access: CapPerms) -> Result<NonNull<u8>, DeviceError> {
-    match invoke(dev.cap.raw(), DEVICE_MMIO_MAP, [access.bits() as u64, 0, 0, 0]) {
-        (0, r) => NonNull::new(r[0] as usize as *mut u8).ok_or(DeviceError::NoDevice),
+    mmio_map_part(dev, access, 0, 0, 0).map(|(base, _)| base)
+}
+
+/// Map `len` bytes of `dev`'s window `window` (a BAR's number, an entry of `reg`) from byte `offset`, and return their address and
+/// how many are mapped. `len` 0 is all there are, up to the kernel's limit or a page of interrupt messages; ask for what follows by
+/// `offset`. `Invalid` when the part starts inside a page or is not in the window; `NoDevice` also for a window the device has not.
+#[inline(always)]
+pub fn mmio_map_part(dev: &Device, access: CapPerms, window: u32, offset: u64, len: u64) -> Result<(NonNull<u8>, usize), DeviceError> {
+    match invoke(dev.cap.raw(), DEVICE_MMIO_MAP, [access.bits() as u64, window as u64, offset, len]) {
+        (0, r) => NonNull::new(r[0] as usize as *mut u8).map(|base| (base, r[1] as usize)).ok_or(DeviceError::NoDevice),
         (e, _) => Err(device_error(e)),
     }
+}
+
+/// Map what the driver of the PCI function `dev` may read of its configuration space: a read-only copy of the header and the
+/// capabilities, without the MSI message, and how many bytes it is. `NoDevice` for a device that is no PCI function.
+#[inline(always)]
+pub fn config_map(dev: &Device) -> Result<(NonNull<u8>, usize), DeviceError> {
+    let (base, len) = mmio_map_part(dev, CapPerms::READ, DEVICE_WINDOW_CONFIG as u32, 0, 0)?;
+    // On a platform device the number is a register window.
+    if len as u64 == DEVICE_CONFIG_BYTES { Ok((base, len)) } else { Err(DeviceError::NoDevice) }
 }
 
 /// Bind `line` to `port` with key `key` on CPU `cpu` (`None`: the kernel chooses; the event says which).
@@ -255,6 +324,27 @@ pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Op
 #[inline(always)]
 pub fn irq_unbind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>) -> Result<(), DeviceError> {
     done(invoke(port.raw(), PORT_BIND, [PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line.raw() as u64, 0, 0]).0)
+}
+
+/// Bind MSI-X vector `vector` of the PCI function `dev`, whose registers this process has mapped, to `port` with key `key` on
+/// CPU `cpu` (`None`: the kernel chooses). Each message is one `PORT_EVENT_IRQ`, which [`irq_ack`] acknowledges
+/// through the handle this returns; the driver only tells its device to use the vector. `Unsupported` where the platform does not hold a function to its own messages.
+#[inline(always)]
+pub fn msi_bind(dev: &Device, vector: u16, port: CapRef<'_, Port>, key: u64, cpu: Option<u32>) -> Result<Cap<Irq>, DeviceError> {
+    let at = u64::from(vector) << 32 | u64::from(cpu.unwrap_or(u32::MAX));
+    match invoke(port.raw(), PORT_BIND, [PORT_SRC_MSI, dev.cap.raw() as u64, key, at]).0 {
+        r if r > 0 => Cap::from_raw(r as azos_abi::cap::HandleWord).ok_or(DeviceError::Invalid),
+        r => Err(device_error(r)),
+    }
+}
+
+/// Remove the binding of vector `vector` of `dev`: the kernel masks its entry.
+#[inline(always)]
+pub fn msi_unbind(dev: &Device, vector: u16, port: CapRef<'_, Port>) -> Result<(), DeviceError> {
+    match invoke(port.raw(), PORT_BIND, [PORT_SRC_MSI | PORT_BIND_F_REMOVE, dev.cap.raw() as u64, 0, u64::from(vector) << 32]).0 {
+        0 => Ok(()),
+        r => Err(device_error(r)),
+    }
 }
 
 /// Acknowledge through `line`: the handle [`irq_bind`] answered, or the line's own when it answered none. Call it once the device was quietened.
@@ -337,18 +427,20 @@ pub fn ioport_close(ports: IoPorts) -> Result<(), DeviceError> {
 /// Each ring is a zero-filled, read-write, physically contiguous region of `bytes` bytes, mapped here first.
 /// The kernel writes each ring's geometry into its header.
 /// `Invalid` if a region is too small for two slots, read-only, shared, or not contiguous.
-/// `NoDevice` if there is no NIC or no such queue, `Taken` if the queue is already attached.
+/// `NoDevice` if there is no NIC or no such queue, `Taken` (the kernel's `Busy`) if the queue is already attached.
 /// `Refused` (and recorded) for the queue carrying this node's stack or the e-stop and link path.
 /// `Unsupported` without `NET_NIC_QUEUES`. A region that does not map returns that refusal in this family.
 #[inline(always)]
 pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>, bytes: usize) -> Result<NicRings, DeviceError> {
     let rx_at = map(&rx)?;
     let tx_at = map(&tx)?;
-    let r = match invoke(queue.raw(), QUEUE_NICQ_ATTACH, [rx.raw() as u64, tx.raw() as u64, 0, 0]) {
+    let r = match invoke(queue.raw(), QUEUE_NICQ_ATTACH, [rx.raw() as u64, tx.raw() as u64, azos_abi::nic_queue::ATTACH_NEED_WAKEUP, 0]) {
         (0, r) => r,
         (e, _) => return Err(device_error(e)),
     };
-    let Some((rx_ring, tx_ring)) = SpscBytes::from_header(rx_at, bytes).zip(SpscBytes::from_header(tx_at, bytes)) else {
+    let (frame_max, slot_bytes) = azos_abi::nic_queue::geometry_of_word(r[1]);
+    let ring = |at| SpscBytes::from_header(at, bytes).filter(|r| r.slot_bytes == slot_bytes);
+    let Some((rx_ring, tx_ring)) = ring(rx_at).zip(ring(tx_at)) else {
         // A header the kernel did not write is no ring.
         let _ = invoke(queue.raw(), QUEUE_NICQ_DETACH, [0; 4]);
         return Err(DeviceError::Invalid);
@@ -360,13 +452,50 @@ pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>,
         rx: rx_ring,
         tx: tx_ring,
         mac: azos_abi::nic_queue::mac_of_word(r[0]),
-        // The high half is the slot stride.
-        frame_max: r[1] as u32 as usize,
+        frame_max: frame_max as usize,
         stamp: r[2] as u8,
+        polled: azos_abi::nic_queue::granted_of_word(r[2]) & azos_abi::nic_queue::ATTACH_NEED_WAKEUP != 0,
+        owed: AtomicBool::new(false),
     })
 }
 
-/// Send what this task pushed on `queue`'s transmit ring, and return how many frames went.
+/// Receive the multicast group `mac` on the attached queue: from the first join on, only the groups joined. They go with the
+/// attachment. `Invalid` for an address that is no group; the kernel's own bound (`NET_NICQ_GROUPS`) refuses one too many.
+#[inline(always)]
+pub fn nicq_join(rings: &NicRings, mac: [u8; 6]) -> Result<(), DeviceError> {
+    group(rings, mac, 1)
+}
+
+/// Stop receiving a group [`nicq_join`] named. With none left the queue receives no multicast. `NotFound` if it was not joined.
+#[inline(always)]
+pub fn nicq_leave(rings: &NicRings, mac: [u8; 6]) -> Result<(), DeviceError> {
+    group(rings, mac, 0)
+}
+
+#[inline(always)]
+fn group(rings: &NicRings, mac: [u8; 6], join: u64) -> Result<(), DeviceError> {
+    done(invoke(rings.queue().raw(), QUEUE_NICQ_FILTER, [azos_abi::nic_queue::mac_word(mac), join, 0, 0]).0)
+}
+
+/// Get what the last push on `rings`' transmit ring announced sent; `pushed` is what that push answered. A call only when nobody
+/// drains the ring: under load the kernel's poller does, so a completion may come after this returns.
+/// `NotFound` once the attachment has ended. After an error the frames are still on the ring, and the next publish asks again.
+#[inline(always)]
+pub fn nicq_publish(rings: &NicRings, pushed: Publish) -> Result<(), DeviceError> {
+    if rings.polled && pushed != Publish::Wake && !rings.owed.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let r = match nicq_kick(rings.queue()) {
+        // Whoever has the ring sees the push.
+        Err(DeviceError::Taken) if rings.polled => Ok(()),
+        r => r.map(|_| ()),
+    };
+    rings.owed.store(r.is_err(), Ordering::Relaxed);
+    r
+}
+
+/// Send what this task pushed on `queue`'s transmit ring, and return how many frames the NIC took.
+/// Slots a NIC with no room did not take stay on the ring: kick again once it has sent some.
 /// `NotFound` if this task has no attachment, `Taken` if another of its threads is draining the ring.
 #[inline(always)]
 pub fn nicq_kick(queue: CapRef<'_, NicQueue>) -> Result<u32, DeviceError> {
@@ -455,7 +584,7 @@ pub struct KitDma<'d> {
 #[cfg(feature = "drvkit")]
 impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
     fn page(&self) -> usize {
-        super::PAGE_SIZE
+        super::page_size()
     }
 
     fn bind(&self, pages: usize, dir: azos_drvkit::Direction) -> Result<azos_drvkit::ring3::Bound, azos_drvkit::DmaError> {

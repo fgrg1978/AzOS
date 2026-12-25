@@ -1,0 +1,28 @@
+[package]
+name = "azos_virtio_pci"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The virtio-pci transport (virtio 1.x 4.1): capability parsing and one device through its BAR, generic over the register window. No syscalls, no statics, no unsafe. Used by the kernel's virtio drivers and by the ring-3 virtio-rng driver."
+
+[lib]
+name = "azos_virtio_pci"
+
+[dependencies]
+# Paths, not `workspace = true`: userspace/drivers/rng_drv builds standalone.
+azos_pci = { path = "../pci" }
+azos_drvkit = { path = "../kit" }
+azos_dma = { path = "../dma" }
+azos_virtio_proto = { path = "../virtio-proto" }
+
+[features]
+# Gate canary only: a capability's window is not checked against its BAR.
+virtio-cap-bounds-canary = []
+# Gate canary only: a queue address is written as one 64-bit access.
+virtio-64-whole-canary = []
+# Host canary: a reset reads as done without status reading back 0.
+virtio-reset-nowait-canary = []
+
+[lints]
+workspace = true

@@ -139,7 +139,7 @@ fn confirm_is_carried_unevaluated() {
     let (a, b) = pair();
     let r = at_b(&b, &wire(&token(&a, &[Caveat::new(cav::CONFIRM, 1)]))).expect("a known kind");
     assert_eq!(r.caveat_list(), &[Caveat::new(cav::CONFIRM, 1)]);
-    assert_eq!((azos_rpc::wire::VERSION, azos_rpc::wire::VERSION_MINOR), (2, 2));
+    assert_eq!((azos_rpc::wire::VERSION, azos_rpc::wire::VERSION_MINOR), (2, 3));
 }
 
     /// Canary: the unchanged bytes are accepted just above, so a

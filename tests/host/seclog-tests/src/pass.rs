@@ -59,8 +59,8 @@ impl Rig {
         }
     }
 
-    fn event(&self, ts: u64, class: Class, subject: u32) -> u64 {
-        let e = Event::of(0, subject, 1, 0, class, [0; 3]);
+    fn event(&self, ts: u64, class: Class, subject: u32, verdict: u8) -> u64 {
+        let e = Event::of(0, subject, 1, verdict, class, [0; 3]);
         self.publish(ts, kind::EVENT, &e.encode())
     }
 
@@ -92,7 +92,12 @@ impl<'a> FakeHost<'a> {
 
     fn event(&mut self, class: Class, subject: u32) -> u64 {
         self.copied[class as usize] += 1;
-        self.rig.event(self.now, class, subject)
+        self.rig.event(self.now, class, subject, azos_seclog::VERDICT_ADMIT)
+    }
+
+    fn failed_login(&mut self) -> u64 {
+        self.copied[Class::Login as usize] += 1;
+        self.rig.event(self.now, Class::Login, 1, azos_seclog::VERDICT_ADMIT + 1)
     }
 }
 
@@ -144,7 +149,7 @@ impl Hw for FakeTpm {
     }
 }
 
-const CFG: Config = Config { hz: HZ, seal_s: 60, urgent_s: 5, urgent_per_day: 3, declaration_per_day: 2 };
+const CFG: Config = Config { hz: HZ, seal_s: 60, urgent_s: 5, waiting_s: 300, urgent_per_day: 3, declaration_per_day: 2 };
 
 fn pass(p: &mut Pass<LOG>, rig: &Rig, host: &mut FakeHost<'_>, tpm: Option<&mut FakeTpm>, page: Option<&Page>) -> Option<u64> {
     let ring = rig.region.ring(0).unwrap();
@@ -322,6 +327,138 @@ fn pass_urgent_seals_keep_to_the_days_budget() {
     assert!(host.seals.len() <= 1 + 3 + 2, "{} seals", host.seals.len());
     assert!(host.notes.contains(&Note::UrgentBudget));
     assert_eq!(tpm.counter as usize, host.seals.len(), "one increment per seal");
+}
+
+/// `SEC_LOG_SEAL_S` of a server or desktop and the default budgets (crates/core/trace/Kconfig.trace), with a wait shorter than the period.
+const LONG: Config = Config { hz: HZ, seal_s: 900, urgent_s: 5, waiting_s: 300, urgent_per_day: 288, declaration_per_day: 96 };
+/// The defaults of a server or desktop: what waits is sealed with the period.
+const SHIPPED: Config = Config { waiting_s: 900, ..LONG };
+
+fn pass_with(p: &mut Pass<LOG>, rig: &Rig, host: &mut FakeHost<'_>, tpm: &mut FakeTpm, cfg: &Config) -> Option<u64> {
+    let ring = rig.region.ring(0).unwrap();
+    p.run(&ring, None, Some(tpm as &mut dyn Hw), host, cfg, false)
+}
+
+/// With the long period a denial waits for it, and a high-value record is still sealed `urgent_s` after it came.
+#[test]
+fn pass_a_long_period_still_seals_a_high_value_record_within_urgent_s() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    host.event(Class::Login, 1);
+    assert!(pass_with(&mut p, &rig, &mut host, &mut tpm, &LONG).is_some(), "the first pass seals");
+    host.now += 60_000;
+    host.event(Class::CapDenial, 2);
+    assert_eq!(pass_with(&mut p, &rig, &mut host, &mut tpm, &LONG), None, "a denial waits for the period");
+    let login = host.event(Class::Login, 3);
+    assert_eq!(pass_with(&mut p, &rig, &mut host, &mut tpm, &LONG), None);
+    host.now += LONG.urgent_s * HZ;
+    assert!(pass_with(&mut p, &rig, &mut host, &mut tpm, &LONG).is_some(), "urgent_s after the login, not the period");
+    assert!(host.seals.last().unwrap().0.through >= login, "the seal covers the login");
+    host.now += 300_000;
+    host.event(Class::CapDenial, 4);
+    assert_eq!(pass_with(&mut p, &rig, &mut host, &mut tpm, &LONG), None, "300 s: the period has not passed");
+    host.now += 600_000;
+    assert!(pass_with(&mut p, &rig, &mut host, &mut tpm, &LONG).is_some(), "the period seals the denial");
+}
+
+/// The longest a record of `at` waited for the seal that covers it, in seconds. `seals` is `(through, when)`.
+fn longest_wait(at: &[(u64, u64)], seals: &[(u64, u64)]) -> u64 {
+    at.iter().map(|&(seq, t)| seals.iter().find(|s| s.0 > seq).map_or(u64::MAX, |s| (s.1 - t) / HZ)).max().unwrap()
+}
+
+/// A remote client fails logins for 7300 s, one every 5 s: more than the day's urgent seals. Each failure is sealed within `waiting_s`, none
+/// spends an urgent seal, and a microphone opened afterwards is sealed within `urgent_s`.
+///
+/// **Mutants** `seclog-failed-login-is-urgent`, `seclog-failed-login-waits-period`.
+#[test]
+fn failed_logins_never_seal_urgently() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    let (mut failed, mut seals) = (Vec::new(), Vec::new());
+    let mut step = |host: &mut FakeHost<'_>, tpm: &mut FakeTpm| {
+        let sealed = pass_with(&mut p, &rig, host, tpm, &LONG).is_some();
+        if sealed { seals.push((host.seals.last().unwrap().0.through, host.now)); }
+        sealed
+    };
+    // Not a multiple of `waiting_s`: no seal is due when the microphone opens.
+    let span = 7300;
+    for _ in 0..span / 5 {
+        failed.push((host.failed_login(), host.now));
+        step(&mut host, &mut tpm);
+        host.now += 5 * HZ;
+    }
+    assert!(tpm.counter <= 1 + span / LONG.waiting_s, "{} seals for failed logins", tpm.counter);
+    host.event(Class::Microphone, 7);
+    step(&mut host, &mut tpm);
+    host.now += LONG.urgent_s * HZ;
+    assert!(step(&mut host, &mut tpm), "the microphone is sealed urgent_s after it opened");
+    assert!(!host.notes.contains(&Note::UrgentBudget), "the urgent budget is whole");
+    let wait = longest_wait(&failed, &seals);
+    assert!(wait <= LONG.waiting_s, "a failed login waited {wait} s");
+}
+
+/// The day's urgent seals are spent. A high-value record then waits `waiting_s` at most, not the period.
+///
+/// **Mutant** `seclog-spent-budget-waits-period`.
+#[test]
+fn spent_budget_shortens_the_period() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    let cfg = Config { urgent_per_day: 2, ..LONG };
+    let (mut opened, mut seals) = (Vec::new(), Vec::new());
+    for _ in 0..3600 / 5 {
+        opened.push((host.event(Class::Microphone, 7), host.now));
+        if pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg).is_some() {
+            seals.push((host.seals.last().unwrap().0.through, host.now));
+        }
+        host.now += 5 * HZ;
+    }
+    assert!(host.notes.contains(&Note::UrgentBudget), "precondition: the budget is spent");
+    // The last ones still wait when the hour ends.
+    let covered = seals.last().unwrap().0;
+    opened.retain(|r| r.0 < covered);
+    let wait = longest_wait(&opened, &seals);
+    assert!(wait <= cfg.waiting_s, "a high-value record waited {wait} s");
+    assert!(seals.len() as u64 <= 1 + 2 + 3600 / cfg.waiting_s, "{} seals in an hour", seals.len());
+}
+
+/// TPM writes in a day of records that never stop: one increment and one extend per seal, at most
+/// `86400 / min(seal_s, waiting_s) + urgent_per_day + declaration_per_day` of each (480 as a server or a desktop ships, 672 with a wait of 300 s,
+/// 1824 with a period of 60 s).
+#[test]
+fn pass_a_day_of_records_writes_each_index_at_most_its_budget() {
+    let day = |cfg: &Config| {
+        let rig = Rig::new();
+        let mut host = FakeHost::new(&rig);
+        let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+        let mut p = new_boot(&rig, &mut host, &tpm);
+        for i in 0..86_400 / 5 {
+            host.event(Class::Login, i);
+            host.event(Class::CapDenial, i);
+            pass_with(&mut p, &rig, &mut host, &mut tpm, cfg);
+            host.now += 5 * HZ;
+        }
+        assert_eq!(tpm.counter as usize, host.seals.len(), "one increment and one extend per seal");
+        tpm.counter
+    };
+    let budget = |cfg: &Config| 86_400 / cfg.seal_s.min(cfg.waiting_s) + u64::from(cfg.urgent_per_day) + u64::from(cfg.declaration_per_day);
+    let shipped = day(&SHIPPED);
+    assert_eq!(budget(&SHIPPED), 480);
+    assert!(shipped <= budget(&SHIPPED) && shipped >= u64::from(SHIPPED.urgent_per_day), "{shipped} writes a day as shipped");
+    let long = day(&LONG);
+    assert_eq!(budget(&LONG), 672);
+    assert!(long <= budget(&LONG) && long >= u64::from(LONG.urgent_per_day), "{long} writes a day with seal_s 900");
+    let short_cfg = Config { seal_s: 60, ..SHIPPED };
+    let short = day(&short_cfg);
+    assert!(short <= budget(&short_cfg) && short > 86_400 / 60, "{short} writes a day with seal_s 60");
+    assert!(100_000 / budget(&SHIPPED) == 208, "index life in days as shipped: {}", 100_000 / shipped);
+    assert!(100_000 / budget(&LONG) == 148 && 100_000 / budget(&short_cfg) == 54, "index life in days: {} and {}", 100_000 / long, 100_000 / short);
 }
 
 /// Retry a failed extend with the same counter; repeated refusals switch to advisory.

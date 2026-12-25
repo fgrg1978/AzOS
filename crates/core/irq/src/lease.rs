@@ -16,7 +16,7 @@ enum State {
 pub struct Lease<'r, R> {
     route: &'r mut R,
     release: fn(&mut R),
-    disarm: Option<fn()>,
+    disarm: Option<&'r dyn Fn()>,
     state: State,
 }
 
@@ -28,7 +28,7 @@ impl<'r, R> Lease<'r, R> {
 
     /// `disarm` makes the driver stop answering for this route's identities. It runs before they go back, so the next holder of an
     /// identity is never matched first by the driver that failed.
-    pub fn disarmed_by(mut self, disarm: fn()) -> Self {
+    pub fn disarmed_by(mut self, disarm: &'r dyn Fn()) -> Self {
         self.disarm = Some(disarm);
         self
     }

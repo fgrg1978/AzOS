@@ -26,6 +26,7 @@ fn image() -> [u8; 128] {
     elf[80..88].copy_from_slice(&entry.to_le_bytes());
     elf[96..104].copy_from_slice(&8u64.to_le_bytes());
     elf[104..112].copy_from_slice(&8u64.to_le_bytes());
+    elf[112..120].copy_from_slice(&(azos_arch::PAGE_SIZE as u64).to_le_bytes());
     elf
 }
 
@@ -46,7 +47,7 @@ fn read_slot(pt: usize, sp: u64, word: u64, was_ready: bool) -> Result<Seed, &'s
 }
 
 fn prepare(elf: spawn::ElfImage<'_>, limit: u32) -> Result<spawn::SpawnPrepared, spawn::SpawnError> {
-    let mem = process::MemSpec { limit, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, ceiling: 0, partition: 0 };
+    let mem = process::MemSpec { limit, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, ceiling: 0, partition: 0, wide_va: false };
     spawn::spawn_prepare(elf, azos_sched::filter::SyscallFilter::disabled(), "seed-probe", None, mem,
         azos_abi::personality::PersonalityId::NATIVE, false, -1, false)
 }
@@ -60,7 +61,6 @@ azos_ktest::ktest_late! {
         elf[56..58].copy_from_slice(&2u16.to_le_bytes());
         elf[72..80].copy_from_slice(&176u64.to_le_bytes());
         elf[80..88].copy_from_slice(&entry.to_le_bytes());
-        elf[112..120].copy_from_slice(&(azos_arch::PAGE_SIZE as u64).to_le_bytes());
         elf[120..124].copy_from_slice(&process::elf_bounds::PT_INTERP.to_le_bytes());
         elf[128..136].copy_from_slice(&184u64.to_le_bytes());
         elf[152..160].copy_from_slice(&7u64.to_le_bytes());

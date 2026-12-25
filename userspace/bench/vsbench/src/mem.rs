@@ -6,29 +6,24 @@ use crate::{report, fail_line};
 
 pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
     // mmap+munmap of one untouched page: VMA insert and remove, not allocation.
-    let mut failed = false;
+    let mut failed = 0i64;
     let t_map = batch(N_MEM, || {
-        match abi.map(PAGE) {
-            Ok(base) => {
-                if abi.unmap(base, PAGE).is_err() { failed = true; }
-            }
-            Err(_) => failed = true,
-        }
+        if let Err(e) = abi.map(PAGE).and_then(|base| abi.unmap(base, PAGE)) { failed = e; }
     });
-    if failed {
-        abi.write(b"[VSBENCH] mmap+munmap: FAILED, no number\n");
+    if failed != 0 {
+        fail_line(abi, b"mmap+munmap", failed);
     } else {
         report(abi, b"mmap+munmap  ", t_map, N_MEM, floor_ns);
     }
 
     // Map and touch one byte per page, both timed. AzOS `sys_mmap` (`crates/core/syscall/src/handlers.rs`) populates with ACCESSED|DIRTY, so a touch-only window is a store. Linux demand-pages. The number is usable memory, paid wherever each kernel pays it.
     let len = N_FAULT_PAGES * PAGE;
-    let mut failed_touch = false;
+    let mut failed_touch = 0i64;
     #[cfg(all(feature = "azos", feature = "pmm-counters"))]
     let pmm_tid = crate::abi_azos::pmm_begin();
     let t_ready = batch(N_MEM_ROUNDS, || {
         match abi.map(len) {
-            Err(_) => failed_touch = true,
+            Err(e) => failed_touch = e,
             Ok(base) => {
                 let mut page = 0u64;
                 while page < N_FAULT_PAGES {
@@ -36,14 +31,14 @@ pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
                     unsafe { core::ptr::write_volatile((base + page * PAGE) as *mut u8, 1) };
                     page += 1;
                 }
-                if abi.unmap(base, len).is_err() { failed_touch = true; }
+                if let Err(e) = abi.unmap(base, len) { failed_touch = e; }
             }
         }
     });
     #[cfg(all(feature = "azos", feature = "pmm-counters"))]
     crate::abi_azos::pmm_end(pmm_tid);
-    if failed_touch {
-        abi.write(b"[VSBENCH] map+touch: FAILED, no number\n");
+    if failed_touch != 0 {
+        fail_line(abi, b"map+touch", failed_touch);
     } else {
         report(abi, b"map+touch/pg ", t_ready, N_MEM_ROUNDS * N_FAULT_PAGES, floor_ns);
     }
@@ -56,9 +51,12 @@ pub(crate) fn mem_lanes(abi: &(impl Abi + Mem), floor_ns: u64) {
 fn fault_anon_lane(abi: &(impl Abi + Mem), floor_ns: u64) {
     let len = N_FAULT_PAGES * PAGE;
     let mut ticks = 0u64;
-    let mut failed = false;
+    let mut failed = 0i64;
     for _ in 0..N_MEM_ROUNDS {
-        let Ok(base) = abi.map(len) else { failed = true; break };
+        let base = match abi.map(len) {
+            Ok(base) => base,
+            Err(e) => { failed = e; break; }
+        };
         let t0 = rdtime();
         if !cfg!(feature = "fault-anon-no-touch-canary") {
             let mut page = 0u64;
@@ -68,11 +66,11 @@ fn fault_anon_lane(abi: &(impl Abi + Mem), floor_ns: u64) {
             }
         }
         ticks += rdtime().wrapping_sub(t0);
-        if abi.unmap(base, len).is_err() { failed = true; break; }
+        if let Err(e) = abi.unmap(base, len) { failed = e; break; }
     }
     let pages = N_MEM_ROUNDS * N_FAULT_PAGES;
-    if failed {
-        abi.write(b"[VSBENCH] fault-anon: FAILED, no number\n");
+    if failed != 0 {
+        fail_line(abi, b"fault-anon", failed);
     } else if ns_per_op(ticks, pages) * 10 < floor_ns {
         abi.write(b"[VSBENCH] fault-anon: no fault was taken (cost under a tenth of the floor), no number\n");
     } else {

@@ -3,7 +3,7 @@
 //! Native PCI/PCIe enumeration over ECAM.
 //!
 //! Pure logic against an injected [`ConfigSpace`]: no raw pointers, target asm or `unsafe`, so `azos_pci_tests` runs it on the
-//! host against a fake config space (`virtio/src/virtio/pci.rs` is built the same way).
+//! host against a fake config space (`crates/drivers/virtio-pci` is built the same way).
 //!
 //! Scope, stated once so it doesn't drift: one ECAM segment, no ARI, no SR-IOV, no hot-plug, no I/O-space BARs. Bus 0 and the
 //! buses behind PCI-to-PCI bridges are walked ([`enumerate_tree`]), bridges the firmware left without bus numbers are numbered,
@@ -19,12 +19,19 @@ pub mod bridge;
 pub mod groups;
 pub mod host;
 pub mod master;
+mod view;
+pub mod aer;
+pub mod hest;
 pub mod rp1;
 pub mod window;
 
-pub use groups::{bridge_buses, dma_aliases, isolation_groups, GroupTable, MAX_GROUPED};
-pub use master::{close_all, close_master, master_off, stop_master, unconfined_masters, MasterGate, Standing};
-pub use bridge::{place_behind_bridges, placed_now, BridgePlan, BridgeWindows, MAX_BRIDGES};
+pub use groups::{bridge_buses, dma_aliases, isolation_groups, walk_ext_capabilities, GroupTable, MAX_GROUPED};
+pub use master::{
+    close_all, close_master, master_off, needs_absent_unit, stop_function, stop_master, unconfined_masters, MasterGate,
+    Standing, Stop,
+};
+pub use view::{config_view, live_page_ok, CONFIG_VIEW_BYTES};
+pub use bridge::{bridge_forwards, place_behind_bridges, placed_now, BridgePlan, BridgeWindows, MAX_BRIDGES};
 pub use window::{
     resolve_bar_window, BarWindow, FirmwareWindows, HostWindow, Pool, ResolvedWindow, WindowReport,
     WindowSource, MAX_RESERVED,
@@ -93,6 +100,10 @@ impl<C: ConfigSpace + ?Sized> PciConfig for Function<'_, C> {
     #[inline(always)]
     fn write32(&mut self, off: u16, val: u32) {
         self.cfg.write32(self.bdf, off, val)
+    }
+    #[inline(always)]
+    fn update_command(&mut self, set: u16, clear: u16) {
+        self.cfg.update_command(self.bdf, set, clear)
     }
 }
 
@@ -581,6 +592,69 @@ pub fn set_bus_numbers<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, primary: u8, secon
     cfg.read8(bdf, OFF_SECONDARY_BUS) == secondary && cfg.read8(bdf, OFF_SUBORDINATE_BUS) == subordinate
 }
 
+/// The function a firmware's path leads to: `(device, function)` from bus 0 down, every step but the last a bridge. `None` when a step is not among `funcs`, the functions the bring-up found, or is no bridge.
+pub fn function_at<C: ConfigSpace>(cfg: &C, funcs: &[Option<FunctionInfo>], path: &[(u8, u8)]) -> Option<Bdf> {
+    let mut at = None;
+    for &(device, function) in path {
+        let bus = match at {
+            None => 0,
+            // A bridge that leads nowhere has secondary bus 0.
+            Some(b) if cfg.read8(b, OFF_HEADER_TYPE) & HEADER_TYPE_MASK == HEADER_TYPE_BRIDGE => {
+                Some(cfg.read8(b, OFF_SECONDARY_BUS)).filter(|&s| s != 0)?
+            }
+            Some(_) => return None,
+        };
+        let bdf = Bdf::new(bus, device, function);
+        at = Some(funcs.iter().flatten().find(|f| f.bdf == bdf)?.bdf);
+    }
+    at
+}
+
+/// Longest [`PciPath`].
+pub const PATH_MAX: usize = 8;
+
+/// The way to a function from bus 0: what [`function_at`] reads. It holds no bus number, so a card added elsewhere leaves it as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PciPath {
+    steps: [(u8, u8); PATH_MAX],
+    len: usize,
+}
+
+impl PciPath {
+    pub fn steps(&self) -> &[(u8, u8)] {
+        &self.steps[..self.len]
+    }
+}
+
+/// `02.0/00.0`: device and function of each step, in hex.
+impl core::fmt::Display for PciPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.steps().iter().enumerate().try_for_each(|(i, (device, function))| {
+            write!(f, "{}{device:02x}.{function:x}", if i == 0 { "" } else { "/" })
+        })
+    }
+}
+
+/// The path to `to`. `None` when no bridge leads to its bus, or it is deeper than [`PATH_MAX`].
+pub fn path_to<C: ConfigSpace>(cfg: &C, to: Bdf) -> Option<PciPath> {
+    let mut path = PciPath { steps: [(0, 0); PATH_MAX], len: 0 };
+    let mut bus = 0;
+    while bus != to.bus {
+        let bridges = (0..32).flat_map(|d| (0..8).map(move |f| (d, f))).map(|(d, f)| Bdf::new(bus, d, f));
+        let (at, below) = bridges
+            .filter(|&b| cfg.read16(b, 0) != 0xffff && cfg.read8(b, OFF_HEADER_TYPE) & HEADER_TYPE_MASK == HEADER_TYPE_BRIDGE)
+            .map(|b| (b, cfg.read8(b, OFF_SECONDARY_BUS)))
+            // Down only, or two bridges could send this round for ever.
+            .find(|&(b, below)| below > bus && (below..=cfg.read8(b, OFF_SUBORDINATE_BUS)).contains(&to.bus))?;
+        *path.steps.get_mut(path.len)? = (at.device, at.function);
+        path.len += 1;
+        bus = below;
+    }
+    *path.steps.get_mut(path.len)? = (to.device, to.function);
+    path.len += 1;
+    Some(path)
+}
+
 struct Numbering<'r, 'a> {
     reach: &'r mut Reach<'a>,
     next: u16,
@@ -714,7 +788,7 @@ pub const CMD_INTX_DISABLE: u16 = 1 << 10;
 /// real pending error. Writing 0 for the Status half is always safe.
 pub fn set_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
     if cfg!(feature = "command-rmw-direct-canary") {
-        set_command_bits_on(&mut Function::new(cfg, bdf), bits)
+        rmw_command(cfg, bdf, bits, 0)
     } else {
         cfg.update_command(bdf, bits, 0)
     }
@@ -722,23 +796,14 @@ pub fn set_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
 
 /// The read-modify-write of [`ConfigSpace::update_command`]; Status's RW1C half is written 0.
 pub fn rmw_command<C: ConfigSpace + ?Sized>(cfg: &mut C, bdf: Bdf, set: u16, clear: u16) {
-    let cur = cfg.read16(bdf, OFF_COMMAND);
-    cfg.write32(bdf, OFF_COMMAND, u32::from((cur | set) & !clear));
-}
-
-#[inline(always)]
-pub fn set_command_bits_on<P: PciConfig>(f: &mut P, bits: u16) {
-    let cur = f.read16(OFF_COMMAND);
-    let merged = (cur | bits) as u32; // high 16 (Status) left 0 — see doc above.
-    f.write32(OFF_COMMAND, merged);
+    azos_drvkit::rmw_command(&mut Function::new(cfg, bdf), set, clear)
 }
 
 /// Clear `bits` in the Command register, writing 0 to Status (RW1C, see [`set_command_bits`]). Used before re-assigning the BARs
 /// of a function whose Memory Space decode an earlier user left on: [`assign_bar`] requires decode off.
 pub fn clear_command_bits<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bits: u16) {
     if cfg!(feature = "command-rmw-direct-canary") {
-        let cur = cfg.read16(bdf, OFF_COMMAND);
-        cfg.write32(bdf, OFF_COMMAND, (cur & !bits) as u32);
+        rmw_command(cfg, bdf, 0, bits)
     } else {
         cfg.update_command(bdf, 0, bits)
     }
@@ -829,7 +894,7 @@ pub fn program_msi_on<P: PciConfig>(f: &mut P, msi: &MsiInfo, addr: u64, data: u
         f.write32(mask_off, 0);
     }
     // INTx off before the message path is on ([`CMD_INTX_DISABLE`]).
-    set_command_bits_on(f, CMD_INTX_DISABLE);
+    f.update_command(CMD_INTX_DISABLE, 0);
     // One vector: Multiple Message Enable (bits 6:4) = 0.
     set_ctrl(f, &|c| c & !MSGCTRL_MSI_MME_MASK | MSGCTRL_MSI_ENABLE);
     true
@@ -869,6 +934,22 @@ pub fn program_msix_entry<M: azos_drvkit::Mmio>(
     mem.write32(base + 8, data);
     mem.write32(base + 12, if masked { MSIX_VECTOR_CTRL_MASK } else { 0 });
     true
+}
+
+/// Write the message in entry `index` and let it through, MSI-X on. The first entry of a function whose MSI-X is off (as a reset
+/// leaves it) masks all the others first, whatever the firmware left there. `false`: past the table, or the function did not
+/// turn MSI-X on.
+pub fn arm_msix<C: ConfigSpace, M: azos_drvkit::Mmio>(cfg: &mut C, mem: &M, bdf: Bdf, msix: &MsixInfo, index: u16, addr: u64, data: u32) -> bool {
+    if !msix_is_enabled(cfg, bdf, msix) {
+        for i in 0..msix.table_size {
+            mask_msix_entry(mem, msix, i, true);
+        }
+        msix_set_enable(cfg, bdf, msix, true);
+    }
+    // An entry changes only while it is masked (PCI Local Bus 3.0 §6.8.3.5).
+    msix_is_enabled(cfg, bdf, msix)
+        && program_msix_entry(mem, msix, index, addr, data, true)
+        && program_msix_entry(mem, msix, index, addr, data, cfg!(feature = "msix-armed-masked-canary"))
 }
 
 /// Hold vector `index` masked in `msix`'s table, or open it: a message the function raises meanwhile waits in the PBA and goes out when
@@ -916,4 +997,10 @@ pub fn assign_bar<C: ConfigSpace>(cfg: &mut C, bdf: Bdf, bar: &Bar, addr: u64) -
         }
     }
     Some(Bar { address: addr, ..*bar })
+}
+
+/// Memory BAR `index` of `f` where the firmware left it, when the function decodes it now. `None`: nobody can be using its registers.
+pub fn live_bar<C: ConfigSpace>(cfg: &C, f: &FunctionInfo, index: u8) -> Option<Bar> {
+    let bar = f.bars.iter().flatten().find(|b| b.index == index && b.kind != BarKind::Io && b.address != 0)?;
+    (cfg.read16(f.bdf, OFF_COMMAND) & CMD_MEM_SPACE != 0 || cfg!(feature = "live-bar-undecoded-canary")).then_some(*bar)
 }

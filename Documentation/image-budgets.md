@@ -78,6 +78,19 @@ The old values use the SBC profile, a 1 MiB maximum package, a 320-page composit
 
 The shell's launch grants name images. Local and SSH shells use the destination's topology row at spawn. The generic autorun fallback keeps its deployment ceiling (2,048 topology pages here). The build checks that HELLO, SYSTEST, LATBENCH, SDKTEST and ABITEST fit when shipped. The quota probe uses ABITEST with a smaller working allowance. The HOG admission canary requests 1,048,576 pages without launching an ELF. The MCU task table describes MPU/XIP memory regions on different targets.
 
+## Memory at launch
+
+A row's ceiling says what a program may reach, not what it takes while it does nothing. `tools/lint/size_programs.tsv` records that for every program of the generic configuration, per ISA: the bytes the loader fills with zeros (`p_memsz` past `p_filesz`, which is `.bss` and the padding up to the page) and the 4 KiB pages its segments cover.
+
+`make size-check-programs-<isa>` builds the programs and compares them. A program is refused when it
+
+- zeroes more than its number by over 0.25% (at least 512 bytes), or covers more than one page over it;
+- has no number, or has one and is missing from the build;
+- fell well under its number, until the lower one is recorded;
+- holds a writable static over 64 KiB without a line that says why it is one, or keeps the line of a static that is gone.
+
+`make size-update-programs-<isa>` records lower numbers and new programs. It raises one only with `REASON=".."`, which stays in the program's line.
+
 ## Refusals and idle input
 
 On riscv64 the emitted WHY row reserves 127 topology pages. The conservative image bound takes 77, its twelve allocator blocks take 48 and mapping the shared view can take two table pages. The local and SSH shells now print “image exceeds its topology memory budget” when spawn returns the quota status.

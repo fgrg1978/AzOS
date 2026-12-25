@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The TID lookup against a pool whose other CPU writes between the two passes. Canary `tid-noconfirm-canary` (the match is not read again): `a_reallocated_slot_never_matches` goes red.
 
-use crate::tid_scan::{find, Slots};
+use crate::tid_scan::{find, live_after, read_held, Slots};
 use std::cell::Cell;
 
 const SLOTS: usize = 4;
@@ -66,4 +66,39 @@ fn zero_and_dead_never_match() {
     assert!(find(&pool, 0, 0, SLOTS).is_none(), "TID 0 is the sentinel, never a task");
     pool.live[1] = false;
     assert!(find(&pool, 1, 7, SLOTS).is_none(), "a slot not live holds no task");
+}
+
+/// Mutant `tid-live-without-second-look`: the dead TID reads as live on the next task's cleared mark.
+#[test]
+fn reused_slot_is_not_live() {
+    // The slot goes to the next task after the lookup and before the mark is read: its claim, or its TID, is in.
+    for next in [0, 9] {
+        let pool = Pool::new([0, 0, 7, 0], None);
+        let found = find(&pool, 2, 7, SLOTS).expect("held when it was looked up").idx;
+        let cleared = |i: usize| {
+            pool.tid[i].set(next);
+            false
+        };
+        assert!(!live_after(&pool, found, 7, cleared), "TID 7 ended and its slot holds {next}");
+    }
+    let pool = Pool::new([0, 0, 7, 0], None);
+    assert!(live_after(&pool, 2, 7, |_| false));
+    assert!(!live_after(&pool, 2, 7, |_| true), "it has begun to exit");
+}
+
+/// **What is read of a slot is its task's, or nothing**: the slot freed and claimed again under the read gives none of the next occupant's.
+///
+/// **Canary (mutant `slot-read-not-confirmed`).** A record of the task that is gone names the launch of the one that has its slot.
+#[test]
+fn reused_slot_answers_for_nobody() {
+    let pool = Pool::new([5, 6, 7, 8], None);
+    assert_eq!(read_held(&pool, 2, 7, |i| i * 10), Some(20));
+    for next in [0, 9] {
+        let read = |i: usize| {
+            pool.tid[i].set(next);
+            "the next one's"
+        };
+        assert_eq!(read_held(&pool, 2, 7, read), None, "TID {next} is in by the end of the read");
+        pool.tid[2].set(7);
+    }
 }

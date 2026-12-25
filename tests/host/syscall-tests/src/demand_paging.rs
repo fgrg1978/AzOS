@@ -101,6 +101,34 @@ fn the_fault_entry_commits_a_region_page_with_its_permissions() {
 }
 
 #[test]
+fn locked_memory_is_taken_whole() {
+    use azos_mm::pager::{taken_whole, DEMAND_PAGING, PRECOMMIT_RT};
+    assert!(taken_whole(true, false) && taken_whole(true, true));
+    assert_eq!(taken_whole(false, true), !DEMAND_PAGING || PRECOMMIT_RT);
+    assert_eq!(taken_whole(false, false), !DEMAND_PAGING);
+}
+
+/// The count a Domain's resident memory is told from: a reserved page no touch took, past a chunk of slots too.
+#[test]
+fn untouched_pages_are_counted() {
+    let _g = serial();
+    let pt = space();
+    let s = azos_sched::shim_space(pt);
+    assert_eq!(azos_mm::pager::untouched_pages(s), 0);
+    let base = map(1200, RW, 0);
+    assert_eq!(azos_mm::pager::untouched_pages(s), 1200);
+    for page in [0, 700, 1199] {
+        assert!(azos_mm::vmm::translate_user(pt, base + page * PAGE_SIZE, true).is_some());
+    }
+    let (_, taken) = azos_mm::pager::space_pages(s);
+    assert!(taken >= 3);
+    assert_eq!(azos_mm::pager::user_leaves(s, base, base + 1200 * PAGE_SIZE), taken);
+    assert_eq!(azos_mm::pager::untouched_pages(s), 1200 - taken);
+    assert_eq!(sys_munmap(base as u64, (1200 * PAGE_SIZE) as u64), 0);
+    assert_eq!(azos_mm::pager::untouched_pages(s), 0);
+}
+
+#[test]
 fn a_fault_outside_every_region_is_not_resolved() {
     let _g = serial();
     let pt = space();
@@ -230,7 +258,7 @@ fn a_fork_child_inherits_the_reservation_and_is_charged_for_it() {
     let child = azos_mm::vmm::fork_cow(pt).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     assert_eq!(azos_mm::pager::space_pages(azos_sched::shim_space(child)), (8, 2), "the records, and what the COW fork shares");
     assert_eq!(azos_sched::shim_other_pages(), 6, "charged for the six it may still commit");
     azos_sched::shim_forget_space(child);
@@ -240,7 +268,7 @@ fn a_fork_child_inherits_the_reservation_and_is_charged_for_it() {
     let child = azos_mm::pmm::alloc_page().unwrap().as_usize();
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(3, child, 5);
-    assert!(!fork_regions_to_child(3));
+    assert!(!fork_regions_to_child(&azos_sched::group::mm_lock(), 3));
     assert_eq!(azos_mm::pager::space_pages(azos_sched::shim_space(child)), (0, 0));
 }
 
@@ -269,4 +297,54 @@ fn consecutive_maps_fold_into_one_record() {
     // Twice as many maps as records, all reserved: they folded.
     let n = 2 * azos_mm::pager::MAPPINGS_PER_SPACE;
     assert_eq!(azos_mm::pager::space_pages(azos_sched::shim_space(pt)), (n, 0));
+}
+
+/// The space `pt` with a high area of 8 pages and no room left below it.
+fn high_space() -> (usize, azos_mm::aspace::SpaceRef, usize) {
+    let pt = space();
+    let s = azos_sched::shim_space(pt);
+    let end = azos_mm::aspace::HIGH_FLOOR + 8 * PAGE_SIZE;
+    s.open_high(end);
+    azos_sched::shim_set_brk(azos_sched::user_mmap_area().1 as u64);
+    azos_sched::update_user_mmap_low(azos_sched::user_mmap_area().0 as u64);
+    (pt, s, end)
+}
+
+/// A full low half sends a mapping to the high area, top-down; its cursor and its `munmap` are its own.
+#[test]
+fn full_low_half_maps_high() {
+    let _g = serial();
+    let (pt, s, end) = high_space();
+    let low = azos_sched::update_user_mmap_low(0);
+    let map3 = || sys_mmap(0, (3 * PAGE_SIZE) as u64, RW, 0, ANON, 0);
+    let (a, b) = (map3() as usize, map3() as usize);
+    assert_eq!((a, b), (end - 3 * PAGE_SIZE, end - 6 * PAGE_SIZE));
+    assert_eq!(map3(), -1, "two pages are left of it");
+    assert_eq!(azos_sched::update_user_mmap_low(0), low, "the low area's cursor stays");
+    assert_eq!(sys_mprotect(b as u64, PAGE_SIZE as u64, RO), 0);
+    assert_eq!(sys_munmap(b as u64, (7 * PAGE_SIZE) as u64), -1, "past the end");
+    assert_eq!(sys_munmap(b as u64, (3 * PAGE_SIZE) as u64), 0);
+    assert_eq!(s.high_low(), a, "given back next to the cursor");
+    assert_eq!(map3() as usize, b);
+    assert_eq!(super::user_va_top(s), end);
+    let child = azos_sched::shim_space(azos_mm::pmm::alloc_page().unwrap().as_usize());
+    child.inherit_high(s);
+    assert_eq!((child.high_end(), child.high_low()), (end, b));
+    azos_sched::shim_forget_space(child.root());
+    // The record is made anew for the root: no area until one is opened.
+    azos_sched::shim_forget_space(pt);
+    let s = azos_sched::shim_space(pt);
+    assert_eq!((s.high_end(), super::user_va_top(s)), (0, USER_VA_TOP));
+}
+
+/// 47 bits unless the image and its row said wide, whatever the machine has.
+#[test]
+fn ceiling_47_unless_wide() {
+    use azos_mm::aspace::high_end;
+    let five_levels = (1usize << 56) - PAGE_SIZE;
+    let four_levels = (1usize << 47) - PAGE_SIZE;
+    assert_eq!(high_end(five_levels, false), 1 << 47);
+    assert_eq!(high_end(five_levels, true), five_levels);
+    assert_eq!([high_end(four_levels, false), high_end(four_levels, true)], [four_levels; 2]);
+    assert_eq!([high_end(0, true), high_end(1 << 32, true)], [0, 0], "nothing above the floor");
 }

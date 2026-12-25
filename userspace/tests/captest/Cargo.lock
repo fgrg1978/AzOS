@@ -14,6 +14,7 @@ version = "1.0.0"
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -151,6 +152,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_arch_api",
+ "azos_devif",
  "azos_inspect_lib",
  "azos_libsys",
  "azos_limits",

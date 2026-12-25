@@ -182,7 +182,7 @@ fn rename_named(q: &mut Queue, from: u32, to: u32) {
                 }
             }
         }
-        p = r.next.load(Ordering::Relaxed);
+        p = r.tail.next();
     }
 }
 

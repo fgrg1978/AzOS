@@ -35,6 +35,8 @@ pub mod port_link;
 
 #[path = "../../../../crates/core/ipc/src/irq_bind.rs"]
 pub mod irq_bind;
+#[path = "../../../../crates/core/ipc/src/msi_bind.rs"]
+pub mod msi_bind;
 
 #[path = "../../../../crates/core/ipc/src/irq_shared.rs"]
 pub mod irq_shared;

@@ -6,6 +6,18 @@
 # Hardware bus
 # ---------------------------------------------------------------------------
 
+config MMIO_MAP_MAX_MB
+    int "Hardware bus: most device registers one ring-3 map covers (MiB)"
+    range 1 4096
+    default 1
+    help
+      The limit of one DEVICE_MMIO_MAP. A driver that asks for a whole
+      window gets its first MMIO_MAP_MAX_MB and is told the length; it maps
+      the rest by offset. A driver that names a longer length is refused
+      (Unsupported). A graphics or accelerator BAR of hundreds of megabytes
+      is the reason to raise it: each map takes one record of the program's
+      address space.
+
 choice HWBUS_AUTOBIND
     prompt "Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND)"
     default HWBUS_AUTOBIND_TOPOLOGY if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL

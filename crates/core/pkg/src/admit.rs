@@ -3,6 +3,7 @@
 //! Same `Topology::admission_check` as a signed CAPS.TOM, plus the signer's ceiling.
 //! A refusal rolls `topo` back. Rows borrow the caller's text, so a later read must not overwrite it.
 
+use azos_abi::cap::CapKind;
 use azos_topology::install::Fill;
 use azos_topology::{parse_caps_filling, Topology};
 
@@ -133,17 +134,17 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
     let filled = topo.fills_len() - fills_before;
     let total = added + filled;
     // The rows touched: those appended, then those a deferred row was replaced by.
-    let row_at = |r: usize| if r < added { Some(first_row + r) } else { topo.fill_slot(fills_before + r - added) };
+    let row_at = |topo: &Topology<'a>, r: usize| if r < added { Some(first_row + r) } else { topo.fill_slot(fills_before + r - added) };
 
     // One row per leading image, by name, and every image under a row of this package. A repeated row name would leave
     // an image without a row; an image that names the row of another package, or of none, has no row here. Membership is
     // decided against the verified table, never the file system.
     let leaders = meta.images().iter().filter(|i| i.row.is_empty()).count();
     let leads = |ti: usize| meta.images().iter().any(|i| i.row.is_empty() && i.name.as_bytes() == topo.tasks()[ti].name.as_bytes());
-    let covered = |image: &crate::meta::Image<'_>| (0..total).any(|r| row_at(r).is_some_and(|ti| topo.tasks()[ti].name.as_bytes() == image.row_name().as_bytes()));
+    let covered = |image: &crate::meta::Image<'_>| (0..total).any(|r| row_at(topo, r).is_some_and(|ti| topo.tasks()[ti].name.as_bytes() == image.row_name().as_bytes()));
     if total == 0
         || total != leaders
-        || !(0..total).all(|r| row_at(r).is_some_and(&leads))
+        || !(0..total).all(|r| row_at(topo, r).is_some_and(&leads))
         || (!cfg!(feature = "pkg-row-any-image-canary") && !meta.images().iter().all(covered))
     {
         return Err(Refusal::RowsImages);
@@ -152,11 +153,17 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
     let signer = &v.signer;
     let held = if cfg!(feature = "pkg-fill-ceiling-canary") { added } else { total };
     for r in 0..held {
-        let ti = row_at(r).ok_or(Refusal::RowsImages)?;
+        let ti = row_at(topo, r).ok_or(Refusal::RowsImages)?;
         let task = &topo.tasks()[ti];
         for (g, c) in topo.caps_of(task).iter().enumerate() {
             if !topo.signer_covers(signer, c) {
                 return Err(Refusal::OutsideWarrants { row: r as u16, grant: g as u16 });
+            }
+            // A NIC queue is a share of the stack's device, which stays the stack's to drive.
+            let drives = c.kind == CapKind::Device && !c.target.as_str().starts_with("nicq.");
+            let ours = meta.driver().is_some_and(|d| d.covers(c.target.as_str()));
+            if drives && !ours && !cfg!(feature = "pkg-driver-match-canary") {
+                return Err(Refusal::OutsideMatch { row: r as u16, grant: g as u16 });
             }
         }
         // An import borrows a held endpoint, so the signer's ceiling caps it like an endpoint grant.
@@ -170,6 +177,14 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
             if !cfg!(feature = "pkg-receive-canary") && !topo.signer_covers_import(signer, name) {
                 return Err(Refusal::OutsideReceives { row: r as u16, receive: m as u16 });
             }
+        }
+        // The class carries the row's effect ceilings and who it acts as. A deferred row's principal is the topology's own word.
+        if !topo.signer_covers_class(signer, &task.class_name) {
+            return Err(Refusal::OutsideClass(r as u16));
+        }
+        let of_class = topo.find_class(&task.class_name).map(|c| c.principal);
+        if r < added && task.principal.is_some() && task.principal != of_class {
+            return Err(Refusal::OutsidePrincipal(r as u16));
         }
         // These are real time. Only the signer's ceiling grants them.
         let rt = task.profile != azos_topology::SchedProfile::NONE
@@ -196,6 +211,13 @@ fn merge<'a>(v: &Verified<'_, 'a>, rows: &'a [u8], topo: &mut Topology<'a>) -> R
         }
     }
 
+    for r in 0..total {
+        topo.mark_package_row(row_at(topo, r).ok_or(Refusal::RowsImages)?, v.signer_index);
+    }
+    for r in 0..total {
+        let ti = row_at(topo, r).ok_or(Refusal::RowsImages)?;
+        topo.bind_package_row(ti).map_err(|key| Refusal::OutsideKey { row: r as u16, key })?;
+    }
     topo.admission_check().map_err(Refusal::Admission)?;
     Ok(Admitted { first_row, rows: added, filled, first_filled: topo.fill_slot(fills_before).unwrap_or(first_row) })
 }

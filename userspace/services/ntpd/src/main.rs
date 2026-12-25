@@ -111,13 +111,13 @@ fn receive(sock: sys::HandleWord, servers: &mut Servers) {
     for _ in 0..BURST {
         let mut from = SockAddr::v4([0; 4], 0);
         let Ok(n @ 1..) = sys::net::recv_from(sock, &mut buf, Some(&mut from)) else { return };
-        let (wall_ns, mono_ns) = (wall(), sys::vdso_now_ns());
+        let mono_ns = sys::vdso_now_ns();
         let ip = [from.addr[0], from.addr[1], from.addr[2], from.addr[3]];
         let port = u16::from_be_bytes(from.port);
         if from.family != azos_abi::net::FAMILY_V4 {
             continue;
         }
-        match servers.hear(ip, port, &buf[..(n as usize).min(REPLY_MAX)], wall_ns, mono_ns) {
+        match servers.hear(ip, port, &buf[..(n as usize).min(REPLY_MAX)], mono_ns) {
             Heard::Measured { id, offset_ns, delay_ns } => say(format_args!("[ntpd] server {:?}: offset {} ns, delay {} ns", servers.addr(id as usize), offset_ns, delay_ns)),
             Heard::Dropped(id) => say(format_args!("[ntpd] server {:?} refuses us (DENY or RSTR): not asked again", servers.addr(id as usize))),
             Heard::Slowed(id) => say(format_args!("[ntpd] server {:?} asks for a slower poll", servers.addr(id as usize))),

@@ -3,7 +3,7 @@ name = "azos_usb_fuzz"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "cargo-fuzz (libFuzzer) target for the USB descriptor parsers (crates/drivers/usb/src/usbcore/desc.rs). Its own workspace; run with tools/gate/fuzz.sh."
+description = "cargo-fuzz (libFuzzer) targets for the parsers of what a USB device sends: descriptors, class data (network, storage, a ring-3 driver's window) and HID reports. Its own workspace; run with tools/gate/fuzz.sh."
 
 [package.metadata]
 cargo-fuzz = true
@@ -12,10 +12,25 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 # The real azos_usb, through the host-test crate's `fuzz_entry`.
 azos_usb_tests = { path = "../../host/usb-tests" }
+azos_usb_hid_tests = { path = "../../host/usb-hid-tests" }
 
 [[bin]]
 name = "usb_desc"
 path = "fuzz_targets/usb_desc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "usb_class"
+path = "fuzz_targets/usb_class.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hid_report"
+path = "fuzz_targets/hid_report.rs"
 test = false
 doc = false
 bench = false

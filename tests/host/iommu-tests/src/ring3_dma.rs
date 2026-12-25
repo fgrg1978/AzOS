@@ -304,12 +304,16 @@ fn the_table_keeps_one_binding_per_object_and_its_owner() {
     let ta = t.take(a.group, a.dev, a.obj).expect("the owner's take");
     assert_eq!(ta.binding, a);
     t.finish(ta, false);
+    assert_eq!(t.begin_exit(b.owner), Some(b.dev));
+    assert_eq!(t.begin_exit(b.owner), None, "all its bindings of the device leave together");
     let mut drained = 0;
-    while let Some(tb) = t.take_owned(b.owner) {
+    while let Some(tb) = t.take_exiting(b.owner, b.dev) {
+        assert_eq!(t.can_insert(30, b.dev, 0x130), Err(BindError::Busy), "a map between the stop and the last end");
         t.finish(tb, false);
         drained += 1;
     }
     assert_eq!(drained, 2);
+    assert_eq!(t.can_insert(30, b.dev, 0x130), Ok(()));
     assert_eq!(t.len(), 5, "the others' bindings stay");
 }
 
@@ -347,6 +351,11 @@ fn ring_3_gets_its_own_live_domain_again_and_another_only_empty() {
     assert!(!reuse_for_ring3(false, true, true), "one that does not translate");
 }
 
+fn take_exit(t: &mut Table<8>, owner: u32) -> Option<bind::Taken> {
+    let dev = t.begin_exit(owner)?;
+    t.take_exiting(owner, dev)
+}
+
 /// Even a full table must park a failed end and block rebinding, limiting crashes to one retained object. Quota spans threads.
 /// **Canaries.** Drop the `Parked` test in `Table::can_insert`, or
 /// `park-drop-canary` (the end frees the record): the restarted driver binds again.
@@ -355,17 +364,17 @@ fn a_parked_device_takes_no_new_binding_and_a_process_has_a_share() {
     let mut t: Table<8> = Table::new();
     let a = object(0x8070_0000);
     t.insert(a).unwrap();
-    let ending = t.take_owned(a.owner).unwrap();
+    let ending = take_exit(&mut t, a.owner).unwrap();
     // Others fill the table while the end runs outside its lock.
     for g in 0..7u32 {
         t.insert(Binding { owner: 100 + g, group: 100 + g, dev: 50 + g, obj: 0x400 + g, ..a }).unwrap();
     }
     t.finish(ending, true);
-    assert!(t.take_owned(a.owner).is_none(), "a parked binding ends for nobody");
+    assert!(take_exit(&mut t, a.owner).is_none(), "a parked binding ends for nobody");
     let mut t2: Table<8> = Table::new();
     let restarted = Binding { owner: 8, group: 8, obj: 0x200, ..a };
     t2.insert(a).unwrap();
-    let e = t2.take_owned(a.owner).unwrap();
+    let e = take_exit(&mut t2, a.owner).unwrap();
     t2.finish(e, true);
     assert_eq!(t2.insert(restarted), Err(BindError::Parked), "the device of a parked binding took a new one");
     assert_eq!(t.can_insert(8, a.dev, 0x201), Err(BindError::Parked), "the park was lost when the table filled");
@@ -378,4 +387,25 @@ fn a_parked_device_takes_no_new_binding_and_a_process_has_a_share() {
         Err(BindError::Quota),
         "a third thread of the process past its share"
     );
+}
+
+/// Canary `kept-any-function`: a function nobody drives goes on mastering the bus because the firmware names memory for it.
+#[test]
+fn only_displays_go_on() {
+    let on = [0x03_0000, 0x03_8000].map(azos_iommu::is_display);
+    let off = [0x02_0000, 0x0C_0330, 0x04_0300, 0, 0x103_0000].map(azos_iommu::is_display);
+    assert_eq!((on, off), ([true; 2], [false; 5]));
+}
+
+/// Canary `kept-function-cut`: the firmware's screen, confined to its own memory, loses the bus and goes dark. A driver ends that.
+#[test]
+fn firmware_function_left_running() {
+    use azos_iommu::{AttachLog, Attached};
+    let mut log = AttachLog::<2>::new();
+    log.note(0x10, Attached::Kept);
+    log.note(0x18, Attached::Translate);
+    assert!(log.confines(0x10), "it reaches the firmware's memory only");
+    assert_eq!([0x10, 0x18, 0x20].map(|r| log.left_running(r)), [true, false, false]);
+    log.note(0x10, Attached::Translate);
+    assert!(log.confines(0x10) && !log.left_running(0x10));
 }

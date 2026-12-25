@@ -24,7 +24,7 @@ const NOT_YET: i64 = i64::MIN;
 const SERVED_EP: &[u8] = b"kcall.buzzer";
 const GUARD_EP: &[u8] = b"kcall.guard";
 
-fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
+pub(super) fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
     let regs = azos_sched::UserRegs::default();
     azos_syscall::syscall_dispatch_out(num, a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, &regs, out)
 }

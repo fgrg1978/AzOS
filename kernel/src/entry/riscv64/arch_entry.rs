@@ -96,8 +96,13 @@ impl ArchEntry for Entry {
         if canary!("rv-last-hart-lacks-ext") && cpu != crate::boot::BOOT_CPU && cpu + 1 == azos_percpu::nr_cpu_ids() {
             have &= have.wrapping_sub(1);
         }
-        // The vector save area is sized from the boot hart's `vlenb`.
-        (azos_arch::fp::vlen_commitment() as u64, have)
+        // The vector save area is sized from the boot hart's `vlenb`. A hart whose vector unit must stay off has none to offer.
+        let vector = azos_arch::cpu::errata::vector_allowed(crate::boot_hooks::this_core());
+        (if vector { azos_arch::fp::vlen_commitment() as u64 } else { 0 }, have)
+    }
+
+    fn open_defects(&self) -> (u64, bool) {
+        (azos_arch_api::vuln::open_mask([("ghostwrite", azos_arch::cpu::errata::ghostwrite(crate::boot_hooks::this_core()))]), false)
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {
@@ -131,6 +136,10 @@ impl ArchEntry for Entry {
         azos_irq::user_irq::hart_ready(cpu as u32);
         azos_arch::pmu::start_this_cpu();
         azos_arch::ext::senvcfg::init_this_hart();
+        crate::boot_hooks::misaligned_hart_init(cpu);
+        if !azos_arch::mmu::svadu_hart_init(azos_arch::firmware::ask_pte_ad_update) {
+            azos_records::kwarn!("[MM] WARNING: cpu {} refused the hardware A/D update: every CPU uses the software one", cpu);
+        }
     }
 
     #[inline(always)]
@@ -144,9 +153,9 @@ impl ArchEntry for Entry {
 
     #[inline(always)]
     fn vdso_counter_scale(&self) -> Option<(u64, u64, u64)> {
-        // `rdtime` already counts at `TIMER_FREQ`; `None` where it traps.
+        // `None` where `rdtime` traps.
         let native = !cfg!(feature = "vdso-force-syscall") && azos_arch::cpu::time_readable();
-        native.then_some((0, 0, azos_abi::time::COUNTER_MULT_ONE))
+        native.then_some((0, 0, azos_arch::timer::counter_to_ticks_mult()))
     }
 
     fn vdso_clock(&self) -> Option<(u64, u64)> {

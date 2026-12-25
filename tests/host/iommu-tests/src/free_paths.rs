@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-const FREES: [&str; 3] = ["free_page(", "free_run(", ".free("];
+const FREES: [&str; 4] = ["free_page(", "free_run(", ".free(", "PageSource::free("];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -50,6 +50,12 @@ fn bodies(src: &str) -> Vec<(String, &str)> {
     out
 }
 
+/// Of a function that unmaps and frees: does it leave the domain unsettled?
+fn unsettled(body: &str) -> Option<bool> {
+    let both = body.contains(".unmap(") && FREES.iter().any(|p| body.contains(p));
+    both.then(|| !body.contains("settle("))
+}
+
 /// Functions under `crates/` and `kernel/` of files that use azos_dma, that unmap and free without settling.
 fn unsettled_frees() -> (Vec<String>, usize) {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -64,9 +70,9 @@ fn unsettled_frees() -> (Vec<String>, usize) {
         }
         let src = without_comments(&src);
         for (name, body) in bodies(&src) {
-            if body.contains(".unmap(") && FREES.iter().any(|p| body.contains(p)) {
+            if let Some(owed) = unsettled(body) {
                 seen += 1;
-                if !body.contains("settle(") {
+                if owed {
                     bad.push(format!("{}: fn {name}", f.strip_prefix(&repo).unwrap_or(&f).display()));
                 }
             }
@@ -85,7 +91,8 @@ fn every_free_after_unmap_settles() {
 
 #[test]
 fn scan_sees_an_unsettled_free() {
-    let src = "fn bad(d: &Dma) { d.unmap(b, 4096); free_page(pa); }\nfn good(d: &Dma) { d.unmap(b, 1); d.settle(); x.free(pa, 1); }";
-    let hits: Vec<_> = bodies(src).into_iter().filter(|(_, b)| !b.contains("settle(")).map(|(n, _)| n).collect();
-    assert_eq!(hits, ["bad"]);
+    let src = "fn bad(d: &Dma) { d.unmap(b, 4096); free_page(pa); }\nfn good(d: &Dma) { d.unmap(b, 1); d.settle(); x.free(pa, 1); }\n\
+               fn by_source(d: &Dma) { d.unmap(b, 1); azos_dma::PageSource::free(&P, pa, 1); }";
+    let hits: Vec<_> = bodies(src).into_iter().filter(|(_, b)| unsettled(b) == Some(true)).map(|(n, _)| n).collect();
+    assert_eq!(hits, ["bad", "by_source"]);
 }

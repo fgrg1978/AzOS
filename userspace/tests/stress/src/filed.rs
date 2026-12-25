@@ -55,7 +55,8 @@ fn map_page(file: usize, p: u64) -> Option<usize> {
 
 fn unmap(at: usize, bytes: usize) {
     let Some(p) = NonNull::new(at as *mut u8) else { return };
-    if let Err(e) = sys::mem::unmap_anon(p, bytes) {
+    // SAFETY: the worker returns its own unused buffer.
+    if let Err(e) = unsafe { sys::mem::unmap_anon(p, bytes) } {
         bad(b"FAIL file: unmap", &[(b"rc", e.code() as u64), (b"at", at as u64)]);
     }
 }

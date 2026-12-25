@@ -26,6 +26,29 @@ pub(crate) fn irq_stacks_arm() {
     crate::boot::arm_irq_stack(ARCH.percpu_base(), crate::boot::boot_irq_stack_base());
 }
 
+/// The IMSIC's IPI identity (Kconfig `RV_IPI_IMSIC`): answer a remote fence, and take a wake if there is one. False for any
+/// other identity.
+#[inline(always)]
+fn ipi_claimed(id: u32, hart: usize) -> bool {
+    if !azos_arch::ipi::is_ipi(id) {
+        return false;
+    }
+    if azos_arch::ipi::handle(hart) {
+        woken(hart);
+    }
+    true
+}
+
+/// A wake rang: without the reschedule the hart leaves `wfi`, finds nothing asked of it and sleeps again with a runnable
+/// task in its queue. The panic handler's stop is this same doorbell.
+#[inline(always)]
+fn woken(hart: usize) {
+    #[cfg(feature = "ipc-census")]
+    azos_sched::wakelat_ipi_recv();
+    Kernel::ipi_work();
+    crate::trap::RESCHED.request(hart);
+}
+
 /// Print, once per boot, whether an interrupt really is being handled on the
 /// hart's own interrupt stack.
 ///
@@ -48,13 +71,6 @@ pub(crate) fn irq_stack_probe(hart: usize) {
         azos_records::kerr!("[IRQSTACK] FAILED: hart {} handled an interrupt at sp {:#x}, \
                    outside its stack {:#x}..{:#x}", hart, sp, base, base + IRQ_STACK_SIZE);
     }
-}
-
-/// True while this hart's interrupt stack still carries its magic word.
-#[cfg(target_arch = "riscv64")]
-#[inline]
-pub(crate) fn irq_stack_intact(hart: usize) -> bool {
-    crate::boot::irq_stack_magic_intact(hart)
 }
 
 /// Initialize trap handling: set stvec, sscratch, scounteren (the clock only).
@@ -322,7 +338,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             {
                 use azos_irq::{IrqChip, CHIP};
                 let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
-                if let Some(irq) = CHIP.claim(hart as u32) {
+                if let Some(irq) = CHIP.claim(hart as u32).filter(|&irq| !ipi_claimed(irq, hart as usize)) {
                     // A line a ring-3 driver bound is delivered
                     // mask-until-ACK (`IrqChip`'s contract): masked BEFORE
                     // the completion below, so a level device the driver has
@@ -391,43 +407,14 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             crate::entry::riscv64::ext::hv::guest_external(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as usize);
         }
         INT_SOFTWARE_S => {
-            // IPI received. Today the only sender is
-            // `cpu_enqueue_locked`, ringing a hart that has just been given a
-            // ready task.
-            //
-            // **The TLB shootdown does not arrive here.** It exists
-            // (`arch/riscv/src/tlb.rs`) and its remote half is SBI
-            // `remote_sfence_vma`: OpenSBI runs the `sfence.vma` on the target
-            // hart in M-mode and waits for it, so this S-mode arm never sees a
-            // shootdown. This arm used to run `cpu::sfence_vma()`
-            // unconditionally, for a shootdown IPI that nothing ever sent —
-            // `send_ipi` had zero callers anywhere until K-C15 added the wake
-            // doorbell below, so the flush was dead code guarding a message
-            // that never arrived.
-            //
-            // Leaving it in place once the doorbell exists is not conservative,
-            // it is expensive: it puts a full `sfence.vma zero, zero` on the
-            // path of *every* cross-CPU wake. Measured under QEMU TCG — where a
-            // global flush discards the whole softMMU TLB — it dominated the
-            // very latency the doorbell was added to remove.
-            //
-            // Do NOT restore the flush here. A future S-mode shootdown IPI
-            // (instead of SBI) would need a per-hart reason flag and a flush
-            // only when that bit is set; otherwise every wake pays for it.
+            // The firmware's IPI: a wake. A remote fence is not one: the firmware
+            // runs it in M-mode, or it comes with the IMSIC's IPI (`ipi_claimed`).
             // Clear S-mode software interrupt pending (SIP.SSIP = bit 1)
             // BEFORE rescheduling: schedule() may context-switch away and not
             // return here for a long time, and leaving SSIP set would re-enter
             // this arm immediately on the way out.
             cpu::clear_sip_ssip();
-            #[cfg(feature = "ipc-census")]
-            azos_sched::wakelat_ipi_recv();
-            // the whole point of the doorbell. Without this the hart
-            // wakes from `wfi()`, finds nothing has asked it to do anything,
-            // and goes straight back to sleep with a runnable task sitting in
-            // its own queue. (The panic handler's stop IPI is this same
-            // doorbell.)
-            Kernel::ipi_work();
-            crate::trap::RESCHED.request(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as usize);
+            woken(azos_arch::Cpu::hart_id(&azos_arch::ARCH) as usize);
         }
         _ => {
             // No kprintln here: it takes the console lock, which a task may

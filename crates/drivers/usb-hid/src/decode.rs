@@ -216,6 +216,11 @@ impl Repeat {
         }
     }
 
+    /// A key is down that repeats.
+    pub fn holds(&self) -> bool {
+        self.code != 0
+    }
+
     /// The next repeat is `period_ms` from now, so a late poll fires once.
     pub fn due(&mut self, now_ms: u64, period_ms: u64) -> Option<u16> {
         if self.code != 0 && now_ms >= self.next_ms {

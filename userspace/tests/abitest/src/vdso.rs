@@ -98,8 +98,9 @@ pub(crate) fn check_hwcap() {
     expect_true(b"vdso layout version is 1.4", sys::vdso_layout_version() == 0x0004_0001);
     check_cpu_words();
     check_domain_label();
+    check_va_top();
     expect_true(b"vdso publishes the ABI version this program was built against", sys::abi_matches());
-    expect_true(b"vdso page word is a page this build runs on", sys::page_size() >= sys::PAGE_SIZE && sys::page_size().is_power_of_two());
+    expect_true(b"vdso page word is the page the kernel maps by", page_is_the_kernels());
     expect_true(b"vdso hwcap2 (reserved) reads 0", sys::vdso_hwcap2() == 0);
     // arch-only: x86_64 cross-checks hwcap against CPUID (legal in ring 3); aarch64's ID registers and riscv64's ISA string are not readable from ring 3.
     #[cfg(target_arch = "x86_64")]
@@ -132,6 +133,22 @@ fn check_domain_label() {
     let (wait, _) = sys::invoke(label as azos_abi::cap::HandleWord, sys::invoke_abi::DOMAIN_WAIT, [0; 4]);
     let (info, _) = sys::invoke(label as azos_abi::cap::HandleWord, sys::invoke_abi::DOMAIN_INFO, [0; 4]);
     expect_true(b"vdso: no op takes the label for a Domain", wait < 0 && info < 0);
+}
+
+/// The published ceiling holds for the stack and a fresh map, and an image with no wide-address note is under 2^47.
+fn check_va_top() {
+    let top = sys::vdso_task_map().ok().and_then(|p| p.user_va_top()).unwrap_or(0);
+    let on_stack = 0u8;
+    let map = sys::mem::map_anon(1, sys::Prot::READ_WRITE).map_or(u64::MAX, |p| p.as_ptr() as usize as u64);
+    expect_true(b"vdso: every address is below the published ceiling", (&raw const on_stack as u64) < top && map < top);
+    expect_true(b"vdso: the ceiling keeps to 47 bits", top <= 1 << azos_abi::USER_VA_BITS);
+}
+
+/// Anonymous maps are placed next to each other, so two of one byte lie one kernel page apart.
+fn page_is_the_kernels() -> bool {
+    let map = || sys::mem::map_anon(1, sys::Prot::READ_WRITE).map_or(0, |p| p.as_ptr() as usize);
+    let (a, b) = (map(), map());
+    a != 0 && b != 0 && a.abs_diff(b) == sys::page_size()
 }
 
 /// The counters the hwcap PMU bits publish are readable from ring 3: a read
@@ -414,6 +431,7 @@ fn sleep_rc(r: Result<sys::time::Sleep, sys::call_error::SleepError>) -> isize {
 /// check above it; requiring a switch of the LAST one alone would fail when
 /// its deadline passes between the entry check and the block. Wake latency is measured where it can be — under `-icount`, in the
 /// `lat:` rows (bound 100 us) and vsbench's `timer-periodic` lane.
+// covers: SYS_SLEEP_UNTIL good
 pub(crate) fn check_sleep_blocks() {
     let hz = sys::vdso_timebase_hz();
     expect_true(b"vdso publishes the timebase (the sleep checks read the clock)", hz != 0);

@@ -40,13 +40,30 @@ fn wrong_digest_filler_is_refused() {
 }
 
 /// A deferred row that says what the package's row says, `grant` aside.
-fn slot_device(filler: &str, grant: &str) -> Device0 {
+pub(crate) fn slot_device(filler: &str, grant: &str) -> Device0 {
     let signers = signer_text("acme", &author(), CEILING) + &signer_text("vendor", &stranger(), CEILING);
     let slot = row("ACME.ELF", "best_effort", 20, grant).replace("caps = [", &format!("{}caps = [", deferred(filler)));
     Device0::with_signers(&format!("{signers}{slot}"))
 }
 
-const GRANT: &str = "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }";
+pub(crate) const GRANT: &str = "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }";
+
+/// The class of a filled row is under the signer's ceiling too; its principal is the word of the topology that declared the row.
+#[test]
+fn filled_row_keeps_the_slots_principal() {
+    let mut s = Spec::acme();
+    let keys = |class: &str| row("ACME.ELF", class, 24, GRANT).replace("caps = [", "principal = \"service\"\ncaps = [");
+    let slot = |class: &str, ceiling: &str| {
+        let row = keys(class).replace("caps = [", &format!("{}caps = [", deferred("signer = \"acme\"")));
+        Device0::with_signers(&format!("{}{row}", signer_text("acme", &author(), ceiling)))
+    };
+    s.rows = keys("best_effort");
+    assert_eq!(install(&build(&s, &author()), &slot("best_effort", CEILING)).map(|a| a.filled), Ok(1));
+    s.rows = keys("session");
+    assert_eq!(install(&build(&s, &author()), &slot("session", CEILING)), Err(Refusal::OutsideClass(0)));
+    let listed = format!("{CEILING}classes = [\"session\"]\n");
+    assert_eq!(install(&build(&s, &author()), &slot("session", &listed)).map(|a| a.filled), Ok(1));
+}
 
 /// **Canary** `pkg-filler-canary` also skips the check the topology repeats: only the parser's refusal stands.
 #[test]

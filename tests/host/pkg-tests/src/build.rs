@@ -16,6 +16,8 @@ pub struct Spec {
     pub hardware: Vec<&'static str>,
     pub api: Vec<(&'static str, u32)>,
     pub images: Vec<(String, Vec<u8>)>,
+    /// The lines of `[driver]`, and format 1.3 with it.
+    pub driver: Option<String>,
     pub rows: String,
 }
 
@@ -33,6 +35,7 @@ impl Spec {
             sec_epoch: 0,
             hardware: vec!["sbc", "desktop"],
             api: vec![("Names", 1)],
+            driver: None,
             images: vec![("ACME.ELF".into(), (0..300u32).map(|i| (i * 7) as u8).collect())],
             rows: row("ACME.ELF", "best_effort", 20, "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }"),
         }
@@ -40,7 +43,8 @@ impl Spec {
 
     pub fn meta(&self) -> String {
         let mut m = format!(
-            "format = 1\nname = \"{}\"\nversion = \"{}\"\nabi = {}\nsec_epoch = {}\nhardware = [{}]\nsbom_sha256 = \"{}\"\n",
+            "format = {}\nname = \"{}\"\nversion = \"{}\"\nabi = {}\nsec_epoch = {}\nhardware = [{}]\nsbom_sha256 = \"{}\"\n",
+            if self.driver.is_some() { "\"1.3\"" } else { "1" },
             self.name,
             self.version,
             self.abi,
@@ -56,6 +60,9 @@ impl Spec {
         }
         for (n, data) in &self.images {
             m.push_str(&format!("\n[image.{n}]\nsize = {}\nsha256 = \"{}\"\n", data.len(), hex(&sha256(data))));
+        }
+        if let Some(lines) = &self.driver {
+            m.push_str(&format!("\n[driver]\n{lines}\n"));
         }
         m
     }

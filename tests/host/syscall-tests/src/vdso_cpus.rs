@@ -60,14 +60,14 @@ fn cpus_follow_hotplug() {
 fn label_is_never_reused() {
     let _g = serial();
     let first = domain::create().unwrap();
-    let old = domain::label(first);
+    let old = domain::launch_id(first);
     assert_ne!(old, 0);
     assert!(domain::leave(first));
-    assert_eq!(domain::label(first), old, "it is still the ended Domain's");
-    assert_eq!(domain::label(domain::NONE), 0);
+    assert_eq!(domain::launch_id(first), old, "it is still the ended Domain's");
+    assert_eq!(domain::launch_id(domain::NONE), 0);
     let heir = domain::create().unwrap();
     assert_eq!(domain::index(heir), domain::index(first), "the slot is taken again");
-    let label = domain::label(heir);
+    let label = domain::launch_id(heir);
     assert!(label > old, "{label} after {old}");
     let on_page = |phys: usize| {
         // SAFETY: a page the slot's claim allocated; the offset is inside it.
@@ -78,9 +78,16 @@ fn label_is_never_reused() {
     azos_mm::vdso::task_page_set_label(1, TID, label);
     azos_mm::vdso::task_page_set_label(1, TID + 1, old);
     assert_eq!(on_page(c.phys), label, "only the owner's label");
+    let top_on = |phys: usize| {
+        // SAFETY: as `on_page`.
+        unsafe { core::ptr::read_volatile(page(phys, azos_abi::vdso::VTP_USER_VA_TOP) as *const u64) }
+    };
+    azos_mm::vdso::task_page_set_va_top(1, TID, 1 << 47);
+    azos_mm::vdso::task_page_set_va_top(1, TID + 1, 1 << 56);
+    assert_eq!(top_on(c.phys), 1 << 47, "only the owner's ceiling");
     let d = azos_mm::vdso::task_page_claim(1, TID + 2).unwrap();
     assert_eq!(on_page(d.phys), 0);
-    assert_eq!(domain::label(first), old, "and its heir's is another");
+    assert_eq!(domain::launch_id(first), old, "and its heir's is another");
     assert!(domain::leave(heir));
 }
 
@@ -95,7 +102,7 @@ fn calls_reach_the_task_page() {
     let publish = |tid: u32, syscalls: u64| {
         azos_mm::vdso::task_page_publish(
             &azos_mm::vdso::TaskFacts { idx: 2, tid, cpu_delta: 0, switches_voluntary: 0, switches_preempted: 0, syscalls, ready_site: 0, now: 1 },
-            &|_, _| None,
+            &|_, _, _| azos_mm::vdso::SlotUpdate::Unchanged,
         );
     };
     let word = || {

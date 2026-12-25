@@ -19,9 +19,7 @@ foreign_canary_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -29,8 +27,7 @@ foreign_canary_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -85,9 +82,7 @@ wait_handle_row() { # <label> <isa: rv|arm> <features> <ok|tid-canary|any-canary
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -95,8 +90,7 @@ wait_handle_row() { # <label> <isa: rv|arm> <features> <ok|tid-canary|any-canary
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -157,7 +151,7 @@ par "riscv64: reference auditor's files verified" audref_row riscv64 pass
 
 # gate-slot: riscv64_pkg_outdated_and_upgrade 10
 gate_rows_riscv64_pkg_outdated_and_upgrade() {
-    par "riscv64: pkg outdated and upgrade" pkgup_row riscv64 upgrade
+    par "riscv64: azpkg outdated and upgrade" pkgup_row riscv64 upgrade
 } # gate rows
 
 # gate-slot: riscv64_package_below_its_floor_refused 10
@@ -168,6 +162,12 @@ gate_rows_riscv64_package_below_its_floor_refused() {
 # gate-slot: riscv64_below_floor_control 10
 gate_rows_riscv64_below_floor_control() {
     par "riscv64: below-floor control" pkgup_row riscv64 control
+} # gate rows
+
+# gate-slot: riscv64_package_removed_from_the_shell 10
+gate_rows_riscv64_package_removed_from_the_shell() {
+    par "riscv64: package removed from the shell" pkgup_row riscv64 remove
+    par "riscv64: package removed from the shell, control" pkgup_row riscv64 keep
 } # gate rows
 
 # gate-slot: selftests_off_row 10
@@ -283,9 +283,10 @@ gate_rows_fleet_boot_scenario() {
         local log="$CI_LOG_DIR/fleet-boot.log" pid n=0 bad_re
         bad_re="\[PAGE FAULT\]|\[FATAL\]|panic|${QEMU_FAIL_RE}"
         rm -f "$log"
+        job_disk $AZOS_OUT/build/disk-fleet-gatekey.img
         par_ready   # $FLEET_KERNEL is built once, in [1/4], into its own target dir
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$FLEET_KERNEL" -smp 4 -m 1G \
-            -global virtio-mmio.force-legacy=false -drive file=$AZOS_OUT/build/disk-fleet-gatekey.img,if=none,format=raw,id=hd0 \
+            -global virtio-mmio.force-legacy=false -drive file="$JDISK",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
         pid=$!
         while [ "$n" -lt 240 ]; do
@@ -344,9 +345,7 @@ gate_rows_riscv64_sdktest_row() {
         rm -f "$log"
         kbuild "$feats" || return
         ci_kernel_check || return
-        rm -f $AZOS_OUT/build/disk-sdktest.img
-        make_disk $AZOS_OUT/build/disk-sdktest.img
-        cp "$KERNEL" "$kimg"; cp $AZOS_OUT/build/disk-sdktest.img "$dimg"
+        cp "$KERNEL" "$kimg"; row_disk $AZOS_OUT/build/disk-sdktest.img "$dimg"
         par_ready
         while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
         # A std program draws on the pool (`HashMap`'s keys); virtio-rng is a source besides the
@@ -392,6 +391,124 @@ gate_rows_riscv64_dtb_above_ram_ceiling() {
 ^\[MM\] DTB relocated into managed RAM"
     }
     par "riscv64: DTB above RAM ceiling" rv_dtb_high_row "riscv64: DTB above RAM ceiling"
+} # gate rows
+
+# gate-slot: ktest_row 38
+gate_rows_riscv64_clock_unscaled_canary() {
+    # Every rv ktest row holds a timeout against the raw `time` CSR (clock_timeout_holds_against_counter). Here the
+    # clock's unit is twice QEMU's 10 MHz counter, so a kernel that takes the counter for the clock is half as fast as it says.
+    rv_clock_unscaled_row() {
+        mkdir -p "$CI_LOG_DIR"
+        local cfg; cfg="$(gate_config_plus rv clock-2x CONFIG_TIMER_FREQ=20000000)" \
+            || { printf "  %-26s" "${1}..."; bad; echo "      could not set TIMER_FREQ"; return; }
+        local -x KCONFIG_CONFIG="$cfg"
+        ktest_row "$1" rv "" "+clock_timeout_holds_against_counter" "canary=clock-scale-skip"
+    }
+    par "riscv64 clock: unscaled reads long" rv_clock_unscaled_row "riscv64 clock: unscaled reads long"
+} # gate rows
+
+# gate-slot: ktest_row 36
+gate_rows_riscv64_uefi_boot() {
+    # The qemu kernel as BOOTRISCV64.EFI (Kconfig RV_EFI_ENTRY, arch/uefi), from an ESP under edk2. `tree`: acpi=off,
+    # so the firmware publishes its device tree. `acpi`: ACPI tables only and the application makes the tree. Either way
+    # the kernel must reach the scheduler; from ACPI, with both harts, the PLIC and the host bridge the tree describes.
+    rv_efi_row() { # rv_efi_row <label> <tree|acpi>
+        local label="$1" mode="$2" mach="virt" smp=2 log pid i=0 code out
+        printf "  %-26s" "${label}..."
+        code="$(make -s print-RV_EFI_CODE)"
+        if [ ! -f "$code" ]; then skip_row; echo "skipped (no edk2-riscv-code.fd beside QEMU: set RV_EFI_CODE)"; return; fi
+        kbuild qemu || { bad; echo "      riscv64 --features qemu did not build"; return; }
+        log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; mkdir -p "$CI_LOG_DIR" "$ROW_DIR/esp/EFI/BOOT"; rm -f "$log"
+        if ! out="$(CARGO="$CARGO" bash "$REPO_ROOT/arch/uefi/boot/build_riscv64.sh" "$KERNEL" "${KCONFIG_CONFIG:-$PRIMARY_CONFIG}" \
+                "$ROW_DIR/target" "$ROW_DIR/esp/EFI/BOOT/BOOTRISCV64.EFI" 2>&1)"; then
+            bad; printf '%s\n' "$out" | tail -20 | sed 's/^/      /'; return
+        fi
+        cp "${code%-code.fd}-vars.fd" "$ROW_DIR/vars.fd" && chmod u+w "$ROW_DIR/vars.fd" || { bad; echo "      no vars template beside $code"; return; }
+        [ "$mode" = tree ] && mach="$mach,acpi=off"
+        par_ready
+        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        "$QEMU" -M "$mach" -smp "$smp" -m 1G -nographic -net none \
+            -drive "if=pflash,unit=0,format=raw,readonly=on,file=$code" -drive "if=pflash,unit=1,format=raw,file=$ROW_DIR/vars.fd" \
+            -drive "if=none,id=esp,format=raw,file=fat:rw:$ROW_DIR/esp" -device virtio-blk-pci,drive=esp </dev/null >"$log" 2>&1 &
+        pid=$!
+        while [ "$i" -lt 240 ] && kill -0 "$pid" 2>/dev/null; do
+            grep -aqE 'Starting scheduler on boot CPU|\[EFI\] refusing to boot|KERNEL PANIC|\[FATAL\]' "$log" && break
+            i=$((i + 1)); sleep 0.5
+        done
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        if [ "$mode" = acpi ] && { ! grep -aqF '[EFI] no device tree: the kernel gets one made from the ACPI tables' "$log" \
+                || ! grep -aqE "\[DTB\] Parsed FDT.* $smp CPUs," "$log" || ! grep -aqE '\[DTB\] UART=0x[0-9a-f]+, PLIC=0x' "$log" \
+                || ! grep -aqE '\[PCI\] host bridge: ECAM 0x[0-9a-f]+ \(dtb\)' "$log"; }; then
+            bad; echo "      the tree made from ACPI lacks the harts, the PLIC or the host bridge; log kept: $log"
+        elif grep -aqF '[EFI] AzOS: leaving the firmware' "$log" && grep -aqF 'Starting scheduler on boot CPU' "$log" \
+                && ! grep -aqE 'FAILED:|KERNEL PANIC|\[FATAL\]|\[EFI\] refusing' "$log"; then
+            ok; rm -f "$log"
+        else bad; echo "      the kernel did not reach the scheduler from UEFI; log kept: $log"; fi
+    }
+    par "riscv64: UEFI boot" rv_efi_row "riscv64: UEFI boot" tree
+    par "riscv64: UEFI boot (ACPI)" rv_efi_row "riscv64: UEFI boot (ACPI)" acpi
+} # gate rows
+
+# gate-slot: ktest_row 37
+gate_rows_ktest_ram_above_user_half_rv() {
+    # The K1's layout (RAM at 0, mapped in the upper half: Kconfig RV_LINEAR_HIGH) on a machine whose RAM cannot start at 0.
+    rv_linear_high_row() {
+        mkdir -p "$CI_LOG_DIR"
+        local cfg; cfg="$(gate_config_plus rv linear-high CONFIG_RV_LINEAR_HIGH=y)" \
+            || { printf "  %-26s" "${1}..."; bad; echo "      could not set RV_LINEAR_HIGH"; return; }
+        local -x KCONFIG_CONFIG="$cfg"
+        local half; half="$(sed -n 's/^pub const UPPER_HALF: u64 = \(0x[0-9A-F_]*\);.*/\1/p' "$REPO_ROOT/arch/riscv/src/mmu/kaslr.rs" | tr -d _ | tr A-F a-f)"
+        ktest_row "$1" rv "" "" "" "^\[MM\] Kernel image mapped at .* RAM in the direct map at ${half:-unknown}\$"
+    }
+    par "ktest RAM above the user half (rv)" rv_linear_high_row "ktest RAM above the user half (rv)"
+    host_job mutant_row "riscv64: high RAM map canary" rv-linear-map-low
+} # gate rows
+
+# gate-slot: ktest_row 38
+gate_rows_ktest_imsic_two_groups_rv() {
+    # Two sockets: two IMSIC groups 16 MiB apart, the second socket's harts in the second.
+    rv_imsic_groups_row() { # <label> <expected not-ok> [canary] [ERE]
+        local harts=8 told="${4:-}"
+        local -x KTEST_SMP="$harts,sockets=2" KTEST_QEMU_EXTRA="-machine aia=aplic-imsic"
+        ktest_row "$1" rv "" "$2" "${3:+canary=$3}" "${told//HARTS/$harts}"
+    }
+    par "ktest IMSIC two groups (rv)" rv_imsic_groups_row "ktest IMSIC two groups (rv)" "" "" \
+        '^\[DTB\] IMSIC: HARTS of HARTS harts have a supervisor file$'
+    par "ktest IMSIC flat stride canary (rv)" rv_imsic_groups_row "ktest IMSIC flat stride canary (rv)" \
+        "imsic_file_of_every_online_cpu_is_in_the_dt_group" imsic-flat-stride
+} # gate rows
+
+# gate-slot: ktest_row 39
+gate_rows_ktest_imsic_ipi_rv() {
+    # Kconfig RV_IPI_IMSIC: every shootdown, code patch and wake of the ktests by IMSIC store, eight harts in two groups.
+    rv_imsic_ipi_row() { # <label> <expected not-ok> [canary] [ERE]
+        mkdir -p "$CI_LOG_DIR"
+        local cfg; cfg="$(gate_config_plus rv imsic-ipi CONFIG_RV_IPI_IMSIC_PROBE=y)" \
+            || { printf "  %-26s" "${1}..."; bad; echo "      could not set RV_IPI_IMSIC_PROBE"; return; }
+        local -x KCONFIG_CONFIG="$cfg" KTEST_SMP="8,sockets=2" KTEST_QEMU_EXTRA="-machine aia=aplic-imsic"
+        ktest_row "$1" rv "" "$2" "${3:+canary=$3}" "${4:-}"
+    }
+    par "ktest IPI by IMSIC (rv)" rv_imsic_ipi_row "ktest IPI by IMSIC (rv)" "" "" '^\[IRQ\] IPIs and remote fences: IMSIC$'
+    par "ktest IPI by firmware canary (rv)" rv_imsic_ipi_row "ktest IPI by firmware canary (rv)" \
+        "rv_ipis_leave_the_firmware" ipi-firmware-forced
+    host_job mutant_row "riscv64: IPI acked before fence canary" rv-ipi-ack-early
+    host_job mutant_row "riscv64: IPI of an empty mailbox canary" rv-ipi-forged-wakes
+    host_job mutant_row "riscv64: IPI identity shared canary" rv-ipi-identity-past-end
+} # gate rows
+
+# gate-slot: ktest_row 40
+gate_rows_ktest_suspend_registers_canary_rv() {
+    par "ktest suspend registers canary (rv)" ktest_row "ktest suspend registers canary (rv)" rv "" \
+        "rv_suspend_keeps_user_registers" "canary=suspend-fp-dropped"
+} # gate rows
+
+# gate-slot: ktest_row 41
+gate_rows_user_va_ceiling_canaries() {
+    host_job mutant_row "user ceiling: always 57 bits canary" va-ceiling-always-wide
+    host_job mutant_row "user ceiling: high range unbounded canary" va-high-area-unbounded
+    host_job mutant_row "user ceiling: high cursor kept canary" va-high-moves-low-cursor
+    host_job mutant_row "user ceiling: note unread canary" va-note-unread
+    host_job mutant_row "user ceiling: published to any owner canary" va-top-any-owner
 } # gate rows
 
 # gate-slot: ktest_cap_generation_canary_rv 30
@@ -445,6 +562,7 @@ gate_rows_ktest_row_hotplug() {
     par "ktest hotplug grace period canary (rv)" ktest_row_hotplug "ktest hotplug grace period canary (rv)" rv "" "hotplug_stop_ends_a_grace_period" "canary=rcu-stop-holds-gp"
     par "ktest hotplug coming back canary (rv)" ktest_row_hotplug "ktest hotplug coming back canary (rv)" rv "" "hotplug_cpu_coming_back_is_waited_for" "canary=rcu-back-unseen"
     par "ktest hotplug stop window wake canary (rv)" ktest_row_hotplug "ktest hotplug stop window wake canary (rv)" rv "" "hotplug_deferred_wake_in_the_stop_window_runs" "canary=hotplug-wake-list-skip"
+    par "ktest hotplug second stop watcher canary (rv)" ktest_row_hotplug "ktest hotplug second stop watcher canary (rv)" rv "" "hotplug_second_stop_watcher_comes_back" "canary=stop-peer-blind"
 } # gate rows
 
 # gate-slot: pi_heap_hold_row 20
@@ -519,12 +637,11 @@ gate_rows_core_fault_row() {
             if [ "$isa" = rv ]; then
                 KCONFIG_CONFIG="$cfg" kbuild "qemu,abichild-fat-row" || { bad; echo "      riscv64 kernel did not build"; return; }
                 cp "$KERNEL" "$kimg"
-                make_disk $AZOS_OUT/build/disk-abitest.img; cp $AZOS_OUT/build/disk-abitest.img "$disk"
+                row_disk $AZOS_OUT/build/disk-abitest.img "$disk"
             else
                 AARCH64_CONFIG="$cfg" a64_kbuild "qemu,abichild-fat-row" || { bad; echo "      aarch64 kernel did not build"; return; }
                 cp "$A64_IMG" "$kimg"
-                make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
-                cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
+                row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk" || { bad; return; }
             fi
             par_ready
             while [ $(qemu_count) -ge 4 ]; do sleep 2; done
@@ -546,8 +663,7 @@ gate_rows_core_fault_row() {
             X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-core.elf \
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-core-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-core-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-core.elf" \
                 x86_kbuild "abichild-fat-row" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
-            make_disk $AZOS_OUT/build/disk-x86_64-abitest.img || return
-            cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-x86_64-abitest.img "$disk" || { bad; return; }
             par_ready
             x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|KERNEL PANIC' -smp 2 \
                 -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
@@ -567,6 +683,10 @@ gate_rows_core_fault_row() {
             else why="$(python3 tools/gate/core_check.py "$isan" "$CI_LOG_DIR/$tag.d/ABICHILD.ELF" "$([ "$mode" = cut ] && echo cut || echo whole)" "$limit" "${cores[@]}" 2>&1)" \
                 && { f="$why"; why=""; } || true
             fi
+        fi
+        # The parent's side of the same fault: abitest reads the faulting address in the child's dump.
+        if [ -z "$why" ] && [ "$mode" != off ] && ! grep -aqF "[ABITEST]   ok   fault: the parent reads the address" "$log"; then
+            why="abitest did not read the faulting address in the dump of its child"
         fi
         rm -f "$disk"
         if [ "$mode" = off ]; then
@@ -596,7 +716,7 @@ gate_rows_nvme_canary_row() {
         local log="$CI_LOG_DIR/nvme-canary-$isa.log" disk="$CI_LOG_DIR/nvme-canary-$isa.img" dsrc kimg feats
         if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; feats=qemu,pci,nvme-prp-canary; else dsrc=$AZOS_OUT/build/disk-aarch64.img; feats=qemu,pci,nvme-prp-canary; fi
         kimg="$(nvme_boot_prepare "$isa" "$feats")" || return
-        cp "$dsrc" "$disk"
+        row_disk "$dsrc" "$disk"
         nvme_boot_boot "$isa" "$kimg" "$log" "$disk"
         if grep -aqE "NVME\] prp selftest FAIL" "$log" && ! grep -aqE "NVME\] prp selftest PASS" "$log"; then
             ok; rm -f "$log" "$disk"
@@ -669,7 +789,7 @@ gate_rows_stall_row() {
             x86) feats=""; ks="" ;;
         esac
         [ $? = 0 ] || { bad; echo "      the kernel did not build"; rm -f "$ks" "$ks.elf"; return; }
-        [ "$isa" = x86 ] || par_ready   # the x86 kernel is built by ushell_row, which releases the gate itself
+        # ushell_row takes the volume (and builds the x86 kernel), then releases the gate itself.
         out="$(STALL_WATCH='^no-such-console-line$' STALL_BREAK="$broken" USH_KERNEL="$ks" \
             ushell_row "$slug boot" "$isa" "$feats" FAIL "#wait no-such-console-line" 120 "no-such-console-line" 2>&1)"
         rm -f "$ks" "$ks.elf"
@@ -736,6 +856,105 @@ hv_guest_enter_rv() {
 par -h -s "hv: riscv64 guest enters (h=on)" hv_guest_enter_rv
 } # gate rows
 
+# gate-slot: rvv_vector_path_runs 30
+gate_rows_rv_profile_level() {
+    # RISCV64_LEVEL=RVA23S64: a hart below the profile is refused by name, and one that implements it boots.
+    local ext lv="qemu,CONFIG_RISCV64_LEVEL_RVA23S64=y"
+    for ext in ZBA ZBB ZBS ZICBOM ZICBOZ ZIHINTPAUSE SVPBMT SVINVAL ZAWRS SVNAPOT SSTC SSCOFPMF V; do
+        lv="$lv,CONFIG_RV_${ext}_REQUIRE=y"
+    done
+    par "isa: rva23 refuses rv64" kq "$lv" "isa: rva23 refuses rv64" \
+        "\[ISA\] FATAL: the baseline is rva23s64 but this CPU lacks zfhmin" 60 -smp 4 -cpu rv64,v=true
+    # The unchecked level boots past that point: no refusal line, so the pattern above is not met.
+    QEMU_FAIL_RE="$QEMU_FAIL_RE|ISA\] FATAL: the baseline is" \
+        par "isa: rva23 level canary" kq "$lv" "isa: rva23 level canary" "\[ISA\] baseline=rva23s64|\[ISA\] FATAL: .* is .require" 60 \
+            -smp 4 -cpu rv64,v=true -append "canary=rv-level-ignore"
+    if "$QEMU" -cpu help 2>/dev/null | grep -q rva23s64; then
+        QEMU_FAIL_RE="$QEMU_FAIL_RE|ISA\] FATAL" \
+            par "isa: rva23 boots on rva23s64" kq "$lv" "isa: rva23 boots on rva23s64" "\[ISA\] baseline=rva23s64" 120 -smp 4 -cpu rva23s64
+    else
+        skip_row "isa: rva23 boots on rva23s64"
+        printf "  %-26s%s\n" "isa: rva23 boots on rva23s64..." "SKIP (this QEMU has no rva23s64 CPU model)"
+    fi
+} # gate rows
+
+# gate-slot: rvv_vector_path_runs 32
+gate_rows_rv_satp_mode() {
+    # Every hart writes satp from RV_SATP_MAX down and keeps the first mode that reads back; the boot reports the deepest.
+    par "satp: probe finds sv57 (rv)" kq "qemu" "satp: probe finds sv57 (rv)" \
+        "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv57, cap Sv57" 60 -smp 4 -cpu rv64,sv57=on
+    par "satp: probe finds sv48 (rv)" kq "qemu" "satp: probe finds sv48 (rv)" \
+        "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv48, cap Sv57" 60 -smp 4 -cpu rv64,sv48=on,sv57=off
+    par "satp: cap sv39 writes no deeper mode (rv)" kq "qemu,CONFIG_RV_SATP_MAX_SV39=y" "satp: cap sv39 writes no deeper mode (rv)" \
+        "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv39, cap Sv39" 60 -smp 4 -cpu rv64,sv57=on
+    # The probe skipped: the Sv57 machine reports Sv39, so the first row's pattern is not met.
+    par "satp: mode probe canary (rv)" kq "qemu" "satp: mode probe canary (rv)" \
+        "\[MM\] Sv39 paging ENABLED .deepest satp mode Sv39, cap Sv57" 60 -smp 4 -cpu rv64,sv57=on -append "canary=satp-mode-fixed"
+} # gate rows
+
+# gate-slot: rvv_vector_path_runs 34
+gate_rows_rv_vector_areas() {
+    # Per-task vector areas sized by vlenb: the isolation probe at a width the old fixed table refused, and with the
+    # switch's zeroing compiled out, where the second task reads the first one's pattern.
+    QEMU_FAIL_RE="$QEMU_FAIL_RE|RVV\] ISOLATION FAILED" \
+        par "rvv: vector state isolated vlen=512" kq "qemu,CONFIG_RV_V_PROBE=y,rvv-isolation-probe" "rvv: vector state isolated vlen=512" \
+            "RVV] ISOLATION OK" 60 -smp 4 -cpu rv64,v=true,vlen=512,elen=64
+    par "rvv: scrub canary" kq "qemu,CONFIG_RV_V_PROBE=y,rvv-isolation-probe,rvv-scrub-canary" "rvv: scrub canary" \
+        "RVV\] ISOLATION FAILED task=1 found registers it never wrote" 60 -smp 4 -cpu rv64,v=true,vlen=256,elen=64
+} # gate rows
+
+# gate-slot: rvv_vector_path_runs 36
+gate_rows_rv_vector_abitest() {
+    # Ring 3's vector file (abitest vector.rs): four tasks keep v0-v31/vl/vtype across 300 yields each, and a new
+    # process reads every register and CSR zero. One hart, so the child runs where the parent left dirty registers.
+    # rvv-scrub-canary leaves the hart's registers at a switch and at the first-use trap: the child check must FAIL.
+    rv_vector_abitest_row() { # <label> <features> <ok|canary>
+        local label="$1" feats="$2" want="$3"
+        printf "  %-26s" "${label}..."
+        mkdir -p "$CI_LOG_DIR"
+        local slug log kcopy dcopy
+        slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+        log="$CI_LOG_DIR/${slug}.log"; kcopy="$CI_LOG_DIR/${slug}-kernel"; dcopy="$CI_LOG_DIR/${slug}-disk.img"
+        rm -f "$log" "$kcopy" "$dcopy"
+        if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
+        cp "$KERNEL" "$kcopy"
+        row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy" || { bad; echo "      the volume did not build"; return; }
+        par_ready
+        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 1 \
+            -cpu rv64,v=true,vlen=256,elen=64 -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+        local pid=$! i=0 fault='panic|\[FATAL\]' last="a new process starts with zero vector registers"
+        while [ "$i" -lt 300 ]; do
+            grep -aqF "$last" "$log" 2>/dev/null && break
+            grep -aqF "vector checks not run" "$log" 2>/dev/null && break
+            grep -aqiE "$fault" "$log" 2>/dev/null && break
+            kill -0 "$pid" 2>/dev/null || break
+            i=$((i + 1)); sleep 1
+        done
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        rm -f "$kcopy" "$dcopy"
+        if grep -aqiE "$fault" "$log" 2>/dev/null; then
+            bad; echo "      the kernel faulted:"; grep -aiE -m3 "$fault" "$log" | tr -d '\r' | sed 's|^|        |'
+            echo "      log kept: $log"; return
+        fi
+        local oks fails
+        oks="$(grep -aE "\[ABITEST\]   ok   rvv: " "$log" | wc -l | tr -d ' ')"
+        fails="$(grep -aE "\[ABITEST\]  FAIL  rvv: " "$log" | tr -d '\r')"
+        case "$want" in
+            ok) if [ "$oks" = 5 ] && [ -z "$fails" ]; then ok; rm -f "$log"; return; fi
+                bad; echo "      want 5 ok and no FAIL rvv lines; read ($oks ok):" ;;
+            canary) if [ "$(printf '%s\n' "$fails" | grep -c .)" = 1 ] && printf '%s\n' "$fails" | qgrep -qF "$last"; then
+                    ok; rm -f "$log"; return; fi
+                bad; echo "      want exactly the zero-file check to FAIL; read ($oks ok):" ;;
+        esac
+        printf '%s\n' "$fails" | sed 's|^|        |'
+        echo "      log kept: $log"
+    }
+    par_row rv_vector_abitest_row "rvv: ring-3 vector file (abitest)" "qemu,CONFIG_RV_V_PROBE=y" ok
+    par_row rv_vector_abitest_row "rvv: ring-3 scrub canary (abitest)" "qemu,CONFIG_RV_V_PROBE=y,rvv-scrub-canary" canary
+} # gate rows
+
 # gate-slot: sbom_row 10
 gate_rows_sbom_row() {
 # Supply chain (Documentation/design/supply-chain-tools.md), full gate only.
@@ -797,10 +1016,11 @@ gate_rows_nvme_iommu2_row() {
         local log="$CI_LOG_DIR/nvme-iommu2-$expect-$isa.log" disk="$CI_LOG_DIR/nvme-iommu2-$expect-$isa.img"
         local disk2="$CI_LOG_DIR/nvme-iommu2-$expect-$isa-2.img" kcopy="$CI_LOG_DIR/kernel-nvme-iommu2-$expect-$isa"
         if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img flavour=riscv-iommu; else dsrc=$AZOS_OUT/build/disk-aarch64.img; fi
-        kimg="$(nvme_boot_prepare "$isa" qemu,pci,nvme)" || { bad; echo "      $isa qemu,pci,nvme kernel did NOT build (row not run)"; return; }
+        # One place for a controller: the second is left alone, not brought up as a data disk.
+        kimg="$(nvme_boot_prepare "$isa" qemu,pci,nvme,CONFIG_NVME_CONTROLLERS=1)" || { bad; echo "      $isa qemu,pci,nvme kernel did NOT build (row not run)"; return; }
         cp "$kimg" "$kcopy"
         fresh_disk "$dsrc" || return
-        cp "$dsrc.pristine" "$disk"; dd if=/dev/zero of="$disk2" bs=1M count=8 2>/dev/null
+        row_disk "$dsrc" "$disk"; dd if=/dev/zero of="$disk2" bs=1M count=8 2>/dev/null
         rm -f "$log"
         par_ready
         nvme_qemu "$isa" "$kcopy" "$log" "$disk" "$armed" /dev/null "$disk2"
@@ -847,4 +1067,57 @@ gate_rows_ram_sweep_riscv64() {
     for ram_mib in min 128 512 1024 3072 4096 6144 16384 below-min; do
         par -s "ram sweep: riscv64 $ram_mib" preset_boot_row generic riscv64 tcg "" "$ram_mib"
     done
+} # gate rows
+
+# gate-slot: ktest_row 46
+gate_rows_riscv64_user_isa() {
+    # An image compiled for registers the harts lack must be refused at load, and both user targets keep one layout.
+    host_job mutant_row "exec: isa flags ignored canary" elf-isa-flags-ignored
+    host_job tools_test_row "riscv64: user targets, lp64 and lp64d" test_rv_user_abi.py
+} # gate rows
+
+# gate-slot: rvv_vector_path_runs 32
+gate_rows_rv_firmware_console() {
+    # The kernel's lines through SBI DBCN, with the UART out of its hands: a byte that does not reach the firmware reaches nothing.
+    par "boot: firmware console (rv)" kq "qemu,CONFIG_RV_DBCN_ALWAYS=y" "boot: firmware console (rv)" \
+        "Console:  the firmware's \(SBI DBCN\), output only" 60 -smp 2
+} # gate rows
+
+# gate-slot: ktest_row 47
+gate_rows_ktest_misaligned_kill_rv() {
+    # Every hart takes ring 3's misaligned accesses from the firmware; the canary leaves the secondaries out.
+    ktest_misaligned_row() { KCFG_TAG=misaligned KCFG_LINE="CONFIG_RV_MISALIGNED_KILL=y" KCFG_GREP="CONFIG_RV_MISALIGNED_KILL=y" ktest_row_cfgline "$@"; }
+    par "ktest misaligned kill (rv)" ktest_misaligned_row "ktest misaligned kill (rv)" rv "" ""
+    par "ktest misaligned kill canary (rv)" ktest_misaligned_row "ktest misaligned kill canary (rv)" rv "" \
+        "rv_misaligned_reaches_kernel_everywhere" "canary=misaligned-boot-only"
+} # gate rows
+
+# gate-slot: ktest_row 39
+gate_rows_riscv64_software_check_cause_canary() {
+    # Cause 18 back to an illegal instruction must turn arch-tests red.
+    host_job mutant_row "riscv64: software-check cause canary" rv-cause-ill-default
+} # gate rows
+
+# gate-slot: ktest_row 48
+gate_rows_riscv64_leaf_shape_canary() {
+    # A leaf with no permission is a page table to the hart: the encoder that lets one through must turn arch-tests red.
+    host_job mutant_row "riscv64: leaf without permissions canary" rv-leaf-shape-any
+} # gate rows
+
+# gate-slot: ktest_runtime_canaries_rv 25
+gate_rows_ktest_rvv_rv() {
+    ktest_rvv_row() { KTEST_QEMU_EXTRA="-cpu rv64,v=true,vlen=256,elen=64" ktest_row "$@"; }
+    par "ktest rvv (rv)" ktest_rvv_row "ktest rvv (rv)" rv ",CONFIG_RV_V_PROBE=y" "" "" '^ok [0-9]+ - rvv_matmul_matches_scalar_at_every_k$'
+    # A task's vector area is sized by vlenb: 512 bits used to be refused.
+    ktest_rvv512_row() { KTEST_QEMU_EXTRA="-cpu rv64,v=true,vlen=512,elen=64" ktest_row "$@"; }
+    par "ktest rvv area (rv)" ktest_rvv_row "ktest rvv area (rv)" rv ",CONFIG_RV_V_PROBE=y" "" "" '^ok [0-9]+ - rv_vector_area_survives_switches$'
+    par "ktest rvv area vlen=512 (rv)" ktest_rvv512_row "ktest rvv area vlen=512 (rv)" rv ",CONFIG_RV_V_PROBE=y" "" "" \
+        '^ok [0-9]+ - rv_vector_area_survives_switches$'
+    par "ktest rvv scrub canary (rv)" ktest_rvv_row "ktest rvv scrub canary (rv)" rv ",CONFIG_RV_V_PROBE=y,rvv-scrub-canary" \
+        "+rv_vector_area_survives_switches" ""
+    # The hwcap word is built after V is found usable, so ring 3 is told it has V.
+    par "ktest rvv hwcap (rv)" ktest_rvv_row "ktest rvv hwcap (rv)" rv ",CONFIG_RV_V_PROBE=y" "" "" \
+        '^ok [0-9]+ - hwcap_hides_what_ring3_cannot_use$'
+    par "ktest rvv hwcap canary (rv)" ktest_rvv_row "ktest rvv hwcap canary (rv)" rv ",CONFIG_RV_V_PROBE=y" \
+        "+hwcap_hides_what_ring3_cannot_use" "canary=rv-hwcap-v-early"
 } # gate rows

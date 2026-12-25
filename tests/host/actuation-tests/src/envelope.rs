@@ -4,7 +4,7 @@
 //! **Canary.** `--features envelope-row-canary` (the gate ignores the rows): those checks go red.
 
 use crate::effect_gate::{
-    self, Class, Effect, Timing, Why, ENVELOPE_FULL, KIND_CONFIG_WRITE, KIND_NET_EGRESS, KIND_OTA_APPLY,
+    self, class_of, Class, Effect, Standing, Timing, Why, ENVELOPE_FULL, KIND_CONFIG_WRITE, KIND_NET_EGRESS, KIND_OTA_APPLY,
     KIND_RT_TIME, KIND_STORAGE_DELETE,
 };
 use crate::logger::*;
@@ -25,18 +25,18 @@ const DEV: u32 = 0xE0_0004;
 /// A task seeded from no row (the kernel's own work).
 const KERNEL: u32 = 0xE0_0005;
 
-fn probe(tid: u32, kind: u8) -> u8 {
-    assert!(ROW_KINDS.contains(&kind), "only the row kinds are asked");
+fn probe(tid: u32, _kind: u8) -> Standing {
     match tid {
-        SANDBOX => 3,
-        CAUTIOUS => 1,
-        SLOW => 2,
-        _ => 0,
+        SANDBOX => Standing::Row(3),
+        CAUTIOUS => Standing::Row(1),
+        SLOW => Standing::Row(2),
+        DEV => Standing::Row(0),
+        _ => Standing::NoRow,
     }
 }
 
 fn delete(tid: u32, op: DeleteOp, volume: u32) -> Effect {
-    Effect { kind: KIND_STORAGE_DELETE, class: Class::Reversible, subject: op as u16, tid, a0: volume, a1: 0 }
+    Effect { kind: KIND_STORAGE_DELETE, class: class_of(KIND_STORAGE_DELETE, op as u16), subject: op as u16, tid, a0: volume, a1: 0 }
 }
 
 fn egress(tid: u32, class: DestClass, dest: [u8; 4], port: u16) -> Effect {
@@ -230,16 +230,16 @@ fn the_level_of_a_task_is_the_tighter_of_its_row_and_the_meet() {
     effect_gate::set_provenance_probe(|_| (0, 0));
 }
 
+/// The probe answers for every kind, since a task that has ended is refused each. The level it gives holds the row kinds.
 #[test]
-fn the_probe_is_asked_for_the_row_kinds_only() {
+fn row_level_holds_row_kinds() {
     let _g = fresh();
-    fn strict(_tid: u32, kind: u8) -> u8 {
-        assert!(ROW_KINDS.contains(&kind), "asked about kind {kind}");
-        3
+    effect_gate::set_envelope_probe(|_, _| Standing::Row(3));
+    for kind in ROW_KINDS {
+        assert_eq!(effect_gate::level_of(SANDBOX, kind), 3, "kind {kind}");
     }
-    effect_gate::set_envelope_probe(strict);
     let ran = AtomicU32::new(0);
-    let motor = Effect { kind: effect_gate::KIND_MOTOR, class: Class::Reversible, subject: 29, tid: SANDBOX, a0: 1, a1: 90 };
+    let motor = Effect { kind: effect_gate::KIND_MOTOR, class: Class::Reversible, subject: 1, tid: SANDBOX, a0: 1, a1: 90 };
     run(&motor, &ran).expect("a motor effect is not held by a delete row");
     let clock = Effect { kind: effect_gate::KIND_CLOCK, class: Class::Reversible, subject: 29, tid: SANDBOX, a0: 1, a1: 90 };
     run(&clock, &ran).expect("nor a clock");
@@ -249,11 +249,11 @@ fn the_probe_is_asked_for_the_row_kinds_only() {
 
 fn config(tid: u32, key: &[u8]) -> Effect {
     let (op, k) = (ConfigOp::of_key(key), key_word(key));
-    Effect { kind: KIND_CONFIG_WRITE, class: Class::Reversible, subject: op as u16, tid, a0: k as u32, a1: (k >> 32) as u32 }
+    Effect { kind: KIND_CONFIG_WRITE, class: class_of(KIND_CONFIG_WRITE, op as u16), subject: op as u16, tid, a0: k as u32, a1: (k >> 32) as u32 }
 }
 
 fn ota(tid: u32, op: OtaOp, slot: u8) -> Effect {
-    Effect { kind: KIND_OTA_APPLY, class: Class::Reversible, subject: op as u16, tid, a0: slot as u32, a1: 0 }
+    Effect { kind: KIND_OTA_APPLY, class: class_of(KIND_OTA_APPLY, op as u16), subject: op as u16, tid, a0: slot as u32, a1: 0 }
 }
 
 fn rt(tid: u32, density_ppm: u32) -> Effect {
@@ -368,7 +368,7 @@ fn the_ask_hook_carries_a_write_a_step_and_a_reservation_to_the_gate() {
         let tid = CALLER.load(Ordering::SeqCst);
         let e = match ask {
             Ask::Config { op, key } => Effect {
-                kind: KIND_CONFIG_WRITE, class: Class::Reversible, subject: op as u16, tid, a0: key as u32, a1: (key >> 32) as u32,
+                kind: KIND_CONFIG_WRITE, class: class_of(KIND_CONFIG_WRITE, op as u16), subject: op as u16, tid, a0: key as u32, a1: (key >> 32) as u32,
             },
             Ask::Ota { op, slot } => ota(tid, op, slot),
             Ask::RtTime { tid, density_ppm } => rt(tid, density_ppm),

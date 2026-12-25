@@ -15,10 +15,13 @@
 //! plus its `*_init` callbacks (per ISA). `tools/lint/boot_seq_lint.py` keeps the
 //! common steps here, in one order for every ISA.
 
-use azos_arch::{ArchEntry, Cpu, PAGE_SIZE};
+use azos_arch::{ArchEntry, Cpu, MemorySource, PAGE_SIZE};
 use azos_records::kprintln;
 
 use crate::{EarlyBoot, ARCH_ENTRY};
+
+#[cfg(all(feature = "image-digest-skip-canary", not(all(feature = "qemu", feature = "qemu-dev-keys"))))]
+compile_error!("image-digest-skip-canary (tools/gate CI_FAST) starts programs without their digest: only a QEMU build with the test keys may");
 
 /// Stop the boot CPU for good after a FAILED line: nothing past this point
 /// can run without what just failed.
@@ -37,7 +40,7 @@ fn irqs_off(f: &mut dyn FnMut()) {
 
 /// The read-back of the image's own page-table protection failed (`stage`:
 /// 1 W^X, 2 NX outside the image, 3 the image's read-only alias, 4 its
-/// unmapped data alias): the kernel is not what the boot planned, so the boot
+/// unmapped data alias, 5 RAM the kernel must not map): the kernel is not what the boot planned, so the boot
 /// stops after a sealed record. Runtime gate canary `canary=mm-fail-continue`
 /// lets the boot go on, for the rows whose test reads the broken mapping back
 /// (`wx-skip`, `nx-skip`, `data-alias-keep`).
@@ -76,11 +79,18 @@ fn mapped_pages(kpt: usize, start: usize, end: usize) -> (usize, usize) {
 
 /// `tid`'s creator and Domain key, `(0, 0)` for a task that is gone.
 fn task_lineage(tid: u32) -> (u32, u32) {
-    let domain = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-    if domain == azos_sched::domain::NONE {
-        return (0, 0);
-    }
+    let Some(domain) = azos_sched::tid_domain(tid) else { return (0, 0) };
     (azos_sched::scheduler::parent_of_tid(tid), domain)
+}
+
+/// The launch a record of `rule` about `subject` names, 0 for a subject of no Domain or one that is gone.
+fn record_launch(rule: u8, subject: u32) -> u64 {
+    use azos_decision::owned::{subject_of, Subject};
+    azos_sched::domain::recorded_launch(match subject_of(rule, subject) {
+        Subject::Task(tid) => azos_sched::tid_domain(tid).unwrap_or(azos_sched::domain::NONE),
+        Subject::Domain(key) => key,
+        Subject::None => azos_sched::domain::NONE,
+    })
 }
 
 /// The `[KASLR]` line (Kconfig `KASLR`, every ISA): whether the image was
@@ -119,31 +129,47 @@ fn reserve_fdt(start: usize, end: usize) {
     kprintln!("[MM] DTB reserved: {:#x} - {:#x} ({} bytes)", dtb_start, dtb_end, end - start);
 }
 
-/// The firmware's RAM claim, cut to the Kconfig ceiling and (device tree)
+/// The RAM claim, cut to the Kconfig ceiling and (device tree)
 /// stripped of device windows, before `pmm::init` sizes its descriptor array
 /// from it; a claim that cannot hold the image halts.
-fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool, fw_table: usize)
-    -> (usize, usize)
+fn vet_ram(mem: &azos_arch::FirmwareMemory, (start, size): (usize, usize), image: (usize, usize),
+           map: Option<&azos_dtb::BootMemMap>, fw_table: usize) -> (usize, usize)
 {
+    let vet = mem.source.vetted(azos_limits::FW_MEM_VET);
     let ceiling = (azos_limits::FW_MEM_CEILING_MIB as u64) << 20;
     let mut windows = [(0u64, 0u64); 64];
     let mut found = 0;
-    if azos_limits::FW_MEM_VET && cfg!(feature = "fw-device-tree") && fdt {
-        let (lo, hi) = (start as u64, (start as u64).saturating_add(size as u64));
-        // SAFETY: the tree `early_main` parsed; every read is bounded by its header.
-        match unsafe { azos_dtb::dtb_mem_windows(fw_table as *const u8, lo, hi, &mut windows) } {
-            Some(n) => found = n,
-            None => azos_records::kwarn!("[MM] the device tree is damaged: the device windows read before it are used"),
+    if let Some(map) = map.filter(|_| vet) {
+        let end = (start as u64).saturating_add(size as u64);
+        // Bank by bank: a device between two banks is not a claim on RAM.
+        for &(lo, hi) in map.ram().iter().filter(|b| b.1 > start as u64 && b.0 < end) {
+            let free = windows.get_mut(found..).unwrap_or(&mut []);
+            // SAFETY: the tree `early_main` parsed; every read is bounded by its header.
+            match unsafe { azos_dtb::dtb_mem_windows(fw_table as *const u8, lo, hi, free) } {
+                Some(n) => found += n,
+                None => azos_records::kwarn!("[MM] the device tree is damaged: the device windows read before it are used"),
+            }
         }
         if found > windows.len() {
             azos_records::kerr!("[MM] FAILED: {} device windows overlap the firmware's RAM claim, more than the {} the boot checks",
                                 found, windows.len());
             halt();
         }
+        // A `/reserved-memory` child with a driver's `compatible` reads as a device, but its RAM is out of the allocator.
+        let mut kept = 0;
+        for i in 0..found {
+            let (lo, len) = windows[i];
+            let hi = lo.saturating_add(len);
+            if !map.keeps(lo, hi) || (lo < image.1 as u64 && hi > image.0 as u64) {
+                windows[kept] = windows[i];
+                kept += 1;
+            }
+        }
+        found = kept;
     }
     use azos_memory_api::FirmwareRam;
 
-    match azos_mm::pmm::Pmm::vet_range(start, size, ceiling, image, azos_limits::FW_MEM_VET, &windows[..found]) {
+    match azos_mm::pmm::Pmm::vet_range(start, size, ceiling, image, vet, &windows[..found]) {
         Ok(v) => {
             if v.clamped {
                 azos_records::kwarn!("[MM] firmware RAM {:#x} + {} MiB cut to the ceiling of {} MiB (FW_MEM_CEILING_MIB)",
@@ -156,8 +182,8 @@ fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool,
             (v.base, v.size)
         }
         Err(why) => {
-            azos_records::kerr!("[MM] FAILED: refused firmware RAM {:#x} + {:#x}: {:?} (kernel image {:#x}..{:#x})",
-                                start, size, why, image.0, image.1);
+            azos_records::kerr!("[MM] FAILED: refused {} RAM {:#x} + {:#x}: {:?} (kernel image {:#x}..{:#x})",
+                                if mem.source == MemorySource::Firmware { "firmware" } else { "Kconfig" }, start, size, why, image.0, image.1);
             halt();
         }
     }
@@ -167,21 +193,25 @@ fn vet_firmware_ram(start: usize, size: usize, image: (usize, usize), fdt: bool,
 /// guards), heap, then the ISA's interrupt controller, console interrupt,
 /// timer and self-tests. Returns what `kernel_main` needs past this point.
 pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
+    azos_records::open_early();
     super::entropy_pool::install_pool();
     let a = &ARCH_ENTRY;
     // The boot CPU is logical CPU 0, whatever hardware id it has
     // (`boot_hw_id`: riscv64's `mhartid`, 0 on the other ISAs): the hooks
     // below that name a CPU take the logical id.
     let hart_id = crate::boot::BOOT_CPU;
+    let fw_table = super::dt_source::select(fw_table);
     // The device tree, when the firmware handed one (`dtb_parse` checks the
     // FDT magic first, so a non-FDT table such as x86_64's PVH start_info
     // parses to `None`). Read before the console: it may say which device the
     // console is and what memory is RAM (aarch64's `pre_console`). The walk
     // takes no lock.
-    let dt = if cfg!(feature = "fw-device-tree") && fw_table != 0 {
-        unsafe { azos_dtb::dtb_parse(fw_table as *const u8) }
+    // With it, the digest of the image, from an entry that carries the kernel itself.
+    let (dt, _own_image) = if cfg!(feature = "fw-device-tree") && fw_table != 0 {
+        let p = fw_table as *const u8;
+        unsafe { (azos_dtb::dtb_parse(p), azos_dtb::dtb_root_child_prop(p, b"chosen", b"azos,image-sha256")) }
     } else {
-        None
+        (None, None)
     };
     a.pre_console(fw_table, dt.as_ref());
 
@@ -217,12 +247,15 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     if azos_decision::DURABLE || azos_decision::ON {
         azos_decision::set_clock(azos_time::now, azos_time::TIMER_FREQ);
         azos_decision::set_clock_flags(azos_console::klog::stamp_flags);
+        azos_decision::set_launch_of(record_launch);
     }
     // A security event about a task names its creator and its Domain, read
     // from the task table without a lock.
     if azos_records::SECURITY {
         azos_decision::set_lineage(task_lineage);
     }
+
+    super::dt_source::report(fw_table);
 
     // ---- Firmware table: interrupt controller, timer and CPU extensions are
     // chosen from it (`dt`, parsed above) BEFORE `pmm::init` (the page
@@ -231,6 +264,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // Kconfig CANARY_RUNTIME: `canary=` on the command line, before the
     // first `canary!` site (the stack guards below).
     crate::canary_rt::arm_from_cmdline(|out| a.kernel_cmdline(fw_table, out));
+    #[cfg(feature = "image-digest-skip-canary")]
+    azos_records::kwarn!("[FAST] this kernel does not check the digest of a program: for repeating a row, no evidence");
     // Kconfig CHAOS / DECISION_RECORDS_DEV: `chaos=` held until boot init is
     // done, and both subsystems' runtime canaries.
     crate::boot::chaos::arm_from_cmdline(|out| a.kernel_cmdline(fw_table, out));
@@ -240,6 +275,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // account of which image runs, before any record is read.
     #[cfg(feature = "boot-slots")]
     crate::boot::ota::note_loader_slot(|out| a.kernel_cmdline(fw_table, out));
+    #[cfg(feature = "boot-slots")]
+    crate::boot::ota::note_own_image(_own_image);
     // Kconfig LOCKDEP + KTEST: `canary=lockdep-early-abba` plants an ABBA
     // inversion here, before the scheduler (ktest `lockdep_boot_phase_clean`).
     #[cfg(feature = "ktest")]
@@ -270,6 +307,8 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         n.claim(info);
     }
     let fw = a.firmware_table(boot_hw_id, fw_table, dt);
+    // The partition the loader booted from, before any disk is brought up.
+    super::boot_part::note(a.boot_partition(), |out| a.kernel_cmdline(fw_table, out));
     if numa.is_none() {
         numa = super::numa::from_acpi();
     }
@@ -287,6 +326,10 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     a.cpu_features(&fw);
     kaslr_report();
     let mem = a.firmware_memory(&fw);
+    if mem.source == MemorySource::Nobody {
+        azos_records::kerr!("[MM] boot refused: the firmware names no RAM, and this image does not assume any (BOOT_RAM_FALLBACK)");
+        halt();
+    }
     // The logical-CPU map, and the firmware's CPU count cut to the Kconfig
     // ceiling `NR_CPUS` (with a warning) and never 0: this CPU is running,
     // whatever the table says.
@@ -297,6 +340,13 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     });
     super::entropy_pool::install_environment();
     let (mem_start, mem_size) = (mem.mem_start, mem.mem_size);
+    // The tree's RAM banks and what the firmware keeps in them, read through
+    // the boot's own mapping of the blob, before anything is allocated.
+    let mut tree_ram = azos_dtb::BootMemMap::EMPTY;
+    if fw_is_fdt {
+        super::dt_ram::read(fw_table, &mut tree_ram, (mem.source == MemorySource::Kconfig).then_some((mem_start, mem_size)));
+    }
+    let dt_map = fw_is_fdt.then_some(&tree_ram);
     // The PCI host bridge's ECAM and `ranges`, for `kernel_main`'s PCI block.
     // Read now, through the boot's own mapping of the blob: on aarch64 the low
     // half stops mapping it once it holds devices only.
@@ -327,22 +377,40 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     let kernel_start_va = unsafe { &crate::_text_start as *const u8 as usize };
     let kernel_start_pa = azos_mm::addr::virt_to_phys(kernel_start_va);
     kprintln!("[MM] Kernel end:  {:#x} (aligned: {:#x})", kernel_end, kernel_end_aligned);
-    let (mem_start, mem_size) = if mem.from_firmware {
-        vet_firmware_ram(mem_start, mem_size, (kernel_start_pa, kernel_end_pa), fw_is_fdt, fw_table)
+    let fw_range = if cfg!(feature = "fw-device-tree") && fw_is_fdt {
+        // SAFETY: dtb_parse validated the header and bounded totalsize.
+        unsafe { azos_dtb::dtb_probe(fw_table as *const u8) }
+            .and_then(|(_, total)| Some((fw_table, fw_table.checked_add(total as usize)?)))
     } else {
-        (mem_start, mem_size)
+        None
     };
-    if mem.from_firmware {
+    let (mem_start, mem_size) = match dt_map {
+        Some(map) => super::dt_ram::from_image_bank(map, mem_start, mem_size, (kernel_start_pa, kernel_end_pa)),
+        None => (mem_start, mem_size),
+    };
+    let (mem_start, mem_size) =
+        vet_ram(&mem, (mem_start, mem_size), (kernel_start_pa, kernel_end_pa), dt_map, fw_table);
+    // Where the frame descriptors may go: past the image, and past what the
+    // tree reserves there.
+    let (mem_size, tables_pa) = match dt_map {
+        Some(map) => super::dt_ram::place_tables(map, mem_start, mem_size, (kernel_start_pa, kernel_end_pa), fw_range),
+        None => {
+            super::dt_ram::without_tree(mem_start, mem_size);
+            (mem_size, kernel_end_pa)
+        }
+    };
+    if mem.source == MemorySource::Firmware {
         kprintln!("[MM] RAM detected via {}: {:#x} - {:#x} ({} MiB)",
             if fw_is_fdt { "DTB" } else { "the firmware memory map" }, mem_start, crate::mem_range_end(mem_start, mem_size), mem_size >> 20);
     } else {
-        kprintln!("[MM] RAM fallback (no DTB): {:#x} - {:#x} ({} MiB)",
+        azos_records::kwarn!("[MM] the firmware names no RAM; assumed from Kconfig RAM_SIZE: {:#x} - {:#x} ({} MiB)",
             mem_start, crate::mem_range_end(mem_start, mem_size), mem_size >> 20);
     }
 
-    if mem_size >> 20 < azos_limits::BOOT_MIN_RAM_MIB {
+    let ram_mib = dt_map.map_or(mem_size, |map| super::dt_ram::ram_bytes(map, mem_start, mem_size)) >> 20;
+    if ram_mib < azos_limits::BOOT_MIN_RAM_MIB {
         azos_records::kerr!("[MM] boot refused: {} MiB RAM below minimum {} MiB (BOOT_MIN_RAM_MIB)",
-                            mem_size >> 20, azos_limits::BOOT_MIN_RAM_MIB);
+                            ram_mib, azos_limits::BOOT_MIN_RAM_MIB);
         halt();
     }
 
@@ -354,7 +422,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // The frame descriptors go at `pmm_floor` (the image's end where the image
     // starts RAM; on x86_64 the lowest RAM that holds them), and every frame
     // below it stays reserved.
-    let pmm_floor = a.pmm_floor(mem_start, mem_size, kernel_start_pa, kernel_end_pa);
+    let pmm_floor = a.pmm_floor(mem_start, mem_size, kernel_start_pa, tables_pa);
     if let Some(n) = &numa {
         azos_mm::pmm::set_numa(n.map);
         azos_mm::pmm::set_cpu_domains(n.cpus);
@@ -405,6 +473,9 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // Any other firmware table (x86_64: the memory-map holes and the boot
     // information).
     a.reserve_firmware_table(fw_table);
+    if let Some(map) = dt_map {
+        super::dt_ram::reserve(map, mem_start, mem_size);
+    }
 
     // Panic record region (pstore): the top of RAM, out of the allocator
     // before anything allocates. QEMU may put the firmware table near the top
@@ -415,9 +486,9 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // Retain a copy before switching tables, after reserving the original pages
     // and pstore so the allocator cannot place the copy over either of them.
     let dtb_ptr = if let (Some((start, end)), Some(source)) = (fw_range, fw_blob) {
-        let (ram_start, ram_size) = azos_mm::pmm::managed_range();
-        let retained = super::dtb_placement::retain_dtb(start, source,
-            (ram_start, crate::mem_range_end(ram_start, ram_size)), |bytes| {
+        // A tree between two banks is not in RAM the final map keeps.
+        let ram = dt_map.map_or((0, 0), |map| super::dt_ram::bank_holding(map, mem_start, mem_size, (start, end)));
+        let retained = super::dtb_placement::retain_dtb(start, source, ram, |bytes| {
                 // A copy must not overlap its source, even with the reserve canary armed.
                 if reserved_fdt.is_none() {
                     reserve_fdt(start, end);
@@ -476,6 +547,10 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
                 azos_records::kerr!("[MM] VMM init FAILED: {:?}", e);
                 halt();
             }
+        }
+        // `init` mapped the whole span; before any device window is.
+        if let Some(first) = dt_map.and_then(|map| super::dt_ram::unmap(map, mem_start, mem_size)) {
+            mm_readback_failed(5, first, 1);
         }
         // The image at its run address, where that is not inside the RAM
         // map `init` built (x86_64: image in the top 2 GiB, RAM in the
@@ -675,10 +750,11 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
         // an overflow faults instead of corrupting silently. Runtime gate
         // canary `canary=stack-guard-skip`: the guards are mapped too.
         let skip = canary!("stack-guard-skip");
-        if !azos_sched::setup_stack_guard_pages(skip) {
+        if !azos_sched::setup_stack_guard_pages(skip, super::placement::draw()) {
             azos_records::kerr!("[MM] FAILED: the kernel stack window overlaps a mapping");
             halt();
         }
+        super::placement::report();
         if !skip {
             kprintln!("[MM] Stack guard pages active");
         }
@@ -721,10 +797,11 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     if let Some((source_start, source_end)) = reserved_fdt {
         let start = dtb_ptr;
         let end = start + (source_end - source_start);
-        // On DT boots the image, boot tables and frame descriptors occupy one span.
+        // The boot tables and the frame descriptors, the reserved prefix's only other content.
         let descriptors_end = pmm_floor + azos_mm::frame::table_bytes(azos_mm::pmm::total_pages());
+        let clear_of = |lo: usize, hi: usize| end <= lo || start >= hi;
         if start >= mem_start && end <= crate::mem_range_end(mem_start, mem_size)
-            && (end <= kernel_start_pa || start >= descriptors_end)
+            && clear_of(kernel_start_pa, kernel_end_pa) && clear_of(tables_pa, descriptors_end)
         {
             let ptr = azos_mm::addr::phys_to_virt(start) as *mut u8;
             // SAFETY: the boot CPU owns the retained FDT in the writable RAM map.

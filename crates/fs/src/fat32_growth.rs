@@ -4,6 +4,33 @@
 
 use super::*;
 
+/// What a write of a whole file does with an entry of that name, decided under the claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum There {
+    Replace,
+    /// Left alone, and the write is done.
+    Keep,
+    /// Left alone, and the write fails.
+    Refuse,
+}
+
+impl There {
+    /// The answer of a write that found an entry of the name and leaves it.
+    pub(super) fn taken(self) -> Result<(), ()> {
+        if self == There::Refuse { Err(()) } else { Ok(()) }
+    }
+}
+
+/// An empty file, queued under write-back: durable at fsync or sync.
+pub(super) fn make_empty(v: &'static Vol, key: &crate::vfs::InodeKey, there: There) -> Result<(), crate::vfs::FsErr> {
+    use crate::vfs::FsErr;
+    let f = FName::of_key(v, key).map_err(fs_err)?;
+    // Refused or failed, nothing was written. The entry only says which it was.
+    write_file_queued_at_in(v, &f, &[], there).map_err(|()| {
+        if there == There::Refuse && lookup_entry(v, f.dir, &f.name).is_ok() { FsErr::Exists } else { FsErr::Io }
+    })
+}
+
 /// Most bytes one write gathers before it makes room for them (Kconfig `FAT32_WRITE_RUN_KB`).
 const WRITE_RUN: usize = azos_limits::FAT32_WRITE_RUN_KB * 1024;
 

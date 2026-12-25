@@ -10,5 +10,7 @@ sign	corrupt_sig.py	placed	-
 sign	gen_config_sig.py	placed	-
 sign	sign_ota.py	placed	-
 sign	test_sign_ota_epoch.py	placed	-
+sign	test_sign_topology_size.py	placed	-
+sign	tpm_approval.py	placed	-
 dev	ota_send.py	placed	-
 image	mk_ucode.py	incoming	-

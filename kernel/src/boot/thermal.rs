@@ -10,7 +10,7 @@
 compile_error!("THERMAL on the VisionFive 2 needs SOC_FRAMEWORKS: the CPU clock it moves is the frameworks'");
 
 #[cfg(feature = "thermal")]
-use azos_abi::sensor_sample::instance;
+use azos_devif::sensor::instance;
 // arch-only: x86 has a package sensor, while the other ISAs need a board sensor.
 #[cfg(any(
     feature = "thermal-smoke",
@@ -485,11 +485,13 @@ fn zones_of(_dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
 fn runtime(
     dt: Option<&azos_dtb::DtThermal>,
     model: &azos_energy::EnergyModel,
+    critical_max_mdeg: i32,
     boot_khz: impl Fn(usize) -> Option<u32>,
 ) -> (Runtime, Option<azos_thermal::runtime::Report>) {
     match dt {
         Some(dt) => {
-            let (rt, r) = Runtime::from_dt(dt, model, boot_khz);
+            let bounds = azos_thermal::dt::Bounds { critical_max_mdeg, poll_max_ms: azos_limits::THERMAL_POLL_MAX_MS as u32 };
+            let (rt, r) = Runtime::from_dt(dt, model, &bounds, boot_khz);
             (rt, Some(r))
         }
         None => {
@@ -533,7 +535,8 @@ fn install_x86(model: &azos_energy::EnergyModel) {
         }
     }
     // The clock the firmware left: the part's whole range, each domain's fastest OPP, and what a cap is lifted back to.
-    let (rt, r) = runtime(dt.as_ref(), model, |d| boot_khz(hw, model, d));
+    // The trips are Kconfig's, not the firmware's: the top of THERMAL_X86_CRITICAL_C's range.
+    let (rt, r) = runtime(dt.as_ref(), model, 130_000, |d| boot_khz(hw, model, d));
     if let Some(r) = &r {
         report_tree(r);
     }
@@ -647,7 +650,7 @@ fn board_runtime(
             if clock.is_none() {
                 azos_records::kwarn!("[THERMAL] jh7110: no CPU clock the frameworks can move: caps will be refused");
             }
-            let (rt, r) = runtime(dt, model, |d| clock.filter(|_| d == 0).map(|(_, khz)| khz));
+            let (rt, r) = runtime(dt, model, azos_thermal::jh7110::CRITICAL_MAX_MDEG, |d| clock.filter(|_| d == 0).map(|(_, khz)| khz));
             return Some((rt, r, Board::Jh7110 { clock }));
         }
     }
@@ -665,10 +668,14 @@ fn board_runtime(
             let boot = |d: usize| boot.get(d).copied().flatten();
             let (rt, r) = match dt {
                 Some(dt) => {
-                    let (rt, r) = azos_thermal::k1::runtime_from_dt(dt, model, boot);
+                    let bounds = azos_thermal::dt::Bounds {
+                        critical_max_mdeg: azos_thermal::k1::CRITICAL_MAX_MDEG,
+                        poll_max_ms: azos_limits::THERMAL_POLL_MAX_MS as u32,
+                    };
+                    let (rt, r) = azos_thermal::k1::runtime_from_dt(dt, model, &bounds, boot);
                     (rt, Some(r))
                 }
-                None => runtime(None, model, boot),
+                None => runtime(None, model, azos_thermal::k1::CRITICAL_MAX_MDEG, boot),
             };
             return Some((rt, r, Board::K1 { plan, lagged: 0 }));
         }
@@ -689,7 +696,7 @@ fn board_runtime(
         if boot.is_none() {
             azos_records::kwarn!("[THERMAL] rpi: the firmware did not report the ARM clock: it will not be restored after the heat");
         }
-        Some(runtime(dt, model, |d| boot.filter(|_| d == 0)))
+        Some(runtime(dt, model, azos_thermal::dt::CRITICAL_MAX_DEFAULT_MDEG, |d| boot.filter(|_| d == 0)))
     })
     .flatten()
     {
@@ -748,6 +755,12 @@ fn report_tree(r: &azos_thermal::runtime::Report) {
             r.zones, r.zones_dropped, r.trips_dropped, r.coolers_dropped, if r.truncated { " (truncated)" } else { "" },
         );
     }
+    if r.bounded != 0 || r.criticals_added != 0 {
+        azos_records::kwarn!(
+            "[THERMAL] tree: {} temperature(s) or delay(s) over the board's bounds cut, {} zone(s) with no usable critical trip given the board's",
+            r.bounded, r.criticals_added,
+        );
+    }
 }
 
 fn now_ms() -> u64 {
@@ -758,7 +771,7 @@ fn inputs(model: &azos_energy::EnergyModel) -> Inputs {
     use azos_sched::energy::{domain_admitted_ppm, domain_opp, policy_state, OPP_BOOT};
     let mut inp = Inputs::IDLE;
     // A governor other than `Fixed` names an OPP. `Fixed` names none, and a stale answer from before it was set back is not one.
-    let governed = policy_state(azos_abi::power::POLICY_STATE_GOVERNOR).is_some_and(|g| g != azos_abi::power::POLICY_GOV_FIXED);
+    let governed = policy_state(azos_abi::power::POLICY_STATE_GOVERNOR as u32).is_some_and(|g| g != azos_abi::power::POLICY_GOV_FIXED);
     for dom in 0..model.domains().len().min(MAX_DOMAINS) {
         inp.want[dom] = match domain_opp(dom) {
             OPP_BOOT => None,
@@ -963,7 +976,7 @@ fn thermal_task(_: usize) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     // The governor wakes this task when a choice changes and asserts an answer, for every domain. A domain the board cannot move still answers.
     let domains = azos_sched::energy::model().domains().len().min(MAX_DOMAINS);
-    azos_sched::energy::apply_install(azos_sched::current_task_tid(), (1u32 << domains) - 1);
+    azos_sched::energy::apply_install(azos_sched::current_task_tid(), ((1u64 << domains) - 1) as u32);
     let mut critical = false;
     loop {
         let Some((mut wait, trip)) = tick_once() else { return };
@@ -991,14 +1004,44 @@ pub(crate) fn create_task() {
     if STATE.lock().is_none() {
         return;
     }
-    let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
-    let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
-    let Some(cpu) = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible) else {
-        azos_records::kwarn!("[THERMAL] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no thermal task, the zones are not read", azos_sync::qsbr::NOCBS_CPUS, isolated);
-        return;
+    use azos_sync::qsbr_core::AllRtPlan;
+    // Kconfig SCHED_ALL_RT_REFUSE has already given one CPU back: `Outside`.
+    let rt = azos_sync::qsbr::rt_cpus();
+    match azos_sync::qsbr::all_rt_plan(rt) {
+        AllRtPlan::Outside(cpu) => {
+            azos_sched::task_create_affinity("thermal", thermal_task, 0, azos_limits::THERMAL_TASK_PRIORITY as u32, cpu as i8);
+            kprintln!("[SCHED] Created thermal task (prio {}, CPU {})", azos_limits::THERMAL_TASK_PRIORITY, cpu);
+        }
+        AllRtPlan::Watch(cpu) => {
+            azos_sched::task_create_affinity("thermal", thermal_task_watched, cpu, WATCH_PRIORITY, cpu as i8);
+            kprintln!("[SCHED] Created thermal task in the real-time band (prio {}, CPU {}, {} us every {} ms)", WATCH_PRIORITY, cpu,
+                azos_limits::SCHED_ALL_RT_WATCH_BUDGET_US, azos_limits::SCHED_ALL_RT_WATCH_PERIOD_MS);
+        }
+        AllRtPlan::Kept(_) | AllRtPlan::Warn => {
+            azos_records::kwarn!("[THERMAL] every CPU is real-time ({:#x}): no thermal task, the zones are not read", rt);
+        }
+    }
+}
+
+/// The band's lowest level: above every fair task, below every real-time task the system declared.
+const WATCH_PRIORITY: u32 = azos_sched::task::RT_PRIORITY_THRESHOLD - 1;
+
+/// The thermal task on a real-time CPU: it books its budget first, and without it it does not run there.
+fn thermal_task_watched(cpu: usize) {
+    let me = azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX);
+    let r = azos_sched::rt::Reservation {
+        runtime_us: azos_limits::SCHED_ALL_RT_WATCH_BUDGET_US as u64,
+        period_us: azos_limits::SCHED_ALL_RT_WATCH_PERIOD_MS as u64 * 1000,
+        deadline_us: 0,
+        cpu_mask: 1 << cpu,
+        band: true,
+        level: WATCH_PRIORITY,
     };
-    azos_sched::task_create_affinity("thermal", thermal_task, 0, azos_limits::THERMAL_TASK_PRIORITY as u32, cpu as i8);
-    kprintln!("[SCHED] Created thermal task (prio {}, CPU {})", azos_limits::THERMAL_TASK_PRIORITY, cpu);
+    if let Err(e) = azos_sched::rt::reserve(me, r) {
+        azos_records::kwarn!("[THERMAL] every CPU is real-time: CPU {} has no room for the thermal task's budget ({}): the zones are not read", cpu, e.name());
+        return;
+    }
+    thermal_task(0);
 }
 
 /// Zones and domains the tree lists, at most.

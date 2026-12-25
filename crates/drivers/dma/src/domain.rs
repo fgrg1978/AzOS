@@ -34,6 +34,15 @@ pub trait DomainOps {
     fn allow_msi(&mut self, _doorbell: u64) -> Result<(), DmaError> {
         Ok(())
     }
+    /// As [`DmaDomain::message`].
+    fn message(&mut self, (doorbell, data): (u64, u32)) -> Result<(u64, u32), DmaError> {
+        self.allow_msi(doorbell)?;
+        Ok((doorbell, data))
+    }
+    /// As [`DmaDomain::cpu_limit`].
+    fn cpu_limit(&self, bus_limit: u64) -> u64 {
+        bus_limit
+    }
 }
 
 pub trait DmaDomain: Sync {
@@ -47,8 +56,15 @@ pub trait DmaDomain: Sync {
     fn enable(&self) -> Result<(), DmaError>;
     /// Open the MSI doorbell page. Same reason as [`DomainOps::allow_msi`].
     fn allow_msi(&self, doorbell: u64) -> Result<(), DmaError>;
+    /// What the device is told to write so that the message `(doorbell, data)` of the interrupt controller arrives, opened for it. The
+    /// same one unless the IOMMU gives the device a doorbell of its own; asked again with another doorbell, `data` moves there.
+    fn message(&self, (doorbell, data): (u64, u32)) -> Result<(u64, u32), DmaError> {
+        self.allow_msi(doorbell)?;
+        Ok((doorbell, data))
+    }
     /// Highest CPU physical address (inclusive) that maps at or below `bus_limit`. Allocate under this when the device cannot reach past it.
-    /// Except on a translated bus (`registry::declare_mmio` with an offset) the bus address is the physical address, so this returns `bus_limit`.
+    /// Except on a translated bus (`registry::declare_mmio` with an offset) and behind an IOMMU that hands out addresses of its own, the bus address is the
+    /// physical address, so this returns `bus_limit`.
     fn cpu_limit(&self, bus_limit: u64) -> u64 {
         bus_limit
     }

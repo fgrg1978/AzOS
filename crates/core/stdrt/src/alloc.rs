@@ -28,14 +28,17 @@ impl Park for Sleep {
 struct NativeSys;
 
 impl Sys for NativeSys {
-    const PAGE: usize = mem::PAGE_SIZE;
+    fn page(&self) -> usize {
+        azos_rt_core::page::size()
+    }
 
     fn map(&mut self, len: usize) -> Option<usize> {
         mem::map(len)
     }
 
     fn unmap(&mut self, base: usize, len: usize) {
-        mem::unmap(base, len);
+        // SAFETY: the allocator returns an unused block.
+        unsafe { mem::unmap(base, len) };
     }
 
     fn entropy(&mut self, out: &mut [u8]) -> SeedStatus {
@@ -45,6 +48,10 @@ impl Sys for NativeSys {
             Err(rand::Error::Busy) => SeedStatus::Busy,
             Err(_) => SeedStatus::None,
         }
+    }
+
+    fn nap(&mut self) {
+        futex::wait(&AtomicU32::new(0), 0, Some(1_000_000));
     }
 
     fn note(&mut self, msg: &[u8]) {

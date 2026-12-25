@@ -163,12 +163,14 @@ pub struct IoRingOps {
     /// an anonymous or contiguous read-write object the kernel can reach, not
     /// purged, with no frame a clone shares, and that `[offset, offset + len)`
     /// lies in one physically contiguous run of it; then pin the object (a
-    /// kernel reference, not a `MemObj` slot) and answer its packed reference
+    /// kernel reference, and one of the owner's Domain, which goes on paying
+    /// for the object or borrowing it while the pin lives, whatever it
+    /// unmaps; not a `MemObj` slot) and answer its packed reference
     /// and the kernel address of byte `offset`. `Err` is the entry's refusal.
     pub buf_pin:       fn(owner_tid: u32, shm_cap: u64, offset: u32, len: u32) -> Result<PinnedBuf, i32>,
-    /// Give back the pin [`IoRingOps::buf_pin`] took on `r`. Takes the object
+    /// Give back the pin [`IoRingOps::buf_pin`] took on `r` for the Domain `holder`. Takes the object
     /// table's lock: never called with the ring table's lock held.
-    pub buf_unpin:     fn(r: u32),
+    pub buf_unpin:     fn(r: u32, holder: u32),
     /// May the kernel reach the registered buffer pinned on `r` for
     /// `owner_tid`'s entry right now? The pin outlives what it was granted
     /// for: the owner can release the object or MOVE it to another task, and
@@ -218,10 +220,11 @@ pub struct IoRingOps {
 }
 
 /// What [`IoRingOps::buf_pin`] answers: the pinned object's packed reference
-/// (non-zero) and the kernel (direct-map) address of the registered range.
+/// (non-zero), the key of the Domain it counts for and the kernel (direct-map) address of the registered range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedBuf {
     pub r: u32,
+    pub holder: u32,
     pub kva: usize,
 }
 

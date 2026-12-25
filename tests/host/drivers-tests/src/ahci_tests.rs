@@ -24,6 +24,11 @@
 //! name (a deallocated read is the disk's choice) and logs them; no TRIM in
 //! IDENTIFY aborts it.
 //!
+//! SANITIZE DEVICE (B4h) is taken with the key of its feature in the LBA and
+//! the failure bit in Count; it ends at once and runs until a test ends it.
+//! Its status comes back in the D2H register FIS at 40h of the received FIS
+//! area, which the model writes for this command alone.
+//!
 //! While the interrupt is off, each read of `PxCI` or `PxSACT` advances the
 //! current command by one tick. Once `GHC.IE` and `PxIE`
 //! are set, only sleeping (`h_block` to `step`, through the wait seam)
@@ -33,10 +38,11 @@
 //! Each test names the one-line change to the driver that must turn it red.
 
 use super::ahci::*;
+use azos_drv_api::block::{BlockError, EraseStep};
 use azos_dma::{Direction, DmaAddr, DmaDomain, DmaError, DomainKind, IdentityDomain};
 use super::queue::{Claim, Failure, HwCmd, HwDone, HwOp, HwQueue, HwStatus, ReqQueue, HW_TAGS_MAX};
 use azos_devif::block::FLAG_FUA;
-use azos_drv_api::recovery::{Action, Class};
+use azos_drv_api::recovery::{Action, Class, Latch};
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -69,6 +75,7 @@ const P_CI: usize = 0x38;
 const CAP_NCS_32: u32 = 31 << 8;
 const CAP_SNCQ: u32 = 1 << 30;
 const CAP_SSS: u32 = 1 << 27;
+const CAP_SALP: u32 = 1 << 26;
 const CAP_S64A: u32 = 1 << 31;
 const GHC_HR: u32 = 1;
 const GHC_IE: u32 = 2;
@@ -76,6 +83,8 @@ const GHC_AE: u32 = 1 << 31;
 const CMD_ST: u32 = 1;
 const CMD_SUD: u32 = 2;
 const CMD_FRE: u32 = 1 << 4;
+const CMD_ALPE: u32 = 1 << 26;
+const CMD_ASP: u32 = 1 << 27;
 const CMD_FR: u32 = 1 << 14;
 const CMD_CR: u32 = 1 << 15;
 const IS_DHRS: u32 = 1;
@@ -189,9 +198,10 @@ const BUDGETS: Budgets = Budgets {
     absent_us: 5_000,
     ready_us: 200_000,
     identify_us: 200_000,
+    link_sleeps: false,
     io_us: 40_000,
     flush_us: 40_000,
-    resets: 1,
+    latch: Latch::ResetsWithin { resets: 1, window_s: 0 },
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -203,6 +213,16 @@ enum Fault {
     Hang,
     /// The next data command completes having moved 512 bytes too few.
     ShortCount,
+}
+
+/// The disk's last sanitize.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sane {
+    Never,
+    /// Parts of 65536.
+    Running(u16),
+    Done,
+    Failed,
 }
 
 /// One command the HBA was told to run, as the model decoded it.
@@ -222,6 +242,8 @@ struct Logged {
     /// The FIS's Features byte (7:0) and Device register.
     features: u8,
     device: u8,
+    /// PRIO of a queued command.
+    prio: u8,
     /// The slot's header and its command table, in the driver's memory.
     hdr: u64,
     ctba: u64,
@@ -324,6 +346,10 @@ struct Inner {
     /// FLUSH CACHE EXT is advertised and then aborted.
     flush_aborts: bool,
     logical_4k: bool,
+    /// IDENTIFY says a queued command may carry a priority.
+    priority: bool,
+    /// IDENTIFY says the disk takes a link sleep the HBA starts.
+    link_sleep: bool,
     lba48: bool,
     /// The disk's NCQ queue depth (IDENTIFY words 75-76); 0: no NCQ.
     depth: u8,
@@ -336,17 +362,26 @@ struct Inner {
     /// IDENTIFY word 169 bit 0: TRIM; `trim_aborts`: advertised and aborted.
     trim: bool,
     trim_aborts: bool,
+    /// IDENTIFY word 59, and how the sanitize it promises goes.
+    word59: u16,
+    sanitize: Sane,
+    /// SANITIZE DEVICE is advertised, and refused.
+    frozen: bool,
     /// Reads of `PxCI`/`PxSACT` a command takes while the HBA's interrupt is off.
     latency: u32,
     fault: Fault,
     /// Sectors whose data command always ends with a task file error (UNC).
     bad: Vec<u64>,
+    /// LBAs whose first read ends with an interface CRC error.
+    crc: Vec<u64>,
     /// `GHC.HR` sends the disks a COMRESET (the AHCI spec leaves it to the HBA).
     hr_comresets: bool,
     /// A task file error clears the command's `PxCI` bit too (an HBA that does).
     ci_clears_on_tfes: bool,
     /// `PxCMD.CR` and `FR` never drop once set.
     stop_stuck: bool,
+    /// Only this port's engine and receiver never stop.
+    stuck_port: Option<usize>,
     /// `GHC.HR` never clears from this reset on (the first one is bring-up's).
     hr_stuck_after: Option<u32>,
     /// IDENTIFY word 83 bit 12: FLUSH CACHE (E7h); word 85 bit 5: write cache on.
@@ -354,6 +389,8 @@ struct Inner {
     write_cache: bool,
     /// COMRESETs the disks saw.
     comresets: u32,
+    /// Error register of the last failed queued command, for the NCQ error log.
+    ncq_errreg: u8,
     /// Called as the HBA starts a command (cache-maintenance tests).
     on_issue: Option<fn()>,
     log: Vec<Logged>,
@@ -488,6 +525,7 @@ impl Inner {
             self.violation(format!("port {n} register {o:#x} read with GHC.AE clear"));
         }
         let irq = self.irq_mode();
+        let idle = self.tracked(n) == 0;
         let p = &mut self.ports[n];
         match o {
             P_CLB => p.clb,
@@ -505,6 +543,9 @@ impl Inner {
                 } else if p.sctl & 0xF == 1 || p.link_left > 0 {
                     p.link_left = p.link_left.saturating_sub(1);
                     1
+                } else if idle && p.cmd & CMD_ALPE != 0 {
+                    // Partial.
+                    0x203
                 } else {
                     0x103
                 }
@@ -624,7 +665,7 @@ impl Inner {
             p.tfd = TFD_OK;
             self.stops[n] += 1;
         }
-        let stuck = self.stop_stuck;
+        let stuck = self.stop_stuck || self.stuck_port == Some(n);
         let p = &mut self.ports[n];
         let fre = v & CMD_FRE != 0;
         let fre_on = fre && p.cmd & CMD_FRE == 0;
@@ -737,7 +778,7 @@ impl Inner {
             }
             prds.push((dba, (dbc & 0x3F_FFFF) as usize + 1));
         }
-        let log = Logged { cmd, slot: k, lba, count, prds, write, queued, features: fis[3], device: fis[7], hdr, ctba };
+        let log = Logged { cmd, slot: k, lba, count, prds, write, queued, features: fis[3], device: fis[7], prio: fis[13] >> 6, hdr, ctba };
         self.log.push(log.clone());
         let (sact, others) = (self.ports[n].sact, self.ports[n].pending.len());
         let non_queued_in = self.ports[n].pending.iter().any(|pd| !pd.log.queued);
@@ -848,6 +889,7 @@ impl Inner {
         if queued {
             p.ncq_error = Some(k as u8);
             p.pending.clear();
+            self.ncq_errreg = errreg as u8;
         }
         self.his |= 1 << n;
     }
@@ -880,7 +922,7 @@ impl Inner {
                     Some(tag) => {
                         page[0] = tag;
                         page[2] = 0x41;
-                        page[3] = 0x40;
+                        page[3] = self.ncq_errreg;
                         self.log_reads += 1;
                     }
                     None => page[0] = 0x80,
@@ -888,17 +930,20 @@ impl Inner {
                 self.pio_in(&log.prds, &page);
             }
             0x25 | 0x35 | 0x3D | 0x60 | 0x61 => {
-                let want = if log.count == 0 { 65536 } else { log.count as usize } * SECTOR;
+                let want = if log.count == 0 { 65536 } else { log.count as usize } * self.block();
                 if want != bytes {
                     self.violation(format!("PRDT names {bytes} bytes for a {want}-byte command"));
                 }
                 if log.write != (log.cmd == 0x35 || log.cmd == 0x3D || log.cmd == 0x61) {
                     self.violation(format!("command {:#04x} with the header's write bit {}", log.cmd, log.write));
                 }
-                if (log.lba as usize + want / SECTOR) * SECTOR > self.disk.len() {
+                if log.lba as usize * self.block() + want > self.disk.len() {
                     self.violation(format!("command beyond the disk: lba {} count {}", log.lba, log.count));
                 } else if fault == Fault::TaskFile || self.bad.contains(&log.lba) {
                     abort = Some(0x40);
+                } else if let Some(i) = self.crc.iter().position(|&l| l == log.lba) {
+                    self.crc.remove(i);
+                    abort = Some(0x84);
                 } else if log.cmd == 0x3D && !self.fua {
                     abort = Some(0x04);
                 } else {
@@ -908,7 +953,7 @@ impl Inner {
                             self.violation("a FUA write to a disk that does not advertise FUA");
                         }
                         self.fua_writes += 1;
-                        let (a, b) = (log.lba as usize * SECTOR, log.lba as usize * SECTOR + want);
+                        let (a, b) = (log.lba as usize * self.block(), log.lba as usize * self.block() + want);
                         let data = self.disk[a..b].to_vec();
                         self.durable[a..b].copy_from_slice(&data);
                     }
@@ -938,11 +983,12 @@ impl Inner {
                         if n == 0 {
                             continue;
                         }
-                        if (lba + n as u64) as usize * SECTOR > self.disk.len() {
+                        let block = self.block();
+                        if (lba + n as u64) as usize * block > self.disk.len() {
                             self.violation(format!("TRIM range beyond the disk: {lba} + {n}"));
                             continue;
                         }
-                        self.disk[lba as usize * SECTOR..(lba as usize + n as usize) * SECTOR].fill(0);
+                        self.disk[lba as usize * block..(lba as usize + n as usize) * block].fill(0);
                         self.trimmed.push((lba, n));
                     }
                 }
@@ -955,6 +1001,24 @@ impl Inner {
                 } else {
                     self.durable = self.disk.clone();
                 }
+            }
+            0xB4 => {
+                let refused = self.sanitize_device(&log);
+                abort = refused.is_some().then_some(0x04);
+                // Count 15:8, and LBA 15:0: how far, or why not.
+                let (state, lba) = match (refused, self.sanitize) {
+                    (Some(why), _) => (0, why as u16),
+                    (None, Sane::Running(part)) => (1 << 6, part),
+                    (None, Sane::Done) => (1 << 7, 0),
+                    (None, _) => (0, 0),
+                };
+                let mut d2h = [0u8; 20];
+                d2h[..6].copy_from_slice(&[0x34, 0x40, if refused.is_some() { 0x51 } else { 0x50 }, refused.map_or(0, |_| 4), lba as u8, (lba >> 8) as u8]);
+                d2h[13] = state;
+                let fb = self.ports[n].fb as u64 | (self.ports[n].fbu as u64) << 32;
+                let at = self.dev(fb + 0x40, d2h.len());
+                // SAFETY: the FIS area the driver gave the port, or the sink.
+                unsafe { std::ptr::copy_nonoverlapping(d2h.as_ptr(), at as *mut u8, d2h.len()) };
             }
             c => self.violation(format!("unknown ATA command {c:#04x}")),
         }
@@ -983,6 +1047,37 @@ impl Inner {
         self.his |= 1 << n;
     }
 
+    /// SANITIZE DEVICE. `Some`: refused, with the reason the disk gives in LBA 7:0.
+    fn sanitize_device(&mut self, log: &Logged) -> Option<u8> {
+        if self.word59 & 1 << 12 == 0 || !log.prds.is_empty() {
+            self.violation(format!("SANITIZE DEVICE {:#04x} to a disk without it, or with data", log.features));
+            return Some(2);
+        }
+        let (bit, key) = match log.features {
+            0x00 if self.sanitize == Sane::Failed && log.count != 1 => return Some(1),
+            0x00 => {
+                if log.count == 1 && self.sanitize == Sane::Failed {
+                    self.sanitize = Sane::Never;
+                }
+                return None;
+            }
+            0x12 => (1 << 15, 0x426B_4572),
+            0x11 => (1 << 13, 0x4372_7970),
+            f => {
+                self.violation(format!("SANITIZE DEVICE with feature {f:#04x}"));
+                return Some(2);
+            }
+        };
+        if self.word59 & bit == 0 || log.lba != key || log.count != 0x10 {
+            self.violation(format!("SANITIZE DEVICE {:#04x}: word 59 {:#06x}, lba {:#x}, count {:#x}", log.features, self.word59, log.lba, log.count));
+        }
+        if self.frozen {
+            return Some(3);
+        }
+        self.sanitize = Sane::Running(0);
+        None
+    }
+
     /// PIO data-in: `data` into the PRDs.
     fn pio_in(&mut self, prds: &[(u64, usize)], data: &[u8]) {
         let mut off = 0;
@@ -993,6 +1088,11 @@ impl Inner {
             unsafe { std::ptr::copy_nonoverlapping(data[off..].as_ptr(), at as *mut u8, n) };
             off += n;
         }
+    }
+
+    /// Bytes of a logical sector: the unit of every LBA and count.
+    fn block(&self) -> usize {
+        if self.logical_4k { 8 * SECTOR } else { SECTOR }
     }
 
     fn identify_into(&mut self, prds: &[(u64, usize)]) {
@@ -1010,7 +1110,7 @@ impl Inner {
         // Words 85-87 are valid when word 87 says so; word 85 bit 5 is the write cache being on.
         w[85] = if self.write_cache { 1 << 5 } else { 0 };
         w[87] = 0x4000;
-        let sectors = (self.disk.len() / SECTOR) as u64;
+        let sectors = (self.disk.len() / self.block()) as u64;
         w[60] = 0xFFFF; // 28-bit capacity: wrong on purpose, 100-103 are the truth
         w[61] = 0x0FFF;
         for i in 0..4 {
@@ -1025,12 +1125,14 @@ impl Inner {
         // Major version: ATA/ATAPI-4 to ATA8-ACS (bits 4-7).
         w[80] = 0x00F0;
         w[169] = self.trim as u16;
+        w[59] = self.word59;
         // Serial ATA capabilities: Gen1 and Gen2 speeds, and NCQ at `depth`.
         w[76] = 0x0006;
         if self.depth > 0 {
             w[75] = self.depth as u16 - 1;
-            w[76] |= 1 << 8;
+            w[76] |= 1 << 8 | (self.priority as u16) << 12;
         }
+        w[76] |= (self.link_sleep as u16) << 9;
         let mut bytes = Vec::new();
         for x in w {
             bytes.extend_from_slice(&x.to_le_bytes());
@@ -1039,7 +1141,7 @@ impl Inner {
     }
 
     fn dma(&mut self, log: &Logged) {
-        let mut disk_off = log.lba as usize * SECTOR;
+        let mut disk_off = log.lba as usize * self.block();
         for &(pa, len) in &log.prds {
             let at = self.dev(pa, len);
             // SAFETY: a PRD the driver named: staging memory it owns, or the sink.
@@ -1098,22 +1200,30 @@ impl Mock {
             flush_ext: true,
             flush_aborts: false,
             logical_4k: false,
+            priority: false,
+            link_sleep: false,
             lba48: true,
             depth: 0,
             lifo: false,
             fua: false,
             trim: false,
             trim_aborts: false,
+            word59: 0,
+            sanitize: Sane::Never,
+            frozen: false,
             latency: 2,
             fault: Fault::None,
             bad: Vec::new(),
+            crc: Vec::new(),
             hr_comresets: true,
             ci_clears_on_tfes: false,
             stop_stuck: false,
+            stuck_port: None,
             hr_stuck_after: None,
             flush_e7: false,
             write_cache: true,
             comresets: 0,
+            ncq_errreg: 0,
             on_issue: None,
             log: Vec::new(),
             resets: 0,
@@ -1219,7 +1329,7 @@ fn run(hw: &Ahci<Mock>, cmd: &HwCmd<'_>) -> (HwStatus, Vec<u8>) {
 /// A tag reported twice, or one that was not asked for, fails the test.
 fn finish(hw: &Ahci<Mock>, tags: &[u8]) -> Vec<HwStatus> {
     let mut got: Vec<Option<HwStatus>> = vec![None; tags.len()];
-    let mut out = [HwDone { tag: 0, status: HwStatus::Ok }; HW_TAGS_MAX];
+    let mut out = [HwDone { tag: 0, status: HwStatus::Ok, again: false }; HW_TAGS_MAX];
     let t0 = std::time::Instant::now();
     while got.iter().any(|g| g.is_none()) {
         let n = hw.reap(&mut out);
@@ -1293,7 +1403,17 @@ fn identify_is_decoded_and_the_disks_the_driver_cannot_drive_are_refused() {
     let mut w = ident_words();
     w[60] = 0xFFFF;
     w[61] = 0x0FFF;
-    assert_eq!(decode_identify(&w), Ok(Ident { sectors: 0x12_3456, flush_ext: true, flush: false, write_cache: true, ncq_depth: 0, fua: false, trim: false }));
+    assert_eq!(decode_identify(&w), Ok(Ident { sectors: 0x12_3456, block_shift: 9, flush_ext: true, flush: false, write_cache: true, ncq_depth: 0, priority: false, fua: false, trim: false, ..Ident::default() }));
+    // The serial number is words 10-19, the high byte of each first; the WWN is words 108-111 when word 87 says so.
+    for (i, c) in b"WD-WX1234567        ".chunks(2).enumerate() {
+        w[10 + i] = u16::from_be_bytes([c[0], c[1]]);
+    }
+    (w[108], w[109], w[110], w[111]) = (0x5001, 0x4ee2, 0xb000, 0x0001);
+    let id = decode_identify(&w).unwrap();
+    assert_eq!((&id.serial, id.wwn), (b"WD-WX1234567        ", [0; 8]));
+    w[87] = 0x4100;
+    assert_eq!(decode_identify(&w).unwrap().wwn, [0x50, 0x01, 0x4e, 0xe2, 0xb0, 0, 0, 1]);
+    w[87] = 0;
     // Word 169 bit 0 is TRIM, on a disk of major version 7 (word 80) or later.
     w[169] = 1;
     w[80] = 0x00F0;
@@ -1331,15 +1451,63 @@ fn identify_is_decoded_and_the_disks_the_driver_cannot_drive_are_refused() {
     assert!(matches!(decode_identify(&b), Err(AhciError::Format(_))));
     let mut c = ident_words();
     c[106] |= 1 << 12;
-    c[117] = 2048;
-    assert!(matches!(decode_identify(&c), Err(AhciError::Format(_))));
-    // A logical sector of 256 words is 512 bytes: fine.
-    c[117] = 256;
-    assert!(decode_identify(&c).is_ok());
+    // Words 117-118 count words: 2048 are 4 KiB, and the capacity is counted in those.
+    for (words, shift) in [(256, 9), (512, 10), (2048, 12)] {
+        c[117] = words;
+        let id = decode_identify(&c).unwrap();
+        assert_eq!((id.block_shift, id.sectors), (shift, 0x12_3456u64 << (shift - 9)));
+    }
+    for (lo, hi) in [(0, 0), (128, 0), (264, 0), (4096, 0), (256, 1), (0xFFFF, 0xFFFF)] {
+        (c[117], c[118]) = (lo, hi);
+        assert!(matches!(decode_identify(&c), Err(AhciError::Format(_))), "{lo:#x} {hi:#x}");
+    }
+    // Word 106 not valid: 512 bytes, whatever 117 holds.
+    c[106] = 0x8000 | 1 << 12;
+    assert_eq!(decode_identify(&c).unwrap().block_shift, 9);
     let mut d = ident_words();
     d[100] = 0;
     d[101] = 0;
     assert!(matches!(decode_identify(&d), Err(AhciError::Format(_))));
+}
+
+/// Word 59 says how the disk erases itself, blocks before the key. An overwrite, which takes hours, is not one of the ways.
+/// Mutant `ahci-sanitize-assumed`.
+#[test]
+fn identify_names_own_erase() {
+    let how = |w59: u16| {
+        let mut w = ident_words();
+        w[59] = w59;
+        decode_identify(&w).unwrap().sanitize
+    };
+    assert_eq!((how(0xF000), how(0xB000), how(0x3000)), (Some(Sanitize::BlockErase), Some(Sanitize::BlockErase), Some(Sanitize::CryptoScramble)));
+    assert_eq!((how(0x5000), how(0x1000), how(0xE100), how(0xFFFF), how(0)), (None, None, None, None, None));
+}
+
+/// The disk takes the command with its key, says how far it is, and what a failure was is asked and left.
+/// Mutants `ahci-sanitize-unkeyed`, `ahci-sanitize-failure-kept`. Mutation: drop `forget_d2h` (the answer of the command before is read again).
+#[test]
+fn sanitize_says_how_far() {
+    for w59 in [1 << 12 | 1 << 15, 1 << 12 | 1 << 13] {
+        let m = Mock::new(1, 0, 256);
+        m.with(|m| m.word59 = w59);
+        let hw = new_ahci(&m, false);
+        let own = hw.own_erase().expect("word 59 says it can");
+        assert_eq!(own.look(), Some(EraseStep::Idle));
+        assert_eq!((own.begin(), own.look()), (Ok(()), Some(EraseStep::Running(0))));
+        m.with(|m| m.sanitize = Sane::Running(0x1234));
+        assert_eq!(own.look(), Some(EraseStep::Running(0x1234)));
+        m.with(|m| m.sanitize = Sane::Done);
+        assert_eq!(own.look(), Some(EraseStep::Done));
+        m.with(|m| m.sanitize = Sane::Failed);
+        assert_eq!(own.look(), Some(EraseStep::Failed));
+        own.give_up();
+        assert_eq!(own.look(), Some(EraseStep::Idle), "the failure was left");
+        m.with(|m| m.frozen = true);
+        assert_eq!((own.begin(), own.look()), (Err(BlockError::Io), Some(EraseStep::Idle)));
+        assert_eq!(read(&hw, 3, 2), (HwStatus::Ok, [vec![pattern(3); SECTOR], vec![pattern(4); SECTOR]].concat()));
+        expect(&m, 0);
+    }
+    assert!(new_ahci(&Mock::new(1, 0, 256), false).own_erase().is_none());
 }
 
 /// Bring-up sets AE, resets, sets AE, spins the port up (no link until SUD),
@@ -1404,6 +1572,88 @@ fn a_controller_with_no_disk_is_not_used() {
     assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
     m.with(|m| assert!(m.ports.iter().all(|p| !p.running && p.cmd & CMD_FRE == 0)));
     expect(&m, 0);
+}
+
+/// `ask` over the disks of `m`: takes the ports in `mine`, and what it was asked.
+fn attach_asked(m: &Mock, which: Which, mine: &[u8]) -> (Result<Ahci<Mock>, AhciError>, Vec<Option<u8>>) {
+    let mut asked = Vec::new();
+    let r = Ahci::attach_asked(m.clone(), u64::MAX, &COHERENT, false, BUDGETS, which, |disk: Option<&Ahci<Mock>>| {
+        let port = disk.map(|a| a.port());
+        asked.push(port);
+        port.is_some_and(|p| mine.contains(&p))
+    });
+    (r, asked)
+}
+
+/// Every disk of the HBA is asked when the loader named a partition and no port, and only the one that has it stays up.
+/// Canary `ahci-first-disk-only-canary`: the boot disk on a later port is not found, nor is a copy.
+/// Mutation: drop `teardown` of a disk that was asked (the port is left running).
+#[test]
+fn every_disk_of_the_hba_is_asked_for_the_boot_partition() {
+    let three = || {
+        let m = Mock::new(5, 1, 64);
+        m.with(|m| {
+            m.ports[2].present = true;
+            m.ports[4].present = true;
+        });
+        m
+    };
+    let only = |m: &Mock, port: usize| {
+        m.with(|m| assert!((0..5).all(|n| m.ports[n].running == (n == port)), "ports besides {port} run"));
+        expect(m, 0);
+    };
+    for mine in [1u8, 2, 4] {
+        let m = three();
+        let (r, asked) = attach_asked(&m, Which::Every, &[mine]);
+        let hw = r.expect("the boot disk");
+        assert_eq!((hw.port(), asked), (mine, vec![Some(1), Some(2), Some(4)]));
+        assert_eq!(read(&hw, 9, 1), (HwStatus::Ok, m.disk(9, 1)));
+        only(&m, mine as usize);
+    }
+    // Two have it: both are shown, and the caller decides.
+    let m = three();
+    assert_eq!(attach_asked(&m, Which::Every, &[1, 4]).1, vec![Some(1), Some(2), Some(4)]);
+    // None has it.
+    let m = three();
+    assert!(matches!(attach_asked(&m, Which::Every, &[]).0, Err(AhciError::NotBootDisk)));
+    m.with(|m| assert!(m.ports.iter().all(|p| !p.running)));
+    // The loader named the port, or no partition: the others are left alone.
+    let m = three();
+    let (r, asked) = attach_asked(&m, Which::Port(2), &[2]);
+    assert_eq!((r.expect("the port").port(), asked), (2, vec![Some(2)]));
+    only(&m, 2);
+    let m = three();
+    assert_eq!(attach_asked(&m, Which::First, &[1, 2, 4]).1, vec![Some(1)]);
+    // One disk: it is not brought up twice.
+    let m = Mock::new(3, 1, 64);
+    let (r, asked) = attach_asked(&m, Which::Every, &[1]);
+    assert_eq!((r.expect("the disk").port(), asked), (1, vec![Some(1)]));
+    assert_eq!(m.with(|m| m.resets), 1);
+    // A disk that cannot be driven may have the partition: the caller hears of it.
+    let m = Mock::new(1, 0, 64);
+    m.with(|m| m.lba48 = false);
+    let (r, asked) = attach_asked(&m, Which::Every, &[0]);
+    assert!(matches!(r, Err(AhciError::Format(_))));
+    assert_eq!(asked, vec![None]);
+}
+
+/// A port that does not stop may write its received FIS for as long as it likes, so it keeps the page it was given.
+/// Canary `ahci-shared-fis-page-canary`: the disk's port is driven over that page.
+#[test]
+fn a_port_that_does_not_stop_keeps_its_page_to_itself() {
+    let m = Mock::new(3, 2, 64);
+    m.with(|m| {
+        m.ports[0].present = true;
+        m.ports[0].atapi = true;
+        m.stuck_port = Some(0);
+    });
+    let hw = new_ahci(&m, false);
+    assert_eq!(hw.port(), 2);
+    m.with(|m| {
+        assert_ne!((m.ports[0].fb, m.ports[0].fbu), (m.ports[2].fb, m.ports[2].fbu), "one FIS area for two ports");
+        assert_eq!((m.ports[1].fb, m.ports[1].fbu), (m.ports[2].fb, m.ports[2].fbu), "a port that stopped gives it on");
+    });
+    assert_eq!(read(&hw, 9, 1), (HwStatus::Ok, m.disk(9, 1)));
 }
 
 /// A disk that is not driveable fails attach, and the port is stopped again.
@@ -1625,11 +1875,65 @@ fn dma_frames_follow_the_granule() {
     for len in [4096usize, 3 * 4096, 64 * 1024 + 1] {
         let frames = len.div_ceil(azos_arch_api::PAGE_SIZE);
         let asked = azos_mm::pmm::asked_frames().len();
-        let pa = crate::dma_pages::Pmm.alloc(len).expect("no run");
+        let pa = azos_mm::dma_pages::DmaPages.alloc(len).expect("no run");
         assert_eq!(azos_mm::pmm::asked_frames()[asked..], [frames], "{len:#x} bytes");
-        crate::dma_pages::Pmm.free(pa, len);
+        azos_mm::dma_pages::DmaPages.free(pa, len);
         assert_eq!(azos_mm::pmm::freed_runs().last(), Some(&(pa as usize, frames)), "{len:#x} bytes");
     }
+}
+
+/// The command list, the FIS area and every command table fit in two runs, and under a 16 KiB granule in the frames their bytes need, not in one
+/// each. Every table is on one device page, aligned as the HBA wants, and carries a command. Canary `dma-frame-per-structure-canary`.
+#[test]
+fn structures_share_frames() {
+    let dom = Shifted::new(true);
+    let m = Mock::ncq(1, 0, 4096, 32).behind(dom);
+    let before = azos_mm::pmm::asked_frames().len();
+    let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("attach");
+    let asked = azos_mm::pmm::asked_frames()[before..].to_vec();
+    let slots = read_every_slot(&hw, &m);
+    let tables = &asked[..asked.len() - slots];
+    assert!(asked[tables.len()..].iter().all(|n| n == &asked[tables.len()]), "one staging run per slot: {asked:?}");
+    assert!(tables.len() <= 2, "runs of structures: {tables:?}");
+    // One page holds the list, the FIS area and the first tables; the rest are tables.
+    let table = (0x80 + 16 * XFER_PAGES).next_multiple_of(128);
+    let pages = 1 + slots.saturating_sub((PAGE - 0x800) / table).div_ceil(PAGE / table);
+    assert_eq!(tables.iter().sum::<usize>(), (pages * PAGE).div_ceil(azos_arch_api::PAGE_SIZE), "{pages} device pages");
+    let mut at: Vec<u64> = m.log().iter().filter(|l| l.cmd == 0x60).map(|l| l.ctba).collect(); // READ FPDMA QUEUED
+    at.sort();
+    at.dedup();
+    assert_eq!(at.len(), slots);
+    for (i, &a) in at.iter().enumerate() {
+        assert!(a % 128 == 0 && a % PAGE as u64 + table as u64 <= PAGE as u64, "table at {a:#x}");
+        assert!(i == 0 || a - at[i - 1] >= table as u64, "tables at {:#x} and {a:#x} overlap", at[i - 1]);
+    }
+    expect(&m, 0);
+    assert_eq!(dom.violations(), Vec::<String>::new());
+}
+
+/// Without a run for everything, a frame at a time; without a frame, what was got so far. Canary `dma-frame-per-structure-canary`.
+#[test]
+fn runs_fall_back_to_frames() {
+    use crate::dma_pages::{in_runs, FRAME_PAGES};
+    let try_with = |n: usize, largest: usize, total: usize| {
+        let (mut runs, mut left) = (Vec::new(), total);
+        let got = in_runs(n, |first, pages| {
+            let fits = pages <= largest && pages <= left;
+            if fits {
+                left -= pages;
+                runs.push((first, pages));
+            }
+            fits
+        });
+        (got, runs)
+    };
+    assert_eq!(try_with(21, 32, 64), (21, vec![(0, 21)]));
+    let (got, runs) = try_with(21, FRAME_PAGES, 64);
+    assert_eq!((got, runs.len()), (21, 21usize.div_ceil(FRAME_PAGES)));
+    assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0), "{runs:?}");
+    assert_eq!(try_with(8, FRAME_PAGES, FRAME_PAGES).0, FRAME_PAGES.min(8));
+    assert_eq!(try_with(0, 0, 0), (0, vec![]));
+    assert_eq!(try_with(3, 0, 0), (0, vec![]));
 }
 
 /// A run whose map was refused goes back to the allocator. A `MaybeMapped` run does not,
@@ -1830,7 +2134,7 @@ fn a_disk_with_a_write_cache_and_no_flush_command_fails_the_flush() {
     expect(&m, 0);
 }
 
-/// A task file error fails that command (`Io`), the driver restarts the port, and the next read works.
+/// A task file error fails that command (`Medium`: the model sets UNC), the driver restarts the port, and the next read works.
 /// The disk is not dead. Canary: `restart_port` returning `true` at entry (commands stay ignored,
 /// and the next read times out and kills the driver).
 #[test]
@@ -1839,7 +2143,7 @@ fn a_port_error_fails_the_command_and_the_port_is_restarted() {
     let hw = new_ahci(&m, false);
     m.with(|m| m.fault = Fault::TaskFile);
     let (st, _) = read(&hw, 8, 4);
-    assert_eq!(st, HwStatus::Io);
+    assert_eq!(st, HwStatus::Medium);
     assert!(!hw.is_dead());
     m.with(|m| {
         assert_eq!(m.stops[0], 1);
@@ -1913,13 +2217,37 @@ fn a_second_timeout_latches_the_driver_dead_and_says_so() {
 
     crate::recovery_records::listen();
     let m = Mock::new(1, 0, 64);
-    let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { resets: 0, ..BUDGETS }).expect("attach");
+    let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { latch: Latch::ResetsWithin { resets: 0, window_s: 0 }, ..BUDGETS }).expect("attach");
     m.with(|m| m.fault = Fault::Hang);
     assert_eq!(read(&hw, 2, 1).0, HwStatus::Timeout);
     assert!(hw.is_dead(), "with no reset to give, the first timeout must latch");
     assert_eq!(hw.resets(), 0);
     assert!(matches!(hw.claim(), Claim::Dead));
     assert_eq!(records(), vec![(Class::Block, Action::Latched, 2)]);
+    expect(&m, 0);
+}
+
+/// The rule the disks have by default: a timeout that a reset cures costs its command, however many came before.
+/// Then two in a row with nothing read between them: the disk is given up, and the IDENTIFY of the reset is no answer.
+/// Mutations: `Recovery::new(.., 1, 0)` in `attach`, or drop `answered` in `count_ok` (the second timeout latches); call `answered` in `exec_polled` (it never does).
+#[test]
+fn a_disk_the_reset_brings_back_is_not_given_up() {
+    crate::recovery_records::listen();
+    let m = Mock::new(1, 0, 64);
+    let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { latch: Latch::ResetsInRow(1), ..BUDGETS }).expect("attach");
+    for lba in [1, 7, 9] {
+        m.with(|m| m.fault = Fault::Hang);
+        assert_eq!(read(&hw, lba, 1).0, HwStatus::Timeout);
+        assert!(!hw.is_dead());
+        assert_eq!(read(&hw, lba, 1), (HwStatus::Ok, m.disk(lba as usize, 1)));
+    }
+    for lba in [20, 21] {
+        m.with(|m| m.fault = Fault::Hang);
+        assert_eq!(read(&hw, lba, 1).0, HwStatus::Timeout);
+    }
+    assert!(hw.is_dead(), "reset for ever");
+    assert_eq!(records(), [(Action::Reset, 1), (Action::Reset, 7), (Action::Reset, 9), (Action::Reset, 20), (Action::Latched, 21)]
+        .map(|(action, lba)| (Class::Block, action, lba)));
     expect(&m, 0);
 }
 
@@ -2001,9 +2329,13 @@ fn the_queue_depth_is_the_disks_the_hbas_and_the_configured_whichever_is_least()
     assert_eq!(decode_identify(&w).unwrap().ncq_depth, 32);
     w[75] = 7;
     assert_eq!(decode_identify(&w).unwrap().ncq_depth, 8);
+    assert!(!decode_identify(&w).unwrap().priority);
+    w[76] |= 1 << 12;
+    assert!(decode_identify(&w).unwrap().priority);
     w[76] = 0xFFFF;
-    assert_eq!(decode_identify(&w).unwrap().ncq_depth, 0, "word 76 not implemented");
-    let id = |d| Ident { sectors: 1, flush_ext: true, flush: false, write_cache: true, ncq_depth: d, fua: false, trim: false };
+    let id = decode_identify(&w).unwrap();
+    assert_eq!((id.ncq_depth, id.priority), (0, false), "word 76 not implemented");
+    let id = |d| Ident { sectors: 1, block_shift: 9, flush_ext: true, flush: false, write_cache: true, ncq_depth: d, fua: false, trim: false, ..Ident::default() };
     let cap = |slots: u32, sncq: bool| (slots - 1) << 8 | if sncq { CAP_SNCQ } else { 0 };
     assert_eq!(queue_depth(cap(32, true), &id(32)), MAX_SLOTS);
     assert_eq!(queue_depth(cap(32, true), &id(8)), 8.min(MAX_SLOTS));
@@ -2041,6 +2373,42 @@ fn a_disk_or_an_hba_without_ncq_gets_one_command_at_a_time() {
     }
     assert!(matches!(hw.claim(), Claim::Busy));
     expect(&m, 0);
+}
+
+/// A disk that takes priorities is told of the urgent command, and a slot is there for it however many ordinary ones are sent.
+#[test]
+fn urgent_command_is_marked() {
+    if MAX_SLOTS < 2 {
+        return;
+    }
+    let sent = |priority: bool, urgent: bool| {
+        let m = Mock::ncq(1, 0, 64, 32);
+        m.with(|m| m.priority = priority);
+        let hw = new_ahci(&m, false);
+        let mut taken = 0;
+        while let Claim::Tag(_) = hw.claim() {
+            taken += 1;
+        }
+        let tag = if urgent { hw.claim_urgent() } else { hw.claim() };
+        let Claim::Tag(tag) = tag else { return (taken, None) };
+        hw.start(tag, &HwCmd { op: HwOp::Read, lba: 3, sectors: 1, fua: false, segs: &[] }).unwrap();
+        (taken, Some(m.log().last().unwrap().prio))
+    };
+    let on = azos_limits::BLK_DEVICE_PRIORITY;
+    assert_eq!(sent(false, true), (MAX_SLOTS, None), "the disk says nothing of priorities");
+    assert_eq!(sent(true, true), if on { (MAX_SLOTS - 1, Some(0b10)) } else { (MAX_SLOTS, None) });
+    assert_eq!(sent(true, false).1, None);
+    let m = Mock::ncq(1, 0, 64, 32);
+    m.with(|m| m.priority = true);
+    let hw = new_ahci(&m, false);
+    assert_eq!(read(&hw, 3, 1).0, HwStatus::Ok);
+    assert_eq!(m.log().last().unwrap().prio, 0, "an ordinary command says nothing");
+    // The mark goes with the command, not with the slot.
+    if let Claim::Tag(t) = hw.claim_urgent() {
+        hw.release(t);
+    }
+    assert_eq!(read(&hw, 3, 1).0, HwStatus::Ok);
+    assert_eq!(m.log().last().unwrap().prio, 0);
 }
 
 /// Over a disk that queues, a large read and write reach the disk as FPDMA commands with more than one in flight.
@@ -2129,7 +2497,7 @@ fn an_ncq_error_fails_the_tag_the_log_names_and_issues_the_others_again() {
     let reads = [(50u64, 2u32), (40, 2), (60, 4), (70, 1)];
     let tags: Vec<u8> = reads.iter().map(|&(lba, n)| start_read(&hw, lba, n)).collect();
     let st = finish(&hw, &tags);
-    assert_eq!(st, vec![HwStatus::Ok, HwStatus::Io, HwStatus::Ok, HwStatus::Ok]);
+    assert_eq!(st, vec![HwStatus::Ok, HwStatus::Medium, HwStatus::Ok, HwStatus::Ok]);
     for (i, (&t, &(lba, n))) in tags.iter().zip(&reads).enumerate() {
         if i != 1 {
             assert_eq!(take(&hw, t, n), m.disk(lba as usize, n as usize), "slot {t}");
@@ -2158,7 +2526,7 @@ fn a_command_two_ncq_errors_stopped_fails() {
     m.with(|m| m.bad.extend([10, 20]));
     let hw = new_ahci(&m, false);
     let tags: Vec<u8> = [10u64, 20, 30].iter().map(|&lba| start_read(&hw, lba, 1)).collect();
-    assert_eq!(finish(&hw, &tags), vec![HwStatus::Io; 3]);
+    assert_eq!(finish(&hw, &tags), vec![HwStatus::Medium, HwStatus::Medium, HwStatus::Io], "only the read stopped twice was not named");
     assert_eq!(m.with(|m| m.log_reads), 2);
     for t in tags {
         hw.release(t);
@@ -2170,7 +2538,7 @@ fn a_command_two_ncq_errors_stopped_fails() {
 /// Reap for `ms` milliseconds, as a waiting layer does, so the model's polls advance time.
 /// No command may complete during that wait.
 fn reap_for(hw: &Ahci<Mock>, ms: u64) {
-    let mut out = [HwDone { tag: 0, status: HwStatus::Ok }; HW_TAGS_MAX];
+    let mut out = [HwDone { tag: 0, status: HwStatus::Ok, again: false }; HW_TAGS_MAX];
     let t0 = std::time::Instant::now();
     while t0.elapsed().as_millis() < ms as u128 {
         assert_eq!(hw.reap(&mut out), 0, "a command ended early: {:?}", out[0]);
@@ -2238,6 +2606,62 @@ fn an_interface_error_with_commands_queued_resets_the_disk_before_tags_are_reuse
     assert_eq!(finish(&hw, &again), vec![HwStatus::Ok; 2]);
     assert_eq!(take(&hw, again[0], 1), m.disk(4, 1));
     assert_eq!(take(&hw, again[1], 2), m.disk(9, 2));
+    expect(&m, 0);
+}
+
+/// ICRC in the error register blames the cable: the link is reset and the command ends `Reset`, which the request layer sends again.
+/// What a queued one stopped goes out by itself once the link is back.
+/// Canary `ahci-crc-as-disk-canary`: the command ends `Io`, for good, and the link is left as it was.
+#[test]
+fn an_interface_crc_error_resets_the_link_and_may_be_retried() {
+    let m = Mock::new(1, 0, 64);
+    let hw = new_ahci(&m, false);
+    m.with(|m| m.crc.push(8));
+    assert_eq!(read(&hw, 8, 4).0, HwStatus::Reset);
+    assert_eq!(m.with(|m| m.comresets), 1, "the link was not reset");
+    assert!(!hw.is_dead());
+    assert_eq!(read(&hw, 8, 4), (HwStatus::Ok, m.disk(8, 4)));
+    expect(&m, 0);
+    if MAX_SLOTS < 3 {
+        return;
+    }
+    let m = Mock::ncq(1, 0, 256, 32);
+    let hw = new_ahci(&m, false);
+    m.with(|m| m.crc.push(40));
+    let tags = [start_read(&hw, 40, 2), start_read(&hw, 60, 4), start_read(&hw, 70, 1)];
+    assert_eq!(finish(&hw, &tags), vec![HwStatus::Reset, HwStatus::Ok, HwStatus::Ok]);
+    assert_eq!(m.with(|m| (m.comresets, m.log_reads)), (1, 1));
+    assert_eq!(take(&hw, tags[1], 4), m.disk(60, 4));
+    assert_eq!(take(&hw, tags[2], 1), m.disk(70, 1));
+    hw.release(tags[0]);
+    assert!(!hw.is_dead());
+    expect(&m, 0);
+}
+
+/// The link sleeps only where the build, the HBA and the disk all say so, never deeper than Partial, and a reset of a sleeping link finds the disk and leaves it awake.
+#[test]
+fn sleeping_link_survives_its_reset() {
+    let port = |m: &Mock| m.with(|m| (m.ports[0].cmd & (CMD_ALPE | CMD_ASP), m.ports[0].sctl >> 8 & 0xF));
+    let up = |build: bool, hba: bool, disk: bool| {
+        let m = Mock::new(1, 0, 64);
+        m.with(|m| {
+            m.cap |= if hba { CAP_SALP } else { 0 };
+            m.link_sleep = disk;
+        });
+        let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { link_sleeps: build, ..BUDGETS }).expect("attach");
+        (m, hw)
+    };
+    for (build, hba, disk) in [(false, true, true), (true, false, true), (true, true, false)] {
+        assert_eq!(port(&up(build, hba, disk).0), (0, 0), "{build} {hba} {disk}");
+    }
+    let (m, hw) = up(true, true, true);
+    assert_eq!(port(&m), (CMD_ALPE, 2));
+    assert_eq!(read(&hw, 3, 2), (HwStatus::Ok, m.disk(3, 2)));
+    m.with(|m| m.crc.push(8));
+    assert_eq!(read(&hw, 8, 4).0, HwStatus::Reset);
+    assert!(!hw.is_dead(), "a sleeping link was taken for one that is down");
+    assert_eq!(port(&m).0, 0);
+    assert_eq!(read(&hw, 8, 4), (HwStatus::Ok, m.disk(8, 4)));
     expect(&m, 0);
 }
 
@@ -2739,6 +3163,30 @@ fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
 }
 
 /// A fatal error arriving by interrupt fails the command and restarts the port, the same as a polled error.
+/// A disk of 4 KiB logical sectors is addressed in them: data and TRIM, queued or not.
+/// Mutation: hand `cmd.lba` and `cmd.sectors` to `fpdma_fis` or `h2d_fis` (the model sees a PRDT an eighth of the command).
+#[test]
+fn a_4kn_disk_is_addressed_in_its_own_sectors() {
+    for ncq in [false, true] {
+        let m = if ncq { Mock::ncq(1, 0, 512, 32) } else { Mock::new(1, 0, 512) };
+        m.with(|m| (m.logical_4k, m.trim) = (true, true));
+        let hw = new_ahci(&m, false);
+        let caps = hw.caps();
+        assert_eq!((caps.sectors, caps.block_shift, caps.max_discard_sectors), (512, 12, 8 * TRIM_MAX_SECTORS));
+        let bytes: Vec<u8> = (0..16 * SECTOR).map(|i| (i / 7) as u8).collect();
+        assert_eq!(run(&hw, &data_cmd(HwOp::Write, 24, 16, &[&bytes])).0, HwStatus::Ok);
+        assert_eq!(m.disk(24, 16), bytes);
+        assert_eq!(read(&hw, 24, 16), (HwStatus::Ok, bytes));
+        assert_eq!(run(&hw, &data_cmd(HwOp::Discard, 32, 8, &[])).0, HwStatus::Ok);
+        assert_eq!(m.disk(32, 8), vec![0u8; 8 * SECTOR]);
+        assert_ne!(m.disk(24, 8), vec![0u8; 8 * SECTOR], "the block before the TRIM");
+        let Claim::Tag(t) = hw.claim() else { panic!("no free slot") };
+        assert!(hw.start(t, &data_cmd(HwOp::Read, 1, 8, &[])).is_err(), "a run inside a logical sector");
+        hw.release(t);
+        expect(&m, 0);
+    }
+}
+
 /// Canary: `harvest` not OR-ing into `events` (the cause is cleared and lost,
 /// and the command hangs until the driver dies).
 #[test]
@@ -2749,7 +3197,7 @@ fn a_port_error_raised_by_interrupt_is_not_lost() {
     hw.enable_sleep();
     HARNESS.with(|h| *h.borrow_mut() = Some((m.clone(), &hw as *const Ahci<Mock> as usize)));
     m.with(|m| m.fault = Fault::TaskFile);
-    assert_eq!(read(&hw, 0, 2).0, HwStatus::Io);
+    assert_eq!(read(&hw, 0, 2).0, HwStatus::Medium);
     assert!(!hw.is_dead());
     assert_eq!(read(&hw, 0, 2).0, HwStatus::Ok);
     expect(&m, 0);

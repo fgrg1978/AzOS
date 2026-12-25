@@ -7,7 +7,7 @@ use crate::clk::{self, ClockOps, ClockTree, Parent};
 use crate::effect::EffectSink;
 use crate::fdt::{Fdt, NodeId};
 use crate::fixed::{FixedClock, FixedRegulator};
-use crate::jh7110::{Jh7110Clk, Jh7110Iomux, Jh7110Pll, Jh7110Pmu, Jh7110Reset};
+use crate::jh7110::{Jh7110Clk, Jh7110Iomux, Jh7110Pll, Jh7110Pmu, Jh7110Reset, PadWords};
 use crate::k1::{K1Clk, P1Buck};
 use crate::pd::{self, PowerDomains};
 use crate::pinctrl::{self, Pinctrl};
@@ -167,6 +167,13 @@ impl<M> Storage<M> {
             reg: [const { None }; regulator::MAX_REGULATORS],
             dropped: 0,
         }
+    }
+}
+
+impl<M: Mmio> Storage<M> {
+    /// After [`Self::scan`]: the pad controllers change the words the GPIO driver also writes through `w`.
+    pub fn share_pads(&mut self, w: PadWords) {
+        self.pin.iter_mut().flatten().for_each(|(_, p)| p.share(w));
     }
 }
 

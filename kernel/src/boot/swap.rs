@@ -1,37 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Once, before any task. The partition is claimed before any filesystem is mounted, and no capability names it afterwards. The file is pinned, starts empty, and grows by whole segments. Requests are cut along the file's sector runs, so a segment never goes through the filesystem.
+//! Once, before any task. A `[swap.NAME]` row of the signed topology names the partition by its GUID, and no capability names it afterwards. The file is pinned, starts empty, and grows by whole segments. Requests are cut along the file's sector runs, so a segment never goes through the filesystem.
 //! FAT32 ends below 4 GiB and is never sparse. azvol's copy on write is why the blocks are fixed first and written only directly afterwards. Quiet block I/O because the partition belongs to no filesystem, and a pinned file's cached copies can go stale unseen. One `Rule::SwapOut` per storm: `Admit` when a segment went out, `Refuse` when none did.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use azos_decision::{Rule, Verdict};
+use azos_drv_api::block::{BlockDev, BlockError};
+use azos_drv_api::partition::GuidText;
+use azos_drv_block::blkdev::Medium;
+use azos_drv_block::registry::{self, Disk, Unclaimed};
 use azos_records::kwarn;
 use azos_mm::swap::{Policy, Run, SwapDev, SwapRecord, SECTOR};
 use azos_mm::swap_extents::{Bounds, Extents, Grant, RunIo, RunsDev};
 use azos_mm::swap_hold::Hold;
 use azos_syscall::swap_ctl::Refused;
+use azos_sync::SpinLock;
 
 use crate::kprintln;
 
 const _: () = assert!(azos_mm::swap_hold::ROW_MAX == azos_abi::cap::swap_name::MAX);
 
-static AREA_START: AtomicU64 = AtomicU64::new(0);
+/// The partition, on whichever disk it is.
+static AREA: SpinLock<Option<(Medium, u64)>> = SpinLock::new(None);
 
 struct BlockQueue;
 
+impl BlockQueue {
+    fn run(&self, f: impl FnOnce(&mut Medium, u64) -> Result<(), BlockError>) -> Result<(), ()> {
+        let (mut disk, start) = (*AREA.lock()).ok_or(())?;
+        f(&mut disk, start).map_err(|_| ())
+    }
+}
+
 impl SwapDev for BlockQueue {
     fn write(&self, sector: u64, buf: &[u8]) -> Result<(), ()> {
-        azos_drv_block::blkdev::write_quiet(AREA_START.load(Ordering::Relaxed) + sector, (buf.len() / SECTOR) as u32, buf)
+        self.run(|disk, start| disk.write(start + sector, buf))
     }
 
     fn read(&self, sector: u64, buf: &mut [u8]) -> Result<(), ()> {
-        azos_drv_block::blkdev::read_quiet(AREA_START.load(Ordering::Relaxed) + sector, (buf.len() / SECTOR) as u32, buf)
+        self.run(|disk, start| disk.read(start + sector, buf))
     }
 
     /// SD/eMMC has none. The segment is overwritten later.
     fn discard(&self, sector: u64, sectors: u32) -> Result<(), ()> {
-        azos_drv_block::blkdev::discard(&[(AREA_START.load(Ordering::Relaxed) + sector, sectors)]).map_err(|_| ())
+        self.run(|disk, start| disk.discard(&[(start + sector, sectors)]))
     }
 }
 
@@ -88,20 +101,42 @@ fn boot_key() -> Option<[u8; 32]> {
     }
 }
 
-/// A no-op unless the backend is the partition. Unseeded entropy leaves swap off.
+/// After the topology, before the first task. A no-op unless the backend is the partition. No row, or unseeded entropy, leaves swap off: a partition is not swap because its type says so.
 pub(crate) fn install_swap() {
     if !azos_limits::MM_SWAP_BACKEND_PARTITION {
         return;
     }
-    let Some((start, sectors)) = azos_drv_block::partition::claim_swap() else {
-        kprintln!("[SWAP] no swap partition");
+    let rows = azos_topology::get().map_or(&[][..], |t| t.swaps());
+    let mut rows = rows.iter().filter(|s| s.volume.as_bytes().is_empty());
+    let Some(row) = rows.next() else {
+        kprintln!("[SWAP] no swap row names a partition: swap stays off");
         return;
     };
+    for extra in rows {
+        kwarn!("[SWAP] row {}: there is one swap area, and row {} has it", extra.name.as_str(), row.name.as_str());
+    }
+    let guid = GuidText(&row.partition);
     let Some(mut key) = boot_key() else { return };
-    AREA_START.store(start, Ordering::Relaxed);
-    let slots = azos_mm::pager::swap_attach(&DEV, sectors, &key, Policy { pinned, record, tamper });
+    let taken = registry::claim_swap(&row.partition)
+        .and_then(|(disk, start, sectors)| Medium::quiet(disk).map(|m| (m, start, sectors)).ok_or(Unclaimed::Absent));
+    let (disk, start, sectors) = match taken {
+        Ok(area) => area,
+        Err(why) => {
+            kwarn!("[SWAP] row {}: partition {} {}: swap stays off", row.name.as_str(), guid, match why {
+                Unclaimed::Absent => "is on no disk, or on two",
+                Unclaimed::NotSwap => "is not of type swap, and what is on it would be lost",
+            });
+            azos_crypto::ct::secure_zero(&mut key);
+            return;
+        }
+    };
+    *AREA.lock() = Some((disk, start));
+    let attached = azos_mm::pager::swap_attach(&DEV, sectors, &key, Policy { pinned, record, tamper });
     azos_crypto::ct::secure_zero(&mut key);
-    kprintln!("[SWAP] partition LBA {} + {}: {} segment slots, encrypted", start, sectors, slots);
+    match attached {
+        Ok(slots) => kprintln!("[SWAP] {}: partition {}, LBA {} + {}: {} segment slots, encrypted", row.name.as_str(), guid, start, sectors, slots),
+        Err(e) => kwarn!("[SWAP] {}: partition {}: {}: swap stays off", row.name.as_str(), guid, why_off(e)),
+    }
 }
 
 const SEGMENT: usize = azos_mm::zpool::SEGMENT_BYTES;
@@ -117,15 +152,32 @@ const _: () = assert!(
 /// The block queue as the medium of an area made of runs. Quiet block I/O: the sectors belong to no filesystem's cache. `FILE`: the area is a swap file, which grows and shrinks.
 struct Blk<const FILE: bool>;
 
+/// The disk of the extents, once the volume is known. A swap file is on the boot disk: its filesystem names no other's sectors.
+static EXT_DISK: SpinLock<Option<Medium>> = SpinLock::new(None);
+
+impl<const FILE: bool> Blk<FILE> {
+    fn medium() -> Option<Medium> {
+        if FILE { Medium::quiet(Disk::Boot) } else { *EXT_DISK.lock() }
+    }
+
+    fn run(f: impl FnOnce(&mut Medium) -> Result<(), BlockError>) -> Result<(), ()> {
+        f(&mut Self::medium().ok_or(())?).map_err(|_| ())
+    }
+}
+
 impl<const FILE: bool> RunIo for Blk<FILE> {
     const RESIZABLE: bool = FILE;
 
-    fn write(&self, lba: u64, sectors: u32, buf: &[u8]) -> Result<(), ()> {
-        azos_drv_block::blkdev::write_quiet(lba, sectors, buf)
+    fn disk(&self) -> Option<u32> {
+        Self::medium()?.disk_start().map(|(disk, _)| disk)
     }
 
-    fn read(&self, lba: u64, sectors: u32, buf: &mut [u8]) -> Result<(), ()> {
-        azos_drv_block::blkdev::read_quiet(lba, sectors, buf)?;
+    fn write(&self, lba: u64, _sectors: u32, buf: &[u8]) -> Result<(), ()> {
+        Self::run(|d| d.write(lba, buf))
+    }
+
+    fn read(&self, lba: u64, _sectors: u32, buf: &mut [u8]) -> Result<(), ()> {
+        Self::run(|d| d.read(lba, buf))?;
         if canary!("swap-read-flip") {
             buf[0] ^= 1;
         }
@@ -133,7 +185,7 @@ impl<const FILE: bool> RunIo for Blk<FILE> {
     }
 
     fn discard(&self, lba: u64, sectors: u32) -> Result<(), ()> {
-        azos_drv_block::blkdev::discard(&[(lba, sectors)]).map_err(|_| ())
+        Self::run(|d| d.discard(&[(lba, sectors)]))
     }
 
     /// A grow the file system or the map cannot follow is undone. The map is replaced whole, after the file changed. It is the only name for the file's sectors.
@@ -187,16 +239,24 @@ pub(crate) fn install_swap_file() {
         return;
     }
     let first = (azos_mm::swap::GROW_SLOTS * SEGMENT / SECTOR) as u64;
-    let slots = if FILE_DEV.resize(first).is_ok() {
-        azos_mm::pager::swap_attach(&FILE_DEV, first, &key, Policy { pinned, record, tamper })
-    } else {
-        0
-    };
+    let grown = FILE_DEV.resize(first).is_ok();
+    let attached = grown.then(|| azos_mm::pager::swap_attach(&FILE_DEV, first, &key, Policy { pinned, record, tamper }));
     azos_crypto::ct::secure_zero(&mut key);
-    if slots == 0 {
-        kprintln!("[SWAP] swap file {}: no room for its first {} segments: swap stays off", azos_limits::MM_SWAP_FILE_PATH, azos_mm::swap::GROW_SLOTS);
-    } else {
-        kprintln!("[SWAP] file {}: {} segment slots to start, grows and shrinks by {}, encrypted", azos_limits::MM_SWAP_FILE_PATH, slots, azos_mm::swap::GROW_SLOTS);
+    match attached {
+        None => kprintln!("[SWAP] swap file {}: no room for its first {} segments: swap stays off", azos_limits::MM_SWAP_FILE_PATH, azos_mm::swap::GROW_SLOTS),
+        Some(Ok(slots)) => kprintln!("[SWAP] file {}: {} segment slots to start, grows and shrinks by {}, encrypted", azos_limits::MM_SWAP_FILE_PATH, slots, azos_mm::swap::GROW_SLOTS),
+        Some(Err(e)) => kwarn!("[SWAP] swap file {}: {}: swap stays off", azos_limits::MM_SWAP_FILE_PATH, why_off(e)),
+    }
+}
+
+/// Why an area that was found is not used, for the boot log.
+fn why_off(e: azos_mm::swap_extents::AttachError) -> &'static str {
+    use azos_mm::swap_extents::AttachError;
+    match e {
+        AttachError::NoMemory => "no memory for the buffer of one segment that a restore reads into when nothing has room",
+        AttachError::Empty => "it does not hold one segment",
+        AttachError::Busy => "another area is attached",
+        _ => "refused",
     }
 }
 
@@ -208,20 +268,25 @@ static EXT_AREA: RunsDev<EXT_RUNS, Blk<false>> = RunsDev::new(Blk);
 /// The volume's hold lives as long as the area is attached: dropping it frees the blocks. Only the row it was made for gives it back.
 static EXT_HELD: Hold<azos_fs::azvol_mount::SwapExtents> = Hold::new();
 
-/// What the azvol mount handed over, with the partition it lies in.
+/// What the azvol mount handed over, with its volume's number (as `azos_devif::volume` counts) and where its partition is.
 struct Volume<'a> {
     object: &'a azos_fs::azvol_mount::SwapExtents,
-    partition: u8,
+    number: u8,
+    disk: u32,
+    bounds: Bounds,
 }
 
 impl Extents for Volume<'_> {
     fn volume(&self) -> u8 {
-        self.partition
+        self.number
+    }
+
+    fn disk(&self) -> u32 {
+        self.disk
     }
 
     fn bounds(&self) -> Bounds {
-        let (part_start, part_sectors) = azos_drv_block::partition::extent(self.partition as u32 - 1).unwrap_or((0, 0));
-        Bounds { device_sectors: azos_drv_block::blkdev::capacity_sectors(), part_start, part_sectors }
+        self.bounds
     }
 
     fn runs(&self, out: &mut [Run]) -> Result<usize, ()> {
@@ -273,13 +338,26 @@ pub(crate) fn swap_on(name: &[u8]) -> Result<usize, SwapCtl> {
     if EXT_HELD.is_held() {
         return Err(SwapCtl::Busy);
     }
+    let Some((disk, part_start, part_sectors)) = registry::find(&volume.partition) else {
+        kwarn!("[SWAP] volume {}: its partition is on no disk, or on two", row.volume.as_str());
+        return Err(SwapCtl::NoVolume);
+    };
+    let medium = Medium::quiet(disk).ok_or(SwapCtl::NoVolume)?;
+    let bounds = Bounds { device_sectors: medium.geometry().sectors, part_start, part_sectors };
+    *EXT_DISK.lock() = Some(medium);
+    let number = topo.volumes().iter().position(|v| v.name == volume.name).map_or(0, |n| n as u8 + 1);
     let want = (azos_mm::zpool::SWAP_SEGMENTS * SEGMENT / SECTOR) as u64;
     let object = azos_fs::azvol_mount::swap_extents_open(row.volume.as_bytes(), want).map_err(|e| {
         kprintln!("[SWAP] volume {}: {:?}", row.volume.as_str(), e);
         SwapCtl::Refused
     })?;
-    let grant = Grant::for_volume(volume.partition);
-    let ext = Volume { object: &object, partition: volume.partition };
+    // The mount says which disk the blocks are on, and the area refuses any but its own.
+    let Ok(disk) = object.disk() else {
+        kprintln!("[SWAP] volume {}: its blocks are no plain sectors of a disk", row.volume.as_str());
+        return Err(SwapCtl::Refused);
+    };
+    let grant = Grant::for_volume(number);
+    let ext = Volume { object: &object, number, disk, bounds };
     let slots = azos_mm::pager::swap_attach_extents(Some(&grant), &ext, &EXT_AREA, draw_key, Policy { pinned, record, tamper })
         .map_err(SwapCtl::Attach)?;
     EXT_HELD.put(name, object).map_err(|_| SwapCtl::Busy)?;

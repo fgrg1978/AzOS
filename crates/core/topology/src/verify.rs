@@ -167,6 +167,15 @@ pub fn config_sig_message(
     m
 }
 
+/// The device a `CONFIG.SIG` sidecar names, unchecked. For [`verify_config_sig`] over a file this machine took over
+/// ([`crate::adopted`]), and for the check that takes it over.
+pub fn config_sig_device(sidecar: &[u8]) -> Option<[u8; crate::device_record::DEVICE_ID_LEN]> {
+    if sidecar.len() != CONFIG_SIG_LEN {
+        return None;
+    }
+    sidecar[8..].first_chunk().copied()
+}
+
 /// Check a `CONFIG.SIG` sidecar over `ini` for THIS device: the counter it
 /// signs on success. The caller compares it with the floor; this function
 /// knows nothing about the floor.

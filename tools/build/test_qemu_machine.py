@@ -78,9 +78,16 @@ class QemuMachine(unittest.TestCase):
         self.assertEqual(conf.get("DRV_DISPLAY_RAMFB"), "y")
         self.assertIn("-device ramfb", line)
         self.assertNotIn("-nographic", line)
-        line, _ = machine(self.td.name, "aarch64", "desktop", ["CONFIG_FB_GENERIC=y"])
-        self.assertIn("-device virtio-gpu-device -device virtio-keyboard-device -device virtio-mouse-device", line)
-        self.assertNotIn("-nographic", line)
+        for isa in ("aarch64", "x86_64"):
+            with self.subTest(isa=isa):
+                line, conf = machine(self.td.name, isa, "desktop")
+                self.assertEqual((conf.get("FB_GENERIC"), conf.get("COMPOSITOR")), ("y", "y"))
+                self.assertIn("-device virtio-gpu-device -device virtio-keyboard-device -device virtio-mouse-device", line)
+                self.assertIn("-global virtio-mmio.force-legacy=false", line)
+                self.assertNotIn("-nographic", line)
+        line, _ = machine(self.td.name, "x86_64", "generic")
+        self.assertIn("-nographic", line)
+        self.assertNotIn("virtio-gpu", line)
         line, _ = machine(self.td.name, "aarch64", "generic")
         self.assertIn("-nographic", line)
         self.assertNotIn("virtio-gpu", line)
@@ -117,9 +124,9 @@ class QemuMachine(unittest.TestCase):
                 self.assertNotIn("-kernel", args)
                 self.assertIn("if=pflash,format=raw,unit=0,readonly=on,file=code.fd", args)
                 self.assertTrue(any(a.startswith("if=pflash,format=raw,unit=1,file=") for a in args))
-                self.assertTrue(any(a.startswith("file=fat:") and a.endswith("id=esp") for a in args))
+                self.assertFalse(any("fat:" in a for a in args), "the firmware and the kernel read one disk")
                 self.assertTrue(any(a.startswith("file=") and a.endswith("id=efi-nvme") for a in args))
-                self.assertIn("nvme,serial=azos-efi,drive=efi-nvme", args)
+                self.assertIn("nvme,serial=azos-efi,drive=efi-nvme,bootindex=1", args)
                 self.assertIn("virtio-net-pci,disable-legacy=on,netdev=net0", args)
                 self.assertNotIn("virtio-net-device,netdev=net0", args)
 
@@ -164,8 +171,8 @@ class QemuMachine(unittest.TestCase):
                                  env=dict(os.environ, ROW_DIR=td, REPO_ROOT=ROOT,
                                           PATH=td + os.pathsep + os.environ["PATH"]))
             self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertEqual(run.stdout.count("FAIL"), 3, run.stdout)
-            self.assertEqual(run.stdout.count("missing required firmware: OVMF_CODE, OVMF_VARS"), 3)
+            self.assertEqual(run.stdout.count("FAIL"), 5, run.stdout)
+            self.assertEqual(run.stdout.count("missing required firmware: OVMF_CODE, OVMF_VARS"), 5)
             self.assertNotIn("SKIP", run.stdout)
             self.assertNotIn("PASS", run.stdout)
 
@@ -190,6 +197,48 @@ class QemuMachine(unittest.TestCase):
                     self.assertEqual(args[args.index("-cpu") + 1], "rv64,h=true,v=true,zkr=on")
                     args = qemu_command(self.td.name, "riscv64", preset, selection, "QEMU_RISCV64_UNSLID=1")
                     self.assertEqual(args[args.index("-cpu") + 1], "rv64,h=true,zkr=off,v=true")
+
+    def system(self, isa, preset, *make_vars):
+        cfg = os.path.join(self.td.name, f"{isa}-{preset}.config")
+        out = subprocess.run(["make", "-s", f"print-QEMU_SYSTEM_{isa}", f"SYSTEM_KCONFIG={cfg}", f"KCONFIG_ISA={isa}",
+                              "QEMU_ACCEL=tcg", *make_vars],
+                             cwd=ROOT, env=dict(os.environ, AZOS_OUT=self.td.name), capture_output=True, text=True)
+        return out.returncode, shlex.split(out.stdout), out.stderr
+
+    def test_a_pci_disk_brings_the_iommu_of_each_isa(self):
+        unit = {"riscv64": ["-device", "riscv-iommu-pci"], "aarch64": ["iommu=smmuv3"],
+                "x86_64": ["-device", "amd-iommu,dma-remap=on"]}
+        disk = {"nvme": "nvme,serial=azos-disk,drive=hd0", "sata": "ide-hd,drive=hd0,bus=sata.0"}
+        for isa in ("riscv64", "aarch64", "x86_64"):
+            _, conf = machine(self.td.name, isa, "desktop")
+            self.assertEqual((conf.get("DRV_NVME"), conf.get("DRV_AHCI"), conf.get("DMA_MASTER_NEEDS_IOMMU")), ("y", "y", "y"), isa)
+            rc, plain, err = self.system(isa, "desktop")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("virtio-blk-device,drive=hd0", plain)
+            self.assertFalse(any("iommu" in a for a in plain), f"{isa}: {plain}")
+            for kind, dev in disk.items():
+                with self.subTest(isa=isa, disk=kind):
+                    rc, args, err = self.system(isa, "desktop", f"QEMU_DISK={kind}")
+                    self.assertEqual(rc, 0, err)
+                    self.assertIn(dev, args)
+                    self.assertNotIn("virtio-blk-device,drive=hd0", args)
+                    if isa == "aarch64":
+                        self.assertTrue(args[args.index("-M") + 1].endswith(",iommu=smmuv3"), args)
+                    else:
+                        at = args.index(unit[isa][1])
+                        self.assertEqual(args[at - 1], "-device")
+                        self.assertLess(at, args.index(dev), "the unit comes before the disk on the bus")
+                    if isa == "x86_64":
+                        self.assertEqual(args[args.index("-M") + 1], "q35")
+                        self.assertIn("virtio-net-pci,disable-legacy=on,netdev=net0", args)
+                        self.assertNotIn("virtio-net-device,netdev=net0", args)
+                    rc, bare, err = self.system(isa, "desktop", f"QEMU_DISK={kind}", "QEMU_IOMMU=off")
+                    self.assertEqual(rc, 0, err)
+                    self.assertIn(dev, bare)
+                    self.assertFalse(any("iommu" in a for a in bare), f"{isa}: {bare}")
+        rc, _, err = self.system("riscv64", "desktop", "QEMU_DISK=scsi")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("QEMU_DISK is one of virtio nvme sata", err)
 
     def test_other_isas_keep_their_cpu_models(self):
         for isa, cpu in (("aarch64", "max,pauth=on"), ("x86_64", "max")):

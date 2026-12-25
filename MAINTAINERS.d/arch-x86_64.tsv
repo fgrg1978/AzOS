@@ -4,6 +4,10 @@
 tools/lint/x86_64_simd_free_check.sh	arch-x86_64
 tools/lint/x86_64_direct_calls_check.sh	arch-x86_64
 tests/host/x86-platform-tests/**	arch-x86_64
+userspace/lib/aml/**	arch-x86_64
+tests/host/aml-tests/**	arch-x86_64
+userspace/services/acpid/**	arch-x86_64
+tests/host/acpid-tests/**	arch-x86_64
 config/arch/Kconfig.isa-x86_64	arch-x86_64
 sdk/targets/x86_64-unknown-azos.json	arch-x86_64
 arch/x86_64/**	arch-x86_64

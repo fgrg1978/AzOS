@@ -99,6 +99,8 @@ pub enum Fail {
     Pipe,
     /// No DMA memory for the buffers.
     NoMemory,
+    /// The adapter brings no address, and the board has neither a seed nor entropy to make one.
+    NoAddress,
     /// The configuration or a string is not what a CDC function of this kind has.
     Descriptor,
     /// The union descriptor names another data interface than the claimed one.
@@ -649,7 +651,7 @@ impl<'q> Bind<'q> {
                 OK
             }
             CLASS_DATA if sub == 0 => match self.comm {
-                Some(m) if m.slot() == c.slot() && m.generation() == c.generation() && self.data.is_none() => {
+                Some(m) if m.same_device(c) && self.data.is_none() => {
                     self.data = Some(c);
                     OK
                 }
@@ -945,6 +947,7 @@ struct RxBuf {
 pub struct CdcNet<'q, M: Memory, C: Clock> {
     mem: M,
     clock: C,
+    /// Highest bus address of the claim's controller ([`Memory::aim`]).
     mask: u64,
     rings: &'q [PipeRings],
     state: State,
@@ -982,12 +985,12 @@ pub struct CdcNet<'q, M: Memory, C: Clock> {
 }
 
 impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
-    /// A function with no device. `mask` is the DMA mask; `rings` are the pipe rings indexed by pipe number.
-    pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings]) -> Self {
+    /// A function with no device. `rings` are the pipe rings indexed by pipe number.
+    pub fn new(mem: M, clock: C, rings: &'q [PipeRings]) -> Self {
         CdcNet {
             mem,
             clock,
-            mask,
+            mask: 0,
             rings,
             state: State::Idle,
             kind: None,
@@ -1061,6 +1064,11 @@ impl<'q, M: Memory, C: Clock> CdcNet<'q, M, C> {
     /// The claim owed a strike: setup failed, timed out, or lost a run of transfers, and the driver gave up.
     pub fn strike_owed(&mut self) -> Option<Claim> {
         self.owed.take()
+    }
+
+    /// No request of the setup runs: only a completion or a caller gives the next [`service`](Self::service) something to do.
+    pub fn at_rest(&self) -> bool {
+        !self.gone && !matches!(self.state, State::Claimed | State::Setup)
     }
 
     /// Received buffers still hold frames (as of the last [`CdcNet::service`] or [`CdcNet::recv`]).
@@ -1640,6 +1648,10 @@ impl<M: Memory, C: Clock> UsbClass for CdcNet<'_, M, C> {
             (CLASS_COMM, SUBCLASS_NCM) => Some(Kind::Ncm),
             _ => None,
         };
+        if self.state == State::Idle {
+            let Some(mask) = self.mem.aim(Claim(claim).controller()) else { return Out::new(UNSUPPORTED, 0) };
+            self.mask = mask;
+        }
         let code = self.bind.attach(claim, vid_pid, triple, |s| s == SUBCLASS_ECM || s == SUBCLASS_NCM);
         if code == OK {
             if kind.is_some() {
@@ -1706,6 +1718,7 @@ enum Holder {
 pub struct CdcAcm<'q, M: Memory, C: Clock> {
     mem: M,
     clock: C,
+    /// Highest bus address of the claim's controller ([`Memory::aim`]).
     mask: u64,
     rings: &'q [PipeRings],
     state: State,
@@ -1732,11 +1745,11 @@ pub struct CdcAcm<'q, M: Memory, C: Clock> {
 }
 
 impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
-    pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings]) -> Self {
+    pub fn new(mem: M, clock: C, rings: &'q [PipeRings]) -> Self {
         CdcAcm {
             mem,
             clock,
-            mask,
+            mask: 0,
             rings,
             state: State::Idle,
             bind: Bind::new(),
@@ -1780,6 +1793,11 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
         self.bind.vid_pid
     }
 
+    /// The data interface's claim, and the device's ids.
+    pub fn data(&self) -> Option<(Claim, u32)> {
+        self.bind.data.map(|c| (c, self.bind.vid_pid))
+    }
+
     pub fn stats(&self) -> AcmStats {
         self.stats
     }
@@ -1818,6 +1836,12 @@ impl<'q, M: Memory, C: Clock> CdcAcm<'q, M, C> {
 
     pub fn strike_owed(&mut self) -> Option<Claim> {
         self.owed.take()
+    }
+
+    /// No request of the setup runs: only a completion or a caller gives the next [`service`](Self::service) something to do.
+    pub fn at_rest(&self) -> bool {
+        let asked = self.state == State::Ready && !self.line_busy && (self.want_line.is_some() || self.want_dtr.is_some());
+        !self.gone && !asked && !matches!(self.state, State::Claimed | State::Setup)
     }
 
     pub fn session_wanted(&self) -> Option<Claim> {
@@ -2095,6 +2119,10 @@ impl<M: Memory, C: Clock> UsbClass for CdcAcm<'_, M, C> {
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         if self.gone || !matches!(self.state, State::Idle | State::Claimed) {
             return Out::new(BUSY, 0);
+        }
+        if self.state == State::Idle {
+            let Some(mask) = self.mem.aim(Claim(claim).controller()) else { return Out::new(UNSUPPORTED, 0) };
+            self.mask = mask;
         }
         let code = self.bind.attach(claim, vid_pid, triple, |s| s == SUBCLASS_ACM);
         if code == OK {

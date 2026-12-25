@@ -995,12 +995,19 @@ pub fn table_holds_host_badge_right(table: &CapTable, key: u16, badge: u32, need
 }
 
 /// [`table_holds_host_badge_right`] without the containment step. The caller refuses one level down.
+/// A capability of a disk that was taken out is not held, even if the disk is back.
 pub fn table_holds_host_badge_right_uncontained(table: &CapTable, key: u16, badge: u32, need: CapPerms) -> bool {
+    let now = if key == azos_common::devgen::KEY_BLOCK { azos_common::devgen::current(key, badge) } else { 0 };
     table
         .handles_where(ty::ENDPOINT, move |r, b, perms| {
             b == badge && perms.contains(need) && host_key_of_ref(r) == Some(key)
         })
-        .any(|h| table.hosted_admits(h, need, 0))
+        .any(|h| {
+            table.hosted_admits(h, need, 0)
+                && (key != azos_common::devgen::KEY_BLOCK
+                    || cfg!(feature = "endpoint-block-gen-unchecked-canary")
+                    || table.ext_of(h).map_or(0, |e| e.gen) == now)
+        })
 }
 
 /// The badge of the endpoint `handle` names, if it passes what [`table_holds_host_badge_right_uncontained`] asks of a capability to `key`.
@@ -1510,7 +1517,7 @@ fn lookup_group(r: u32) -> Result<(u32, bool), EndpointCapError> {
 /// Last destination a task resolved, plus the cap-slot word and `LOOKUP[i]` (`IPC_RESOLVE_CACHE`). A hit requires both words unchanged and containment off.
 /// Keyed by TID, cleared at exit and exec. Only that task writes it, key cleared first and stored last, so the words are `Relaxed`.
 pub mod resolve_cache {
-    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering::Relaxed};
 
     use azos_abi::cap::CapHandle;
 
@@ -1521,16 +1528,19 @@ pub mod resolve_cache {
     pub const ENABLED: bool = azos_limits::IPC_RESOLVE_CACHE;
 
     const SLOTS: usize = azos_sched::task::MAX_TASKS;
+    const NO_SERVER: u16 = u16::MAX;
+    const _: () = assert!(SLOTS < NO_SERVER as usize);
 
     /// One task slot, one 32-byte line.
     #[repr(C, align(32))]
     struct Entry {
-        /// `(tid << 32) | cap_raw`. 0 is empty. A null handle never fills.
+        /// The handle word, whole: two generations of a slot differ above bit 31 too. 0 is empty. A null handle never fills.
         key: AtomicU64,
+        tid: AtomicU32,
         /// Table slot the word was read from.
-        table: AtomicU32,
-        /// Serving task's slot at fill (`u32::MAX` if none). A hint for [`hit_at`]. Lives in the line's padding.
-        server: AtomicU32,
+        table: AtomicU16,
+        /// Serving task's slot at fill ([`NO_SERVER`] if none). A hint for [`hit_at`].
+        server: AtomicU16,
         /// Cap slot word the resolution accepted.
         cap: AtomicU64,
         /// `LOOKUP[i]` as the resolution accepted it.
@@ -1540,17 +1550,17 @@ pub mod resolve_cache {
     const EMPTY: Entry =
         Entry {
             key: AtomicU64::new(0),
-            table: AtomicU32::new(0),
-            server: AtomicU32::new(u32::MAX),
+            tid: AtomicU32::new(0),
+            table: AtomicU16::new(0),
+            server: AtomicU16::new(NO_SERVER),
             cap: AtomicU64::new(0),
             lookup: AtomicU64::new(0),
         };
     static ENTRIES: [Entry; if ENABLED { SLOTS } else { 0 }] = [EMPTY; if ENABLED { SLOTS } else { 0 }];
 
     #[inline(always)]
-    fn key(tid: u32, cap_raw: azos_abi::cap::HandleWord) -> Option<u64> {
-        let h = CapHandle::from_word(cap_raw)?;
-        Some((u64::from(tid) << 32) | h.to_word() as u64)
+    fn key(cap_raw: azos_abi::cap::HandleWord) -> Option<u64> {
+        CapHandle::from_word(cap_raw).filter(|h| !h.is_null()).map(CapHandle::to_wire)
     }
 
     /// Last destination `tid` in slot `idx` resolved for `cap_raw`, if both words still match and containment is off.
@@ -1566,7 +1576,7 @@ pub mod resolve_cache {
             return None;
         }
         let e = ENTRIES.get(idx)?;
-        if e.key.load(Relaxed) != key(tid, cap_raw)? {
+        if e.key.load(Relaxed) != key(cap_raw)? || e.tid.load(Relaxed) != tid {
             return None;
         }
         // A revoked ancestor is in the warrant, not the slot word. While a revocation is in flight the full resolution decides. Asked before the load.
@@ -1585,7 +1595,11 @@ pub mod resolve_cache {
         if lw != e.lookup.load(Relaxed) || crate::cap::degraded_active() {
             return None;
         }
-        Some((Dest { r, owner: lw as u32, charge: 0, badge: 0, grouped: lw >> super::GROUPED_SHIFT != 0 }, e.server.load(Relaxed)))
+        let server = match e.server.load(Relaxed) {
+            NO_SERVER => u32::MAX,
+            s => s.into(),
+        };
+        Some((Dest { r, owner: lw as u32, charge: 0, badge: 0, grouped: lw >> super::GROUPED_SHIFT != 0 }, server))
     }
 
     /// Keep `d` with the two words it was read from, if they still say that. A badged destination is never kept: a hit would have to carry its badge.
@@ -1610,11 +1624,12 @@ pub mod resolve_cache {
             return;
         }
         e.key.store(0, Relaxed);
-        e.table.store(table as u32, Relaxed);
-        e.server.store(azos_sched::idx_for_tid(d.owner).map_or(u32::MAX, |s| s as u32), Relaxed);
+        e.tid.store(tid, Relaxed);
+        e.table.store(table as u16, Relaxed);
+        e.server.store(azos_sched::idx_for_tid(d.owner).map_or(NO_SERVER, |s| s as u16), Relaxed);
         e.cap.store(w, Relaxed);
         e.lookup.store(lw, Relaxed);
-        if let Some(key) = key(tid, cap_raw) {
+        if let Some(key) = key(cap_raw) {
             e.key.store(key, Relaxed);
         }
     }
@@ -1636,8 +1651,9 @@ pub mod resolve_cache {
 
     /// `(tid, cap_raw)` slot `idx` holds, if any.
     pub fn cached(idx: usize) -> Option<(u32, azos_abi::cap::HandleWord)> {
-        let k = ENTRIES.get(idx)?.key.load(Relaxed);
-        (k != 0).then_some(((k >> 32) as u32, (k & u64::from(u32::MAX)) as azos_abi::cap::HandleWord))
+        let e = ENTRIES.get(idx)?;
+        let k = e.key.load(Relaxed);
+        (k != 0).then_some((e.tid.load(Relaxed), k as azos_abi::cap::HandleWord))
     }
 }
 
@@ -2210,7 +2226,7 @@ pub fn __endpoint_set_next_gen_for_tests(i: usize, next_gen: u32) {
 /// Who a message's data passed through. Principal, scope and envelope are plain atomics, no lock on the send path.
 /// `SYS_IPC_FAST_*` has no label word, so [`label::accepted`] and [`label::answering`] read it from the tasks. Only a one-shot declassify warrant lowers a label.
 pub mod label {
-    use azos_abi::ipc_msg::{principal_bit, send_label};
+    use azos_abi::ipc_msg::{principal_bit, send_label, LABEL_KNOWN};
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
     /// `IPC_LABELS`. Off, every function below answers "no label" and the tables have no slots.
@@ -2223,6 +2239,19 @@ pub mod label {
 
     static PRINCIPAL: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
     static SCOPE: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    /// In a scope word: an IPC request or a call guard set this scope, and no socket request replaces it. Never part of a label.
+    const SERVING: u32 = 1 << 31;
+    /// A scope word's upper half: labels read off sockets by a task that does not keep its requests [`apart`]. No accept, reply or read takes them out.
+    const KEPT_SHIFT: u32 = 16;
+    const KEPT: u32 = LABEL_KNOWN << KEPT_SHIFT;
+    /// In a scope word: a call guard set it, and no accept or reply has replaced it since.
+    const GUARD: u32 = 1 << 30;
+    /// In the scope word of the task [`set_apart`] named: its row keeps its requests apart. In the word, so the fast
+    /// path reads it from the line it writes.
+    const APART: u32 = 1 << 29;
+    /// What no accept, reply or request takes out of a word.
+    const STICKY: u32 = KEPT | APART;
+    const _: () = assert!(LABEL_KNOWN < 1 << KEPT_SHIFT && STICKY & (SERVING | GUARD) == 0 && KEPT & APART == 0);
     static ENVELOPE: [AtomicU8; KINDS] = [const { AtomicU8::new(0) }; KINDS];
 
     fn slot(tid: u32) -> Option<usize> {
@@ -2244,7 +2273,8 @@ pub mod label {
     }
 
     /// The thread in slot `from` execs, and its process's leader in `to` runs the image: it sheds neither who the thread
-    /// was besides the process nor what it had read. The leader's own scope was the old image's.
+    /// was besides the process nor what it had read. The leader's own scope was the old image's. The new image declared no
+    /// [`apart`], so its socket reads add to its scope.
     #[cfg(any(test, feature = "personality-linux"))]
     pub fn carry(from: usize, to: usize) {
         if cfg!(feature = "exec-principal-lost-canary") {
@@ -2254,7 +2284,7 @@ pub mod label {
             b.fetch_or(a.load(Ordering::Acquire), Ordering::AcqRel);
         }
         if let (Some(a), Some(b)) = (SCOPE.get(from), SCOPE.get(to)) {
-            b.store(a.load(Ordering::Acquire), Ordering::Release);
+            b.store(a.load(Ordering::Acquire) & !APART, Ordering::Release);
         }
     }
 
@@ -2271,12 +2301,17 @@ pub mod label {
         own | slot(lead).map_or(0, |i| PRINCIPAL[i].load(Ordering::Acquire))
     }
 
+    /// The labels of a scope word, kept or not.
+    fn labels_in(word: u32) -> u32 {
+        (word | (word >> KEPT_SHIFT)) & LABEL_KNOWN
+    }
+
     /// Label of a message `tid` sends: `label`, its principal, and its scope.
     pub fn outgoing(tid: u32, label: u32) -> u32 {
         if !ENABLED {
             return 0;
         }
-        send_label(label | slot(tid).map_or(0, |i| SCOPE[i].load(Ordering::Acquire)), principal_of(tid))
+        send_label(label | slot(tid).map_or(0, |i| labels_in(SCOPE[i].load(Ordering::Acquire))), principal_of(tid))
     }
 
     /// The badge and outgoing label of a call resolved through this handle.
@@ -2293,17 +2328,62 @@ pub mod label {
         if label == 0 { 0 } else { t.take_declassify(h, label).map_or(label, |lowered| label & !lowered) }
     }
 
-    /// `tid` accepted `label`. Its scope is exactly that until it replies.
+    /// `tid` accepted `label`. Its scope is that, and what it keeps of its sockets, until it replies ([`leave`]).
     pub fn enter(tid: u32, label: u32) {
         if let Some(i) = slot(tid) {
-            SCOPE[i].store(label, Ordering::Release);
+            enter_slot(i, label);
         }
     }
 
-    /// `tid` read an answer labelled `label`. The data it works on now includes it.
-    pub fn absorb(tid: u32, label: u32) {
+    /// `tid` replied: out of the request. Its scope is what it keeps of its sockets.
+    pub fn leave(tid: u32) {
         if let Some(i) = slot(tid) {
-            SCOPE[i].fetch_or(label, Ordering::AcqRel);
+            leave_slot(i);
+        }
+    }
+
+    /// `tid` read an answer labelled `label`: data like a socket [`read`], held as one.
+    pub fn absorb(tid: u32, label: u32) {
+        read(tid, label);
+    }
+
+    /// `tid`'s row says it keeps its socket requests apart (`requests_apart`): one request's data never reaches the next.
+    pub fn set_apart(tid: u32, on: bool) {
+        if let Some(i) = slot(tid) {
+            if on {
+                SCOPE[i].fetch_or(APART, Ordering::AcqRel);
+            } else {
+                SCOPE[i].fetch_and(!APART, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// `tid`'s process keeps its requests apart: the row is the process's, and each thread has a scope of its own.
+    pub fn apart(tid: u32) -> bool {
+        slot(azos_sched::group::proc_tid(tid)).is_some_and(|i| SCOPE[i].load(Ordering::Acquire) & APART != 0)
+    }
+
+    /// `tid` took a request of its own off a socket (an unconnected datagram, a new connection). Its label adds to the
+    /// scope. Only a task that keeps its requests [`apart`] starts again from that label, and only outside an IPC
+    /// request or a call guard, whose scope a socket request never lowers.
+    pub fn request(tid: u32, label: u32) {
+        let Some(i) = slot(tid) else { return };
+        if !apart(tid) {
+            return read(tid, label);
+        }
+        let label = label & LABEL_KNOWN;
+        let _ = SCOPE[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            Some(if s & SERVING != 0 { s | label } else { (s & STICKY) | label })
+        });
+    }
+
+    /// `tid` read bytes labelled `label` off a socket. They add to its scope, and stay in it past the next accept or
+    /// reply unless `tid` keeps its requests [`apart`].
+    pub fn read(tid: u32, label: u32) {
+        let Some(i) = slot(tid) else { return };
+        let label = label & LABEL_KNOWN;
+        if label != 0 {
+            SCOPE[i].fetch_or(if apart(tid) { label } else { label << KEPT_SHIFT }, Ordering::AcqRel);
         }
     }
 
@@ -2325,19 +2405,33 @@ pub mod label {
     #[inline(always)]
     pub fn enter_slot(idx: usize, label: u32) {
         if let Some(s) = SCOPE.get(idx) {
-            s.store(label, Ordering::Release);
+            // One step: a ring's pass on another hart may add to the word, or read it.
+            let _ = s.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |w| Some((w & STICKY) | label | SERVING));
         }
     }
 
-    /// [`absorb`] by slot, as [`enter_slot`].
+    /// [`leave`] by slot, as [`enter_slot`].
+    #[inline(always)]
+    pub fn leave_slot(idx: usize) {
+        if let Some(s) = SCOPE.get(idx) {
+            s.fetch_and(STICKY, Ordering::AcqRel);
+        }
+    }
+
+    /// [`absorb`] by slot, as [`enter_slot`]. The opt-in is read from the slot's own word: a thread other than the one
+    /// the row named keeps the answer, the safe side of [`apart`].
     #[inline(always)]
     pub fn absorb_slot(idx: usize, label: u32) {
-        if let Some(s) = SCOPE.get(idx) {
-            s.fetch_or(label, Ordering::AcqRel);
+        let label = label & LABEL_KNOWN;
+        if let (Some(s), true) = (SCOPE.get(idx), label != 0) {
+            let _ = s.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |w| {
+                Some(w | if w & APART != 0 { label } else { label << KEPT_SHIFT })
+            });
         }
     }
 
-    /// Holds `tid`'s scope at `label` and puts the old one back, unless [`enter`] or [`absorb`] moved it meanwhile.
+    /// Holds `tid`'s scope at `label` for one call. The drop gives back the scope it held, plus what was read meanwhile;
+    /// after an accept or a reply inside the call, only what `tid` keeps of its sockets comes back.
     pub struct Scope {
         slot: Option<usize>,
         prev: u32,
@@ -2346,14 +2440,19 @@ pub mod label {
 
     pub fn scope(tid: u32, label: u32) -> Scope {
         let slot = slot(tid);
-        let prev = slot.map_or(0, |i| SCOPE[i].swap(label, Ordering::AcqRel));
-        Scope { slot, prev, set: label }
+        let set = (label & LABEL_KNOWN) | SERVING | GUARD;
+        let swap = |w: u32| Some(set | (w & APART));
+        let prev = slot.map_or(0, |i| SCOPE[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, swap).unwrap_or_else(|w| w));
+        Scope { slot, prev, set: set | (prev & APART) }
     }
 
     impl Drop for Scope {
         fn drop(&mut self) {
             if let Some(i) = self.slot {
-                let _ = SCOPE[i].compare_exchange(self.set, self.prev, Ordering::AcqRel, Ordering::Relaxed);
+                let (prev, set) = (self.prev, self.set);
+                let _ = SCOPE[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |w| {
+                    Some(if w & GUARD != 0 { prev | (w & !set) } else { w | (prev & KEPT) })
+                });
             }
         }
     }
@@ -2401,12 +2500,14 @@ pub mod label {
         }
     }
 
-    /// A fork child keeps the parent's principal and starts with an empty scope.
+    /// A fork child keeps the parent's principal, how it serves requests and every label the parent holds: the bytes are
+    /// in its copy of the memory, so no reply of the child's takes them out. It starts out of any request.
     #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
     pub(super) fn inherit(parent: u32, child: u32) {
         let (Some(p), Some(c)) = (slot(parent), slot(child)) else { return };
         PRINCIPAL[c].store(PRINCIPAL[p].load(Ordering::Acquire), Ordering::Release);
-        SCOPE[c].store(0, Ordering::Release);
+        let opt = if apart(parent) { APART } else { 0 };
+        SCOPE[c].store(opt | labels_in(SCOPE[p].load(Ordering::Acquire)) << KEPT_SHIFT, Ordering::Release);
     }
 
     #[doc(hidden)]

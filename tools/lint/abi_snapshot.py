@@ -47,7 +47,8 @@ major it had. Each surface has a status in the snapshot, `@status`:
            recorded with `--security-break`, which leaves an `@break` row
            with the major and its reason. FROZEN names these surfaces, each
            with one version, and FROZEN_FACTS the facts frozen inside a
-           surface that is not: a status taken back is refused.
+           surface that is not: a status taken back is refused, but for the
+           one reopening a line of abi_thaws.tsv names (abi_thaws.py).
 
 The check also compares the tree with the table of the merge base with main
 (`--against REV`, or $ABI_BASE, names another): a frozen fact changed in the
@@ -79,6 +80,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import abi_thaws  # noqa: E402
 import driver_envs  # noqa: E402
 
 REPO = azos_tools.ROOT
@@ -162,6 +164,9 @@ SURFACES = [
     ("abi_power", [ABI], [Src(A + "power.rs")]),
     ("abi_sensor", [ABI], [Src(A + "sensor_sample.rs")]),
     ("abi_net", [ABI], [Src(A + "net.rs")]),
+    ("abi_guid", [ABI], [Src(A + "guid.rs")]),
+    # Places kept on the frozen surfaces: a constant moves to its surface, with the minor raised, when it is served.
+    ("abi_reserved", [ABI], [Src(A + "reserved.rs")]),
     ("nicq", [ABI], [Src(A + "nic_queue.rs")]),
     # The Linux personality's: never frozen.
     ("abi_foreign", [ABI], [Src(A + "foreign.rs"), Src(A + "personality.rs")]),
@@ -975,8 +980,8 @@ FOREIGN_FACTS = {
     "abi_types": re.compile(r"variant Place::Cursor$|(?:struct Cursor|field Cursor\.\w+|fn Cursor::\w+)$"),
 }
 NEVER_FROZEN = ("cap_internal", "abi_foreign", "libsys", "kconfig")
-# The frozen surfaces. The table's `@status` says so too; one set back there is refused.
-FROZEN = ("errors", "spawn_req", "startup", "ipc_msg", "abi_types", "records", "rpc")
+# The frozen surfaces. The table's `@status` says so too; one set back there is refused without its line in abi_thaws.tsv.
+FROZEN = ("errors", "spawn_req", "startup", "ipc_msg", "abi_types", "records")
 # The facts frozen inside a surface that is not: a frozen layout holds these numbers of `cap` (the rights of `CapDesc` and
 # `Move`, the caveats of an rpc token, the types a role admits). A plain string: the check reads it from the base's text too.
 FROZEN_FACTS = {
@@ -1019,7 +1024,7 @@ def iface_parts(v):
 # the surface's minor raised, such a fact may only extend.
 GROWS = re.compile(r"const (?:\w+::)*(?:\w*(?:_KNOWN|_ALL|RESERVED_UPPER|LAST|_COUNT|CAP_TYPED_SYSCALLS)"
                    r"|(?:LOGIN|SIGNER|SSH)_OPS|ALL|ANON|FILE|NEXT_FREE|COUNTED_EFFECTS|TRACE_CLASSES|STARTUP_ROLES"
-                   r"|SPAWN_REQ_SIZE|STARTUP_BLOCK_SIZE|RETIRED)$")
+                   r"|SPAWN_REQ_SIZE|STARTUP_BLOCK_SIZE|RETIRED|MSG_SEND_FLAGS)$")
 # The structs that may get a field at the end: each says its size. An element of an array may not, or the second one of an
 # older program is read at the wrong place.
 GROWING_SIZES = ("size MsgDesc", "size SpawnReq", "size StartupBlock")
@@ -1151,17 +1156,23 @@ def frozen_in(text):
     return got["FROZEN"], got["FROZEN_FACTS"]
 
 
-def against_base(table, lint, new, status, breaks):
+def against_base(table, lint, new, status, breaks, thaws=("", ""), frozen=FROZEN):
     """What the tree `new` breaks of what the base froze: `table` and `lint` are the texts of the base's table and of its
-    copy of this file. Another major passes only with an `@break` row the base does not have."""
+    copy of this file. Another major passes only with an `@break` row the base does not have, and an open surface
+    only with a line the base does not have: `thaws` is the base's and the tree's abi_thaws.tsv."""
     names, held = frozen_in(lint)
     bst, bf, bb = read_table(table)
     bst, bf, gone = settle({**bst, **dict.fromkeys(names, "frozen")}, bf)
     fails = [f"{s} was frozen and no surface stands for it" for s in gone]
     kept = [s for s, st in bst.items() if st == "frozen"]
-    fails += [f"{s} was frozen and is not any more" for s in kept if s not in FROZEN or status.get(s) != "frozen"]
+    open_now = {s: tuple(version_of(t, s, VKEYS[s][0]) for t in (bf, new))
+                for s in kept if s not in frozen and status.get(s) == "provisional"}
+    opened, bad = abi_thaws.judge(*thaws, open_now)
+    fails += bad
+    kept = [s for s in kept if s not in opened]
+    fails += [f"{s} was frozen and is not any more" for s in kept if s not in frozen or status.get(s) != "frozen"]
     for surf, rx in held.items():
-        if surf not in FROZEN:
+        if surf not in frozen:
             left = FROZEN_FACTS.get(surf, r"(?!)")
             fails += [f"{surf}: {k} was frozen and is not any more" for k in bf.get(surf, {})
                       if re.match(rx, k) and not re.match(left, k)]
@@ -1270,6 +1281,8 @@ def collisions(new):
 # held until the layout carries its length and the ceiling becomes a runtime value (K10.65); a new
 # one is refused.
 ARRAY_BOUNDS = {
+    # One place for each named word (MEMORY_*), no ceiling: `told` says which count, the call how many bytes fit and were written.
+    ("invoke", "DomainMemory.uses"): "format",
     ("invoke", "EndpointDerive.args"): "limit", ("invoke", "EndpointDerive.kinds"): "limit",
     ("startup", "StartSeedSlot.bytes"): "format",
     ("io_ring", "IoRing.cq_entries"): "limit", ("io_ring", "IoRing.data_buf"): "limit",
@@ -1369,7 +1382,7 @@ SPACES = [
     Space("vdso layout minors", "minors", [("vdso", r"const VDSO_LAYOUT_MINOR_\w+")], None, ("vdso", "const VDSO_LAYOUT"), owner="core-abi"),
     Space("vdso task minors", "minors", [("vdso", r"const VDSO_TASK_MINOR_\w+")], None, ("vdso", "const VDSO_TASK"), owner="core-abi"),
     Space("io_ring minors", "minors", [("io_ring", r"const IO_RING_MINOR_\w+")], None, ("io_ring", "const IO_RING_MINOR"), owner="core-abi"),
-    Space("ipc message minors", "minors", [("ipc_msg", r"const MSG_MINOR_\w+")], None, ("ipc_msg", "const MSG_MINOR"), owner="core-abi"),
+    Space("ipc message minors", "minors", [("ipc_msg", r"const MSG_MINOR_\w+"), ("abi_reserved", r"const MSG_MINOR_\w+")], None, ("ipc_msg", "const MSG_MINOR"), owner="core-abi"),
     Space("spawn request minors", "minors", [("spawn_req", r"const SPAWN_REQ_MINOR_\w+")], None, ("spawn_req", "const SPAWN_REQ_MINOR"),
           owner="core-abi"),
     Space("startup block minors", "minors", [("startup", r"const STARTUP_MINOR_\w+")], None, ("startup", "const STARTUP_MINOR"),
@@ -1385,8 +1398,14 @@ SPACES = [
     Space("io_ring cqe flags", "bits", [("io_ring", r"const CQE_F_\w+")], ("type", "io_ring", "field CqEntry.flags")),
     Space("ipc label bits", "bits", [("ipc_msg", r"const LABEL_(?!KNOWN|WIDE)\w+")], ("type", "ipc_msg", "field MsgDesc.label"),
           ("ipc_msg", "const LABEL_KNOWN")),
-    Space("ipc message flags", "bits", [("ipc_msg", r"const MSG_(?:KEEP|MORE|LATE|BADGED)")],
+    Space("ipc message flags", "bits", [("ipc_msg", r"const MSG_(?:KEEP|HANDOVER|FOR|MORE|LATE|BADGED)"),
+                                        ("abi_reserved", r"const MSG_OUTCOME_MASK")],
           ("type", "ipc_msg", "field MsgDesc.flags")),
+    Space("spawn flags", "bits", [("spawn_req", r"const SPAWN_F_(?!KNOWN)\w+"), ("abi_reserved", r"const SPAWN_F_\w+")],
+          ("type", "spawn_req", "field SpawnReq.flags")),
+    Space("budget kind", "enum", [("abi_types", r"variant ResourceKind::\w+"),
+                                  ("abi_types", r"const (?:CPU|ENERGY|ACCEL_TIME|RECOMPUTABLE_MEMORY|COUNTED_EFFECTS)"),
+                                  ("abi_reserved", r"const BUDGET_\w+")], 8),
     Space("decision present bits", "bits", [("decision", r"const PRESENT_\w+")], ("type", "decision", "field ProvenanceRecord.present")),
     Space("capability rights", "bits", [("cap", r"const CapPerms::(?:READ|WRITE|EXEC|DUP|TRANSFER|MAP)")], None,
           ("cap", "const CapPerms::ALL")),
@@ -1840,7 +1859,7 @@ def a_frozen_surface_only_grows():
             ("errors", "variant Status::Medium", "=60"), ("errors", "variant Status::CrossDevice", None),
             ("errors", "variant FaultKind::Alignment", "=6"),
             ("ipc_msg", "offset MsgDesc.endpoint", "48"), ("ipc_msg", "field CapDesc.handle", "#0 u32"),
-            ("ipc_msg", "const MSG_MIN_SIZE", "usize=328"),
+            ("ipc_msg", "const MSG_MIN_SIZE", "usize=336"),
             ("records", "field record::Envelope.cpu", "#6 u8"), ("records", "const record::SOURCE_SECURITY", "u8=6"),
             ("startup", "field RoleEntry.handle", "#0 u32"), ("spawn_req", "offset Move.at", "16"),
             ("spawn_req", "const SPAWN_REQ_MIN_SIZE", "usize=72"), ("startup", "const STARTUP_MIN_SIZE", "usize=72"),
@@ -1941,26 +1960,26 @@ def a_frozen_surface_stays_frozen():
 def a_change_in_both_files_is_refused():
     """The base's table and lint against a tree whose own table was changed with it."""
     fails = []
-    lint = "FROZEN = ('rpc', 'spawn')\nFROZEN_FACTS = {'cap': r'const caveat::\\w+$'}\n"
-    table = ("rpc\t@status\tfrozen\nrpc\tconst VERSION\tu8=2\nrpc\tconst VERSION_MINOR\tu8=2\nrpc\tconst HEADER_BYTES\tusize=48\n"
+    lint = "FROZEN = ('ipc_msg', 'spawn')\nFROZEN_FACTS = {'cap': r'const caveat::\\w+$'}\n"
+    table = ("ipc_msg\t@status\tfrozen\nipc_msg\tconst MSG_MAJOR\tu8=2\nipc_msg\tconst MSG_MINOR\tu8=2\nipc_msg\tconst HEADER_BYTES\tusize=48\n"
              "spawn\t@status\tprovisional\nspawn\tfield RoleEntry.handle\t#0 u64\nspawn\toffset Move.at\t24\n"
              "cap\t@status\tprovisional\ncap\tconst caveat::QUOTA\tu8=2\ncap\tconst word32::SLOT_BITS\tu32=10\n")
     tree = settle(*read_table(table)[:2])[1]
     now = dict.fromkeys(FROZEN, "frozen")
-    third = set_fact(set_fact(tree, "rpc", "const VERSION", "u8=3"), "rpc", "const HEADER_BYTES", "usize=49")
+    third = set_fact(set_fact(tree, "ipc_msg", "const MSG_MAJOR", "u8=3"), "ipc_msg", "const HEADER_BYTES", "usize=49")
     if against_base(table, lint, tree, now, {}):
         fails.append(f"a tree equal to its base is refused: {against_base(table, lint, tree, now, {})}")
     if against_base(table, lint, set_fact(tree, "cap", "const word32::SLOT_BITS", "u32=12"), now, {}):
         fails.append("a fact the base did not freeze is refused")
-    if against_base(table, lint, third, now, {("rpc", 3): "why"}):
+    if against_base(table, lint, third, now, {("ipc_msg", 3): "why"}):
         fails.append("a major with its own @break row is refused")
     for what, args in (
-            ("a frozen fact changed", (table, lint, set_fact(tree, "rpc", "const HEADER_BYTES", "usize=49"), now, {})),
+            ("a frozen fact changed", (table, lint, set_fact(tree, "ipc_msg", "const HEADER_BYTES", "usize=49"), now, {})),
             ("a fact of a renamed surface changed", (table, lint, set_fact(tree, "startup", "field RoleEntry.handle", "#0 u32"), now, {})),
             ("a frozen number of cap changed", (table, lint, set_fact(tree, "cap", "const caveat::QUOTA", "u8=14"), now, {})),
             ("another major with no @break row", (table, lint, third, now, {})),
-            ("another major under the base's own @break row", (table + "rpc\t@break\t3 why\n", lint, third, now, {("rpc", 3): "why"})),
-            ("a surface thawed", (table, lint, tree, {**now, "rpc": "report"}, {})),
+            ("another major under the base's own @break row", (table + "ipc_msg\t@break\t3 why\n", lint, third, now, {("ipc_msg", 3): "why"})),
+            ("a surface thawed", (table, lint, tree, {**now, "ipc_msg": "report"}, {})),
             ("a surface dropped", (table, "FROZEN = ('nowhere',)\n", tree, now, {})),
             ("the frozen facts of cap dropped", (table, "FROZEN_FACTS = {'cap': r'const word32::\\w+$'}\n", tree, now, {}))):
         if not against_base(*args):
@@ -1968,6 +1987,10 @@ def a_change_in_both_files_is_refused():
     if frozen_in(Tree(REPO).read("tools/lint/abi_snapshot.py")) != (FROZEN, FROZEN_FACTS):
         fails.append("the frozen sets do not read from the text of this file")
     return fails
+
+
+def a_reopening_needs_its_own_line():
+    return abi_thaws.read(Tree(REPO).read(abi_thaws.TSV))[1] + abi_thaws.canary(against_base)
 
 
 def the_kernels_own_packing_is_no_abi():
@@ -1983,7 +2006,7 @@ def the_kernels_own_packing_is_no_abi():
 CANARIES = {f.__name__: f for f in (duplicate_interface_id_is_refused, duplicate_id_across_crates_is_refused,
                                     a_stale_table_is_refused, every_named_word_is_a_fact, a_frozen_surface_only_grows,
                                     a_frozen_surface_stays_frozen, a_change_in_both_files_is_refused,
-                                    the_kernels_own_packing_is_no_abi)}
+                                    a_reopening_needs_its_own_line, the_kernels_own_packing_is_no_abi)}
 
 
 SAMPLE = r'''
@@ -2401,6 +2424,11 @@ def self_test():
          "STARTUP_MINOR says minor 1 but the highest named minor is 0"),
         (abi + "ipc_msg.rs", "LABEL_USER: u32 = 1 << 2;", "LABEL_USER: u32 = 1 << 1;", ["ipc_msg"], "ipc label bits: LABEL_"),
         (abi + "ipc_msg.rs", "MSG_LATE: u32 = 1 << 29;", "MSG_LATE: u32 = 1 << 30;", ["ipc_msg"], "ipc message flags: MSG_"),
+        (abi + "ipc_msg.rs", "MSG_FOR: u32 = 1 << 2;", "MSG_FOR: u32 = 1 << 1;", ["ipc_msg"], "ipc message flags: MSG_"),
+        (abi + "reserved.rs", "SPAWN_F_CLOSED: u32 = 64;", "SPAWN_F_CLOSED: u32 = 32;", ["spawn_req", "abi_reserved"], "spawn flags: SPAWN_F_"),
+        (abi + "reserved.rs", "BUDGET_STORAGE_BYTES: u8 = 8;", "BUDGET_STORAGE_BYTES: u8 = 7;", ["abi_types", "abi_reserved"], "budget kind: 7 is named by"),
+        (abi + "ipc_msg.rs", "MSG_MINOR_REQUEST: u16 = 4;", "MSG_MINOR_REQUEST: u16 = 3;", ["ipc_msg"],
+         "ipc message minors: minor 3 is named by"),
         (abi + "vdso.rs", "HWCAP_A64_AES: u64 = 1 << 1;", "HWCAP_A64_AES: u64 = 1 << 0;", ["vdso"], "hwcap aarch64: HWCAP_A64_"),
         (abi + "io_ring.rs", "SQE_F_KNOWN: u16 = SQE_F_LINK\n    | SQE_F_FIXED\n", "SQE_F_KNOWN: u16 = SQE_F_LINK\n", ["io_ring"],
          "SQE_F_KNOWN is 0x5 but its bits are 0x7"),
@@ -2418,7 +2446,7 @@ def self_test():
         (abi + "io_ring.rs", "    assert!(offset_of!(Geometry, map_len) == 40);\n", "", ["io_ring"], "Geometry.map_len has no offset assert"),
         ("crates/core/mm/src/vdso.rs", "    assert!(core::mem::offset_of!(VdsoData, _pad) == azos_abi::vdso::VDSO_ONLINE_MASK_LEN_OFFSET + 4);\n", "", ["vdso"],
          "VdsoData._pad has no offset assert"),
-        ("crates/core/mm/src/vdso.rs", "    assert!(offset_of!(VdsoTaskPage, _series) == a::VTP_SENSOR_COUNT);\n", "", ["vdso"],
+        ("crates/core/mm/src/vdso.rs", "    assert!(offset_of!(VdsoTaskPage, _series) == a::VTP_RUNTIME_NS);\n", "", ["vdso"],
          "VdsoTaskPage._series has no offset assert"),
         ("crates/core/mm/src/vdso.rs", "    assert!(core::mem::size_of::<VdsoTaskPage>() == 768);\n", "", ["vdso"],
          "VdsoTaskPage of a versioned page has no size assert"),
@@ -2551,7 +2579,8 @@ def main():
         if table is None:
             print("abi_snapshot: no base to hold the tree against: name one with --against or $ABI_BASE")
             rc = 1
-        for line in against_base(table, at.read("tools/lint/abi_snapshot.py"), new, status, breaks) if table is not None else []:
+        thaws = (at.read(abi_thaws.TSV), tree.read(abi_thaws.TSV)) if at else None
+        for line in against_base(table, at.read("tools/lint/abi_snapshot.py"), new, status, breaks, thaws) if table is not None else []:
             print(f"abi_snapshot: BASE {base[:10]}: {line}")
             rc = 1
     for surf in thawed(status):

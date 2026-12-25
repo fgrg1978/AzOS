@@ -66,7 +66,7 @@ pub enum FdSource {
     Console,
     /// A capability handle in the task's own table (a file, a pipe region,
     /// a lent endpoint).
-    Handle(u32),
+    Handle(azos_abi::cap::HandleWord),
 }
 
 /// Descriptors representable by the lent `roles` and the spawn flags `flags`.
@@ -76,7 +76,7 @@ pub fn fds_from_roles(roles: &[RoleEntry], flags: u32) -> [FdSource; STARTUP_FDS
     for (fd, slot) in fds.iter_mut().enumerate() {
         let Some(role) = role_of(fd) else { continue };
         *slot = match role_entry(roles, role) {
-            Some(e) => u32::try_from(e.handle).map_or(FdSource::Closed, FdSource::Handle),
+            Some(e) => usize::try_from(e.handle).map_or(FdSource::Closed, FdSource::Handle),
             None => match role {
                 Role::In if flags & SPAWN_F_CONSOLE_IN != 0 => FdSource::Console,
                 Role::Out | Role::Log if console => FdSource::Console,
@@ -98,7 +98,7 @@ pub fn string_count(bytes: &[u8], page_size: usize) -> Option<usize> {
 /// the exact directory the parent itself inherited as a minted role.
 pub struct CwdDir<'a> {
     pub handle: u64,
-    pub rights: azos_abi::cap::CapPerms,
+    pub rights: azos_abi::cap::DirRights,
     pub relative: &'a [u8],
 }
 
@@ -106,10 +106,10 @@ pub struct CwdDir<'a> {
 pub fn cwd_move<'a, E>(
     cwd: &'a [u8],
     resolve: impl FnOnce(&'a [u8]) -> Result<CwdDir<'a>, E>,
-    mint: impl FnOnce(&CwdDir<'_>) -> Result<(u64, azos_abi::cap::CapPerms), E>,
+    mint: impl FnOnce(&CwdDir<'_>) -> Result<(u64, azos_abi::cap::DirRights), E>,
 ) -> Result<Option<azos_abi::ushell::Move>, E> {
     if cwd == b"/\0" { return Ok(None); }
     let dir = resolve(cwd)?;
     let (handle, rights) = if dir.relative.is_empty() { (dir.handle, dir.rights) } else { mint(&dir)? };
-    Ok(Some(azos_abi::ushell::Move::handle(Role::Dir, handle).with_perms(rights)))
+    Ok(Some(azos_abi::ushell::Move::handle(Role::Dir, handle).with_dir_rights(rights)))
 }

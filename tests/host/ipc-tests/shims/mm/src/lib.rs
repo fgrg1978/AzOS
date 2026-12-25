@@ -141,6 +141,26 @@ pub mod pmm {
         Ok(PhysAddr::new(base() + start * PAGE_SIZE))
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Books {
+        Kernel,
+        Domain(u32),
+    }
+
+    thread_local! {
+        static LAST_BOOKS: core::cell::Cell<Books> = const { core::cell::Cell::new(Books::Kernel) };
+    }
+
+    /// Whose books the last [`free_page_of`] of this thread named.
+    pub fn shim_last_books() -> Books {
+        LAST_BOOKS.get()
+    }
+
+    pub fn free_page_of(a: PhysAddr, books: Books) {
+        LAST_BOOKS.set(books);
+        free_page(a);
+    }
+
     pub fn free_page(a: PhysAddr) {
         let Some(i) = index_of(a.as_usize()) else {
             return;
@@ -201,6 +221,20 @@ pub mod pmm {
         // SAFETY: an aligned word of a pool page the caller keeps; the borrow ends with `f`.
         Some(f(unsafe { &*(phys as *const core::sync::atomic::AtomicU32) }))
     }
+
+    /// The real one's contract: a whole pool page the caller alone writes, else `None` with `f` not run.
+    pub fn with_frame_bytes<R>(phys: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        if phys % PAGE_SIZE != 0 || index_of(phys).is_none() {
+            return None;
+        }
+        // SAFETY: a whole pool page the caller keeps and alone writes; the borrow ends with `f`.
+        Some(f(unsafe { std::slice::from_raw_parts_mut(phys as *mut u8, PAGE_SIZE) }))
+    }
+
+    /// [`with_frame_bytes`] for a reader.
+    pub fn with_frame_read<R>(phys: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        with_frame_bytes(phys, |b| f(b))
+    }
 }
 
 /// The slot word of a page (`memobj.rs` keeps one per page): the REAL
@@ -222,6 +256,8 @@ pub mod pager {
 
     /// No compressed pool here: the pages of an ended object have no entries.
     pub fn forget_object(_container: u64) {}
+
+    pub fn disown_object(_container: u64) {}
 
     /// No fault waits here for a booking to end.
     pub fn store_ended() {}

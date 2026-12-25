@@ -5,8 +5,19 @@
 pub(crate) mod zicboz;
 pub(crate) mod hv;
 #[cfg(feature = "ktest")]
+#[path = "../../../boot/clock_ktests.rs"]
+mod clock_ktests;
+#[cfg(feature = "ktest")]
 pub(crate) mod sum_entry;
 #[cfg(feature = "ktest")]
 mod sum_switch;
+#[cfg(feature = "ktest")]
+mod svadu;
+#[cfg(feature = "ktest")]
+mod misaligned;
+#[cfg(feature = "ktest")]
+mod imsic_files;
+#[cfg(feature = "ktest")]
+mod ipi;
 #[cfg(all(feature = "ktest", feature = "rvv"))]
 mod rvv_matmul_ktest;

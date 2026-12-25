@@ -54,6 +54,8 @@ pkg-fill-ceiling-canary = ["azos_pkg/pkg-fill-ceiling-canary"]
 pkg-signer-canary = ["azos_pkg/pkg-signer-canary"]
 pkg-image-canary = ["azos_pkg/pkg-image-canary"]
 pkg-import-canary = ["azos_pkg/pkg-import-canary"]
+pkg-driver-match-canary = ["azos_pkg/pkg-driver-match-canary"]
+pkg-selector-order-canary = ["azos_pkg/pkg-selector-order-canary"]
 pkg-receive-canary = ["azos_pkg/pkg-receive-canary"]
 pkg-auditor-ceiling-canary = ["azos_pkg/pkg-auditor-ceiling-canary"]
 pkg-required-row-canary = ["azos_pkg/pkg-required-row-canary"]
@@ -116,6 +118,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_drv_api = { path = "../../../crates/drivers/api" }
 azos_limits = { path = "../../../crates/core/limits" }
+# What the component manager's tree sizes a row's arguments by.
+azos_personality = { path = "../../../crates/core/personality" }
 azos_decision = { path = "../../../crates/core/decision", features = ["durable"] }
 azos_packages = { path = "../../../userspace/lib/packages", features = ["service"] }
 azos_idl = { path = "../../../crates/core/idl" }

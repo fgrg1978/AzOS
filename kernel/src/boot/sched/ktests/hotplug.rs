@@ -7,7 +7,7 @@
 // saved-context path, so these skip and the `ktest hotplug` rows run them on a
 // kernel with it. Canaries `rcu-stop-holds-gp`,
 // `rcu-back-unseen`, `hotplug-wake-list-skip`, `hotplug-stale-wake-stays`,
-// `hotplug-timers-stay`: `not ok`, each in its test.
+// `hotplug-timers-stay`, `stop-peer-blind`: `not ok`, each in its test.
 
 use azos_sched::smp::ktest_hook::{self, Stage};
 use azos_sched::WaitReason;
@@ -262,6 +262,11 @@ azos_ktest::ktest_late! {
                 // The CPU is back: the move to it again, as the topology's `irq_return` asks.
                 azos_sched::smp::cpu_online(cpu).map_err(|w| w.name())?;
                 irq_bind::irq_move_cpu(&azos_irq::CHIP, cpu as u32, 0, true);
+                if irq_bind::irq_binding_cpu(LINE) != now {
+                    return Err("the line moved while its interrupt was being served");
+                }
+                // The acknowledgement ends the service, and the move waited for it.
+                let _ = irq_bind::irq_ack_unmask(&azos_irq::CHIP, LINE, tid);
                 if irq_bind::irq_binding_cpu(LINE) != Some(cpu as u32) {
                     return Err("the line did not return to its CPU");
                 }
@@ -406,6 +411,89 @@ azos_ktest::ktest_late! {
                 return Err("a deadline set on the stopped CPU never came");
             }
             Ok(())
+        })
+    }
+}
+
+static TICKER_TID: AtomicU32 = AtomicU32::new(0);
+static TICKER_END: AtomicBool = AtomicBool::new(false);
+
+/// Wakes every 2 ms where it is pinned: an idle CPU may take no timer interrupt for a long time.
+fn ticker(_: usize) {
+    TICKER_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    while !TICKER_END.load(Ordering::Acquire) {
+        azos_sched::task_block(WaitReason::Timer(azos_time::now() + azos_time::TIMER_FREQ / 500));
+    }
+}
+
+/// Whether stop watcher `w` takes a tick within [`settle`]'s wait.
+fn looks(w: usize) -> bool {
+    let at = azos_actuation::watchdog::last_look(w);
+    settle(|| azos_actuation::watchdog::last_look(w) != at)
+}
+
+/// CPUs `1..=top` back online, lowest first: only the first past the online prefix may come.
+fn all_back(top: usize) -> bool {
+    use azos_sched::smp::hart_set::HotplugReason as Why;
+    (1..=top).all(|cpu| settle(|| matches!(azos_sched::smp::cpu_online(cpu), Ok(_) | Err(Why::NoChange))))
+}
+
+/// CPUs `top..=1` go offline, highest first, with CPU 0 watching after each.
+fn down_to_one(top: usize) -> Result<(), &'static str> {
+    use azos_sched::smp::hart_set::HotplugReason as Why;
+    for cpu in (1..=top).rev() {
+        match offline(cpu) {
+            Err(w) if [Why::RealTime, Why::Pinned, Why::Isolated].iter().any(|r| r.name() == w) => {
+                return azos_ktest::skip!("this image keeps CPU 1 online: the second stop watcher stays");
+            }
+            r => r?,
+        }
+        if !looks(0) {
+            return Err("the first stop watcher stopped looking while another CPU went offline");
+        }
+    }
+    let at = azos_actuation::watchdog::last_look(1);
+    if !looks(0) || azos_actuation::watchdog::last_look(1) != at {
+        return Err("CPU 1 is offline and still counted as a stop watcher");
+    }
+    Ok(())
+}
+
+/// CPU 0 watches the control loops through every stop, and CPU 1, the second watcher, watches again once it is back.
+fn second_watcher(top: usize) -> Result<(), &'static str> {
+    let ticker = || TICKER_TID.load(Ordering::Acquire);
+    if !settle(|| ticker() != 0) {
+        return Err("the ticker never ran on CPU 1");
+    }
+    if !looks(0) || !looks(1) {
+        return Err("a stop watcher took no tick before any CPU stopped");
+    }
+    // A pin would refuse the stop.
+    azos_sched::scheduler::ktest_set_pin(ticker(), -1);
+    let down = down_to_one(top);
+    if canary!("stop-peer-blind") {
+        azos_actuation::watchdog::canary_peer_blind();
+    }
+    if !all_back(top) {
+        return Err("a CPU did not come back");
+    }
+    azos_sched::scheduler::ktest_set_pin(ticker(), 1);
+    if !looks(1) {
+        return Err("the second stop watcher took no tick after its CPU came back");
+    }
+    down
+}
+
+azos_ktest::ktest_late! {
+    fn hotplug_second_stop_watcher_comes_back() {
+        run(|top| {
+            TICKER_TID.store(0, Ordering::Release);
+            TICKER_END.store(false, Ordering::Release);
+            let Some(second) = crate::ktest::online_cpu(1) else { return Err("one CPU online") };
+            azos_sched::task_create_affinity("hotplug-tick", ticker, 0, PARKED_PRIO, second);
+            let r = second_watcher(top);
+            TICKER_END.store(true, Ordering::Release);
+            r
         })
     }
 }

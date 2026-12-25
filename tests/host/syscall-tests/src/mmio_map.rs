@@ -203,6 +203,141 @@ fn a_device_window_is_mapped_as_device_memory() {
     assert!(!perms.exec, "a device window is executable");
 }
 
+/// Window 7 of a PCI function is its configuration space: the kernel's page, whole, read-only and cached, whatever the
+/// capability carries. A platform device has no such window, and a function without a page answers the same.
+///
+/// **Mutation.** Drop the `write` test of `map_config`, or map the page as the capability allows: the page can be written.
+#[test]
+fn config_window_is_read_only() {
+    use azos_abi::invoke::{DEVICE_CONFIG_BYTES, DEVICE_WINDOW_CONFIG as CONFIG};
+    let _g = serial();
+    let pt = ring3();
+    let m = machine();
+    let page = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
+    let function = |slot: u8, page: Option<u64>| {
+        let id = hwbus::PciId { bus: 9, device: slot, function: 0, vendor: 0x1af4, device_id: 0x1044, class: 0 };
+        let dev = hwbus::Device::pci(id).with_window(0x4800_0000 + slot as u64 * 0x10_0000, 0x4000).with_config(page);
+        hwbus::with(|b| {
+            let h = b.add(dev, &mut Quiet).unwrap();
+            b.bind_all(&hwbus::Rules::new(&[], &[], hwbus::Policy::Auto), &mut Accepting, &mut Quiet);
+            h.0
+        })
+    };
+    let dev = hold(function(1, Some(page as u64)), CapPerms::RW);
+    for (w, why) in [([RW, CONFIG, 0, 0], "writable"), ([READ, CONFIG, 0x1000, 0], "an offset"), ([READ, CONFIG, 0, 4], "a length")] {
+        assert_eq!(map_words(dev, w).0, word(Status::Invalid), "{why}");
+    }
+    let bare = hold(function(2, None), CapPerms::RW);
+    for (dev, why) in [(bare, "no page"), (hold(m.bus, CapPerms::RW), "a platform device")] {
+        assert_eq!(map_words(dev, [READ, CONFIG, 0, 0]).0, word(Status::NoDevice), "{why}");
+    }
+    assert!(window_is_empty(pt));
+    let (rc, va, len) = map_words(dev, [READ, CONFIG, 0, 0]);
+    assert_eq!((rc, len), (0, DEVICE_CONFIG_BYTES));
+    let (pa, perms) = leaf(pt, va).expect("not mapped");
+    assert_eq!(pa, page);
+    assert!(perms.user && !perms.write && !perms.exec, "{perms:?}");
+    assert_eq!(perms.mem, azos_arch_api::MemType::WB);
+}
+
+/// A device is opened for ring 3 when its registers are given, whole or in part, and not by a call that is refused or that asks
+/// for its configuration space. **Mutation.** Call the opener before the claim, not at all, or keep the claim when it says the device is gone.
+#[test]
+fn registers_open_with_the_map() {
+    use azos_abi::invoke::DEVICE_WINDOW_CONFIG as CONFIG;
+    static OPENED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+    let _g = serial();
+    let _pt = ring3();
+    let m = machine();
+    OPENED.lock().unwrap().clear();
+    azos_ipc::mmio_cap::set_device_opener(|dev| {
+        OPENED.lock().unwrap().push(dev);
+        true
+    });
+    let dev = hold(m.bus, CapPerms::RW);
+    assert_ne!(map_words(dev, [READ, 6, 0, 0]).0, 0, "no such window");
+    assert_ne!(map_words(dev, [READ, 0, 1 << 40, 0]).0, 0, "past its end");
+    assert_ne!(map_words(dev, [READ, CONFIG, 0, 0]).0, 0);
+    assert!(OPENED.lock().unwrap().is_empty());
+    assert_eq!(map_words(dev, [READ, 0, 0, 0]).0, 0);
+    assert_eq!(*OPENED.lock().unwrap(), [m.bus]);
+    // One that was pulled out is found out here, and the booking does not stay.
+    azos_ipc::mmio_cap::set_device_opener(|_| false);
+    let one = hwbus::with(|b| b.add(hwbus::Device::virtio_mmio(0x4b00_0000, 0x1000, 0, 4), &mut Quiet)).unwrap();
+    hwbus::with(|b| b.bind_all(&hwbus::Rules::new(&[], &[], hwbus::Policy::Auto), &mut Accepting, &mut Quiet));
+    let pulled = hold(one.0, CapPerms::RW);
+    assert_eq!(map_words(pulled, [READ, 0, 0, 0]).0, word(Status::NoDevice));
+    assert_eq!(hwbus::with(|b| b.remove(one, &mut Accepting, &mut Quiet)), Ok(()));
+    assert!(hwbus::with(|b| b.get(one).is_none()), "a claim outlived the refused map");
+    azos_ipc::mmio_cap::set_device_opener(|_| true);
+}
+
+/// A PCI function's vector is bound through the function's own handle, by the process that has its registers, and the answer says
+/// nothing of the message: it is the handle of this binding and of no later one.
+///
+/// **Mutation.** Leave the generation out of `binding_resource`, drop the `WRITE` of `port_bind_msi`, the `user_maps` test of `message_source`, or answer the message.
+#[test]
+fn message_needs_the_function() {
+    use azos_abi::invoke::{DEVICE_IRQ_ACK, INVOKE_REGS, PORT_BIND};
+    use azos_abi::syscall_nr::{PORT_BIND_F_REMOVE, PORT_SRC_IRQ, PORT_SRC_MSI};
+    let _g = serial();
+    let _pt = ring3();
+    let m = machine();
+    azos_ipc::irq_bind::set_msi_ops(azos_ipc::irq_bind::MsiOps {
+        supported: || true,
+        alloc: || Some(0x41),
+        free: |_| {},
+        enable: |_, _| true,
+        message: |id, _, rid| (rid == 0x0918).then_some((0xfee0_0000, id)),
+    });
+    azos_ipc::msi_bind::set_table_hooks(azos_ipc::msi_bind::Hooks {
+        allowed: || true,
+        vectors: |rid| if rid == 0x0918 { (2, 1) } else { (0, 1) },
+        program: |_, _, _, live| live(),
+        mask: |_, _, _| {},
+    });
+    let id = hwbus::PciId { bus: 9, device: 3, function: 0, vendor: 0x1af4, device_id: 0x1044, class: 0 };
+    let h = hwbus::with(|b| {
+        let h = b.add(hwbus::Device::pci(id).with_window(0x4a00_0000, 0x4000), &mut Quiet).unwrap();
+        b.bind_all(&hwbus::Rules::new(&[], &[], hwbus::Policy::Auto), &mut Accepting, &mut Quiet);
+        h.0
+    });
+    let port = crate::ipc_handlers::sys_port_create_typed();
+    assert!(port > 0, "port: {port}");
+    let bind = |src: u64, dev: u64, key: u64, at: u64| {
+        let mut out = crate::dispatch::SyscallOut::new();
+        let rc = crate::invoke::sys_invoke(port as u64, INVOKE_REGS | PORT_BIND as u64, src, dev, key, at, &mut out);
+        (rc, out.regs)
+    };
+    let any = u64::from(u32::MAX);
+    let dev = hold(h, CapPerms::RW);
+    assert_eq!(bind(PORT_SRC_MSI, dev, 7, any).0, word(Status::NoDevice), "its registers are not mapped");
+    assert_eq!(map_words(dev, [READ, 0, 0, 0]).0, 0);
+    assert_eq!(bind(PORT_SRC_MSI, hold(h, CapPerms::READ), 7, any).0, word(Status::CapPerms));
+    assert_eq!(bind(PORT_SRC_MSI, hold(m.bus, CapPerms::RW), 7, any).0, word(Status::NoDevice), "a platform device");
+    assert_eq!(bind(PORT_SRC_MSI, dev, 7, 1 << 32 | any).0, word(Status::Quota), "a vector its row does not grant");
+    assert_eq!(bind(PORT_SRC_MSI, dev, 7, 2 << 32 | any).0, word(Status::Invalid), "a vector past its table");
+    assert_eq!(bind(PORT_SRC_MSI, dev, 7, 1 << 60 | any).0, word(Status::Invalid), "no 16-bit vector");
+    assert_eq!(bind(PORT_SRC_MSI | 0x200, dev, 7, any).0, word(Status::Invalid), "a flag nobody serves");
+    assert_eq!(bind(PORT_SRC_MSI | PORT_BIND_F_REMOVE, dev, 0, 0).0, word(Status::NotFound));
+    let before = crate::dispatch::SyscallOut::new().regs;
+    let ack = |handle: i64| {
+        let mut out = crate::dispatch::SyscallOut::new();
+        crate::invoke::sys_invoke(handle as u64, INVOKE_REGS | DEVICE_IRQ_ACK as u64, 0, 0, 0, 0, &mut out)
+    };
+    let (first, regs) = bind(PORT_SRC_MSI, dev, 7, any);
+    assert!(first > 0 && regs == before, "a handle, and no message: {first} {regs:?}");
+    assert_eq!(ack(first), 0);
+    assert_eq!(bind(PORT_SRC_IRQ, first as u64, 7, any).0, word(Status::CapStale), "it binds nothing");
+    let (second, _) = bind(PORT_SRC_MSI, dev, 7, any);
+    assert_eq!((ack(first), ack(second)), (word(Status::CapStale), 0), "a new binding has its own");
+    assert_eq!(bind(PORT_SRC_MSI | PORT_BIND_F_REMOVE, dev, 0, 0).0, 0);
+    assert_eq!(ack(second), word(Status::CapStale));
+    // The suite shares the platform: none has messages for the next test.
+    let ops = azos_irq::lines::msi_ops().unwrap();
+    azos_ipc::irq_bind::set_msi_ops(azos_ipc::irq_bind::MsiOps { supported: || false, alloc: || None, message: |_, _, _| None, ..ops });
+}
+
 /// Every typed denial recorded: (kind code, reason).
 static DENIED: std::sync::Mutex<Vec<(u8, u32)>> = std::sync::Mutex::new(Vec::new());
 
@@ -255,8 +390,7 @@ fn window_meets_the_caveats() {
     assert!(map(once, READ) < 0, "a spent quota mapped again");
 }
 
-/// An access word other than `READ` or `READ|WRITE`, and a reserved word that is set, are `Invalid`.
-/// Canary `unused-words-ignored-canary` lets the reserved words pass.
+/// An access word other than `READ` or `READ|WRITE`, and a part that starts inside a page or leaves the window, are `Invalid`.
 #[test]
 fn window_words_are_checked() {
     let _g = serial();
@@ -265,12 +399,45 @@ fn window_words_are_checked() {
     for access in [0u64, CapPerms::WRITE.bits() as u64, 4, RW | 4, u64::MAX, 1 << 32 | READ] {
         assert_eq!(map(dev, access), word(Status::Invalid), "access {access:#x}");
     }
-    for i in 1..4 {
-        let mut w = [READ, 0, 0, 0];
-        w[i] = 1;
-        assert_eq!(map_words(dev, w).0, word(Status::Invalid), "w{i}");
+    for (w2, w3) in [(1, 0), (0x1000, 0), (0, 0x1001), (u64::MAX, 0), (0, u64::MAX)] {
+        assert_eq!(map_words(dev, [READ, 0, w2, w3]).0, word(Status::Invalid), "part {w2:#x}+{w3:#x}");
+    }
+    for w1 in [1, 6, 1 << 32, u64::MAX] {
+        assert_eq!(map_words(dev, [READ, w1, 0, 0]).0, word(Status::NoDevice), "window {w1:#x}");
     }
     assert!(window_is_empty(pt));
+}
+
+/// A map covers the part asked for, in the window asked for, and says how long it is: never a page of messages, never more than
+/// `MMIO_MAP_MAX_MB`. A length that cannot be had whole is refused.
+#[test]
+fn parts_of_a_bar_map() {
+    let _g = serial();
+    let pt = ring3();
+    let limit = azos_limits::MMIO_MAP_MAX_MB as u64 * 1024 * 1024;
+    let page = azos_arch::PAGE_SIZE as u64;
+    let h = hwbus::with(|b| {
+        let id = hwbus::PciId { bus: 0, device: 11, function: 0, vendor: 0x1b36, device_id: 0x0005, class: 0xff_0000 };
+        let bars = [(0, (0x6000_0000, 4 * page)), (2, (0x7000_0000, 2 * limit))];
+        let d = hwbus::Device::pci(id).with_messages([(0x6000_0000 + page, 0x40)].into_iter()).with_bars(bars.into_iter(), page);
+        let h = b.add(d, &mut Quiet).unwrap();
+        b.bind(h, &hwbus::Rules::new(&[], &[], hwbus::Policy::Auto), &mut Accepting, &mut Quiet);
+        h.0
+    });
+    let dev = hold(h, CapPerms::RW);
+    let frame = |va: usize| leaf(pt, va).map(|(pa, _)| pa as u64);
+    let (rc, va, len) = map_words(dev, [RW, 0, 0, 0]);
+    assert_eq!((rc, len, frame(va)), (0, page, Some(0x6000_0000)), "up to the table");
+    assert_eq!(frame(va + page as usize), None, "the table's page");
+    assert_eq!(map_words(dev, [READ, 0, page, 0]).0, word(Status::NoDevice), "read-only neither");
+    assert_eq!(map_words(dev, [RW, 0, 0, 2 * page]).0, word(Status::NoDevice));
+    let (rc, va, len) = map_words(dev, [RW, 0, 2 * page, 0]);
+    assert_eq!((rc, len, frame(va)), (0, 2 * page, Some(0x6000_0000 + 2 * page)), "after the table");
+    let (rc, va, len) = map_words(dev, [RW, 2, limit, 0]);
+    assert_eq!((rc, len, frame(va)), (0, limit, Some(0x7000_0000 + limit)));
+    let (rc, _, len) = map_words(dev, [RW, 2, 0, 0]);
+    assert_eq!((rc, len), (0, limit), "the limit ends it");
+    assert_eq!(map_words(dev, [RW, 2, 0, limit + 1]).0, word(Status::Unsupported));
 }
 
 /// The number the map had on the domain is retired: it maps nothing, whatever the caller holds.
@@ -439,6 +606,11 @@ mod dma {
         }
         Some(&REC)
     }
+    /// The devices the hook let master the bus.
+    static MASTERS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    fn master(dev: u32) {
+        MASTERS.lock().unwrap().push(dev);
+    }
     fn quiesce(_dev: u32) -> bool {
         EVENTS.lock().unwrap().push(("quiesce", alive()));
         QUIESCE_OK.load(Ordering::SeqCst)
@@ -451,7 +623,7 @@ mod dma {
     }
 
     fn hooks(unconfined: bool) {
-        azos_ipc::dma_bind::set_hooks(azos_ipc::dma_bind::Hooks { domain, quiesce, unconfined, report });
+        azos_ipc::dma_bind::set_hooks(azos_ipc::dma_bind::Hooks { domain, master, quiesce, unconfined, report });
     }
 
     /// A translating domain as the kernel hands it out (`hw::ring3_domain`):
@@ -538,6 +710,27 @@ mod dma {
         let mut out = crate::dispatch::SyscallOut::new();
         let rc = crate::invoke::sys_invoke(dev, INVOKE_REGS | op as u64, obj, dir, 0, 0, &mut out);
         (rc, out.regs)
+    }
+
+    /// A device masters the bus from the first memory it is given, not from a map that was refused.
+    ///
+    /// **Mutation.** Call the hook before the domain's map: the failed one counts.
+    #[test]
+    fn device_masters_with_memory() {
+        let _g = serial();
+        setup();
+        MASTERS.lock().unwrap().clear();
+        let dev = device(machine().bus, CapPerms::RW);
+        let (obj, idx, _) = object(1, SHM_KIND_CONTIG);
+        OBJ.store(idx, Ordering::SeqCst);
+        FAIL_MAP.store(true, Ordering::SeqCst);
+        assert_ne!(op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0, 0);
+        FAIL_MAP.store(false, Ordering::SeqCst);
+        assert!(MASTERS.lock().unwrap().is_empty(), "it reaches nothing");
+        assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_BIDIRECTIONAL).0, 0);
+        assert_eq!(MASTERS.lock().unwrap().len(), 1);
+        assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, 0);
+        assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
     }
 
     /// **Only a read-write Contig object ring 3 made reaches a device, and only
@@ -782,7 +975,7 @@ mod dma {
     fn behind_an_iommu_a_binding_ends_freed_and_the_device_binds_again() {
         let _g = serial();
         setup();
-        azos_ipc::dma_bind::set_hooks(azos_ipc::dma_bind::Hooks { domain: iommu_domain, quiesce, unconfined: false, report });
+        azos_ipc::dma_bind::set_hooks(azos_ipc::dma_bind::Hooks { domain: iommu_domain, master, quiesce, unconfined: false, report });
         HANDED.store(false, Ordering::SeqCst);
         let dev = device(fresh_device("pci@7500000", b"vendor,iommudev\0", 0x0750_0000), CapPerms::RW);
         let (ring, ring_idx, _) = object(1, SHM_KIND_CONTIG);
@@ -822,7 +1015,7 @@ mod dma {
     fn a_map_the_unit_did_not_confirm_keeps_its_frames_and_parks_the_device() {
         let _g = serial();
         setup();
-        azos_ipc::dma_bind::set_hooks(azos_ipc::dma_bind::Hooks { domain: iommu_domain, quiesce, unconfined: false, report });
+        azos_ipc::dma_bind::set_hooks(azos_ipc::dma_bind::Hooks { domain: iommu_domain, master, quiesce, unconfined: false, report });
         HANDED.store(false, Ordering::SeqCst);
         let dev = device(fresh_device("pci@7600000", b"vendor,flushdev\0", 0x0760_0000), CapPerms::RW);
         let (obj, idx, r) = object(1, SHM_KIND_CONTIG);
@@ -845,6 +1038,34 @@ mod dma {
         // The model's table is shared with the next test.
         *IOMMU.0.lock().unwrap() = 0;
         hooks(true);
+    }
+
+    /// **Every unmap of a live driver stops the device, and its exit stops it once for all it left.** A driver may start the
+    /// device again between two unmaps, and the memory of the second then goes back while the device writes it.
+    ///
+    /// **Mutation.** Remember the first stop in `unmap`, or ask for one per binding in `release_all`.
+    #[test]
+    fn each_unmap_stops_the_device() {
+        let _g = serial();
+        setup();
+        let dev = device(fresh_device("stops@7500000", b"vendor,stopsdev\0", 0x0750_0000), CapPerms::RW);
+        let stops = || EVENTS.lock().unwrap().iter().filter(|(e, _)| *e == "quiesce").count();
+        let bind = || {
+            let (obj, _, _) = object(1, SHM_KIND_CONTIG);
+            assert_eq!(op(dev, DEVICE_DMA_MAP, obj, DMA_TO_DEVICE).0, 0);
+            obj
+        };
+        let objs = [bind(), bind(), bind(), bind()];
+        for (n, &obj) in objs[..2].iter().enumerate() {
+            assert_eq!(op(dev, DEVICE_DMA_UNMAP, obj, 0).0, 0);
+            assert_eq!(stops(), n + 1);
+        }
+        azos_ipc::dma_bind::release_all(TID);
+        assert_eq!(stops(), 3, "two bindings, one stop");
+        assert_eq!(EVENTS.lock().unwrap().iter().filter(|(e, _)| *e == "unmap").count(), 4);
+        for obj in objs {
+            assert_eq!(crate::ipc_handlers::sys_shm_release_typed(obj), 0);
+        }
     }
 
     /// **At the exit, a device that cannot be shown stopped keeps the frames

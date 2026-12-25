@@ -5,9 +5,10 @@
 //! keys an inline grant may spell. `crate::emit::emit_grant_schema` writes the
 //! grant schema from these and from [`super::cap_kind_word`].
 
-use azos_abi::cap::{CapKind, CapPerms};
+use azos_abi::cap::{CapKind, CapPerms, DirRights};
 
-use crate::types::WakeKind;
+use super::ParseError;
+use crate::types::{CapSpec, MaybeStr, WakeKind};
 
 const PERM_LETTERS: [(u8, CapPerms); 6] = [
     (b'r', CapPerms::READ),
@@ -26,7 +27,7 @@ const WAKE_GRANTS: [(CapKind, &str, WakeKind); 3] = [
 
 const KEYS: [&str; 6] = ["kind", "target", "perm", "transfer", "ops", "thaws"];
 
-const RESERVED_KEYS: [&str; 4] = ["tripwire", "label", "ttl", super::EFFECT_RAISE_KEY];
+const RESERVED_KEYS: [&str; 5] = ["tripwire", "label", "ttl", "place", super::EFFECT_RAISE_KEY];
 
 const TASK_ENDPOINT_PREFIX: &str = "endpoint.";
 
@@ -34,6 +35,48 @@ const TASK_ENDPOINT_PREFIX: &str = "endpoint.";
 /// Either case reads.
 pub fn perm_letters() -> &'static [(u8, CapPerms)] {
     &PERM_LETTERS
+}
+
+/// The letters `perm` spells on a directory, each with the class it reads as. `d` and `w` are not the letters of the same
+/// name in [`perm_letters`].
+pub fn dir_letters() -> &'static [(u8, DirRights)] {
+    &azos_abi::cap::DIR_LETTERS
+}
+
+/// The rights `perm` spells on any grant but a directory's.
+pub(super) fn cap_perms(s: &[u8]) -> Result<CapPerms, ParseError> {
+    let mut p = CapPerms::NONE;
+    for &b in s {
+        let lower = b.to_ascii_lowercase();
+        let &(_, right) = perm_letters().iter().find(|(l, _)| *l == lower).ok_or(ParseError::UnknownEnumValue)?;
+        p = p.union(right);
+    }
+    Ok(p)
+}
+
+/// The grant of the directory `target` with the classes `letters` spell, and [`DirRights::LEND`] when the row says `transfer`.
+/// `narrowed`: it has an `ops`, `class` or `thaws` key, which say nothing about a directory.
+pub(super) fn folder<'a>(target: MaybeStr<'a>, letters: &[u8], lend: bool, narrowed: bool) -> Result<CapSpec<'a>, ParseError> {
+    if narrowed {
+        return Err(ParseError::BadValue);
+    }
+    let rights = parse_dir_rights(letters)?;
+    Ok(CapSpec::folder(target.as_bytes(), if lend { rights.union(DirRights::LEND) } else { rights }))
+}
+
+/// The classes `perm` spells on a directory. One that gives nothing to do there is refused: a row that lends a directory
+/// names what may be done in it.
+fn parse_dir_rights(s: &[u8]) -> Result<DirRights, ParseError> {
+    let mut rights = DirRights::NONE;
+    for &b in s {
+        let lower = b.to_ascii_lowercase();
+        let &(_, class) = dir_letters().iter().find(|(l, _)| *l == lower).ok_or(ParseError::UnknownEnumValue)?;
+        rights = rights.union(class);
+    }
+    if rights.without(DirRights::LEND) == DirRights::NONE {
+        return Err(ParseError::BadValue);
+    }
+    Ok(rights)
 }
 
 /// The kind and target a `thaws` key may sit on, and the wake source it
@@ -54,10 +97,10 @@ pub fn wake_source(kind: CapKind, target: &[u8]) -> Option<WakeKind> {
         .map(|w| w.2)
 }
 
-/// Whether `ops` may narrow a grant of `kind` on `target`: only an interface
+/// Whether an integer `ops` may narrow a grant of `kind` on `target`: only an interface
 /// the kernel hosts. A task's endpoint (`endpoint.<name>`) has no op table the
-/// kernel could hold a call to, and another kind's `OP_MASK` is a mask of op
-/// classes, not of ops.
+/// kernel could hold a call to. A device grant names op classes in a list instead
+/// ([`grant_class_kind`](super::grant_class_kind)).
 pub fn grant_takes_ops(kind: CapKind, target: &[u8]) -> bool {
     kind == CapKind::Endpoint && !target.starts_with(TASK_ENDPOINT_PREFIX.as_bytes())
 }

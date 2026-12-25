@@ -37,6 +37,19 @@ pub mod encode {
         let i = imm21 as u32;
         (insn & !((3 << 29) | (0x7ffff << 5))) | ((i & 3) << 29) | (((i >> 2) & 0x7ffff) << 5)
     }
+    /// `ADRP` at `p` to the page of `v`. In the last two words of a page the instruction becomes an `ADR` to that page's first
+    /// byte: a load or store after an `ADRP` there may use a wrong address on a Cortex-A53 (erratum 843419). `None` out of reach,
+    /// 1 MiB for the `ADR`.
+    pub fn adrp(insn: u32, p: u64, v: u64) -> Option<u32> {
+        let last_words = p & 0xfff >= 0xff8 && !cfg!(feature = "adrp-843419-canary");
+        let imm = if last_words {
+            page(v).wrapping_sub(p) as i64
+        } else {
+            (page(v) as i64).wrapping_sub(page(p) as i64) >> 12
+        };
+        let insn = if last_words { insn & !(1 << 31) } else { insn };
+        (-(1 << 20)..1 << 20).contains(&imm).then(|| adr(insn, imm))
+    }
     /// `ADD (immediate)` / `LDR`/`STR (unsigned offset)`: imm12 -> 21:10.
     pub fn imm12(insn: u32, imm: u64) -> u32 {
         (insn & !(0xfff << 10)) | (((imm as u32) & 0xfff) << 10)
@@ -105,11 +118,8 @@ pub(crate) fn apply<'a>(
             patch(buf, &|i| adr(i, pc))
         }
         R_AARCH64_ADR_PREL_PG_HI21 => {
-            let pages = (page(v) as i64).wrapping_sub(page(p) as i64) >> 12;
-            if !fits_signed(pages, 21) {
-                return Err(Error::Overflow(rtype, off));
-            }
-            patch(buf, &|i| adr(i, pages))
+            let insn = adrp(get32(buf, at, rtype, off)?, p, v).ok_or(Error::Overflow(rtype, off))?;
+            Ok(put32(buf, at, insn, rtype, off)?)
         }
         R_AARCH64_ADD_ABS_LO12_NC => patch(buf, &|i| imm12(i, v & 0xfff)),
         R_AARCH64_LDST8_ABS_LO12_NC

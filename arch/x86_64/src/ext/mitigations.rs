@@ -5,6 +5,7 @@
 //! L1TF is PTE inversion. A not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
+use azos_arch_api::vuln::{open_mask, refusal, Label, Refusal, BEYOND_PLAN};
 
 use crate::cpu::features::{decode_ident, CpuIdent, CpuidLeaves, Vendor};
 
@@ -261,6 +262,11 @@ impl Policies {
             srso: p, zenbleed: p,
         }
     }
+
+    pub fn any_required(&self) -> bool {
+        [self.meltdown, self.l1tf, self.mds_taa, self.rfds, self.gds, self.spectre_v2, self.bhi, self.retbleed, self.srso, self.zenbleed]
+            .contains(&ExtPolicy::Require)
+    }
 }
 
 /// What the plan turns on for one bug.
@@ -286,8 +292,8 @@ pub enum Method {
     NoStaleFrame,
 }
 
-impl Method {
-    pub const fn label(self) -> &'static str {
+impl Label for Method {
+    fn label(self) -> &'static str {
         match self {
             Method::Eibrs => "eibrs",
             Method::AutoIbrs => "autoibrs",
@@ -302,36 +308,7 @@ impl Method {
     }
 }
 
-/// Outcome for a single bug.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Verdict {
-    /// Choice `n`. Not examined, and nothing is done.
-    Off,
-    /// The CPU is not affected. The string says why.
-    NotAffected(&'static str),
-    Mitigated(Method),
-    /// Affected, and the tree has nothing that works for it. The string says why.
-    Vulnerable(&'static str),
-}
-
-impl Verdict {
-    /// Token the boot line prints.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Verdict::Off => "off",
-            Verdict::NotAffected(_) => "not-affected",
-            Verdict::Mitigated(m) => m.label(),
-            Verdict::Vulnerable(_) => "vulnerable",
-        }
-    }
-    /// Text carried by `NotAffected` and `Vulnerable`.
-    pub const fn why(self) -> Option<&'static str> {
-        match self {
-            Verdict::NotAffected(w) | Verdict::Vulnerable(w) => Some(w),
-            _ => None,
-        }
-    }
-}
+pub type Verdict = azos_arch_api::vuln::Verdict<Method>;
 
 /// Every verdict, in the order the boot line prints.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -415,16 +392,22 @@ impl Plan {
         let bhb = if self.bhb_clear { (self.bhb_loops.0 as u32) << 16 | (self.bhb_loops.1 as u32) << 8 } else { 0 };
         (self.rsb_fill_on_exit as u32) << 24 | bhb | self.verw_on_exit as u32
     }
-}
 
-/// First `require` choice whose verdict is `Vulnerable`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Refusal {
-    /// Boot-line name of the bug.
-    pub name: &'static str,
-    /// Kconfig symbol for that choice.
-    pub symbol: &'static str,
-    pub why: &'static str,
+    const RETPOLINE: u64 = 1 << 51;
+
+    /// The plan in one word, for [`Plan::beyond`]: [`Plan::user_mit`], the SPEC_CTRL bits from 32, the four switches from 48.
+    pub const fn word(&self) -> u64 {
+        let retpoline = if matches!(self.thunk, ThunkMode::Retpoline) { Self::RETPOLINE } else { 0 };
+        self.user_mit() as u64 | (self.spec_ctrl & 0xFFFF) << 32 | (self.efer_aibrs as u64) << 48 | (self.de_cfg_zenbleed as u64) << 49
+            | (self.gds_enable as u64) << 50 | retpoline
+    }
+
+    /// Does the plan `mine` ask for something the plan `applied` does not do?
+    pub const fn beyond(mine: u64, applied: u64) -> bool {
+        const fn loops(w: u64) -> u64 { (w >> 16 & 0xFF) * (w >> 8 & 0xFF) }
+        const FLAGS: u64 = !0xFFFF_FFFE;
+        mine & FLAGS & !applied != 0 || mine >> 24 & 0xFF > applied >> 24 & 0xFF || loops(mine) > loops(applied)
+    }
 }
 
 impl Report {
@@ -445,9 +428,18 @@ impl Report {
         ]
     }
 
+    /// [`open_mask`] of a CPU that wants `mine` under a kernel that applies `applied`, and whether a `require`d choice is open.
+    /// What the plan lacks is not traced to its choice: with any choice `require`d, a CPU the plan falls short of stays out.
+    pub fn exposure(&self, p: &Policies, mine: &Plan, applied: u64) -> (u64, bool) {
+        // The thunk is retpoline in a plan that asks for nothing too: it counts only for a core that needs it.
+        let unneeded = if self.spectre_v2 == Verdict::Mitigated(Method::Retpoline) { 0 } else { Plan::RETPOLINE };
+        let beyond = Plan::beyond(mine.word() & !unneeded, applied);
+        (open_mask(self.rows()) | if beyond { BEYOND_PLAN } else { 0 }, self.refusal(p).is_some() || (beyond && p.any_required()))
+    }
+
     /// A `require` choice this CPU still leaves vulnerable.
     pub fn refusal(&self, p: &Policies) -> Option<Refusal> {
-        let checks: [(&'static str, &'static str, ExtPolicy, Verdict); 11] = [
+        refusal([
             ("meltdown", "X86_MIT_MELTDOWN", p.meltdown, self.meltdown),
             ("l1tf", "X86_MIT_L1TF", p.l1tf, self.l1tf),
             ("mds", "X86_MIT_MDS_TAA", p.mds_taa, self.mds),
@@ -459,11 +451,7 @@ impl Report {
             ("retbleed", "X86_MIT_RETBLEED", p.retbleed, self.retbleed),
             ("srso", "X86_MIT_SRSO", p.srso, self.srso),
             ("zenbleed", "X86_MIT_ZENBLEED", p.zenbleed, self.zenbleed),
-        ];
-        checks.into_iter().find_map(|(name, symbol, pol, v)| match v {
-            Verdict::Vulnerable(why) if pol == ExtPolicy::Require => Some(Refusal { name, symbol, why }),
-            _ => None,
-        })
+        ])
     }
 }
 
@@ -523,7 +511,7 @@ fn gate(p: ExtPolicy, f: impl FnOnce() -> Verdict) -> Verdict {
 }
 
 /// No table covers this vendor. Do not call the core safe.
-const UNKNOWN_VENDOR: Verdict = Verdict::Vulnerable("unknown CPU vendor: no documented mitigation state");
+const UNKNOWN_VENDOR: Verdict = Verdict::Unknown("unknown CPU vendor: no documented mitigation state");
 
 fn meltdown(pr: &Probe) -> Verdict {
     if pr.amd_like() {
@@ -780,6 +768,9 @@ static EFER_AIBRS_ON: AtomicBool = AtomicBool::new(false);
 static DE_CFG_ZENBLEED_ON: AtomicBool = AtomicBool::new(false);
 #[cfg(target_arch = "x86_64")]
 static GDS_ENABLE: AtomicBool = AtomicBool::new(false);
+/// [`Plan::word`] of the plan every CPU applies: the boot CPU's.
+#[cfg(target_arch = "x86_64")]
+static APPLIED: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_arch = "x86_64")]
 /// CPUID on the boot CPU, then an MSR only when its feature bit says the register exists.
@@ -807,6 +798,7 @@ pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
     GDS_ENABLE.store(plan.gds_enable, Ordering::Relaxed);
     X86_USER_MIT.store(plan.user_mit(), Ordering::Release);
     super::qos::set_ibpb_rsb_fill(pr.ibpb_leaves_returns());
+    APPLIED.store(plan.word(), Ordering::Release);
     (pr, report, plan)
 }
 
@@ -838,6 +830,13 @@ pub fn apply_this_cpu() {
     if GDS_ENABLE.load(Ordering::Relaxed) {
         wrmsr(MSR_IA32_MCU_OPT_CTRL, rdmsr(MSR_IA32_MCU_OPT_CTRL) & !MCU_OPT_GDS_MITG_DIS);
     }
+}
+
+/// [`Report::exposure`] of the calling CPU, from its own registers, after [`select`] ran on the boot CPU.
+#[cfg(target_arch = "x86_64")]
+pub fn exposure_this_cpu(pol: &Policies) -> (u64, bool) {
+    let (report, mine) = decide(&probe(), pol);
+    report.exposure(pol, &mine, APPLIED.load(Ordering::Acquire))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1210,11 +1209,39 @@ mod tests {
     #[test]
     fn an_unknown_vendor_is_not_declared_safe() {
         let (r, _) = decide(&cpu(Vendor::Unknown, 6, 1), &PROBE);
-        assert_eq!(r.meltdown.label(), "vulnerable");
-        assert_eq!(r.mds.label(), "vulnerable");
+        for v in [r.meltdown, r.mds] {
+            assert!(v.label() == "unknown" && v.open().is_some(), "{v:?}");
+        }
+        let all = Policies::all(ExtPolicy::Require);
+        assert!(decide(&cpu(Vendor::Unknown, 6, 1), &all).0.refusal(&all).is_some(), "an unknown core passes for a safe one");
         let none = Policies { zenbleed: ExtPolicy::Require, ..PROBE };
         // Zenbleed is an AMD erratum. Any other vendor is out of range.
         assert_eq!(decide(&cpu(Vendor::Unknown, 0x17, 0x31), &none).0.zenbleed.label(), "not-affected");
+    }
+
+    /// A CPU that wants no more than is applied is as the boot CPU; one that needs what is not applied is open, and stays out where a
+    /// choice is `require`d. Mutation: compare the verdicts alone, and a core that asks for `verw` runs without it, called mitigated.
+    #[test]
+    fn unlike_core_is_exposed() {
+        let on = |p: &Probe, applied: &Probe, pol| {
+            let (r, mine) = decide(p, pol);
+            r.exposure(pol, &mine, decide(applied, pol).1.word())
+        };
+        let all = [nehalem(), skylake(), icelake_server(), sapphire_rapids(), rome(), milan(), genoa()];
+        for p in &all {
+            assert_eq!(on(p, p, &PROBE).0 & BEYOND_PLAN, 0, "{:?}", p.ident);
+        }
+        assert_ne!(on(&rome(), &genoa(), &PROBE).0 & BEYOND_PLAN, 0, "a retpoline core under a boot CPU with AutoIBRS");
+        let (none, eibrs) = (intel(0x1C), icelake_server());
+        assert_eq!(decide(&none, &PROBE).1, Plan::NONE);
+        assert_eq!(on(&none, &eibrs, &PROBE).0 & BEYOND_PLAN, 0, "a core that needs nothing under a boot CPU with no thunk");
+        let v2 = Policies { spectre_v2: ExtPolicy::Require, ..Policies::all(ExtPolicy::Never) };
+        assert!(on(&genoa(), &rome(), &v2).1, "AutoIBRS is wanted and not applied");
+        let word = |f: fn(&mut Plan)| { let mut p = Plan::NONE; f(&mut p); p.word() };
+        for f in [(|p| p.verw_on_exit = true) as fn(&mut Plan), |p| p.spec_ctrl = 1 << 10, |p| p.efer_aibrs = true, |p| p.gds_enable = true,
+                  |p| p.de_cfg_zenbleed = true, |p| p.rsb_fill_on_exit = 32, |p| (p.bhb_clear, p.bhb_loops) = (true, (5, 5))] {
+            assert!(Plan::beyond(word(f), Plan::NONE.word()) && !Plan::beyond(Plan::NONE.word(), word(f)) && !Plan::beyond(word(f), word(f)));
+        }
     }
 
     #[test]

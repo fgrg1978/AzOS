@@ -21,36 +21,52 @@ fn domains_share(regions: &MemObjTable, from: u32, to: u32) -> bool {
     })
 }
 
-/// Metadata bytes to move. Task adoption carries the resident page bill.
+/// Metadata bytes and borrowed pages to move. Task adoption carries the resident page bill.
 #[cfg(feature = "driver-swap")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RekeyBill {
     pub meta: u64,
+    pub borrowed: u32,
 }
 
 #[cfg(feature = "driver-swap")]
-fn bill_row(r: &MemObj, from: u32) -> RekeyBill {
-    RekeyBill { meta: if r.meta_key == from { meta_bytes(r.page_count) } else { 0 } }
-}
-
-#[cfg(feature = "driver-swap")]
-fn bill_charge(to: u32, b: RekeyBill) -> bool {
-    b.meta == 0 || host().meta_charge(to, b.meta)
-}
-
-#[cfg(feature = "driver-swap")]
-fn bill_discharge(key: u32, b: RekeyBill) {
-    if b.meta != 0 {
-        host().meta_discharge(key, b.meta);
+impl RekeyBill {
+    fn join(self, o: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        RekeyBill { meta: f(self.meta, o.meta), borrowed: f(self.borrowed.into(), o.borrowed.into()) as u32 }
     }
 }
 
 #[cfg(feature = "driver-swap")]
-fn rekey_bill(regions: &MemObjTable, from: u32) -> RekeyBill {
-    RekeyBill { meta: regions.iter().filter(|r| r.active).map(|r| bill_row(r, from).meta).sum() }
+fn bill_row(r: &MemObj, from: u32) -> RekeyBill {
+    let loans = u32::from(r.giver == from) + r.holders.iter().map(|h| u32::from(h.borrows && h.key == from)).sum::<u32>();
+    RekeyBill { meta: if r.meta_key == from { meta_bytes(r.page_count) } else { 0 }, borrowed: loans * payer::cost(r.page_count) }
 }
 
-/// Reserve metadata in the joined Domain before a swap. A refusal charges nothing.
+#[cfg(feature = "driver-swap")]
+fn bill_charge(to: u32, b: RekeyBill) -> bool {
+    if b.meta != 0 && !host().meta_charge(to, b.meta) {
+        return false;
+    }
+    // The ceiling may have been narrowed under what is borrowed already.
+    let whole = b.borrowed == 0 || host().borrow(to, b.borrowed);
+    if !whole {
+        host().meta_discharge(to, b.meta);
+    }
+    whole
+}
+
+#[cfg(feature = "driver-swap")]
+fn bill_discharge(key: u32, b: RekeyBill) {
+    host().meta_discharge(key, b.meta);
+    host().borrow_end(key, b.borrowed);
+}
+
+#[cfg(feature = "driver-swap")]
+fn rekey_bill(regions: &MemObjTable, from: u32) -> RekeyBill {
+    regions.iter().filter(|r| r.active).fold(RekeyBill::default(), |sum, r| sum.join(bill_row(r, from), u64::wrapping_add))
+}
+
+/// Reserve metadata and borrowed pages in the joined Domain before a swap. A refusal charges nothing.
 /// No spinlock held: a refusal may flush its record.
 #[cfg(feature = "driver-swap")]
 pub fn memobj_rekey_reserve(from: u32, to: u32) -> Option<RekeyBill> {
@@ -67,9 +83,9 @@ pub fn memobj_rekey_release(to: u32, held: RekeyBill) {
     bill_discharge(to, held);
 }
 
-/// Settle the metadata bill before adopting the Domain and changing object rows.
+/// Settle the bill before adopting the Domain and changing object rows.
 /// `adopt` carries the pages and must take no MemObj lock or issue a durable record.
-/// On refusal the entire reserve is released and no rows change.
+/// On refusal, or while `from` has buffers registered with a ring, the entire reserve is released and no rows change.
 ///
 /// Canary `memobj-rekey-skipped-canary`: nothing is moved.
 #[cfg(feature = "driver-swap")]
@@ -81,16 +97,18 @@ pub fn memobj_rekey(from: u32, to: u32, mut held: RekeyBill, adopt: impl FnOnce(
     for attempt in 0..=2 {
         let mut regions = MEMOBJS.lock();
         let moved = rekey_bill(&regions, from);
-        if moved.meta > held.meta {
+        let extra = moved.join(held, u64::saturating_sub);
+        if extra != RekeyBill::default() {
             drop(regions);
-            let extra = RekeyBill { meta: moved.meta - held.meta };
             if attempt == 2 || !bill_charge(to, extra) {
                 break;
             }
-            held.meta += extra.meta;
+            held = held.join(extra, u64::wrapping_add);
             continue;
         }
-        if domains_share(&regions, from, to) || !adopt() {
+        // A ring gives a buffer back by the key it was registered under.
+        let buffers = regions.iter().any(|r| r.active && r.holders.iter().any(|h| h.refs > 0 && h.key == from && h.kept != 0));
+        if buffers || domains_share(&regions, from, to) || !adopt() {
             break;
         }
         if cfg!(feature = "memobj-rekey-skipped-canary") {
@@ -106,6 +124,9 @@ pub fn memobj_rekey(from: u32, to: u32, mut held: RekeyBill, adopt: impl FnOnce(
             if r.meta_key == from {
                 r.meta_key = to;
             }
+            if r.giver == from {
+                r.giver = to;
+            }
             for h in r.holders.iter_mut().filter(|h| h.refs > 0 && h.key == from) {
                 h.key = to;
             }
@@ -114,7 +135,7 @@ pub fn memobj_rekey(from: u32, to: u32, mut held: RekeyBill, adopt: impl FnOnce(
         regions.map_epoch += 1;
         drop(regions);
         bill_discharge(from, moved);
-        bill_discharge(to, RekeyBill { meta: held.meta - moved.meta });
+        bill_discharge(to, held.join(moved, u64::saturating_sub));
         return true;
     }
     memobj_rekey_release(to, held);
@@ -148,7 +169,7 @@ fn revoke_row_locked(region: &mut MemObj, hi: usize) -> Option<Reclaim> {
     }
     region.holders[hi].strand_leaves_in_flight();
     let h = region.holders[hi];
-    let n = if h.pinned { h.refs - 1 } else { h.refs };
+    let n = h.refs.saturating_sub(h.stays());
     (n > 0).then(|| drop_refs_locked(region, hi, n))
 }
 
@@ -210,9 +231,13 @@ pub fn memobj_warrant_swept_keeping(resource: u32, owner: u32, kept: CapPerms) {
     }
 }
 
-/// Admit every object under one table lock. A refusal returns only the receiver's
-/// reservations. Sender references, including any pinned ones, stay in their rows.
-pub fn memobj_moved_shm(objects: impl Iterator<Item = u32>, from_tid: u32, to_tid: u32) -> Result<(), CapError> {
+/// Admit every object under one table lock, then move them all. Sender references, including any pinned ones, stay in their
+/// rows when one is refused. The receiver is charged for none of them: it did not choose them yet ([`payer`]). `asked`: it did, so
+/// each is taken for it in this step, and one its accounts have no room for refuses them all (`OverQuota`) before a mapping
+/// of the sender goes.
+///
+/// Mutants `memobj-reply-not-taken`, `memobj-reply-refusal-keeps-loan`.
+pub fn memobj_moved_shm(objects: impl Iterator<Item = u32> + Clone, from_tid: u32, to_tid: u32, asked: bool) -> Result<(), CapError> {
     let mut objects = objects.peekable();
     if objects.peek().is_none() {
         return Ok(());
@@ -221,40 +246,37 @@ pub fn memobj_moved_shm(objects: impl Iterator<Item = u32>, from_tid: u32, to_ti
     if from == to {
         return Ok(());
     }
-    let to_key = charge_key_of(to_tid);
     let mut regions = MEMOBJS.lock();
     let mut plans = [MovePlan::default(); azos_abi::ipc_msg::MSG_CAPS_MAX];
     let mut count = 0;
-    let mut owning = 0;
-    let mut reserved = 0;
+    let mut loaned = 0;
     let admission = (|| {
+        let mut owned = 0;
+        for r in objects.clone().filter(|_| asked) {
+            let i = live_index(&regions, r)?;
+            let owns = payer::will_own(&regions[i], from, to);
+            loaned += payer::admit_locked(&regions, i, to, owns, owned)?;
+            owned += usize::from(owns);
+        }
         for r in objects {
             let i = live_index(&regions, r)?;
             // The first MOVE takes every movable reference to this object.
             if plans[..count].iter().any(|plan| plan.i == i) {
-                return Err(if regions[i].holders.iter().any(|h| h.key == from && h.pinned) {
+                return Err(if regions[i].holders.iter().any(|h| h.key == from && h.stays() != 0) {
                     MemObjError::Full
                 } else {
                     MemObjError::Closed
                 });
             }
             let slot = plans.get_mut(count).ok_or(MemObjError::Full)?;
-            let (_, plan) = prepare_move(&mut regions, from, to, to_key, i, owning)?;
+            let (_, plan) = prepare_move(&mut regions, from, to, i)?;
             *slot = plan?;
-            if regions[i].owner_key == from {
-                owning += 1;
-                if regions[i].charge_key != 0 {
-                    reserved += regions[i].page_count as u32;
-                }
-            }
             count += 1;
         }
         Ok(())
     })();
     if let Err(e) = admission {
-        if reserved != 0 {
-            host().discharge(to_key, reserved);
-        }
+        host().borrow_end(to, loaned);
         if cfg!(feature = "memobj-move-refusal-ignored-canary") {
             return Ok(());
         }
@@ -265,9 +287,15 @@ pub fn memobj_moved_shm(objects: impl Iterator<Item = u32>, from_tid: u32, to_ti
             _ => CapError::NoSpace,
         });
     }
-    for plan in &plans[..count] {
-        commit_move(&mut regions, *plan, from, to, to_key);
+    let mut stored = [0; azos_abi::ipc_msg::MSG_CAPS_MAX];
+    for (plan, stored) in plans[..count].iter().zip(&mut stored) {
+        commit_move(&mut regions, *plan, from, to);
+        if asked && payer::accept_locked(&mut regions[plan.i], to) {
+            *stored = regions[plan.i].ident;
+        }
     }
+    drop(regions);
+    stored.into_iter().filter(|&r| r != 0).for_each(payer::settle_stored);
     Ok(())
 }
 
@@ -278,17 +306,14 @@ pub struct Moved {
     /// removed from its page table. Its record is the sender's to drop
     /// ([`memobj_books_ref`]).
     pub mapping: Option<(usize, usize)>,
-    /// The references (and, for the owning reference, the ownership and the
-    /// charge) are now the receiver's. `false`: the receiver could not take
-    /// them (no holder slot, over quota, over budget); the sender keeps them,
-    /// and nothing was charged.
+    /// The references are now the receiver's, and, for the owning reference, the ownership once it takes the object.
+    /// `false`: there was no holder slot for them; the sender keeps them.
     pub transferred: bool,
 }
 
 /// MOVE the object `r` names from `from` to `to`: the sender's mapping is always
-/// dropped, and its references go to the receiver. An owning reference moves the
-/// ownership and the charge: the receiver's Domain is charged first, all or
-/// nothing. The capability itself moves by the IPC MOVE entry; this is the object half.
+/// dropped, and its references go to the receiver, which is charged for nothing: who paid goes on paying until the receiver
+/// takes the object ([`memobj_acquire_ref`]), and then an owning reference makes it the owner. The capability itself moves by the IPC MOVE entry; this is the object half.
 /// `Closed` when `from` holds no reference. A pinned reference stays with the sender.
 pub fn memobj_move(from_tid: u32, to_tid: u32, r: u32) -> Result<Moved, MemObjError> {
     let (Some(from), Some(to)) = (holder_key(from_tid), holder_key(to_tid)) else {
@@ -299,10 +324,9 @@ pub fn memobj_move(from_tid: u32, to_tid: u32, r: u32) -> Result<Moved, MemObjEr
     }
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    let to_key = charge_key_of(to_tid);
-    let (mapping, plan) = prepare_move(&mut regions, from, to, to_key, i, 0)?;
+    let (mapping, plan) = prepare_move(&mut regions, from, to, i)?;
     if let Ok(plan) = plan {
-        commit_move(&mut regions, plan, from, to, to_key);
+        commit_move(&mut regions, plan, from, to);
     }
     Ok(Moved { mapping, transferred: plan.is_ok() })
 }
@@ -315,12 +339,11 @@ struct MovePlan {
     total: u32,
 }
 
-/// The sender's mapping, gone whatever comes next, and the plan or why the receiver cannot have the references:
-/// `Quota` for its Domain's share of objects or page budget, `Full` for no holder place, a pinned reference or no Domain.
+/// The sender's mapping, gone whatever comes next, and the plan, or `Full` for no holder place or a pinned reference.
 type Prepared = (Option<(usize, usize)>, Result<MovePlan, MemObjError>);
 
 fn prepare_move(
-    regions: &mut MemObjTable, from: u32, to: u32, to_key: u32, i: usize, pending_owners: usize,
+    regions: &mut MemObjTable, from: u32, to: u32, i: usize,
 ) -> Result<Prepared, MemObjError> {
     if to == MEMOBJ_KERNEL_OWNER {
         return Err(MemObjError::BadArg);
@@ -356,52 +379,36 @@ fn prepare_move(
     });
     regions[i].holders[fi].strand_leaves_in_flight();
     let sender = regions[i].holders[fi];
-    let movable = sender.refs - u32::from(sender.pinned);
+    let movable = sender.refs.saturating_sub(sender.stays());
     if movable == 0 {
         return Ok((mapping, Err(MemObjError::Full)));
     }
     let Some((ti, existing)) = holder_slot(&regions[i], to) else { return Ok((mapping, Err(MemObjError::Full))) };
     let base = if existing { regions[i].holders[ti].refs } else { 0 };
     let Some(total) = base.checked_add(movable) else { return Ok((mapping, Err(MemObjError::Full))) };
-    if regions[i].owner_key == from {
-        if !has_owner_capacity(regions, to, pending_owners) {
-            return Ok((mapping, Err(refused(MemObjError::Quota))));
-        }
-        if regions[i].charge_key != 0 {
-            if to_key == 0 {
-                return Ok((mapping, Err(MemObjError::Full)));
-            }
-            if !host().charge(to_key, regions[i].page_count as u32) {
-                return Ok((mapping, Err(refused(MemObjError::Quota))));
-            }
-        }
-    }
     Ok((mapping, Ok(MovePlan { i, fi, ti, total })))
 }
 
-fn commit_move(regions: &mut MemObjTable, plan: MovePlan, from: u32, to: u32, to_key: u32) {
+fn commit_move(regions: &mut MemObjTable, plan: MovePlan, from: u32, to: u32) {
     let MovePlan { i, fi, ti, total } = plan;
     let sender = regions[i].holders[fi];
-    if regions[i].owner_key == from {
-        if regions[i].charge_key != 0 {
-            if !cfg!(feature = "memobj-charge-stays-canary") {
-                host().discharge(regions[i].charge_key, regions[i].page_count as u32);
-            }
-            regions[i].charge_key = to_key;
-        }
-        set_owner(&mut regions[i], to);
-    }
+    let gift = sender.gift || regions[i].owner_key == from;
     if regions[i].holders[ti].refs != 0 {
         regions[i].holders[ti].refs = total;
+        regions[i].holders[ti].gift |= gift;
     } else {
-        regions[i].holders[ti] = MemHolder { key: to, refs: total, ..MemHolder::empty() };
+        regions[i].holders[ti] = MemHolder { key: to, refs: total, gift, ..MemHolder::empty() };
     }
     // A pipe's ends go with the references (counted once per holding task).
     ends_merge_locked(&mut regions[i], sender.ends, ti);
     regions[i].holders[fi].ends = 0;
-    if sender.pinned {
-        regions[i].holders[fi].refs = 1;
-    } else {
-        regions[i].holders[fi] = MemHolder::empty();
+    regions[i].holders[fi].gift = false;
+    if sender.stays() != 0 {
+        regions[i].holders[fi].refs = sender.stays();
+        return;
+    }
+    regions[i].holders[fi] = MemHolder::empty();
+    if sender.borrows {
+        payer::give_loan_locked(&mut regions[i], from);
     }
 }

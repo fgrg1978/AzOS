@@ -65,6 +65,18 @@ pub fn ran_here(l: Loop) {
 /// When each watcher last took a tick.
 static LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// When watcher `watcher` (0 or 1) last took a tick; 0 before its first.
+pub fn last_look(watcher: usize) -> u64 {
+    LOOKED.get(watcher).map_or(0, |l| l.load(Ordering::Relaxed))
+}
+
+static PEER_BLIND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Runtime canary `stop-peer-blind`: from here on hart 1 takes its ticks and looks at nothing.
+pub fn canary_peer_blind() {
+    PEER_BLIND.store(true, Ordering::Relaxed);
+}
+
 #[inline]
 pub fn halt_if_panicked() {
     if azos_common::is_panicked() {
@@ -172,7 +184,7 @@ pub fn dead_flight_is_cut(now: u64) -> bool {
 pub fn feed_from_timer_tick() {
     // percpu-hint: the watchdog tick runs in the timer interrupt: interrupts off
     let hart = azos_arch::ARCH.hart_id();
-    if hart > 1 {
+    if hart > 1 || (azos_limits::CANARY_RUNTIME && hart == 1 && PEER_BLIND.load(Ordering::Relaxed)) {
         return;
     }
     let (ground, flight) = bounds();

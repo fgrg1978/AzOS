@@ -3,7 +3,6 @@
 //! Who may write the USB stick's volume (Kconfig `USB_STORAGE_VOLUME`,
 //! mounted at [`USB_VOLUME_PATH`]).
 
-use azos_abi::cap::{CapKind, CapPerms};
 use azos_topology::builder::{default_minimal, TASK_SH_IMAGE};
 use azos_topology::types::mount_path_ok;
 use azos_topology::USB_VOLUME_PATH;
@@ -17,8 +16,7 @@ fn usb_writers() -> Vec<Vec<u8>> {
         .filter(|row| {
             topo.caps_of(row).iter().any(|c| {
                 let t = c.target.as_bytes();
-                c.kind == CapKind::Node
-                    && c.perms.contains(CapPerms::WRITE)
+                c.dir_rights().is_some_and(|r| r.changes())
                     && (t == b"/" || t == USB_VOLUME_PATH || USB_VOLUME_PATH.starts_with(&[t, b"/"].concat()))
             })
         })

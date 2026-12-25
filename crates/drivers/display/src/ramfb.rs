@@ -88,8 +88,19 @@ const RAMFB_CFG_BYTES: usize = 28;
 /// Descriptor and payload live in `.bss`, not on the stack. `virt_to_phys`
 /// names the image and the RAM map, so a stack address can fall outside
 /// that. `init` writes both, once, on the boot CPU.
-static mut DMA: DmaAccess = DmaAccess { control: 0, length: 0, address: 0 };
-static mut CFG: [u8; RAMFB_CFG_BYTES] = [0; RAMFB_CFG_BYTES];
+static mut DMA: Alone<DmaAccess> = Alone(DmaAccess { control: 0, length: 0, address: 0 });
+static mut CFG: Alone<[u8; RAMFB_CFG_BYTES]> = Alone([0; RAMFB_CFG_BYTES]);
+
+/// A page of its own, its value at the start: what a failed unmap leaves the device reaching is this alone.
+#[repr(C, align(4096))]
+struct Alone<T>(T);
+
+/// The pages are the image's for good, so a failed unmap is said and counted, never given back.
+fn keep(domain: &dyn azos_dma::DmaDomain, bus: azos_dma::DmaAddr, len: usize) {
+    if let Err(e) = azos_dma::unmap_kept(domain, bus, len) {
+        azos_records::kerr!("[RAMFB] fw_cfg may still reach {} bytes at bus {:#x}: {:?}", len, bus.0, e);
+    }
+}
 
 /// QEMU finishes the DMA inside the doorbell store. The budget only covers
 /// a device that never writes the descriptor back.
@@ -113,18 +124,18 @@ fn dma_write_file(sel: u16) -> Result<(), DmaFail> {
     use azos_dma::Direction;
     const DESC: usize = core::mem::size_of::<DmaAccess>();
     let domain = azos_dma::registry::domain_for_mmio(FW_CFG_BASE as u64);
-    let dma = &raw mut DMA;
+    let dma = (&raw mut DMA).cast::<DmaAccess>();
     let payload_pa = azos_mm::addr::virt_to_phys((&raw const CFG) as usize) as u64;
     let dma_pa = azos_mm::addr::virt_to_phys(dma as usize) as u64;
     let payload_bus = domain.map(payload_pa, RAMFB_CFG_BYTES, Direction::ToDevice).map_err(|_| DmaFail::NotMapped)?;
     // The device stores `control` back, so this mapping is bidirectional.
     let Ok(dma_bus) = domain.map(dma_pa, DESC, Direction::Bidirectional) else {
-        let _ = domain.unmap(payload_bus, RAMFB_CFG_BYTES);
+        keep(domain, payload_bus, RAMFB_CFG_BYTES);
         return Err(DmaFail::NotMapped);
     };
     let r = dma_transfer(sel, dma, payload_bus.0, dma_bus.0);
-    let _ = domain.unmap(dma_bus, DESC);
-    let _ = domain.unmap(payload_bus, RAMFB_CFG_BYTES);
+    keep(domain, dma_bus, DESC);
+    keep(domain, payload_bus, RAMFB_CFG_BYTES);
     r
 }
 
@@ -229,11 +240,11 @@ pub fn init(fb_addr: usize, width: u32, height: u32, stride: u32) -> bool {
     payload[20..24].copy_from_slice(&height.to_be_bytes());
     payload[24..28].copy_from_slice(&stride.to_be_bytes());
     // SAFETY: `init` is the only user of `CFG`, once, on the boot CPU.
-    unsafe { core::ptr::write_volatile(&raw mut CFG, payload) };
+    unsafe { core::ptr::write_volatile(&raw mut CFG.0, payload) };
 
     if let Err(why) = dma_write_file(sel) {
         azos_records::kerr!("[RAMFB] DMA write of 'etc/ramfb' failed: {:?}", why);
-        let _ = domain.unmap(fb_bus, fb_bytes);
+        keep(domain, fb_bus, fb_bytes);
         return false;
     }
 

@@ -13,6 +13,7 @@
 crates/drivers/dma	28	14	2	0	0	43
 crates/drivers/iommu	0	0	0	0	1	0
 crates/drivers/pci	0	0	0	0	1	0
-crates/drivers/virtio	154	48	9	0	0	90
+crates/drivers/virtio	155	47	9	0	0	90
+crates/drivers/virtio-pci	0	0	0	0	1	0
 crates/drivers/virtio-proto	0	0	0	0	1	0
 crates/drivers/virtio-rng	0	0	0	0	1	-

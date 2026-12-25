@@ -186,7 +186,7 @@ fn orphan_moves_behind_the_sweep() {
     cap_store::sweep();
     assert!(!crate::cap::forwards_standing());
     assert!(live(&b, moved));
-    assert_eq!(warrant(&b, moved).parent, rref(&a, r));
+    assert!(anchored(&c, warrant(&b, moved).parent));
     revoke_only(&a, r);
     cap_store::sweep();
     assert!(!live(&b, moved), "it is still under its grandparent");

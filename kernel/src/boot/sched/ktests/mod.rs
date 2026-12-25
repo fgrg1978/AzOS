@@ -5,6 +5,7 @@
 mod tid_stamp;
 mod unswitched;
 mod hotplug;
+mod tick_rate;
 mod timer_record;
 mod pi_boost;
 mod slot_pool;
@@ -32,6 +33,7 @@ mod wake_counts;
 #[cfg(target_arch = "aarch64")]
 mod tpidr;
 mod user_state;
+mod user_window;
 mod sched_class;
 mod class_cover;
 #[cfg(feature = "personality-linux")]

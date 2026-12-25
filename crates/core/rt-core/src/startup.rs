@@ -3,6 +3,8 @@
 //! The startup block `SYS_SPAWN_EX` leaves (the second argument register of the entry), read once before `main`, and the roles the spawner lent by name, never by a number. A lookup is bounded by the counted roles and makes no trap.
 
 use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::AtomicU64;
 
 use crate::pipe_end::PipeEnd;
 use azos_abi::call_error::TableError;
@@ -10,26 +12,50 @@ use azos_abi::cap::{ty, CapError, CapHandle, CapRef, CapTarget, HandleWord};
 pub use azos_abi::ushell::{Role, RoleEntry, Shape, StartupBlock};
 use azos_abi::ushell::{role_entry, STARTUP_BLOCK_SIZE, STARTUP_ROLES};
 
+const ROLE_WORDS: usize = azos_abi::ushell::ROLE_GRANT as usize + azos_abi::ushell::ROLE_GRANTS as usize;
+
+#[repr(C)]
 struct State {
-    block: Option<StartupBlock>,
+    present: bool,
+    block: MaybeUninit<StartupBlock>,
     roles: [RoleEntry; STARTUP_ROLES],
     /// The pipe end the role of the same index was lent as.
-    pipes: [Option<PipeEnd>; STARTUP_ROLES],
+    pipes: [HandleWord; STARTUP_ROLES],
+    places: [AtomicU64; ROLE_WORDS],
 }
 
+#[repr(transparent)]
 struct Cell(UnsafeCell<State>);
-// SAFETY: written once by `init` before any thread exists, then only read.
+// SAFETY: init writes before any thread exists; then only the atomic cursor words may change.
 unsafe impl Sync for Cell {}
 
+// Both runtime copies use the same symbol; the program's definition wins over std's.
+// The number is the layout of `State`: a changed layout takes another, so a std built before it does not link over it.
+#[cfg_attr(feature = "rustc-dep-of-std", linkage = "weak")]
+#[export_name = "azos_startup_state_1"]
 static STATE: Cell = Cell(UnsafeCell::new(State {
-    block: None,
+    present: false,
+    block: MaybeUninit::uninit(),
     roles: [RoleEntry::EMPTY; STARTUP_ROLES],
-    pipes: [None; STARTUP_ROLES],
+    pipes: [0; STARTUP_ROLES],
+    places: [const { AtomicU64::new(0) }; ROLE_WORDS],
 }));
 
+extern "Rust" {
+    #[link_name = "azos_startup_state_1"]
+    static SHARED_STATE: Cell;
+}
+
+impl State {
+    fn block(&self) -> Option<StartupBlock> {
+        // SAFETY: init sets present only with an initialized block.
+        self.present.then(|| unsafe { self.block.assume_init() })
+    }
+}
+
 fn state() -> &'static State {
-    // SAFETY: see `Cell`; the state is immutable after `init`.
-    unsafe { &*STATE.0.get() }
+    // SAFETY: see `Cell`; after init only atomic cursor words change.
+    unsafe { &*SHARED_STATE.0.get() }
 }
 
 /// What the spawner lent as a role.
@@ -83,18 +109,18 @@ pub unsafe fn init(a1: usize, mut adopt: impl FnMut(HandleWord, Role) -> Option<
     let mut entries = [RoleEntry::EMPTY; STARTUP_ROLES];
     // SAFETY: the caller's contract; `startup_at` reads only what the block's header says its region holds.
     let Some(sb) = startup_at(a1, &mut entries, |ptr, len| unsafe { blob(ptr, len as u32) })? else { return Ok(false) };
-    let mut pipes = [None; STARTUP_ROLES];
+    let mut pipes = [0; STARTUP_ROLES];
     for (e, pipe) in entries[..sb.nroles as usize].iter_mut().zip(&mut pipes) {
         let region = CapHandle::from_wire(e.handle).is_some_and(|h| h.kind() == ty::SHM.raw());
         if let Some(role) = e.role().filter(|_| region) {
-            *pipe = adopt(e.handle as HandleWord, role);
-            if pipe.is_none() {
+            *pipe = adopt(e.handle as HandleWord, role).map_or(0, PipeEnd::to_word);
+            if *pipe == 0 {
                 *e = RoleEntry::EMPTY;
             }
         }
     }
     // SAFETY: before `main`; see `Cell`.
-    unsafe { *STATE.0.get() = State { block: Some(sb), roles: entries, pipes } };
+    unsafe { *SHARED_STATE.0.get() = State { present: true, block: MaybeUninit::new(sb), roles: entries, pipes, places: [const { AtomicU64::new(0) }; ROLE_WORDS] } };
     Ok(true)
 }
 
@@ -123,7 +149,7 @@ unsafe fn blob(ptr: u64, len: u32) -> &'static [u8] {
 
 /// Number of arguments (0 without a startup block).
 pub fn argc() -> usize {
-    state().block.map_or(0, |b| b.argc as usize)
+    state().block().map_or(0, |b| b.argc as usize)
 }
 
 /// Argument `i` (`arg(0)` is the name the program was run by).
@@ -134,19 +160,19 @@ pub fn arg(i: usize) -> Option<&'static [u8]> {
 /// NUL-separated startup arguments, including their terminators.
 pub fn argv_blob() -> &'static [u8] {
     // SAFETY: `init` checked the argument tail against the startup region.
-    state().block.map_or(&[], |b| unsafe { blob(b.argv, b.argv_bytes) })
+    state().block().map_or(&[], |b| unsafe { blob(b.argv, b.argv_bytes) })
 }
 
 /// Opaque startup bytes reserved for a compatibility runtime.
 pub fn personality_blob() -> &'static [u8] {
     // SAFETY: `init` checked the personality tail against the startup region.
-    state().block.map_or(&[], |b| unsafe { blob(b.pers, b.pers_bytes) })
+    state().block().map_or(&[], |b| unsafe { blob(b.pers, b.pers_bytes) })
 }
 
 /// The startup block's counted roles, `None` without a block.
 pub fn roles() -> Option<&'static [RoleEntry]> {
     let s = state();
-    Some(&s.roles[..s.block?.nroles as usize])
+    Some(&s.roles[..s.block()?.nroles as usize])
 }
 
 /// What `roles` lent as `role`, a pipe as its region's handle; `None` when nothing was. With no startup block only the console is lent.
@@ -162,11 +188,17 @@ pub fn lend(roles: Option<&[RoleEntry]>, role: Role) -> Option<Lend> {
     Some(Lend { what, shape: Shape::from_word(e.shape).unwrap_or_default(), at: e.at })
 }
 
+/// Bytes read since the spawner's starting offset, shared by both runtime copies.
+/// One reader at a time for each role.
+pub fn file_cursor(role: Role) -> Option<&'static AtomicU64> {
+    state().places.get(usize::from(role.word()))
+}
+
 /// What the spawner lent this process as `role`.
 pub fn role(role: Role) -> Option<Lend> {
     let mut lent = lend(roles(), role)?;
     let at = roles().and_then(|r| r.iter().position(|e| e.role == role.word()));
-    if let Some(end) = at.and_then(|i| state().pipes[i]) {
+    if let Some(end) = at.and_then(|i| PipeEnd::from_word(state().pipes[i])) {
         lent.what = Lent::Pipe(end);
     }
     Some(lent)

@@ -687,6 +687,8 @@ fn swap(slot: usize) {
         give_up("the successor's memory does not fit the old server's domain or the join was refused", new);
         return;
     }
+    #[cfg(any(feature = "lx-server", feature = "az-modules"))]
+    azos_syscall::module_ops::module_host_moved(new, own, joined);
     azos_ipc::endpoint::resolve_cache::clear(oi);
     azos_ipc::endpoint::resolve_cache::clear(ni);
     match endpoint_rebind_all(old, new) {
@@ -1364,10 +1366,10 @@ pub(crate) fn hung_setup_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usi
 }
 
 /// The hung-task detector's action, end to end (Kconfig `HUNG_ACTION`, the
-/// watchdog's own pass, no test hook in between). A kernel task blocks on a
-/// wait-graph edge owned by the ring-3 buzzer driver, as a task waiting for a
-/// driver's answer does, and the answer never comes. After `HUNG_TASK_TIMEOUT_MS`
-/// the sys-wdt pass reports it and the configured action must follow:
+/// watchdog's own pass, no test hook in between). The ring-3 buzzer driver is
+/// hung: pinned to a CPU a kernel task keeps busy above it, it neither accepts
+/// nor answers. A client calls it with no deadline. After `HUNG_TASK_TIMEOUT_MS`
+/// the sys-wdt pass reports the call and the configured action must follow:
 /// restart (the driver is stopped and the component manager brings a new one up),
 /// safe stop (the e-stop latches) or none (nothing of either). Verdict line
 /// `[HUNGACT] PASS` or `[HUNGACT] FAIL`; the gate row builds the kernel with the
@@ -1376,7 +1378,6 @@ pub(crate) fn hung_setup_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usi
 #[cfg(feature = "hung-smoke")]
 mod hung_act {
     use super::*;
-    use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, UnblockReason};
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// How long the driver may take to serve. The gate row gives it as `hung_setup_s=`, a part of its own timeout, so a slow host gets both.
@@ -1394,9 +1395,8 @@ mod hung_act {
     /// The report plus the action, with the watchdog's 500 ms pass and a loaded host.
     const ACT_WITHIN_MS: u64 = 20_000;
 
-    static OBJ: PiWaiters = PiWaiters::new(EdgeKind::Mutex);
-    static WQ: azos_sync::WaitQueue = azos_sync::WaitQueue::new();
-    static BLOCKED: AtomicBool = AtomicBool::new(false);
+    static HOGGING: AtomicBool = AtomicBool::new(false);
+    static CALLING: AtomicBool = AtomicBool::new(false);
     static FREE: AtomicBool = AtomicBool::new(false);
 
     fn sleep_ms(ms: u64) {
@@ -1422,15 +1422,51 @@ mod hung_act {
         }
     }
 
-    /// Waits for a driver's answer that never comes.
-    fn waiter(_: usize) {
-        let Some((slot, _)) = azos_sched::scheduler::current_task_slot() else { return };
-        if waitgraph::block_on(slot as u32, &OBJ).is_err() {
-            return;
+    /// Keeps the driver's CPU until the driver is told to end, which it can only do there, or the check is over.
+    fn hog(_: usize) {
+        HOGGING.store(true, Ordering::SeqCst);
+        while !FREE.load(Ordering::SeqCst) && !azos_sched::scheduler::forced_stop_pending() {
+            core::hint::spin_loop();
         }
-        BLOCKED.store(true, Ordering::SeqCst);
-        WQ.wait_if(|| !FREE.load(Ordering::SeqCst));
-        waitgraph::unblock(slot as u32, &OBJ, UnblockReason::Interrupted);
+    }
+
+    /// Calls the driver and waits for as long as it takes.
+    fn client(_: usize) {
+        CALLING.store(true, Ordering::SeqCst);
+        let _ = crate::buzzer::buzzer_off();
+    }
+
+    /// The CPU the watchdog's pass runs on, and another one.
+    fn cpus() -> Option<(usize, usize)> {
+        let n = azos_percpu::nr_cpu_ids();
+        let wdt = (0..azos_sched::MAX_TASKS)
+            .filter_map(azos_sched::scheduler::task_row_at)
+            .find(|r| r.name.starts_with(b"sys-wdt"))
+            .and_then(|r| usize::try_from(azos_sched::task_cpu_affinity(r.tid)?).ok())?;
+        (0..n).rev().find(|&c| c != wdt).map(|c| (wdt, c))
+    }
+
+    /// Every CPU but the driver's is left to the rest of the system, this task and the client on the watchdog's.
+    fn hang(driver: u32) -> Result<(), &'static str> {
+        let (kept, taken) = cpus().ok_or("the watchdog has no CPU of its own, or there is one CPU")?;
+        azos_sched::scheduler::set_task_cpu_affinity(azos_sched::current_task_tid(), kept as i8);
+        sleep_ms(5);
+        azos_sched::scheduler::set_task_cpu_affinity(driver, taken as i8);
+        azos_sched::task_create_affinity("hung-hog", hog, 0, azos_sched::RT_PRIORITY_THRESHOLD - 1, taken as i8);
+        until(&HOGGING).then_some(()).ok_or("the driver's CPU was never taken")?;
+        azos_sched::task_create_affinity("hung-client", client, 0, azos_sched::DEFAULT_PRIORITY, kept as i8);
+        until(&CALLING).then_some(()).ok_or("the client never called")
+    }
+
+    fn until(flag: &AtomicBool) -> bool {
+        let t0 = now();
+        while !flag.load(Ordering::SeqCst) {
+            if now() - t0 > ACT_WITHIN_MS * ticks_per_ms() {
+                return false;
+            }
+            sleep_ms(5);
+        }
+        true
     }
 
     pub(super) fn run(_: usize) {
@@ -1442,21 +1478,12 @@ mod hung_act {
             kprintln!("[HUNGACT] FAIL setup: buzzer not serving within {} s", setup_s);
             return;
         };
-        let Some(slot) = azos_sched::idx_for_tid(b0) else {
-            kprintln!("[HUNGACT] FAIL setup: buzzer tid={} has no slot", b0);
+        if let Err(why) = hang(b0) {
+            FREE.store(true, Ordering::SeqCst);
+            kprintln!("[HUNGACT] FAIL setup: {}", why);
             return;
-        };
-        OBJ.set_owner(Some(slot as u32));
-        azos_sched::task_create_affinity("hung-wait", waiter, 0, azos_sched::DEFAULT_PRIORITY, -1);
-        let t0 = now();
-        while !BLOCKED.load(Ordering::SeqCst) {
-            if now() - t0 > ACT_WITHIN_MS * ticks_per_ms() {
-                kprintln!("[HUNGACT] FAIL setup: the waiter never blocked on the driver");
-                return;
-            }
-            sleep_ms(5);
         }
-        kprintln!("[HUNGACT] waiter blocked on buzzer tid={}; action {:?}", b0, azos_actuation::sys_wdt::HUNG_ACTION);
+        kprintln!("[HUNGACT] a client calls the hung buzzer tid={}; action {:?}", b0, azos_actuation::sys_wdt::HUNG_ACTION);
         let t1 = now();
         let within = |ms: u64| now() - t1 <= ms * ticks_per_ms();
         let passed = match azos_actuation::sys_wdt::HUNG_ACTION {
@@ -1487,7 +1514,6 @@ mod hung_act {
             }
         };
         FREE.store(true, Ordering::SeqCst);
-        WQ.wake_all();
         if passed {
             kprintln!("[HUNGACT] PASS: action {:?} done", azos_actuation::sys_wdt::HUNG_ACTION);
         } else {

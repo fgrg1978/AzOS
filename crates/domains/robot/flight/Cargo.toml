@@ -10,6 +10,8 @@ publish = false
 handoff-disarm-canary = []
 handoff-poshold-canary = []
 rc-restamp-canary = []
+rc-handover-canary = []
+handback-prior-canary = []
 
 [dependencies]
 azos_common = { workspace = true }

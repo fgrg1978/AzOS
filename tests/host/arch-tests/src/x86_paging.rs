@@ -31,6 +31,45 @@ mod tests {
         assert_eq!(tlb::hart_bound(), tlb::TLB_MAX_HARTS);
     }
 
+    fn boot_walk(pdpt: &[u64; PT_ENTRIES], pds: &[[u64; PT_ENTRIES]], pd_pa: u64, pa: u64) -> Option<u64> {
+        let e = pdpt[(pa >> 30) as usize];
+        if e & P == 0 {
+            return None;
+        }
+        let leaf = pds[(((e & !0xFFF) - pd_pa) / 4096) as usize][(pa >> 21) as usize % PT_ENTRIES];
+        (leaf & (P | PS) == P | PS).then_some((leaf & !0x1F_FFFF) | (pa & 0x1F_FFFF))
+    }
+
+    #[test]
+    fn far_table_gib_maps_itself() {
+        const PD_PA: u64 = 0x50_0000;
+        let mut pdpt = [0u64; PT_ENTRIES];
+        pdpt[0] = 0x1003;
+        let mut pds = [[0u64; PT_ENTRIES]; BOOT_FAR_GIB];
+        let table = 0x20_7FE4_5678u64;
+        assert_eq!(boot_walk(&pdpt, &pds, PD_PA, table), None);
+        assert!(map_boot_gib(&mut pdpt, &mut pds, PD_PA, table));
+        assert!(map_boot_gib(&mut pdpt, &mut pds, PD_PA, table + 0x1000), "the same GiB takes no second directory");
+        assert!(map_boot_gib(&mut pdpt, &mut pds, PD_PA, 0x1_0000_0000));
+        for pa in [table, 0x20_4000_0000, 0x20_7FFF_FFFF, 0x1_0000_0000] {
+            assert_eq!(boot_walk(&pdpt, &pds, PD_PA, pa), Some(pa), "{pa:#x}");
+        }
+        assert_eq!(pds.iter().filter(|pd| pd[0] != 0).count(), 2);
+        assert_eq!(pdpt[0], 0x1003, "the boot map's own entries stay");
+    }
+
+    #[test]
+    fn far_tables_run_out() {
+        let mut pdpt = [0u64; PT_ENTRIES];
+        let mut pds = [[0u64; PT_ENTRIES]; BOOT_FAR_GIB];
+        for g in 0..BOOT_FAR_GIB as u64 {
+            assert!(map_boot_gib(&mut pdpt, &mut pds, 0x1000, (8 + g) << 30));
+        }
+        assert!(!map_boot_gib(&mut pdpt, &mut pds, 0x1000, 40 << 30));
+        assert_eq!(pdpt[40], 0);
+        assert!(!map_boot_gib(&mut pdpt, &mut pds, 0x1000, BOOT_MAP_MAX_BYTES), "past the PDPT");
+    }
+
     #[test]
     fn every_perms_constant_round_trips_at_every_leaf_level() {
         for p in ALL_PERMS {

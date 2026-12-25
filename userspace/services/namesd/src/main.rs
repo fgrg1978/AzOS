@@ -14,6 +14,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -112,11 +113,9 @@ fn main() -> ! {
     // The view, mapped once. The kernel writes an endpoint's pool index and
     // server where they change, so those this task's spawn created are in it
     // already.
-    // SAFETY: the mapping lives as long as the task, read-only, and the
-    // kernel writes it only with aligned 64-bit stores.
     svc.host.view = sys::inspect_map(azos_abi::cap::SHM_INSPECT_NAMES)
         .ok()
-        .and_then(|m| unsafe { Inspector::from_mapped(m, None) }.ok());
+        .and_then(|m| Inspector::from_words(m, None).ok());
     if svc.host.view.is_none() {
         let _ = sys::console_write(sys::STDOUT, b"[namesd] no introspection tree: every lookup is refused\n");
     }

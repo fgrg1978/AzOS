@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The task that settles the warrant tree after a close, an exit or the rest of a revoke, so that no task's call pays for another's.
+//! The task that settles the warrant tree after a close, an exit or the rest of a revoke, and closes the files and sockets a revoke took
+//! back, so that no task's call pays for another's.
 
 use crate::kprintln;
+
+use azos_sync::waitstat::Site;
 
 static WORK: azos_sync::WaitQueue = azos_sync::WaitQueue::new();
 
@@ -16,7 +19,14 @@ fn capsweep_task(_: usize) {
     loop {
         // No wake is lost: the debt is stored before `wake` asks whether anyone waits, which takes the queue's lock, and it is read
         // here under that lock.
-        WORK.wait_if(|| !azos_caps::cap_store::sweep_ready());
+        let nothing = || !azos_caps::cap_store::sweep_ready();
+        if azos_caps::cap_store::withdrawn_waits() {
+            // A step of a transfer that ends wakes nobody when no capability was asked for it.
+            WORK.wait_if_for(Site::Claim, nothing);
+        } else {
+            WORK.wait_if(nothing);
+        }
+        azos_caps::cap_store::end_withdrawn();
         azos_caps::cap_store::sweep();
     }
 }

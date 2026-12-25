@@ -7,9 +7,39 @@
 
 #[path = "../../../../userspace/services/power/src/policy.rs"]
 pub mod policy;
+#[path = "../../../../userspace/services/power/src/orders.rs"]
+pub mod orders;
 
 #[cfg(test)]
 mod runtime_pm;
+
+/// A locked console turns the machine off or restarts it, and gives the tool no other order.
+#[test]
+fn locked_console_power_orders() {
+    use orders::taken;
+    let all: [&[u8]; 9] = [b"shutdown", b"reboot", b"suspend", b"sched_hz", b"cpu", b"apply", b"serve", b"state", b"devices"];
+    assert_eq!(all.map(|o| taken(true, o)), [true, true, false, false, false, false, false, false, false]);
+    assert!(all.iter().all(|o| taken(false, o)) && !taken(true, b""));
+}
+
+/// A press before the service started is not one it answers, and no key is no press.
+#[test]
+fn power_key_counts_from_start() {
+    use azos_power::WORD_ERR;
+    use policy::key_pressed;
+    assert!(!key_pressed(3, 3) && key_pressed(3, 4));
+    assert!(!key_pressed(WORD_ERR, WORD_ERR) && !key_pressed(3, WORD_ERR) && !key_pressed(WORD_ERR, 3));
+}
+
+/// A row that may not use the endpoint stops after three refusals. A machine with no key is asked for ever.
+#[test]
+fn denied_row_stops_serving() {
+    use azos_power::outcome::{DENIED, NO_SERVER, OK, UNSUPPORTED};
+    let mut d = policy::Denials::default();
+    assert_eq!([DENIED, NO_SERVER, OK, DENIED, DENIED, DENIED].map(|c| d.enough(c)), [false, false, false, false, false, true]);
+    let mut d = policy::Denials::default();
+    assert!((0..100).all(|_| !d.enough(UNSUPPORTED)));
+}
 
 #[cfg(test)]
 mod power_ring3;
@@ -37,6 +67,8 @@ mod kern {
         /// Answer every governor call with this errno instead (a call that
         /// fails outright: no capability).
         pub fail_governor: Option<u32>,
+        /// The kernel is built without `energy`: every reading is refused.
+        pub no_energy: bool,
         pub calls: u32,
     }
 
@@ -64,7 +96,7 @@ mod kern {
 
     impl Kern {
         pub fn new(model: EnergyModel) -> Self {
-            Kern { model, policy: Policy::new(Governor::Fixed), admitted_ppm: 0, fail_governor: None, calls: 0 }
+            Kern { model, policy: Policy::new(Governor::Fixed), admitted_ppm: 0, fail_governor: None, calls: 0, no_energy: false }
         }
         fn code(&mut self, r: Result<(), Refusal>) -> u32 {
             self.calls += 1;
@@ -101,12 +133,12 @@ mod kern {
             let r = self.policy.set_power_cap(&self.model, domain, mw, self.admitted_ppm);
             self.code(r)
         }
-        fn set_parked(&mut self, mask: u64) -> u32 {
-            let r = self.policy.set_parked(&self.model, mask, &[self.admitted_ppm; 32]);
+        fn set_parked(&mut self, word: u32, bits: u64) -> u32 {
+            let r = self.policy.set_parked(&self.model, word, bits, &[self.admitted_ppm; 32]);
             self.code(r)
         }
-        fn set_qos_domains(&mut self, class: u32, domains: u32) -> u32 {
-            let r = self.policy.set_qos_domains(&self.model, class, domains);
+        fn set_qos_domains(&mut self, class: u32, word: u32, bits: u64) -> u32 {
+            let r = self.policy.set_qos_domains(&self.model, class, word, bits);
             self.code(r)
         }
         fn report_battery(&mut self, soc_pct: u32, level: u32) -> u32 {
@@ -115,6 +147,7 @@ mod kern {
         }
         fn state(&self, sel: u32) -> u64 {
             match sel as u64 {
+                _ if self.no_energy => WORD_ERR,
                 POLICY_STATE_MODE => 1,
                 POLICY_STATE_GOVERNOR => match self.policy.governor() {
                     Governor::Fixed => 0,
@@ -125,8 +158,8 @@ mod kern {
                 POLICY_STATE_HEADROOM => self.policy.headroom_pct() as u64,
                 POLICY_STATE_RATE_LIMIT => self.policy.rate_limit_us() as u64,
                 POLICY_STATE_IDLE_DEPTH => self.policy.idle_depth() as u64,
-                s if s >= POLICY_STATE_DOMAIN_BASE => {
-                    let di = (s - POLICY_STATE_DOMAIN_BASE) as usize;
+                _ if policy_sel_parts(sel).0 == POLICY_SEL_DOMAIN => {
+                    let di = policy_sel_parts(sel).1 as usize;
                     let Some(d) = self.model.domains().get(di) else { return WORD_ERR };
                     let (lo, hi) = self.policy.opp_range(di);
                     d.opps().len() as u64
@@ -290,6 +323,20 @@ mod decisions {
         assert_eq!((k.calls, log.len(), o.applied), (0, 0, 0));
     }
 
+    /// A kernel without `energy` refuses every reading: nothing is asked, and the server stays for
+    /// the devices and the power key.
+    #[test]
+    fn no_energy_reading_still_serves() {
+        let mut k = Kern::new(machine(&[1_000_000]));
+        k.no_energy = true;
+        let mode = k.state(POLICY_STATE_MODE as u32);
+        let (o, log) = run(&mut k, serve_preset(mode).unwrap());
+        assert!(o.failed && o.no_model && o.serves());
+        assert_eq!((k.calls, log.len()), (0, 0));
+        assert_eq!(serve_preset(WORD_ERR), Some(Preset::Performance), "no reading asks for nothing");
+        assert_eq!((serve_preset(1), serve_preset(7)), (Some(Preset::Balanced), None));
+    }
+
     /// A call that fails outright (no capability) stops the run: the other
     /// setters would fail the same way.
     #[test]
@@ -297,7 +344,7 @@ mod decisions {
         let mut k = Kern::new(machine(&[1_000_000]));
         k.fail_governor = Some(1);
         let (o, log) = run(&mut k, Preset::Balanced);
-        assert!(o.failed);
+        assert!(o.failed && !o.serves());
         assert_eq!((log.len(), k.calls), (1, 1));
         assert_eq!(log[0].verdict, Verdict::Failed(1));
     }
@@ -314,13 +361,13 @@ mod decisions {
             fn set_rate_limit(&mut self, _: u32) -> u32 { self.0 += 1; POLICY_REFUSED_RATE_LIMIT }
             fn set_idle_depth(&mut self, _: u32) -> u32 { self.0 += 1; POLICY_REFUSED_IDLE_DEPTH }
             fn set_power_cap(&mut self, _: u32, _: u32) -> u32 { self.0 += 1; POLICY_REFUSED_RANGE }
-            fn set_parked(&mut self, _: u64) -> u32 { self.0 += 1; POLICY_REFUSED_PARK }
-            fn set_qos_domains(&mut self, _: u32, _: u32) -> u32 { self.0 += 1; POLICY_REFUSED_QOS }
+            fn set_parked(&mut self, _: u32, _: u64) -> u32 { self.0 += 1; POLICY_REFUSED_PARK }
+            fn set_qos_domains(&mut self, _: u32, _: u32, _: u64) -> u32 { self.0 += 1; POLICY_REFUSED_QOS }
             fn report_battery(&mut self, _: u32, _: u32) -> u32 { self.0 += 1; POLICY_REFUSED_BATTERY }
             fn state(&self, sel: u32) -> u64 {
                 match sel as u64 {
                     POLICY_STATE_DOMAINS => 1,
-                    s if s >= POLICY_STATE_DOMAIN_BASE => 4 | 3 << 32,
+                    _ if policy_sel_parts(sel).0 == POLICY_SEL_DOMAIN => 4 | 3 << 32,
                     _ => 0,
                 }
             }
@@ -380,12 +427,11 @@ mod decisions {
 #[cfg(test)]
 mod wire {
     use crate::kern::{machine, Kern};
-    use azos_devif::{outcome, IdlError, MsgDesc, Out, Power, PowerCall, PowerClient, PowerIdl, Transport};
+    use azos_devif::{outcome, EnergyPolicy, EnergyPolicyCall, EnergyPolicyClient, EnergyPolicyIdl, IdlError, MsgDesc, Out, PowerIdl, Transport};
     use azos_power::*;
     use std::cell::RefCell;
 
-    /// The kernel's `Power` interface over the model of its limits: the policy
-    /// ops are the model's, the rest of the interface is not modelled.
+    /// The kernel's `EnergyPolicy` interface over the model of its limits.
     struct Host(Kern);
 
     /// A verdict as the interface answers it.
@@ -401,12 +447,7 @@ mod wire {
         if w == WORD_ERR { Out::err(outcome::BAD_ARGUMENT) } else { Out::ok(w) }
     }
 
-    impl Power for Host {
-        fn shutdown(&mut self) -> Out<()> { Out::err(outcome::UNSUPPORTED) }
-        fn reboot(&mut self) -> Out<()> { Out::err(outcome::UNSUPPORTED) }
-        fn suspend(&mut self) -> Out<u32> { Out::err(outcome::UNSUPPORTED) }
-        fn sched_hz(&self) -> Out<u64> { Out::err(outcome::UNSUPPORTED) }
-        fn set_sched_hz(&mut self, _hz: u64) -> Out<()> { Out::err(outcome::UNSUPPORTED) }
+    impl EnergyPolicy for Host {
         fn set_governor(&mut self, gov: u32) -> Out<u32> { out(self.0.set_governor(gov)) }
         fn set_opp_range(&mut self, domain: u32, min: u32, max: u32) -> Out<u32> {
             out(self.0.set_opp_range(domain, min, max))
@@ -415,18 +456,15 @@ mod wire {
         fn set_rate_limit(&mut self, us: u32) -> Out<u32> { out(self.0.set_rate_limit(us)) }
         fn set_idle_depth(&mut self, depth: u32) -> Out<u32> { out(self.0.set_idle_depth(depth)) }
         fn set_power_cap(&mut self, domain: u32, mw: u32) -> Out<u32> { out(self.0.set_power_cap(domain, mw)) }
-        fn set_parked(&mut self, mask: u64) -> Out<u32> { out(self.0.set_parked(mask)) }
-        fn set_qos_domains(&mut self, class: u32, domains: u32) -> Out<u32> {
-            out(self.0.set_qos_domains(class, domains))
+        fn set_parked(&mut self, word: u32, bits: u64) -> Out<u32> { out(self.0.set_parked(word, bits)) }
+        fn set_qos_domains(&mut self, class: u32, word: u32, bits: u64) -> Out<u32> {
+            out(self.0.set_qos_domains(class, word, bits))
         }
         fn report_battery(&mut self, soc_pct: u32, level: u32) -> Out<u32> {
             out(self.0.report_battery(soc_pct, level))
         }
         fn state(&self, sel: u32) -> Out<u64> { word(self.0.state(sel)) }
         fn stats(&self, sel: u32) -> Out<u64> { word(self.0.stats(sel)) }
-        fn cpu_online(&mut self, _cpu: u32, _on: u32) -> Out<u32> { Out::err(outcome::UNSUPPORTED) }
-        fn sync(&mut self) -> Out<u32> { Out::err(outcome::UNSUPPORTED) }
-        fn wake_all(&mut self) -> Out<()> { Out::err(outcome::UNSUPPORTED) }
     }
 
     /// The request goes through the wire form to the server's dispatcher.
@@ -435,7 +473,7 @@ mod wire {
     impl Transport for Loop<'_> {
         fn call(&self, msg: &mut MsgDesc) -> azos_idl::Result {
             let req = *msg;
-            let _ = PowerIdl::dispatch(&mut *self.0.borrow_mut(), &req, msg);
+            let _ = EnergyPolicyIdl::dispatch(&mut *self.0.borrow_mut(), &req, msg);
             Ok(())
         }
     }
@@ -443,7 +481,7 @@ mod wire {
     #[test]
     fn every_setter_and_reader_round_trips_through_the_wire() {
         let k = RefCell::new(Host(Kern::new(machine(&[1_000_000]))));
-        let mut c = PowerClient::new(Loop(&k));
+        let mut c = EnergyPolicyClient::new(Loop(&k));
         assert_eq!(c.set_governor(POLICY_GOV_DEADLINE_FLOOR as u32), Ok(Out::ok(0)));
         assert_eq!(c.set_headroom(40), Ok(Out::ok(0)));
         assert_eq!(c.set_rate_limit(8_000), Ok(Out::ok(0)));
@@ -453,7 +491,7 @@ mod wire {
         assert_eq!(c.state(POLICY_STATE_RATE_LIMIT as u32), Ok(Out::ok(8_000)));
         assert_eq!(c.state(POLICY_STATE_IDLE_DEPTH as u32), Ok(Out::ok(1)));
         assert_eq!(
-            c.state((POLICY_STATE_DOMAIN_BASE + 0) as u32).map(|o| (o.value >> 16) & 0xFFFF),
+            c.state(policy_sel(POLICY_SEL_DOMAIN, 0, 0)).map(|o| (o.value >> 16) & 0xFFFF),
             Ok(1 | 3 << 8)
         );
         // A refusal travels as an outcome and its reason, not as a transport error.
@@ -461,15 +499,16 @@ mod wire {
         assert_eq!(c.set_opp_range(0, 0, 1), Ok(Out::new(outcome::REFUSED, POLICY_REFUSED_SAFETY_FLOOR)));
         assert_eq!(c.stats(POLICY_STATS_REFUSED as u32), Ok(Out::ok(2)));
         assert_eq!(c.state(0x7FFF), Ok(Out::err(outcome::BAD_ARGUMENT)), "an unknown selector is refused");
-        // The interface's other ops reach the model, which has none of them.
-        assert_eq!(c.suspend(), Ok(Out::err(outcome::UNSUPPORTED)));
+        // The endpoint that tunes the clocks answers no request of the one that turns the machine off.
+        let mut m = MsgDesc { version: azos_idl::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+        m.words[0] = azos_idl::header(PowerIdl::ID, PowerIdl::LEVEL, PowerIdl::OP_SHUTDOWN);
+        assert_eq!(EnergyPolicyIdl::dispatch(&mut *k.borrow_mut(), &m, &mut MsgDesc::default()), Err(IdlError::BadInterface));
     }
 
     #[test]
     fn the_op_table_marks_the_readers_idempotent_only() {
-        let ops = PowerIdl::OPS;
-        assert_eq!(ops.len(), 19);
-        for o in ops {
+        assert_eq!((PowerIdl::OPS.len(), EnergyPolicyIdl::OPS.len()), (8, 11));
+        for o in PowerIdl::OPS.iter().chain(&EnergyPolicyIdl::OPS) {
             // `sync` changes nothing a second ask would undo: the second
             // writes back what the first did not, if anything; nor does a
             // second `wake_all`.
@@ -484,7 +523,7 @@ mod wire {
         let mut m = MsgDesc { version: azos_idl::MSG_VERSION, n_words: 1, ..MsgDesc::default() };
         m.words[0] = azos_idl::header(0x1234_5678, 1, 1);
         let mut rep = MsgDesc::default();
-        assert_eq!(PowerIdl::dispatch(&mut k, &m, &mut rep), Err(IdlError::BadInterface));
+        assert_eq!(EnergyPolicyIdl::dispatch(&mut k, &m, &mut rep), Err(IdlError::BadInterface));
     }
 
     #[test]
@@ -499,6 +538,12 @@ mod wire {
         assert_eq!(Verdict::of(VERDICT_FAILED | outcome::BAD_ARGUMENT), Verdict::Failed(outcome::BAD_ARGUMENT));
         for code in 1..POLICY_REFUSED_COUNT as u32 {
             assert_ne!(refusal_name(code), "unknown", "{code}");
+        }
+        for code in 1..=SUSPEND_REFUSED_DRIVER_BUSY {
+            assert_ne!(suspend_refusal_name(code), "unknown", "{code}");
+        }
+        for code in 1..=HOTPLUG_REFUSED_NEVER_STOPPED {
+            assert_ne!(hotplug_refusal_name(code), "unknown", "{code}");
         }
     }
 }

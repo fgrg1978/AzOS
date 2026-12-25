@@ -48,10 +48,11 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // A recipe names its ISA's target and rustflags after $(USPACE_BUILD)
     // (one of these), and each starts its rustflags with the digest
     // (followed by the Kconfig's codegen flags, when any).
-    const ISA_FLAGS: [&str; 8] = [
+    const ISA_FLAGS: [&str; 9] = [
         "RV_UFLAGS",
         "AARCH64_UFLAGS",
         "X86_64_UFLAGS",
+        "LXRT_UFLAGS_RISCV64",
         "LXRT_UFLAGS_AARCH64",
         "LXRT_UFLAGS_X86_64",
         "LXVDSO_UFLAGS_RISCV64",
@@ -135,7 +136,7 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // +2 on each of riscv64, aarch64 and x86_64 with the decision server
     // and its tool (DECISD.ELF, WHY.ELF).
     // +2 on each of riscv64, aarch64 and x86_64 with the package installer
-    // and its tool (PKGD.ELF, PKG.ELF), and +1 board recipe: the installer
+    // and its tool (PKGD.ELF, AZPKG.ELF), and +1 board recipe: the installer
     // verifies the signed topology, so the board volume has its own
     // (`$(PKGD_ELF_BOARD)`, like the ML service).
     // +1 on each of riscv64, aarch64 and x86_64 with the RPC server (RPCSRV.ELF).
@@ -178,11 +179,11 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // server (EXT4D.ELF), again with the reference auditor (AUDREF.ELF), and again
     // with the pressure service (PRESSD.ELF).
     // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
-    // accelerator example (ACCEL.ELF), and again with STRESS.ELF and with NTEST.ELF.
+    // accelerator example (ACCEL.ELF), again with the ACPI service (ACPID.ELF), with the installer (INSTALL.ELF) with STRESS.ELF and with NTEST.ELF.
     assert_eq!(
         recipes,
-        rust_images + 54 + 1 + 53 + 3 + 3,
-        "expected {rust_images} riscv64 + 54 aarch64 + 1 board + 53 x86_64 + 3 runtime + 3 vDSO $(USPACE_BUILD) recipes",
+        rust_images + 56 + 1 + 55 + 3 + 3,
+        "expected {rust_images} riscv64 + 56 aarch64 + 1 board + 55 x86_64 + 3 runtime + 3 vDSO $(USPACE_BUILD) recipes",
     );
     // The SDK's recipes, each on three ISAs: WHY.ELF, the SDK's own test (sdktest) and mallocbench.
     assert_eq!(sdk_recipes, 3 + 3 + 3, "expected 3 WHY.ELF, 3 sdktest and 3 mallocbench $(SDK_BUILD_<isa>) recipes");

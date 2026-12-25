@@ -320,6 +320,12 @@ arm64's `asid.c`).
   root changes, or flush even when it does not (a rollover or a skipped
   shootdown).
 
+- On riscv64 a `satp` write orders no page-table walk, so a thread's first
+  switch-in on a hart in a generation runs `sfence.vma x0, asid` before it
+  (`order_root_walks_local`): a shootdown that finished before the hart was
+  recorded reached it in no other way. Later switches of that thread there
+  add nothing.
+
 **Shootdowns.** A hart that ran an address space and switched away still holds
 its entries, so a change to the space's page tables must reach it.
 - A shootdown that cannot reach a hart marks it stale; its next switch flushes

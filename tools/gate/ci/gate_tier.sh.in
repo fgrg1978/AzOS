@@ -63,6 +63,11 @@ if [ "$(cat "$pybin/python3" 2>/dev/null)" != "$pywrap" ]; then
 fi
 case ":$PATH:" in ":$pybin:"*) ;; *) PATH="$pybin:$PATH"; export PATH ;; esac
 case "$tier" in n0|n1|lints|compile|contracts) [ -n "${BUILDQ_HELD:-}" ] || [ "${BUILDQ:-1}" = 0 ] || exec bash tools/dev/buildq bash "$PWD/tools/gate/gate_tier.sh" "$@" ;; esac
+# The output directory is this tier's until it ends (tools/gate/gate_out.py); the lints build nothing and share it.
+if [ "${GATE_DRY:-0}" != 1 ]; then
+    if [ "$tier" = lints ]; then python3 tools/gate/gate_out.py hold $$ shared || exit 2
+    else python3 tools/gate/gate_out.py hold $$ || exit 2; export AZOS_OUT_HELD="gate:$$:$AZOS_OUT"; fi
+fi
 lints=0; case "$tier" in n0|lints) lints=1 ;; esac
 # lint <label>: a lint of the lints tier; GATE_LINT_ONLY (labels, one a line; tools/lint/lint_touched.sh) runs only those.
 lint() { [ "$lints" = 1 ] && { [ -z "${GATE_LINT_ONLY:-}" ] || printf '%s\n' "$GATE_LINT_ONLY" | qgrep -qxF "$1"; }; }

@@ -15,6 +15,7 @@
 pub mod acpi;
 pub mod approval;
 pub mod crb;
+pub mod eventlog;
 pub mod gate;
 pub mod measurement;
 pub mod mmio;
@@ -35,6 +36,26 @@ pub trait Transport {
     fn transmit(&mut self, cmd: &[u8], rsp: &mut [u8], dur: tis::Duration) -> Result<usize, Error>;
     /// Wait `us` on the interface's clock (the pause before a retry).
     fn pause_us(&mut self, us: u32);
+    /// Where the TPM answers. Only an interface that is on the die by construction says [`Bus::OnDie`].
+    fn bus(&self) -> Bus {
+        Bus::Discrete
+    }
+}
+
+/// Where a TPM answers, for what its random bytes are worth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bus {
+    /// In the package: the firmware TPM behind a CRB.
+    OnDie,
+    /// On a board bus (LPC, SPI, I2C), which an interposer can read and answer on.
+    Discrete,
+}
+
+impl Bus {
+    /// May GetRandom's bytes be credited to the entropy pool? Bytes from a board bus seed the very pool that keys the salted session protecting that bus, so only where the board declares the bus trusted.
+    pub const fn credits(self, bus_trusted: bool) -> bool {
+        matches!(self, Bus::OnDie) || bus_trusted
+    }
 }
 
 /// An MMIO window that cannot answer, a failed SPI transfer, or a SPI wait that never ended.

@@ -2,6 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The slot lists of the kernel-stack window. Each of the `S - 1` usable slots is in at most one list, so none can overflow: a slot parked after a failed map has no cap of its own.
 
+/// Where the slots start, in strides from the window's start: every step below `steps` is as likely.
+pub(crate) const fn area_step(word: u64, steps: usize) -> usize {
+    (word % steps as u64) as usize
+}
+
+/// The slot whose stack holds the byte `off` past slot 0's start; `None` in a guard or outside the slots.
+pub(crate) const fn slot_in(off: usize, slots: usize, stride: usize, size: usize) -> Option<usize> {
+    if off / stride < slots && off % stride < size { Some(off / stride) } else { None }
+}
+
 pub(crate) struct Lists<const S: usize> {
     pub free: [u32; S],
     pub nfree: usize,

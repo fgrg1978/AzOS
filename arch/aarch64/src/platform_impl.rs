@@ -32,7 +32,17 @@ impl ArchPlatform for Aarch64 {
     }
     const KERNEL_HALF_IN_USER_ROOT: bool = false;
     const KERNEL_ROOT_SEPARATE: bool = true;
+    /// The `TTBR0_EL1` range of the granule: 39 bits at 4 and 16 KiB (48 and 47 with `A64_VA_48`), 48 at 64 KiB.
+    const DEVICE_REACH: usize = 1 << crate::mmu::GRANULE.va_bits;
     const ELF_MACHINE: u16 = 0xb7;
+
+    // movz x0, at[15:0]; movk x0, at[31:16], lsl 16; str xzr, [x0]; movz x0, 0; str xzr, [x0]
+    fn store_then_fault(at: u32) -> [u32; 6] {
+        let (low, high) = ((at & 0xffff) << 5, (at >> 16) << 5);
+        [0xd280_0000 | low, 0xf2a0_0000 | high, 0xf900_001f, 0xd280_0000, 0xf900_001f, 0]
+    }
+
+    fn user_elf_flags(&self) -> u32 { 0 }
     #[inline(always)]
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
         trap_pc
@@ -320,10 +330,25 @@ impl ArchPlatform for Aarch64 {
     #[inline(always)]
     fn user_tp_forget_selectors(&self) {}
 
+    #[inline]
+    unsafe fn user_copy(&self, dst: *mut u8, src: *const u8, n: usize) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe { crate::user_copy::copy(dst, src, n) }
+    }
+
+    fn user_copy_recovery(&self, pc: usize) -> Option<usize> {
+        crate::user_copy::recovery(pc)
+    }
+
     type UserAccess = crate::sysregs::UserAccess;
 
     #[inline]
     fn user_access(&self) -> Self::UserAccess {
         crate::sysregs::UserAccess::enable()
+    }
+
+    #[inline]
+    fn user_access_open(&self) -> bool {
+        crate::sysregs::pan_in_use() && !crate::sysregs::pan_set()
     }
 }

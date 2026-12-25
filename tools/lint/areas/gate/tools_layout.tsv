@@ -10,6 +10,9 @@ gate	ci_check.sh	placed	-
 gate	ci_full.sh	placed	-
 gate	ci_shell.py	placed	-
 gate	ci_split.py	placed	-
+gate	core_features.tsv	placed	-
+gate	core_rows.py	placed	-
+gate	core_rows.tsv	placed	-
 gate	relibc_package_disk.sh	placed	-
 gate	console_allow.tsv	placed	-
 gate	console_judge.py	placed	-
@@ -29,6 +32,8 @@ gate	step_timeout_selftest.sh	placed	-
 gate	tlc_models.sh	placed	-
 gate	tlc_models_selftest.sh	placed	-
 gate	step_timeouts.tsv	placed	-
+gate	fast_make/	placed	-
+gate	gate_out.py	placed	-
 gate	gate_rows.py	placed	-
 gate	row_paths.tsv	placed	-
 gate	gen_driver.py	placed	-
@@ -48,6 +53,7 @@ gate	land_bisect.sh	placed	-
 gate	layers.tsv	placed	-
 gate	nvme_dma_mask_row.sh	placed	-
 gate	preset_boot_green.tsv	placed	-
+gate	preset_release.tsv	placed	-
 gate	qemu_a64.py	placed	-
 gate	qemu_accel.py	placed	-
 gate	qemu_monitor.py	placed	-
@@ -73,7 +79,6 @@ gate	skip_allow.tsv	placed	-
 gate	text_equiv.py	manual	compares two kernels' .text: an A/B a person picks the two builds for
 gate	triage.py	placed	-
 gate	vmmd_withhold_row.sh	placed	-
-gate	volume_stale_selftest.sh	placed	-
 gate	azos_sim/	incoming	-
 lint	test_image_lint.py	placed	-
 lint	test_images.tsv	placed	-

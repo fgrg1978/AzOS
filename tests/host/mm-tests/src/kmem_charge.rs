@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-use crate::budget::{KmemBudget, KmemClass, KmemRefusal, KMEM_CLASSES};
+use crate::budget::{borrow_limit_for, Borrowed, KmemBudget, KmemClass, KmemRefusal, KMEM_CLASSES};
 
 const KIB: u64 = 1024;
 
@@ -208,4 +208,29 @@ fn loan_outside_the_limit() {
     b.lend_end(KmemClass::Bounce, 64 * KIB);
     assert_eq!((b.used(), b.used_of(KmemClass::Bounce)), (4 * KIB, 0));
     assert!(b.charge(KmemClass::Port, 1).is_err(), "nothing of the loan is left as headroom");
+}
+
+/// Memory of others counts in an account with a ceiling of its own: all or nothing, and what goes back makes room again.
+/// Mutant `borrow-ceiling-ignored`.
+#[test]
+fn borrowed_has_its_own_ceiling() {
+    let b = Borrowed::new();
+    assert!(b.charge(1000), "no ceiling, no refusal");
+    b.discharge(1000);
+    b.set_limit(10);
+    assert!(b.charge(6) && !b.charge(5) && b.charge(4) && !b.charge(1));
+    assert_eq!((b.used(), b.limit()), (10, 10), "a refusal counts nothing");
+    b.discharge(6);
+    assert!(b.charge(5) && !b.charge(u32::MAX));
+    b.reset();
+    assert_eq!((b.used(), b.limit()), (0, 0));
+}
+
+/// A share of the row's own limit, with a floor in KiB; never 0 for a row that has a limit, which would be no ceiling.
+#[test]
+fn borrow_ceiling_follows_the_row() {
+    let rows = [((0, 100, 512), 0), ((1000, 100, 0), 1000), ((1000, 50, 0), 500), ((16, 100, 512), 128), ((16, 0, 0), 1), ((u32::MAX, 200, 0), u32::MAX)];
+    for ((pages, pct, kib), want) in rows {
+        assert_eq!(borrow_limit_for(pages, pct, kib), want, "{pages} pages, {pct} %, {kib} KiB");
+    }
 }

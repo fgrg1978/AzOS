@@ -63,7 +63,7 @@ config BOARD_IO
     default y if USE_IOT_HMI || USE_INDUSTRIAL || USE_AUTOMOTIVE || USE_WEARABLE
     help
       Kernel feature `board-io`: links crates/drivers/sensor (the ADS1115
-      converter, ultrasonic and ToF rangefinders, the LiDAR, the INA219 power
+      converter, ultrasonic and ToF rangefinders, the INA219 power
       monitor, the CSI camera) and crates/drivers/actuator (PWM, the motor
       PID loop, the buzzer), and the kernel side that serves them: the
       `Adc` interface (crates/core/syscall/src/adc_host.rs), the range,
@@ -128,9 +128,10 @@ config MODULE_TOKENS
       and DOMAIN_MODULE_MAP_X consumes (crates/core/syscall/src/module_ops.rs),
       shared by every module host: the native .az hosts (AZ_MODULES) and the
       foreign driver environments, whose shares (LX_MODULE_TOKENS) the build
-      refuses above it. Each token is bound to the verifying task and is
-      dropped when that task exits. A grant with every slot taken evicts one,
-      and its owner must verify again.
+      refuses above it. Each token is bound to the Domain and address space
+      that verified (one at a time for each host process) and is dropped when
+      that process exits. With every slot held by other hosts a verify is
+      refused as busy: a live token is never taken from its holder.
 
       Cost: .bss per slot on riscv64 and aarch64, plus a binding record per
       slot with AZ_MODULES, and a scan of the table per verify, map and task
@@ -146,8 +147,8 @@ config AZ_MODULE_WINDOW_BASE
       Lowest user address of the window where a native module host (AZ_MODULES)
       places the text and data of the .az modules it loads. The host maps each
       region at an exact address in it (SYS_MO_MAP with MAP_FIXED_NOREPLACE,
-      honoured only for a task that holds a live module token, and only inside
-      the window), and DOMAIN_MODULE_MAP_X refuses text outside it.
+      honoured only while the host process holds a live module token, and only
+      inside the window), and DOMAIN_MODULE_MAP_X refuses text outside it.
 
       A format constant: the window and the page size are inside every signed
       module binding (tools/build/az_module.py, `make az`), so a module is

@@ -108,7 +108,7 @@ impl Servers {
         self.sent.iter().any(Option::is_some)
     }
 
-    pub fn hear(&mut self, from: [u8; 4], port: u16, buf: &[u8], wall_ns: i128, mono_ns: u64) -> Heard {
+    pub fn hear(&mut self, from: [u8; 4], port: u16, buf: &[u8], mono_ns: u64) -> Heard {
         let Some(i) = (0..self.n).find(|&i| self.addr[i] == from) else { return Heard::Stray };
         let Some(sent) = self.sent[i] else { return Heard::Stray };
         if port != wire::PORT {

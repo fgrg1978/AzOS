@@ -154,7 +154,7 @@ fn native_pie(m: u16) -> Vec<u8> {
     img[at + 4..at + 8].copy_from_slice(&4u32.to_le_bytes());
     img[at + 8..at + 12].copy_from_slice(&0x4157u32.to_le_bytes());
     img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
-    img[at + 20..at + 24].copy_from_slice(&azos_abi::version::Version::new(1, 2).to_word().to_le_bytes());
+    img[at + 20..at + 24].copy_from_slice(&azos_abi::version::Version::new(1, 3).to_word().to_le_bytes());
     img
 }
 

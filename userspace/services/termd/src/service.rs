@@ -6,9 +6,9 @@
 use crate::disc::{Discipline, Event as DEvent};
 use crate::input::Input;
 use crate::mouse::Sink;
-use crate::secure::{wipe, wipe_words, Echo, Prompt, Step};
+use crate::secure::{wipe, Echo, Prompt, Step};
 use azos_login::{pack_credential, pack_name, parse_code, state, status, CREDENTIAL_WORDS, FIRST_PASSPHRASE_MIN, NAME_WORDS};
-use azos_rings::region::SpscRing;
+use crate::EventRing;
 use azos_term::{
     pack_chunk, pack_event, pack_size, unpack_bytes, Event, EventWords, JobTerminal, Kind, Lent, MsgDesc, Terminal,
     TerminalIdl, CHUNK_BYTES, JOB_OPS, JOB_WAIT_MAX_MS, LENT_JOB_RIGHTS, PROMPT_MAX, PROMPT_WORDS, WAIT_FOREVER,
@@ -178,7 +178,7 @@ pub struct Service<C: Console, G: Gate = NoGate> {
     pub con: C,
     /// Status from the client's hangup. The server exits once this reply is sent.
     pub hung_up: Option<i32>,
-    pub inp: Option<Input<SpscRing>>,
+    pub inp: Option<Input<EventRing>>,
     pub gate: G,
     pub mode: Mode,
     /// Serial secure-attention byte. 0 means there is none, so only the keyboard chord counts.
@@ -531,7 +531,7 @@ impl<C: Console, G: Gate> Service<C, G> {
         let mut words = pack_credential(&cred);
         wipe(&mut cred);
         let rc = if first { self.gate.first(name, words, code) } else { self.gate.login(name, words) };
-        wipe_words(&mut words);
+        wipe(&mut words);
         match rc {
             status::STARTED => {
                 // New user, new terminal. Drop the previous history, size, and mode.

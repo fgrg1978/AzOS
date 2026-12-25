@@ -17,7 +17,7 @@ struct Screen {
 fn screen(fmt: PixelFormat, pad: usize, fill: u8) -> Screen {
     let stride = W * fmt.bytes() + pad;
     let mut mem = vec![fill; stride * H];
-    let s = Surface { base: mem.as_mut_ptr(), width: W, height: H, stride, fmt };
+    let s = Surface { base: mem.as_mut_ptr(), width: W, height: H, stride, fmt, hole: None };
     Screen { mem, s }
 }
 

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The `make` of a fast repeat (tools/gate/ci/fast.sh puts this directory first on PATH): the image tables that exist
+# count as up to date, and a kernel goal gets the feature that lets it start a program the table does not know.
+hook=image-digest-skip-canary
+here="$(cd "$(dirname "$0")" && pwd)"
+real=""
+while IFS= read -r real; do [ "$(cd "$(dirname "$real")" && pwd)" = "$here" ] || break; real=""; done < <(type -ap make)
+[ -n "$real" ] || { echo "fast_make: no other make on PATH" >&2; exit 127; }
+args=()
+for table in "${AZOS_OUT:?}"/build/image_hashes*.rs "$AZOS_OUT"/build/thirdparty_hashes*.rs; do
+    [ -f "$table" ] && args+=(-o "$table")
+done
+select=""
+for word; do
+    case "$word" in
+        x86_64|kernel-x86_64) select=X86_64_SELECT ;;
+        kernel-riscv64) select=RISCV64_SELECT ;;
+        kernel-aarch64) select=AARCH64_SELECT ;;
+    esac
+done
+given=""
+for word; do
+    if [ -n "$select" ] && [ "${word%%=*}" = "$select" ]; then
+        word="${word#*=}"; word="$select=${word:+$word,}$hook"; given=1
+    fi
+    args+=("$word")
+done
+[ -z "$select" ] || [ -n "$given" ] || args+=("$select=$hook")
+exec "$real" "${args[@]}"

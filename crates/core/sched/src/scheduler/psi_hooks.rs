@@ -75,7 +75,7 @@ pub fn cpu_pressure_at(slot: usize, now: u64) -> Option<(crate::domain::Key, cra
     Some((key, PSI.sample(slot, now)))
 }
 
-/// The Domain slot `slot` was made for a new task: nothing of a former occupant stays in its cell.
+/// The Domain slot `slot` is about to hold a new Domain (`domain::create_child_with`): nothing of a former occupant stays in its cell.
 pub(super) fn psi_reset(slot: usize) {
     if azos_limits::SCHED_PSI {
         PSI.reset(slot);

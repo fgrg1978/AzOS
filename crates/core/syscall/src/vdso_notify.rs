@@ -2,14 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Syscall edge for the vDSO map and the futex calls. A shared-memory futex key is the region plus the word's offset.
 
-#[cfg(not(feature = "use-robot"))]
-use crate::no_robot::{robot as azos_robot};
 use azos_ipc::memobj;
 use azos_sched::{current_proc_tid, futex, futex_table, UserPtr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use azos_abi::error::Status;
-
-use azos_abi::sensor_sample::instance::{ENCODER, ODOM};
 
 /// A hart past this charges nothing instead of indexing off the end. Gate canary `vdso-8cpu-canary`: eight, so later CPUs keep `cpu_time` 0.
 const TICK_HARTS: usize = if cfg!(feature = "vdso-8cpu-canary") { 8 } else { azos_limits::NR_CPUS };
@@ -26,22 +22,6 @@ pub fn tick_interval(hart: usize, now: u64) -> u64 {
     if last == 0 || now < last { 0 } else { now - last }
 }
 
-/// Fill `buf` with sensor type `t` in the `Sensor` interface's record format,
-/// from interrupt context, with its acquisition time (vDSO-clock ns, the stamp
-/// of the integration tick behind both wheel readings).
-/// `None` for a type `sensor_host::isr_sampled` refuses.
-fn sample_isr(t: u32, buf: &mut [u8; azos_mm::vdso::VDSO_SENSOR_DATA_MAX]) -> Option<(usize, u64)> {
-    let reading = match t {
-        ENCODER => azos_robot::encoder_read_stamped(),
-        ODOM => azos_robot::odom_get_stamped(),
-        _ => return None,
-    };
-    let ((a, b), acq) = azos_abi::sensor_sample::wheel_reading(reading)?;
-    buf[0..8].copy_from_slice(&a.to_le_bytes());
-    buf[8..16].copy_from_slice(&b.to_le_bytes());
-    Some((16, azos_time::vdso_ns(acq)))
-}
-
 /// Refresh the per-task page of the task running on this hart, and give the
 /// clock discipline its tick. Called from the timer interrupt on every hart,
 /// next to `vdso_update`.
@@ -56,6 +36,7 @@ pub fn vdso_task_tick(now: u64) {
     crate::clock::tick();
     let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else { return };
     let cpu_delta = tick_interval(f.hart, now);
+    let settled = crate::sensor_host::settled(f.idx);
     azos_mm::vdso::task_page_publish(
         &azos_mm::vdso::TaskFacts {
             idx: f.idx,
@@ -67,7 +48,7 @@ pub fn vdso_task_tick(now: u64) {
             ready_site: f.ready_site as u32,
             now,
         },
-        &sample_isr,
+        &|n, cap, buf| crate::sensor_host::timer_sample(settled, f.tid, n, cap, buf),
     );
 }
 
@@ -84,7 +65,10 @@ pub fn sys_vdso_task_map() -> i64 {
     let Some(claim) = azos_mm::vdso::task_page_claim(f.idx, f.tid) else {
         return Status::NoMemory.to_syscall_ret();
     };
-    azos_mm::vdso::task_page_set_label(f.idx, f.tid, azos_sched::domain::label(azos_sched::task_domain(f.idx)));
+    azos_mm::vdso::task_page_set_label(f.idx, f.tid, azos_sched::domain::launch_id(azos_sched::task_domain(f.idx)));
+    if let Some(space) = azos_sched::current_aspace() {
+        azos_mm::vdso::task_page_set_va_top(f.idx, f.tid, crate::handlers::user_va_top(space));
+    }
     if let Some(va) = claim.mapped_va {
         // Still mapped in THIS address space (an exec replaced it otherwise).
         if azos_mm::vmm::user_frame(user_pt, va) == Some(claim.phys) {

@@ -34,7 +34,7 @@ use azos_linux_rt::{Native, NativeIds, NativeMem, PipeReady, Runtime, Startup};
 
 struct Sys;
 
-use azos_abi::cap::{targets::Dir, CapPerms, CapRef};
+use azos_abi::cap::{targets::Dir, CapRef, DirRights};
 type DirRef = CapRef<'static, Dir>;
 
 // Absolute display name of the inherited cwd, and the authority for names beneath it.
@@ -56,13 +56,14 @@ fn private_buffer(len: usize, use_buf: &mut dyn FnMut(&mut [u8]) -> i64) -> Resu
     let at = sys::mem::map_anon(len, sys::Prot::READ_WRITE).map_err(|_| ())?;
     // SAFETY: this new private mapping covers len writable bytes for the closure's lifetime.
     let result = use_buf(unsafe { core::slice::from_raw_parts_mut(at.as_ptr(), len) });
-    let _ = sys::mem::unmap_anon(at, len);
+    // SAFETY: the temporary mapping is no longer borrowed.
+    let _ = unsafe { sys::mem::unmap_anon(at, len) };
     Ok(result)
 }
 
 /// The pipe end a descriptor's word names.
-fn pipe_end(h: u32) -> Option<sys::pipe::PipeEnd> {
-    sys::pipe::PipeEnd::from_word(h as azos_abi::cap::HandleWord)
+fn pipe_end(h: azos_abi::cap::HandleWord) -> Option<sys::pipe::PipeEnd> {
+    sys::pipe::PipeEnd::from_word(h)
 }
 
 /// `wait4`'s words: the child's id, `TimedOut` while it runs, another negative status when it can never answer.
@@ -159,37 +160,37 @@ impl Native for Sys {
             Err(e) => e.word() as i64,
         }
     }
-    fn handle_read(&self, h: u32, buf: &mut [u8]) -> i64 {
-        azos_posix_compat::file_read_typed(h as azos_abi::cap::HandleWord, buf) as i64
+    fn handle_read(&self, h: azos_abi::cap::HandleWord, buf: &mut [u8]) -> i64 {
+        azos_posix_compat::file_read_typed(h, buf) as i64
     }
-    fn handle_write(&self, h: u32, buf: &[u8]) -> i64 {
-        azos_posix_compat::file_write_typed(h as azos_abi::cap::HandleWord, buf) as i64
+    fn handle_write(&self, h: azos_abi::cap::HandleWord, buf: &[u8]) -> i64 {
+        azos_posix_compat::file_write_typed(h, buf) as i64
     }
-    fn handle_close(&self, h: u32) -> i64 {
-        azos_posix_compat::close_typed(h as azos_abi::cap::HandleWord) as i64
+    fn handle_close(&self, h: azos_abi::cap::HandleWord) -> i64 {
+        azos_posix_compat::close_typed(h) as i64
     }
     // Pipes are byte rings in shared regions; an end is a token, which `handle_close` already routes.
-    fn pipe(&self, ends: &mut [u32; 2]) -> i64 {
+    fn pipe(&self, ends: &mut [azos_abi::cap::HandleWord; 2]) -> i64 {
         match sys::pipe::create() {
             Ok(t) => {
-                *ends = t.map(|end| end.token());
+                *ends = t.map(|end| end.token() as azos_abi::cap::HandleWord);
                 0
             }
             Err(e) => -(e.code() as i64),
         }
     }
-    fn pipe_read(&self, h: u32, buf: &mut [u8], nonblock: bool) -> i64 {
+    fn pipe_read(&self, h: azos_abi::cap::HandleWord, buf: &mut [u8], nonblock: bool) -> i64 {
         let Some(end) = pipe_end(h) else { return Status::BadHandle.to_syscall_ret() };
         io_word(if nonblock { sys::pipe::try_read(end, buf) } else { sys::pipe::read(end, buf) })
     }
-    fn pipe_write(&self, h: u32, buf: &[u8], nonblock: bool) -> i64 {
+    fn pipe_write(&self, h: azos_abi::cap::HandleWord, buf: &[u8], nonblock: bool) -> i64 {
         let Some(end) = pipe_end(h) else { return Status::BadHandle.to_syscall_ret() };
         io_word(if nonblock { sys::pipe::try_write(end, buf) } else { sys::pipe::write(end, buf) })
     }
-    fn handle_is_pipe(&self, h: u32) -> bool {
+    fn handle_is_pipe(&self, h: azos_abi::cap::HandleWord) -> bool {
         pipe_end(h).is_some()
     }
-    fn pipe_ready(&self, h: u32) -> Option<PipeReady> {
+    fn pipe_ready(&self, h: azos_abi::cap::HandleWord) -> Option<PipeReady> {
         sys::pipe::ready(pipe_end(h)?).map(|r| PipeReady { write_end: r.end == sys::pipe::End::Write, ready: r.ready, hup: r.hup })
     }
     fn stat(&self, path: &[u8]) -> Result<sys::Stat, i64> {
@@ -201,7 +202,7 @@ impl Native for Sys {
         sys::fs::read_dir(root, dir, cookie, buf).map(|r| r.used).map_err(|e| e.word() as i64)
     }
     fn page_size(&self) -> u64 {
-        sys::PAGE_SIZE as u64
+        sys::page_size() as u64
     }
     fn mmap(&self, addr: u64, len: u64, prot: sys::Prot, flags: sys::MapFlags) -> i64 {
         let r = match azos_linux_abi::mman::anon_place(addr, flags) {
@@ -216,7 +217,8 @@ impl Native for Sys {
     }
     fn munmap(&self, addr: u64, len: u64) -> i64 {
         match core::ptr::NonNull::new(addr as usize as *mut u8) {
-            Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word() as i64, |()| 0),
+            // SAFETY: the personality caller is responsible for ending all guest uses of the named pages.
+            Some(at) => unsafe { sys::mem::unmap_anon(at, len as usize) }.map_or_else(|e| e.word() as i64, |()| 0),
             None => sys::call_error::MemError::Invalid.word() as i64,
         }
     }
@@ -246,8 +248,8 @@ impl Native for Sys {
     fn exit(&self, code: i32) -> ! {
         sys::exit(code)
     }
-    fn handle_seek(&self, h: u32, offset: i64, whence: u32) -> i64 {
-        azos_posix_compat::file_seek_typed(h as azos_abi::cap::HandleWord, offset, u64::from(whence)) as i64
+    fn handle_seek(&self, h: azos_abi::cap::HandleWord, offset: i64, whence: u32) -> i64 {
+        azos_posix_compat::file_seek_typed(h, offset, u64::from(whence)) as i64
     }
     fn mprotect(&self, addr: u64, len: u64, prot: sys::Prot) -> i64 {
         sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_MPROTECT, [addr, len, prot.bits(), 0]).0 as i64
@@ -290,9 +292,13 @@ impl Native for Sys {
         }
         // Hand-over block sits just below the new sp, where the trampoline runs; the program uses that stack only after the trampoline has resumed it.
         let at = (newsp - size) & !15;
-        // SAFETY: the new thread's stack, which nothing runs on yet.
-        unsafe { core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, tid, settid }) };
-        match sys::thread::create_with_tls(lxrt_thread_start, at as usize, at, clear_tid as *mut u32, tls) {
+        // SAFETY: the new thread's stack, which nothing runs on yet. The stack, the word and the thread pointer are the program's own,
+        // as its `clone` named them.
+        let made = unsafe {
+            core::ptr::write(at as *mut ThreadStart, ThreadStart { frame: *start, tid, settid });
+            sys::thread::create_with_tls(lxrt_thread_start, at as usize, at, clear_tid as *mut u32, tls)
+        };
+        match made {
             Ok(t) => azos_abi::cap::CapHandle::from_wire(t.into_raw() as u64).expect("minted handle").to_ret(),
             Err(e) => -i64::from(e.code()),
         }
@@ -339,7 +345,7 @@ impl Native for Sys {
                     }
                     continue;
                 }
-                azos_linux_rt::ExecFd::File(h) => h as azos_abi::cap::HandleWord,
+                azos_linux_rt::ExecFd::File(h) => h,
                 azos_linux_rt::ExecFd::Pipe(tok) => {
                     let Some(end) = pipe_end(tok).filter(|end| end.writes() != role.reads()) else {
                         return azos_abi::error::Status::Invalid.to_syscall_ret();
@@ -363,17 +369,19 @@ impl Native for Sys {
             let info = sys::caps::info(parent).map_err(|e| e.word() as i64)?;
             Ok(azos_linux_abi::startup::CwdDir {
                 handle: parent.raw() as u64,
-                rights: CapPerms::from_bits_truncate(info.rights).intersection(CapPerms::RW),
+                rights: info.dir,
                 relative: if name == b".\0" { &[] } else { name },
             })
         }, |d| {
             let parent = DirRef::from_raw(d.handle as usize).ok_or(Status::CapKind.to_syscall_ret())?;
             // The child changes files there where this program may; the kernel refuses a right no directory of ours has.
             use azos_abi::{call_error::FsError, cap::CapError};
-            let (cap, rights) = match sys::fs::subdir(parent, d.relative, CapPerms::RW) {
-                Ok(cap) => (cap, CapPerms::RW),
+            let mint = |rights| sys::fs::subdir(parent, d.relative, rights);
+            let look = DirRights::VIEW | DirRights::LEND;
+            let (cap, rights) = match mint(DirRights::ALL) {
+                Ok(cap) => (cap, DirRights::ALL),
                 Err(e) if !matches!(e, FsError::Denied | FsError::Cap(CapError::MissingPerms)) => return Err(e.word() as i64),
-                Err(_) => (sys::fs::subdir(parent, d.relative, d.rights).map_err(|e| e.word() as i64)?, d.rights),
+                Err(_) => (mint(look).map_err(|e| e.word() as i64)?, look),
             };
             let handle = cap.raw();
             minted = Some(cap);

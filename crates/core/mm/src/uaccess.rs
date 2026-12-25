@@ -245,6 +245,38 @@ unsafe fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
     }
 }
 
+/// Host tests: take the copy that can be given up, whatever the configuration says.
+#[cfg(not(target_os = "none"))]
+pub static HOST_RECOVERS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Kconfig `RAS_USER_COPY`.
+#[inline(always)]
+fn recovers() -> bool {
+    #[cfg(not(target_os = "none"))]
+    if HOST_RECOVERS.load(Ordering::Relaxed) {
+        return true;
+    }
+    azos_limits::RAS_USER_COPY
+}
+
+/// [`copy_bytes`] out of a user's frame. `false`: a memory error in the frame ended it, and the frame is on its way out of service.
+///
+/// # Safety
+///
+/// As [`copy_bytes`].
+#[inline(always)]
+#[must_use]
+unsafe fn copy_user(dst: *mut u8, src: *const u8, n: usize) -> bool {
+    // SAFETY: the caller's contract.
+    unsafe {
+        if recovers() {
+            return ARCH.user_copy(dst, src, n);
+        }
+        copy_bytes(dst, src, n);
+    }
+    true
+}
+
 /// x86_64 `memcpy` is `rep movs`. Elsewhere it is the loop [`copy_words`]
 /// and [`copy_shifted`] beat.
 const STRING_MOVE: bool = cfg!(target_arch = "x86_64");
@@ -349,9 +381,9 @@ const fn has_zero_byte(w: u64) -> bool {
 
 const SMALL: usize = 16;
 
-/// One section, so the general loop's frame is not paid.
+/// One section, so the general loop's frame is not paid. `None`: the page is not resident. `Some(false)`: its memory is bad.
 #[inline(never)]
-fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> Option<()> {
+fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> Option<bool> {
     let _s = enter();
     let pa = resident(pt, user, to_user)?;
     run_hook(pa);
@@ -361,11 +393,11 @@ fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> 
     unsafe {
         if to_user {
             copy_bytes(u, k, len);
+            Some(true)
         } else {
-            copy_bytes(k, u, len);
+            Some(copy_user(k, u, len))
         }
     }
-    Some(())
 }
 
 #[inline(always)]
@@ -409,8 +441,10 @@ fn copy_out_pages(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
 #[inline]
 pub fn copy_in(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
     might_fault();
-    if small(va, len) && copy_small(pt, va, dst, len, false).is_some() {
-        return true;
+    if small(va, len) {
+        if let Some(whole) = copy_small(pt, va, dst, len, false) {
+            return whole;
+        }
     }
     copy_in_pages(pt, dst, va, len)
 }
@@ -426,9 +460,9 @@ fn copy_in_pages(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
         let n = chunk(at, len - done);
         // SAFETY: as `copy_out`, for a user-readable frame and `dst`.
         let ok = with_frame(pt, at, false, |pa| unsafe {
-            copy_bytes(dst.add(done), crate::addr::phys_to_virt(pa) as *const u8, n);
+            copy_user(dst.add(done), crate::addr::phys_to_virt(pa) as *const u8, n)
         });
-        if ok.is_none() {
+        if ok != Some(true) {
             return false;
         }
         done += n;
@@ -465,16 +499,39 @@ fn copy_resident(pt: usize, va: usize, k: *mut u8, len: usize, to_user: bool) ->
         }
         // SAFETY: `pa` is a frame of `pt` resolved inside this section with the permission the direction needs, `n` bytes stay
         // inside its page, `k` holds `len` bytes, and the two do not overlap.
-        unsafe {
+        let whole = unsafe {
             if to_user {
                 copy_bytes(u, k, n);
+                true
             } else {
-                copy_bytes(k, u, n);
+                copy_user(k, u, n)
             }
+        };
+        if !whole {
+            break;
         }
         done += n;
     }
     done
+}
+
+/// The ring-3 instruction at `va`, from pages ring 3 may execute (an execute-only one included), never faulted in.
+/// A 16-bit parcel ends it unless its low bits are `0b11`; a 32-bit one may cross into the next page.
+pub fn fetch_insn_resident(pt: usize, va: usize) -> Option<u32> {
+    if va & 1 != 0 {
+        return None;
+    }
+    let _s = enter();
+    let parcel = |at: usize| -> Option<u32> {
+        let pa = vmm::translate_user_exec_nofault(pt, at)?;
+        // SAFETY: `pa` is a 2-aligned RAM frame address of `pt`, resolved inside this section.
+        Some(unsafe { core::ptr::read_volatile(crate::addr::phys_to_virt(pa) as *const u16) } as u32)
+    };
+    let lo = parcel(va)?;
+    if lo & 0b11 != 0b11 {
+        return Some(lo);
+    }
+    Some(lo | parcel(va.checked_add(2)?)? << 16)
 }
 
 /// The length without the NUL. `None` when no NUL comes within `dst.len()` bytes.
@@ -489,13 +546,19 @@ pub fn cstr_in(pt: usize, dst: &mut [u8], va: usize) -> Option<usize> {
         let start = len;
         let found = with_frame(pt, at, false, |pa| {
             let k = crate::addr::phys_to_virt(pa) as *const u8;
+            if recovers() {
+                // The scan reads as the copy does, so it runs on what was copied.
+                let out = &mut dst[start..start + n];
+                // SAFETY: `n` bytes of the frame's page, validated by the walk, into as many of `out`.
+                return unsafe { copy_user(out.as_mut_ptr(), k, n) }.then(|| out.iter().position(|&b| b == 0).map(|e| start + e));
+            }
             // SAFETY: `n` bytes of the frame's page, validated by the walk.
             let nul = unsafe { nul_in(k, n) };
             let m = nul.map_or(n, |e| e + 1);
             // SAFETY: `m <= n` bytes of the page into `dst[start..start + m]` (`n <= dst.len() - start`).
             unsafe { copy_bytes(dst[start..start + m].as_mut_ptr(), k, m) };
-            nul.map(|e| start + e)
-        })?;
+            Some(nul.map(|e| start + e))
+        })??;
         if found.is_some() {
             return found;
         }

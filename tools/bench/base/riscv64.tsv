@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The vsbench lanes of the gate kernel on riscv64, written by `tools/bench/bench_alarm.py record`: instructions per
+# operation, or context switches per thousand.
+# lane	metric	value	commit measured	why it moved
+brk-grow/pg	instr	3581	216ba35371	first base
+cap-lookup	instr	809	216ba35371	first base
+clock [call]	instr	1009	216ba35371	first base
+clock [rdtm]	instr	4	216ba35371	first base
+clock [vdso]	instr	251	216ba35371	first base
+file-ord 64B	instr	23290	216ba35371	first base
+file-read-1m	instr	1758772	216ba35371	first base
+file-write 4K	instr	475842	216ba35371	first base
+fork+exit	instr	288867	216ba35371	first base
+fork+exit+wait	instr	291789	216ba35371	first base
+futex wake+wait rt	instr	15658	216ba35371	first base
+ioring-deep x128	instr	221	216ba35371	first base
+ioring-deep x256	instr	215	216ba35371	first base
+ioring-deep x32	instr	257	216ba35371	first base
+ioring-deep x64	instr	233	216ba35371	first base
+ioring-idl x1	instr	5260	216ba35371	first base
+ioring-idl x16	instr	3827	216ba35371	first base
+ioring-idl x2	instr	4503	216ba35371	first base
+ioring-idl x32	instr	3778	216ba35371	first base
+ioring-idl x4	instr	4114	216ba35371	first base
+ioring-idl x8	instr	3923	216ba35371	first base
+ioring-nop x1	instr	1746	216ba35371	first base
+ioring-nop x16	instr	312	216ba35371	first base
+ioring-nop x2	instr	982	216ba35371	first base
+ioring-nop x32	instr	265	216ba35371	first base
+ioring-nop x4	instr	599	216ba35371	first base
+ioring-nop x8	instr	408	216ba35371	first base
+ioring-recv x1	instr	5325	216ba35371	first base
+ioring-recv x16	instr	3896	216ba35371	first base
+ioring-recv x2	instr	4563	216ba35371	first base
+ioring-recv x32	instr	3847	216ba35371	first base
+ioring-recv x4	instr	4182	216ba35371	first base
+ioring-recv x8	instr	3991	216ba35371	first base
+ioring-tmr x1	instr	1990	216ba35371	first base
+ioring-tmr x16	instr	555	216ba35371	first base
+ioring-tmr x2	instr	1225	216ba35371	first base
+ioring-tmr x32	instr	507	216ba35371	first base
+ioring-tmr x4	instr	842	216ba35371	first base
+ioring-tmr x8	instr	651	216ba35371	first base
+lock-contended	instr	6864	216ba35371	first base
+map+touch/pg	instr	2450	216ba35371	first base
+mmap+munmap	instr	7546	216ba35371	first base
+pipe+close	instr	59294	216ba35371	first base
+pipe-chain-3	instr	299536	216ba35371	first base
+pipe-pingpong	instr	94347	216ba35371	first base
+pipe-pingpong	switches	1000	216ba35371	first base
+pipe-rw 64B	instr	1898	216ba35371	first base
+recv-call	instr	4360	216ba35371	first base
+sched-yield	instr	1066	216ba35371	first base
+sleep-until0	instr	581	216ba35371	first base
+spawn+wait	instr	849599	216ba35371	first base
+switch-loaded	instr	20858	216ba35371	first base
+syscall-floor	instr	460	216ba35371	first base
+syscall-floor2	instr	497	216ba35371	first base
+thread create+join	instr	49459	216ba35371	first base
+tmp-ord 64B	instr	24081	216ba35371	first base
+uaccess-cstr-256	instr	24653	216ba35371	first base
+uaccess-cstr-7	instr	6013	216ba35371	first base
+uaccess-get-u32	instr	804	216ba35371	first base
+uaccess-read-4k	instr	27409	216ba35371	first base
+uaccess-read-64k	instr	130297	216ba35371	first base
+uaccess-read-8	instr	23705	216ba35371	first base

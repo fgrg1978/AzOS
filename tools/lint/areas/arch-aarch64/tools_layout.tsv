@@ -2,5 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 lint	aarch64_fp_free_check.sh	placed	-
+lint	a53_835769.py	placed	-
+lint	a53_843419.py	placed	-
 lint	bti_pads_lint.py	placed	-
 lint	bti_pads.tsv	placed	-

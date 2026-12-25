@@ -13,7 +13,7 @@
 use azos_abi::cap::CapPerms;
 use azos_abi::time::ClockId;
 use azos_decision::{Rule, Verdict as Decision};
-use azos_devif::clock::{FILTERED, ROLE_RTC, ROLE_STEP, SLEWED, SOURCE_NTP, SOURCE_PTP, SOURCE_PTP_PINNED, STATE_SEEDED, STATE_SYNCED, STATE_UNSET, STEPPED};
+use azos_devif::clock::{FILTERED, ROLE_RTC, ROLE_STEP, SLEWED, SOURCE_GNSS, SOURCE_NTP, SOURCE_PTP, SOURCE_PTP_PINNED, STATE_SEEDED, STATE_SYNCED, STATE_UNSET, STEPPED};
 use azos_devif::{outcome, ClockStatus, Out};
 use azos_time::clockdisc::{self, Cause, Discipline, Params, State, Verdict};
 use azos_sync::SpinLock;
@@ -185,7 +185,7 @@ fn feed(measure: impl FnOnce(u64) -> (i64, u64), source: u32) -> Verdict {
         publish(&mut d, now, &v);
         (v, d.cause())
     };
-    finish(&verdict, cause);
+    finish(&verdict, cause, source != clockdisc::source::GNSS);
     verdict
 }
 
@@ -202,10 +202,11 @@ fn publish(d: &mut Discipline, now: u64, v: &Verdict) {
     publish_state(d);
 }
 
-/// After the lock: the record of a step made or refused, and the chip behind a step.
-fn finish(v: &Verdict, cause: Cause) {
+/// After the lock: the record of a step made or refused, and with `keep` the chip behind a step. A receiver's step is not
+/// kept: the time a boot starts from counts as another source's, and a forged one would come back as that.
+fn finish(v: &Verdict, cause: Cause, keep: bool) {
     record(v, cause);
-    if matches!(v, Verdict::Stepped { .. }) {
+    if keep && matches!(v, Verdict::Stepped { .. }) {
         persist_wall();
     }
     wall_stepped(v);
@@ -297,6 +298,16 @@ pub fn ntp_exchange(ex: &azos_net::ntp::Exchange) {
     feed(|real| ex.measure(real), clockdisc::source::NTP);
 }
 
+/// The time a satellite receiver gave: `utc_ns` (unix nanoseconds) arrived at `at_ns` of the monotonic clock, at most
+/// `late_ns` after the instant it names.
+pub fn gnss_time(utc_ns: u64, at_ns: u64, late_ns: u64) -> Verdict {
+    let offset = |real: u64| {
+        let ours = at_ns.saturating_add(real);
+        i64::try_from(utc_ns as i128 - ours as i128).unwrap_or(if utc_ns > ours { i64::MAX } else { i64::MIN })
+    };
+    feed(|real| (offset(real), late_ns), clockdisc::source::GNSS)
+}
+
 /// How the discipline stands now: the phase is brought up to date first.
 pub fn status() -> ClockStatus {
     let now = mono_ns();
@@ -335,11 +346,13 @@ pub struct Server(pub Caller);
 
 const _: () = assert!(SOURCE_NTP == clockdisc::source::NTP && SOURCE_PTP == clockdisc::source::PTP);
 const _: () = assert!(SOURCE_PTP_PINNED == clockdisc::source::PTP_PINNED);
-const _: () = assert!(ROLE_RTC > clockdisc::source::MAX && ROLE_STEP > ROLE_RTC);
+const _: () = assert!(SOURCE_GNSS == clockdisc::source::GNSS);
 
-fn is_source(id: u32) -> bool {
-    (1..=clockdisc::source::MAX).contains(&id)
+/// A source a capability may carry: a receiver is the kernel's own, and the roles are no sources.
+const fn is_source(id: u32) -> bool {
+    matches!(id, SOURCE_NTP | SOURCE_PTP | SOURCE_PTP_PINNED)
 }
+const _: () = assert!(!is_source(ROLE_RTC) && !is_source(ROLE_STEP) && ROLE_STEP != ROLE_RTC);
 
 impl azos_devif::Clock for Server {
     /// In order: the right (`WRITE`: the call moves time, and containment
@@ -437,7 +450,7 @@ impl azos_devif::Clock for Server {
             publish(&mut d, now, &v);
             v
         };
-        finish(&verdict, Cause::Operator);
+        finish(&verdict, Cause::Operator, true);
         Out::ok(STEPPED)
     }
 }

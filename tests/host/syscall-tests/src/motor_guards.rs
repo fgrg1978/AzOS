@@ -9,7 +9,7 @@ use azos_devif::{key, outcome, Motor, Out, StopTaken};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
 use crate::khost::Caller;
-use crate::motor_host::{set_effect_gate, set_provider_check, MotorEffect, MotorServer};
+use crate::motor_host::{set_effect_gate, set_manual_drive, set_provider_check, MotorEffect, MotorServer};
 use azos_robot::MotorDir;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::Mutex;
@@ -176,6 +176,14 @@ impl Drop for Scene {
 /// A ring-3 caller with an empty table, both wheels initialised on the real
 /// motor layer under the test's halt query and gate, the probes armed and the
 /// logs empty of the initialisation.
+fn sticks_off() -> bool {
+    false
+}
+
+fn sticks_on() -> bool {
+    true
+}
+
 fn scene() -> Scene {
     set_provider_check(served);
     let tid = fresh_tid();
@@ -184,6 +192,7 @@ fn scene() -> Scene {
     azos_sched::set_current_user_pt(0xBAD0_0000);
     azos_sched::set_current_task_tid(tid);
     ESTOP.store(false, SeqCst);
+    set_manual_drive(sticks_off);
     azos_caps::cap::degraded_set(false);
     azos_robot::motor::set_motor_halt(test_halt);
     OWNED.store(true, SeqCst);
@@ -705,7 +714,7 @@ fn held_pins(wheel: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
 /// Mutants `brake-row-unknown`, `safe-brake-coasts`, `held-brake-loop-coasts`, `safed-first-level-kept`.
 #[test]
 fn brake_row_stays_braked() {
-    use crate::motor_host::{drive_safe, op_code, release_safe, rest_of, say_unknown_safe_states, OP_BRAKE, OP_COAST, OP_UNSUPPORTED};
+    use crate::motor_host::{drive_safe, op_code, release_safe, rests_at_brake, say_unknown_safe_states, OP_BRAKE, OP_COAST, OP_UNSUPPORTED};
     super::subtree_policy::topology();
     let _g = serial();
     let _s = scene();
@@ -723,7 +732,7 @@ fn brake_row_stays_braked() {
     azos_robot::with_motor_table_held_for_test(|| assert!(drive_safe(1, OP_BRAKE) && drive_safe(1, OP_COAST)));
     assert_eq!(azos_robot::motor_state(1), Some((MotorDir::Coast, 0)));
 
-    let rest = |id: u32| rest_of(if id == 0 { OP_BRAKE } else { OP_COAST });
+    let rest = |id: u32| if rests_at_brake(if id == 0 { OP_BRAKE } else { OP_COAST }) { MotorDir::Brake } else { MotorDir::Coast };
     ESTOP.store(true, SeqCst);
     assert!(azos_robot::motor_safe_state(0));
     assert_eq!(azos_robot::motor_stop_wheels(0b11), 0);
@@ -2102,4 +2111,32 @@ fn halted_drive_unlanded() {
     azos_robot::motor::set_motor_gate(test_gate);
     assert_eq!(r, Out::err(outcome::REFUSED));
     assert_eq!(*OP_LANDED.lock().unwrap(), vec![false], "a drive the stop overtook was reported landed");
+}
+
+// Canary (`stop-under-sticks-landed-canary`): a stop reports landed while the sticks write the wheel again, and the gate leaves a receipt for a stop that does not stand.
+#[test]
+fn stop_under_sticks_unlanded() {
+    let _g = serial();
+    let s = scene();
+    let _right = holding(&s, 1, CapPerms::RW);
+    let mut left = holding(&s, 0, CapPerms::RW);
+    set_effect_gate(reporting_gate);
+    OP_LANDED.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    assert_eq!(left.speed(0), Out::ok(()), "no sticks: the stop stands");
+    assert_eq!(*OP_LANDED.lock().unwrap(), vec![true]);
+    OP_LANDED.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    set_manual_drive(sticks_on);
+    assert_eq!(left.speed(0), Out::ok(()));
+    assert_eq!(left.command(0, 0), Out::ok(()));
+    set_manual_drive(sticks_off);
+    assert_eq!(*OP_LANDED.lock().unwrap(), vec![false, false, false], "a stop the sticks overwrite was reported landed");
+    OP_LANDED.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    assert_eq!(left.command(0, 0), Out::ok(()));
+    assert_eq!(*OP_LANDED.lock().unwrap(), vec![true, true], "no sticks: the drivetrain stop stands");
+    ESTOP.store(true, SeqCst);
+    set_manual_drive(sticks_on);
+    OP_LANDED.lock().unwrap_or_else(|x| x.into_inner()).clear();
+    let _ = left.speed(0);
+    set_manual_drive(sticks_off);
+    assert_eq!(*OP_LANDED.lock().unwrap(), vec![true], "a halted wheel is stopped whatever the sticks say");
 }

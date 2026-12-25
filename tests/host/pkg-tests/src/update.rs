@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The whole-system update through the installer (`Packages::update`): the
-//! service over an in-memory volume, the `pkg update` command line, and a bundle
+//! service over an in-memory volume, the `azpkg update` command line, and a bundle
 //! built by `tools/sign/sign_ota.py` fed to the same code.
 //!
 //! The update's own rules (the manifest, the stager, the switch, the floors,

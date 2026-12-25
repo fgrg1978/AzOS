@@ -18,11 +18,11 @@ Checks:
   image    the first instruction of each x86_64 ELF named is `_azos_entry`'s
            (`[endbr64] xor ebp, ebp; and rsp, -16`), read from the bytes at
            `e_entry`, or at the target of the one `jmp` a system-image client
-           enters through (in the client or in the system image), so it needs
+           enters through (in the client or in a system image), so it needs
            no symbol table
 
   user_entry_lint.py [--root DIR]    the source check
-  user_entry_lint.py --image [--sysimage=SYSIMG.ELF] ELF...
+  user_entry_lint.py --image [--sysimage=SYSIMG.ELF ...] ELF...
                                      check native images (exclude static Linux
                                      `lxhello`, which has its own `_start`)
   user_entry_lint.py --self-test     mutations and a host link on each ISA
@@ -47,6 +47,10 @@ SPECS = {
     "aarch64": "aarch64-unknown-azos.json",
     "x86_64": "x86_64-unknown-azos.json",
 }
+# riscv64's other calling convention: the layout of its first spec (test_rv_user_abi.py).
+OTHER_SPECS = ("riscv64gc-unknown-azos.json",)
+# The kernel's own, with no script and no entry of a program (tools/build/kconfig_to_cargo.py A53_835769_TARGET).
+KERNEL_SPECS = (os.path.join("arch", "aarch64", "boot", "aarch64-unknown-none-softfloat.json"),)
 # Not walked: build output, the vendored crates (their own `.cargo-checksum.json`
 # and configs), version control, agent worktrees.
 SKIP_DIRS = {"target", "third_party", "node_modules"}
@@ -141,7 +145,7 @@ def overrides_script(args, i):
 def source_findings(root):
     """[(path, what is wrong)] in the tree at `root`."""
     out = []
-    spec_paths = {os.path.join(SPEC_DIR, s) for s in SPECS.values()}
+    spec_paths = {os.path.join(SPEC_DIR, s) for s in (*SPECS.values(), *OTHER_SPECS)}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith("target-") and (d == ".cargo" or not d.startswith("."))]
         rel = os.path.relpath(dirpath, root)
@@ -153,7 +157,7 @@ def source_findings(root):
             if in_user and os.path.basename(dirpath) == ".cargo" and n in ("config.toml", "config") \
                     and p != ONE_CONFIG:
                 out.append((p, f"a cargo config of its own: {ONE_CONFIG} is the one for every image"))
-            if n.endswith(".json") and p not in spec_paths \
+            if n.endswith(".json") and p not in spec_paths and p not in KERNEL_SPECS \
                     and is_target_spec(os.path.join(dirpath, n)):
                 out.append((p, f"an extra target spec: use the one spec per ISA in {SPEC_DIR}"))
     for p in spec_paths:
@@ -195,17 +199,20 @@ def entry(data):
     return struct.unpack_from("<Q", data, 24)[0] if len(data) >= 32 else 0
 
 
-def image_finding(data, sysimage=b""):
+def realigns(head):
+    return head.removeprefix(ENDBR64).startswith(REALIGN)
+
+
+def image_finding(data, sysimages=()):
     """None when the image enters through `_azos_entry`, else why not."""
     head = code_at(data, entry(data))
     if head is None:
         return "not a 64-bit little-endian ELF"
     if head[:1] == JMP_REL32 and len(head) >= 5:
         target = entry(data) + 5 + struct.unpack_from("<i", head, 1)[0]
-        head = code_at(data, target) or code_at(sysimage, target) or b""
-    if head.startswith(ENDBR64):
-        head = head[len(ENDBR64):]
-    if not head.startswith(REALIGN):
+        heads = [code_at(image, target) or b"" for image in (data, *sysimages)]
+        head = next(filter(realigns, heads), b"")
+    if not realigns(head):
         return "e_entry is not `_azos_entry` (xor ebp, ebp; and rsp, -16): linked without the ISA's shared entry script?"
     return None
 
@@ -279,13 +286,13 @@ def self_test():
     client = crafted(JMP_REL32 + struct.pack("<i", 0x100000 - 5))
     window = bytearray(crafted(REALIGN))
     struct.pack_into("<QQ", window, 64 + 16, 0x110000, 0x110000)
-    expect(image_finding(client, bytes(window)) is None, "a client entering the system image's `_azos_entry` is refused")
+    expect(image_finding(client, [crafted(b"\x90"), bytes(window)]) is None, "a client entering the system image's `_azos_entry` is refused")
     expect(image_finding(client) is not None, "a client jumping out of its own image is accepted without the system image")
     struct.pack_into("<QQ", window, 64 + 16, 0x110010, 0x110010)
-    expect(image_finding(client, bytes(window)) is not None, "a client jumping outside the system image is accepted")
+    expect(image_finding(client, [bytes(window)]) is not None, "a client jumping outside the system image is accepted")
     with tempfile.TemporaryDirectory() as root:
         os.makedirs(os.path.join(root, SPEC_DIR))
-        for n in SPECS.values():
+        for n in (*SPECS.values(), *OTHER_SPECS):
             with open(os.path.join(root, SPEC_DIR, n), "w", encoding="utf-8") as f:
                 json.dump({"arch": "x", "llvm-target": "x", "linker-flavor": "gnu-lld",
                            "link-script": ENTRY_SCRIPT}, f)
@@ -315,7 +322,11 @@ def self_test():
         open(os.path.join(crate, ".cargo", "config.toml"), "w").close()
         expect(any("cargo config" in w for _d, w in source_findings(root)), "a crate's cargo config is accepted")
         os.remove(os.path.join(crate, ".cargo", "config.toml"))
-        for directory in (Path(crate), Path(root, SPEC_DIR)):
+        kernel_spec = Path(root, KERNEL_SPECS[0])
+        kernel_spec.parent.mkdir(parents=True)
+        kernel_spec.write_text(json.dumps({"arch": "aarch64", "llvm-target": "aarch64-unknown-none"}))
+        expect(not any("extra target spec" in w for _d, w in source_findings(root)), "the kernel's target spec is refused")
+        for directory in (Path(crate), Path(root, SPEC_DIR), kernel_spec.parent):
             copy = directory / "x86_64-user.json"
             copy.write_text(json.dumps({"arch": "x86_64", "llvm-target": "x86_64-unknown-none-elf"}))
             expect(any("extra target spec" in w for _d, w in source_findings(root)), "an extra target spec is accepted")
@@ -350,13 +361,15 @@ def main(argv):
             print("user_entry_lint: --image requires at least one ELF", file=sys.stderr)
             return 2
         bad = 0
-        sysimage = b""
-        if argv[1:2] and argv[1].startswith("--sysimage="):
-            sysimage = Path(argv[1].split("=", 1)[1]).read_bytes()
+        sysimages = []
+        while argv[1:2] and argv[1].startswith("--sysimage="):
+            sysimage = Path(argv[1].split("=", 1)[1])
+            if sysimage.is_file():
+                sysimages.append(sysimage.read_bytes())
             argv = argv[1:]
         for path in argv[1:]:
             with open(path, "rb") as f:
-                why = image_finding(f.read(), sysimage)
+                why = image_finding(f.read(), sysimages)
             if why:
                 bad += 1
                 print(f"{path}: {why}")

@@ -11,7 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "tools/lint"))
-from elf_page_perms import mixed_pages
+from elf_page_perms import coverage_findings, mixed_pages
 
 def run(*args, **kwargs):
     return subprocess.run(args, cwd=ROOT, check=True, text=True, **kwargs)
@@ -42,7 +42,7 @@ class KernelLinker(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.out_root = Path(temp.name)
 
-    def link(self, script, *, registry=False, pie=True, mixed_dynamic=False):
+    def link(self, script, *, registry=False, pie=True, mixed_dynamic=False, unpadded=None, image_max=32 << 20):
         x86 = script in (PVH, LIMINE)
         assembly = """
 .section .text.boot,"ax"
@@ -69,6 +69,7 @@ _start: nop
                 if not symbol.startswith("_"):
                     assembly += f".globl {symbol}\n.set {symbol}, _start\n"
             assembly += ".globl _kernel_va_offset_check\n.set _kernel_va_offset_check, 0xffffffff80000000\n"
+            assembly += f".globl _x86_image_max_check\n.set _x86_image_max_check, {image_max}\n"
 
         lines = [line.replace('"', r'\22') for line in assembly.splitlines() if line]
         ir = "".join(f'module asm "{line}"\n' for line in lines)
@@ -78,17 +79,27 @@ _start: nop
         (self.out_root / "azos_ram.ld").write_text("AZOS_DRAM_BASE = 0x80000000; AZOS_RAM_BYTES = 0x10000000;\n")
 
         if mixed_dynamic:
-            # Put the writable table back on the last read-only page.
+            # Put the writable table back among the read-only ones.
             source = (ROOT / script).read_text()
             dynamic = re.search(r"^ +\.dynamic\s*:.*\n", source, re.M)[0]
             dynstr = re.search(r"^ +\.dynstr\s*:.*\n", source, re.M)[0]
-            source = source.replace(dynamic, "").replace(dynstr, dynstr + dynamic)
+            source = source.replace(dynamic, "").replace(dynstr, dynamic + dynstr)
             script = self.out_root / "mixed.ld"
             script.write_text(source)
+        if unpadded:
+            source = (ROOT / script).read_text()
+            rule = re.search(rf"^    {re.escape(unpadded)} .*?\}}\n", source, re.M | re.S)[0]
+            bare = re.sub(r" *\. = ALIGN\(\w+\);(?=\s*\}\n$)", "", rule)
+            self.assertNotEqual(rule, bare)
+            script = self.out_root / "unpadded.ld"
+            script.write_text(source.replace(rule, bare))
         elf = self.out_root / "fixture.elf"
         flags = ["-pie", "--no-dynamic-linker", "-znotext", "-znorelro"] if pie else []
-        run(self.llvm / "rust-lld", "-flavor", "gnu", *flags, "-L", self.out_root,
-            "-T", script, obj, "-o", elf)
+        try:
+            run(self.llvm / "rust-lld", "-flavor", "gnu", *flags, "-L", self.out_root,
+                "-T", script, obj, "-o", elf, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as why:
+            raise AssertionError(why.stderr) from why
         return elf
 
     def test_x86_registry_pages_and_bounds(self):
@@ -107,6 +118,25 @@ _start: nop
                         self.assertEqual(start % 4096, 0)
                     self.assertLessEqual(symbols["_rodata_start"], start)
                     self.assertLessEqual(stop, symbols["_rodata_end"])
+
+    def test_x86_read_only_range_is_all_in_the_file(self):
+        for script in (PVH, LIMINE):
+            for registry in (False, True):
+                with self.subTest(script=script, registry=registry):
+                    elf = self.link(script, registry=registry, pie=(script == PVH))
+                    self.assertEqual(coverage_findings(elf.read_bytes()), [])
+
+    def test_x86_image_past_its_limit_fails(self):
+        for script in (PVH, LIMINE):
+            with self.subTest(script=script), self.assertRaisesRegex(AssertionError, "X86_IMAGE_MAX_MIB"):
+                self.link(script, image_max=4096)
+
+    def test_x86_a_section_without_its_padding_is_named(self):
+        for script, sections in ((PVH, (".text", ".eh_frame", ".dynstr")), (LIMINE, (".text", ".azos_patch"))):
+            for section in sections:
+                with self.subTest(script=script, section=section):
+                    elf = self.link(script, registry=True, pie=(script == PVH), unpadded=section)
+                    self.assertNotEqual(coverage_findings(elf.read_bytes()), [])
 
     def test_x86_dynamic_table_is_sealed_with_ro_after_init(self):
         elf = self.link(PVH)

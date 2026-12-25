@@ -12,23 +12,27 @@ revoke it. For the use of capabilities to gate physical effects, see
 
 ## Handles and slots
 
-A capability crosses the syscall boundary as a `HandleWord` (`usize`), with the layout occupying the low 32 bits. The kernel keeps
+A capability crosses the syscall boundary as a `HandleWord` (`usize`), 64 bits on the three 64-bit machines. What is promised is
+the width, that bit 63 is 0, so a handle never reads as an error, and the place of the type; the rest is the kernel's. The kernel keeps
 the capability itself in a per-Domain table of slots.
 
 | Bits | Field | Width |
 |---|---|---|
-| 31..26 | type | 6 |
-| 25..10 | generation | 16 |
-| 9..0 | slot | 10 |
+| 63 | always 0 | 1 |
+| 62..57 | type | 6 |
+| 56..40 | check | 17 |
+| 39..24 | generation | 16 |
+| 23..0 | slot | 24 |
 
-With `CAP_HANDLE_MASK`, the kernel XORs the generation and slot with the
-Domain's mask when a handle crosses into user
+The check and the 8 top bits of the slot are 0 in every handle. With
+`CAP_HANDLE_MASK`, the kernel XORs all below the type with the Domain's mask when a handle crosses into user
 space. User code treats the word as opaque, except for its type tag. Zero
 remains `CAP_NULL`. The fixed `DOMAIN_SELF` invocation token retains its
 encoding. A capability transferred over IPC is sealed for its
 receiver. The table and generation authorise every use.
 
-The mask detects accidental reuse of a handle across Domains. Observing a
+The mask detects accidental reuse of a handle across Domains: under another
+Domain's mask the check comes out 0 once in 2^25 words. Observing a
 handle can disclose its mask, so memory disclosure or possession of another
 handle in the same Domain defeats its guessing resistance. RPC receipts use the
 full warrant reference returned by `ENDPOINT_DERIVE` alongside the opaque handle.
@@ -75,13 +79,15 @@ check reads (`slot_word` in `crates/core/abi/src/cap.rs`).
 
 The second word (`CapExt`, with Kconfig `CAP_SLOT_EXT`) holds the badge a
 server sees on a call made through an endpoint capability, the generation of the
-device that badge names, and eight more permission bits (`rights_hi`). Two of
-those have a meaning, `CapExt::STICKY` (a copy keeps the badge) and
-`CapExt::FILES` (the endpoint server accepts open files). All other bits are 0
-in every capability. A mint that sets a reserved bit is refused (`CapExt::KNOWN`), and a
+device that badge names, and eight more permission bits (`rights_hi`). What they
+mean goes by the type. On an endpoint: `CapExt::STICKY` (a copy keeps the badge) and
+`CapExt::FILES` (the endpoint server accepts open files). On a directory: the
+classes `LIST`, `APPEND`, `CREATE` and `DELETE` of `DirRights`, whose other three are
+bits of the first word. All other bits are 0
+in every capability. A mint that sets a reserved bit is refused (`CapExt::known`), and a
 copy, a move or a fork takes the word of its source, so a bit that gains a
 meaning later is set on no capability minted before it. With `CAP_SLOT_EXT` off, slots are one
-word, every capability is unbadged and minting a badged copy is refused.
+word, every capability is unbadged, and minting a badged copy or a directory with one of those four classes is refused.
 
 For Port, Shm, IoRing, Endpoint, Domain and Socket capabilities the resource word
 packs the object's pool index with the object's own generation (`objref` in
@@ -133,7 +139,7 @@ of these past a worker creates it in a thread that lives as long as the process.
 A Domain's table starts with `CAP_CHUNK_SLOTS` slots. A grant takes the free
 slots of the table in turn, from the last one granted on; when none is free the
 table grows by a chunk of as many slots, up to `MAX_CAPS_PER_TASK`, which the
-slot field of a handle bounds at 1024. A slot never moves, so a handle outlives
+slot field of a handle bounds at 65536. A slot never moves, so a handle outlives
 the growth.
 
 | Part | Where | When |
@@ -250,11 +256,12 @@ a resolve that has no op; it refuses a capability that carries an op mask.
 | `MissingPerms`| rights or caveats do not allow the use                   | `CapPerms`         |
 | `Contained`   | contained degrade level and the use needs `WRITE`        | `Contained`        |
 | `Spent`       | a window quota has no use left in this window            | `Quota`            |
-| `NoSpace`     | the receiving table, caveat pool or chain depth is full  | `TableFull`        |
+| `NoSpace`     | the receiving table or caveat pool is full               | `TableFull`        |
+| `TooDeep`     | the chain has as many links as it may (Kconfig `WARRANT_DEPTH_MAX`) | `TooDeep` |
 | `OverQuota`   | the receiving Domain has its share of the object's kind, or no page budget for it | `Quota` |
 
 `CapError::code` gives each a stable number for the flight recorder. Every
-error except `Contained`, `Spent` and `OverQuota` is a capability denial; `Contained` is the
+error except `Contained`, `Spent`, `OverQuota` and `TooDeep` is a capability denial; `Contained` is the
 safety system working, and `Spent` has its own `cap-quota` record.
 
 Source: `crates/core/caps/src/cap.rs` (`CapTable::resolve`, `get`,
@@ -273,7 +280,7 @@ it (`azos_devif`).
 | `Null`    | 0     | none; marks a free slot                                                                |
 | `Endpoint`| 1     | `ty::ENDPOINT` (0): the right to send a request to a task-hosted or kernel-hosted endpoint |
 | `MemObj`  | 2     | `ty::SHM` (0): a shared-memory region; `ty::FILE_MAP` (1): the kernel's lease of a shared file mapping, never granted by a topology row; the kernel mints it into the caller's own table, so `CAP_INFO_LOOKUP` and `CAP_INFO_QUERY` can show its handle, and revoke, derive, dup and send refuse it |
-| `Queue`   | 3     | `ty::IORING` (0): an io_ring; `ty::NIC_QUEUE` (1): a queue of a NIC the kernel drives, to run from ring 3 (`nicq.eth<N>.<queue>`) |
+| `Queue`   | 3     | `ty::IORING` (0): an io_ring; `ty::NIC_QUEUE` (1): a queue of a NIC the kernel drives, to run from ring 3 (`nicq.<nic>.<queue>`) |
 | `Port`    | 4     | `ty::PORT` (0): an event port                                                          |
 | `Domain`  | 5     | `ty::TASK` (0): the right to see every task (resource 0, `READ`); `ty::DOMAIN` (2): a child Domain the holder created, by key; `DOMAIN_INFO` of a child and `DOMAIN_NARROW` need Kconfig `DOMAIN_CAP` |
 | `Node`    | 6     | `ty::FILE` (0): a file or directory tree; `ty::LAUNCH` (1): the right to start one image, or every image of one signed package; `ty::SOCKET` (2): a socket (provisional) |
@@ -346,7 +353,9 @@ no op lives in a class until it is added there.
 | `Domain` | 10 | `DEBUG` | the debug class (`invoke::reserved_op`), on the Domain the held handle names; who holds one is the topology's decision; refused by every kernel |
 | `Node` | 10 | `WATCH` | watch a file or a tree for changes; reserved |
 | `Node` | 11 | `GROUP` | change several files as one step; reserved |
-| `Node` | 12 | `VOLUME` | act on the volume (snapshot, scrub, send); reserved |
+| `Node` | 12 | `VOLUME` | act on the volume (snapshot, scrub, send in the clear); reserved |
+| `Node` | 13 | `SEND_SEALED` | send the volume's sealed blocks, for a copy its holder cannot read; apart from `VOLUME`, so it is lent without the rest; reserved |
+| `Node` | 14 | `UNDO` | undo what one program did in the tree; reserved |
 | `Net` | 10 | `CONNECT` | create a stream by connecting |
 | `Net` | 11 | `LISTEN` | create a listener |
 | `Net` | 12 | `DGRAM` | create a datagram socket |
@@ -368,6 +377,10 @@ MSI, when there is one, uses the PCI function's capability. The MMIO grant witho
 has no PM, RESET, WAKE, PCI_CFG or IOSPACE authority.
 
 `SHM_USB_CLASS` (`0x5354_0012`) names this row's USB class window (`MemObj usb.<class>`).
+`SHM_ACPI_TABLES` (`0x5354_0019`) names the machine's AML tables (`MemObj acpi.tables`, `READ|MAP`).
+`SHM_ACPI_ANSWERS` (`0x5354_001D`) names the page where the ACPI service says what the firmware
+answered the kernel (`MemObj acpi.answers`, `READ|WRITE|MAP`). A holder decides whose the PCI Express
+errors are, as the firmware would; what it writes is a yes or a no, never an address.
 
 **Waiting.** The authority to wait on an object is op class 2 (`CLASS_WAIT`), not a right:
 `DOMAIN_WAIT`, the port source that tells a Domain's end (`PORT_SRC_DOMAIN`), `SYS_PORT_WAIT` and
@@ -381,10 +394,10 @@ spawn gives is lent only if the spawn asked (`SPAWN_F_DOMAIN_LEND`).
 
 | Syscall          | Effect                                                                                      |
 |------------------|---------------------------------------------------------------------------------------------|
-| `SYS_CAP_INFO`   | reads what the caller holds without using it. Queries: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint of a given name with the rights asked for; `NotFound` when the caller's row grants none, `CapStale` when it grants one the caller does not hold). Needs no right and is not subject to containment. |
+| `SYS_CAP_INFO`   | reads what the caller holds without using it. Queries: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint of a given name, or on the kernel-hosted interface of that name, with the rights asked for; `NotFound` when the caller's row grants none, `CapStale` when it grants one the caller does not hold). Needs no right and is not subject to containment. |
 | `SYS_CAP_CLOSE`  | deletes a handle and releases the object it names by type (io_ring, port, memory object, file, socket or endpoint); copies derived from it stay alive. A memory object goes with the caller's last handle to it, mapping included; a loan (`SHM_MAP_LOAN`) then reads as zeros until its own unmap. The close of a memory object asks no right, mask or deadline of the handle. Closing the last `READ` (serving) capability of an endpoint the caller serves ends its role as a server's death does: queued calls end `PEER_DIED`, a named endpoint stays unclaimed, an anonymous one is freed |
 | `SYS_CAP_DERIVE` | mints a narrower copy of an endpoint or Domain capability that holds `DUP`, with fewer rights, an expiry, a mask of op classes and, for an endpoint, a badge; the copy is a child of the source in the warrant tree. A kernel-hosted endpoint refuses it, because its badge is the resource. An expiry already past is refused with `Deadline` before anything is minted (`Rule::DeadlineExpired`). |
-| `SYS_CAP_REVOKE` | revokes every capability derived from a handle and keeps the handle; returns the replacement handle, and the old value is stale. The sweep's hooks (unmapping shares and file mappings on every hart) have run when it returns; a second result (`a1`) of `CAP_REVOKE_PENDING` instead of 0 says another hart's hook is still running: the revoke stands, and the caller asks again before it relies on the unmaps. A Domain that still holds the region by another capability keeps a mapping only if the rights it still holds cover it: `MAP`, and `WRITE` for a writable mapping or a kernel write into a pinned buffer; any other mapping goes with the revoke. A read-only mapping that stays loses the write access `DOMAIN_MPROTECT` could have raised it to. A map or a restore that resolved its capability before the revoke rechecks it once it holds its reference, and gives the reference back when the capability is gone. Shared mappings are never executable, so execute is no right a mapping can outrun |
+| `SYS_CAP_REVOKE` | revokes every capability derived from a handle and keeps the handle; returns the replacement handle, and the old value is stale. When the second result (`a1`) is 0 the access has ended: shares and file mappings are unmapped on every hart, the files opened and the sockets made through the copies are closed, and no call that had passed its check is still acting. `CAP_REVOKE_PENDING` says that some of it has not ended yet: no new use passes, and the caller asks again before it relies on the rest. It never says that memory was given back. A Domain that still holds the region by another capability keeps a mapping only if the rights it still holds cover it: `MAP`, and `WRITE` for a writable mapping or a kernel write into a pinned buffer; any other mapping goes with the revoke. A read-only mapping that stays loses the write access `DOMAIN_MPROTECT` could have raised it to. A map or a restore that resolved its capability before the revoke rechecks it once it holds its reference, and gives the reference back when the capability is gone. Shared mappings are never executable, so execute is no right a mapping can outrun |
 
 Capabilities also move between Domains in an IPC message. Each capability entry
 of a message descriptor (`CapDesc`) is a MOVE (the sender's handle goes stale)
@@ -460,7 +473,7 @@ more than its source:
   given more than its source, whose caveats it keeps.
 - The caveats are the source's, followed by the ones asked.
 - The chain depth may not exceed `WARRANT_DEPTH_MAX` (Kconfig, 1 to 15, default
-  8, or 4 on the embedded profile). A derive past it is `NoSpace`.
+  12, or 4 on the embedded profile). A derive past it is `NoSpace`.
 
 A MOVE keeps the capability's place in the tree and can still narrow it
 (`narrow_warrant`); a DUP adds a link. Moving a capability out of a slot that
@@ -484,7 +497,68 @@ that covers it (`cap_store::close` and `sweep` run one hook,
 `memobj_warrant_swept_keeping`), so a revoke never finds a mapping whose handle
 was closed first.
 
-**Leases.** A shared file mapping holds a `ty::FILE_MAP` slot, a child of the `Cap<File>` it was made from, with no rights, caveats or deadline. `cap_store::derive_lease` mints it into the caller's own table; the sweep that frees it runs the lease hook, which unmaps the mapping. Closing the file capability re-parents its leases to its own parent first, so a mapping outlives `close(fd)` and a revoke of an ancestor still reaches it; a file opened by `NODE_OPENAT` is a root, so after its close only the unmap, exit or containment end the mapping. A `Cap<File>` bound by a deadline or a `QUOTA`, `EXPIRY` or `RECEIPT` caveat (its warrant keeps every caveat of its ancestors) is refused a lease, so `NODE_MMAP` through it answers `ECAPPERMS`, with a `cap-denial` record: the lease carries no such check, and the mapping would outlive the bound that was checked once at the map. A `Cap<File>` with a lease does not move. The lease is not a typed capability: revoke, derive, dup and send refuse it. `NODE_MMAP` mints the lease before it books or reserves any page: one lease per `Cap<File>` and Domain stands for every cache window mapped through it, shared or private, and a revoke that lands while the call runs fails the call with the capability error and leaves nothing mapped. The last `munmap` of those windows or the Domain's exit returns the slot. A private mapping copies a page from the cache at its first touch only while the lease lives: after the revoke an untouched page faults with a typed error, and the pages already copied stay, as the bytes of a `read()` do. A forked child's private mappings stay in the parent's group, one hold per mapping record, and the fork mints the child a lease of its own for each group they name (`cap_store::copy_lease`): a sibling of the file capability, hanging under that capability's parent, so it outlives the owner's table. One revoke of an ancestor ends the untouched pages of every process of the group, after the owner has exited as before it, and an unmap or exit of one process leaves the group of the others alone. A fork whose child cannot take the lease is refused. A lease inherited this way stays in the child's table until its exit or a revoke; a file with no ancestor above its holder (opened by `NODE_OPENAT`) has no revoker but the holder's own. Groups are counted per Domain, not per process: a Domain owns at most a quarter of its table's slots in groups, and past a small share of its own it is served only while a reserve of the pool is untouched, so one Domain cannot leave the others without a group. A leased mapping with no lease hook installed reads nothing. Lock order: the group table is a leaf, taken under a space's lock by the fault's install check and under the group's `mm_lock`, never above either; the capability table is locked only after it is released.
+**What is made through a capability is its child.** A file opened with `NODE_OPENAT`
+hangs under the directory handle the open named, a socket under the network
+authority, and an accepted connection under its listener, one link deeper. The
+child keeps the deadline of its maker and every caveat but the four that speak
+of the call that made it (`caveat::inherited`). So a revoke of a directory takes
+back the files opened through it, in whatever table they are by then, and the
+mappings of those files (**Leases**, below). A close takes nothing back: what
+hangs under the closed handle hangs where that one did.
+`OpenFlags::DETACHED` opens a file beside the directory handle and not under
+it: it stays when that handle is revoked and falls with what the handle was made
+from. It asks `LEND` of every directory that judged the open, and is recorded
+(`Rule::CapDerive`: the file, what it hangs under and its deadline). The object
+gets no capability, and is closed again, when its maker went while it was being
+made (`CapStale`) or when the chain is at its depth limit (`TooDeep`).
+
+The end of a Domain is a close of all it held, so what it lent outlives it. A stop
+with `STOP_WITHDRAW` makes it a revoke (`cap_store::withdraw_at_end`): what the
+Domain derived, and what it opened and gave away, ends with it, and so for each
+Domain beneath it and each one they start after the order
+(`domain::order_withdrawal`). The order stays with them when their parent ends
+first: the stop answers 0 when none it reached is left, and a second stop with the
+same handle reaches those that are. A capability a Domain moved is not a loan and
+stays.
+
+Closing a handle first is no way out of the order. What hangs under a closed
+handle that hung under no other of the same table goes to an anchor of the table
+(`cap_anchor.rs`), which hangs where the closed one did and falls with the table.
+An anchor is no capability and takes no slot. A table has 8, one for each lender
+it had such a handle from; past them the loan goes back under its lender, and the
+stop answers `STOP_LOANS_LEFT` instead of 0.
+
+**What still acts.** Some calls ask a capability first and act later: a change of
+a file system by a name, an open that empties the file, a transfer, a truncate, a
+send. Each says which capabilities it uses before it asks them
+(`cap_store::Call`, `calls.rs`) and is over when it has its answer. A revoke that takes one
+of them, or what one closed or moved meanwhile hung under, answers 0 only when the
+call is over; so does a stop for the ring pass of a program that ended. A receive,
+an accept and the like end when their socket is closed and are not waited for.
+What a stream had already taken is still delivered, and so is a datagram the stack
+holds until it knows the peer's link address.
+
+The sweep only notes an open file or a socket it took, since a close can wait
+for a device; the kernel's sweeping task takes each from its holder first and then
+closes those with no step of a read or write under way (`cap_store::end_withdrawn`).
+One whose step does not end stays for later and keeps no other open.
+
+What acts yet is listed with the grants it was below (`below.rs`): the nearest link
+above it that is still there, and those that went. When the nearest goes too, it joins
+them and the next one up takes its place, so a revoke higher up waits for what one
+lower down left ending. What never ends holds up the revokes of the grants it was
+below, and no other. The list has a fixed number of places, of which a Domain takes an
+eighth at most. What it has past that is counted in a record of its own (`rest.rs`),
+with the links above any of it and the names of those that went: a revoke waits while a
+Domain that had something below that grant has any of it left, and never for what the
+others do. A lender waits for the loan and not for its other grants, and whoever had a
+write past the list itself hears 0 when that write is over. A record that is full goes on
+in another while half of them are free; past that it names a whole Domain in place of its
+links, and the revokes of that Domain wait together. A step moves 4 KiB at most
+and the authority is asked before each, so a transfer that is cut answers the
+bytes it moved. What was written stays.
+
+**Leases.** A shared file mapping holds a `ty::FILE_MAP` slot, a child of the `Cap<File>` it was made from, with no rights, caveats or deadline. `cap_store::derive_lease` mints it into the caller's own table; the sweep that frees it runs the lease hook, which unmaps the mapping. Closing the file capability re-parents its leases to its own parent first, so a mapping outlives `close(fd)` and a revoke of an ancestor still reaches it: the directory the file was opened through, and what that was made from. A `Cap<File>` bound by a deadline or a `QUOTA`, `EXPIRY` or `RECEIPT` caveat (its warrant keeps those of the directory it was opened through) is refused a lease, so `NODE_MMAP` through it answers `ECAPPERMS`, with a `cap-denial` record: the lease carries no such check, and the mapping would outlive the bound that was checked once at the map. A `Cap<File>` with a lease does not move. The lease is not a typed capability: revoke, derive, dup and send refuse it. `NODE_MMAP` mints the lease before it books or reserves any page: one lease per `Cap<File>` and Domain stands for every cache window mapped through it, shared or private, and a revoke that lands while the call runs fails the call with the capability error and leaves nothing mapped. The last `munmap` of those windows or the Domain's exit returns the slot. A private mapping copies a page from the cache at its first touch only while the lease lives: after the revoke an untouched page faults with a typed error, and the pages already copied stay, as the bytes of a `read()` do. A forked child's private mappings stay in the parent's group, one hold per mapping record, and the fork mints the child a lease of its own for each group they name (`cap_store::copy_lease`): a sibling of the file capability, hanging under that capability's parent, so it outlives the owner's table. One revoke of an ancestor ends the untouched pages of every process of the group, after the owner has exited as before it, and an unmap or exit of one process leaves the group of the others alone. A fork whose child cannot take the lease is refused. A lease inherited this way stays in the child's table until its exit or a revoke; a file with no ancestor above its holder has no revoker but the holder's own. Groups are counted per Domain, not per process: a Domain owns at most a quarter of its table's slots in groups, and past a small share of its own it is served only while a reserve of the pool is untouched, so one Domain cannot leave the others without a group. A leased mapping with no lease hook installed reads nothing. Lock order: the group table is a leaf, taken under a space's lock by the fault's install check and under the group's `mm_lock`, never above either; the capability table is locked only after it is released.
 
 **Revoking a subtree.** An explicit revoke (`SYS_CAP_REVOKE`) of a slot that has
 descendants revokes all of them, across Domains. `cap_store::sweep` finds them:
@@ -503,12 +577,13 @@ their new parent. Each table has a few rows of its own and the tables share
 Domain that takes every shared row therefore turns no other Domain's close into
 a revoke.
 
-A revoke that reaches shared memory (`ty::SHM`) or a file lease (`ty::FILE_MAP`)
-is not reported done until every unmap its sweep owes has run, on any hart:
+A revoke that reaches shared memory (`ty::SHM`), a file lease (`ty::FILE_MAP`),
+an open file, a socket or a call that uses one is not reported done until every
+unmap, close and call it took is over, on any hart:
 `cap_store::revoke_confirmed` runs and helps the sweep until a pass that frees
 nothing finds no hook in flight, and answers `Unconfirmed` (`CAP_REVOKE_PENDING`)
-when a hook outlives its wait. A second revoke asks again and waits for the
-same hooks. A map that races the revoke resolves under the holder's table lock
+when one outlives its wait. A second revoke asks again and waits for the
+same ones. A map that races the revoke resolves under the holder's table lock
 and so sees the revoked chain; a Domain that exits owes its own unmaps, since
 its table is gone before any sweep reaches it. A fork shares no `ty::SHM`
 mapping with its child; a private file mapping's child gets a lease of its own.
@@ -539,7 +614,8 @@ not wait for the sweep, and a move or a copy of such a descendant is refused.
 | anything else: a close, an exit, a table wiped | the kernel task `capsweep`, outside the real-time CPUs |
 
 The budget is for a revoke whose copies have nothing but their slots. When a copy
-may have a mapping, a file lease, open I/O ports or a port bound to its object,
+may have a mapping, a file lease, an open file or socket, open I/O ports or a port
+bound to its object,
 the caller finishes: `SYS_CAP_REVOKE` does not return while one of those is in
 force (or says so, `CAP_REVOKE_PENDING`). A Domain whose last revoke left a rest
 pays for it before it starts another, so revoking in a loop costs the one who
@@ -954,6 +1030,11 @@ edit it, because that would need a signature the token does not keep. Binding
 the session and issuer into `sig0` stops a token from one session, or reflected
 from the other end of the same session, from verifying elsewhere.
 
+A request and an answer carry the message's label, and the receiving node adds that it crossed: the service that serves an
+agent's call works under the agent's label there too. A message that says of its data what the frame has no mark for (a wide
+label, an origin, an outcome) is refused before it is sent, and a body with a mark the reader does not serve, or with bytes
+past its end, is refused on arrival.
+
 The caller's node starts a token and narrows it to the receiving node with a
 `NODE` caveat. The serving node verifies the chain and refuses what does not
 hold (`session::Refusal`): another issuer, an interface it does not serve to the
@@ -1015,9 +1096,11 @@ other subsystems' objects (`memobj_cap`, `launch_cap`, `irq_bind`, `mmio_cap`,
 `ioport_cap`, `dma_bind`), which stay in `crates/core/ipc/src`. `cap_seed`
 mints endpoints, lines, windows and port ranges, and asks the block driver
 whether a partition exists, so it sits above both crates.
-A `block` endpoint's badge names a partition (`n + 1` is partition `n`); the
-block host and `cap_seed` both decode it with
-`azos_drv_api::block::partition_of_badge`, which the block class owns.
+A `block` endpoint's badge names a partition: `n + 1` is partition `n` of the boot
+disk, and a badge with its top bit set is a digest of a partition's GPT GUID, on any
+disk. The block host resolves both with `azos_drv_block::registry`, and `cap_seed`
+mints one only while the partition is there. When its disk is taken out the device
+generation of the badge moves on and the capability is stale for good.
 
 The hooks the store calls out through are installed once at boot
 (`kernel/src/boot/caps/mod.rs`, `kernel/src/boot/ipc/mod.rs`): the kernel-memory charge, the move and sweep

@@ -27,6 +27,9 @@ use azos_percpu::{AtomicCpuMask, CpuMask};
 #[path = "hart_set.rs"]
 pub mod hart_set;
 
+#[path = "offline_steps.rs"]
+pub mod offline_steps;
+
 /// Number of CPUs currently considered online for task distribution.
 ///
 /// Published in two steps by the boot CPU:
@@ -243,6 +246,7 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
     // the shootdown's IPI scan (aarch64 needs nothing: TLBI ...IS).
     ARCH.tlb_join(boot);
 
+    azos_arch::Boot::prepare_starts(&ARCH, num_cpus);
     for hart_id in 0..num_cpus {
         if hart_id == boot {
             continue;
@@ -261,6 +265,7 @@ pub unsafe fn wake_harts(num_cpus: usize) -> usize {
 
     let alive = drop_refused_cpus(alive, boot, num_cpus);
     ALIVE.store(&alive);
+    register_offline_steps(num_cpus);
     let _ = azos_irq::managed::settle_online();
     let online = hart_set::online_prefix(alive, num_cpus);
 
@@ -327,9 +332,9 @@ pub fn current_cpu_id() -> usize {
 //      exclude `t` (nothing is placed on it from then on), then moves the
 //      ready tasks to other CPUs
 //      (`lifecycle::migrate_off_cpu`), the timer sleepers to the takeover CPU's
-//      heap (`timer_sleepers::migrate_off`), its interrupts
-//      (`azos_irq::hotplug::leave`) and its cached free frames
-//      (`pmm::cpu_cache_stop`), leaves the TLB shootdown's scan,
+//      heap (`timer_sleepers::migrate_off`), runs the areas' steps in their
+//      fixed order (`offline_steps`: interrupts, then cached free frames),
+//      any of which may refuse and keep the CPU, leaves the TLB shootdown's scan,
 //      marks `t` offline in the percpu mask and enters RCU's extended quiescent
 //      state (a grace period already waiting for it ends, a new one skips it),
 //      sets `STOPPED`, drains once more (`lifecycle::drain_stopped_cpu`) and
@@ -382,11 +387,45 @@ fn interrupts_leave(cpu: usize, to: usize) -> Result<(), Why> {
     Err(Why::InterruptStays)
 }
 
-/// `cpu` takes interrupts again: a queue's vector goes home, and with `lines`
-/// the lines bound to `cpu` do too.
-fn interrupts_return(cpu: usize, lines: bool) {
+/// `cpu` takes interrupts again: a queue's vector goes home, and the lines
+/// bound to `cpu` do too after an undo, or when the topology asks
+/// (`irq_return`) once the CPU is back.
+fn interrupts_return(cpu: usize, how: offline_steps::Back) {
+    let lines = match how {
+        offline_steps::Back::Resumed => return,
+        offline_steps::Back::Undone => true,
+        offline_steps::Back::Online => azos_topology::get().is_some_and(|t| t.sched_config().irq_return),
+    };
     let m = azos_irq::hotplug::come_back(&azos_irq::CHIP, cpu as u32, lines);
     record_interrupts(HotplugOp::IrqReturn, cpu, cpu, &m);
+}
+
+static INTERRUPTS_STEP: offline_steps::Step =
+    offline_steps::Step { name: "interrupts", leave: interrupts_leave, back: interrupts_return };
+
+/// A stopped CPU's cached frames would count as free memory nobody can take,
+/// and a bad frame among them could not be retired.
+static FRAME_CACHE_STEP: offline_steps::Step =
+    offline_steps::Step { name: "frame cache", leave: frame_cache_leave, back: frame_cache_return };
+
+fn frame_cache_leave(_cpu: usize, _to: usize) -> Result<(), Why> {
+    azos_mm::pmm::cpu_cache_stop();
+    Ok(())
+}
+
+/// Local to the CPU: before its first allocation once it runs again.
+fn frame_cache_return(_cpu: usize, how: offline_steps::Back) {
+    if how != offline_steps::Back::Online {
+        azos_mm::pmm::cpu_cache_start();
+    }
+}
+
+/// The steps of the areas below this crate. One CPU has none to run.
+fn register_offline_steps(num_cpus: usize) {
+    if num_cpus > 1 {
+        offline_steps::register(offline_steps::Rank::Interrupts, &INTERRUPTS_STEP);
+        offline_steps::register(offline_steps::Rank::FrameCache, &FRAME_CACHE_STEP);
+    }
 }
 
 fn record_interrupts(op: HotplugOp, cpu: usize, to: usize, m: &azos_irq::lines::Moved) {
@@ -720,27 +759,23 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
         }
     }
 
-    // The timer sleepers, to the takeover CPU, which is rung: an idle CPU's
-    // comparator may be far past the earliest of them.
-    if let Some(to) = hart_set::takeover_cpu(after, crate::scheduler::ncpu(), cpu) {
-        if crate::scheduler::migrate_timers_off_cpu(cpu, to) != 0 {
-            use azos_arch::Interrupts;
-            azos_arch::ARCH.send_ipi(to);
-        }
+    let to = hart_set::takeover_cpu(after, crate::scheduler::ncpu(), cpu).ok_or(Why::LastCpu)?;
+    // An idle takeover CPU's comparator may be far past the earliest sleeper.
+    if crate::scheduler::migrate_timers_off_cpu(cpu, to) != 0 {
+        use azos_arch::Interrupts;
+        azos_arch::ARCH.send_ipi(to);
     }
 
-    // The interrupts that land here: a delivery after the stop would go to a
-    // CPU that runs nothing, so one that will not move ends the change.
-    if let Some(to) = hart_set::takeover_cpu(after, crate::scheduler::ncpu(), cpu) {
-        interrupts_leave(cpu, to)?;
-    }
+    let steps = offline_steps::table();
+    offline_steps::leave_all(&steps, cpu, to).map_err(|(step, why)| {
+        azos_records::kwarn!("[HOTPLUG] cpu {} stays online: the {} step refused ({})", cpu, step, why.name());
+        why
+    })?;
 
     // Leave the shootdown's scan and RCU's wait, then stop. Undone if the
     // firmware refuses.
     #[cfg(feature = "ktest")]
     ktest_hook::run(ktest_hook::Stage::Stopping, cpu);
-    // Its free frames go where a CPU that runs can take them.
-    azos_mm::pmm::cpu_cache_stop();
     let old_root = tlb_leave(cpu);
     set_online(cpu, false);
     azos_sync::qsbr::cpu_stop_begin();
@@ -757,9 +792,8 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
         set_online(cpu, true);
     }
     azos_sync::qsbr::cpu_stop_end();
-    // Back, or never gone: before the first allocation here either way.
-    azos_mm::pmm::cpu_cache_start();
     if is_resumed(r) {
+        offline_steps::back_all(&steps, cpu, offline_steps::Back::Resumed);
         // Back: a `cpu_online` started this CPU at the secondary entry, which
         // restored this context. The requester finishes the accounting.
         #[cfg(feature = "ktest")]
@@ -770,7 +804,7 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
     // Refused: nothing happened to the CPU. Undo.
     STOPPED.clear(cpu);
     ALIVE.store(&alive);
-    interrupts_return(cpu, true);
+    offline_steps::back_all(&steps, cpu, offline_steps::Back::Undone);
     tlb_return(cpu, old_root);
     azos_records::kwarn!("[HOTPLUG] cpu {}: the firmware refused the stop (code {})", cpu, r);
     Err(Why::FirmwareRefused)
@@ -828,7 +862,7 @@ fn finish_online(cpu: usize) -> usize {
     ALIVE.store(&now);
     set_online(cpu, true);
     publish_prefix(now);
-    interrupts_return(cpu, azos_topology::get().is_some_and(|t| t.sched_config().irq_return));
+    offline_steps::back_all(&offline_steps::table(), cpu, offline_steps::Back::Online);
     // The thread reports BACK and then ends: until it has, it is the real-time
     // task the next request for this CPU would be refused for.
     let tid = THREAD_TID.get(cpu).map_or(0, |t| t.load(Ordering::Acquire));

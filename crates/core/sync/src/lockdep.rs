@@ -345,6 +345,9 @@ pub enum What {
     Cycle = 21,
     /// The search for a cycle reached more than LOCKDEP_CLASSES classes: an order was recorded unchecked.
     SearchCut = 22,
+    /// A sleep, or a context switch, inside a user-access window: the next
+    /// task on this CPU would reach user memory with no window of its own.
+    UserWindow = 23,
 }
 
 impl What {
@@ -383,6 +386,7 @@ impl What {
             What::RtCrossCpu => "sleeping lock contended by RT tasks on two CPUs (note, rule F7)",
             What::LevelOrder => "Object lock taken out of level order",
             What::ScopePerCpuRemote => "another CPU's PerCpu instance used as this CPU's",
+            What::UserWindow => "sleep or context switch inside a user-access window",
             What::IrqSaveOutOfOrder => "IrqSave guard released with interrupts on (guards released out of order)",
             What::Cycle => "lock order cycle",
             What::SearchCut => "cycle search out of room (LOCKDEP_CLASSES)",
@@ -426,7 +430,7 @@ impl Report {
         if self.what == What::SearchCut {
             return mix64((self.what as u64) << 56) | (1 << 63);
         }
-        let site = if matches!(self.what, What::SleepUnderSpin | What::SleepIrqsOff | What::SleepInIrq | What::MutexAcrossDeviceWait
+        let site = if matches!(self.what, What::SleepUnderSpin | What::SleepIrqsOff | What::SleepInIrq | What::MutexAcrossDeviceWait | What::UserWindow
             | What::ScopeRemoteFromIrq | What::ScopeNoPreemptOff | What::ScopePerCpuRemote) {
             site_word(self.taken.site) as u64
         } else {
@@ -1360,34 +1364,48 @@ pub fn might_wait_device(what: &'static str) {
 
 #[inline(never)]
 fn might_sleep_at(what: &'static str, site: &'static Location<'static>, device: bool) {
-    use azos_arch::Interrupts as _;
+    use azos_arch::{ArchPlatform as _, Interrupts as _};
     let irqs_on = ARCH.interrupts_enabled();
+    let window = ARCH.user_access_open();
     with_cpu(|cpu, n| {
         if !cpu.live || cpu.busy {
             return;
         }
         SLEEP_CHECKS.fetch_add(1, Ordering::Relaxed);
         let here = Held { site: Some(site), ..Held::EMPTY };
-        let r = if crate::isr_depth::in_isr(n) {
-            Some(Report::new(What::SleepInIrq, Held::EMPTY, here))
-        } else if let Some(h) = cpu.held.held().iter().rev()
-            .find(|h| matches!(h.kind, Kind::Spin | Kind::Rcu | Kind::Raw) && !h.irq_ctx)
-        {
-            Some(Report::new(What::SleepUnderSpin, *h, here))
-        } else if !irqs_on {
-            Some(Report::new(What::SleepIrqsOff, Held::EMPTY, here))
-        } else if let Some(h) = cpu.held.held().iter().rev()
-            .find(|h| device && h.kind == Kind::Mutex)
-        {
-            Some(Report::new(What::MutexAcrossDeviceWait, *h, here))
-        } else {
-            None
-        };
-        if let Some(mut r) = r {
+        let ctx = SleepCtx { in_isr: crate::isr_depth::in_isr(n), window, irqs_on, device };
+        if let Some(mut r) = sleep_check(ctx, cpu.held.held(), here) {
             r.note = what;
             record(r);
         }
     });
+}
+
+/// What a sleep is asked about besides the locks held.
+#[derive(Clone, Copy, Debug)]
+pub struct SleepCtx {
+    pub in_isr: bool,
+    /// Inside a user-access window.
+    pub window: bool,
+    pub irqs_on: bool,
+    pub device: bool,
+}
+
+pub fn sleep_check(c: SleepCtx, held: &[Held], here: Held) -> Option<Report> {
+    let last = |f: &dyn Fn(&Held) -> bool| held.iter().rev().find(|h| f(h)).copied();
+    if c.in_isr {
+        Some(Report::new(What::SleepInIrq, Held::EMPTY, here))
+    } else if c.window {
+        Some(Report::new(What::UserWindow, Held::EMPTY, here))
+    } else if let Some(h) = last(&|h| matches!(h.kind, Kind::Spin | Kind::Rcu | Kind::Raw) && !h.irq_ctx) {
+        Some(Report::new(What::SleepUnderSpin, h, here))
+    } else if !c.irqs_on {
+        Some(Report::new(What::SleepIrqsOff, Held::EMPTY, here))
+    } else if let Some(h) = last(&|h| c.device && h.kind == Kind::Mutex) {
+        Some(Report::new(What::MutexAcrossDeviceWait, h, here))
+    } else {
+        None
+    }
 }
 
 /// A trap is about to return to user mode: no lock may be held.
@@ -1453,9 +1471,26 @@ pub fn switch(save: Option<usize>, next: usize) {
     }
 }
 
+static WINDOW_PLANTED: AtomicBool = AtomicBool::new(false);
+
+/// While `on`, a switch inside a user-access window is not reported: a test makes one to read what the next task gets.
+pub fn plant_user_window(on: bool) {
+    WINDOW_PLANTED.store(on, Ordering::Relaxed);
+}
+
+/// A context switch with user memory open (`window`).
+pub fn switch_check(window: bool, planted: bool) -> Option<Report> {
+    (window && !planted)
+        .then(|| Report { note: "context switch", ..Report::new(What::UserWindow, Held::EMPTY, Held::EMPTY) })
+}
+
 #[inline(never)]
 fn switch_slow(save: Option<usize>, next: usize) {
+    use azos_arch::ArchPlatform as _;
     SWITCHES.fetch_add(1, Ordering::Relaxed);
+    if let Some(r) = switch_check(ARCH.user_access_open(), WINDOW_PLANTED.load(Ordering::Relaxed)) {
+        record(r);
+    }
     with_cpu(|cpu, _| {
         cpu.live = true;
         match save.and_then(|i| TASKS.get(i)) {
@@ -1665,7 +1700,8 @@ impl core::fmt::Display for Report {
                    if h.irqsave { " (irqsave)" } else { "" }, Site(h.site))
         };
         lock(f, "holding", &self.held)?;
-        let sleep = matches!(self.what, What::SleepUnderSpin | What::SleepIrqsOff | What::SleepInIrq | What::MutexAcrossDeviceWait);
+        let sleep = matches!(self.what, What::SleepUnderSpin | What::SleepIrqsOff | What::SleepInIrq | What::MutexAcrossDeviceWait
+            | What::UserWindow);
         lock(f, if sleep { "waiting" } else { "taking" }, &self.taken)?;
         if self.what == What::Inversion {
             write!(f, "; reverse order seen: {} taken at {} under the other, taken at {}",

@@ -2,41 +2,33 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Sourced by ci_check.sh: function definitions only.
 
-# disk_locked <lockfile> <command...>: runs the command holding an exclusive
-# flock(2) on <lockfile>, so two gates on one AZOS_OUT never run the make of the
-# images (and of the userspace ELFs they share) at once. The kernel drops the
-# lock when its holder dies: a lock left by a killed gate is no lock. Waits up
-# to CI_DISK_LOCK_WAIT seconds (default 3600), then fails with status 124.
-# CI_DISK_LOCK_CANARY=1 runs the command unlocked (tools/gate/disk_lock_selftest.sh).
-disk_locked() {
-    if [ "${CI_DISK_LOCK_CANARY:-}" = 1 ]; then "${@:2}"; return; fi
-    python3 -c '
-import fcntl, os, subprocess, sys, time
-f = open(sys.argv[1], "a+")
-end = time.monotonic() + float(sys.argv[2])
-said = False
-while True:
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except BlockingIOError:
-        if not said:
-            f.seek(0)
-            print("disk_locked: waiting for %s (held by pid %s)" % (sys.argv[1], f.read().strip() or "?"), flush=True)
-            said = True
-        if time.monotonic() > end:
-            print("disk_locked: gave up after %s s" % sys.argv[2], flush=True)
-            sys.exit(124)
-        time.sleep(0.2)
-f.seek(0); f.truncate(); f.write("%d\n" % os.getpid()); f.flush()
-sys.exit(subprocess.call(sys.argv[3:]))
-' "$1" "${CI_DISK_LOCK_WAIT:-3600}" "${@:2}"
+# The volumes rows share live in $AZOS_OUT/build; tools/gate/gate_out.py makes, restores and copies them under one
+# lock. A row boots its own copy: `row_disk`, `job_disk`, or a `file=` argument of qemu_run (tools/lint/gate_shared_lint.py).
+# An x86_64 volume of a call that names no configuration is made from the generic x86_64 cell, whose programs every
+# x86_64 kernel of the gate binds: make's own default is a cell none of them builds from.
+gate_out() {
+    local cell=""
+    case " $* " in *X86_64_DEFCONFIG=*) ;; */disk-x86_64*) cell="$(x86_cell "")" ;; esac
+    # shellcheck disable=SC2086
+    python3 "${CI_CHECK_DIR:?}/gate/gate_out.py" "$@" $cell
 }
 
-# volume_cell <make's words>...: what to add to a make of an x86_64 volume that names no configuration. It is made from the
-# generic x86_64 cell, whose programs every x86_64 kernel of the gate binds: make's own default is a cell none of them builds from.
-volume_cell() {
-    case " $* " in *X86_64_DEFCONFIG=*) ;; */disk-x86_64*) x86_cell "" ;; esac
+# ci_disks_unread <image>...: 0 when this rows run keeps no row that could boot any of them, and then
+# they are not made. Only for the gate's top level, which makes the volumes a group of rows shares: a
+# row's own call (a job, a serial row, a `ci_row`) always makes its volume. The images are removed, so
+# a reader this misses finds no volume, never an old one.
+ci_disks_unread() {
+    [ "${CI_TIER:-full}" = rows ] && [ -z "${PAR_JOB:-}${PAR_KEY:-}${CI_IN_ROW:-}" ] || return 1
+    local d
+    for d; do
+        case "${d##*/}" in
+            disk-aarch64*.img) ci_table_wanted arm && return 1 ;;
+            disk-x86_64*.img) ci_table_wanted x86 && return 1 ;;
+            *) ci_table_wanted rv && return 1 ;;
+        esac
+    done
+    ci_fast || for d; do rm -f "${d:?}" "${d:?}.pristine"; done
+    return 0
 }
 
 # Disk images are PREREQUISITES, not part of the scenario under test: a
@@ -46,27 +38,39 @@ volume_cell() {
 # its end is printed with the FATAL line.
 make_disk() {
     par_shared "make_disk $*" || return 1
+    if ci_disks_unread "$@"; then return 0; fi
     local a log
     log="${CI_LOG_DIR:?}/make-disk-$(basename "$1").log"
     mkdir -p "$CI_LOG_DIR" "${AZOS_OUT:?}/build"
-    # shellcheck disable=SC2046
-    if ! disk_locked "$AZOS_OUT/build/.make_disk.lock" make "$@" $(volume_cell "$@") >"$log" 2>&1; then
+    if ! gate_out make "$@" >"$log" 2>&1; then
         echo ""
         echo "  FATAL: disk image build failed: make $*"
         echo "         log: $log (its last lines follow); aborting the gate"
         awk '{l[NR % 15] = $0} END {for (i = NR - 14; i <= NR; i++) if (i > 0) print "         | " l[i % 15]}' "$log"
         exit 1
     fi
-    # Keep the image as built: `fresh_disk` restores it (see there).
-    for a in "$@"; do
-        case "$a" in *.img)
-            cp -p "$a" "$a.pristine"; MADE_DISKS="$MADE_DISKS $a "
-            if [ -n "$PAR_JOB" ]; then rm -f "$(job_disk_path "$a")"; fi ;;
-        esac
+    drop_job_disks "$@"
+}
+
+drop_job_disks() { # drop_job_disks <image>...: this job's next boot takes them again
+    local a copy
+    [ -n "$PAR_JOB" ] || return 0
+    for a; do
+        case "$a" in *.img) copy="$(job_disk_path "$a")"; rm -f "${copy:?}" ;; esac
     done
-    # Not the status of the loop's last test: outside a job `[ -n "$PAR_JOB" ]`
-    # is false, and a caller that tests this would read a failed build.
-    return 0
+}
+
+# try_disk <target or VAR=value>...: make_disk for a row that reports the failure itself.
+try_disk() {
+    par_shared "try_disk $*" || return 1
+    logged gate_out make "$@" && drop_job_disks "$@"
+}
+
+# row_disk <image> <copy> [VAR=value]...: the row's own copy of <image> as built, made first when this run has not
+# made it. Nothing is left at <copy> when that fails.
+row_disk() {
+    par_shared "row_disk $1" || return 1
+    logged gate_out take "$@"
 }
 
 # job_disk <image>: sets JDISK to the path a row boots for <image>. Serially
@@ -79,12 +83,15 @@ make_disk() {
 job_disk_path() { echo "$PAR_DIR/$PAR_JOB.disk.$(printf '%s' "$1" | tr '/' '_')"; }
 
 job_disk() {
+    local own=()
     JDISK="$1"
-    [ -n "$PAR_JOB" ] && [ "$PAR_HOLD" != 1 ] || return 0
-    JDISK="$(job_disk_path "$1")"
-    [ -f "$JDISK" ] && return 0
-    par_shared "job_disk $1" || return 1
-    cp -p "$1" "$JDISK"
+    if [ -n "$PAR_JOB" ] && [ "$PAR_HOLD" != 1 ]; then
+        JDISK="$(job_disk_path "$1")"
+        [ -f "$JDISK" ] && return 0
+        par_shared "job_disk $1" || return 1
+        own=("$JDISK")
+    fi
+    logged gate_out ours "$1" ${own[@]+"${own[@]}"}
 }
 
 # Put a disk image back to how `make_disk` built it.
@@ -98,29 +105,16 @@ job_disk() {
 # safe mode`). Rows that are not about what persists across boots start from
 # the built volume; rows that ARE (boot count, latch, OTA, safe mode) do not
 # call this.
-# The snapshot of $1 must be this run's, never one an earlier gate run left on
-# disk: its userspace may be another build's. Serially the row that made it
-# always ran first; under CI_TIER=fast it may have been skipped, and a parallel
-# job may have made it in another shell. Then it is made here, from scratch
-# (together with the extra files named, the stale inputs): `make` alone would
-# call an image a boot has written to up to date and snapshot that.
-pristine_disk() {
-    local d="$1"; shift
-    case "$MADE_DISKS" in *" $d "*) ;; *) rm -f "$d" "$d.pristine" "$@"; make_disk "$d" ;; esac
-}
-
 fresh_disk() {
     par_shared "fresh_disk $1" || return 1
-    pristine_disk "$1" || return 1
-    # A missing snapshot must stop the gate: booting on whatever the last boot
-    # left is exactly what this helper exists to prevent.
-    if ! cp -p "$1.pristine" "$1"; then
+    if ci_disks_unread "$1"; then return 0; fi
+    if ! logged gate_out fresh "$1"; then
         echo ""
-        echo "  FATAL: fresh_disk $1: no $1.pristine (was make_disk run for it?)"
+        echo "  FATAL: fresh_disk $1: the volume could not be put back as it was built"
+        ci_fail_note
         exit 1
     fi
-    [ -n "$PAR_JOB" ] && rm -f "$(job_disk_path "$1")"
-    return 0
+    drop_job_disks "$1"
 }
 
 # ── A host port of the row's own, for a row with a host-side peer ───────────

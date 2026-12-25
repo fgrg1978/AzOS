@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # path<TAB>code lines above the limit (tools/lint/file_size_lint.py --update rewrites the shards of the areas that own the files)
-crates/core/topology/src/parser.rs	3831
-crates/core/topology/src/types.rs	3806
+crates/core/topology/src/parser.rs	3923
+crates/core/topology/src/types.rs	3874

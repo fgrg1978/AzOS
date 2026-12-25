@@ -16,6 +16,8 @@ static FS_SHARE: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_ACK: AtomicU32 = AtomicU32::new(NONE);
 static KLOG_SEC: AtomicU32 = AtomicU32::new(NONE);
 static USB_HID: AtomicU32 = AtomicU32::new(NONE);
+static ACPI_TABLES: AtomicU32 = AtomicU32::new(NONE);
+static ACPI_ANSWERS: AtomicU32 = AtomicU32::new(NONE);
 
 pub const RW: CapPerms = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP);
 
@@ -31,6 +33,8 @@ pub const TARGET_KLOG_SEC: &str = "klog.sec";
 /// No producer and no [`Region`], so a row asking for it is refused until one exists.
 pub const TARGET_KLOG_TEL: &str = "klog.tel";
 pub const TARGET_USB_HID: &str = "usb.hid";
+pub const TARGET_ACPI_TABLES: &str = "acpi.tables";
+pub const TARGET_ACPI_ANSWERS: &str = "acpi.answers";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Region {
@@ -42,6 +46,8 @@ pub enum Region {
     KlogAck,
     KlogSec,
     UsbHid,
+    AcpiTables,
+    AcpiAnswers,
 }
 
 impl Region {
@@ -55,13 +61,15 @@ impl Region {
             Region::KlogAck => &KLOG_ACK,
             Region::KlogSec => &KLOG_SEC,
             Region::UsbHid => &USB_HID,
+            Region::AcpiTables => &ACPI_TABLES,
+            Region::AcpiAnswers => &ACPI_ANSWERS,
         }
     }
 
     pub const fn perms(self) -> CapPerms {
         match self {
-            Region::InputEvents | Region::InputFocus | Region::ConsoleScreen | Region::FsShare | Region::KlogAck | Region::UsbHid => RW,
-            Region::KlogRing | Region::KlogSec => VIEW,
+            Region::InputEvents | Region::InputFocus | Region::ConsoleScreen | Region::FsShare | Region::KlogAck | Region::UsbHid | Region::AcpiAnswers => RW,
+            Region::KlogRing | Region::KlogSec | Region::AcpiTables => VIEW,
         }
     }
 
@@ -75,6 +83,8 @@ impl Region {
             TARGET_KLOG_ACK => Some(Region::KlogAck),
             TARGET_KLOG_SEC => Some(Region::KlogSec),
             TARGET_USB_HID => Some(Region::UsbHid),
+            TARGET_ACPI_TABLES => Some(Region::AcpiTables),
+            TARGET_ACPI_ANSWERS => Some(Region::AcpiAnswers),
             _ => None,
         }
     }
@@ -115,7 +125,7 @@ pub fn seed_mint_any(tid: u32, target: &str, perms: CapPerms) -> Option<CapHandl
 
 /// An `SHM_*` key becomes the published region's index. Anything else, including an unpublished key, is returned unchanged.
 pub fn lookup_resource(resource: u32) -> u32 {
-    use azos_abi::cap::{SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING, SHM_KLOG_SEC, SHM_USB_CLASS};
+    use azos_abi::cap::{SHM_ACPI_ANSWERS, SHM_ACPI_TABLES, SHM_CONSOLE_SCREEN, SHM_FS_SHARE, SHM_INPUT_EVENTS, SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_RING, SHM_KLOG_SEC, SHM_USB_CLASS};
     let region = match resource {
         SHM_INPUT_EVENTS => Region::InputEvents,
         SHM_INPUT_FOCUS => Region::InputFocus,
@@ -125,6 +135,8 @@ pub fn lookup_resource(resource: u32) -> u32 {
         SHM_KLOG_ACK => Region::KlogAck,
         SHM_KLOG_SEC => Region::KlogSec,
         SHM_USB_CLASS => Region::UsbHid,
+        SHM_ACPI_TABLES => Region::AcpiTables,
+        SHM_ACPI_ANSWERS => Region::AcpiAnswers,
         _ => return resource,
     };
     match published(region) {
@@ -160,6 +172,8 @@ mod tests {
         publish(Region::KlogAck, NONE);
         publish(Region::KlogSec, NONE);
         publish(Region::UsbHid, NONE);
+        publish(Region::AcpiTables, NONE);
+        publish(Region::AcpiAnswers, NONE);
     }
 
     #[test]
@@ -211,6 +225,35 @@ mod tests {
         assert!(seed_mint(tid, TARGET_INPUT_EVENTS, VIEW).is_none(), "the input ring is not a view");
         assert!(seed_mint(tid, TARGET_KLOG_RING, VIEW).is_some());
         assert_eq!(lookup_resource(SHM_KLOG_RING), crate::cap::objref::resource_index(ty::SHM, 2));
+        clear();
+    }
+
+    #[test]
+    fn acpi_tables_are_read_only() {
+        let _g = serial();
+        clear();
+        let tid = bound(45);
+        assert!(seed_mint(tid, TARGET_ACPI_TABLES, VIEW).is_none(), "not published");
+        publish(Region::AcpiTables, 5);
+        for perms in [RW, CapPerms::RW, VIEW.union(CapPerms::DUP), VIEW.union(CapPerms::TRANSFER)] {
+            assert!(seed_mint(tid, TARGET_ACPI_TABLES, perms).is_none(), "{perms:?}");
+        }
+        assert!(seed_mint(tid, TARGET_ACPI_TABLES, VIEW).is_some());
+        assert_eq!(lookup_resource(azos_abi::cap::SHM_ACPI_TABLES), crate::cap::objref::resource_index(ty::SHM, 5));
+        clear();
+    }
+
+    #[test]
+    fn acpi_answers_are_shared_whole() {
+        let _g = serial();
+        clear();
+        publish(Region::AcpiAnswers, 6);
+        let tid = bound(46);
+        for perms in [VIEW, RW.union(CapPerms::DUP), RW.union(CapPerms::TRANSFER)] {
+            assert!(seed_mint(tid, TARGET_ACPI_ANSWERS, perms).is_none(), "{perms:?}");
+        }
+        assert!(seed_mint(tid, TARGET_ACPI_ANSWERS, RW).is_some());
+        assert_eq!(lookup_resource(azos_abi::cap::SHM_ACPI_ANSWERS), crate::cap::objref::resource_index(ty::SHM, 6));
         clear();
     }
 

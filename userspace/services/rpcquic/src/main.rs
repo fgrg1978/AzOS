@@ -5,7 +5,7 @@
 //! The node with the lower id (`RPC_NODE_ID` against `RPC_PEER_NODE`) dials `RPC_PEER_ADDR:RPC_QUIC_PORT`, as it does for the Noise session; the other listens on `RPC_QUIC_PORT` for `RPC_PEER_ADDR`.
 //! The relay binds `RPC_QUIC_RELAY_PORT` and answers `rpcsrv` (`RPC_UDP_PORT`) on this host's own address only. Entropy is the kernel pool, so the row needs `entropy` and the network.
 
-#![cfg_attr(target_os = "azos", feature(random))]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -19,26 +19,7 @@ use azos_quic::relay::{self, Relay};
 use azos_quic::{Identity, Role, Settings};
 
 #[cfg(target_os = "azos")]
-mod azos_random {
-    use std::random::{DefaultRandomSource, RandomSource};
-
-    /// getrandom 0.2's custom backend (rand_core 0.6, the provider's keys): the std port's random source, the kernel pool.
-    fn kernel_pool(buf: &mut [u8]) -> Result<(), getrandom02::Error> {
-        DefaultRandomSource.fill_bytes(buf);
-        Ok(())
-    }
-    getrandom02::register_custom_getrandom!(kernel_pool);
-
-    /// getrandom 0.4's `custom` backend (`--cfg getrandom_backend="custom"`, rand 0.10, quinn-proto) calls this symbol.
-    ///
-    /// # Safety
-    /// `dest` points to `len` writable bytes, which getrandom guarantees.
-    #[no_mangle]
-    pub unsafe extern "Rust" fn __getrandom_v03_custom(dest: *mut u8, len: usize) -> Result<(), getrandom04::Error> {
-        DefaultRandomSource.fill_bytes(std::slice::from_raw_parts_mut(dest, len));
-        Ok(())
-    }
-}
+extern crate azos_random_hook as _;
 
 fn run() -> Result<(), String> {
     use azos_limits as cfg;

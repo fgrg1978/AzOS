@@ -506,6 +506,45 @@ fn a_failed_block_request_completes_eio_without_the_refused_flag() {
     assert!(io_ring_destroy(id));
 }
 
+/// A block entry is held to the pass's deadline: one already behind is refused
+/// at the submit and queues nothing, one ahead goes with the request, and a
+/// request that never started for it completes refused.
+///
+/// **Canary** `ring-deadline-canary`: the pass reads no deadline, and the late
+/// entry is queued.
+#[test]
+fn a_block_entry_past_the_pass_deadline_never_starts() {
+    if !azos_limits::IPC_DEADLINE_CHAIN { return; }
+    let (_g, id, phys) = block_ring();
+    let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+    let late = (1, IO_ERR_DEADLINE, CQE_F_REFUSED);
+    NOW_NS.store(50, AOrd::SeqCst);
+    // SAFETY: `ring` is this test's live ring page, no other user.
+    unsafe { (*ring).deadline.store(50, Ordering::Release) };
+    for op in [OP_BLOCK_READ, OP_BLOCK_WRITE] {
+        // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`, `drain`).
+        assert_eq!(unsafe { push_all_unsettled(id, phys, &[blk(op, 0, 512, 0, 0, 1)]) }, 1);
+        // SAFETY: as above.
+        assert_eq!(unsafe { drain(phys) }, vec![late]);
+    }
+    assert!(block_seen().is_empty(), "a late entry reached the block layer");
+    if azos_limits::IORING_ASYNC {
+        for (word, fails, want) in [(51, false, (1, 512, 0)), (0, false, (1, 512, 0)), (60, true, late)] {
+            BLOCK_FAILS.store(fails, AOrd::SeqCst);
+            BLOCK_LATE.store(fails, AOrd::SeqCst);
+            // SAFETY: as above.
+            unsafe { (*ring).deadline.store(word, Ordering::Release) };
+            // SAFETY: as above.
+            assert_eq!(unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_READ, 0, 512, 0, 0, 1)]) }, 0);
+            io_ring_worker_pass();
+            // SAFETY: as above.
+            assert_eq!(unsafe { drain(phys) }, vec![want], "deadline {word}");
+        }
+        assert_eq!(*BLOCK_DUE.lock().unwrap(), [51, 0, 60]);
+    }
+    assert!(io_ring_destroy(id));
+}
+
 /// A run the layer refuses completes at the submit, refused, parking nothing.
 #[test]
 fn a_refused_block_run_completes_refused_and_parks_nothing() {

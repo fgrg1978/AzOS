@@ -90,8 +90,8 @@ fn teardown() {
     }
 }
 
-/// **A badged call right moves with the call right alone and its badge.**
-/// The shell's handle goes stale; the child's copy is the same endpoint, the
+/// **A badged call right is lent with the call right alone and its badge.**
+/// The shell keeps its own, whose child the child's is: the same endpoint, the
 /// same badge, and nothing to pass on.
 ///
 /// **Canaries.** Give `hand` no rights (`x.rights = None`): the child keeps
@@ -105,7 +105,7 @@ fn a_badged_call_right_moves_with_the_call_right_alone_and_its_badge() {
     let (kind, perms, _, badge) = held(SHELL, s.lent).unwrap();
     assert_eq!(check_held(kind, perms, badge, false), Ok(()));
     let c = hand(SHELL, CHILD, s.lent).expect("the hand-off");
-    assert_eq!(held(SHELL, s.lent), None, "the shell kept a copy");
+    assert!(held(SHELL, s.lent).is_some(), "the shell gave its own away");
     let (kind, perms, resource, badge) = held(CHILD, c).expect("the child's copy");
     assert_eq!(kind, ty::ENDPOINT);
     assert_eq!(perms, HANDED_RIGHTS, "the child can pass it on");
@@ -115,10 +115,10 @@ fn a_badged_call_right_moves_with_the_call_right_alone_and_its_badge() {
     teardown();
 }
 
-/// **Revoking the badge at its server reaches the child**: the moved copy
-/// kept its place in the warrant tree, under the server's badged copy.
+/// **Revoking the badge at its server reaches the child**: the loan hangs
+/// under the shell's right, and that one under the server's badged copy.
 ///
-/// **Canary.** Make `hand` grant a fresh copy instead of moving it
+/// **Canary.** Make `hand` grant a fresh copy instead of lending it
 /// (`grant_badged::<Endpoint>(child, WRITE, resource, badge)`): the revoke
 /// leaves the child's copy live and this goes red.
 #[test]
@@ -200,20 +200,19 @@ fn a_row_that_does_not_receive_the_endpoint_refuses_it() {
 }
 
 /// **A spawn that does not go ahead destroys the right it handed**: the
-/// child's copy is gone and nothing comes back to the shell under a handle it
-/// was never told (it asks the server to lend another).
+/// child's copy is gone and the shell has the one it had, under its handle.
 ///
 /// **Canary.** Make `drop_handed` do nothing: the child's copy stays and the
 /// first assertion goes red.
 #[test]
-fn a_hand_off_undone_leaves_the_child_and_the_shell_nothing() {
+fn undone_loan_leaves_nothing() {
     let _g = serial();
     let s = scene(CapPerms::WRITE.union(CapPerms::TRANSFER));
     let c = hand(SHELL, CHILD, s.lent).unwrap();
     drop_handed(CHILD, c);
     assert_eq!(held(CHILD, c), None, "the child kept the right of a spawn that failed");
     assert_eq!(cap_store::occupied(CHILD), 0);
-    assert_eq!(cap_store::occupied(SHELL), 0, "an unnamed copy came back to the shell");
+    assert!(held(SHELL, s.lent).is_some() && cap_store::occupied(SHELL) == 1, "the shell has its own and no other");
     teardown();
 }
 
@@ -335,7 +334,7 @@ fn the_spawn_plan_checks_entries_asks_the_row_and_leaves_a_skipped_role_empty() 
 fn the_endpoints_move_after_every_other_entry() {
     let _g = serial();
     let mut p = plan(SHELL, &[]).unwrap();
-    let one = |kind: CapType| Moving { handle: CapHandle::from_wire(1).unwrap(), kind, rights: CapPerms::WRITE, resource: 0, expiry_ns: 0, at: 0, moved: azos_abi::cap::CAP_NULL, back: azos_abi::cap::CAP_NULL, ends: 0, offered: false, skipped: false, tree: false };
+    let one = |kind: CapType| Moving { handle: CapHandle::from_wire(1).unwrap(), kind, rights: CapPerms::WRITE, dir: azos_abi::cap::DirRights::NONE, resource: 0, expiry_ns: 0, at: 0, moved: azos_abi::cap::CAP_NULL, back: azos_abi::cap::CAP_NULL, ends: 0, offered: false, skipped: false, tree: false };
     p.moving[0] = one(ty::ENDPOINT);
     p.moving[1] = one(ty::FILE);
     p.moving[2] = one(ty::SHM);
@@ -413,9 +412,8 @@ static OWNERS_OPS: Owners = Owners;
 const FD: u32 = 33;
 
 /// **`sys_spawn_ex`'s undo at each point a spawn can fail after moving**: a
-/// file goes back with its owner (the hook moves both), a pipe's shared copy is
-/// dropped in the child (the shell kept its own), a handed endpoint is
-/// destroyed, an entry that did not move is left, and a second undo does nothing.
+/// file goes back with its owner (the hook moves both), a pipe's shared copy and
+/// a lent endpoint are dropped in the child (the shell kept its own), an entry that did not move is left, and a second undo does nothing.
 ///
 /// **Canaries.** `file-move-claim-no-undo-canary` or `file-move-no-restamp-canary`:
 /// the owner assertions go red. Keep `moved` after the undo: the second undo
@@ -458,7 +456,7 @@ fn the_undo_puts_back_what_moved_at_each_failure_point() {
     assert!(p.tell_back(SHELL, &moves, |i, word| { written.push((i, word)); true }));
     assert_eq!(written, [(1, back.user_word(SHELL))], "the file's entry, and only it, names where it is now");
     assert!(held(SHELL, shm).is_some(), "the shell lost its own pipe region");
-    assert_eq!(held(SHELL, s.lent), None, "a handed endpoint came back unnamed");
+    assert!(held(SHELL, s.lent).is_some(), "the shell lost the endpoint it lent");
     p.undo(SHELL, CHILD);
     assert_eq!(OWNERS.lock().unwrap().len(), 2, "a second undo moved the owner again");
     // Mutant `spawn-untold-kept`: a request that cannot be written leaves the file in the table with no name.

@@ -38,6 +38,15 @@ ROOT = os.path.realpath(azos_tools.ROOT)
 TARGETS = {"riscv64": "riscv64imac-unknown-azos", "aarch64": "aarch64-unknown-azos", "x86_64": "x86_64-unknown-azos"}
 
 
+def target_of(isa, kconfig):
+    """The target of `isa`'s images: riscv64 has a second one, floats in registers (Kconfig RV_USER_LP64D)."""
+    if isa == "riscv64":
+        with open(kconfig, encoding="utf-8") as f:
+            if "CONFIG_RV_USER_LP64D=y" in f.read().splitlines():
+                return "riscv64gc-unknown-azos"
+    return TARGETS[isa]
+
+
 def out(*cmd):
     return subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -108,26 +117,37 @@ def user_isa_flags(isa, kconfig):
                *(["--skip-base"] if isa == "riscv64" else []), kconfig)
 
 
-def sdk_key(isa, kconfig, page_size):
-    """What the SDK's bytes follow: the toolchain, the port and its assembly, the target and
-    the Kconfig values std is built with (the ISA baseline, the runtime knobs, the granule)."""
-    h = hashlib.sha256()
-    for part in (out("rustc", "-vV"), isa, str(page_size), user_isa_flags(isa, kconfig), "\n".join(sdk_env(kconfig)),
+def sdk_key(isa, kconfig, shared=False):
+    """What the SDK's bytes follow: the toolchain, the port and its assembly, the target,
+    the Kconfig values std is built with (the ISA baseline, the runtime knobs) and whether
+    its programs share it."""
+    h = hashlib.sha256(b"shared\0" if shared else b"")
+    for part in (out("rustc", "-vV"), isa, user_isa_flags(isa, kconfig), "\n".join(sdk_env(kconfig)),
                  wrapper_tag(), port_digest(), file_digest(os.path.join(ROOT, "third_party", "VENDOR_PIN"))):
         h.update(part.encode() + b"\0")
-    tree_digest(h, ["sdk/std", f"sdk/targets/{TARGETS[isa]}.json", "sdk/driver", "tools/build/sdk_std.py", "tools/build/sdk_cargo.py"])
+    tree_digest(h, ["sdk/std", f"sdk/targets/{target_of(isa, kconfig)}.json", "sdk/driver", "tools/build/sdk_std.py", "tools/build/sdk_cargo.py"])
     return h.hexdigest()
+
+
+def shared_env(sdk, shared, env):
+    """`(variables, flags)` of a build under Kconfig SHARED_SYSIMAGE. The SDK's libraries hold machine code,
+    which STDIMG.ELF is linked from, and their bitcode, for a program that takes LTO. A program's link is recorded."""
+    if not sdk and shared:
+        return {"CARGO_PROFILE_RELEASE_LTO": "false", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "1"}, ["-Cembed-bitcode=yes"]
+    if sdk and shared and env.get("AZOS_SYSIMG_RECORD"):
+        return {}, ["-Clinker=" + os.path.join(ROOT, "tools/build/sysimage_ld.py")]
+    return {}, []
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--isa", required=True, choices=sorted(TARGETS))
     ap.add_argument("--kconfig", required=True, help="the expanded .config the images are built from")
-    ap.add_argument("--page-size", type=int, default=4096, help="aarch64 translation granule (4096, 16384, 65536)")
     ap.add_argument("--target-dir", help="cargo target dir (shared by SDK programs: std is built once)")
     ap.add_argument("--build-std", default="std,panic_abort",
                     help="the crates -Zbuild-std builds (`core` type-checks the std port layer alone, on the stock library)")
     ap.add_argument("--sdk", help="the SDK directory `make sdk` made (a sysroot with std built): build against it")
+    ap.add_argument("--shared", action="store_true", help="the programs share the SDK's libraries (Kconfig SHARED_SYSIMAGE)")
     ap.add_argument("--vendored", action="store_true",
                     help="resolve crates.io through third_party/vendor, offline and locked (the programs with registry dependencies)")
     ap.add_argument("cargo", nargs=argparse.REMAINDER, help="-- <cargo subcommand and arguments>")
@@ -135,18 +155,16 @@ def main():
     cargo_args = a.cargo[1:] if a.cargo[:1] == ["--"] else a.cargo
     if not cargo_args:
         ap.error("no cargo command")
-    if a.page_size != 4096 and a.isa != "aarch64":
-        ap.error("--page-size other than 4096 is an aarch64 granule")
     kconfig = os.path.realpath(os.path.join(ROOT, a.kconfig))
     if not os.path.isfile(kconfig):
         sys.exit(f"sdk_cargo: {a.kconfig}: no such file (make creates it)")
     if config_isa(kconfig) != a.isa:
         sys.exit(f"sdk_cargo: --isa {a.isa} but {a.kconfig} selects {config_isa(kconfig)}: its codegen flags are not {a.isa}'s")
-    target = TARGETS[a.isa]
+    target = target_of(a.isa, kconfig)
     spec = os.path.join(ROOT, "sdk", "targets", target + ".json")
 
     sdk = os.path.realpath(a.sdk) if a.sdk else None
-    key = sdk_key(a.isa, kconfig, a.page_size)
+    key = sdk_key(a.isa, kconfig, a.shared)
     if sdk:
         try:
             with open(os.path.join(sdk, "key"), encoding="utf-8") as f:
@@ -163,10 +181,6 @@ def main():
     for line in sdk_env(kconfig):
         k, v = line.split("=", 1)
         env[k] = v
-    if a.page_size != 4096:
-        env["AZOS_PAGE_SIZE"] = str(a.page_size)
-    else:
-        env.pop("AZOS_PAGE_SIZE", None)
     env["RUSTC_WRAPPER"] = WRAPPER
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env.pop("RUSTFLAGS", None)
@@ -185,11 +199,12 @@ def main():
         flags += ["--cfg=azos_std_src_" + port_digest()]
     flags += ["--cfg=azos_std"]
     flags.append("-Coverflow-checks=yes")
-    if a.page_size != 4096:
-        flags += ["-C", f"link-arg=-zmax-page-size={a.page_size}", "-C", f"link-arg=-zcommon-page-size={a.page_size}"]
     if a.vendored:
         # getrandom 0.4 (rand 0.10, quinn-proto) has no backend for target_os = "azos": the program provides one.
         flags += ["--cfg=getrandom_backend=\"custom\""]
+    shared_vars, shared_flags = shared_env(sdk, a.shared, env)
+    env.update(shared_vars)
+    flags += shared_flags
     rustflags = toml_array(flags)
     isa_flags = user_isa_flags(a.isa, kconfig)
     if isa_flags:

@@ -9,7 +9,7 @@ use azos_topology::{parse_caps, ParseError, Topology};
 const ID: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
 fn row(target: &str, perm: &str) -> String {
-    format!("[task.SH.ELF]\ncaps = [ {{ kind = \"node\", target = \"{target}\", perm = \"{perm}\" }} ]\n")
+    format!("format = \"1.{}\"\n[task.SH.ELF]\ncaps = [ {{ kind = \"node\", target = \"{target}\", perm = \"{perm}\" }} ]\n", azos_topology::parser::CAPS_FORMAT_MINOR)
 }
 
 fn parsed(target: &str, perm: &str) -> Result<Vec<(String, CapPerms)>, ParseError> {

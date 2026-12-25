@@ -17,6 +17,7 @@ azos_common    = { workspace = true }
 azos_devif     = { workspace = true }
 azos_drv_api   = { workspace = true }
 azos_drv_block = { workspace = true }
+azos_limits    = { package = "azos_limits_drivers_sys", path = "../../core/limits/drivers-sys" }
 azos_records = { workspace = true }
 azos_time = { workspace = true }
 azos_sync      = { workspace = true }

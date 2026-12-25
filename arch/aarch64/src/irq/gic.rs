@@ -1,21 +1,101 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `GICD_BASE` / `GICR_BASE` are the QEMU virt constants. This module does not read them from the device tree.
+//! The GICv3 windows come from the device tree ([`select_v3`]). [`select_virt`] is QEMU `virt`'s map, for a boot with no tree.
 
 #[path = "gic_fmt.rs"]
 mod fmt;
 pub use fmt::*;
-
-pub const GICD_BASE: usize = 0x0800_0000;
-
-/// Each PE occupies a 128 KiB stride from here on QEMU virt. Silicon is not required to.
-pub const GICR_BASE: usize = 0x080A_0000;
 
 /// RD_base (64 KiB) + SGI_base (64 KiB). A VLPI frame is twice this. See [`typer_frame_stride`].
 pub const GICR_STRIDE: usize = 0x2_0000;
 
 /// QEMU virt may leave `ChildrenAsleep` stuck. An unbounded wait wedges boot.
 pub const GICR_WAKE_MAX_SPINS: u32 = 1_000_000;
+
+pub const MAX_RDIST_REGIONS: usize = 16;
+pub const MAX_ITS: usize = 8;
+
+/// `(base, bytes)` of one window; 0 bytes: none.
+type Window = [AtomicUsize; 2];
+const fn none() -> Window {
+    [const { AtomicUsize::new(0) }; 2]
+}
+static GICD: Window = none();
+static ITS: [Window; MAX_ITS] = [const { none() }; MAX_ITS];
+static RDIST: [Window; MAX_RDIST_REGIONS] = [const { none() }; MAX_RDIST_REGIONS];
+static RDIST_STRIDE: AtomicUsize = AtomicUsize::new(0);
+/// The boot CPU's redistributor.
+static BOOT_RD: AtomicUsize = AtomicUsize::new(0);
+
+fn set(w: &Window, (base, bytes): (usize, usize)) {
+    w[0].store(base, Ordering::Relaxed);
+    w[1].store(bytes, Ordering::Relaxed);
+}
+
+fn get(w: &Window) -> (usize, usize) {
+    (w[0].load(Ordering::Relaxed), w[1].load(Ordering::Relaxed))
+}
+
+/// The part of a region [`find_redistributor`] can need: `NR_CPUS` frames of the larger size. A tree can count hundreds more.
+const fn rdist_reach(bytes: usize) -> usize {
+    let most = 2 * GICR_STRIDE * GICR_WALK_MAX_FRAMES;
+    if bytes < most { bytes } else { most }
+}
+
+/// Boot CPU, before the windows are mapped and before any other CPU runs. `rdist` past [`MAX_RDIST_REGIONS`] and `its` past [`MAX_ITS`] are the caller's to refuse.
+pub fn select_v3(gicd: (usize, usize), rdist: &[(usize, usize)], stride: usize, its: &[(usize, usize)]) {
+    set(&GICD, gicd);
+    for (i, w) in RDIST.iter().enumerate() {
+        set(w, rdist.get(i).map_or((0, 0), |&(b, n)| (b, if stride == 0 { rdist_reach(n) } else { n })));
+    }
+    RDIST_STRIDE.store(stride, Ordering::Relaxed);
+    for (i, w) in ITS.iter().enumerate() {
+        set(w, its.get(i).copied().unwrap_or((0, 0)));
+    }
+}
+
+pub const VIRT_GICD: usize = 0x0800_0000;
+pub const VIRT_GICR: usize = 0x080A_0000;
+const VIRT_ITS: usize = 0x0808_0000;
+
+/// QEMU `virt,gic-version=3`: an ELF boot there gets no device tree.
+pub fn select_virt() {
+    select_v3((VIRT_GICD, 0x1_0000), &[(VIRT_GICR, GICR_STRIDE * GICR_WALK_MAX_FRAMES)], 0, &[(VIRT_ITS, 0x2_0000)]);
+}
+
+pub fn v3_selected() -> bool {
+    get(&GICD).1 != 0
+}
+
+#[inline(always)]
+fn gicd() -> usize {
+    GICD[0].load(Ordering::Relaxed)
+}
+
+pub fn gicd_base() -> usize {
+    gicd()
+}
+
+/// The first redistributor region.
+pub fn gicr_base() -> usize {
+    get(&RDIST[0]).0
+}
+
+/// ITS `i`, by its place in the tree.
+pub fn its_window(i: usize) -> Option<(usize, usize)> {
+    ITS.get(i).map(get).filter(|w| w.1 != 0)
+}
+
+pub const V3_WINDOWS: usize = 1 + MAX_RDIST_REGIONS + MAX_ITS;
+
+/// Every window to map; 0 bytes: none.
+pub fn v3_windows() -> [(usize, usize); V3_WINDOWS] {
+    let mut all = [(0, 0); V3_WINDOWS];
+    for (slot, w) in all.iter_mut().zip([&GICD].into_iter().chain(&RDIST).chain(&ITS)) {
+        *slot = get(w);
+    }
+    all
+}
 
 const GICD_CTLR:       usize = 0x0000;
 const GICD_TYPER:      usize = 0x0004;
@@ -103,7 +183,7 @@ unsafe fn mmio_write32(addr: usize, val: u32) {
 #[cfg(target_arch = "aarch64")]
 fn gicd_wait_rwp() {
     unsafe {
-        while mmio_read32(GICD_BASE + GICD_CTLR) & GICD_CTLR_RWP != 0 {
+        while mmio_read32(gicd() + GICD_CTLR) & GICD_CTLR_RWP != 0 {
             core::hint::spin_loop();
         }
     }
@@ -120,34 +200,42 @@ pub fn init_distributor() {
         return super::gicv2::init_distributor();
     }
     unsafe {
-        mmio_write32(GICD_BASE + GICD_CTLR, 0);
+        mmio_write32(gicd() + GICD_CTLR, 0);
         gicd_wait_rwp();
 
-        let typer = mmio_read32(GICD_BASE + GICD_TYPER);
+        let typer = mmio_read32(gicd() + GICD_TYPER);
         let it_lines = (typer & 0x1F) as usize;
         note_spi_limit(typer);
 
         for i in 1..=it_lines {
             let off = i * 4;
-            mmio_write32(GICD_BASE + GICD_IGROUPR0 + off, 0xFFFF_FFFF);
-            mmio_write32(GICD_BASE + GICD_ICENABLER0 + off, 0xFFFF_FFFF);
+            mmio_write32(gicd() + GICD_IGROUPR0 + off, 0xFFFF_FFFF);
+            mmio_write32(gicd() + GICD_ICENABLER0 + off, 0xFFFF_FFFF);
         }
         for i in 8..(8 + it_lines * 8) {
-            mmio_write32(GICD_BASE + GICD_IPRIORITYR0 + i * 4, 0xA0A0_A0A0);
+            mmio_write32(gicd() + GICD_IPRIORITYR0 + i * 4, 0xA0A0_A0A0);
         }
 
         mmio_write32(
-            GICD_BASE + GICD_CTLR,
+            gicd() + GICD_CTLR,
             GICD_CTLR_ENABLE_GRP1_NS | GICD_CTLR_ARE_NS,
         );
         gicd_wait_rwp();
     }
 }
 
-/// QEMU virt numbers redistributors by `Aff0`. Other machines need [`find_redistributor`].
+/// The boot CPU's own, found by affinity and kept for [`enable_ppi`]. `None`: no region has it.
 #[cfg(target_arch = "aarch64")]
-pub fn init_redistributor(cpu_id: usize) {
-    init_redistributor_at(GICR_BASE + cpu_id * GICR_STRIDE);
+pub fn init_boot_redistributor() -> Option<usize> {
+    let rd = find_redistributor(crate::cpu::read_mpidr().affinity_key())?;
+    init_redistributor_at(rd);
+    BOOT_RD.store(rd, Ordering::Relaxed);
+    Some(rd)
+}
+
+/// 0 before [`init_boot_redistributor`].
+pub fn boot_redistributor() -> usize {
+    BOOT_RD.load(Ordering::Relaxed)
 }
 
 /// Without `GICR_WAKER` the PE's SGI and PPI lines stay masked.
@@ -181,7 +269,7 @@ pub fn init_redistributor_at(rd_base: usize) {
     }
 }
 
-/// After [`init_redistributor`] on this PE.
+/// After [`init_redistributor_at`] on this PE.
 #[cfg(target_arch = "aarch64")]
 pub fn init_cpu_interface() {
     if super::bcm2836::active() {
@@ -240,7 +328,7 @@ pub fn enable_spi(intid: u32) {
     let reg = (intid / 32) as usize * 4;
     let bit = 1u32 << (intid % 32);
     unsafe {
-        mmio_write32(GICD_BASE + GICD_ISENABLER0 + reg, bit);
+        mmio_write32(gicd() + GICD_ISENABLER0 + reg, bit);
         gicd_wait_rwp();
     }
 }
@@ -280,7 +368,7 @@ pub(crate) fn route_spi_raw(intid: u32, mpidr: u64, edge: bool) {
         return enable_spi(intid);
     }
     let v2 = super::gicv2::active();
-    let cfg_reg = GICD_BASE + GICD_ICFGR0 + (intid / 16) as usize * 4;
+    let cfg_reg = gicd() + GICD_ICFGR0 + (intid / 16) as usize * 4;
     let daif: u64;
     unsafe {
         core::arch::asm!(
@@ -302,7 +390,7 @@ pub(crate) fn route_spi_raw(intid: u32, mpidr: u64, edge: bool) {
         } else {
             let old = mmio_read32(cfg_reg);
             mmio_write32(cfg_reg, icfgr_with_trigger(old, intid, edge));
-            mmio_write64(GICD_BASE + GICD_IROUTER0 + intid as usize * 8, irouter_for_mpidr(mpidr));
+            mmio_write64(gicd() + GICD_IROUTER0 + intid as usize * 8, irouter_for_mpidr(mpidr));
             gicd_wait_rwp();
         }
     }
@@ -332,12 +420,12 @@ pub fn disable_spi(intid: u32) {
     let reg = (intid / 32) as usize * 4;
     let bit = 1u32 << (intid % 32);
     unsafe {
-        mmio_write32(GICD_BASE + GICD_ICENABLER0 + reg, bit);
+        mmio_write32(gicd() + GICD_ICENABLER0 + reg, bit);
         gicd_wait_rwp();
     }
 }
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 static KERNEL_SPI: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 /// Cleared at task exit, once the line is masked.
@@ -446,28 +534,47 @@ pub fn spi_state(intid: u32) -> (u64, bool, bool) {
         return super::gicv2::spi_state(intid);
     }
     unsafe {
-        let router = azos_arch_api::mmio::read64(GICD_BASE + GICD_IROUTER0 + intid as usize * 8);
-        let cfg = mmio_read32(GICD_BASE + GICD_ICFGR0 + (intid / 16) as usize * 4);
-        let en = mmio_read32(GICD_BASE + GICD_ISENABLER0 + (intid / 32) as usize * 4);
+        let router = azos_arch_api::mmio::read64(gicd() + GICD_IROUTER0 + intid as usize * 8);
+        let cfg = mmio_read32(gicd() + GICD_ICFGR0 + (intid / 16) as usize * 4);
+        let en = mmio_read32(gicd() + GICD_ISENABLER0 + (intid / 32) as usize * 4);
         (router, cfg & (1 << (((intid % 16) * 2) + 1)) != 0, en & (1 << (intid % 32)) != 0)
     }
 }
 
-/// The kernel programs `CNTV_*` and reads `CNTVCT_EL0`, so this is the tick line.
+/// The kernel programs `CNTV_*` and reads `CNTVCT_EL0`, so this is the tick line where the firmware names none: the one
+/// Arm's Base System Architecture gives the EL1 virtual timer.
 pub const PPI_VIRT_TIMER: u32 = 27;
+
+static VIRT_TIMER: AtomicU32 = AtomicU32::new(PPI_VIRT_TIMER);
+
+/// The INTID the tick arrives on.
+#[inline(always)]
+pub fn virt_timer_ppi() -> u32 {
+    VIRT_TIMER.load(Ordering::Relaxed)
+}
+
+/// Boot CPU only, before any CPU enables the line. `false`, and no change, for an INTID that is no PPI.
+pub fn set_virt_timer_ppi(intid: u32) -> bool {
+    let ppi = matches!(intid, 16..=31);
+    if ppi {
+        VIRT_TIMER.store(intid, Ordering::Relaxed);
+    }
+    ppi
+}
 
 /// Name for the one-clock canary (`a64clk-ppi-canary`: enable this line while `CNTV_*` is programmed).
 pub const PPI_EL1_PHYS_TIMER: u32 = 30;
 
+/// On the boot CPU.
 #[cfg(target_arch = "aarch64")]
-pub fn enable_ppi(cpu_id: usize, intid: u32) {
+pub fn enable_ppi(intid: u32) {
     if super::bcm2836::active() {
         return super::bcm2836::enable_ppi(intid);
     }
     if super::gicv2::active() {
         return super::gicv2::enable_ppi(intid);
     }
-    enable_ppi_at(GICR_BASE + cpu_id * GICR_STRIDE, intid);
+    enable_ppi_at(boot_redistributor(), intid);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -506,7 +613,7 @@ pub fn disable_ppi_at(rd_base: usize, intid: u32) {
     }
 }
 
-/// Caps the walk. Without `TYPER.Last`, an unbounded walk reads off the mapped window.
+/// Frames one region is mapped for, and what the resident monitor walks.
 pub const GICR_WALK_MAX_FRAMES: usize = azos_limits::NR_CPUS;
 
 #[cfg(target_arch = "aarch64")]
@@ -515,20 +622,35 @@ unsafe fn mmio_read64(addr: usize) -> u64 {
     azos_arch_api::mmio::read64(addr)
 }
 
-#[cfg(target_arch = "aarch64")]
-pub fn find_redistributor(target_affinity: u32, max_frames: usize) -> Option<usize> {
-    let mut rd_base = GICR_BASE;
-    for _ in 0..max_frames.min(GICR_WALK_MAX_FRAMES) {
-        let typer = unsafe { mmio_read64(rd_base + GICR_TYPER) };
-        if typer_affinity_key(typer) == target_affinity {
-            return Some(rd_base);
+/// The redistributor whose affinity is `key`, over `(base, bytes)` regions. `typer` reads a frame's `GICR_TYPER`.
+/// `Last` ends a region, not the walk, and a region without it ends at its own length: the next address may not be mapped.
+pub fn rdist_walk(
+    regions: impl Iterator<Item = (usize, usize)>,
+    fixed_stride: usize,
+    key: u32,
+    typer: impl Fn(usize) -> u64,
+) -> Option<usize> {
+    for (base, bytes) in regions {
+        let mut off = 0usize;
+        while off.checked_add(GICR_STRIDE).is_some_and(|end| end <= bytes) {
+            let t = typer(base + off);
+            if typer_affinity_key(t) == key {
+                return Some(base + off);
+            }
+            if typer_is_last(t) {
+                break;
+            }
+            off += if fixed_stride != 0 { fixed_stride } else { typer_frame_stride(t) };
         }
-        if typer_is_last(typer) {
-            break;
-        }
-        rd_base += typer_frame_stride(typer);
     }
     None
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn find_redistributor(target_affinity: u32) -> Option<usize> {
+    // SAFETY: `rdist_walk` stays inside the regions, which the boot mapped whole.
+    let typer = |rd: usize| unsafe { mmio_read64(rd + GICR_TYPER) };
+    rdist_walk(RDIST.iter().map(get), RDIST_STRIDE.load(Ordering::Relaxed), target_affinity, typer)
 }
 
 /// `dsb ishst` publishes this PE's stores before the SGI is observable.

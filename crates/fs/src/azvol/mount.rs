@@ -190,6 +190,21 @@ impl<D: BlockDev + Send> AzvolFs<D> {
         self.change_file(None, |v, _| f(v))
     }
 
+    /// Make the empty file `key` names. A file that is there is left alone, or `Exists` when the name has to be free (`new`).
+    fn make_file(&self, key: &InodeKey, new: bool) -> Result<(), FsErr> {
+        let (parent, name) = split(key_path(key));
+        self.change(|v| {
+            let dir = v.lookup_path(parent)?;
+            match v.lookup(dir, name) {
+                Ok(_) if new => Err(FsErr::Exists),
+                Ok(e) if e.kind == Kind::File => Ok(()),
+                Ok(_) => Err(FsErr::IsDir),
+                Err(Error::NotFound) => Ok(v.create(dir, name, Kind::File, 0o644).map(|_| ())?),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
     /// [`change`](Self::change) for `key`. Resolved first, so a missing key opens no transaction.
     fn change_file<R>(
         &self,
@@ -249,7 +264,12 @@ pub struct SwapExtents {
 }
 
 impl SwapExtents {
-    /// The runs as device sectors, ascending, adjacent runs joined. More than `out` holds is `NoSpace`.
+    /// The number of the disk its runs are sectors of ([`BlockDev::disk_start`]).
+    pub fn disk(&self) -> Result<u32, FsErr> {
+        self.host.disk()
+    }
+
+    /// The runs as sectors of that disk, ascending, adjacent runs joined. More than `out` holds is `NoSpace`.
     /// A device that is not a plain window onto the medium is `Unsupported`.
     pub fn runs(&self, out: &mut [SectorRun]) -> Result<usize, FsErr> {
         self.host.runs_of(self.id, out)
@@ -268,12 +288,17 @@ impl Drop for SwapExtents {
 }
 
 trait SwapHost: Sync {
+    fn disk(&self) -> Result<u32, FsErr>;
     fn hold(&self, sectors: u64) -> Result<u64, FsErr>;
     fn runs_of(&self, id: u64, out: &mut [SectorRun]) -> Result<usize, FsErr>;
     fn release(&self, id: u64) -> Result<(), FsErr>;
 }
 
 impl<D: BlockDev + Send> SwapHost for AzvolFs<D> {
+    fn disk(&self) -> Result<u32, FsErr> {
+        self.state.acquire().vol.device().disk_start().map(|(disk, _)| disk).ok_or(FsErr::Unsupported)
+    }
+
     fn hold(&self, sectors: u64) -> Result<u64, FsErr> {
         if self.read_only {
             return Err(FsErr::Unsupported);
@@ -298,7 +323,7 @@ impl<D: BlockDev + Send> SwapHost for AzvolFs<D> {
         }
         let mut n = 0;
         for &(first, count) in g.vol.swap_held() {
-            let lba = g.vol.device().raw_sector(first).ok_or(FsErr::Unsupported)?;
+            let (_, lba) = g.vol.device().disk_sector(first).ok_or(FsErr::Unsupported)?;
             let sectors = u64::from(count) * BLOCK_SECTORS;
             if n > 0 && out[n - 1].lba + u64::from(out[n - 1].sectors) == lba {
                 if let Ok(joined) = u32::try_from(u64::from(out[n - 1].sectors) + sectors) {
@@ -337,8 +362,8 @@ pub fn swap_extents_open(row_name: &[u8], sectors: u64) -> Result<SwapExtents, F
 #[derive(Clone, Copy, Debug)]
 pub struct Row<'a> {
     pub name: &'a [u8],
-    /// 1-based, as the row spells it.
-    pub partition: u8,
+    /// The partition's GPT GUID, as on the medium.
+    pub partition: [u8; 16],
     pub mount: &'a [u8],
     pub read_only: bool,
     /// Blocks are sealed at rest. The mount needs the volume's key.
@@ -507,11 +532,11 @@ pub fn mount_volume<D: BlockDev + Send + 'static>(
     }
 }
 
-/// Mount every row. `open` is the device of a 1-based partition. `key` is a sealed volume's key, or none.
+/// Mount every row. `open` is the device of the partition with a GPT GUID. `key` is a sealed volume's key, or none.
 /// One row failing leaves the others mounted.
 pub fn mount_rows<'a, D: BlockDev + Send + 'static>(
     rows: impl IntoIterator<Item = Row<'a>>,
-    open: &mut dyn FnMut(u8) -> Option<D>,
+    open: &mut dyn FnMut(&[u8; 16]) -> Option<D>,
     key: &mut dyn FnMut(&Row<'a>) -> Option<VolumeKey>,
     env: &'static dyn Env,
     done: &mut dyn FnMut(&Row<'a>, Outcome),
@@ -523,7 +548,7 @@ pub fn mount_rows<'a, D: BlockDev + Send + 'static>(
         } else if row.aead && key.is_none() {
             Outcome::Refused(Why::NoKey)
         } else {
-            match open(row.partition) {
+            match open(&row.partition) {
                 None => Outcome::Refused(Why::NoDevice),
                 Some(dev) => mount_volume(dev, &row, env, key.as_ref()).unwrap_or_else(Outcome::Refused),
             }
@@ -642,6 +667,10 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
         r
     }
 
+    fn read_before_error(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        crate::vfs::read_by_halves(offset, dst, BLOCK_SIZE, |at, part| self.read_at(key, at, part))
+    }
+
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr> {
         self.change_file(Some(key), |v, ino| Ok(v.write(ino, offset, src)?))
     }
@@ -659,16 +688,11 @@ impl<D: BlockDev + Send> FileSystem for AzvolFs<D> {
     }
 
     fn create(&self, key: &InodeKey) -> Result<(), FsErr> {
-        let (parent, name) = split(key_path(key));
-        self.change(|v| {
-            let dir = v.lookup_path(parent)?;
-            match v.lookup(dir, name) {
-                Ok(e) if e.kind == Kind::File => Ok(()),
-                Ok(_) => Err(FsErr::IsDir),
-                Err(Error::NotFound) => Ok(v.create(dir, name, Kind::File, 0o644).map(|_| ())?),
-                Err(e) => Err(e.into()),
-            }
-        })
+        self.make_file(key, false)
+    }
+
+    fn create_new(&self, key: &InodeKey) -> Result<(), FsErr> {
+        self.make_file(key, true)
     }
 
     fn truncate(&self, key: &InodeKey, len: u64) -> Result<(), FsErr> {

@@ -3,13 +3,13 @@
 
 #![no_std]
 
-#[cfg(feature = "nvme")]
 extern crate alloc;
 
 pub mod dev_queue;
 
 // Per-hart queues in front of the device `HwQueue`.
 pub mod queue;
+mod sub_block;
 
 #[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-pci"))]
 pub mod sd_csd;
@@ -26,6 +26,8 @@ pub mod nvme;
 pub mod nvme_route;
 #[cfg(feature = "nvme")]
 pub mod nvme_boot;
+#[cfg(feature = "nvme")]
+pub mod list_read;
 
 // PCI class 01:06:01.
 #[cfg(feature = "ahci")]
@@ -38,7 +40,15 @@ mod dma_pages;
 
 // A disk capability is scoped by this table.
 pub mod partition;
+// Partitions of every disk, by GUID.
+pub mod registry;
+pub mod data_disks;
+mod own_erase;
+// The blank disk an installer may write.
+pub mod install;
 
 pub mod blkdev;
+// The disk the loader booted from.
+pub mod boot_part;
 
 pub mod write_observer;

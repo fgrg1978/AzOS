@@ -53,7 +53,10 @@ impl Binding {
 
     /// The index has the shape [`Self::provision`] defines and another binding's policy: the PCRs it was bound to have changed.
     pub fn rebound<T: Transport>(&self, t: &mut Tpm<T>, index: u32, kind: Bound) -> bool {
-        let Ok(p) = t.nv_read_public(index) else { return false };
+        t.nv_read_public(index).is_ok_and(|p| self.of_other_pcrs(&p, kind))
+    }
+
+    pub(crate) fn of_other_pcrs(&self, p: &NvPublic, kind: Bound) -> bool {
         let ours = self.nv_policy(kind).is_ok_and(|d| p.policy == d);
         p.size == kind.size() && p.name_alg == wire::ALG_SHA256 && usize::from(p.policy_len) == DIGEST_BYTES && !ours
             && p.attrs & !crate::tpm::nv_state(kind.attrs()) & !UNDELETABLE_ATTRS == kind.attrs()
@@ -123,9 +126,21 @@ impl Binding {
     }
 }
 
+/// What the kernel knows of the code that started it, for [`Release::verify`].
+#[derive(Clone, Copy)]
+pub enum BootCode<'a> {
+    /// The firmware's log replayed to the TPM's PCRs: every digest of PCR 4, in order.
+    Logged(&'a [Digest]),
+    /// No log, or one that does not replay.
+    Unknown,
+}
+
 impl Release {
+    /// Both signatures of `ap` must hold. With `strict` (Kconfig `KEYSTORE_TPM_BOOT_CODE`), `boot_code` must be a
+    /// replayed log that [`Approval::admits_boot_code`]; the TPM verifies the list's signature, the check of the list
+    /// against the log is the kernel's.
     pub fn verify<T: Transport>(t: &mut Tpm<T>, key: &[u8; 64], stage: u8, ap: &Approval,
-        source: KernelSource) -> Result<Self, Error> {
+        source: KernelSource, boot_code: BootCode, strict: bool) -> Result<Self, Error> {
         let digest = match source {
             KernelSource::ImageId => ap.image_id,
             KernelSource::BuildId | KernelSource::LiveText => azos_crypto::sha256::sha256(&ap.image_id),
@@ -133,9 +148,14 @@ impl Release {
         if ap.floor_epoch().is_some() || t.pcr_read(stage)? != policy::stage_value(&digest) {
             return Err(Error::BadApproval);
         }
+        let admitted = matches!(boot_code, BootCode::Logged(logged) if ap.admits_boot_code(logged));
+        if strict && !admitted {
+            return Err(Error::BadApproval);
+        }
         let approved = policy::stage(stage, &digest)?;
         let handle = t.load_external(key)?;
-        let ticket = t.verify_signature(handle, &policy::approval_hash(&approved), &ap.signature);
+        let ticket = t.verify_signature(handle, &policy::approval_hash(&approved), &ap.signature)
+            .and_then(|ticket| t.verify_signature(handle, &ap.boot_code_digest(), &ap.boot_code_signature).map(|_| ticket));
         t.flush(handle)?;
         Ok(Self { stage, approved, signer: policy::key_name(key), ticket: ticket? })
     }

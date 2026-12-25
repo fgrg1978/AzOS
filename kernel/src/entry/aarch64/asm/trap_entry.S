@@ -187,6 +187,35 @@
     EL0_BHB_FW \name, hvc
 .endm
 
+// SMCCC_ARCH_WORKAROUND_1 (Spectre v2, a core without CSV2), then the history
+// clear this machine needs: `clrbhb` is a nop where it does not exist, and
+// AZOS_BHB_K is 0 where no CPU loops.
+.macro EL0_V2_FW name, call
+    sub     sp, sp, #TRAP_FRAME_SIZE
+    stp     x0, x1, [sp]
+    stp     x2, x3, [sp, #16]
+    movz    w0, #0x8000
+    movk    w0, #0x8000, lsl #16
+    \call   #0
+    ldp     x2, x3, [sp, #16]
+    hint    #22                             // clrbhb
+    adrp    x0, AZOS_BHB_K
+    ldr     x0, [x0, :lo12:AZOS_BHB_K]
+    cbz     x0, 2f
+1:  b       . + 4
+    subs    x0, x0, #1
+    b.ne    1b
+    dsb     nsh
+2:  isb
+    b       _slot_\name\()_saved
+.endm
+.macro EL0_V2_SMC name
+    EL0_V2_FW \name, smc
+.endm
+.macro EL0_V2_HVC name
+    EL0_V2_FW \name, hvc
+.endm
+
 // Group 0 (current EL, SP0) is unreachable: EL1h never switches to SP_EL0.
 // Group 3 (lower EL, AArch32) too: there is no 32-bit userspace.
 .macro VECTOR_TABLE el0
@@ -244,6 +273,14 @@ _vectors_bhb_smc:
 .globl _vectors_bhb_hvc
 _vectors_bhb_hvc:
     VECTOR_TABLE EL0_BHB_HVC
+.balign 2048
+.globl _vectors_v2_smc
+_vectors_v2_smc:
+    VECTOR_TABLE EL0_V2_SMC
+.balign 2048
+.globl _vectors_v2_hvc
+_vectors_v2_hvc:
+    VECTOR_TABLE EL0_V2_HVC
 
 // Sixteen tiny trampolines, one per vector slot: reserve the frame,
 // stash the two registers _trap_common needs as scratch (x0 carries the

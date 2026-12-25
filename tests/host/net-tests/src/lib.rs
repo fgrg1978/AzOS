@@ -215,9 +215,17 @@ pub mod raw {
     /// Runs once, inside the next transmission, after the frame is recorded: a reply handled, or a slot reused, before the send returns.
     pub static ON_SEND: Mutex<Option<fn()>> = Mutex::new(None);
 
+    /// The NIC refuses this many more frames, as one whose link is still coming up does.
+    pub static REFUSE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The frames it refuses find its ring full, not the NIC down.
+    pub static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     /// Reset the shared TCP RST budget so one test cannot exhaust the next test's allowance.
     pub fn reset() {
         FRAMES.lock().unwrap().clear();
+        REFUSE.store(0, std::sync::atomic::Ordering::SeqCst);
+        FULL.store(false, std::sync::atomic::Ordering::SeqCst);
         crate::tcp::reset_rst_budget();
     }
 
@@ -232,6 +240,10 @@ pub mod raw {
 
 /// Returns the transmitted byte count on success, as the driver would.
 pub fn net_raw_send(frame: &[u8]) -> i32 {
+    use std::sync::atomic::Ordering::SeqCst;
+    if raw::REFUSE.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+        return if raw::FULL.load(SeqCst) { ip::SEND_FULL } else { -1 };
+    }
     raw::FRAMES.lock().unwrap().push(frame.to_vec());
     let hook = raw::ON_SEND.lock().unwrap().take();
     if let Some(f) = hook { f(); }
@@ -364,6 +376,18 @@ mod rx_owner;
 mod nic_queue;
 #[cfg(test)]
 mod nic_queue_tests;
+
+#[allow(dead_code, reason = "cfg(test) asks for the groups; no NIC takes them here")]
+#[path = "../../../../crates/net/stack/src/rx_filter.rs"]
+mod rx_filter;
+#[cfg(test)]
+mod rx_filter_tests;
+
+/// Times the stack asked its NICs for another set of groups.
+static FILTER_CHANGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn rx_filter_changed() {
+    FILTER_CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
 
 #[cfg(test)]
 mod rx_owner_tests {
@@ -1165,12 +1189,12 @@ mod tcp_rx_state {
         let (idx, ours, theirs) = establish(7103, 41300, 0x4000_0000);
         deliver(&segment(41300, 7103, theirs, ours, PSH | ACK, 4096, b"abc"));
         let mut buf = [0; 2];
-        let mut remote = false;
-        assert_eq!(tcp::recv_labeled(idx, &mut buf, &mut remote), 2);
-        assert!(remote);
-        remote = false;
-        assert_eq!(tcp::recv_labeled(idx, &mut buf, &mut remote), 1);
-        assert!(remote);
+        let mut label = 0;
+        assert_eq!(tcp::recv_labeled(idx, &mut buf, &mut label), 2);
+        assert_eq!(label, azos_abi::ipc_msg::LABEL_REMOTE);
+        label = 0;
+        assert_eq!(tcp::recv_labeled(idx, &mut buf, &mut label), 1);
+        assert_eq!(label, azos_abi::ipc_msg::LABEL_REMOTE);
     }
 
     /// Data outside the receive window must not be copied into the buffer.
@@ -1384,6 +1408,24 @@ mod tcp_window_sites {
             last_window() < EMPTY_WINDOW,
             "outbound data advertised {} with {PAST_CLAMP_KIB} KiB unread", last_window(),
         );
+    }
+
+    /// A NIC with no room takes nothing for now: the sender waits as for a window, and its bytes leave whole later. A NIC that
+    /// is down is still an error. Mutant `tcp-full-ring-is-dead`: both are.
+    #[test]
+    fn full_ring_takes_nothing_now() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _g = begin();
+        let (idx, _ours, _theirs) = established_with_full_buffer(7201, 42001);
+        super::raw::REFUSE.store(1, SeqCst);
+        assert_eq!(tcp::send_data(idx, b"payload"), -1);
+        super::raw::REFUSE.store(1, SeqCst);
+        super::raw::FULL.store(true, SeqCst);
+        assert_eq!(tcp::send_data(idx, b"payload"), 0);
+        super::raw::FULL.store(false, SeqCst);
+        assert_eq!(tcp::send_data(idx, b"payload"), 7);
+        let last = super::raw::all().pop().expect("a frame left");
+        assert!(last.ends_with(b"payload"));
     }
 
     /// The window update `recv` sends. This is the segment that tells a peer

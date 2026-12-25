@@ -4,8 +4,8 @@
 //! while the unit holds it. A device can ignore the bit, so this backs the unit, it does not replace it.
 
 use crate::{
-    clear_command_bits, ConfigSpace, FunctionInfo, CMD_BUS_MASTER, HEADER_TYPE_BRIDGE, HEADER_TYPE_MASK, OFF_COMMAND,
-    OFF_HEADER_TYPE,
+    clear_command_bits, set_command_bits, walk_capabilities, Bdf, ConfigSpace, FunctionInfo, CAP_ID_PCI_EXPRESS,
+    CMD_BUS_MASTER, HEADER_TYPE_BRIDGE, HEADER_TYPE_MASK, OFF_BAR0, OFF_COMMAND, OFF_HEADER_TYPE, OFF_VENDOR_ID, VENDOR_ID_NONE,
 };
 
 /// Header type 2, a CardBus bridge.
@@ -53,6 +53,12 @@ pub const fn master_off(fail_closed: bool, gate: MasterGate, s: Standing) -> boo
     }
 }
 
+/// Kconfig `DMA_MASTER_NEEDS_IOMMU`: with no unit driven, no kernel driver of a PCI function is probed, and the build fails
+/// closed for every endpoint. `unit_up`: the boot drives an IOMMU unit.
+pub const fn needs_absent_unit(needs_unit: bool, unit_up: bool) -> bool {
+    needs_unit && !unit_up
+}
+
 /// A bridge forwards the DMA of what sits behind it, so its Bus Master Enable stays on. The header type says so, not
 /// the class: a host or other bridge function of header type 0 is an endpoint that masters the bus for itself.
 fn forwards(cfg: &impl ConfigSpace, f: &FunctionInfo) -> bool {
@@ -98,4 +104,67 @@ pub fn close_all<C: ConfigSpace>(
             cleared(f);
         }
     }
+}
+
+/// Device Capabilities, from the PCI Express capability, and its Function Level Reset bit.
+const EXP_DEVCAP: u16 = 4;
+const DEVCAP_FLR: u32 = 1 << 28;
+/// Device Control and, in the high half, Device Status, whose error bits clear when written 1.
+const EXP_DEVCTL: u16 = 8;
+const DEVCTL_FLR: u32 = 1 << 15;
+const DEVSTA_PENDING: u32 = 1 << 21;
+/// A function that was reset need not answer before this.
+const FLR_WAIT_US: u32 = 100_000;
+const BARS: usize = 6;
+
+/// Whether a function can be shown to have ended its DMA for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// It was reset: it masters nothing, and turning its bus mastering on again starts nothing it was asked before.
+    Confirmed,
+    /// It may still write memory, now or when it masters the bus again.
+    NotConfirmed,
+}
+
+/// End the DMA of `bdf`: clear Bus Master Enable, wait up to `pending_us` for its transactions to end, then reset it. Without the
+/// reset it would still hold the queues it was given, and write to them when the next driver's memory turns its bus mastering
+/// on. Its BARs and control registers are put back, its bus mastering stays off. A function that offers no Function Level Reset,
+/// or a caller that may not wait for one (`may_reset`; it takes 100 ms), is not confirmed.
+/// `wait` tries the closure until it is true or the microseconds are over.
+///
+/// Canary `stop-no-pending-wait-canary`: it is reset with transactions still on their way.
+pub fn stop_function<C: ConfigSpace>(
+    cfg: &mut C, bdf: Bdf, pending_us: u32, may_reset: bool, wait: &dyn Fn(u32, &mut dyn FnMut() -> bool) -> bool,
+) -> Stop {
+    let gone = |cfg: &C| cfg.read16(bdf, OFF_VENDOR_ID) == VENDOR_ID_NONE;
+    if gone(cfg) || cfg.read8(bdf, OFF_HEADER_TYPE) & HEADER_TYPE_MASK != 0 {
+        return Stop::NotConfirmed;
+    }
+    clear_command_bits(cfg, bdf, CMD_BUS_MASTER);
+    let Some(exp) = walk_capabilities(cfg, bdf).find(CAP_ID_PCI_EXPRESS).map(|c| c.offset) else { return Stop::NotConfirmed };
+    if !may_reset || cfg.read32(bdf, exp + EXP_DEVCAP) & DEVCAP_FLR == 0 {
+        return Stop::NotConfirmed;
+    }
+    // All ones, a function that left the bus, reads as pending.
+    let idle = |cfg: &C| {
+        cfg.read16(bdf, OFF_COMMAND) & CMD_BUS_MASTER == 0 && cfg.read32(bdf, exp + EXP_DEVCTL) & DEVSTA_PENDING == 0
+    };
+    if !cfg!(feature = "stop-no-pending-wait-canary") {
+        // One that never ends them is what the reset is for too.
+        wait(pending_us, &mut || idle(cfg));
+    }
+    let bars: [u32; BARS] = core::array::from_fn(|i| cfg.read32(bdf, OFF_BAR0 + 4 * i as u16));
+    let command = cfg.read16(bdf, OFF_COMMAND) & !CMD_BUS_MASTER;
+    let control = cfg.read32(bdf, exp + EXP_DEVCTL) & 0xffff & !DEVCTL_FLR;
+    cfg.write32(bdf, exp + EXP_DEVCTL, control | DEVCTL_FLR);
+    wait(FLR_WAIT_US, &mut || false);
+    if gone(cfg) || !idle(cfg) {
+        return Stop::NotConfirmed;
+    }
+    for (i, &bar) in bars.iter().enumerate() {
+        cfg.write32(bdf, OFF_BAR0 + 4 * i as u16, bar);
+    }
+    cfg.write32(bdf, exp + EXP_DEVCTL, control);
+    set_command_bits(cfg, bdf, command);
+    Stop::Confirmed
 }

@@ -76,6 +76,10 @@ update-canary-proof-accepted = []
 update-canary-meta-refused-open = []
 # Corrupts the parsed record on a key the build does not know (`pure::parse_boot_meta`).
 update-canary-bootmeta-unknown-key = []
+# Unknown lines of a record: a rewrite drops them, or a record with more than fit is taken (`pure::write_kept_lines`,
+# `pure::read_boot_meta_file`).
+update-canary-kept-dropped = []
+update-canary-kept-overflow = []
 # Takes a proof trailer head of any version (`pure::ota_parse_proof_head`).
 update-canary-proof-head = []
 # The refused BOOTMETA state keeps floors at 0, or slot A; a repair may lower a floor (`pure.rs`).
@@ -112,6 +116,11 @@ update-canary-prefix-read = []
 update-canary-meta-lost-open = []
 update-canary-factory-mark = []
 update-canary-floor-one-copy = []
+# The floors a TPM anchor vouches for (`src/floor_anchor.rs`, `src/slots.rs`): not applied, lost ones taken for none, the
+# anchor extended before the file is written.
+update-canary-anchor-ignored = []
+update-canary-anchor-lost-open = []
+update-canary-anchor-first = []
 trust-canary-unreadable-absent = []
 # The two mirrors of the key chain (`src/trust.rs`): a record goes into one, the first is not read back before the
 # second is written, one left behind stays so at boot.

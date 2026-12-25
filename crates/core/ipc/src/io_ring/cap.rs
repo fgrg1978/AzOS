@@ -80,8 +80,7 @@ pub fn io_ring_create_cap_ref(
 
 /// Create a ring for `tid`, then `grant` its reference. A refused grant
 /// destroys the ring it drew, and only that incarnation, so cap-table
-/// exhaustion is not a leak. The ring was created microseconds ago and never
-/// submitted, so the `in_flight` refusal cannot fire here.
+/// exhaustion is not a leak.
 pub(super) fn create_granted(
     tid: u32,
     geo: &Geometry,
@@ -91,7 +90,7 @@ pub(super) fn create_granted(
     match grant(r) {
         Some(cap) => Ok((cap, r, phys_addr, epoch)),
         None => {
-            let _ = destroy_in_epoch(r, Some(epoch));
+            let _ = io_ring_destroy_mapped_created(r, epoch, tid, |_, _, _| {});
             Err(IoRingCapError::Full)
         }
     }

@@ -11,29 +11,43 @@ fn fits(p: CapPerms, need: CapPerms, deny: CapPerms) -> bool {
     p.contains(need) && p.bits() & deny.bits() == 0
 }
 
-/// `tid`'s lowest-slot capability on the live endpoint called `name` whose
-/// rights fit `need` and `deny`.
+/// The host key of the interface a kernel-hosted endpoint is called by (`i2c`, `gpio`).
+fn interface(name: &[u8]) -> Option<u16> {
+    core::str::from_utf8(name).ok().and_then(azos_devif::by_name).map(|i| i.key)
+}
+
+/// `tid`'s lowest-slot capability whose rights fit `need` and `deny`, on the live endpoint called `name`; with none, on the
+/// interface called `name` that the kernel hosts, whichever of its resources the row grants.
 pub fn held(tid: u32, name: &[u8], need: CapPerms, deny: CapPerms) -> Option<CapHandle> {
+    first(tid, need, deny, |r| azos_ipc::endpoint::ref_is_named(r, name)).or_else(|| {
+        let key = interface(name)?;
+        first(tid, need, deny, |r| azos_ipc::endpoint::host_key_of_ref(r) == Some(key))
+    })
+}
+
+fn first(tid: u32, need: CapPerms, deny: CapPerms, is: impl Fn(u32) -> bool) -> Option<CapHandle> {
     let want = |_: u32, _: u32, p: CapPerms| fits(p, need, deny);
     (0..)
         .map_while(|k| azos_caps::cap_store::with_table(tid, |t| t.handles_where(ty::ENDPOINT, want).nth(k)).flatten())
         .find(|&h| {
             azos_caps::cap_store::with_table(tid, |t| if t.is_void(h) { None } else { t.peek_raw(h).map(|(_, _, r)| r) })
                 .flatten()
-                .is_some_and(|r| azos_ipc::endpoint::ref_is_named(r, name))
+                .is_some_and(&is)
         })
 }
 
-/// Does topology row `row` grant a right on `endpoint.<name>` that fits
+/// Does topology row `row` grant a right on `endpoint.<name>`, or on the kernel-hosted interface `name`, that fits
 /// `need` and `deny`, one the seeding does not withhold on purpose
 /// (`builder::login_call_withheld`: the login right of a console no user is
 /// enrolled on)?
 pub fn row_grants(row: Option<usize>, name: &[u8], need: CapPerms, deny: CapPerms) -> bool {
     let Some(topo) = azos_topology::get() else { return false };
     let Some(task) = row.and_then(|r| topo.tasks().get(r)) else { return false };
+    let key = interface(name);
     topo.caps_of(task).iter().any(|c| {
         c.kind == azos_abi::cap::CapKind::Endpoint
-            && azos_topology::types::endpoint_target(c) == Some(name)
+            && (azos_topology::types::endpoint_target(c) == Some(name)
+                || key.is_some() && azos_devif::parse_target(c.target.as_str()).map(|(i, _)| i.key) == key)
             && fits(c.grant_perms(), need, deny)
             && !azos_topology::builder::login_call_withheld(c, topo.logins().len())
     })

@@ -13,6 +13,7 @@ use crate::port::{
     port_bound_gone, port_live_epoch, port_post_bound, port_post_event_bound, port_rekey_bound, port_release_bound, port_reserve,
     port_reserve_keeping_key, PortCapError, PortEvent, PortPost, PortSourceKind,
 };
+use azos_abi::error::Status;
 use azos_abi::syscall_nr::{PORT_EVENT_IRQ, PORT_EVENT_IRQ_MOVED};
 use azos_decision::{numbers, Rule, Verdict};
 use azos_irq::desc::DESCS;
@@ -35,8 +36,14 @@ const _: () = {
     assert!(lines::IRQ_LINE_BITS == IRQ_LINE_BITS);
 };
 
+use crate::cap::objref::IRQ_MESSAGE;
+const _: () = assert!(lines::MESSAGE_GEN_MAX & IRQ_MESSAGE == 0 && lines::MESSAGE_SWEEP == crate::cap::objref::IRQ_MESSAGE_SWEEP);
+
 /// Wired IRQ capabilities use generation zero for the topology seed. MSI slots retain their own encoding.
 pub const fn binding_resource(irq: u32, generation: u32) -> u32 {
+    if lines::slot_function(irq).is_some() {
+        return IRQ_MESSAGE | generation;
+    }
     if irq & MSI_LINE != 0 {
         return irq;
     }
@@ -44,7 +51,11 @@ pub const fn binding_resource(irq: u32, generation: u32) -> u32 {
     generation << IRQ_LINE_BITS | irq
 }
 
+/// The generation of a function's message says which binding it is; its line is [`IRQ_MESSAGE`] for all.
 pub const fn split_resource(resource: u32) -> (u32, u32) {
+    if resource & IRQ_MESSAGE == IRQ_MESSAGE {
+        return (IRQ_MESSAGE, resource & !IRQ_MESSAGE);
+    }
     if resource & MSI_LINE != 0 {
         (resource, 0)
     } else {
@@ -266,7 +277,8 @@ fn bind(
             return Err(e);
         }
     };
-    if msi.is_some() {
+    // The kernel writes the message of a function's vector, for that function alone.
+    if msi.is_some() && lines::slot_function(irq).is_none() {
         crate::cap_store::note_msi_bound(owner_task);
     }
     Ok(Bound { gen, serial, cpu, throttled, msi: msi.map(|(m, _)| m) })
@@ -330,6 +342,10 @@ fn store(fresh: IrqBinding) -> Result<(IrqBinding, u32, u64), BindError> {
 /// ownership, pending route and controller write share the hold.
 pub fn irq_ack_unmask_cap<C: IrqChip>(chip: &C, irq: u32, gen: u32, enable: bool) -> Result<Ack, StaleBinding> {
     lines::ack_unmask_cap(chip, irq, gen, enable)
+}
+
+pub fn irq_ack_message(gen: u32) -> Result<Ack, StaleBinding> {
+    lines::ack_message(gen)
 }
 
 /// A copied interrupt event of port `r` went to thread `tid` ([`lines::book_delivered`]): its next wait on `r` acknowledges the line. The notice of a moved vector is an event type of its own, and no delivery.
@@ -510,19 +526,36 @@ fn take_binding<C: IrqChip>(chip: &C, irq: u32, owner_task: u32, serial: Option<
 /// line), so another thread waiting there for the line learns it is gone.
 /// `false` when there was no such binding.
 pub fn irq_remove<C: IrqChip>(chip: &C, irq: u32, owner_task: u32) -> bool {
-    revoked(take_binding(chip, irq, owner_task, None), irq, owner_task)
+    end_binding(chip, irq, owner_task, Status::Revoked)
 }
 
 /// [`irq_remove`] of the binding with `serial` only: a newer bind of the same task is left alone. Safe from the timer interrupt: the
 /// callees take irq-saving locks and atomics, as a delivery does.
 pub fn irq_remove_generation<C: IrqChip>(chip: &C, irq: u32, owner_task: u32, serial: u64) -> bool {
-    revoked(take_binding(chip, irq, owner_task, Some(serial)), irq, owner_task)
+    tell_gone(take_binding(chip, irq, owner_task, Some(serial)), irq, owner_task, Status::Revoked)
 }
 
-fn revoked(removed: Option<IrqBinding>, irq: u32, owner_task: u32) -> bool {
+/// The task that binds the wired `line`.
+pub fn irq_line_owner(line: u32) -> Option<u32> {
+    IRQ_BINDINGS.lock_irqsave().wired(line).map(|e| e.view().owner_task)
+}
+
+/// The binding of `line` ends when `ends` says so of its owner, and the owner is told `why`: `NoDevice` when the device that raised it
+/// left the bus, `Revoked` when another device raises it now.
+pub fn irq_line_gone<C: IrqChip>(chip: &C, line: u32, why: Status, ends: impl Fn(u32) -> bool) {
+    if let Some(owner) = irq_line_owner(line).filter(|&o| ends(o)) {
+        end_binding(chip, line, owner, why);
+    }
+}
+
+/// End `owner_task`'s binding of `irq` and tell its port why.
+pub(crate) fn end_binding<C: IrqChip>(chip: &C, irq: u32, owner_task: u32, why: Status) -> bool {
+    tell_gone(take_binding(chip, irq, owner_task, None), irq, owner_task, why)
+}
+
+fn tell_gone(removed: Option<IrqBinding>, irq: u32, owner_task: u32, why: Status) -> bool {
     let Some(b) = removed else { return false };
-    let code = azos_abi::error::Status::Revoked as u16;
-    let _ = port_bound_gone(b.port, b.epoch, PortSourceKind::Irq(irq), owner_task, b.key, u64::from(irq), code);
+    let _ = port_bound_gone(b.port, b.epoch, PortSourceKind::Irq(irq), owner_task, b.key, u64::from(irq), why as u16);
     true
 }
 
@@ -586,9 +619,10 @@ fn msi_unissue(slot: u32, vector: u32, reused: bool) {
     }
 }
 
-/// Say a vector was kept (outside every lock: the decision log may write).
+/// Say a vector was kept (outside every lock: the decision log may write), and mask the table entry that raises it.
 fn msi_kept_note(owner: u32, slot: u32, vector: u32) {
     numbers::record_msi_vector(Verdict::Place, owner, vector, slot, numbers::MsiWhy::Kept);
+    crate::msi_bind::silence(slot);
 }
 
 /// A line grant refused: recorded (`Rule::LineGrant`).
@@ -673,7 +707,11 @@ fn msi_take(owner: u32, slot: u32, cpu: u32) -> Result<(Msi, bool), BindError> {
         msi_unissue(slot, id, kept.is_some());
         return Err(BindError::Route);
     }
-    match (ops.message)(id, cpu, azos_arch_api::MSI_RID_NONE) {
+    let rid = match lines::slot_function(slot) {
+        Some((rid, _)) if !cfg!(feature = "msi-no-requester-canary") => u32::from(rid),
+        _ => azos_arch_api::MSI_RID_NONE,
+    };
+    match (ops.message)(id, cpu, rid) {
         Some((address, data)) => Ok((Msi { address, data, id }, kept.is_some())),
         None => {
             msi_unissue(slot, id, kept.is_some());
@@ -705,17 +743,30 @@ const _: () = {
     assert!(irq_line_grantable(32) && irq_line_grantable(1019), "an SPI is not grantable");
 };
 
-/// Mint the bind seed for a grantable wired line. Only a successful bind issues a nonzero generation.
+/// Mint the bind seed for a grantable wired line while `free` says ring 3 may have it, asked under the table's lock. Only a successful
+/// bind issues a nonzero generation.
 pub fn irq_grant_cap(
     tid: u32,
     irq: u32,
     perms: crate::cap::CapPerms,
+    free: &dyn Fn(u32) -> bool,
+) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
+    irq_grant_cap_classes(tid, irq, perms, 0, free)
+}
+
+/// [`irq_grant_cap`] whose capability names the op classes of `classes` (bit n is class n); 0 names none beyond the global ones.
+pub fn irq_grant_cap_classes(
+    tid: u32,
+    irq: u32,
+    perms: crate::cap::CapPerms,
+    classes: u64,
+    free: &dyn Fn(u32) -> bool,
 ) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
     if !irq_line_grantable(irq) {
         line_refused(tid, irq, numbers::LineWhy::PastController);
         return None;
     }
-    crate::cap_store::grant::<crate::cap::targets::Irq>(tid, perms, binding_resource(irq, 0))
+    crate::cap_store::grant_classes_live::<crate::cap::targets::Irq>(tid, perms, binding_resource(irq, 0), classes, &|_| free(irq))
 }
 
 
@@ -727,11 +778,21 @@ pub fn irq_grant_msi_cap(
     k: u32,
     perms: crate::cap::CapPerms,
 ) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
+    irq_grant_msi_cap_classes(tid, k, perms, 0)
+}
+
+/// [`irq_grant_msi_cap`] with the op classes of `classes`.
+pub fn irq_grant_msi_cap_classes(
+    tid: u32,
+    k: u32,
+    perms: crate::cap::CapPerms,
+    classes: u64,
+) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
     if k > 0xFFFF || !lines::msi_ops().is_some_and(|o| (o.supported)()) {
         line_refused(tid, k, numbers::LineWhy::NoMsi);
         return None;
     }
-    crate::cap_store::grant::<crate::cap::targets::Irq>(tid, perms, MSI_LINE | k)
+    crate::cap_store::grant_classes::<crate::cap::targets::Irq>(tid, perms, MSI_LINE | k, classes)
 }
 
 /// After the line was masked and completed (completed only, where [`lines::stays_open`]): mark the line in service in its descriptor and post one `PORT_EVENT_IRQ` to the binding's reserved entry in the port, which coalesces what the owner has not taken yet into the event's count. A line already in service posts too, so the count is every delivery. The line stays masked until the owner's ACK. A delivery that raced an unbind is dropped. No table lock is taken: a bind, an ACK or a throttle never holds an interrupt back.
@@ -814,7 +875,10 @@ pub fn post_moved() {
     loop {
         let n = lines::take_moved(&mut moved, &mut at);
         for &(port, epoch, key, irq, cpu) in &moved[..n] {
-            let _ = queue_moved(port, epoch, key, irq, cpu);
+            match crate::msi_bind::moved(irq, cpu) {
+                Some(owner) => { queue(port, epoch, irq, cpu, owner); }
+                None => { let _ = queue_moved(port, epoch, key, irq, cpu); }
+            }
         }
         if at >= MAX_IRQ_BINDINGS {
             break;
@@ -850,6 +914,7 @@ pub fn __irq_binding_for_tests(irq: u32) -> Option<IrqBinding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::AtomicBool;
     use crate::cap::objref::PORT;
     use crate::port::{self, PortCapError};
     use azos_sched::rt::IrqScRefusal;
@@ -1834,6 +1899,156 @@ mod tests {
         assert_eq!(RID.load(Ordering::Relaxed), azos_arch_api::MSI_RID_NONE);
     }
 
+    /// What the kernel's side of a function's table was asked: `(vector, message)`, `None` for a mask.
+    static ENTRIES: std::sync::Mutex<Vec<(u16, Option<(u64, u32)>)>> = std::sync::Mutex::new(Vec::new());
+    static WRITES: AtomicBool = AtomicBool::new(true);
+    const RID: u16 = 0x0308;
+
+    fn function_table(allowed: fn() -> bool) {
+        WRITES.store(true, Ordering::Relaxed);
+        ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        crate::msi_bind::set_table_hooks(crate::msi_bind::Hooks {
+            allowed,
+            vectors: |rid| if rid == RID { (3, 2) } else { (0, 2) },
+            program: |_, k, message, live| {
+                let ok = live() && WRITES.load(Ordering::Relaxed);
+                if ok {
+                    ENTRIES.lock().unwrap().push((k, Some(message)));
+                }
+                ok
+            },
+            mask: |_, k, gone| {
+                if gone() {
+                    ENTRIES.lock().unwrap().push((k, None));
+                }
+            },
+        });
+    }
+    /// Refusals of a vector past the ceiling recorded for `tid`.
+    fn numbers_of(tid: u32) -> usize {
+        records(Rule::MsiVector, Verdict::Refuse, tid, numbers::MsiWhy::OverCeiling.code())
+    }
+    fn entries() -> Vec<(u16, Option<(u64, u32)>)> {
+        core::mem::take(&mut *ENTRIES.lock().unwrap())
+    }
+
+    /// A function's vector: the message is asked for with the function's requester id, the kernel writes it, one task holds it,
+    /// and every end of the binding masks the entry before another bind writes it.
+    ///
+    /// **Canaries.** `msi-no-requester-canary` (interrupt remapping has no message for nobody), `msi-vector-shared-canary` (a
+    /// second task takes the vector too).
+    #[test]
+    fn function_vector_is_written() {
+        use crate::msi_bind::{self, MsiError};
+        let _g = setup();
+        msi_ops_installed();
+        let ops = lines::msi_ops().expect("installed");
+        set_msi_ops(MsiOps { message: |id, cpu, rid| (rid == u32::from(RID)).then_some((0xFEE0_0000 + cpu as u64 * 0x1000, id)), ..ops });
+        let chip = &CHIP;
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let take = |k, tid, cpu: u32| {
+            // Read by a build whose handlers run on a reservation.
+            azos_sched::shim_rt_set(tid, Ok((cpu as usize, false)));
+            msi_bind::bind(chip, RID, k, tid, r, 0x77, Route::Cpu(cpu))
+        };
+        function_table(|| false);
+        assert_eq!(take(0, OWNER, 1), Err(MsiError::Unsupported), "nothing confines a message");
+        function_table(|| true);
+        assert_eq!(take(3, OWNER, 1), Err(MsiError::NoVector), "past its table");
+        assert_eq!(take(2, OWNER, 1), Err(MsiError::OverCeiling), "past what its row grants");
+        assert_eq!(numbers_of(OWNER), 1, "and it is recorded");
+        assert_eq!(msi_bind::bind(chip, 7, 0, OWNER, r, 1, Route::Cpu(1)), Err(MsiError::NoVector), "a function with no table");
+        let id = take(1, OWNER, 2).expect("bound").msi.expect("a message").id;
+        assert_eq!(entries(), [(1, Some((0xFEE0_2000, id)))]);
+        assert_eq!(take(1, OTHER, 1), Err(MsiError::Bind(BindError::Busy)), "another task");
+        assert!(entries().is_empty(), "the refused bind touched the entry");
+        assert!(irq_msi_dispatch(id));
+        assert_eq!(key_of(r).map(|(key, ty, _)| (key, ty)), Ok((0x77, PORT_EVENT_IRQ)));
+        assert!(msi_bind::remove(chip, RID, 1, OWNER));
+        assert_eq!(entries(), [(1, None)]);
+        assert!(!irq_msi_dispatch(id), "a message on its way reaches nobody");
+        assert_eq!(take(1, OWNER, 0).expect("again").msi.map(|m| m.id), Some(id), "the function's own vector");
+        irq_unbind_all(chip, OWNER);
+        assert_eq!(entries(), [(1, Some((0xFEE0_0000, id))), (1, None)]);
+        WRITES.store(false, Ordering::Relaxed);
+        assert_eq!(take(0, OWNER, 0), Err(MsiError::NotWritten));
+        assert_eq!(irq_bindings_of(lines::function_slot(RID, 0).unwrap()), 0, "nothing stays bound");
+    }
+
+    /// A handle names one binding of a message: a second bind takes the next number, and after the last number every handle is swept
+    /// (`message_handle_goes_with_device`) and the first is taken again.
+    ///
+    /// **Mutation.** Leave the number at 0, or let it run past `MESSAGE_GEN_MAX` into the bits that say it is a message.
+    #[test]
+    fn message_numbers_come_round() {
+        let _g = setup();
+        msi_ops_installed();
+        function_table(|| true);
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let slot = |k| lines::function_slot(RID, k).unwrap();
+        let first = irq_bind_port_plain(slot(0), OWNER, r, 5, Route::Cpu(1)).expect("bound");
+        assert_eq!(irq_ack_message(first.gen), Ok(Ack::Unmask));
+        assert_eq!(irq_ack_message(0), Err(StaleBinding), "a slot the topology names has no number");
+        lines::set_messages_taken_for_tests(lines::MESSAGE_GEN_MAX);
+        let second = irq_bind_port_plain(slot(0), OWNER, r, 5, Route::Cpu(1)).expect("bound again");
+        assert_eq!(second.gen, 1);
+        assert_eq!(irq_ack_message(1), Ok(Ack::Unmask));
+        let other = irq_bind_port_plain(slot(1), OWNER, r, 6, Route::Cpu(1)).expect("another vector");
+        assert_eq!(other.gen, 2);
+        assert_eq!(irq_ack_message(lines::MESSAGE_GEN_MAX), Err(StaleBinding));
+    }
+
+    /// The kernel's reset of a function ends its bindings and no other's, and tells the port; a vector that moves to another CPU
+    /// has its entry written again and wakes its driver. **Mutation.** Leave `function_reset` out of the stop, or let `moved`
+    /// answer `None`.
+    #[test]
+    fn function_vector_follows_resets() {
+        use crate::msi_bind;
+        let _g = setup();
+        msi_ops_installed();
+        function_table(|| true);
+        let chip = &CHIP;
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let slot = lines::function_slot(RID, 0).unwrap();
+        let id = irq_bind_port_plain(slot, OWNER, r, 5, Route::Cpu(1)).expect("bound").msi.unwrap().id;
+        assert_eq!(irq_move_cpu(chip, 1, 3, false).msis, 1);
+        post_moved();
+        assert_eq!(entries(), [(0, Some((0xFEE0_3000, id)))]);
+        assert_eq!(key_of(r).map(|(key, ty, _)| (key, ty)), Ok((5, PORT_EVENT_IRQ)), "a message may have been lost");
+        msi_bind::function_reset(chip, RID + 1);
+        assert_eq!(irq_bindings_of(slot), 1);
+        msi_bind::function_reset(chip, RID);
+        assert_eq!(irq_bindings_of(slot), 0);
+        assert_eq!(key_of(r).map(|(key, ty, _)| (key, ty)), Ok((5, azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE)));
+    }
+
+    /// A device that left the bus ends the bindings of its messages and of its line, and says so: `NoDevice`, where an end the
+    /// holder can mend is `Revoked`. **Mutation.** Post one code for both.
+    #[test]
+    fn departed_device_says_so() {
+        use crate::msi_bind;
+        use azos_abi::error::Status;
+        let _g = setup();
+        msi_ops_installed();
+        function_table(|| true);
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let vector = lines::function_slot(RID, 1).unwrap();
+        let told = || port::port_poll_ref(r).map(|e| (e.key, e.source_type, e.code));
+        let gone = |key, why: Status| Ok((key, azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE, why as u16));
+        irq_bind_port_plain(vector, OWNER, r, 5, Route::Cpu(0)).expect("bound");
+        bind_plain(IRQ, OWNER, r, 6).expect("bound");
+        irq_line_gone(&CHIP, IRQ + 1, Status::NoDevice, |_| true);
+        irq_line_gone(&CHIP, IRQ, Status::NoDevice, |t| t != OWNER);
+        msi_bind::function_gone(&CHIP, RID);
+        assert_eq!(told(), gone(5, Status::NoDevice));
+        assert_eq!((irq_bindings_of(vector), irq_bindings_of(IRQ)), (0, 1), "another device's line, and one of another holder's");
+        irq_line_gone(&CHIP, IRQ, Status::NoDevice, |t| t == OWNER);
+        assert_eq!(told(), gone(6, Status::NoDevice));
+        irq_bind_port_plain(vector, OWNER, r, 7, Route::Cpu(0)).expect("bound");
+        msi_bind::function_reset(&CHIP, RID);
+        assert_eq!(told(), gone(7, Status::Revoked));
+    }
+
     /// An MSI slot takes a vector when it is bound, answers the message that
     /// raises it on the CPU asked for, delivers by vector to the port with the
     /// slot as its source id, and keeps the vector when the binding goes
@@ -2106,10 +2321,11 @@ mod tests {
         let tid = 13;
         azos_sched::shim_bind(tid, tid as usize);
         crate::cap_store::reset(tid);
-        assert!(irq_grant_cap(tid, 0, CapPerms::READ).is_none(), "line 0 means none");
-        assert!(irq_grant_cap(tid, 5000, CapPerms::READ).is_none(), "past the lines");
+        assert!(irq_grant_cap(tid, 0, CapPerms::READ, &|_| true).is_none(), "line 0 means none");
+        assert!(irq_grant_cap(tid, 5000, CapPerms::READ, &|_| true).is_none(), "past the lines");
         assert_eq!(records(Rule::LineGrant, Verdict::Refuse, tid, 5), 2);
-        assert!(irq_grant_cap(tid, 7, CapPerms::READ).is_some());
+        assert!(irq_grant_cap(tid, 7, CapPerms::READ, &|_| false).is_none(), "a device came between the look and the grant");
+        assert!(irq_grant_cap(tid, 7, CapPerms::READ, &|_| true).is_some());
     }
 
     /// A moved vector is told once, by an event of its own type that names the

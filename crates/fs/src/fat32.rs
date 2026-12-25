@@ -11,17 +11,31 @@ use super::fat32_dev as dev;
 
 #[path = "fat32_growth.rs"]
 mod growth;
-use growth::{gather, run_buf_make, write_loop, FileChain, RunBuf};
+use growth::{gather, make_empty, run_buf_make, write_loop, FileChain, RunBuf, There};
 #[path = "fat32_replay.rs"]
 mod replay;
 use replay::fat32_journal_recover;
 #[path = "fat32_writeback.rs"]
 mod writeback;
 pub use writeback::*;
+#[path = "fat32_remap.rs"]
+mod remap;
+pub use remap::*;
 
 /// Why a discard did not happen.
 pub use azos_drv_api::block::DiscardError;
 use azos_drv_api::block::BlockError;
+
+/// Where on the device the volume is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The first FAT32 partition, or the bare medium.
+    Search,
+    /// This partition and no other.
+    Only(u32),
+    /// On a partition the device does not have: nothing is mounted.
+    Absent,
+}
 
 /// The volume's device: 512-byte sectors and the medium's partition table.
 pub trait VolDev: Sync {
@@ -47,6 +61,7 @@ pub trait VolDev: Sync {
     /// Partitions as `(start, sectors)`.
     fn partition_count(&self) -> u32;
     fn partition(&self, index: u32) -> Option<(u64, u64)>;
+    fn place(&self) -> Place { Place::Search }
 }
 
 /// What differs between volumes, apart from the device.
@@ -174,6 +189,8 @@ const ATTR_LFN:       u8 = 0x0F;  // Long filename entry marker
 const FAT32_EOC: u32 = 0x0FFF_FFF8;  // End-of-chain marker
 /// Value written to the FAT to terminate a cluster chain (canonical EOC).
 const FAT32_END_OF_CHAIN: u32 = 0x0FFF_FFFF;
+/// A cluster no file may use: neither free nor in a chain.
+const FAT32_BAD: u32 = 0x0FFF_FFF7;
 /// First valid data cluster number (0 and 1 are reserved per the FAT spec).
 const FAT32_FIRST_DATA_CLUSTER: u32 = 2;
 
@@ -215,7 +232,7 @@ const DIRENT_ATTR_SUBDIR: u8 = ATTR_DIRECTORY;
 pub const FAT32_MAX_OPEN_FILES: usize = 16;
 const FAT32_MAX_PATH_DEPTH: usize = 8;
 
-/// Journal sector, inside the reserved region: clear of the boot sector (0), FSInfo (1) and the backup boot pair (6/7).
+/// Journal sector, counted in the volume's own sectors ([`Layout::journal`]), inside the reserved region: clear of the boot sector (0), FSInfo (1) and the backup boot pair (6/7).
 /// `validate_bpb` refuses a volume whose FSInfo or backup-boot sector aliases this one, or whose reserved region cannot hold it.
 pub const JOURNAL_SECTOR: u32 = 8;
 
@@ -319,13 +336,13 @@ fn journal_slot_name(name83: &[u8; 11]) -> [u8; JOURNAL_RESERVED_SIZE] {
 fn fat32_journal_write(v: &'static Vol, entry: &JournalEntry) -> Result<(), ()> {
     let mut buf = [0u8; SECTOR_SIZE];
     entry.to_sector(&mut buf);
-    write_sector(v, JOURNAL_SECTOR, &buf)
+    write_sector(v, v.journal_at.load(core::sync::atomic::Ordering::Relaxed), &buf)
 }
 
 /// Read the entry from [`JOURNAL_SECTOR`].
 fn fat32_journal_read(v: &'static Vol) -> Result<JournalEntry, ()> {
     let mut buf = [0u8; SECTOR_SIZE];
-    read_sector(v, JOURNAL_SECTOR, &mut buf)?;
+    read_sector(v, v.journal_at.load(core::sync::atomic::Ordering::Relaxed), &mut buf)?;
     Ok(JournalEntry::from_sector(&buf))
 }
 
@@ -414,7 +431,7 @@ struct Fat32Vol {
     bytes_per_clus: u32,
     fat_sz32:      u32,
     num_fats:      u8,
-    /// Data clusters from `tot_sec32`. [`chain_walk_limit`] uses it.
+    /// Data clusters from [`Layout::total`]. [`chain_walk_limit`] uses it.
     data_clusters: u32,
 }
 
@@ -498,8 +515,10 @@ pub struct Vol {
     write_gen: core::sync::atomic::AtomicU32,
     /// Same events as `write_gen`, in 64 bits so a stamp never comes back. Bumped after `write_gen`, and only after the write is in the cache and on the device.
     write_epoch: core::sync::atomic::AtomicU64,
-    /// `tot_sec32`, or `u64::MAX` while the mount is still reading the BPB.
+    /// [`Layout::total`], or `u64::MAX` while the mount is still reading the BPB.
     vol_sectors: core::sync::atomic::AtomicU64,
+    /// [`Layout::journal`] of the mounted volume.
+    journal_at: core::sync::atomic::AtomicU32,
     /// This mount wrote the dirty flag, so unmount owes the clear.
     volume_marked_dirty: core::sync::atomic::AtomicBool,
     mount_report: SpinLock<MountReport>,
@@ -525,6 +544,7 @@ pub struct Vol {
     lost: core::sync::atomic::AtomicBool,
     /// Something this mount was given to write did not reach the medium. Lost space alone is only `lost`.
     unwritten: core::sync::atomic::AtomicBool,
+    given_up: GivenUp,
     open_files: SpinLock<[OpenFileEntry; FAT32_MAX_OPEN_FILES]>,
     /// The turns of its files ([`crate::vfs::FileSystem::turns`]).
     files: crate::vfs::Turns,
@@ -578,6 +598,7 @@ impl Vol {
             write_gen: core::sync::atomic::AtomicU32::new(1),
             write_epoch: core::sync::atomic::AtomicU64::new(1),
             vol_sectors: core::sync::atomic::AtomicU64::new(u64::MAX),
+            journal_at: core::sync::atomic::AtomicU32::new(JOURNAL_SECTOR),
             volume_marked_dirty: core::sync::atomic::AtomicBool::new(false),
             mount_report: SpinLock::new(MountReport::new()),
             read_only: core::sync::atomic::AtomicBool::new(false),
@@ -591,6 +612,7 @@ impl Vol {
             discard_off: core::sync::atomic::AtomicBool::new(false),
             lost: core::sync::atomic::AtomicBool::new(false),
             unwritten: core::sync::atomic::AtomicBool::new(false),
+            given_up: GivenUp::new(),
             open_files: SpinLock::new([EMPTY_OPEN_FILE; FAT32_MAX_OPEN_FILES]),
             files: crate::vfs::Turns::new(),
             raw: crate::vfs::Turns::new(),
@@ -1082,7 +1104,8 @@ impl crate::bcache::BlockDev for BlkDev {
         // Quiet: `SECTOR_CACHE` is held, and the observer takes it.
         let r = match (req.op, req.data) {
             (BlockOp::Read, BlockData::Read(buf)) => v.dev().read_quiet(dev_lba(v, req.sector), req.count, buf),
-            (BlockOp::Write, BlockData::Write(buf)) if req.flags == 0 => v.dev().write_quiet(dev_lba(v, req.sector), req.count, buf),
+            (BlockOp::Write, BlockData::Write(buf)) if req.flags == 0 => v.dev().write_quiet(dev_lba(v, req.sector), req.count, buf)
+                .inspect(|_| v.given_up.written(req.sector, req.count)),
             // The epoch flush rides in the request.
             (BlockOp::Write, BlockData::Write(buf)) => return v.dev().write_run(
                 dev_lba(v, req.sector),
@@ -1090,7 +1113,7 @@ impl crate::bcache::BlockDev for BlkDev {
                 buf,
                 req.flags & FLAG_PREFLUSH != 0,
                 req.flags & FLAG_FUA != 0,
-            ),
+            ).inspect(|_| v.given_up.written(req.sector, req.count)),
             (BlockOp::Flush, _) => {
                 return flush_quiet(v).map_err(|e| match e {
                     FsError::Unsupported => BlockError::Unsupported,
@@ -1299,6 +1322,7 @@ fn wb_write_back(v: &'static Vol, _claim: &WbClaim, upto: u64, commit: bool) -> 
             f & azos_drv_api::block::FLAG_FUA != 0);
         match r {
             Ok(()) => {
+                v.given_up.written(run.lba, run.sectors);
                 let mut c = v.sector_cache.lock();
                 if run.flush_first { c.note_ordering_flush(); }
                 c.checkin(&run, true);
@@ -1408,9 +1432,15 @@ pub fn fat32_volume_base_on(v: &'static Vol) -> u64 {
     v.vol_base.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// `(start, length)`. Length 0 means the bare medium. A partition that fails the boot-sector check is skipped.
-fn select_volume(v: &'static Vol) -> (u64, u64) {
-    for i in 0..v.dev().partition_count() {
+/// `(start, length)`. Length 0 means the bare medium. A partition that fails the boot-sector check is skipped. `None`: the device names the volume's partition ([`VolDev::place`]) and it holds none.
+fn select_volume(v: &'static Vol) -> Option<(u64, u64)> {
+    let place = v.dev().place();
+    let among = match place {
+        Place::Search => 0..v.dev().partition_count(),
+        Place::Only(i) => i..i.saturating_add(1),
+        Place::Absent => 0..0,
+    };
+    for i in among {
         let (start, len) = match v.dev().partition(i) {
             Some(p) => p,
             None => continue,
@@ -1420,11 +1450,11 @@ fn select_volume(v: &'static Vol) -> (u64, u64) {
             continue;
         }
         let bpb = unsafe { &*(s0.as_ptr() as *const Fat32Bpb) };
-        if validate_bpb(bpb, &s0).is_ok() && (bpb.tot_sec32 as u64) <= len {
-            return (start, len);
+        if validate_bpb(bpb, &s0).is_ok_and(|l| l.total as u64 <= len) {
+            return Some((start, len));
         }
     }
-    (0, 0)
+    (place == Place::Search).then_some((0, 0))
 }
 
 #[inline]
@@ -1525,6 +1555,7 @@ pub fn fat32_cache_invalidate_all_on(v: &'static Vol) {
 
 /// Every device read of volume data goes through here, so the `fat-pi-io-probe` count sees all of them.
 fn dev_read(v: &'static Vol, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+    if v.given_up.covers(sector, count) { return Err(()); }
     if !(cfg!(feature = "fat-pi-run-unprobed-canary") && count > 1) {
         pi_io_probe();
     }
@@ -1607,10 +1638,26 @@ pub fn fat32_dirty_epochs_on(v: &'static Vol) -> usize {
 const BOOT_SIG_OFFSET: usize = 510;
 const BOOT_SIG: [u8; 2] = [0x55, 0xAA];
 
+/// Where a volume's parts are, in the 512-byte sectors every transfer counts in. The BPB counts in the volume's own, up to 4 KiB each.
+/// The table and the directories are arrays of bytes that do not care where a sector ends, so nothing past the mount knows the volume's size of one.
+#[derive(Clone, Copy)]
+struct Layout {
+    total: u32,
+    fat_start: u32,
+    fat_size: u32,
+    secs_per_clus: u32,
+    journal: u32,
+}
+
+const VOLUME_SECTOR_MAX: usize = 4096;
+/// 64 KiB, the largest cluster in use.
+const SECS_PER_CLUS_MAX: u32 = 128;
+
 /// Refuse a BPB this parser would misread. Lock not held.
-fn validate_bpb(bpb: &Fat32Bpb, sector0: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
-    // Every read here is into a 512-byte buffer.
-    if bpb.bytes_per_sec != 512 { return Err(()); }
+fn validate_bpb(bpb: &Fat32Bpb, sector0: &[u8; SECTOR_SIZE]) -> Result<Layout, ()> {
+    let own = bpb.bytes_per_sec as usize;
+    if !own.is_power_of_two() || own < SECTOR_SIZE || own > VOLUME_SECTOR_MAX { return Err(()); }
+    let per = (own / SECTOR_SIZE) as u32;
 
     // FAT12/16 fields. On FAT32 they are zero, because `fat_sz32` and the fields after it occupy those bytes.
     // The spec's "is this FAT32" test is these three being zero.
@@ -1631,8 +1678,7 @@ fn validate_bpb(bpb: &Fat32Bpb, sector0: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
     if bpb.ext_flags & 0x0080 != 0 { return Err(()); }
 
     let spc = bpb.sec_per_clus as u32;
-    // Power of two, 1..=128.
-    if spc == 0 || spc > 128 || (spc & (spc - 1)) != 0 { return Err(()); }
+    if !spc.is_power_of_two() || spc * per > SECS_PER_CLUS_MAX { return Err(()); }
 
     // Field checks pass on an all-zero sector. The spec's boot signature does not.
     if sector0[BOOT_SIG_OFFSET] != BOOT_SIG[0] || sector0[BOOT_SIG_OFFSET + 1] != BOOT_SIG[1] {
@@ -1646,7 +1692,15 @@ fn validate_bpb(bpb: &Fat32Bpb, sector0: &[u8; SECTOR_SIZE]) -> Result<(), ()> {
     if bpb.fs_info != 0xFFFF && bpb.fs_info as u32 == JOURNAL_SECTOR { return Err(()); }
     if bpb.bk_boot_sec != 0 && bpb.bk_boot_sec as u32 == JOURNAL_SECTOR { return Err(()); }
 
-    Ok(())
+    Ok(Layout {
+        // Past 2 TiB the numbers here do not fit.
+        total: bpb.tot_sec32.checked_mul(per).ok_or(())?,
+        fat_start: bpb.rsvd_sec_cnt as u32 * per,
+        fat_size: bpb.fat_sz32.checked_mul(per).ok_or(())?,
+        secs_per_clus: spc * per,
+        // Canary: on a volume of 4 KiB sectors this is the FSInfo.
+        journal: if cfg!(feature = "fat-4k-journal-canary") { JOURNAL_SECTOR } else { JOURNAL_SECTOR * per },
+    })
 }
 
 #[inline]
@@ -1683,13 +1737,14 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     fat32_cache_reset(v);
 
     // Chosen before the first read, on an empty cache, so no line holds the old base.
-    let (base, part_len) = select_volume(v);
+    let (base, part_len) = select_volume(v).ok_or(())?;
     v.vol_sectors.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     v.vol_base.store(base, core::sync::atomic::Ordering::Relaxed);
     // No free-count cache carries across a mount.
     free_count_invalidate(v);
     v.alloc_hint.store(0, core::sync::atomic::Ordering::Relaxed);
     held_reset(v);
+    v.given_up.reset();
     v.lost.store(false, core::sync::atomic::Ordering::Relaxed);
     v.unwritten.store(false, core::sync::atomic::Ordering::Relaxed);
 
@@ -1697,22 +1752,23 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     read_sector(v, 0, &mut sector0)?;
 
     let bpb = unsafe { &*(sector0.as_ptr() as *const Fat32Bpb) };
-    validate_bpb(bpb, &sector0)?;
-    // `tot_sec32` bounds every chain walk. A capacity of 0 means the device has not said.
+    let layout = validate_bpb(bpb, &sector0)?;
+    // `total` bounds every chain walk. A capacity of 0 means the device has not said.
     let medium = if part_len != 0 {
         part_len
     } else {
         v.dev().capacity_sectors().saturating_sub(base)
     };
-    if medium != 0 && bpb.tot_sec32 as u64 > medium && !cfg!(feature = "fat-medium-bound-canary") {
+    if medium != 0 && layout.total as u64 > medium && !cfg!(feature = "fat-medium-bound-canary") {
         return Err(());
     }
-    v.vol_sectors.store(bpb.tot_sec32 as u64, core::sync::atomic::Ordering::Relaxed);
+    v.vol_sectors.store(layout.total as u64, core::sync::atomic::Ordering::Relaxed);
+    v.journal_at.store(layout.journal, core::sync::atomic::Ordering::Relaxed);
 
-    let spc = bpb.sec_per_clus as u32;
-    let fat_start  = bpb.rsvd_sec_cnt as u32;
+    let spc = layout.secs_per_clus;
+    let fat_start  = layout.fat_start;
     let data_start = match (bpb.num_fats as u32)
-        .checked_mul(bpb.fat_sz32)
+        .checked_mul(layout.fat_size)
         .and_then(|f| fat_start.checked_add(f))
     {
         Some(v) => v,
@@ -1720,7 +1776,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     };
     let root_clus  = bpb.root_clus;
     // The root must be a cluster of this data region.
-    let data_clusters = bpb.tot_sec32.saturating_sub(data_start) / spc;
+    let data_clusters = layout.total.saturating_sub(data_start) / spc;
     if root_clus < FAT32_FIRST_DATA_CLUSTER
         || root_clus - FAT32_FIRST_DATA_CLUSTER >= data_clusters
     {
@@ -1733,11 +1789,11 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     fv.root_cluster   = root_clus;
     fv.secs_per_clus  = spc;
     fv.bytes_per_clus = spc * 512;
-    fv.fat_sz32       = bpb.fat_sz32;
+    fv.fat_sz32       = layout.fat_size;
     fv.num_fats       = bpb.num_fats;
     fv.mounted        = true;
-    // Published before any walk. `saturating_sub`: reserved+FAT may exceed `tot_sec32`.
-    fv.data_clusters  = bpb.tot_sec32.saturating_sub(data_start) / spc;
+    // Published before any walk. `saturating_sub`: reserved+FAT may exceed `total`.
+    fv.data_clusters  = data_clusters;
     // One word per pair, so a reader never mixes `spc` from one mount with `data_start` from another.
     {
         use core::sync::atomic::Ordering::Release;
@@ -1776,6 +1832,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
 
     // After recovery, so the scan does not judge chains recovery just linked or freed. A medium that cannot be flagged still mounts.
     let mut rep = MountReport::new();
+    rep.replay_unfinished = !recovered;
     (rep.unclean, rep.hard_error) = volume_state(v);
     if rep.unclean || rep.hard_error || journal_busy {
         let removable = matches!(v.sector_cache, VolCache::Removable(_));
@@ -1791,11 +1848,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     if rep.checked && rep.limited && !rep.complete {
         azos_records::kprintln!("[FAT32] check: stopped at a limit; lost clusters not reclaimed");
     }
-    let verdict = match check_verdict(&rep, CHECK_FAILED_REFUSE, matches!(v.sector_cache, VolCache::Removable(_))) {
-        CheckVerdict::Serve if !recovered => if CHECK_FAILED_REFUSE { CheckVerdict::Refuse } else { CheckVerdict::ReadOnly },
-        verdict => verdict,
-    };
-    match verdict {
+    match check_verdict(&rep, CHECK_FAILED_REFUSE, matches!(v.sector_cache, VolCache::Removable(_))) {
         CheckVerdict::Serve => {}
         CheckVerdict::ReadOnly => {
             rep.read_only = true;
@@ -1889,6 +1942,8 @@ pub struct MountReport {
     pub read_only: bool,
     /// Check failed. Not mounted.
     pub refused: bool,
+    /// A journal record could not be replayed or cleared: served read-only, the record kept for the next mount.
+    pub replay_unfinished: bool,
 }
 
 impl MountReport {
@@ -1897,6 +1952,7 @@ impl MountReport {
             unclean: false, checked: false, complete: false, fat_mismatch: 0,
             lost_clusters: 0, reclaimed: 0, cross_linked: 0, broken_chains: 0,
             marked_dirty: false, hard_error: false, limited: false, read_only: false, refused: false,
+            replay_unfinished: false,
         }
     }
 
@@ -1920,8 +1976,10 @@ pub enum CheckVerdict {
 
 /// `refuse` is `FS_CHECK_FAILED_REFUSE`. A scan stopped at its own limit vouches for nothing.
 /// A removable volume is then read-only. The internal volume is still served: refusing writes would be a denial of service.
+/// An unfinished replay is an I/O failure, not damage the check found: that alone never refuses the volume, and the next mount replays.
 pub fn check_verdict(rep: &MountReport, refuse: bool, removable: bool) -> CheckVerdict {
     match (rep.failed(), refuse) {
+        (false, _) if rep.replay_unfinished => CheckVerdict::ReadOnly,
         (false, _) if removable && rep.checked && rep.limited && !rep.complete
             && !cfg!(feature = "fat-low-hardening-canary") => CheckVerdict::ReadOnly,
         (false, _) => CheckVerdict::Serve,
@@ -2110,6 +2168,30 @@ fn check_scan_dir(
     stack: &mut alloc::vec::Vec<u32>,
     rep: &mut MountReport,
 ) -> Result<(), ()> {
+    for_each_child(v, dir, |_, _, c, is_dir| {
+        // Canary: a file's chain is not claimed (live data looks lost).
+        let fresh = if cfg!(feature = "fat-check-no-mark-canary") && !is_dir {
+            false
+        } else {
+            check_mark_chain(v, c, marks, rep)?
+        };
+        if is_dir {
+            if !fresh { return Err(()); }
+            if stack.try_reserve(1).is_err() {
+                rep.limited = true;
+                return Err(());
+            }
+            stack.push(c);
+        }
+        Ok(())
+    })
+}
+
+/// `f(sector, offset, first cluster, is a directory)` for each child `dir` names that has a chain: not "." or "..", not an empty
+/// file. `Err`: a broken chain, a sector that does not read, or `f`'s own.
+fn for_each_child(
+    v: &'static Vol, dir: u32, mut f: impl FnMut(u32, u16, u32, bool) -> Result<(), ()>,
+) -> Result<(), ()> {
     let (spc, data_start, fat_sz32, data_clusters) = {
         let fv = v.fat32.lock();
         (fv.secs_per_clus, fv.data_start, fv.fat_sz32, fv.data_clusters)
@@ -2117,7 +2199,8 @@ fn check_scan_dir(
     let mut walk = ChainWalk::for_volume(fat_sz32, data_clusters);
     let mut cluster = dir;
     loop {
-        if !marks.valid(cluster) || !walk.visit(cluster) { return Err(()); }
+        let valid = cluster >= FAT32_FIRST_DATA_CLUSTER && cluster - FAT32_FIRST_DATA_CLUSTER < data_clusters;
+        if !valid || !walk.visit(cluster) { return Err(()); }
         let first = cluster_first_sector(data_start, cluster, spc).ok_or(())?;
         for s in 0..spc {
             let mut buf = [0u8; SECTOR_SIZE];
@@ -2143,20 +2226,7 @@ fn check_scan_dir(
                 let c = ((hi as u32) << 16) | lo as u32;
                 // An empty file names no cluster.
                 if c == 0 { continue; }
-                // Canary: a file's chain is not claimed (live data looks lost).
-                let fresh = if cfg!(feature = "fat-check-no-mark-canary") && !is_dir {
-                    false
-                } else {
-                    check_mark_chain(v, c, marks, rep)?
-                };
-                if is_dir {
-                    if !fresh { return Err(()); }
-                    if stack.try_reserve(1).is_err() {
-                        rep.limited = true;
-                        return Err(());
-                    }
-                    stack.push(c);
-                }
+                f(first + s, off as u16, c, is_dir)?;
             }
         }
         let next = fat32_next_cluster(v, cluster)?;
@@ -2238,7 +2308,7 @@ fn check_reclaim_lost(v: &'static Vol, marks: &Marks, reclaim: bool, rep: &mut M
                 let raw = u32::from_le_bytes(sec[o..o + 4].try_into().unwrap());
                 let v = raw & 0x0FFF_FFFF;
                 // Free, or the bad-cluster mark: not ours to give back.
-                if v == 0 || v == 0x0FFF_FFF7 || marks.get(cluster) { continue; }
+                if v == 0 || v == FAT32_BAD || marks.get(cluster) { continue; }
                 rep.lost_clusters += 1;
                 if reclaim {
                     sec[o..o + 4].copy_from_slice(&(raw & 0xF000_0000).to_le_bytes());
@@ -2355,7 +2425,9 @@ fn read_run_cached(v: &'static Vol, first: u32, run: u32, dst: &mut [u8], retain
     };
     let o = hit as usize * SECTOR_SIZE;
     crate::census::count(crate::census::DEV_READS);
-    dev_read(v, (first + hit) as u64, run - hit, &mut dst[o..])?;
+    if dev_read(v, (first + hit) as u64, run - hit, &mut dst[o..]).is_err() {
+        return read_singly(v, first + hit, &mut dst[o..], retain);
+    }
     for k in hit..run {
         let o = k as usize * SECTOR_SIZE;
         let mut c = v.sector_cache.lock();
@@ -2499,11 +2571,9 @@ impl FatWindow {
         let sector = self.fat_start.checked_add(cluster / FAT32_ENTRIES_PER_SECTOR).ok_or(())?;
         if self.buf.is_none() || self.sector != sector {
             let buf = self.buf.insert([0u8; SECTOR_SIZE]);
-            if !v.sector_cache.lock().lookup(sector as u64, buf) {
-                if read_sector(v, sector, buf).is_err() {
-                    self.buf = None;
-                    return Err(());
-                }
+            if read_sector(v, sector, buf).is_err() {
+                self.buf = None;
+                return Err(());
             }
             self.sector = sector;
         }
@@ -2536,10 +2606,7 @@ pub fn fat32_read_chain_on(v: &'static Vol, start_cluster: u32, out_buf: &mut [u
         if !walk.visit(cluster) { break; }
 
         // A crafted cluster that maps nowhere. Stop rather than invent a sector.
-        let first_sector = match cluster_first_sector(data_start, cluster, spc) {
-            Some(v) => v,
-            None => break,
-        };
+        let Some(first_sector) = cluster_first_sector(data_start, cluster, spc) else { break };
 
         // A contiguous run is one device read into `out_buf`. A short cluster or a break goes sector by sector.
         // One token taken before the read covers every install. A write in flight makes all of them refuse.
@@ -2859,6 +2926,7 @@ fn write_sector_device(v: &'static Vol, sector: u32, buf: &[u8]) -> Result<(), (
     if cfg!(feature = "write-gen-early-canary") { write_gen_bump(v); }
     pi_io_probe();
     let r = v.dev().write_quiet(dev_lba(v, sector as u64), (buf.len() / SECTOR_SIZE) as u32, buf);
+    if r.is_ok() { v.given_up.written(sector as u64, (buf.len() / SECTOR_SIZE) as u32); }
     for (k, one) in buf.chunks_exact(SECTOR_SIZE).enumerate() {
         let line = sector as u64 + k as u64;
         if r.is_err() {
@@ -2877,7 +2945,7 @@ fn write_sector_device(v: &'static Vol, sector: u32, buf: &[u8]) -> Result<(), (
     Ok(())
 }
 
-/// Write `cluster`'s entry in every FAT copy. The upper 4 bits stay. Claims the sector. Never call it while holding a claim.
+/// Write `cluster`'s entry in every FAT copy. The upper 4 bits stay. Claims the sector. Never call it while holding a claim, but by [`data_run_claim`].
 fn fat32_write_fat_entry(v: &'static Vol, cluster: u32, value: u32) -> Result<(), ()> {
     let _claim = fat_sector_claim(v, cluster / FAT32_ENTRIES_PER_SECTOR);
     fat32_write_fat_entry_claimed(v, cluster, value)
@@ -3095,7 +3163,9 @@ fn free_chain_unlocked(v: &'static Vol, start: u32) -> Result<(), ()> {
     while cluster >= FAT32_FIRST_DATA_CLUSTER && cluster < FAT32_EOC {
         if !walk.visit(cluster) { break; }
         let next = fat32_next_cluster(v, cluster)?;
-        fat32_write_fat_entry(v, cluster, 0)?;
+        // A bad cluster links nothing: its mark stays, and what followed it is lost.
+        if next == FAT32_BAD { return Err(()); }
+        fat32_write_fat_entry(v, cluster, freed_entry(v, cluster))?;
         cluster = next;
     }
     Ok(())
@@ -3221,9 +3291,8 @@ fn release_held(v: &'static Vol, upto: u64, durable: bool) -> usize {
             match h.iter_mut().find(|s| s.first != 0 && s.epoch <= upto) {
                 Some(s) => {
                     v.held_clusters.fetch_sub(s.clusters, core::sync::atomic::Ordering::Relaxed);
-                    let f = s.first;
-                    *s = HeldChain { first: 0, clusters: 0, epoch: 0 };
-                    f
+                    s.epoch = RELEASING;
+                    s.first
                 }
                 None => break,
             }
@@ -3238,12 +3307,12 @@ fn release_held(v: &'static Vol, upto: u64, durable: bool) -> usize {
             }
             batch.issue(v);
         }
-        leak_on_err(v, free_chain_unlocked(v, first));
+        release_one(v, first);
     }
     if held != 0 {
         batch.issue(v);
         for &first in &waiting[..held] {
-            leak_on_err(v, free_chain_unlocked(v, first));
+            release_one(v, first);
         }
     }
     n
@@ -3737,8 +3806,8 @@ fn fat32_write_chain_from(v: &'static Vol, fc: u32, data: &[u8], bytes_per_clus:
 
 /// Create or overwrite, then flush. Create journals, writes the chain, then the dirent. A PENDING `WRITE_DIR` is discarded, so the dirent must not land first.
 /// Overwrite builds the new chain, records it with the old dirent, then points the dirent at the new chain and frees the old one. A crash after the record is replayed.
-fn write_file_at_in(v: &'static Vol, f: &FName, data: &[u8], only_new: bool) -> Result<(), ()> {
-    write_file_journaled(v, f, data, only_new)?;
+fn write_file_at_in(v: &'static Vol, f: &FName, data: &[u8], there: There) -> Result<(), ()> {
+    write_file_journaled(v, f, data, there)?;
     // `Err` means not written, and the data was. `Unsupported` is reported by fsync and sync, which are the calls that claim durability.
     match device_flush(v) {
         Ok(()) | Err(FsError::Unsupported) => Ok(()),
@@ -3748,24 +3817,23 @@ fn write_file_at_in(v: &'static Vol, f: &FName, data: &[u8], only_new: bool) -> 
 
 /// No final flush under write-back. A cut leaves the old file or the new one. Which one waits for fsync, sync, or the age bound.
 fn write_file_queued_at(v: &'static Vol, f: &FName, data: &[u8]) -> Result<(), ()> {
-    write_file_queued_at_in(v, f, data, false)
+    write_file_queued_at_in(v, f, data, There::Replace)
 }
 
-fn write_file_queued_at_in(v: &'static Vol, f: &FName, data: &[u8], only_new: bool) -> Result<(), ()> {
+fn write_file_queued_at_in(v: &'static Vol, f: &FName, data: &[u8], there: There) -> Result<(), ()> {
     if !wb_active(v) || cfg!(feature = "wb-close-flushes-canary") {
-        return write_file_at_in(v, f, data, only_new);
+        return write_file_at_in(v, f, data, there);
     }
-    write_file_journaled(v, f, data, only_new)
+    write_file_journaled(v, f, data, there)
 }
 
-/// `only_new` leaves an existing entry and returns `Ok`, decided under the claim.
-fn write_file_journaled(v: &'static Vol, f: &FName, data: &[u8], only_new: bool) -> Result<(), ()> {
+fn write_file_journaled(v: &'static Vol, f: &FName, data: &[u8], there: There) -> Result<(), ()> {
     if !v.fat32.lock().mounted { return Err(()); }
     // Again after, for a page dirtied while the new file was being made.
     cache_forget(v, &f.key);
     // The chain is built before the claim. Nothing names it until the record. A chain whose entry has gone is given back.
     let bpc = v.fat32.lock().bytes_per_clus as usize;
-    let prebuilt = if !only_new && !data.is_empty() && bpc != 0
+    let prebuilt = if there == There::Replace && !data.is_empty() && bpc != 0
         && !cfg!(feature = "fat-write-claim-wide-canary")
         && lookup_entry(v, f.dir, &f.name).is_ok()
     {
@@ -3776,7 +3844,7 @@ fn write_file_journaled(v: &'static Vol, f: &FName, data: &[u8], only_new: bool)
     let r = {
         let _raw = v.raw.one(v.fs, &f.key);
         let _m = mutation_claim(v);
-        if only_new && lookup_entry(v, f.dir, &f.name).is_ok() { return Ok(()); }
+        if there != There::Replace && lookup_entry(v, f.dir, &f.name).is_ok() { return there.taken(); }
         write_file_journaled_inner(v, f, data, prebuilt)
     };
     cache_forget(v, &f.key);
@@ -4103,6 +4171,7 @@ pub fn fat32_sync_checked_on(v: &'static Vol) -> Result<(), FsError> {
     if v.lost.load(core::sync::atomic::Ordering::Relaxed) && !wb_active(v) { mark_lost_dirty(v); }
     journal_settle(v).map_err(|()| FsError::Io)?;
     device_flush(v)?;
+    if remap_given_up(v, false) { device_flush(v)?; }
     wb_take_error(v)?;
     paged
 }
@@ -4363,11 +4432,13 @@ pub fn fat32_unmount_on(v: &'static Vol, _vol: Volume) -> Result<(), FsError> {
     }
     // Dirty pages go out first. The clean flag below promises there are none.
     let mut written = fat32_sync_on(v).is_ok();
+    // The next mount knows nothing of the sectors given up. One this pass neither moves nor cuts off is unwritten, and keeps the volume dirty.
+    remap_given_up(v, true);
     // Held chains were freed into a new epoch. Write it, or the invalidation below drops the frees.
     if v.sector_cache.lock().dirty_count() > 0 {
         written &= device_flush(v).is_ok();
     }
-    written &= !v.unwritten.load(core::sync::atomic::Ordering::Relaxed);
+    written &= !v.unwritten.load(core::sync::atomic::Ordering::Relaxed) && !v.given_up.any();
     // Clean only with nothing still held. The flag promises no lost space.
     let clean = written && was_mounted && fat32_held_clusters_on(v) == 0 && fat32_journal_idle_on(v)
         && !v.lost.load(core::sync::atomic::Ordering::Relaxed);
@@ -5697,6 +5768,8 @@ impl crate::vfs::FileSystem for Fat32Fs {
         fat32_flush_done(t).map(|r| r.map_err(fs_err))
     }
 
+    fn names_fold(&self) -> bool { true }
+
     /// Canonical path. A leading, trailing, or doubled slash names nothing.
     #[inline]
     fn key_for(&self, name: &[u8]) -> Option<crate::vfs::InodeKey> {
@@ -5841,6 +5914,10 @@ impl crate::vfs::FileSystem for Fat32Fs {
         read_named(v, key, offset, dst, !crate::vfs::page_cache_installed())
     }
 
+    fn read_before_error(&self, key: &crate::vfs::InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, crate::vfs::FsErr> {
+        read_before_error(self.vol, key, offset, dst)
+    }
+
     // No `read_with`: what the page cache does not hold comes from the device, which fills a buffer.
 
     #[inline]
@@ -5857,12 +5934,9 @@ impl crate::vfs::FileSystem for Fat32Fs {
     }
 
     /// An empty file, only when no entry exists. An existing entry is left alone.
-    fn create(&self, key: &crate::vfs::InodeKey) -> Result<(), crate::vfs::FsErr> {
-        let v = self.vol;
-        let f = FName::of_key(v, key).map_err(fs_err)?;
-        // Queued under write-back. Durable at fsync or sync.
-        write_file_queued_at_in(v, &f, &[], true).map_err(|()| crate::vfs::FsErr::Io)
-    }
+    fn create(&self, key: &crate::vfs::InodeKey) -> Result<(), crate::vfs::FsErr> { make_empty(self.vol, key, There::Keep) }
+
+    fn create_new(&self, key: &crate::vfs::InodeKey) -> Result<(), crate::vfs::FsErr> { make_empty(self.vol, key, There::Refuse) }
 
     /// Zero resets in place, a shrink cuts, a grow writes zeros and a failure cuts back. 4 GiB or more is `NoSpace`. A directory is `Invalid`.
     fn truncate(&self, key: &crate::vfs::InodeKey, len: u64) -> Result<(), crate::vfs::FsErr> {

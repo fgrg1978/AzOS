@@ -3,6 +3,7 @@
 # arch-aarch64: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 tools/lint/bti_pads*	arch-aarch64
 tools/lint/aarch64_fp_free_check.sh	arch-aarch64
+tools/lint/a53_*.py	arch-aarch64
 tools/lint/bti_pads.tsv	arch-aarch64
 config/arch/Kconfig.isa-aarch64	arch-aarch64
 sdk/targets/aarch64-unknown-azos.json	arch-aarch64

@@ -9,10 +9,10 @@
 gate_rows_aarch64_lent_revoke_canary() {
 aarch64_lent_revoke_canary() {
     local log="$ROW_DIR/boot.log" img="$ROW_DIR/kernel.img" disk="$ROW_DIR/disk.img"
-    if ! a64_kbuild "qemu" || ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
+    if ! a64_kbuild "qemu" || ! try_disk $AZOS_OUT/build/disk-aarch64-ipctest.img; then
         printf "  %-26s" "aarch64 lent memory revoke canary..."; bad; echo "      the aarch64 kernel or the ipctest disk did not build"; return
     fi
-    cp "$A64_IMG" "$img"; cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+    cp "$A64_IMG" "$img"; row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$img" \
         -append canary=shm-revoke-skip -global virtio-mmio.force-legacy=false \
@@ -37,7 +37,7 @@ rv_lent_revoke_canary() {
     if ! kbuild "qemu"; then
         printf "  %-26s" "riscv64 lent memory revoke canary..."; bad; echo "      the riscv64 kernel did not build"; return
     fi
-    cp "$KERNEL" "$kimg"; cp "$AZOS_OUT/build/disk-ipctest.img.pristine" "$disk"
+    cp "$KERNEL" "$kimg"; row_disk "$AZOS_OUT/build/disk-ipctest.img" "$disk"
     par_ready
     "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" \
         -append canary=shm-revoke-skip -global virtio-mmio.force-legacy=false \

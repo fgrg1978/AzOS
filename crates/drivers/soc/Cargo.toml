@@ -19,6 +19,7 @@ register windows owned by the providers (azos_drvkit::Mmio), host-tested via tes
 [dependencies]
 azos_devif = { workspace = true }
 azos_drvkit = { workspace = true }
+azos_dtb = { workspace = true }
 
 [features]
 # Gate canary only: every manager does the register write first and commits

@@ -122,6 +122,28 @@ mod mix {
         assert_eq!(samples(&out), [1_000, -1_000]);
     }
 
+    /// A gain that moves gets there in even steps and is the new one from the last frame of the ramp on, whatever pieces
+    /// the period comes in. Both samples of a frame have one gain.
+    #[test]
+    fn gain_ramp_has_no_step() {
+        let (from, to) = (GAIN_UNITY, headroom_gain(2));
+        let pass = |pieces: &[usize]| {
+            let (mut acc, mut at) = (vec![0i32; 2048], 0);
+            for &n in pieces {
+                let ramp = mixer::Ramp { from, to, at: at as u32, of: 1024 };
+                mixer::accumulate_ramp(&mut acc[2 * at..2 * (at + n)], &pcm(&vec![30_000; 2 * n]), 2, ramp);
+                at += n;
+            }
+            acc
+        };
+        let whole = pass(&[1024]);
+        assert!(whole.chunks(2).all(|f| f[0] == f[1]));
+        assert!((29_980..30_000).contains(&whole[0]), "starts beside the old gain: {}", whole[0]);
+        assert_eq!(whole[2046], (30_000 * to as i32) >> 15, "ends at the new one");
+        assert!(whole.chunks(2).zip(whole[2..].chunks(2)).all(|(a, b)| (0..=11).contains(&(a[0] - b[0]))), "a step");
+        assert_eq!(pass(&[1, 700, 323]), whole);
+    }
+
     /// The accumulator size is the one `server.rs` budgets passes by.
     #[test]
     fn the_pass_holds_a_period_of_eight_thousand_samples() {
@@ -355,6 +377,36 @@ mod streams {
         assert_eq!(w.borrow().dev_closes, 1);
         let line = w.borrow().logs.iter().find(|l| l.contains("playback ended")).cloned().expect("the stream's summary");
         assert!(line.ends_with(", most streams at once 2\n") && line.starts_with("[audiod] playback ended: periods "), "{line:?}");
+    }
+
+    /// Another program's sound turns a playing stream down over a period, not between two samples, and up again when it
+    /// has gone. The new stream starts at its own gain.
+    #[test]
+    fn second_stream_is_no_click() {
+        let (mut srv, w) = server();
+        let a = Client::new(&w, 7, [1, 2, 3], &big());
+        let b = Client::new(&w, 8, [11, 12, 13], &big());
+        ok(a.open(&mut srv, big()));
+        ok(b.open(&mut srv, big()));
+        let mut heard = Vec::new();
+        // The device takes two periods a pass.
+        let mut pass = |srv: &mut _| {
+            assert!(a.post(0, 1024, 9_000) && a.post(1, 1024, 9_000));
+            pump(srv, &w, 1, 5);
+            a.returned();
+            heard.extend(w.borrow_mut().take_played());
+        };
+        ok(call(&mut srv, 7, |s| s.start()));
+        pass(&mut srv);
+        // B feeds nothing: what is heard is A at its gain.
+        ok(call(&mut srv, 8, |s| s.start()));
+        pass(&mut srv);
+        ok(call(&mut srv, 8, |s| s.stop()));
+        pass(&mut srv);
+        assert!(heard.contains(&9_000) && heard.contains(&5_999), "A alone, and A beside B");
+        let steps = heard.windows(2).map(|p| (i32::from(p[0]) - i32::from(p[1])).abs());
+        assert!(steps.max() <= Some(4), "a click");
+        assert_eq!(heard.last(), Some(&9_000), "back where it was");
     }
 
     /// A stream that runs dry underruns alone: its next returned period is

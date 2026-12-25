@@ -167,9 +167,8 @@ pub(crate) fn sha256_follows(bit: u64) -> bool {
     }
 }
 
-/// What the CPU has and the kernel never switches on for ring 3, so a set bit would promise an instruction that faults. riscv64 V needs U-mode `sstatus.VS`, x86 CET needs `IA32_U_CET`. Each leaves this mask in the change that makes ring 3 able to use it.
+/// What the CPU has and the kernel never switches on for ring 3, so a set bit would promise an instruction that faults. x86 CET needs `IA32_U_CET`. Each leaves this mask in the change that makes ring 3 able to use it.
 const RING3_OFF: u64 = match super::isa::ISA_CODE {
-    super::isa::ISA_RISCV64 => azos_abi::vdso::HWCAP_RV_V,
     super::isa::ISA_X86_64 => azos_abi::vdso::HWCAP_X86_CET_IBT | azos_abi::vdso::HWCAP_X86_CET_SHSTK,
     _ => 0,
 };
@@ -186,10 +185,9 @@ pub(crate) fn detect_hwcap() -> u64 {
         use azos_arch::sysregs::{read_sctlr_el1, SCTLR_EL1_ATA0, SCTLR_EL1_ENIA};
         let regs = azos_arch::cpu::features::read_id_regs();
         let f = regs.features();
-        // PAuth, BTI, MTE and SVE read the enable, not a constant.
+        // PAuth, MTE and SVE read the enable, not a constant; BTI, what the loader asks before it maps text guarded.
         let sctlr = read_sctlr_el1();
         let pauth_on = sctlr & SCTLR_EL1_ENIA != 0;
-        let bti_on = azos_arch::mmu::user_text_is_guarded();
         let mte_on = sctlr & SCTLR_EL1_ATA0 != 0 && azos_arch::mmu::mair_has_tagged_normal();
         let sve_on = crate::entry::aarch64::fp::EL0_SVE_UNTRAPPED;
         let mte = p::MTE.gate(f.mte) && mte_on;
@@ -197,7 +195,7 @@ pub(crate) fn detect_hwcap() -> u64 {
          (p::PMULL.gate(f.pmull), HWCAP_A64_PMULL), (p::SHA2.gate(f.sha2), HWCAP_A64_SHA2),
          (p::LSE.gate(f.lse), HWCAP_A64_ATOMICS),
          (p::PAUTH.gate(f.pauth) && pauth_on, HWCAP_A64_PAUTH),
-         (p::BTI.gate(f.bti) && bti_on, HWCAP_A64_BTI),
+         (azos_arch_api::Mmu::guards_user_text(&azos_arch::ARCH), HWCAP_A64_BTI),
          (mte, HWCAP_A64_MTE), (mte && f.mte_sync, HWCAP_A64_MTE_SYNC),
          (p::SVE.gate(regs.sve()) && sve_on, HWCAP_A64_SVE)]
             .iter()
@@ -229,8 +227,10 @@ pub(crate) fn detect_hwcap() -> u64 {
     };
     #[cfg(target_arch = "riscv64")]
     let h = {
-        use azos_abi::vdso::HWCAP_RV_ZBB;
+        use azos_abi::vdso::{HWCAP_RV_V, HWCAP_RV_ZBB};
         let h = DTB_HWCAP.load(core::sync::atomic::Ordering::Acquire);
+        // V reads the enable: the first-use trap and the per-task save, which need the width checked.
+        let h = if azos_arch::fp::user_v_ready() && !canary!("rv-hwcap-v-early") { h } else { h & !HWCAP_RV_V };
         // As if the device tree's cpu@0 spoke for every CPU.
         if canary!("asym-hwcap-boot-only") { h | HWCAP_RV_ZBB } else { h }
     };
@@ -307,14 +307,8 @@ fn pmu_hwcap() -> u64 {
 /// riscv64 boot: record the device-tree ISA every CPU declares for
 /// [`detect_hwcap`].
 #[cfg(target_arch = "riscv64")]
-pub(crate) fn note_dtb_isa(zbb: bool, zbc: bool, zknh: bool, v: bool) {
-    use azos_abi::vdso::*;
-    let mut h = 0u64;
-    for (on, bit) in [(zbb, HWCAP_RV_ZBB), (zbc, HWCAP_RV_ZBC), (zknh, HWCAP_RV_ZKNH), (v, HWCAP_RV_V)] {
-        if on {
-            h |= bit;
-        }
-    }
+pub(crate) fn note_dtb_isa(bits: &[(bool, u64)]) {
+    let h = bits.iter().fold(0, |h, &(on, bit)| if on { h | bit } else { h });
     DTB_HWCAP.store(h, core::sync::atomic::Ordering::Release);
 }
 
@@ -364,6 +358,9 @@ fn print_hwcap(h: u64) {
     let names: &[(u64, &str)] = &[
         (HWCAP_RV_ZBB, "zbb"), (HWCAP_RV_ZBC, "zbc"), (HWCAP_RV_V, "v"), (HWCAP_RV_ZKNH, "zknh"),
         (HWCAP_RV_PMU_CYCLES, "pmu-cycles"), (HWCAP_RV_PMU_INSTR, "pmu-instr"),
+        (HWCAP_RV_FD, "fd"), (HWCAP_RV_ZBA, "zba"), (HWCAP_RV_ZBS, "zbs"), (HWCAP_RV_ZICOND, "zicond"),
+        (HWCAP_RV_ZFA, "zfa"), (HWCAP_RV_ZFH, "zfh"), (HWCAP_RV_ZCB, "zcb"), (HWCAP_RV_ZAWRS, "zawrs"),
+        (HWCAP_RV_ZACAS, "zacas"), (HWCAP_RV_ZTSO, "ztso"),
     ];
     #[cfg(target_arch = "x86_64")]
     let names: &[(u64, &str)] = &[
@@ -552,6 +549,17 @@ pub(crate) fn install_ring3_seams() {
                 let Some((t, fd)) = fd_open(file) else { return STALE };
                 fd_close_unlocked(t, fd) as i64
             }
+            fn withdraw(&self, file: i32) -> bool {
+                azos_fs::fd_withdraw(&mut *KERNEL_FD_TABLE.lock(), file).is_some()
+            }
+            fn close_withdrawn(&self, at: u32) -> bool {
+                let t = KERNEL_FD_TABLE.lock();
+                if azos_fs::fd_step_under_way(&*t, at as i32) {
+                    return false;
+                }
+                let _ = fd_close_unlocked(t, at as i32);
+                true
+            }
             fn read(&self, file: i32, place: azos_abi::fs::Place, dst: &mut [u8]) -> i64 {
                 let Some((t, fd)) = fd_open(file) else { return STALE };
                 fd_transfer(t, fd, place, false, dst.as_mut_ptr(), dst.len())
@@ -616,6 +624,9 @@ pub(crate) fn install_ring3_seams() {
                 azos_fs::vfs::vfs_stat_beneath(root, path).map(|st| st.native()).map_err(azos_fs::FsErr::errno)
             }
 
+            fn names_fold(&self, path: &[u8]) -> Option<usize> {
+                azos_fs::vfs::vfs_names_fold(path)
+            }
             fn rmdir(&self, root: &[u8], path: &[u8]) -> i64 {
                 match azos_fs::vfs::vfs_rmdir_beneath(root, path) { Ok(()) => 0, Err(e) => e.errno() }
             }
@@ -774,7 +785,7 @@ pub(crate) fn install_ring3_seams() {
             }
             #[cfg(feature = "boot-slots")]
             fn az_raise_floor(name: &[u8], epoch: u32) -> bool {
-                azos_ota::ota_admit_mod_floor(name, epoch)
+                !canary!("az-floor-unkept") && azos_ota::ota_admit_mod_floor(name, epoch)
             }
             #[cfg(not(feature = "boot-slots"))]
             fn az_floor(_: &[u8]) -> Option<u32> {
@@ -782,7 +793,7 @@ pub(crate) fn install_ring3_seams() {
             }
             #[cfg(not(feature = "boot-slots"))]
             fn az_raise_floor(_: &[u8], _: u32) -> bool {
-                true
+                !canary!("az-floor-unkept")
             }
             #[cfg(not(feature = "boot-slots"))]
             azos_records::kwarn!("[AZ] no BOOT_SLOTS: native modules have no rollback floor");
@@ -842,6 +853,7 @@ pub(crate) fn install_ring3_seams() {
         azos_actuation::gate::motor_served(e.toward_safe, e.wheel, e.tid)
     }
     azos_syscall::motor_host::set_provider_check(motor_served);
+    super::install_target::install();
     fn donation_floored(tid: u32) {
         azos_syscall::topo_sched::record_refusal(azos_syscall::topo_sched::SITE_DONATION_FLOOR, tid);
     }
@@ -868,6 +880,7 @@ pub(crate) fn install_ring3_seams() {
     // Installed here: a core crate may not depend on `fs`.
     #[cfg(feature = "effect-gate")]
     azos_fs::set_delete_gate(azos_actuation::delete_gate);
+    azos_fs::vfs::set_unmount_hook(azos_caps::file_cap::volume_gone);
     // An io_ring motor or PWM entry goes through the same halt rule.
     azos_ipc::io_ring::io_ring_register_ops(&azos_syscall::ioring_ops::KERNEL_IORING_OPS);
     if !canary!("ring-child-end-silent") {
@@ -898,6 +911,17 @@ azos_ktest::ktest! {
     fn hwcap_hides_what_ring3_cannot_use() {
         if azos_mm::vdso::vdso_hwcap() & RING3_OFF != 0 {
             return Err("the published hwcap carries an extension nothing enables for ring 3");
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let published = azos_mm::vdso::vdso_hwcap() & azos_abi::vdso::HWCAP_RV_V != 0;
+            let dt_v = DTB_HWCAP.load(core::sync::atomic::Ordering::Acquire) & azos_abi::vdso::HWCAP_RV_V != 0;
+            if published && !azos_arch::fp::user_v_ready() {
+                return Err("the published hwcap carries V without the first-use trap and its save");
+            }
+            if !published && dt_v && azos_arch::fp::user_v_ready() {
+                return Err("V is usable by ring 3 but the hwcap word was built without it");
+            }
         }
         Ok(())
     }

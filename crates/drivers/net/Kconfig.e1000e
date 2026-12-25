@@ -4,7 +4,8 @@
 
 config DRV_E1000E
     # cargo-feature: e1000e
-    bool "Intel e1000e Ethernet (82574L, I217/I218/I219) over PCIe"
+    bool "Intel e1000e Ethernet (82574L) over PCIe"
+    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
     default n
     depends on DRV_PCI
     help
@@ -18,6 +19,6 @@ config DRV_E1000E
       IMSIC, aarch64 GICv3 ITS, x86_64 local APIC) and are polled
       otherwise. No offloads, no jumbo frames, one queue for every CPU.
       Validated on the QEMU model only (`-device e1000e,netdev=...`, an
-      82574L); the I219 needs the PHY/ME bring-up of a real board, which is
-      not done. n: the driver is not compiled and the NIC table holds board
+      82574L). The PCH LAN parts (I217, I218, I219) are not bound: they need
+      a PHY and management-engine bring-up this driver does not do. n: the driver is not compiled and the NIC table holds board
       Ethernet and virtio-net only.

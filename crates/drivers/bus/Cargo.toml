@@ -20,6 +20,16 @@ rpi5 = []
 # VisionFive 2's, the Raspberry Pi 5 RP1's, Intel LPSS) instead of the QEMU
 # simulation (src/i2c.rs).
 i2c-dw = []
+# Kconfig I2C_SIM: the simulated I2C devices of a QEMU build with no
+# controller driver (src/i2c.rs). Off, the buses answer nothing.
+i2c-sim = []
+# Canary of src/i2c.rs: the simulated devices are registered without i2c-sim.
+i2c-sim-always-canary = []
+# Kconfig SMBUS_I801: the SMBus host controller of Intel chipsets
+# (src/smbus_i801.rs) as one more I2C bus (src/smbus.rs).
+smbus-i801 = ["azos_drv_base/pc-ports"]
+# Canary of src/smbus_i801.rs: a transaction is set up and never started.
+smbus-no-start-canary = []
 # Kconfig SPI_PL022 / SPI_DESIGNWARE: the ARM PL022 and the DesignWare APB
 # SSI SPI masters the hardware bus binds (src/spi_pl022.rs, src/spi_dw.rs)
 # instead of the simulation (src/spi.rs).
@@ -58,6 +68,8 @@ spi-step-single-hold-canary = []
 spi-stall-wall-clock-canary = []
 spi-floor-fallback-canary = []
 spi-floor-policy-canary = []
+# Canary of src/i2c_txn.rs: the presence probe writes a 0x00 byte again.
+i2c-detect-write-canary = []
 # Kconfig CAN_LOOPBACK: the CAN controller with no wire (src/can.rs).
 can-loopback = []
 # Kconfig CAN_MCP2515: the MCP2515 on SPI behind the CAN controller

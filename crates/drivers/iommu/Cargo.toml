@@ -32,6 +32,16 @@ owed-empty-canary = []
 owed-kept-canary = []
 # Gate canary only: registers past the mapped window are accessed anyway.
 vtd-window-canary = []
+# Host canary only: a VT-d unit without ECAP.PT is refused (`vtd_no_pt_confines` goes red).
+vtd-needs-pt-canary = []
+# Host canary only: the pass-through type is used whether the unit has it or not
+# (`vtd_no_pt_identity` goes red).
+vtd-pt-assumed-canary = []
+# Host canary only: a requester id is taken for the unit's device id whatever `iommu-map` says
+# (`a_map_row_translates` goes red).
+rid-untranslated-canary = []
+# Host canary only: a device id two functions have confines each of them (`shared_id_is_no_route` goes red).
+shared-id-canary = []
 # Host canary only: `IoDomain::is_empty` answers true with mappings in the
 # table (`a_domain_with_a_mapping_left_is_not_handed_to_ring_3` goes red).
 domain-empty-canary = []

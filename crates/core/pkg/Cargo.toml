@@ -13,6 +13,7 @@ azos_limits = { package = "azos_limits_sys", path = "../limits/sys" }
 azos_topology = { path = "../topology" }
 azos_decision = { path = "../decision" }
 azos_devif = { path = "../devif" }
+azos_hwbus_match = { path = "../hwbus-match" }
 
 [features]
 # Canaries of the host suite and the gate; never in a shipped build.
@@ -30,6 +31,10 @@ pkg-image-canary = []
 # whose signer holds no `endpoint:` warrant for a name still imports it.
 pkg-import-canary = []
 pkg-receive-canary = []
+# A row takes a device its package's `[driver]` does not match.
+pkg-driver-match-canary = []
+# A selector may pick its device by its place on the bus (`#N`).
+pkg-selector-order-canary = []
 # Skips the auditor certification: a row takes the auditor role under a signer
 # whose ceiling does not certify auditors.
 pkg-auditor-ceiling-canary = []

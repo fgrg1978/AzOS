@@ -44,6 +44,18 @@ if lint "hwbus id file list"; then
     fi
 fi
 
+# gate-slot: api_surface_lint 45
+# Every hosted device interface names a driver the gate runs (tools/lint/driver_matrix.py).
+if lint "driver matrix lint"; then
+    printf "  %-26s" "driver matrix lint..."
+    if out="$(python3 tools/lint/driver_matrix.py --self-test 2>&1 && python3 tools/lint/driver_matrix.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+
 # gate-slot: api_surface_lint 60
 # Nothing writes into the checkout (tools/lint/out_dir_lint.py): its canary first,
 # then the tree.

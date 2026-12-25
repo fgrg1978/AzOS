@@ -22,6 +22,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering as AO};
 mod shared;
 use shared::*;
 
+mod fork;
+
 /// Exit code when the orphan saw `want` adopt it.
 const ORPHAN_ADOPTED: i32 = 0x5A;
 /// Exit code when that did not happen before the deadline.
@@ -78,6 +80,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         }
         b"read-into-code" => read_into_code(),
         b"call-rodata" => call_rodata(),
+        b"off-pad" => jump_off_pad(),
         b"aslr-where" => aslr_where(),
         b"aslr-stack" => {
             let local = 0u8;
@@ -93,6 +96,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         b"mmap-none" => mmap_store(sys::Prot::NONE),
         b"udp-server" => udp_server(num(2) as u32, num(3) as u16),
         b"foreign" => foreign(),
+        b"foreign-fork" => fork::run(),
         b"orphan-mid" => {
             let pid = spawn_child(&[b"orphan-leaf", arg(2)]);
             sys::exit(if pid > 0 { 0 } else { 1 })
@@ -106,8 +110,25 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         b"stream-child" | b"stream-leaf" => stream(mode, arg(2), arg(3)),
         b"stream-rekey" => wait_for_rekey(),
         b"seed" => sys::exit(i32::from(sys::rand::fill_any(&mut [0; 16]).is_err())),
+        // arch-only: the vector register file of riscv64 V.
+        #[cfg(target_arch = "riscv64")]
+        b"vzero" => vzero(),
         _ => sys::exit(99),
     }
+}
+
+/// The first vector instruction of a new process is the CSR read in `dump`: it traps, and the kernel hands over a
+/// file in which every register and CSR is zero, whatever the hart held for the task before.
+// arch-only: the vector register file of riscv64 V.
+#[cfg(target_arch = "riscv64")]
+fn vzero() -> ! {
+    if !vregs::present() {
+        sys::exit(VZERO_NO_V)
+    }
+    let mut got = [0u64; 32 * vregs::ELEMS];
+    let (vl, vtype, vcsr) = vregs::dump(&mut got);
+    let zero = vl == 0 && vtype == 0 && vcsr == 0 && got.iter().all(|&x| x == 0);
+    sys::exit(if zero { VZERO_OK } else { VZERO_DIRTY })
 }
 
 fn stream(mode: &[u8], parent: &[u8], ancestor: &[u8]) -> ! {
@@ -254,7 +275,7 @@ fn fault_udf() -> ! {
 /// A bss `static` would be mapped at load and charged to the row budget. The parent measures these maps.
 fn touch(pages: usize, code: i32) -> ! {
     for _ in 0..pages {
-        let a = map_word(sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE);
+        let a = map_word(sys::page_size() as u64, sys::Prot::READ_WRITE);
         if a <= 0 {
             break;
         }
@@ -263,15 +284,12 @@ fn touch(pages: usize, code: i32) -> ! {
     sys::exit(code)
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 4096]);
-static mut STACKS: [Stack; 2] = [const { Stack([0; 4096]) }; 2];
+static STACKS: [sys::Claim<sys::thread::Stack<4096>>; 2] = [const { sys::Claim::new(sys::thread::Stack::new()) }; 2];
 static SPIN: AtomicU64 = AtomicU64::new(0);
 
-/// Exit 3 if the thread cannot be created. The parent treats 3 as a failed spawn.
+/// Start `entry` on stack `i`, once each. Exit 3 if the thread cannot be created. The parent treats 3 as a failed spawn.
 fn spawn_thread(entry: sys::ThreadEntry, i: usize) {
-    let top = core::ptr::addr_of_mut!(STACKS) as usize + (i + 1) * core::mem::size_of::<Stack>();
-    if sys::thread::create(entry, top, 0, core::ptr::null_mut()).is_err() {
+    if STACKS[i].take().is_none_or(|s| sys::thread::create(entry, s, 0).is_err()) {
         sys::exit(3);
     }
 }
@@ -279,14 +297,19 @@ fn spawn_thread(entry: sys::ThreadEntry, i: usize) {
 /// The clear word of the one thread [`thread_refused`] has at a time.
 static ONE: AtomicU32 = AtomicU32::new(0);
 
+#[repr(C, align(16))]
+struct OneStack([u8; 4096]);
+static mut ONE_STACK: OneStack = OneStack([0; 4096]);
+
 extern "C" fn t_exit(_z: u64, _stack: u64, _arg: u64) -> ! {
     sys::thread_exit(0)
 }
 
 fn start_one() -> Result<sys::Cap<sys::targets::Thread>, azos_abi::call_error::ThreadError> {
     ONE.store(u32::MAX, AO::Release);
-    let top = core::ptr::addr_of_mut!(STACKS) as usize + core::mem::size_of::<Stack>();
-    sys::thread::create(t_exit, top, 0, ONE.as_ptr())
+    let top = core::ptr::addr_of_mut!(ONE_STACK) as usize + core::mem::size_of::<OneStack>();
+    // SAFETY: one thread at a time runs on ONE_STACK: the last one ended when `one_ended` saw its word, a static, cleared.
+    unsafe { sys::thread::create_with_tls(t_exit, top, 0, ONE.as_ptr(), 0) }
 }
 
 /// Until the kernel cleared the word: the thread has ended, one that never ran a user instruction too.
@@ -304,8 +327,8 @@ fn one_ended() -> bool {
 /// Keeps the handle of each thread it makes until the table is full. The thread refused then ends alone: this process goes on, and
 /// once a slot is free it makes another. Exit 7; else which step failed. Ended by the refused thread, it exits with that thread's code.
 fn thread_refused() -> ! {
-    // No build has more slots.
-    const MOST: usize = 1 << azos_abi::cap::CapHandle::SLOT_BITS;
+    // No build has more slots (Kconfig MAX_CAPS_PER_TASK).
+    const MOST: usize = 1024;
     let mut last = 0;
     for _ in 0..=MOST {
         match start_one() {
@@ -425,6 +448,18 @@ fn call_rodata() -> ! {
     // its first fetch and never returns.
     let f: extern "C" fn() = unsafe { core::mem::transmute(ro) };
     f();
+    sys::exit(0x66)
+}
+
+/// Branch to an instruction of this program that is no landing pad. Where the kernel maps marked text guarded the process dies;
+/// elsewhere it goes on and exits.
+fn jump_off_pad() -> ! {
+    // arch-only: per-page landing pads are aarch64's (FEAT_BTI).
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: the target is the next instruction.
+    unsafe {
+        core::arch::asm!("adr {t}, 2f", "br {t}", "2:", "nop", t = out(reg) _, options(nostack))
+    };
     sys::exit(0x66)
 }
 

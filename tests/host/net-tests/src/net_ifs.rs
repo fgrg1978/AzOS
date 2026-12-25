@@ -643,3 +643,23 @@ fn a_packet_send_is_pinned_to_the_links_own_mac_ethertype_and_mtu() {
     let own = frame([0xff; 6], MAC_A, PTP, b"y");
     assert_eq!(socket::socket_send(fd, &own) as usize, own.len(), "mirror: eth0's own frame passes");
 }
+
+/// A datagram the NIC has no room for answers `Again`, and any other refusal -1: only the first is worth another try.
+/// Mutant `datagram-full-is-dead`: both are -1.
+#[test]
+fn full_ring_says_again() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _s = begin();
+    let sock = crate::udp::bind(5353);
+    assert!(sock >= 0);
+    let send = || crate::udp::sendto(sock, &[10, 1, 0, 255], 9, b"x");
+    raw::FULL.store(true, SeqCst);
+    raw::REFUSE.store(1, SeqCst);
+    assert_eq!(send(), ip::SEND_FULL);
+    assert_eq!(send(), 0);
+    raw::FULL.store(false, SeqCst);
+    raw::REFUSE.store(1, SeqCst);
+    assert_eq!(send(), -1);
+    crate::udp::unbind(sock);
+    raw::reset();
+}

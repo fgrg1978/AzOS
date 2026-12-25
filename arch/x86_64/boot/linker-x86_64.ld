@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only */
 /* SPDX-FileCopyrightText: 2026 Fernando Rodriguez */
 /* An unnamed section inherits the previous VMA-LMA gap. An orphan with LMA = VMA is not loadable. */
+/* From `_text_start` to `_rodata_end` padding goes inside a section: between two it belongs to none, and the loader chooses its bytes. `elf_page_perms.py --covered` checks it. */
 
 OUTPUT_ARCH(i386:x86-64)
 ENTRY(_start)
@@ -22,7 +23,7 @@ SECTIONS
 
     . = ALIGN(4K);
     _text_start = .;
-    .text : AT(ADDR(.text) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.text.boot)) *(.text .text.*) }
+    .text : AT(ADDR(.text) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.text.boot)) *(.text .text.*) . = ALIGN(4K); }
     /* Inside `_text_start.._text_end`, so W^X covers it. FILL(0): a stray jump traps. */
     . = ALIGN(4K);
     .text.patch_pool : AT(ADDR(.text.patch_pool) - KERNEL_VA_OFFSET_LITERAL)
@@ -32,6 +33,7 @@ SECTIONS
         FILL(0)
         . += DEFINED(__patch_pool_bytes) ? __patch_pool_bytes : 0;
         __patch_pool_end = .;
+        . = ALIGN(4K);
     }
     _text_end = .;
 
@@ -45,12 +47,11 @@ SECTIONS
         KEEP(*(.secure_boot_pubkey))
     }
     .azos_image_id : AT(ADDR(.azos_image_id) - KERNEL_VA_OFFSET_LITERAL) { QUAD(0) QUAD(0) QUAD(0) QUAD(0) }
-    .eh_frame_hdr : AT(ADDR(.eh_frame_hdr) - KERNEL_VA_OFFSET_LITERAL) { *(.eh_frame_hdr) }
-    .eh_frame : AT(ADDR(.eh_frame) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.eh_frame)) }
+    .eh_frame_hdr : AT(ADDR(.eh_frame_hdr) - KERNEL_VA_OFFSET_LITERAL) { *(.eh_frame_hdr) . = ALIGN(8); }
+    .eh_frame : AT(ADDR(.eh_frame) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.eh_frame)) . = ALIGN(4K); }
     . = ALIGN(4K);
     __azos_keys_start = .;
-    .azos_keys : AT(ADDR(.azos_keys) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.azos_keys)) }
-    __azos_keys_end = .;
+    .azos_keys : AT(ADDR(.azos_keys) - KERNEL_VA_OFFSET_LITERAL) { KEEP(*(.azos_keys)) __azos_keys_end = .; . = ALIGN(8); }
 
     /* KEEP: nothing references an entry. */
     . = ALIGN(8);
@@ -60,6 +61,7 @@ SECTIONS
         KEEP(*(.azos_patch))
         KEEP(*(__patchable_function_entries))
         __azos_patch_end = .;
+        . = ALIGN(8);
     }
     /* Named so an orphan does not keep LMA = VMA. Boot adds the slide to each R_X86_64_RELATIVE before the jump. */
     . = ALIGN(8);
@@ -70,9 +72,9 @@ SECTIONS
         __rela_end = .;
     }
     .dynsym   : AT(ADDR(.dynsym) - KERNEL_VA_OFFSET_LITERAL)   { *(.dynsym) }
-    .gnu.hash : AT(ADDR(.gnu.hash) - KERNEL_VA_OFFSET_LITERAL) { *(.gnu.hash) }
+    .gnu.hash : AT(ADDR(.gnu.hash) - KERNEL_VA_OFFSET_LITERAL) { *(.gnu.hash) . = ALIGN(8); }
     .hash     : AT(ADDR(.hash) - KERNEL_VA_OFFSET_LITERAL)     { *(.hash) }
-    .dynstr   : AT(ADDR(.dynstr) - KERNEL_VA_OFFSET_LITERAL)   { *(.dynstr) }
+    .dynstr   : AT(ADDR(.dynstr) - KERNEL_VA_OFFSET_LITERAL)   { *(.dynstr) . = ALIGN(4K); }
     /* Relocatable entries carry SHF_WRITE. Put them on their own pages within the boot's RO range. */
     .azos_ktest : AT(ADDR(.azos_ktest) - KERNEL_VA_OFFSET_LITERAL) ALIGN(4K) {
         __start_azos_ktest = .; KEEP(*(azos_ktest)) __stop_azos_ktest = .;
@@ -119,6 +121,8 @@ SECTIONS
 /* A drift against `azos_arch::mmu::KERNEL_VA_OFFSET` fails to link. */
 ASSERT(_kernel_va_offset_check == KERNEL_VA_OFFSET_LITERAL,
     "linker-x86_64.ld's KERNEL_VA_OFFSET_LITERAL disagrees with arch-x86_64::mmu::KERNEL_VA_OFFSET")
+ASSERT(_kernel_end - _text_start <= _x86_image_max_check,
+    "the x86_64 kernel image, .bss included, is larger than Kconfig X86_IMAGE_MAX_MIB: raise it, or only the boot CPU would run")
 ASSERT(_kernel_end - KERNEL_VA_OFFSET_LITERAL <= 0x40000000,
     "the x86_64 image must end in the first GiB: the AP start tables (smp.rs) map that GiB only")
 ASSERT(!DEFINED(SECURE_BOOT_PUBKEY) || (SECURE_BOOT_PUBKEY >= _rodata_start && SECURE_BOOT_PUBKEY < _rodata_end),

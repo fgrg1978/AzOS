@@ -105,6 +105,19 @@ const ICX: &[CState] = &[CState::new("C1E", 0x01, 4, 4), CState::new("C6", 0x20,
 const SPR: &[CState] = &[CState::new("C1E", 0x01, 2, 4), CState::new("C6", 0x20, 290, 800)];
 const ADL: &[CState] =
     &[CState::new("C1E", 0x01, 2, 4), CState::new("C6", 0x20, 220, 600), CState::new("C10", 0x60, 680, 2000)];
+/// Goldmont and Goldmont Plus. The firmware sets the exit of C6 and deeper in the package IRTL registers, which nothing here reads.
+const BXT: &[CState] = &[CState::new("C1E", 0x01, 10, 20)];
+const DNV: &[CState] = &[CState::new("C1E", 0x01, 10, 20), CState::new("C6", 0x20, 50, 500)];
+const SNR: &[CState] = &[CState::new("C1E", 0x01, 15, 25), CState::new("C6", 0x20, 130, 500)];
+/// Alder Lake-N: Gracemont cores alone.
+const GMT: &[CState] =
+    &[CState::new("C1E", 0x01, 2, 4), CState::new("C6", 0x20, 195, 585), CState::new("C10", 0x60, 660, 1980)];
+const MTL: &[CState] =
+    &[CState::new("C1E", 0x01, 1, 1), CState::new("C6", 0x20, 140, 420), CState::new("C10", 0x60, 310, 930)];
+const GRR: &[CState] = &[CState::new("C1E", 0x01, 2, 10), CState::new("C6S", 0x22, 140, 500)];
+/// Sierra Forest and Clearwater Forest.
+const SRF: &[CState] =
+    &[CState::new("C1E", 0x01, 2, 10), CState::new("C6S", 0x22, 270, 700), CState::new("C6SP", 0x23, 310, 900)];
 /// `MWAITX` hint 0 is C1. A store to the monitored line can wake the CPU.
 const AMD: &[CState] = &[CState::new("C1", 0x00, 1, 2)];
 
@@ -125,6 +138,20 @@ fn intel_table(model: u16) -> Option<&'static [CState]> {
         0x8F | 0xCF => SPR,
 
         0x97 | 0x9A | 0xB7 | 0xBA | 0xBF => ADL,
+
+        0xAA => MTL,
+
+        0x5C | 0x7A => BXT,
+
+        0x5F => DNV,
+
+        0x86 => SNR,
+
+        0xBE => GMT,
+
+        0xB6 => GRR,
+
+        0xAF | 0xDD => SRF,
         _ => return None,
     })
 }

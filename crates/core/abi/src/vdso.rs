@@ -38,11 +38,8 @@
 //! declares; each `hw` module carries a `const` assertion proving that
 //! (`same_2mib_slot` below is the shared check), so a moved or added
 //! device that collides fails the board's own build instead of silently
-//! losing the vDSO. K1 (`RAM_BASE == 0`) cannot be proven disjoint by any
-//! address in VPN\[2\]=0 — see `crates/core/mm/src/vmm.rs`'s
-//! `kernel_entry_collision` doc and `crates/core/sched/src/process.rs`'s
-//! `USER_STACK_TOP` doc for why that is a pre-existing, documented, and
-//! (for now) accepted condition, not something this constant can fix.
+//! losing the vDSO. Where RAM starts at 0 the kernel maps it above the user
+//! half (riscv64 `RV_LINEAR_HIGH`, x86_64), clear of this page.
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where this kernel maps the vDSO page when it does not move it (Kconfig
@@ -364,7 +361,8 @@ pub const VTP_SW_PREEMPTED: usize = 32;
 /// `u32`: the `ready_site` tag of the task's last dispatch, for a person to read. Its values name places in one
 /// kernel build and have no stable meaning.
 pub const VTP_LAST_READY_SITE: usize = 40;
-/// `u32`: bit `t` set when a sensor endpoint for type `t` was bound.
+/// `u32`: bit `i` set while slot `i` is bound: from the `Sensor::bind_vdso` that named it to the first publication after
+/// the capability it was made with is gone, which clears the bit and the slot.
 pub const VTP_SENSOR_MASK: usize = 44;
 /// `u64`: publications of the page.
 pub const VTP_PUBLISHES: usize = 48;
@@ -379,7 +377,8 @@ pub const VTP_SENSOR_STRIDE: usize = 64;
 pub const VTP_SENSOR_DATA: usize = 16;
 /// Largest payload a slot carries.
 pub const VTP_SENSOR_DATA_MAX: usize = 32;
-/// Sensor types with a slot: `SENSOR_TYPE_IMU` (0) ..= `SENSOR_TYPE_POWER` (9).
+/// Slots of this size at [`VTP_SENSORS`]. Slot `i` is sensor instance `i` (`sensor.<i>`); an instance past them is read
+/// by `Sensor::read`, never here. The table does not grow in place: more slots are at [`VTP_SENSORS_EXT`].
 pub const VTP_SENSOR_SLOTS: usize = 10;
 /// `u64`, after the sensor slots: the receipt of the owner's last refusal
 /// answered with one (0: none yet): the `Admission` counter-offer of an IPC
@@ -397,11 +396,13 @@ pub const VDSO_TASK_MINOR_SYSCALLS: u16 = 3;
 /// Minor 4 of the per-task page: the Domain's label at [`VTP_DOMAIN_LABEL`]. Minor 2 is not served yet: its words
 /// read 0.
 pub const VDSO_TASK_MINOR_DOMAIN_LABEL: u16 = 4;
+/// Minor 5: the slot count at [`VTP_SENSOR_COUNT`], and [`VTP_SENSOR_FLAGS`] and [`VTP_SENSOR_INSTANCE`] in each slot.
+pub const VDSO_TASK_MINOR_SENSORS: u16 = 5;
 /// The per-task page's layout version ([`crate::version`]): a reader takes any
 /// minor of its major and reads the offsets it knows. A word of a minor this kernel skips reads 0.
-pub const VDSO_TASK: crate::version::Version = crate::version::Version::new(1, VDSO_TASK_MINOR_DOMAIN_LABEL);
+pub const VDSO_TASK: crate::version::Version = crate::version::Version::new(1, VDSO_TASK_MINOR_VA_TOP);
 /// `u64`: the label of the owner's Domain, one number for every thread of a process, kept across an exec and never
-/// given to another Domain before a reboot (0: none). It tells processes apart in a log or a file name. It is not
+/// given to another Domain, nor after a restart while the device keeps count of its boots (0: none). It tells processes apart in a log or a file name. It is not
 /// authority and no call takes it: a handle names a Domain.
 pub const VTP_DOMAIN_LABEL: usize = VTP_SENSOR_COUNT + 32;
 /// [`VDSO_TASK`] as the word the kernel writes at [`VTP_VERSION`].
@@ -501,6 +502,8 @@ pub const VDSO_RNG_READY: u32 = 1;
 /// Byte offset of the kernel's page size (`u32`), in the padding after the generator flags (layout 1.2).
 /// Written once at boot, outside the seqlock; the kernel never reads it back.
 pub const VDSO_PAGE_SIZE_OFFSET: usize = 132;
+/// Smallest page size of any kernel. Never the page size of the running one: that is the word.
+pub const VDSO_PAGE_SIZE_MIN: usize = 4096;
 /// Largest page size a program accepts from [`VDSO_PAGE_SIZE_OFFSET`].
 pub const VDSO_PAGE_SIZE_MAX: usize = 65536;
 /// Byte offset of the second clock block ([`crate::time::ClockRateWords`], 48 bytes, layout 1.3): the
@@ -564,30 +567,10 @@ pub fn online_mask(u32_at: impl Fn(usize) -> u32, out: &mut [u64]) -> usize {
     }
 }
 
-/// The smallest page an image of this build runs on: 4096, or the aarch64 granule `AZOS_PAGE_SIZE`
-/// gives at build time. The running kernel's page (the vDSO word) may be larger, never smaller.
-pub const PAGE_FLOOR: usize = match option_env!("AZOS_PAGE_SIZE") {
-    None => 4096,
-    Some(s) => parse_page_floor(s.as_bytes()),
-};
-
-const fn parse_page_floor(s: &[u8]) -> usize {
-    let mut v = 0usize;
-    let mut i = 0;
-    while i < s.len() {
-        assert!(s[i] >= b'0' && s[i] <= b'9', "AZOS_PAGE_SIZE must be a decimal byte count");
-        v = v * 10 + (s[i] - b'0') as usize;
-        i += 1;
-    }
-    assert!(v == 4096 || v == 16384 || v == 65536, "AZOS_PAGE_SIZE must be 4096, 16384 or 65536");
-    v
-}
-
-/// Is `word` a page size a program built for `floor` can run on: a power of two from `floor` to
-/// [`VDSO_PAGE_SIZE_MAX`]?
-pub const fn page_word_ok(word: u32, floor: usize) -> bool {
+/// Is `word` a page size a program runs on: a power of two from [`VDSO_PAGE_SIZE_MIN`] to [`VDSO_PAGE_SIZE_MAX`]?
+pub const fn page_word_ok(word: u32) -> bool {
     let w = word as usize;
-    w.is_power_of_two() && w >= floor && w <= VDSO_PAGE_SIZE_MAX
+    w.is_power_of_two() && w >= VDSO_PAGE_SIZE_MIN && w <= VDSO_PAGE_SIZE_MAX
 }
 
 // ── aarch64 (ID registers, `arch/aarch64/src/features.rs`) ──────
@@ -605,9 +588,9 @@ pub const HWCAP_A64_ATOMICS: u64 = 1 << 4;
 
 // aarch64, OS-enabled: the CPU having it is not enough.
 
-/// aarch64 FEAT_PAuth (ISAR1.APA or API >= 1) with the EL0 instruction key
-/// enabled (SCTLR_EL1.EnIA). Without EnIA `pacia`/`autia` are no-ops, so
-/// the bit stays 0: today the kernel does not enable it.
+/// aarch64 FEAT_PAuth (ISAR1.APA or API, or ISAR2.APA3 >= 1) with the EL0
+/// instruction key enabled (SCTLR_EL1.EnIA). Without EnIA `pacia`/`autia`
+/// are no-ops and the bit is 0.
 pub const HWCAP_A64_PAUTH: u64 = 1 << 5;
 /// aarch64 FEAT_BTI (PFR1.BT >= 1) with ring 3's text mapped as guarded
 /// pages (the GP bit in its leaf descriptors). Without GP a `bti` pad is a
@@ -649,10 +632,7 @@ pub const HWCAP_RV_ZKNH: u64 = 1 << 3;
 pub const HWCAP_RV_PMU_CYCLES: u64 = 1 << 4;
 /// riscv64 `rdinstret` readable from U-mode (`scounteren.IR`), as above.
 pub const HWCAP_RV_PMU_INSTR: u64 = 1 << 5;
-
-// Reserved numbers: the kernel sets none of these yet.
-
-/// riscv64 F and D usable in ring 3.
+/// riscv64 F and D: the kernel gives a task the registers at its first use.
 pub const HWCAP_RV_FD: u64 = 1 << 6;
 /// riscv64 Zba: address generation (`sh1add`, `add.uw`, ...).
 pub const HWCAP_RV_ZBA: u64 = 1 << 7;
@@ -662,20 +642,23 @@ pub const HWCAP_RV_ZBS: u64 = 1 << 8;
 pub const HWCAP_RV_ZICOND: u64 = 1 << 9;
 /// riscv64 Zfa: additional floating-point instructions.
 pub const HWCAP_RV_ZFA: u64 = 1 << 10;
-/// riscv64 Zfh or Zfhmin: half-precision floating point.
+/// riscv64 Zfhmin: half-precision loads, stores, moves and conversions. Not a promise of all of Zfh.
 pub const HWCAP_RV_ZFH: u64 = 1 << 11;
 /// riscv64 Zcb: additional compressed instructions.
 pub const HWCAP_RV_ZCB: u64 = 1 << 12;
-/// riscv64 Zicboz: `cbo.zero` in U-mode, only with `senvcfg.CBZE` set.
-pub const HWCAP_RV_ZICBOZ: u64 = 1 << 18;
-/// riscv64 Zicbom: `cbo.clean` and `cbo.flush` in U-mode, only with `senvcfg.CBCFE` set.
-pub const HWCAP_RV_ZICBOM: u64 = 1 << 19;
 /// riscv64 Zawrs: `wrs.nto`, `wrs.sto`.
 pub const HWCAP_RV_ZAWRS: u64 = 1 << 20;
 /// riscv64 Zacas: `amocas.w`, `amocas.d`, `amocas.q`.
 pub const HWCAP_RV_ZACAS: u64 = 1 << 21;
 /// riscv64 Ztso: total store ordering. A property, not an instruction.
 pub const HWCAP_RV_ZTSO: u64 = 1 << 22;
+
+// Reserved numbers: the kernel sets neither yet.
+
+/// riscv64 Zicboz: `cbo.zero` in U-mode, only with `senvcfg.CBZE` set.
+pub const HWCAP_RV_ZICBOZ: u64 = 1 << 18;
+/// riscv64 Zicbom: `cbo.clean` and `cbo.flush` in U-mode, only with `senvcfg.CBCFE` set.
+pub const HWCAP_RV_ZICBOM: u64 = 1 << 19;
 
 // ── x86_64 (CPUID, `arch/x86_64/src/features.rs`) ───────────────
 //
@@ -717,10 +700,11 @@ pub const HWCAP_X86_FSGSBASE: u64 = 1 << 13;
 /// x86_64 protection keys (`rdpkru`/`wrpkru`), only with CR4.PKE set:
 /// without it they #UD. Today the bit stays 0.
 pub const HWCAP_X86_PKU: u64 = 1 << 14;
-/// x86_64 CET indirect-branch tracking, only with CR4.CET set (nothing is
-/// enforced without it). Today the bit stays 0.
+/// x86_64 CET indirect-branch tracking of ring 3: set only when the kernel
+/// switches it on for an image that asks. That ring 0 has it (CR4.CET) or the
+/// CPU does is not enough. Today the bit stays 0.
 pub const HWCAP_X86_CET_IBT: u64 = 1 << 15;
-/// x86_64 CET shadow stack, only with CR4.CET set. Today the bit stays 0.
+/// x86_64 CET shadow stack of ring 3, on the same terms. Today the bit stays 0.
 pub const HWCAP_X86_CET_SHSTK: u64 = 1 << 16;
 /// x86_64 invariant TSC (CPUID.0x80000007:EDX\[8\]): `rdtsc` (and the vDSO
 /// counter scale) keeps its rate across C/P-states. A property, not an
@@ -815,11 +799,8 @@ const _: () = assert!(
 pub const VDSO_TASK_RESERVED_UNUSED: u16 = 1;
 /// Per-task page minor of the run-time words.
 pub const VDSO_TASK_RESERVED_RUNTIME: u16 = 2;
-/// Per-task page minor of the sensor count word and the slot words.
-pub const VDSO_TASK_RESERVED_SENSORS: u16 = 5;
-
 /// Per-task page minor of the address-space word.
-pub const VDSO_TASK_RESERVED_VA_TOP: u16 = 6;
+pub const VDSO_TASK_MINOR_VA_TOP: u16 = 6;
 
 /// Per-task page, [`VDSO_TASK_RESERVED_RUNTIME`]: `u64` nanoseconds the task has
 /// run, behind [`VTP_LAST_DECISION`] and the sensor count.
@@ -831,16 +812,15 @@ pub const VTP_ON_CPU_SINCE: usize = VTP_SENSOR_COUNT + 16;
 /// Published with the other counters, so it is as current as the last timer interrupt; 0 when the kernel counts no
 /// entries (`DOMAIN_ENTRY_COUNTERS` off) or for a task with no Domain.
 pub const VTP_SYSCALLS: usize = VTP_SENSOR_COUNT + 24;
-/// Per-task page, [`VDSO_TASK_RESERVED_VA_TOP`]: `u64`, one past the highest
+/// Per-task page, [`VDSO_TASK_MINOR_VA_TOP`]: `u64`, one past the highest
 /// address the kernel maps for the task's Domain, fixed for its life. The build,
 /// the machine and the image decide it, not the ISA: an allocator that keeps
 /// marks in the high bits of a pointer reads it instead of assuming a width.
 pub const VTP_USER_VA_TOP: usize = VTP_SENSOR_COUNT + 40;
 
-/// Per-task page, [`VDSO_TASK_RESERVED_SENSORS`]: `u32`, the number of sensor
-/// slots the kernel publishes for the task (0: none granted; the kernel
-/// writes it from the topology). The reader walks the slots up to it: the
-/// first [`VTP_SENSOR_SLOTS`] at [`VTP_SENSORS`], any more from
+/// Per-task page, [`VDSO_TASK_MINOR_SENSORS`]: `u32`, one past the last slot
+/// the task has bound (0: none). A slot below it whose `seq` is 0 holds nothing.
+/// The reader walks the slots up to it: the first [`VTP_SENSOR_SLOTS`] at [`VTP_SENSORS`], any more from
 /// [`VTP_SENSORS_EXT`], at most [`VTP_SENSOR_COUNT_MAX`].
 pub const VTP_SENSOR_COUNT: usize = VTP_LAST_DECISION + 8;
 /// Offset of the first slot past [`VTP_SENSOR_SLOTS`]: slot `i` is at
@@ -848,16 +828,17 @@ pub const VTP_SENSOR_COUNT: usize = VTP_LAST_DECISION + 8;
 pub const VTP_SENSORS_EXT: usize = 768;
 /// The largest count that fits the smallest page.
 pub const VTP_SENSOR_COUNT_MAX: usize = VTP_SENSOR_SLOTS + (4096 - VTP_SENSORS_EXT) / VTP_SENSOR_STRIDE;
-/// Slot-relative `u32`, [`VDSO_TASK_RESERVED_SENSORS`]: the slot's flags.
+/// Slot-relative `u32`, [`VDSO_TASK_MINOR_SENSORS`]: the published sample's
+/// `azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_*`, under the page's sequence with the payload.
 pub const VTP_SENSOR_FLAGS: usize = 56;
-/// Slot-relative `u32`, [`VDSO_TASK_RESERVED_SENSORS`]: which instance of its
-/// type the slot publishes.
+/// Slot-relative `u32`, [`VDSO_TASK_MINOR_SENSORS`]: the sensor instance the
+/// slot publishes.
 pub const VTP_SENSOR_INSTANCE: usize = 60;
 
 const _: () = {
     assert!(VDSO_LAYOUT_MINOR_PAGE_SIZE < VDSO_LAYOUT_MINOR_CLOCK && VDSO_LAYOUT_MINOR_CLOCK < VDSO_LAYOUT_MINOR_NCPU);
     assert!(VDSO_TASK_RESERVED_RUNTIME < VDSO_TASK_MINOR_SYSCALLS && VDSO_TASK_MINOR_SYSCALLS < VDSO_TASK_MINOR_DOMAIN_LABEL);
-    assert!(VDSO_TASK_MINOR_DOMAIN_LABEL < VDSO_TASK_RESERVED_SENSORS && VDSO_TASK_RESERVED_SENSORS < VDSO_TASK_RESERVED_VA_TOP);
+    assert!(VDSO_TASK_MINOR_DOMAIN_LABEL < VDSO_TASK_MINOR_SENSORS && VDSO_TASK_MINOR_SENSORS < VDSO_TASK_MINOR_VA_TOP);
     assert!(VDSO_RNG_FLAGS_OFFSET + 8 <= VDSO_CLOCK2_OFFSET && VDSO_CLOCK2_OFFSET % 8 == 0);
     assert!(VDSO_CLOCK2_RATE_PPB + 8 <= VDSO_CLOCK2_STEP_GEN && VDSO_CLOCK2_STEP_GEN + 8 <= VDSO_CLOCK2_OFFSET + VDSO_CLOCK2_SIZE);
     assert!(VDSO_ONLINE_MASK_AT % 8 == 0 && VDSO_ONLINE_MASK_MAX % 8 == 0 && VDSO_DATA_END <= 0x1000);

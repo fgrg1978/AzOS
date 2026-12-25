@@ -45,7 +45,7 @@ fn run_tick_sweep_probe(on_timer: bool) {
                 continue;
             }
             let t = task_mut(i);
-            t.set_tid(0); // never a live TID; `idx_for_tid` never matches 0.
+            t.clear_tid(); // never a live TID; `idx_for_tid` never matches 0.
             // `on_timer`: asleep on a timer never due in this probe, so the per-sleeper cost is paid without a wake.
             t.wait_reason.store(if on_timer {
                 WaitReason::Timer(u64::MAX - 1)
@@ -78,7 +78,7 @@ fn run_tick_sweep_probe(on_timer: bool) {
                 timer_sleepers::cancel(i);
                 pool.slot_free(i);
                 TASKS[i].wait_reason.store(WaitReason::None);
-                (*TASKS.get_mut(i)).set_tid(0);
+                (*TASKS.get_mut(i)).clear_tid();
             }
         }
         core::sync::atomic::fence(Ordering::Release);
@@ -127,7 +127,7 @@ fn run_placement_probe(fill: usize) {
             let cpu = filled_count % MAX_CPUS;
             let prio = (filled_count * 7) as u32 % NUM_PRIORITIES as u32;
             let t = task_mut(i);
-            t.set_tid(0); // never a live TID; `idx_for_tid` never matches 0.
+            t.clear_tid(); // never a live TID; `idx_for_tid` never matches 0.
             t.set_affinity(-1);
             t.context.tp = cpu as CtxReg;
             t.priority.store(prio, Ordering::Relaxed);
@@ -156,7 +156,7 @@ fn run_placement_probe(fill: usize) {
             if filled[i] {
                 pool.slot_free(i);
                 hist_reaccount(i);
-                (*TASKS.get_mut(i)).set_tid(0);
+                (*TASKS.get_mut(i)).clear_tid();
                 TASKS[i].set_affinity(-1);
             }
         }
@@ -304,20 +304,15 @@ pub(super) fn try_task_create_in_state(
     // Every task has a domain: a thread joins its creator's, any other task gets a fresh one as a child of its creator's (a kernel task is a root; a creator already gone gives none). Taken before interrupts go off, under the Domain table's own lock: a fresh Domain is a table scan and cost 2.3 us of the masked window. A creation refused below gives it back (`refused_dom`).
     let dom = if let Some(k) = init.domain {
         crate::domain::join(k).then_some(k)
-    } else if init.parent == 0 {
-        crate::domain::create()
     } else {
-        match idx_for_tid(init.parent) {
-            Some(i) => crate::domain::create_child(task_domain(i)),
-            None if cfg!(feature = "domain-orphan-root-canary") => crate::domain::create(),
-            None => None,
-        }
+        let parent = if init.parent == 0 {
+            Some(crate::domain::NONE)
+        } else {
+            idx_for_tid(init.parent).map(task_domain).or(cfg!(feature = "domain-orphan-root-canary").then_some(crate::domain::NONE))
+        };
+        // The pressure cells are cleared before the poll can find the Domain: a look in between would take the old occupant's counters as where this one starts.
+        parent.and_then(|p| crate::domain::create_child_with(p, psi_reset))
     };
-    if init.domain.is_none() {
-        if let Some(k) = dom {
-            psi_reset(crate::domain::index(k));
-        }
-    }
     let mut refused_dom = None;
 
     // Three bounded steps, each masked only by its own lock: the slot under `POOL_LOCK`, the wait-graph reset, the enqueue under the target CPU's lock. Between them the slot holds a Ready task in no queue that nothing has a TID for: a creator preempted there only starts it later.
@@ -491,12 +486,12 @@ pub(super) fn try_task_create_in_state(
                         crate::domain::leave(TASKS[idx].take_domain());
                         // Mirror of `alloc_slot`'s sentinel protocol: unpublish, fence, clear the tid, so no lock-free scan matches this TID against the slot's next life.
                         core::sync::atomic::fence(Ordering::Release);
-                        (*TASKS.get_mut(idx)).set_tid(0);
+                        (*TASKS.get_mut(idx)).clear_tid();
                     }
                     // The claim already took the slot's `aspace`: the captured stale spaces must be destroyed on this exit too, or they become unreachable.
                     if stale_space.is_some() || stale_exec_old.is_some() {
                         REUSE_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
-                        reclaim_stale_spaces(stale_space, stale_exec_old);
+                        reclaim_stale_spaces(stale_space, stale_exec_old, azos_mm::pmm::Books::Kernel);
                     }
                     return None;
                 }
@@ -525,18 +520,19 @@ pub(super) fn try_task_create_in_state(
     // Reuse-time reclaim of the previous occupant's address spaces, with interrupts on. The new task is already enqueued, which is harmless: it holds no `aspace`. It finds something only in the cases `release_address_space_at_exit` lists.
     if stale_space.is_some() || stale_exec_old.is_some() {
         REUSE_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
-        reclaim_stale_spaces(stale_space, stale_exec_old);
+        reclaim_stale_spaces(stale_space, stale_exec_old, azos_mm::pmm::Books::Kernel);
     }
     result
 }
 
 /// Destroy address spaces recovered from an exiting task ([`release_address_space_at_exit`]) or a reused slot, only for tables no hart can still hold in satp or TLB. Goes through `process::destroy_user_address_space`, which spares the frames of shared and physical-range mappings (owned by the shm registry or the hardware).
-fn reclaim_stale_spaces(space: Option<azos_mm::aspace::SpaceRef>, exec_old: Option<azos_mm::aspace::SpaceRef>) {
+/// `books`: the exiting task's Domain, or the kernel's for a slot whose last task left none behind.
+fn reclaim_stale_spaces(space: Option<azos_mm::aspace::SpaceRef>, exec_old: Option<azos_mm::aspace::SpaceRef>, books: azos_mm::pmm::Books) {
     if let Some(r) = space {
-        crate::process::destroy_user_address_space(r);
+        crate::process::destroy_user_address_space(r, books);
     }
     if let Some(r) = exec_old {
-        crate::process::destroy_user_address_space(r);
+        crate::process::destroy_user_address_space(r, books);
     }
 }
 
@@ -551,19 +547,22 @@ pub fn slot_holds(idx: usize, tid: u32) -> bool {
     tid != 0 && idx < MAX_TASKS && (TASK_VALID[idx].load(Ordering::Relaxed) && TASKS[idx].tid() == tid)
 }
 
+/// The task pool as the TID lookup reads it.
+pub(super) struct Pool;
+
+impl crate::tid_scan::Slots for Pool {
+    #[inline(always)]
+    fn live(&self, idx: usize) -> bool {
+        TASK_VALID[idx].load(Ordering::Relaxed)
+    }
+    #[inline(always)]
+    fn tid(&self, idx: usize) -> u32 {
+        TASKS[idx].tid()
+    }
+}
+
 /// Slot index of `tid`: O(1) on a `TID_SLOT` hint hit, an O(`MAX_TASKS`) scan on a miss. Every wake path, the exit-note orphan check and `alloc_tid`'s post-wrap search rely on the hit being cheap.
 pub fn idx_for_tid(tid: u32) -> Option<usize> {
-    struct Pool;
-    impl crate::tid_scan::Slots for Pool {
-        #[inline(always)]
-        fn live(&self, idx: usize) -> bool {
-            TASK_VALID[idx].load(Ordering::Relaxed)
-        }
-        #[inline(always)]
-        fn tid(&self, idx: usize) -> u32 {
-            TASKS[idx].tid()
-        }
-    }
     // The hint is checked like any scanned slot: a stale or colliding one costs the scan.
     let hint = TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].load(Ordering::Relaxed) as usize;
     let found = crate::tid_scan::find(&Pool, hint, tid, MAX_TASKS)?;
@@ -652,7 +651,7 @@ unsafe fn release_address_space_at_exit(idx: usize) {
 
     // Step 3.
     EXIT_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
-    reclaim_stale_spaces(space, exec_old);
+    reclaim_stale_spaces(space, exec_old, azos_mm::pmm::Books::of(Some(task.domain())));
 }
 
 /// Address spaces torn down on the exit path ([`release_address_space_at_exit`]).
@@ -1340,7 +1339,7 @@ pub fn current_exit_code() -> i32 {
 
 /// [`idx_for_tid`] for a task that is not mid-exit (`TASK_EXITING`): the PI futex owner lookup never resolves an exiting slot, so a locker cannot make a dying task a word's owner after its exit's handover ran.
 pub fn live_idx_for_tid(tid: u32) -> Option<usize> {
-    idx_for_tid(tid).filter(|&i| !TASK_EXITING[i].load(Ordering::Acquire))
+    idx_for_tid(tid).filter(|&i| crate::tid_scan::live_after(&Pool, i, tid, |i| TASK_EXITING[i].load(Ordering::Acquire)))
 }
 
 /// Is `tid` mid-exit (or fully gone)? `false` for a tid with no valid slot as well as for one whose slot has not started exiting, so `false` alone does not promise the tid is alive (pair it with `idx_for_tid`). [`tid_is_exiting`] for a slot the caller already resolved saves the second lookup (~30 instructions) on the fast-IPC call.
@@ -1727,19 +1726,23 @@ pub fn descendants_of(root: u32, out: &mut [u32]) -> usize {
     n
 }
 
-/// Ask every live task of the Domain `key` names to stop ([`task_stop`]), and with `subtree` every task of every Domain beneath it; the caller's own Domain is never stopped. Returns how many were told.
+/// Ask every live task of the Domain `key` names to stop ([`task_stop`]), and with `subtree` every task of every Domain beneath it ([`crate::domain::stop_reaches`]); the caller's own Domain is never stopped. Returns how many were told.
 pub fn domain_stop(key: crate::domain::Key, subtree: bool, force: bool, reason: StopReason) -> usize {
     let own = task_domain(idx_for_tid(current_task_tid()).unwrap_or(usize::MAX));
-    let mut n = 0;
-    for idx in 0..MAX_TASKS {
-        let Some(tid) = tid_for_idx(idx) else { continue };
-        let dom = task_domain(idx);
-        let hit = if subtree { crate::domain::within(dom, key) } else { dom == key };
-        if hit && dom != own && task_stop(tid, force, reason) {
-            n += 1;
-        }
+    stop_domains(|dom| dom != own && crate::domain::stop_reaches(dom, key, subtree), force, reason)
+}
+
+/// End the Domain `key` names, the caller's own too: the caller ends at its return to user mode. Returns how many tasks were told;
+/// none for `NONE`, which is the kernel's.
+pub fn domain_end(key: crate::domain::Key, reason: StopReason) -> usize {
+    if key == crate::domain::NONE {
+        return 0;
     }
-    n
+    stop_domains(|dom| dom == key, true, reason)
+}
+
+fn stop_domains(hit: impl Fn(crate::domain::Key) -> bool, force: bool, reason: StopReason) -> usize {
+    (0..MAX_TASKS).filter(|&idx| tid_for_idx(idx).is_some_and(|tid| hit(task_domain(idx)) && task_stop(tid, force, reason))).count()
 }
 
 /// End a child its creator refused before it ran a user instruction: it is stopped and leaves no exit notice, so no `wait` presents it.
@@ -2339,5 +2342,5 @@ pub(super) unsafe fn reap_zombie_on_switch(old_idx: usize) {
     if departed { crate::domain::leave_departed(key) } else { crate::domain::leave(key) };
     // Sentinel protocol (see `alloc_slot`): unpublish, fence, clear the tid, so a dead TID never matches this slot's next occupant in the lock-free scan.
     core::sync::atomic::fence(Ordering::Release);
-    old.set_tid(0);
+    old.clear_tid();
 }

@@ -19,10 +19,23 @@
 =	DeviceBus	VirtioMmio	2
 =	DeviceBus	Platform	3
 =	DeviceBus	Volume	4
+=	DeviceBus	InstallTarget	5
+=	DeviceBus	AcpiFirmware	6
 =	VolumeWhy	NoKey	3
 =	VolumeWhy	WrongKey	4
 =	VolumeWhy	DamagedReadOnly	5
 =	VolumeWhy	DamagedNotMounted	6
+=	InstallWhy	Asked	16
+=	InstallWhy	Opened	17
+=	InstallWhy	Refused	18
+=	InstallWhy	CannotAsk	19
+=	InstallWhy	EraseAsked	20
+=	InstallWhy	Erased	21
+=	InstallWhy	EraseFailed	22
+=	InstallWhy	AskerEnded	23
+=	InstallWhy	WeakerRule	24
+=	InstallWhy	ErasedWhole	26
+=	InstallWhy	ErasedEdgesOnly	27
 =	BootStage	Loader	1
 =	BootStage	Kernel	2
 =	BootStage	Config	3
@@ -31,6 +44,7 @@
 =	BootStage	Microcode	6
 =	BootStage	SystemImage	7
 =	BootStage	ProgramImage	8
+=	BootStage	BootPartition	9
 =	BootStage	PageTables	1296891905
 =	CpuFact	AsidBits	0
 =	CpuFact	MustBeEqual	1
@@ -38,6 +52,7 @@
 =	CpuFact	NeverStarted	3
 =	CpuFact	ProtectionRegister	4
 =	CpuFact	PageTableLock	5
+=	CpuFact	CoreDefect	6
 =	LineWhy	KernelLine	0
 =	LineWhy	DeviceNotOffered	1
 =	LineWhy	SharedLine	2
@@ -60,6 +75,7 @@
 =	MsiWhy	SlotFull	1
 =	MsiWhy	TableFull	2
 =	MsiWhy	BesideSlot	3
+=	MsiWhy	OverCeiling	4
 =	MsiWhy	NoHousekeeping	5
 =	DmaWhy	Unconfined	0
 =	DmaWhy	NoIommu	1
@@ -108,6 +124,14 @@
 =	UsbWhy	NoRows	7
 =	UsbWhy	OpenWithoutRows	8
 =	UsbWhy	PortIgnored	9
+=	UsbWhy	AwaitingConfirm	10
+=	UsbWhy	Confirmed	11
+=	UsbWhy	ConfirmRefused	12
+=	UsbWhy	FirstAtBoot	13
+=	UsbWhy	CannotAsk	14
+=	UsbWhy	NamedByRow	15
+=	UsbWhy	Vouched	16
+=	UsbWhy	KeptOverReset	17
 =	LoginMethod	Password	1
 =	LoginMethod	Key	2
 =	LoginMethod	Token	3
@@ -172,6 +196,7 @@
 	Revoked	6
 	Spent	7
 	OverQuota	8
+	TooDeep	9
 @	measured-boot how, refused	kernel/src/boot/tpm.rs	fn error_code(e: Error) -> u64 {	=>
 	Tpm	-
 	Bus	4294967296
@@ -218,12 +243,15 @@
 	Required	27
 	DeferredFiller	28
 	Profile	29
+	OutsideMatch	30
 @	package-install step 21 detail	crates/core/pkg/src/lib.rs	pub const fn code(&self) -> u64 {	Step::Volume.number()
 	Boot.Volume	0
 	Boot.StageLimit	1
 	Boot.StageName	2
 	Boot.Duplicate	3
 	Boot.Binding	4
+	Boot.NoVolume	5
+	Boot.Fewer	6
 @	package-index event	crates/core/pkg/src/index.rs	pub enum MarkEvent {	 =
 	Judged	0
 	NotRemembered	1
@@ -341,6 +369,7 @@
 @	mem-kill reason	crates/core/decision/src/lib.rs	pub enum MemKillReason {	 =
 	CowOom	1
 	Quota	2
+	DemandOom	3
 @	clocksource reason	kernel/src/entry/x86_64/ext/tsc_watchdog.rs	*	: u64 =
 	NOT_INVARIANT	1
 	RAN_FAST	2
@@ -389,6 +418,7 @@
 	NoAlias	16
 	GraceMissed	17
 	NoFloor	18
+	UndoStuck	19
 @	suspend state	crates/drivers/power/src/pm/suspend.rs	*	pub const STATE_
 	STATE_ENTER	1
 	STATE_RESUME	2
@@ -410,6 +440,7 @@
 	Asserted	13
 	EffectLive	14
 	WakePending	15
+	DriverBusy	16
 @	nic-queue why	crates/net/stack/src/nic_queue.rs	pub const fn code(self) -> u64 {	=>
 	Primary	1
 	LinkPath	2
@@ -470,6 +501,7 @@
 	NotBound	8
 	AttachRefused	9
 	Uncovered	10
+	KeptMemory	11
 @	deadline-admission reason	crates/core/sched-core/src/rt_core.rs	pub const fn code(self) -> u8 {	=>
 	Malformed	1
 	NoRoom	2
@@ -581,6 +613,7 @@
 	NO_REPORT	40
 	BAD_ARG	41
 	ROW	42
+	NO_MEMORY	43
 @	package-install reason, refused	crates/core/ota/src/update.rs	pub const fn code(&self) -> u64 {	=> (
 	Truncated	48
 	Format	49

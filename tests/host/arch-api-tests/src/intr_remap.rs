@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! An ISA with no remapping bridge answers "protected" to nothing.
 
-use azos_arch_api::{IntrRemap, RemapMsg};
+use azos_arch_api::{IntrRemap, RemapFormat, RemapMsg};
 
 struct NoBridge;
 azos_arch_api::impl_intr_remap_unsupported!(NoBridge);
 
 fn route(_: u32, _: u8, _: u32) -> Option<RemapMsg> {
-    Some(RemapMsg { address: 1, data: 2, index: 3 })
+    Some(RemapMsg { address: 1, data: 2, index: 3, format: RemapFormat::Index })
 }
 fn unroute(_: u8) {}
 
@@ -34,5 +34,5 @@ fn closed_sources_keep_remap_off() {
     NoBridge.intr_remap_set_on();
     assert!(!NoBridge.intr_remap_on());
     assert!(!NoBridge.intr_remap_sources_closed());
-    assert!(!NoBridge.intr_remap_wide_ids());
+    assert!(!NoBridge.intr_remap_wide_ids() && !NoBridge.intr_remap_far_ids());
 }

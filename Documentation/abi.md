@@ -158,21 +158,21 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 
 | Nr | Name | Family | Case | Summary |
 |---:|---|---|:-:|---|
-| 1 | `SYS_CAP_INFO` | handles | A | Query what the caller holds without using it: `CAP_INFO_LOOKUP` (find a handle by type and resource; the resource of a `ty::IRQ` capability is its line number, and nothing about the other bits of the word the kernel keeps for that capability is promised), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint named `endpoint.<name>` holding the rights asked for and none of those refused; `NotFound` no such grant in the caller's row, `CapStale` granted and not held), `CAP_INFO_LAUNCH` (the caller's `Cap<Launch>` on a target named by its image name or `pkg.` and a package id; `NotFound` none held), `CAP_INFO_VICTIM` (the pressure service's `Cap<Domain>` with `READ` and `WRITE` on the live Domain of its `a2`th row to end, most expendable first; `Invalid` past the list, `NotFound` for any other caller, a row without a grant or a row not running; with `a3 = 1` the row's `trim_wait_ms` as the result), `CAP_INFO_SWAP` (the caller's `Cap<Swap>` on the `[swap.NAME]` row named; `NotFound` none held). |
+| 1 | `SYS_CAP_INFO` | handles | A | Query what the caller holds without using it: `CAP_INFO_LOOKUP` (find a handle by type and resource; the resource of a `ty::IRQ` capability is its line number, and nothing about the other bits of the word the kernel keeps for that capability is promised), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the kernel-hosted interface called `<name>`, as `i2c`, or on the endpoint named `endpoint.<name>` holding the rights asked for and none of those refused; `NotFound` no such grant in the caller's row, `CapStale` granted and not held), `CAP_INFO_LAUNCH` (the caller's `Cap<Launch>` on a target named by its image name or `pkg.` and a package id; `NotFound` none held), `CAP_INFO_VICTIM` (the pressure service's `Cap<Domain>` with `READ` and `WRITE` on the live Domain of its `a2`th row to end, most expendable first; `Invalid` past the list, `NotFound` for any other caller, a row without a grant or a row not running; with `a3 = 1` the row's `trim_wait_ms` as the result), `CAP_INFO_SWAP` (the caller's `Cap<Swap>` on the `[swap.NAME]` row named; `NotFound` none held). |
 | 2 | `SYS_CAP_CLOSE` | handles | A | Delete a handle and release what it names, by type. Only the caller's own slot goes: copies made from it stay alive (`SYS_CAP_REVOKE` takes them back). A memory object the caller also holds by another handle stays mapped; with the last handle the access ends, and a loan reads as zeros until it is unmapped. A second close is `CapStale`. |
 | 3 | `SYS_CAP_DERIVE` | handles | A | From a handle with `DUP`: mint a child with a subset of the rights (`a1`), a badge (`a2`: non-zero for an endpoint, 0 for any other kind), an expiry (`a3`) and only the op classes of the mask `a4` (0: the source's). Never wider: `CapPerms`. Served for endpoints a task hosts and for Domains; `CapKind` for a kind whose close ends the object, which is shared by message. |
-| 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). It returns after the sweep that frees the subtree has run every hook it owes. When another hart's sweep has not finished them the revoke stands and the second result, `a1`, is `CAP_REVOKE_PENDING` (1) instead of 0; libsys installs the replacement either way and reports `Revoked::Pending`. |
-| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.0 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv and opaque personality bytes. The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. |
+| 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). It returns after the sweep that frees the subtree has run every hook it owes. A call that had passed its check is over by then too. When some of it has not ended the revoke stands and the second result, `a1`, is `CAP_REVOKE_PENDING` (1) instead of 0; libsys installs the replacement either way and reports `Revoked::Pending`. |
+| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.1 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv and opaque personality bytes. The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. |
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). `Again` past the threads a process or the multi-thread processes the machine may have: sizes of the kernel (Kconfig `GROUP_THREADS_MAX`, `GROUPS_MAX`), not of the ABI. `-1` for a stack that is 0 or not aligned to 16 bytes, or a word not aligned to 4. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
-| 9 | `SYS_STOP` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`), for a reason (`a2`, a `StopReason` word: a reason of the native table `OPERATOR 1` `SUPERVISOR 2` `SHUTDOWN 3` `PARENT_ENDED 4` `DEADLINE 5` `RESOURCE 6` `TEST 7` in bits 0..16, the caller's tag in bits 16..24; any other word is `Invalid`) that goes into each target's stop record; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. Returns how many tasks it reached, `NoTask` for none. Every build that spawns has it. |
+| 9 | `SYS_STOP` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`), for a reason (`a2`, a `StopReason` word: a reason of the native table `OPERATOR 1` `SUPERVISOR 2` `SHUTDOWN 3` `PARENT_ENDED 4` `DEADLINE 5` `RESOURCE 6` `TEST 7` in bits 0..16, the caller's tag in bits 16..24; any other word is `Invalid`) that goes into each target's stop record; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. `STOP_WITHDRAW` (`a3`, bit 1) makes the end of each Domain stopped, and of those it starts meanwhile, a revoke of all it lent; the second result (`a1`) then answers as `SYS_CAP_REVOKE`'s does, `CAP_REVOKE_PENDING` while one of them lives or something of it has not ended, 0 when all has, `STOP_LOANS_LEFT` (2) when all has but for what one had closed after lending it on from more lenders than the kernel remembers, and the same call is made again to ask. Returns how many tasks it reached, `NoTask` for none (0 when an earlier call asked the withdrawal). Every build that spawns has it. |
 | 10 | `SYS_GETPID` | foreign | A | The process id of the foreign program the calling thread hosts. `Unsupported` to a thread that registered no foreign entry: a native process is `DOMAIN_SELF`, and `DOMAIN_LABEL` is its number for a log. Answered before the dispatch table. |
 | 11 | `SYS_YIELD` | time, sched | B | Give the hart to another ready task of the same or higher priority. Answered before the dispatch table. |
 | 12 | `SYS_SLEEP_UNTIL` | time, sched | B | Block until an absolute deadline in nanoseconds (or, with `SLEEP_RELATIVE` in `a1`, for a duration). Returns 0 after blocking, 1 if the deadline had already passed. A stop does not shorten it; a forced one ends the task. |
-| 13 | `SYS_SCHEDCTL` | time, sched | A | Set the class (`a1`: `SCHEDCTL_CLASS_DL`, `_RT`, `_FAIR`), the priority (`a2`: 0 to 11 for RT and DL, 12 to 30 for Fair, 0 the most urgent; `Invalid` outside) and the reservation; or, with `SCHEDCTL_HINT_QOS`, a QoS hint (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`, `QOS_BACKGROUND`). `a0` the target: 0 for the caller, or a `Cap<Thread>` / `Cap<Domain>` with `WRITE` (a `Cap<Domain>`, or a `Cap<Thread>` that names another task than the caller, is `Refused`; another handle kind is `CapKind`; no task id). RT declares a budget (`a3`, ns) and a period (`a4`, ns, deadline = period), each a whole number of µs and the budget the smaller, and DL a reservation the same way, whose budget may fill the period; RT and DL, and a Fair priority more favoured than the caller's base priority, need a `time` endpoint capability with `WRITE`; a needed warrant word (`a5`) past the handle layout is `Invalid`. `Busy` for a change that leaves DL, or that leaves RT for Fair, and when no room is left for the reservation; `Denied` past the row's `rt_time`; `Unsupported` for a class the kernel was built without (Kconfig `SCHED_CLASS_RT`, `SCHED_CLASS_DL`). `SCHEDCTL_AFFINITY` (5: `a2` the address of a CPU mask, `a3` its length in bytes, the target a `Cap<Thread>` or `Cap<Domain>`) is reserved: `Unsupported` until served. |
+| 13 | `SYS_SCHEDCTL` | time, sched | A | Set the class (`a1`: `SCHEDCTL_CLASS_DL`, `_RT`, `_FAIR`), the priority (`a2`: 0 to 11 for RT and DL, 12 to 30 for Fair, 0 the most urgent; `Invalid` outside) and the reservation; or, with `SCHEDCTL_HINT_QOS`, a QoS hint (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`, `QOS_BACKGROUND`). `a0` the target: 0 for the caller, or a `Cap<Thread>` / `Cap<Domain>` with `WRITE` (a `Cap<Domain>`, or a `Cap<Thread>` that names another task than the caller, is `Refused`; another handle kind is `CapKind`; no task id). RT declares a budget (`a3`, ns) and a period (`a4`, ns, deadline = period), each a whole number of µs and the budget the smaller, and DL a reservation the same way, whose budget may fill the period; RT and DL, and a Fair priority more favoured than the caller's base priority, need a `time` endpoint capability with `WRITE`; a needed warrant word (`a5`) past the handle layout is `Invalid`. A Fair change also gives up the real-time class the caller's row gave it, and the memory that class pinned. `Busy` for a change that leaves DL, or that leaves RT for Fair, and when no CPU the caller may use has room for the reservation (a caller whose own CPU is full is moved to one with room); `Denied` past the row's `rt_time`; `Unsupported` for a class the kernel was built without (Kconfig `SCHED_CLASS_RT`, `SCHED_CLASS_DL`). `SCHEDCTL_AFFINITY` (5: `a2` the address of a CPU mask, `a3` its length in bytes, the target a `Cap<Thread>` or `Cap<Domain>`) is reserved: `Unsupported` until served. |
 | 14 | `SYS_MO_CREATE` | memory | A | Create a memory object of `a0` pages and mint a `Cap<Shm>`. `a1` is the creation word (access mode, kind, attributes, clone); `a2` is the handle a clone copies, else 0. `Quota` for the Domain's own limits (objects, page budget, kernel memory), `TableFull` for a full table (the machine's objects, the caller's handles), `NoMemory` for no free page or no contiguous run, `Denied` past a ceiling set with `DOMAIN_NARROW`. |
-| 15 | `SYS_MO_MAP` | memory | A | Map a `Cap<Shm>` (or, with handle 0, anonymous memory) into the caller; or change the protection of a mapping (`SHM_MAP_OP_PROTECT`, which answers 0). Returns the address, or `Quota` for anonymous memory past the Domain's page budget. A process maps an object once (`Busy`). Anonymous memory is never executable, is committed as it is touched unless `MapFlags::POPULATE` or `LOCKED` asks for it at once, and `Prot::NONE` holds the range with nothing in it. `SHM_MAP_LOAN` (bit 10) maps an object its lender can take back: the mapping then reads as zeros instead of ending the task. `SHM_MAP_TAGGED` (bit 9, a map with memory tags) is reserved: `Invalid` until served, `Unsupported` where the ISA has no tags. |
+| 15 | `SYS_MO_MAP` | memory | A | Map a `Cap<Shm>` (or, with handle 0, anonymous memory) into the caller; or change the protection of a mapping (`SHM_MAP_OP_PROTECT`, which answers 0). Returns the address, or `Quota` for anonymous memory past the Domain's page budget and for another program's object past what the Domain may borrow (`MEMORY_BORROWED`) or own. A process maps an object once (`Busy`). Anonymous memory is never executable, is committed as it is touched unless `MapFlags::POPULATE` or `LOCKED` asks for it at once, and `Prot::NONE` holds the range with nothing in it. `SHM_MAP_LOAN` (bit 10) maps an object its lender can take back: the mapping then reads as zeros instead of ending the task. `SHM_MAP_TAGGED` (bit 9, a map with memory tags) is reserved: `Invalid` until served, `Unsupported` where the ISA has no tags. |
 | 16 | `SYS_MO_UNMAP` | memory | A | Unmap a region and give back the caller's references (the capability is revoked), or unmap an anonymous range or a loan, held or lost, by its address. |
 | 17 | `SYS_IPC_REPLY_ACCEPT` | IPC | B | Reply (register form) to the exchange in hand and accept the next request in one trap. |
 | 18 | `SYS_FOREIGN_ENTRY` | foreign ABI | A | Register (or with 0 withdraw) the ring-3 runtime's trap entry for reflected traps. |
@@ -245,14 +245,16 @@ Source: `crates/core/abi/src/syscall_nr.rs`, `crates/core/abi/src/invoke.rs`
 
 ## Handles
 
-A capability crosses the boundary as an opaque register-wide `HandleWord = usize` (`CapHandle`). The 32-bit layout occupies the low bits on the 64-bit ISAs, and the full register on rv32. Bits outside the layout are rejected. Only the type tag is readable by user code. Return words use `CapHandle::ret_word` and are non-negative.
+A capability crosses the boundary as an opaque register-wide `HandleWord = usize` (`CapHandle`). It is 64 bits on the three 64-bit ISAs and 32 on rv32 (`micro32`, below). Promised are the width, the bit that is always 0 and the place of the type; the rest is the kernel's and can change with no version. Only the type tag is readable by user code. Return words use `CapHandle::ret_word` and are non-negative.
 
-<!-- abi-gen: handle-word32 -->
+<!-- abi-gen: handle-word -->
 | Bits | Field |
 |---|---|
-| 31..26 | type tag (`CapType`: kind in 4 bits, class in 2) |
-| 25..10 | generation (16 bits, per slot; restarts after a sweep past `MAX_GENERATION`) |
-| 9..0 | slot in the task's capability table (10 bits) |
+| 63 | always 0 |
+| 62..57 | type tag (`CapType`: kind in 4 bits, class in 2) |
+| 56..40 | check (17 bits): 0 under the Domain's mask |
+| 39..24 | generation (16 bits, per slot; restarts after a sweep past `MAX_GENERATION`) |
+| 23..0 | slot in the task's capability table (24 bits) |
 <!-- /abi-gen -->
 
 The rights are the slot's, not the handle's: `CAP_INFO_QUERY` reads them. Handle 0 is `CAP_NULL`. The kernel resolves a handle in the caller's own
@@ -283,8 +285,8 @@ and none reaches bit 63, so a returned handle is never negative):
 <!-- abi-gen: handle-words -->
 | Layout | Bits, high to low |
 |---|---|
-| `word32`, the current handle layout | type 26..31, generation 10..25, slot 0..9 |
-| `word64` | 63 always 0, type 57..62 (in the clear), check 40..56, generation 24..39, slot 0..23; the Domain's mask covers bits 0..56 |
+| `word32`, in no kernel | type 26..31, generation 10..25, slot 0..9 |
+| `word64` (64-bit kernels) | 63 always 0, type 57..62 (in the clear), check 40..56, generation 24..39, slot 0..23; the Domain's mask covers bits 0..56 |
 | `micro32` (rv32 micro kernel) | 31 always 0, type 25..30, generation 9..24, slot 0..8 (512 slots, no mask, no check) |
 <!-- /abi-gen -->
 
@@ -293,9 +295,9 @@ type). A word with bit 63 set, a type of `Null` with any other bit, or a check t
 vanish under the mask names no handle.
 
 A kernel handler opens a register word in one place (the syscall crate's
-`caps::open_handle`). `caps::seal_handle` seals a word for its receiving Domain. A word with a bit past the layout in use is `CapStale`, as a
-forged handle is, and is never cut down to the handle in its low bits; the handle the low bits name
-stays held and is served in its own width. Where a handle is an operand beside other arguments whose
+`caps::open_handle`). `caps::seal_handle` seals a word for its receiving Domain. A word whose check does not vanish is `CapStale`, as a
+forged handle is, and is never cut down to the handle in its other bits, which
+stays held and is served. Where a handle is an operand beside other arguments whose
 shape is checked first (the second handle of a port-to-line bind, a `SYS_SCHEDCTL` warrant, the
 queue handles of a NIC attach), the refusal is `Invalid`. A type field forged to another family's,
 over a slot the caller holds, is `CapKind` or `CapStale` in every handler.
@@ -481,15 +483,16 @@ where the source states them.
 | `DOMAIN_UPTIME` | 0x501E | READ | Nanoseconds since boot on the monotonic clock, the scale the vDSO clock reads. `a0` is 0 and the value is the first reply word; on a 32-bit ISA the first two, low half first. |
 | `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child: on a child's `ty::DOMAIN` handle (`READ`) that child only, also after its Domain ended; on `DOMAIN_SELF` whichever child ended first (an adopted orphan included). `w0` the time to wait (0: do not block; `WAIT_FOREVER`), `w1..w3` 0. Returns the child's task id (a name only) with its exit note (`exit_note::ExitNote`, the 32-bit word) in the first reply word; `TimedOut` when no child ended within `w0` (at once for 0); `Interrupted` when the waiter is asked to stop; `NotChild` when the handle's Domain holds no child of the caller or it was reaped, or, on `DOMAIN_SELF`, when the caller has no child left; `Invalid` when `w1..w3` are not 0. No task id names a child. |
 | `DOMAIN_VDSO_MAP` | 0x5321 | CTL | Map the per-task vDSO page read-only; returns its address. |
-| `DOMAIN_MODULE_VERIFY` | 0x5722 | MODULE | Verify a signed module (at most `MODULE_MAX_BYTES` = 4 MiB); returns a token. |
+| `DOMAIN_MODULE_VERIFY` | 0x5722 | MODULE | Verify a signed module (at most `MODULE_MAX_BYTES` = 4 MiB) under its 8.3 name (at most `MODULE_NAME_MAX` = 12 bytes); returns an opaque token, good once, bound to the caller's Domain and address space. A process has one at a time: a second verify replaces an unused token, and an exec drops it. `Busy` when `MODULE_TOKENS` other hosts hold one. On `DOMAIN_SELF` only. |
 | `DOMAIN_MODULE_MAP_X` | 0x5723 | MODULE | Map a verified module executable. |
 | `DOMAIN_MODULE_STARTED` | 0x5724 | MODULE | The native module made executable at `w0` started: its rollback floor rises. 0 kept; 1 not kept and the posture lets it run; `Refused` not kept and it must be unloaded; `Invalid` when none waits. |
 | `DOMAIN_SUP_GIVE_UP` | 0x5433 | ADMIN | The component manager will not restart the row whose task ran in the Domain `w0` names (its spawn's `Cap<Domain>`, `WRITE`, valid after the child ended): the kernel releases the endpoints it held for it and records the give-up; `NotFound` when that Domain's task is not a held child of the caller. |
 | `DOMAIN_MPROTECT` | 0x5331 | CTL | Change the protection of the caller's own anonymous pages (`w0` address, `w1` length, `w2` a `Prot`). `Prot::NONE` gives the pages back: what they held is gone, and a later change to readable finds zeros. `Prot` has no execute bit, and a word with a bit it does not name is `Invalid`, as is a range that holds a mapping of a file or an object (those keep the permission of their map). `Denied` for making executable pages, a page of the kernel or a range the loader sealed (an image's RELRO) writable; `NoMemory` for a range outside the caller's area or past its limit. |
 | `DOMAIN_SET_CLEAR_TID` | 0x5332 | CTL | Name the 32-bit word (`w0`, 4-aligned, 0: none) the calling thread's end clears and futex-wakes, as `SYS_THREAD_CREATE`'s `ctid` does for a new thread. `Unsupported` to a thread that registered no foreign entry. |
-| `DOMAIN_LABEL` | 0x5039 | READ | The number that names a Domain in a log or a file name, in the first reply word: on a child's handle (`READ`), alive or ended, while the handle is held; on `DOMAIN_SELF` the caller's, the word its per-task page carries. Never given to another Domain before a reboot. No call takes it. |
+| `DOMAIN_LABEL` | 0x5039 | READ | The number that names a Domain in a log or a file name, in the first reply word: on a child's handle (`READ`), alive or ended, while the handle is held; on `DOMAIN_SELF` the caller's, the word its per-task page carries. It is the launch id, which records and `MsgDesc::origin` carry too: 64 opaque bits, compared for equality only, never given to another Domain, nor after a restart while the device keeps count of its boots (24 bits of the count are in it; they are drawn at random when it keeps none, so one can come again after a restart, sooner on a machine without a random source). The kernel reads it in one place, `azos_sched::domain::launch_id`. No call takes it. |
 | `DOMAIN_SET_THREAD_POINTER` | 0x5338 | CTL | Set the calling thread's thread pointer to `w0`, as `SYS_THREAD_CREATE`'s thread pointer does for a new thread. x86_64 (the FS base): `Invalid` past 47 bits. `Unsupported` on riscv64 and aarch64, whose user mode writes `tp` and `TPIDR_EL0` itself. |
 | `DOMAIN_INFO` | 0x5034 | READ | Describe a child Domain held as `ty::DOMAIN`: members and depth, pages used and limit, flags (`DOMAIN_INFO_F_SECURITY_BOUNDARY`) and partition, user root. Needs `READ`; `CapStale` once the Domain ended; `Unsupported` without Kconfig `DOMAIN_CAP`. On `DOMAIN_SELF`, in every build, the caller's own members, pages used and limit; the other fields are 0. |
+| `DOMAIN_MEMORY` | 0x503B | READ | Write a `DomainMemory` at `w0` (`w1` bytes, at least 8; as much as fits, and the bytes written are returned): a mask of the words told, then committed, resident, pinned, kernel and borrowed memory, each used and limit in bytes (limit 0: none). A word not told reads all ones. On `DOMAIN_SELF`, in every build, the caller's; on a child's handle (`READ`), that Domain's. |
 | `DOMAIN_NARROW` | 0x5335 | CTL | Narrow a child Domain held as `ty::DOMAIN`, one way: `w0` bits to forbid (`DOMAIN_NARROW_NO_ENDPOINTS`, `_NO_PORTS`), `w1` the MemObj ceiling in pages, `w2` the frame page limit (0: leave). The creation limits bind the child and every Domain beneath it and survive an exec; the page limit holds the child and each Domain created beneath it afterwards, each on its own; a ceiling or limit above the one in force is `Denied` and changes nothing. Needs `WRITE`; `Unsupported` without Kconfig `DOMAIN_CAP`. |
 | `DOMAIN_CHILD_CAP` | 0x5436 | ADMIN | On `DOMAIN_SELF`: a `ty::DOMAIN` handle (`READ \| WRITE`) to the Domain of the task `w0`, a child of the caller (its parent now: a forked child, an adopted orphan) that no `SPAWN_F_DOMAIN_CAP` spawn gave a handle for, or a child of the caller that ended and is not reaped (the handle then serves `DOMAIN_WAIT`). A live Domain's handle is minted by the relationship once: a second ask is `Denied`, held or closed, also for a subreaper that adopted the child after an earlier parent was given it. Only a caller hosting a foreign program has it (a Linux task, or a thread that registered a foreign entry); any other caller answers `Invalid`, and a build with neither Kconfig `PERSONALITY_LINUX` nor `PERSONALITY_FOREIGN` has no such op (`Unsupported`). `NoTask` for a task that is neither a live child in another Domain nor an ended one waiting to be reaped; `TableFull` for a full table. |
 | `DOMAIN_HANDOVER` | 0x5437 | ADMIN | Reserved: one step of handing a service's state to its successor. `w0` the request (1 quiesce, `w1` a deadline in ns; 2 commit, `w1` the schema id; 3 roll back, `w1` 0), the other words 0. `Unsupported` on a Domain handle until served; changes nothing. |
@@ -506,9 +509,10 @@ where the source states them.
 
 | Op | Value | Class | Summary |
 |---|---|---|---|
-| `MEMOBJ_ACQUIRE` | 0x2301 | CTL | Take a reference and read the geometry (`page_count` u32, `perms` u8) into an 8-byte buffer. Needs `READ`. |
+| `MEMOBJ_ACQUIRE` | 0x2301 | CTL | Take a reference and read the geometry (`page_count` u32, `perms` u8) into an 8-byte buffer. Needs `READ`. `Quota` as `SYS_MO_MAP` answers it. |
 | `MEMOBJ_END_DROP` | 0x2304 | CTL | Give up the read and/or write end (`SHM_END_READ`, `SHM_END_WRITE`) the caller holds on a pipe region. |
 | `MEMOBJ_RESTORE` | 0x2305 | CTL | Take a reference, as `MEMOBJ_ACQUIRE` does, and bring every page of a swappable object that is out back into memory. A setup-phase call (it may wait on the swap device): a real-time process makes it before it maps such an object, never in its loop. Needs `READ` and `MAP`; `Invalid`, with nothing done, for a caller whose process does not pin memory. `NoMemory`/`Busy` (`pin-restore`, site 5) when a page cannot come back. See [memory.md](memory.md#swappable-objects). |
+| `MEMOBJ_DESCRIBE` | 0x2006 | READ | Describe the region and take nothing: its pages, whether it is read-write (bit 0 of the second word), and the pages that using it adds to what the caller borrows (0 when it pays for the region or uses it already). Needs `READ`. |
 
 **Node** (kind 6): files and sockets the caller holds
 
@@ -519,7 +523,7 @@ where the source states them.
 | `NODE_FSYNC` | 0x6103 | WRITE | Flush the file to its device. Any permission. |
 | `NODE_BIND` | 0x6804 | NET | Bind a socket to a local sockaddr. |
 | `NODE_CONNECT` | 0x6805 | NET | Connect a socket. |
-| `NODE_SEND` | 0x6806 | NET | Send on a connected socket. |
+| `NODE_SEND` | 0x6806 | NET | Send on a connected socket without blocking: a stream answers the bytes taken (0: no room now), a datagram `Again` when the NIC has no room. |
 | `NODE_RECV` | 0x6807 | NET | Receive, non-blocking; a closed TCP stream answers `Eof`. |
 | `NODE_SENDTO` | 0x6808 | NET | Send to a sockaddr. |
 | `NODE_RECVFROM` | 0x6809 | NET | Receive with the sender's sockaddr, non-blocking. |
@@ -544,7 +548,7 @@ where the source states them.
 | `NODE_TRUNCATE` | 0x611E | WRITE | Set the size of the open file. `Invalid` through a handle opened `APPEND`. |
 | `NODE_SWAP_ON` | 0x6420 | ADMIN | On a `Cap<Swap>` (`WRITE`): swap on the fixed extents of the `[swap.NAME]` row the capability names; returns the slots the area holds. No word. `Busy` while another call runs or an area is attached, `NotFound`, `Refused`, `Unsupported` without swap on extents. |
 | `NODE_SWAP_OFF` | 0x6421 | ADMIN | On a `Cap<Swap>` (`WRITE`): give the area of that row back. `Invalid` when the row has none attached, `Again` while a page still lives on it (nothing changed). |
-| `NODE_SUBDIR` | 0x6518 | FS_OPEN | Mint a `Cap<Dir>` for a strict subdirectory of the directory handle (`w0` the NUL-terminated name, `w1` the rights, `READ` and/or `WRITE`, a subset of the handle's): a child of the handle in the warrant tree (its caveats, deadline and revocation), with neither `DUP` nor `TRANSFER`; it leaves its holder only as a child's `Role::Dir`. `Invalid` for a name that is not strictly beneath the directory or rights outside `READ \| WRITE`, `NotDir`, `NotFound`, `CapPerms` for rights the handle lacks or a `WRITE` tree at or beneath `/fat/PKG` (`FS_PKG_DIR_RESERVED`), `TableFull`, `Unsupported` without Kconfig `FS_SUBDIR_CAPS`. |
+| `NODE_SUBDIR` | 0x6518 | FS_OPEN | Mint a `Cap<Dir>` for a strict subdirectory of the directory handle (`w0` the NUL-terminated name, `w1` the `cap::DirRights` asked: `READ` 0x01, `MODIFY` 0x02, `LEND` 0x10, `LIST` 0x0400, `APPEND` 0x0800, `CREATE` 0x1000, `DELETE` 0x2000, a subset of the handle's): a child of the handle in the warrant tree (its caveats, deadline and revocation), without `DUP`; it leaves its holder only as a child's `Role::Dir`, and only with `LEND`. `Invalid` for a name that is not strictly beneath the directory, no right, or a bit that names none, `NotDir`, `NotFound`, `CapPerms` for rights the handle lacks or one that changes files at or beneath `/fat/PKG` (`FS_PKG_DIR_RESERVED`), `TableFull`, `NoMemory`, `Unsupported` without Kconfig `FS_SUBDIR_CAPS`. The handle is the folder's: it goes along with a rename of the folder or of one above it, and is `CapStale` once the folder is removed or its volume taken out ([storage.md](storage.md#the-capability)). |
 
 **File entries of a ring.** An entry has no room for a 64-bit offset beside its handle. `addr` of `OP_FILE_READ` and
 `OP_FILE_WRITE` is the offset in the ring's data buffer, a multiple of 8, of a word that says the place as `w2` of
@@ -598,9 +602,10 @@ An op on another type of the kind is `CapKind`. The objects carry `READ|WRITE|DU
 
 | Op | Value | Class | Summary |
 |---|---|---|---|
-| `QUEUE_NICQ_ATTACH` | 0x3903 | DRIVER | Take the NIC queue a `NicQueue` handle names from the stack and run it on two rings the caller made (`a2` receive, `a3` transmit); replies the MAC, the longest frame (bits 0 to 31 of `a2`; bits 32 to 63 are the slot stride, 0 while the kernel does not say it) and the stamp kind. The attachment is the process's: any thread of it that holds the queue kicks and detaches. See [network.md](network.md#nic-queues-in-ring-3). |
-| `QUEUE_NICQ_KICK` | 0x3804 | NET | Send what the caller pushed on the transmit ring; returns the frames sent. |
+| `QUEUE_NICQ_ATTACH` | 0x3903 | DRIVER | Take the NIC queue a `NicQueue` handle names from the stack and run it on two rings the caller made (`a2` receive, `a3` transmit); replies the MAC, the slot geometry (`nic_queue::geometry_word` in `a2`: the longest frame in bits 0 to 31, the slot stride in bits 32 to 63), the stamps its descriptors may carry (`STAMP_SW`, and `STAMP_HW` on a NIC that stamps itself; both in monotonic nanoseconds) and the flags granted of those asked for in `w2` (`nic_queue::ATTACH_NEED_WAKEUP`). The attachment is the process's: any thread of it that holds the queue kicks and detaches, and it ends when the capability is revoked, closed or moved away. See [network.md](network.md#nic-queues-in-ring-3). |
+| `QUEUE_NICQ_KICK` | 0x3804 | NET | Send what the caller pushed on the transmit ring; returns the frames the NIC took. The slots a full NIC did not take stay on the ring. |
 | `QUEUE_NICQ_DETACH` | 0x3905 | DRIVER | Give the queue back to the stack. |
+| `QUEUE_NICQ_FILTER` | 0x3A07 | FILTER_STEER | Join (`w1` 1) or leave (0) the multicast group `w0` (`nic_queue::mac_word`) on the attached queue; from the first join on it receives only the groups joined. |
 | `QUEUE_RING_RESTRICT` | 0x3306 | CTL | On a ring's handle (`WRITE`), by the process that made it: narrow for good what its entries may do. `w0` is the mask of opcodes left; `w1` bit 0 gives the only handles they may name, `w3` words at `w2`, by index. `Refused` for a second list, `Busy` while a pass runs, an entry is parked or, for a list, a buffer is registered. See [ipc.md](ipc.md#io_ring). |
 
 **Device** (kind 7)
@@ -610,7 +615,7 @@ An op on another type of the kind is `CapKind`. The objects carry `READ|WRITE|DU
 | `DEVICE_IRQ_ACK` | 0x7902 | DRIVER | Unmask the line after the device was quietened, on the handle its `PORT_BIND` answered (`READ`). Returns 0, 1 if the handler's budget is spent, or `CapStale` for the line's own handle and for a binding that ended. 0x7901, the line's old bind, is retired. |
 | `DEVICE_DMA_MAP` | 0x7903 | DRIVER | On a `ty::MMIO` device no kernel driver owns, with `WRITE`: let the device reach the memory object `w0` (a read-write `SHM_KIND_CONTIG` region, `READ\|WRITE`), the data moving `w1` (`DMA_TO_DEVICE` 0, `DMA_FROM_DEVICE` 1, `DMA_BIDIRECTIONAL` 2). Replies the bus address in `a1`, the length in `a2` and, in `a3`, 1 when the device is coherent with the caches. The binding is the process's: any thread of it that holds the device ends it. See [drivers.md](drivers.md#ring-3-dma-memory). |
 | `DEVICE_DMA_UNMAP` | 0x7904 | DRIVER | End that binding of `w0` once the device is stopped: out of the device's domain, then the kernel's reference. `Io`: the unmap failed and the frames are kept. |
-| `DEVICE_MMIO_MAP` | 0x7907 | DRIVER | On a `ty::MMIO` device no kernel driver owns: map its register window into the caller, with the access `w0` (`READ`, or `READ\|WRITE`) the capability carries. Replies the address of the first register in `a1` and the window's length in `a2`. `w1` is reserved for another window of the device: 0 stays the first. |
+| `DEVICE_MMIO_MAP` | 0x7907 | DRIVER | On a `ty::MMIO` device no kernel driver owns: map registers into the caller, with the access `w0` (`READ`, or `READ\|WRITE`) the capability carries, of window `w1` (a BAR's number on PCI, an entry of `reg` on a platform device), from byte `w2` (0, or one that starts a page), `w3` bytes (0: all there are). Replies the address of the first register in `a1` and the bytes mapped in `a2`: fewer than asked with `w3` 0 when the kernel's limit or a page of interrupt messages ends the map. On a PCI function `w1` 7 (`DEVICE_WINDOW_CONFIG`) is a read-only copy of its configuration space, 256 bytes without the MSI message (`w0` `READ`, `w2` and `w3` 0). |
 | `DEVICE_IOPORT_ENABLE` | 0x7906 | DRIVER | Open the I/O ports of a `ty::IOPORT` capability to the calling thread (x86_64); needs `READ\|WRITE`, every word 0. `NoDevice` on an ISA without a port space. |
 
 #### The answer of an interrupt bind
@@ -643,27 +648,28 @@ Source: `crates/core/abi/src/invoke.rs`, `crates/core/abi/src/syscall_nr.rs`
 `MsgDesc` is one `repr(C)` layout used by the v2 IPC calls, by their replies
 and by the descriptor form of `SYS_INVOKE`. The kernel reads the header, then
 as many bytes as it declares (never more than its own struct, zero past them),
-and takes the header it read first as the one it judges. Size 320 bytes,
-alignment 8, asserted at compile time. The fixed fields come first and the two
-arrays last.
+and takes the header it read first as the one it judges. Size 328 bytes,
+alignment 8, asserted at compile time. The fixed fields come first, then the two
+arrays, then what a later minor added.
 
 | Offset | Size | Field | Meaning |
 |---:|---:|---|---|
-| 0 | 8 | `version` | The [version header](#the-version-header): `MSG_VERSION`, major `MSG_MAJOR` (1), minor `MSG_MINOR` (3), size 320. A writer of an earlier minor is refused. |
+| 0 | 8 | `version` | The [version header](#the-version-header): `MSG_VERSION`, major `MSG_MAJOR` (1), minor `MSG_MINOR` (4), size 328. A writer of minor 3 (320 bytes) is served and reads no `request`; one of an earlier minor is refused. |
 | 8 | 1 | `n_words` | Inline words used, at most `MSG_WORDS_MAX` (8) and the kernel's Kconfig `IPC_MSG_INLINE_WORDS` (4 to 8, default 8 on every ISA). |
 | 9 | 1 | `n_caps` | Capability entries used, at most `MSG_CAPS_MAX` (8) and Kconfig `IPC_MSG_MAX_CAPS` (default 4, 2 with `HWCLASS_EMBEDDED`). |
-| 10 | 1 | `reply_caps` | In a call: the most capabilities the caller takes with the reply, at most `MSG_CAPS_MAX`; a reply that moves more is refused to the server (`MsgForm`) and the call stays open. Zero in a reply. |
+| 10 | 1 | `reply_caps` | In a call: the most capabilities the caller takes with the reply, at most `MSG_CAPS_MAX`; a reply that moves more is refused to the server (`MsgForm`) and the call stays open. It is the consent to pay for them: a memory object is charged to the caller as the reply moves it, and one the caller may not borrow or own refuses the reply to the server (`Quota`; the call stays open). Zero in a reply. |
 | 11 | 1 | `_pad` | Zero; a descriptor that sets it is refused. |
-| 12 | 4 | `flags` | `MSG_KEEP` (bit 0) on send; `MSG_BADGED` (bit 31) set by the kernel on receive; `MSG_MORE` (bit 30) set by an accept when another call is queued for the server; `MSG_LATE` (bit 29) set on the answer of a call that carried a deadline when the answer came after it. `MSG_HANDOVER` (bit 1) is reserved for a message that hands state over, `words[0]` the schema id: a send that sets it is `Invalid`. |
+| 12 | 4 | `flags` | `MSG_KEEP` (bit 0) and `MSG_FOR` (bit 2, on a call) on send; `MSG_BADGED` (bit 31) set by the kernel on receive; `MSG_MORE` (bit 30) set by an accept when another call is queued for the server; `MSG_LATE` (bit 29) set on the answer of a call that carried a deadline when the answer came after it. `MSG_HANDOVER` (bit 1) is reserved for a message that hands state over, `words[0]` the schema id: a send that sets it is `Invalid`, as are the bits of [Places kept](#places-kept). |
 | 16 | 8 | `badge` | Set by the kernel on receive: the badge of the endpoint capability the call came through. Not written by a caller. |
 | 24 | 8 | `deadline` | Absolute nanoseconds on the clock `clock_id` names; 0 means none. |
 | 32 | 4 | `clock_id` | A `ClockId` raw value; 0 is `MONO`. Any other clock is refused. |
 | 36 | 4 | `label` | Provenance label, see below. Bits outside `LABEL_KNOWN` must be 0. |
-| 40 | 8 | `origin` | Reserved for the kernel on receive: the principal the message acts for. Zero today; a descriptor that sets it is refused. |
+| 40 | 8 | `origin` | Set by the kernel on an accept: the number of the launch the message acts for (`DOMAIN_LABEL`). 0 is "not told": the server's row has no `sees_origin`, or the caller is the kernel. On a call 0, or with `MSG_FOR` the handle of the call it is made for. |
 | 48 | 8 | `label_wide` | Integrity/channel and secrecy ranges (below). Zero today; a descriptor that sets it is refused. |
 | 56 | 8 | `endpoint` | Set by the kernel on an accept: the endpoint the call came through (`endpoint_word`: its resource number in bits 0 to 31, its generation above). 0 in an answer. Not written by a caller. |
 | 64 | 64 | `words` | Eight inline `u64` words. |
 | 128 | 192 | `caps` | Eight `CapDesc` entries. |
+| 320 | 8 | `request` | The caller's number for all that is done for one request, 0 for none. The server reads it and the answer has it. In a reply 0 or the call's own. |
 
 **What the counts leave out means nothing.** The words past `n_words` and the
 entries past `n_caps` of a descriptor a program sends, in a call, a reply or a
@@ -765,10 +771,23 @@ caveat lowers one (see [ipc.md](ipc.md#derived-capabilities-and-caveats)). The
 actuation gate holds a physical effect to the most restrictive envelope among
 the kinds in the label of the request that caused it.
 
-**Origin and authority.** `origin` is reserved for the principal on whose
-behalf the message acts. It has no producer today and must be zero on send
-and receive. The producer of a provenance record will record the request's
-origin (voice, network or user) in `azos_decision::prov` (records-01).
+**Origin, request and authority.** `origin` is the number of the launch whose work the message is: 64
+opaque bits, never given to two launches, which a server may compare for equality and
+hand back, and nothing else. The kernel writes it, so nobody can name another launch.
+It is a number of this machine and this boot: outside, it means something only beside its node and
+boot, and who takes a call from another machine gives it a number of its own. The request number is read the same way.
+It is told only to a server whose signed row says `sees_origin`, and it grants nothing.
+
+A server that calls another one for a client says so with `MSG_FOR`: `origin` is then the
+handle of the client's call, which it has in service (`NotOwner` otherwise). The next
+server is told the client's launch and not the one in between, however many there are.
+The call is still the sender's, made through the sender's capability and checked as its
+own; the label of the client's call goes along, which only restricts. `request` is carried
+on too: 0 takes the client's number, and another number is `Invalid`. A number is of its
+origin, so two launches may use the same one, and it names nothing after a restart. A call
+with a request number is not delivered to a register-form accept (`MsgForm`), whose answer
+could not carry it. The kernel's own work is told as 0.
+
 The authority limit belongs to the request's warrant, as the `CEILING`
 caveat (caps-syscall-06). Labels are supplementary restrictions on effects.
 
@@ -784,7 +803,9 @@ refuses every nonzero `label_wide`, including bits named in the narrow label.
 It also refuses bits 5–31 of `label`. A future `LABEL_*` addition in its
 range, with the corresponding known mask extended and `MSG_MINOR` raised,
 is an additive minor. The existing values, field offsets and meanings stay
-fixed. RPC receivers stamp incoming requests and replies. Socket receives absorb the ingress label into the receiving task’s scope, including the ring owner for io_ring receives. IPv4 loopback adds no remote label.
+fixed. RPC carries the narrow label of a request and of its answer, and the receiver adds `LABEL_REMOTE`; a node built
+without labels refuses the request of an agent, and the other kinds end there. A message with a wide label, an origin or a flag
+the frame has no mark for is refused, never sent without it. A socket receive adds the ingress label to the receiving task’s scope, where it stays until the task ends. Only for a task whose row says `requests_apart = true`, and outside an IPC request, does an unconnected datagram receive or an accept call replace the scope; an io_ring entry never does. The ring owner is the receiving task for io_ring receives. Data that came over a wire has `LABEL_REMOTE`, and so has every IPv6 datagram. A delivery to an IPv4 address of the node itself adds no label of its own and keeps `LABEL_REMOTE` and `LABEL_AGENT` of the sending thread’s scope and principal: a datagram those of its send, a stream every one its sending connection has sent with, and both when that connection is gone. The other labels stop at the socket. A send of an io_ring entry has the label its owner has when the pass runs it.
 
 Source: `crates/core/abi/src/ipc_msg.rs`, `config/limits/Kconfig.limits`.
 
@@ -849,23 +870,23 @@ status. A number is never renumbered or reused; a new status takes `LAST + 1`,
 so `LAST` tells which statuses a kernel names. The numbers overlap Linux's
 errnos and mean other things.
 
-The errors surface is versioned by `error::STATUS_VERSION` alone (1.4); `ABI`
-versions the syscall surface. An added status raises the minor, and a
-renumbering or a removal is not allowed. The enum, `Status::ALL`
+The errors surface is versioned by `error::STATUS_VERSION` alone (1.6); `ABI`
+versions the syscall surface. An added status, family member or fault kind raises
+the minor, and a renumbering or a removal is not allowed. The enum, `Status::ALL`
 and the text come from one list in `error.rs`, and `tests/host/abi-tests` holds
 every (name, number) pair written out.
 
 | Group | Codes |
 |---|---|
 | Generic | `Refused` 1 |
-| Call shape and waits | `Invalid` 2, `Fault` 3, `Unsupported` 4, `NoMemory` 5, `Again` 6, `Busy` 7, `Interrupted` 8, `TimedOut` 9, `Canceled` 10, `Deadline` 11, `Deadlock` 12, `Quota` 13, `AbiVersion` 14 |
-| Handles and authority | `BadHandle` 15, `CapKind` 16, `CapPerms` 17, `CapStale` 18, `Revoked` 19, `TableFull` 20, `Denied` 21, `NotOwner` 22 |
+| Call shape and waits | `Invalid` 2, `Fault` 3, `Unsupported` 4, `NoMemory` 5, `Again` 6, `Busy` 7, `Interrupted` 8, `TimedOut` 9, `Canceled` 10, `Deadline` 11, `Deadlock` 12, `Quota` 13, `AbiVersion` 14, `IsaFeature` 53 |
+| Handles and authority | `BadHandle` 15, `CapKind` 16, `CapPerms` 17, `CapStale` 18, `Revoked` 19, `TableFull` 20, `Denied` 21, `NotOwner` 22, `TooDeep` 60 |
 | Names and storage | `NotFound` 23, `Exists` 24, `NotDir` 25, `IsDir` 26, `NotEmpty` 27, `NameTooLong` 28, `NoSpace` 29, `ReadOnly` 30, `Io` 31, `NoDevice` 32 |
 | Streams and memory objects | `BrokenPipe` 33, `Eof` 34, `Purged` 35 |
 | Tasks and IPC | `NoTask` 36, `NotChild` 37, `PeerDied` 38, `NoSenders` 39, `Over` 40, `MsgForm` 41, `RtProxy` 42, `Admission` 43 |
 | Policy and integrity | `Topology` 44, `Safety` 45, `Auth` 46, `Replay` 47, `Signature` 48, `Rollback` 49 |
 | Messages | `MessageTooLong` 50 |
-| Reserved for later call paths | `Medium` 51, `DataCheck` 52, `IsaFeature` 53, `CrossDevice` 55, `FileTooLarge` 56, `LinkLoop` 57, `PeerReset` 58, `Unreachable` 59 |
+| Reserved for later call paths | `Medium` 51, `DataCheck` 52, `CrossDevice` 55, `FileTooLarge` 56, `LinkLoop` 57, `PeerReset` 58, `Unreachable` 59 |
 | Containment | `Contained` 54 |
 
 A removed device answers `CapStale` (18) on calls through its stale
@@ -897,7 +918,7 @@ call says which refusals it folds into it.
 | Call | Codes |
 |---|---|
 | `SYS_IPC_CALL` | `-1`: capability does not resolve, lacks `WRITE`, names an endpoint nobody serves (a descriptor call to a dormant lazy row waits for it instead), or the call was given up after the wakes that brought no answer (a call with no deadline has no timeout). Also `PeerDied`, `Revoked`, `Deadlock` when the server waits on the caller, `Deadline` when the call's own deadline passed, `Admission` ([above](#the-message-descriptor)). Descriptor form: `Invalid` for a field, `MsgForm` for more capabilities than the server takes, and for an entry the error of its capability (`CapStale`, `CapPerms`, `TableFull` when the receiver has no room). |
-| `SYS_IPC_REPLY` | register form: 0 delivered, `Over` stale handle, `-1` any other refusal; descriptor form: `NotOwner` the caller holds no warrant of an unanswered call, `Over` the call ended meanwhile, `MsgForm` more capabilities than the caller takes (the call stays open), and for an entry the error of its capability, as in a call |
+| `SYS_IPC_REPLY` | register form: 0 delivered, `Over` stale handle, `-1` any other refusal; descriptor form: `NotOwner` the caller holds no warrant of an unanswered call, `Over` the call ended meanwhile, `MsgForm` more capabilities than the caller takes, `Quota` a memory object the caller may not borrow or own (the call stays open for both, and nothing moved), and for an entry the error of its capability, as in a call |
 | `SYS_IPC_ACCEPT` | `-1` when nothing arrived; `Revoked` when the caller lost the capability it served with; descriptor form: `Again` with `IPC_ACCEPT_F_POLL` and nothing queued, `Invalid` for a flag bit other than it or a descriptor field an accept does not take, `Fault` |
 | `SYS_IPC_REPLY_ACCEPT` | `Over` stale handle, `NotOwner` any other refusal of the reply (nothing accepted); then as accept |
 | `SYS_IPC_REPLY_DELEGATE` | `Over` call over, `NotOwner` no warrant, `CapStale` no live Thread handle of the caller (a task id is not one), `CapKind` another type, `CapPerms` no `WRITE`, `PeerDied` the thread ended during the move |
@@ -995,14 +1016,14 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 12 | u32 | `flags` | bit 0 `VDSO_FLAG_RDTIME_NATIVE`: the time counter is the clock's and is read from user mode without a trap; the kernel may clear it while programs run. Bit 1 `VDSO_FLAG_SYSCALL_VDSO_ONLY`: a native trap that is not its number's vDSO entry is refused |
 | 16 | u64 | `uptime_ticks` | timer-interrupt tick count (under `seq`) |
 | 24 | u64 | `uptime_ms` | milliseconds since boot (under `seq`) |
-| 32 | u64 | `timebase_hz` | counter frequency; 0 means not published |
+| 32 | u64 | `timebase_hz` | rate of the kernel's clock in Hz; 0 means not published |
 | 40 | u64 | `hwcap` | `VDSO_HWCAP_OFFSET`, see below |
 | 48 | u64 | `counter_base` | `VDSO_COUNTER_BASE_OFFSET`; this and the two below are `CounterWords`, under the generation of `clock` |
 | 56 | u64 | `ticks_base` | `VDSO_TICKS_BASE_OFFSET` |
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point; 0: ask the kernel |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
 | 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.4 as its word, major in bits 0..16, minor in 16..32) |
-| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.0, as its word) |
+| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.3, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
 | 120 | u64 | `rng_gen` | Kernel generator generation. A reseed or VM clone notice advances it. |
 | 128 | u32 | `rng_flags` | Bit 0 (`VDSO_RNG_READY`) indicates a seeded pool. Reserved bits read zero. |
@@ -1027,8 +1048,8 @@ until the step lands.
 | run time | per-task | 1.2 (`VDSO_TASK_RESERVED_RUNTIME`) | `VTP_RUNTIME_NS` 720, `VTP_ON_CPU_SINCE` 728 |
 | system calls | per-task | 1.3 (`VDSO_TASK_MINOR_SYSCALLS`) | `VTP_SYSCALLS` `u64` 736: the calls the task has entered, refused ones included, since it started; as current as the last timer interrupt; 0 without entry counters (`DOMAIN_ENTRY_COUNTERS`) |
 | Domain label | per-task | 1.4 (`VDSO_TASK_MINOR_DOMAIN_LABEL`) | `VTP_DOMAIN_LABEL` `u64` at 744: a number for the task's Domain, 0 for none; not authority |
-| sensor slots | per-task | 1.5 (`VDSO_TASK_RESERVED_SENSORS`) | `VTP_SENSOR_COUNT` `u32` at 712: the slots published (0: none granted); slots past the first 10 from `VTP_SENSORS_EXT` (768), at most `VTP_SENSOR_COUNT_MAX`; per slot `VTP_SENSOR_FLAGS` (+56) and `VTP_SENSOR_INSTANCE` (+60) |
-| address space | per-task | 1.6 (`VDSO_TASK_RESERVED_VA_TOP`) | `VTP_USER_VA_TOP` `u64` at 752: one past the highest address the kernel maps for the task's Domain |
+| sensor slots | per-task | 1.6 (`VDSO_TASK_MINOR_VA_TOP`) | `VTP_SENSOR_COUNT` `u32` at 712: one past the last slot bound (0: none); slots past the first 10 from `VTP_SENSORS_EXT` (768), at most `VTP_SENSOR_COUNT_MAX`; per slot `VTP_SENSOR_FLAGS` (+56) and `VTP_SENSOR_INSTANCE` (+60) |
+| address space | per-task | 1.6 (`VDSO_TASK_MINOR_VA_TOP`) | `VTP_USER_VA_TOP` `u64` at 752: one past the highest address the kernel maps for the task's Domain |
 
 **Counter scale.** On every ISA the clock's ticks are
 `ticks_base + ((counter - counter_base) * counter_mult) >> 32` of the counter
@@ -1047,10 +1068,11 @@ generation. A process must rekey if its saved generation differs. Both words
 are zero before the first generator update.
 
 Layout 1.2 adds `page_size` in the padding after `rng_flags`; the page is
-136 bytes there, 184 in 1.3 and 328 in 1.4 (`VDSO_DATA_END`). A program's `PAGE_FLOOR` is the smallest page it
-runs on, and every length or address it rounds uses the word. The program
-refuses a kernel whose layout is older than 1.2 or whose word is not a power
-of two from `PAGE_FLOOR` to `VDSO_PAGE_SIZE_MAX` (64 KiB) (`libsys::abi_matches`).
+136 bytes there, 184 in 1.3 and 328 in 1.4 (`VDSO_DATA_END`). A program has no page size of its own: both native
+runtimes read the word once at start (`azos_rt_core::page`, `libsys::page_size`)
+and every length or address a program rounds uses it. A program stops at start
+on a kernel whose layout is older than 1.2 or whose word is not a power of two
+from 4 KiB to 64 KiB (`page_word_ok`).
 
 `timebase_hz`, `hwcap2`, `layout_version` and `abi_version` are written once
 during boot before the first user task. They, `flags`, `hwcap` and the counter scale
@@ -1064,10 +1086,11 @@ the fields, then increments it to even. Several harts may update; a writer
 claims the right to write with a compare-and-exchange on `seq`.
 
 **Exact time without a trap.** A program reads the hardware counter itself
-(riscv64 `rdtime`, aarch64 `cntvct_el0`; x86_64 `rdtsc`, converted with the
-counter scale) and converts with the published frequency.
-The product of the counter scale is 128 bits wide. `azos_libsys::vdso_now_ns()`
-returns monotonic nanoseconds this way, and through the syscall where the page
+(riscv64 `rdtime`, aarch64 `cntvct_el0`, x86_64 `rdtsc`), turns it into the
+clock's ticks, `ticks_base + ((counter - counter_base) * mult) >> 32` (128-bit
+product), and those into time with `timebase_hz`. `mult` is 2^32 where the
+counter is the clock, and 0 where ring 3 has no counter and asks the kernel.
+`azos_libsys::vdso_now_ns()` returns monotonic nanoseconds this way, and through the syscall where the page
 says so (on aarch64 it looks at the multiplier alone); `azos_libsys::clock_now(ClockId)` adds the offset of `REAL`,
 `TAI` or `BOOT`.
 
@@ -1105,13 +1128,13 @@ and its meaning, and always reads 0.
 | 3 | `SHA2` | `ZKNH` | `BMI1` |
 | 4 | `ATOMICS` | `PMU_CYCLES` | `BMI2` |
 | 5 | `PAUTH` | `PMU_INSTR` | `FMA` |
-| 6 | `BTI` | `FD` (reserved) | `MOVBE` |
-| 7 | `MTE` | `ZBA` (reserved) | `AES` |
-| 8 | `MTE_SYNC` | `ZBS` (reserved) | `PCLMULQDQ` |
-| 9 | `SVE` | `ZICOND` (reserved) | `SHA_NI` |
-| 10 | `PMU_CYCLES` | `ZFA` (reserved) | `RDRAND` |
-| 11 | `PMU_INSTR` | `ZFH` (reserved) | `RDSEED` |
-| 12 | | `ZCB` (reserved) | `ADX` |
+| 6 | `BTI` | `FD` | `MOVBE` |
+| 7 | `MTE` | `ZBA` | `AES` |
+| 8 | `MTE_SYNC` | `ZBS` | `PCLMULQDQ` |
+| 9 | `SVE` | `ZICOND` | `SHA_NI` |
+| 10 | `PMU_CYCLES` | `ZFA` | `RDRAND` |
+| 11 | `PMU_INSTR` | `ZFH` | `RDSEED` |
+| 12 | | `ZCB` | `ADX` |
 | 13 | | | `FSGSBASE` |
 | 14 | | | `PKU` |
 | 15 | | | `CET_IBT` |
@@ -1119,9 +1142,9 @@ and its meaning, and always reads 0.
 | 17 | | | `INVARIANT_TSC` |
 | 18 | | `ZICBOZ` (reserved) | `PMU_CYCLES` |
 | 19 | | `ZICBOM` (reserved) | `PMU_INSTR` |
-| 20 | | `ZAWRS` (reserved) | `PMU_FIXED` |
-| 21 | | `ZACAS` (reserved) | |
-| 22 | | `ZTSO` (reserved) | |
+| 20 | | `ZAWRS` | `PMU_FIXED` |
+| 21 | | `ZACAS` | |
+| 22 | | `ZTSO` | |
 
 The `PMU_*` bits publish the cycle and retired-instruction counters to ring 3
 (riscv64 `rdcycle`/`rdinstret` through `scounteren`, aarch64
@@ -1145,21 +1168,23 @@ asserts its struct against them with `offset_of!`):
 | Offset | Type | Field |
 |---:|---|---|
 | 0 | u32 | `magic` (`VDSO_TASK_MAGIC`, `"VTSK"`) |
-| 4 | u32 | layout version (`VDSO_TASK_VERSION`, 1.4) |
+| 4 | u32 | layout version (`VDSO_TASK_VERSION`, 1.5) |
 | 8 | u32 | seqlock (`VTP_SEQ`), odd while the kernel writes |
 | 12 | u32 | owner TID |
 | 16 | u64 | CPU time charged to the task, timebase ticks |
 | 24 | u64 | voluntary context switches |
 | 32 | u64 | preemptions by the timer |
 | 40 | u32 | `ready_site` tag of the last dispatch |
-| 44 | u32 | sensor mask: bit `t` set when a sensor endpoint of type `t` was bound |
+| 44 | u32 | sensor mask: bit `i` set while slot `i` is bound |
 | 48 | u64 | publications of the page |
 | 56 | u64 | timebase counter at the last publication |
 | 64 | 10 slots of 64 B | sensor slots (`VTP_SENSORS`, stride `VTP_SENSOR_STRIDE`) |
 | 704 | u64 | `VTP_LAST_DECISION`: the receipt of the owner's last refusal answered with one ([Receipts](#receipts)), its Domain's own number (0: none); outside the seqlock |
+| 712 | u32 | `VTP_SENSOR_COUNT`: one past the last slot bound (0: none); outside the seqlock |
 | 744 | u64 | `VTP_DOMAIN_LABEL`: the label of the owner's Domain (0: none); outside the seqlock |
+| 752 | u64 | `VTP_USER_VA_TOP`: one past the highest address the kernel maps for the owner's Domain, fixed for its life; outside the seqlock |
 
-The words between, of minors 1.2, 1.3 and 1.5, read 0 until their steps land.
+The words between, of minors 1.2 and 1.3, read 0 until their steps land.
 
 **Identity.** The label tells one process from another in a log or a file name: every
 thread of a process reads the same one, an exec keeps it, and none is given twice before
@@ -1173,11 +1198,19 @@ so a program that caches it is behind the next hotplug. It is the machine's, not
 the `cpus` of the program's row. `std::thread::available_parallelism()` is the online
 count, at most half of `GROUP_THREADS_MAX`.
 
-A sensor slot: `seq` u32, `len` u32, `stamp` u64 (timebase counter at
+A sensor slot: `seq` u32 (samples published), `len` u32, `stamp` u64 (timebase counter at
 publication), `data` up to `VTP_SENSOR_DATA_MAX` (32) bytes at offset 16, and
 `acq_ns` u64 at offset 48 (when the value was acquired on the vDSO clock; 0
-unknown). There are `VTP_SENSOR_SLOTS` (10) slots, sensor types 0 to 9. The
-page's layout version (`VDSO_TASK`, 1.4) is the `u32` at `VTP_VERSION` (4); a
+unknown), `flags` u32 at 56 (the sample's `SENSOR_SAMPLE_FLAG_*`) and the sensor
+instance u32 at 60. There are `VTP_SENSOR_SLOTS` (10) slots, for instances 0 to 9;
+an instance past them is read by `Sensor::read` only. The timer interrupt copies the
+newest sample of a bound sensor's stream. A slot lasts as long as the capability it was
+bound with: the first publication after that capability is closed or revoked clears the
+bit and the slot, and one with a deadline or a caveat binds nothing. A tick that finds
+the sample the slot holds leaves it alone: `acq_ns` alone says how fresh a value is. A
+revocation made while another is being swept reaches a slot at most one tick after its
+own sweep. The
+page's layout version (`VDSO_TASK`, 1.6) is the `u32` at `VTP_VERSION` (4); a
 reader takes any minor of its major.
 
 The page belongs to a thread: the kernel unmaps it when that thread ends, and a
@@ -1214,13 +1247,13 @@ next to its struct:
 <!-- abi-gen-slots: version-header -->
 | Surface | Major | Minor | Size | Written by | Read by |
 |---|---:|---:|---:|---|---|
-| `SpawnReq` (`SPAWN_REQ_*`) | 3 | 0 | 64 + tails | the spawner | the kernel (`check_shape`) |
+| `SpawnReq` (`SPAWN_REQ_*`) | 3 | 1 | 64 + tails | the spawner | the kernel (`check_shape`) |
 | `StartupBlock` (`STARTUP_*`) | 3 | 0 | 64 + tails | the kernel | `libsys`, `stdrt` (`StartupBlock::read`) |
-| `MsgDesc` (`MSG_*`) | 1 | 3 | 320 | both | the kernel (`version_ok`), servers |
+| `MsgDesc` (`MSG_*`) | 1 | 4 | 320 | both | the kernel (`version_ok`), servers |
 | io_ring page (`IO_RING_*`) | 1 | 8 | 3952 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
 
-Spawn 3.0 sizes include the counted tails in `Header.size`. The
-64-byte request prefix is followed by `nmoves * 24` bytes of `Move`,
+Spawn 3.1 sizes include the counted tails in `Header.size`. The
+64-byte request prefix is followed by `nmoves * 32` bytes of `Move`,
 `argv_bytes` of NUL-terminated arguments, and `pers_bytes` of opaque
 compatibility data. The declared size must equal that sum. The native
 caller sets `pers_bytes` to zero. The kernel applies its configured
@@ -1239,9 +1272,14 @@ mask; zero expiry inherits the parent's expiry. Otherwise the earlier
 expiry wins.
 The console entry carries no handle, rights or expiry. Endpoint entries
 carry only `WRITE`, with `MOVE_F_OFFER` in `mflags` for optional delivery.
+A directory and an endpoint are lent: the caller keeps its handle, and the child's
+is a child of it, so a revoke of that handle ends this launch's loan alone. A file
+moves, and stays the child of the directory it was opened through.
 The words `ROLE_SCREEN` (6) and `ROLE_SOUND` (7) are reserved, and a spawn that
-lends one is refused. `Role::Dir` carries a directory capability to the command's jail, with
-explicit read/write rights within the caller's grant.
+lends one is refused. `Role::Dir` carries a directory capability to the command's jail;
+with `MOVE_F_DIR_CLASSES` in `mflags`, `perms` of its entry is the `DirRights` word, within the caller's grant.
+Without the flag the entry is one of minor 0 and keeps its meaning: `READ` is to list and read, `WRITE` every change,
+and the child cannot lend the directory on. A kernel of minor 0 refuses the flag, so it never takes a class for a wider right.
 
 The 64-byte `StartupBlock` 3.0 (`KSB3`) names the vDSO base and three
 counted tails in its own region. The roles come first (24 bytes each,
@@ -1290,9 +1328,9 @@ accept grows only by a flag of `a1`, never by a field of the descriptor.
 
 `ABI` (`crates/core/abi/src/lib.rs`) is the version of the native ABI: the
 syscall table, the `SYS_INVOKE` ops, the handle format and the shared
-definitions without a version of their own. It is a `version::Version`, 1.0,
-and `ABI_VERSION` is its word (major in bits 0..16, minor in 16..32: 1 for
-1.0). The statuses have their own `STATUS_VERSION`, and each of the four
+definitions without a version of their own. It is a `version::Version`, 1.2,
+and `ABI_VERSION` is its word (major in bits 0..16, minor in 16..32: 0x30001
+for 1.3). The statuses have their own `STATUS_VERSION`, and each of the four
 structs its header. A program and a kernel compare it at two places, by one
 rule (`Version::serves`): the kernel serves a program of its own major and a
 minor no newer than its own.
@@ -1307,6 +1345,13 @@ minor no newer than its own.
   not 4 bytes (`Malformed`). `SYS_SPAWN_EX` answers `AbiVersion` (14,
   `SpawnError::Abi`); an exec answers its usual refusal. An image with no
   note (a Linux program, a hand-assembled test) is not refused.
+  The image's `e_flags` are checked first (`elf_bounds::isa_served`): a bit
+  outside the ones the machine gives ring 3 (`ArchPlatform::user_elf_flags`)
+  refuses it, with `IsaFeature` (53, `SpawnError::Isa`). On riscv64 those are
+  compressed code, the double-float calling convention where every hart has F
+  and D, and TSO where every hart has Ztso; single and quad float, RVE and
+  undefined bits are refused. The aarch64 and x86_64 psABIs define none. Linux
+  images take the same check.
 - **The vDSO.** The kernel writes `ABI_VERSION` at `VDSO_ABI_VERSION_OFFSET`
   (84); `azos_libsys::abi_matches()` asks it to serve the version the program
   was built against.
@@ -1325,10 +1370,10 @@ Source: `crates/core/abi/src/lib.rs`, `crates/core/abi/src/version.rs`,
 Every ABI surface carries a `major.minor` version (the table below;
 `version::ABI_V1` is 1.0) and a status in `tools/lint/abi_snapshot.tsv`:
 `frozen`, `provisional` or `report`. The errors, `SpawnReq` and `StartupBlock`,
-`MsgDesc`, the shared types, the record region and the node RPC frame are
+`MsgDesc`, the shared types and the record region are
 frozen, and so are the numbers of `cap` they hold: the rights, the caveat kinds, the
 capability kinds and the assigned and retired types. A `provisional` surface is one whose shape
-is not final (the syscall table, the ops, handles, the vDSO pages, the I/O ring): the lint
+is not final (the syscall table, the ops, handles, the vDSO pages, the I/O ring, the node RPC frame): the lint
 prints its differences like `report` and it freezes after them. The version of a
 surface that is not `frozen` is what a reader checks before it reads, and no promise that the shape
 stays: until the status says `frozen`, any of it may change. A frozen surface only grows by adding: a new
@@ -1336,7 +1381,9 @@ number, op, field at the end, variant, record kind or key, with the surface's
 minor raised in the same change. Nothing that is there is renumbered, moved,
 changes meaning or goes away; such a change is a new major, which a reader
 refuses. A frozen surface takes a new major only for a security fix, and the
-table keeps its reason (`@break`). The smallest size a reader takes
+table keeps its reason (`@break`). The node RPC frame, frozen at 2.2, was opened again once before any
+release for users, by a decision of the project owner: `tools/lint/abi_thaws.tsv` records each such
+reopening in one line, with both versions, the date and the reason, and the lint refuses any other. The smallest size a reader takes
 (`SPAWN_REQ_MIN_SIZE`, `STARTUP_MIN_SIZE`, `MSG_MIN_SIZE`) is that of the oldest
 minor it takes and stays when a field is added at the end. `SpawnReq` and
 `StartupBlock` have tails after their fields: a reader takes the fields of the
@@ -1384,11 +1431,11 @@ major.
 <!-- abi-gen-slots: freeze -->
 | Surface | Version | Where |
 |---|---|---|
-| syscall table, `SYS_INVOKE` ops | `ABI` 1.0, provisional | `abi::syscall_nr`, `abi::invoke` |
-| shared types | `ABI` 1.0, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
-| `cap` (register-wide handle word, non-negative return) | `ABI` 1.0, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
-| errors | `STATUS_VERSION` 1.4, frozen | `abi::error`, `abi::exit_note` |
-| `SpawnReq`, `StartupBlock` | 3.0, 3.0, frozen | `abi::ushell` |
+| syscall table, `SYS_INVOKE` ops | `ABI` 1.3, provisional | `abi::syscall_nr`, `abi::invoke` |
+| shared types | `ABI` 1.3, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
+| `cap` (register-wide handle word, non-negative return) | `ABI` 1.3, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
+| errors | `STATUS_VERSION` 1.6, frozen | `abi::error`, `abi::exit_note` |
+| `SpawnReq`, `StartupBlock` | 3.1, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
 | the ring-3 file system methods `Node.read`, `Node.write`, `Node.seek`, `Dir.readdir` | provisional | `azos_devif::fs` |
 | `NODE_SEEK`, `fs::FILE_CURSOR` | foreign ABI, no promise | `abi::invoke`, `abi::fs` |
@@ -1396,20 +1443,20 @@ major.
 | `SOCKET`, `DOMAIN_SOCKET`, `DOMAIN_NET_GETIP`, the socket ops of `Node` | provisional | `abi::cap`, `abi::invoke` |
 | file record `Stat`, `NODE_STATAT` | provisional | `abi::fs`, `abi::invoke`, `abi::syscall_nr` |
 | io_ring page | 1.8, provisional | `abi::io_ring` |
-| `MsgDesc` | 1.3, frozen | `abi::ipc_msg` |
-| vDSO page, per-task page | `VDSO_LAYOUT` 1.4, `VDSO_TASK` 1.4, provisional | `abi::vdso` |
+| `MsgDesc` | 1.4, frozen | `abi::ipc_msg` |
+| vDSO page, per-task page | `VDSO_LAYOUT` 1.4, `VDSO_TASK` 1.6, provisional | `abi::vdso` |
 | ELF note | type 2, the `ABI` word | `abi` |
 | IDL interfaces | each its `level` (the minor of its methods) | `#[azos_interface]` |
 | record region | 2.0, frozen | `azos_rings::region::record` (which rings an image has, and their sizes, are its configuration: a reader takes them from the region's header) |
 | security log | 1.0 (the `v1` line tag and the hash-chain tag carry it) | `azos_seclog` |
-| decision records, full and compact | 1.0, 1.0 | `azos_decision::prov` |
-| node RPC frame | 2.2, frozen | `userspace/lib/rpc` |
+| decision records, full and compact | 1.1, 1.1 | `azos_decision::prov` |
+| node RPC frame | 2.3, provisional | `userspace/lib/rpc` |
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
-| package syscall and invoke ceiling | `ABI` 1.0, provisional | `abi::package` |
+| package syscall and invoke ceiling | `ABI` 1.3, provisional | `abi::package` |
 | package metadata canonical grammar | 1.5 | `azos_pkg::meta` |
 | package container, index, index body | 1.1, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
-| `CAPS.TOML` | 1.30 (`format = "major.minor"`) | `azos_topology::parser` |
+| `CAPS.TOML` | 1.35 (`format = "major.minor"`) | `azos_topology::parser` |
 | `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
 | extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
 | lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
@@ -1482,7 +1529,11 @@ No address the kernel gives a native program has a bit at or above
 `USER_VA_BITS` (47) set, on any ISA, so a program may keep its own data in the
 top bits of a pointer it holds. An image that takes wider addresses says so with
 an ELF note (name `AZOS`, type `WIDE_VA_NOTE_TYPE`, no descriptor). The note is
-optional: a kernel that does not serve it runs the image with 47 bits.
+optional: the image gets addresses past bit 46 only when its topology row says
+`wide_va = true` too and the machine and the build have them (Kconfig
+`X86_USER_HIGH_AREA`, five-level paging); otherwise it runs with 47 bits. A program
+reads its own ceiling at `VTP_USER_VA_TOP` of its per-task page
+(`azos_libsys::task_page::TaskPage::user_va_top`).
 
 ## Native process start
 
@@ -1553,10 +1604,39 @@ refuses.
   fourth, and the contract of `azos_accel` is not an ABI layout. A field takes a
   flag bit or an added word, and an older reader refuses it.
 
+## Places kept
+
+What follows has its place on a surface that is frozen or about to be, and no kernel serves it. The places are the same in
+every build. A program that sets one is refused, so it never runs without what it asked for; an answer that carries one is 0,
+which means "not told" and never "no". The constants are in `azos_abi::reserved` until they are served; then each moves to its
+surface, whose minor rises.
+
+| For | Place | Today |
+|---|---|---|
+| how far an effect got | bits 3 and 4 of `flags` in a reply (`MSG_OUTCOME_MASK`): 0 uncertain, 1 authorised, 2 sent, 3 confirmed | `Invalid`; a reply without it is uncertain |
+| data that does not leave this machine | `LABEL_WIDE_STAYS`, bit 32 of `label_wide` | `Invalid` |
+| a launch that can receive no new way out | `SPAWN_F_CLOSED` (64); topology key `closed` | `Invalid`; the file is refused (`Reserved`) |
+| a launch whose writes and effects are held | `SPAWN_F_REHEARSE` (128); topology key `rehearse`; IDL attribute `#[dry(..)]` | `Invalid`; the file is refused; the interface does not build |
+| how long a revoke waits, and its receipt | `a1` of `SYS_CAP_REVOKE`, a `MONO` deadline; its result register `a2` | `Invalid`; 0 |
+| a revoke that another machine has not confirmed | `CAP_REVOKE_REMOTE`, bit 1 of the result register `a1` | 0; a reader takes any value but 0 as not ended |
+| why a shared ring was closed | the ring's closed word: 2 the link was cut, 3 taken back, 4 its time ran out | 0 open, 1 closed; a reader takes any value but 0 as closed |
+| the longest a row takes to stop | topology key `stop_bound_ms` | the file is refused |
+| where a server lives | bits 25 and 26 of the answer of `CAP_INFO_QUERY`: 1 inside the kernel, 2 in a program, 3 in another machine (a proxy endpoint, never 2); key `place` of a grant to demand it | 0; the file is refused |
+| budgets of storage traffic and of bytes that leave | budget kinds 8 and 9 | no kind |
+| a copy of a volume its holder cannot read; undoing what one program did | classes `SEND_SEALED` (13) and `UNDO` (14) of `Node` | no op has them: `Unsupported` |
+
+A revoke answers that the capability is withdrawn, and in `a1` whether every access under it has ended: only 0 says so. It says nothing of memory
+another program still holds: a memory query tells that to who pays for it.
+
+**No place is kept, because adding them later breaks nothing**, for a new op, a status, a caveat kind, a decision rule or a field at
+the end of `MsgDesc` or `SpawnReq`: an older kernel refuses each by its number or its size. That covers a right to move that
+lapses, a forgotten file (its record has a number, `reserved_rule::FORGOTTEN`) and a lent folder that is a branch (an op that
+answers a folder handle).
+
 ## Other shared definitions
 
-A Domain's owner (`owner_root`, what `keys.login` answers) is an **opaque, stable account id**: a
-`u32`, 0 for the system. It is never a row position, never reused, and carries no meaning a program
+A Domain's owner (`owner_root`, what `keys.login` answers) is an **opaque, stable account id**, a `u64` compared for equality only:
+0 for the system. It is never a row position, never reused, and carries no meaning a program
 may compute. A program compares it for equality and nothing else.
 
 The rest of `azos_abi` holds layouts and selectors that one subsystem and its
@@ -1564,7 +1644,7 @@ ring-3 users share:
 
 | Module | What it defines |
 |---|---|
-| `ushell` | The `SYS_SPAWN_EX` request (`SpawnReq` 3.0, 64-byte prefix and counted tails), the `StartupBlock` 3.0 (64-byte prefix, `KSB3` and counted tails) received in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
+| `ushell` | The `SYS_SPAWN_EX` request (`SpawnReq` 3.1, 64-byte prefix and counted tails), the `StartupBlock` 3.0 (64-byte prefix, `KSB3` and counted tails) received in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: the version header at 0, offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `version` | The version header of the four structs that cross the boundary whole, and `check`. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |
@@ -1573,7 +1653,7 @@ ring-3 users share:
 | `families` | The operation selectors of the kernel-served `flight`, `behavior`, `config` and `ota` interfaces. |
 | `power` | The limits and policy words of the `Power` interface. |
 | `rt_levels` | The cross-level admission rule for EDF + CBS reservations, shared by the topology's boot check and the scheduler. |
-| `sensor_sample` | The acquisition stamp of a sensor sample. |
+| `sensor_sample` | The acquisition stamp and flags of a sensor sample, and the numbers of the quantities a channel measures. |
 
 Source: `crates/core/abi/src/lib.rs` and the module files beside it.
 
@@ -1582,17 +1662,18 @@ Source: `crates/core/abi/src/lib.rs` and the module files beside it.
 `ExitNote::Faulted` carries kind 2 in bits 28..32 and a `FaultKind` detail
 in bits 16..27. The forced bit and the low 16 bits are zero. The detail
 fits in a byte. `FaultKind` is a flat `repr(u8)` enum with `Access` (1),
-`Instruction` (2), `Debug` (3), `Alignment` (4) and `Kernel` (5).
+`Instruction` (2), `Debug` (3), `Alignment` (4), `Kernel` (5) and the kinds
+of this table.
 
-| Raw detail | `fault_class(detail)` | Reserved detail numbers |
+| Raw detail | `fault_class(detail)` | Kinds |
 |---|---|---|
-| 1..63 | `Program` | `Arithmetic` 6 |
+| 1..63 | `Program` | the five above, `Arithmetic` 6 |
 | 64..127 | `Integrity` | `LandingPad` 64, `ShadowStack` 65, `PointerAuth` 66, `TagCheck` 67 |
 | 128..191 | `Hardware` | `HardwareError` 128 |
 | 0, 192..255 | `Reserved` | Rejected for emission |
 
-The six named reservations are `FAULT_KIND_*` constants. They become
-`FaultKind` variants when their emitters are implemented. Until then all
-unnamed details decode as `ExitNote::Other(word)`, preserving the entire
+A kind means the same on every ISA; a CPU without the check never reports it
+(`PointerAuth` and `TagCheck` are aarch64's, `Arithmetic` is x86_64's). An
+unnamed detail decodes as `ExitNote::Other(word)`, preserving the entire
 word. A reader can inspect the class of a raw detail byte without recognizing
 its kind. Linux signal numbers are translated at the compatibility boundary.

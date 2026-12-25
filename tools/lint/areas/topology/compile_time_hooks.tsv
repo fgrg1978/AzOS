@@ -62,3 +62,4 @@ usb-deny-test	pending
 usb-listed-test	pending
 partition-claims-isolation-canary	host-shared	crates/core/topology/src/boot_admission.rs partition_receipt, also built by tests/host/topology-tests with this feature
 vdso-fixed-canary	host-shared	crates/core/abi/src/vdso.rs: abi-tests builds the same source with the same feature
+disk-install-row	host-shared	crates/core/topology/src/builder.rs, neverallow.rs: topology-tests builds the same source with this feature

@@ -277,8 +277,8 @@ Next: [hal.md](hal.md).
 
 In scope: a kernel with capability-based authority, real-time scheduling classes,
 IPC, file systems, a network stack, a driver framework with two placements, a
-signed update path, a signed package format with its admission (installing a
-package on a device is not available in this release, [update.md](update.md)), and a Linux-ABI personality for static Linux
+signed update path, signed application packages (installed on a volume of
+their own, Kconfig `PKG_VOLUME`, [update.md](update.md)), and a Linux-ABI personality for static Linux
 binaries. An optional hypervisor core and an optional Linux-driver layer
 exist behind Kconfig options ([virtualization.md](virtualization.md),
 [linux.md](linux.md)).

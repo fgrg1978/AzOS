@@ -8,12 +8,15 @@ mod virtio_pci_test;
 mod msix_program_test;
 mod msi_program_test;
 mod tree_test;
+mod aer_test;
+mod firmware_errors_test;
 mod bridge_test;
 mod window_test;
 mod soc_host;
 mod host_dt_test;
 mod rp1_test;
 mod master_test;
+mod view_test;
 mod groups_test;
 mod messages_test;
 

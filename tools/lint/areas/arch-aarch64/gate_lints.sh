@@ -12,4 +12,7 @@ if lint "bti pads lint"; then
         printf '%s\n' "$out" | red_head
     fi
 fi
+# gate-slot: api_surface_lint 162
+# The checks of a linked image for Cortex-A53 errata 843419 and 835769 (tools/lint/a53_*.py); the builds run them on their images.
+lint "a53 errata checks" && { printf "  %-26s" "a53 errata checks..."; if out="$(python3 tools/lint/a53_843419.py --self-test 2>&1 && python3 tools/lint/a53_835769.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 

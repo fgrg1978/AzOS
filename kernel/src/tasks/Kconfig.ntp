@@ -20,7 +20,7 @@ config NTP_CLIENT
 
 config NTP_SERVER
     string "Time server: a name or a dotted-quad IPv4 address (empty: only a lease names one)"
-    default "time.cloudflare.com" if PRESET_DESKTOP
+    default "time.cloudflare.com" if PRESET_DESKTOP || PRESET_LAPTOP
     default ""
     help
       A name is resolved through the stack's resolver (the DHCP-given DNS

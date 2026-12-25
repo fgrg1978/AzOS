@@ -19,6 +19,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "dtb_walks"
+path = "fuzz_targets/dtb_walks.rs"
+test = false
+doc = false
+bench = false
+
 # Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
 # the kernel workspace and the stable-pinned *-tests crates never see.
 [workspace]

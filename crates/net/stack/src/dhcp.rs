@@ -216,7 +216,8 @@ fn put_param_request_list(buf: &mut [u8]) -> usize {
     2 + WANTED.len()
 }
 
-pub fn dhcp_discover() {
+/// `false` when no NIC took the frame: its link may still be coming up.
+pub fn dhcp_discover() -> bool {
     let mac = crate::net_get_mac();
     // Fresh XID, and drop the previous server. The OFFER for this DISCOVER picks the server.
     let xid = new_xid();
@@ -230,14 +231,17 @@ pub fn dhcp_discover() {
     o += put_param_request_list(&mut msg[o..]);
     msg[o] = OPT_END;
 
-    send_broadcast(&mac, &[0; 4], &msg);
+    let sent = send_broadcast(&mac, &[0; 4], &msg);
     set_dhcp_state(DhcpState::Discovering);
-    azos_records::kprintln!("[DHCP] DISCOVER sent");
+    if sent {
+        azos_records::kprintln!("[DHCP] DISCOVER sent");
+    }
+    sent
 }
 
 /// Raw frame from `src_ip`:68 to 255.255.255.255:67. No address means no route and no ARP.
 /// `src_ip` is 0.0.0.0 before a lease, and the lease's address when rebinding.
-fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) {
+fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) -> bool {
     use super::ethernet;
     use super::ip;
     let dst_ip  = [255u8; 4];
@@ -247,7 +251,7 @@ fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) {
     let frame_len = ethernet::EthHdr::SIZE + ip_total;
 
     let mut frame = [0u8; ethernet::ETH_FRAME_MAX];
-    if frame_len > frame.len() { return; }
+    if frame_len > frame.len() { return false; }
 
     let mut ip_hdr = [0u8; ip::IP_HDR_MIN];
     ip::build_header(&mut ip_hdr, ip::IP_PROTO_UDP, src_ip, &dst_ip, udp_len as u16);
@@ -266,7 +270,7 @@ fn send_broadcast(mac: &[u8; 6], src_ip: &[u8; 4], msg: &[u8; DHCP_MSG_SIZE]) {
     ethernet::build(&mut frame[..frame_len], &dst_mac, mac,
                     ethernet::ETH_TYPE_IP, &ip_payload[..ip_total]);
 
-    let _ = super::net_raw_send(&frame[..frame_len]);
+    super::net_raw_send(&frame[..frame_len]) >= 0
 }
 
 fn parse_response(data: &[u8]) -> Option<DhcpInfo> {
@@ -476,6 +480,7 @@ pub fn dhcp_handle_ack(data: &[u8]) -> bool {
     }
     let lease = Lease::from_ack(&info, azos_time::now());
     *LEASE.lock() = Some(lease);
+    *RETRY.lock() = (0, 0);
     set_dhcp_state(DhcpState::Bound);
     azos_records::kprintln!(
         "[DHCP] ACK: bound to {}.{}.{}.{}  mask {}.{}.{}.{}  gw {}.{}.{}.{}",
@@ -543,14 +548,43 @@ impl Lease {
 
 static LEASE: SpinLock<Option<Lease>> = SpinLock::new(None);
 
+/// First wait after an exchange nobody answered; it doubles up to [`RETRY_MIN_S`].
+const DISCOVER_RETRY_S: u64 = 4;
+
+/// The tick from which a wanted lease is asked for again, and the wait in seconds that led to it. A lease and [`ask`] clear both.
+static RETRY: SpinLock<(u64, u64)> = SpinLock::new((0, 0));
+
+/// Next tick [`dhcp_maintain`] has work, with or without a lease. `u64::MAX` for a lease that does not end, and with none while a live machine keeps its address.
+pub fn maintain_due() -> u64 {
+    let lease = lease_deadline().unwrap_or(u64::MAX);
+    if !wanted() || crate::net_address_held() {
+        return lease;
+    }
+    RETRY.lock().0.min(lease)
+}
+
+/// The whole exchange, and when to try again if nobody answers.
+fn discover(yield_fn: fn()) -> bool {
+    if dhcp_start(yield_fn) {
+        return true;
+    }
+    if !cfg!(feature = "dhcp-no-retry-canary") {
+        let mut r = RETRY.lock();
+        r.1 = (r.1 * 2).clamp(DISCOVER_RETRY_S, RETRY_MIN_S);
+        r.0 = azos_time::now() + r.1 * azos_time::TIMER_FREQ;
+    }
+    false
+}
+
 /// Times a DISCOVER was asked for. [`dhcp_maintain`] sends one until an ACK answers the last, so a NIC that comes during an exchange is asked for too.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 /// [`ASKED`] at the last DISCOVER, and at the last one an ACK answered.
 static ASKED_AT_DISCOVER: AtomicU32 = AtomicU32::new(0);
 static ANSWERED: AtomicU32 = AtomicU32::new(0);
 
-/// A lease is wanted: at the boot, for a NIC that came, or after a refusal or the end of the last one. A live machine that has an address keeps it, and the DISCOVER waits for its stop.
+/// A lease is wanted now: at the boot, for a NIC that came, or after a refusal or the end of the last one. A live machine that has an address keeps it, and the DISCOVER waits for its stop.
 pub fn ask() {
+    *RETRY.lock() = (0, 0);
     ASKED.fetch_add(1, Ordering::AcqRel);
 }
 
@@ -656,17 +690,18 @@ fn lease_lost(l: &Lease, why: &str, yield_fn: fn()) {
     azos_records::kwarn!("[DHCP] lease of {}.{}.{}.{} {}: address dropped, discovering again",
                          l.ip[0], l.ip[1], l.ip[2], l.ip[3], why);
     ask();
-    let _ = dhcp_start(yield_fn);
+    let _ = discover(yield_fn);
 }
 
-/// At T1 ask the lease's server, at T2 any server, at the end start over (RFC 2131 §4.4.5).
+/// Discover the lease that is wanted, at once and then as [`maintain_due`] says. At T1 ask the lease's server, at T2 any server, at the end start over (RFC 2131 §4.4.5).
 /// An unanswered REQUEST waits half the time left, at least [`RETRY_MIN_S`]. `yield_fn` runs while an exchange waits.
 pub fn dhcp_maintain(yield_fn: fn()) {
     maintain(STOP_BY_UDP, yield_fn)
 }
 
 pub(crate) fn maintain(stop_by_udp: bool, yield_fn: fn()) {
-    if wanted() && !crate::net_address_held() && dhcp_start(yield_fn) {
+    let retry = RETRY.lock().0;
+    if wanted() && !crate::net_address_held() && azos_time::now() >= retry && discover(yield_fn) {
         return;
     }
     let now = azos_time::now();
@@ -703,7 +738,7 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
         return false;
     }
 
-    dhcp_discover();
+    let mut sent = dhcp_discover();
 
     use super::ip;
     let mut buf = [0u8; ip::ETH_MTU];
@@ -717,6 +752,9 @@ pub fn dhcp_start(yield_fn: fn()) -> bool {
     while azos_time::now() < deadline {
         yield_fn();
         crate::net_poll();
+        if !sent && !cfg!(feature = "link-refused-forgotten-canary") {
+            sent = dhcp_discover();
+        }
         let n = udp::recvfrom(sock, &mut buf, &mut src_ip, &mut src_port);
         if n > 0 {
             if let Some((oip, sip)) = dhcp_handle_offer(&buf[..n as usize]) {

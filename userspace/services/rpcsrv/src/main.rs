@@ -4,6 +4,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -17,8 +18,7 @@ use azos_rpc::keys::{dh_words, NodeDh, Oracle, StaticDh};
 use azos_rpc::stream::ipv4;
 use azos_rpc::wire::{Asm, Caveat, FRAME_MAX};
 use azos_rpc::{Config, Host, Link, MsgDesc, NodeId, Policy, Rpc, Service, Started};
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 /// Interfaces this server carries.
 static CATALOG: [Service; 1] = [Service { name: b"decisions", id: DECISIONS_ID, ops: &DecisionsIdl::OPS }];
@@ -107,25 +107,17 @@ impl Host for Kernel {
     }
 
     fn mo_size(&mut self, h: azos_abi::cap::HandleWord) -> Option<usize> {
-        sys::mem::acquire(h).ok().map(|region| region.pages * sys::PAGE_SIZE)
+        sys::mem::acquire(h).ok().map(|region| region.pages * sys::page_size())
     }
 
     fn mo_read(&mut self, h: azos_abi::cap::HandleWord, out: &mut [u8]) -> Option<usize> {
         // The caller of the node can take the object back during the copy: zeros travel, and this server lives.
         let loan = sys::CapRef::from_raw(h).and_then(|c| sys::mem::borrow(c).ok())?;
-        let n = out.len().min(loan.bytes());
-        // SAFETY: the whole region is mapped until `loan` drops, and `n` is within it.
-        unsafe { core::ptr::copy_nonoverlapping(loan.base() as *const u8, out.as_mut_ptr(), n) };
-        Some(n)
+        Some(loan.read(0, out))
     }
 
     fn mo_create(&mut self, data: &[u8]) -> Result<azos_abi::cap::HandleWord, i64> {
-        let pages = data.len().div_ceil(sys::PAGE_SIZE).max(1);
-        let (h, va) = sys::mem::create_mapped(pages as u64, sys::SHM_RW).map_err(|e| e.word() as i64)?;
-        // SAFETY: a fresh region of `pages` pages, mapped read-write at `va`;
-        // `data` fits in it. The rest of it is zero from the kernel.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va.as_ptr(), data.len()) };
-        Ok(h.into_raw())
+        sys::mem::create_filled(data).map(sys::Cap::into_raw).map_err(|e| e.word() as i64)
     }
 
     fn static_dh(&mut self) -> Option<NodeDh<KernelDh>> {
@@ -152,15 +144,6 @@ impl Link for Udp {
 
 type Server = Rpc<Kernel, Udp>;
 
-/// The engine shared by the local and link threads. All zeros until `_start`
-/// configures it, so the image holds no bytes for it.
-struct Shared {
-    locked: AtomicBool,
-    rpc: UnsafeCell<Server>,
-}
-
-// SAFETY: every access to `rpc` is inside `with`, which holds `locked`.
-unsafe impl Sync for Shared {}
 
 /// RPC settings for this boot.
 fn config(epoch: u32) -> Config {
@@ -173,6 +156,7 @@ fn config(epoch: u32) -> Config {
         rto_ns: azos_limits::RPC_RTO_MS as u64 * 1_000_000,
         ping_ns: azos_limits::RPC_PING_MS as u64 * 1_000_000,
         miss_limit: azos_limits::RPC_MISS_LIMIT as u8,
+        labels: azos_limits::IPC_LABELS,
         mac1: azos_limits::RPC_HELLO_MAC1,
         cookie: azos_limits::RPC_COOKIE,
         cookie_rotate_ns: azos_limits::RPC_COOKIE_ROTATE_S as u64 * 1_000_000_000,
@@ -180,43 +164,27 @@ fn config(epoch: u32) -> Config {
     }
 }
 
-static SHARED: Shared = Shared {
-    locked: AtomicBool::new(false),
-    rpc: UnsafeCell::new(Rpc::empty(
-        Kernel { entropy_ep: 0, node: None },
-        Udp { sock: core::sync::atomic::AtomicUsize::new(0), peer_node: 0, peer: sys::SockAddr { family: 0, pad: 0, port: [0; 2], scope_id: [0; 4], addr: [0; 16] } },
-    )),
-};
+/// The engine shared by the local and link threads. All zeros until `main`
+/// configures it, so the image holds no bytes for it.
+static SHARED: sys::Lock<Server> = sys::Lock::new(Rpc::empty(
+    Kernel { entropy_ep: 0, node: None },
+    Udp { sock: core::sync::atomic::AtomicUsize::new(0), peer_node: 0, peer: sys::SockAddr { family: 0, pad: 0, port: [0; 2], scope_id: [0; 4], addr: [0; 16] } },
+));
 
 /// Run `f` while holding the engine lock.
 fn with<R>(f: impl FnOnce(&mut Server) -> R) -> R {
-    while SHARED.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        sys::yield_now();
-    }
-    // SAFETY: `locked` is held; no other reference to the engine exists.
-    let r = f(unsafe { &mut *SHARED.rpc.get() });
-    SHARED.locked.store(false, Ordering::Release);
-    r
+    f(&mut *SHARED.lock())
 }
 
-/// Reassembly state owned by the link thread.
-struct AsmCell(UnsafeCell<Asm>);
-// SAFETY: only the link thread touches it.
-unsafe impl Sync for AsmCell {}
-static ASM: AsmCell = AsmCell(UnsafeCell::new(Asm::new()));
+/// Reassembly state, the link thread's alone.
+static ASM: sys::Claim<Asm> = sys::Claim::new(Asm::new());
 
-#[repr(align(16))]
-struct Stack(UnsafeCell<[u8; 16 * 1024]>);
-// SAFETY: handed to the one thread that runs on it.
-unsafe impl Sync for Stack {}
-static LINK_STACK: Stack = Stack(UnsafeCell::new([0; 16 * 1024]));
+static LINK_STACK: sys::Claim<sys::thread::Stack<{ 16 * 1024 }>> = sys::Claim::new(sys::thread::Stack::new());
 
 /// Read this device's boot count when available.
 fn boot_count() -> Option<u32> {
     let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_DEVICE).ok()?;
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
-    // writes it only with aligned 64-bit stores.
-    let mut view = unsafe { Inspector::from_mapped(m, None) }.ok()?;
+    let mut view = Inspector::from_words(m, None).ok()?;
     let n = view.read_u64("device/boot_count").ok()??;
     u32::try_from(n).ok().filter(|&n| n != 0)
 }
@@ -225,9 +193,7 @@ fn boot_count() -> Option<u32> {
 fn read_policy() -> Policy {
     let mut p = Policy::NONE;
     let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_RPC) else { return p };
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel
-    // writes it only with aligned 64-bit stores.
-    let Ok(mut view) = (unsafe { Inspector::from_mapped(m, None) }) else { return p };
+    let Ok(mut view) = Inspector::from_words(m, None) else { return p };
     let _ = view.with(Source::Public, |r| {
         p = Policy::NONE;
         if let Some(d) = r.lookup("peers")? {
@@ -264,6 +230,7 @@ fn read_policy() -> Policy {
 
 extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
     let (sock, peer) = with(|r| (r.link.sock.load(Ordering::Relaxed), r.link.peer));
+    let Some(asm) = ASM.take() else { sys::exit(2) };
     let mut buf = [0u8; FRAME_MAX];
     let tick_ns = azos_limits::RPC_RTO_MS as u64 * 1_000_000 / 2;
     let mut last = sys::vdso_now_ns();
@@ -279,8 +246,6 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
         if let Ok(n @ 1..) = got {
             // Anything from another source is not the peer's, whatever node id it states.
             if (from.ipv4(), from.port()) == (peer.ipv4(), peer.port()) {
-                // SAFETY: only this thread uses `ASM`.
-                let asm = unsafe { &mut *ASM.0.get() };
                 with(|r| r.on_frame(asm, &from.to_bytes(), &buf[..n]));
             }
             continue;
@@ -289,9 +254,8 @@ extern "C" fn link_thread(_a0: u64, _stack: u64, _arg: u64) -> ! {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
-    sys::startup_init(a1);
+#[sys::main(panic_exit = 70)]
+fn main() -> ! {
     put(b"[rpcsrv] AzOS RPC server\n");
     let Some(entropy_ep) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else {
         put(b"[rpcsrv] no entropy endpoint in the row: no handshake can run\n");
@@ -357,8 +321,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         r.link.sock.store(sock as azos_abi::cap::HandleWord, Ordering::Relaxed);
         r.link.peer = sys::SockAddr::v4(link_ip, link_port);
     });
-    let top = LINK_STACK.0.get() as usize + 16 * 1024;
-    if sys::thread::create(link_thread, top, 0, core::ptr::null_mut()).is_err() {
+    if LINK_STACK.take().is_none_or(|s| sys::thread::create(link_thread, s, 0).is_err()) {
         put(b"[rpcsrv] cannot start the link thread\n");
         sys::exit(2);
     }
@@ -387,9 +350,4 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
             let _ = sys::ipc::reply_msg(call, &mut no);
         }
     }
-}
-
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    sys::exit(70);
 }

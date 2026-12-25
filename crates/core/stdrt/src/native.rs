@@ -3,6 +3,7 @@
 //! What `std::process`, `std::io::pipe` and a pipe lent as a stream stand on: the typed calls of `azos_libsys`, compiled from its own files. That crate itself names proc-macro crates, which the std graph cannot build.
 
 use crate::pure::has_nul;
+use azos_rt_core::page::size as page_size;
 use azos_rt_core::{invoke, invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall_replies};
 
 /// `azos_libsys` leaves these items out on riscv32, which std does not build for.

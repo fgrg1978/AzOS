@@ -1,5 +1,5 @@
 # Assembly labels that something outside the assembly branches to: each must start with a BTI pad.
-# A reason starting with `exception` marks a VBAR_EL1 vector table: entered by an exception, not a branch, so it needs no pad.
+# A reason starting with `exception` marks a label no indirect branch enters: a VBAR_EL1 vector table, or one the kernel or a `ret` returns to. It needs no pad.
 # file	label	entered by
 kernel/src/entry/aarch64/asm/boot.S	_aarch64_secondary_entry	PSCI CPU_ON, the spin pen
 kernel/src/entry/aarch64/asm/boot.S	_aarch64_spin_pen	the firmware's release address
@@ -14,3 +14,10 @@ kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_clrbhb	exception: a VBAR_EL1 
 kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_bhb_loop	exception: a VBAR_EL1 table, never branched to
 kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_bhb_smc	exception: a VBAR_EL1 table, never branched to
 kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_bhb_hvc	exception: a VBAR_EL1 table, never branched to
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_v2_smc	exception: a VBAR_EL1 table, never branched to
+kernel/src/entry/aarch64/asm/trap_entry.S	_vectors_v2_hvc	exception: a VBAR_EL1 table, never branched to
+userspace/services/lxrt/src/main.rs	lxrt_sigreturn	exception: a Linux handler returns to it (`ret` is not checked)
+userspace/services/lxrt/src/main.rs	lxrt_successor_entry	exception: the kernel returns to it (`eret`), never branched to
+userspace/services/lxrt/src/main.rs	lxrt_trap_entry	exception: the kernel returns to it (`eret`), never branched to
+userspace/tests/abichild/src/main.rs	foreign_probe_entry	exception: the kernel returns to it (`eret`), never branched to
+userspace/tests/abichild/src/main.rs	foreign_probe_prog	exception: the kernel returns to it (`eret`), never branched to

@@ -50,6 +50,11 @@ fn mid_pass() {
     }
 }
 
+/// What the log keeps of a handle word.
+fn low_half(word: azos_abi::cap::HandleWord) -> u32 {
+    azos_abi::io_ring::SqEntry::handle_halves(word as u64).0
+}
+
 fn note(op: &'static str, resource: u32, arg: u32) -> u32 {
     CALLS.lock().unwrap_or_else(|e| e.into_inner()).push((op, resource, arg));
     ANSWER.load(SeqCst)
@@ -188,7 +193,7 @@ impl azos_devif::Uart for BridgePort {
         if self.port != BRIDGE_PORT {
             return Out::err(outcome::NO_RESOURCE);
         }
-        let code = note("uart.attach", self.port, u32::try_from(rx.raw()).unwrap());
+        let code = note("uart.attach", self.port, low_half(rx.raw()));
         if code != outcome::OK {
             return Out::err(code);
         }
@@ -260,7 +265,7 @@ impl azos_devif::Adc for AdcPort {
         out(note("adc.rate", self.channel as u32, 0), 128)
     }
     fn start_batch(&mut self, queue: Cap<SampleQueue>, count: u32) -> Out<()> {
-        let code = note("adc.start_batch", self.channel as u32, u32::try_from(queue.raw()).unwrap());
+        let code = note("adc.start_batch", self.channel as u32, low_half(queue.raw()));
         if code != outcome::OK {
             return Out::err(code);
         }

@@ -37,9 +37,6 @@ fn args_ok<F: Frame, const FAST: bool>(frame: &F, num: u64) -> bool {
 #[inline(always)]
 pub fn enter<S: SyscallServices<F>, F: Frame, const FAST: bool>(frame: &mut F) -> u64 {
     let num = frame.syscall_number();
-    if let Some(r) = S::probe(num) {
-        return r;
-    }
     S::interrupts_on();
     S::census_enter();
     let entry = S::verdict(num);

@@ -78,9 +78,8 @@ const SENSOR_ODOM: u32 = 1;
 #[cfg(feature = "azos")]
 const VDSO_PUBLISH_SPINS: u64 = 20_000_000;
 
-/// Held sensor, from the task vDSO page against the endpoint `read`, and the page's counters against `DOMAIN_TASKINFO`.
-/// Three canaries run before any number is taken, each printing `FAIL rc=`
-/// only when broken. Authority: a null handle (no sensor endpoint) is refused. Scope: odometry, which the interrupt can sample but this task did not bind, never appears, before or after another bind. Publication: the bound slot is published and the page names this task.
+/// The task vDSO page: a held sensor against the endpoint `read`, and the page's counters against `DOMAIN_TASKINFO`.
+/// Canaries run before any number is taken, each printing `FAIL rc=` only when broken. Authority: a null handle (no sensor endpoint) is refused. Scope: odometry, which this task did not bind, never appears, before or after another bind. Publication: the page names this task, and it carries the bound sensor whenever the endpoint has a reading of it.
 #[cfg(feature = "azos")]
 pub(crate) fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
     use azos_libsys as sys;
@@ -88,43 +87,7 @@ pub(crate) fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
         Ok(page) => page,
         Err(e) => { fail_line(abi, b"vdso-task map", -(e.code() as i64)); return; }
     };
-    let Some(cap) = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_ENCODER) else {
-        fail_line(abi, b"sensor-read-vdso sensor endpoint lookup", -2);
-        return;
-    };
-    let mut buf = [0u8; 32];
-
-    // Canary: authority.
-    if sys::dev::sensor_bind_vdso(0).is_ok() {
-        fail_line(abi, b"vdso-sensor bind accepted a handle that names no sensor", 0);
-    }
-    // Canary: scope. Wait until the timer interrupt has published once, so an unmasked publisher would have written, then require both interrupt-sampled sensors to be absent.
-    let publishes = || page.counters().publishes;
-    let wait_publish = |past: u64| -> bool {
-        for _ in 0..VDSO_PUBLISH_SPINS {
-            if publishes() > past { return true; }
-            core::hint::spin_loop();
-        }
-        false
-    };
-    if !wait_publish(0) { fail_line(abi, b"vdso-task page never published", -2); return; }
-    if page.sensor(SENSOR_ENCODER, &mut buf).is_some()
-        || page.sensor(SENSOR_ODOM, &mut buf).is_some()
-    {
-        fail_line(abi, b"vdso-sensor data visible before any bind", -1);
-    }
-    if sys::dev::sensor_bind_vdso(cap) != Ok(true) {
-        fail_line(abi, b"vdso-sensor bind encoder", -1);
-        return;
-    }
-    // Canary: publication of the bound sensor, and still nothing for the unbound one after a publication that saw the bind.
-    let p0 = publishes();
-    if !wait_publish(p0) || page.sensor(SENSOR_ENCODER, &mut buf).is_none() {
-        fail_line(abi, b"vdso-sensor encoder never published", -2); return;
-    }
-    if page.sensor(SENSOR_ODOM, &mut buf).is_some() {
-        fail_line(abi, b"vdso-sensor odometry visible without a bind", -3);
-    }
+    if !wait_publish(&page, 0) { fail_line(abi, b"vdso-task page never published", -2); return; }
     match page.counters() {
         c if sys::domain::task_id().is_ok_and(|t| t.raw() == c.owner_tid) && c.publishes > 0 => {
             abi.write(b"[VSBENCH] vdso-task page: publishes=");
@@ -141,10 +104,67 @@ pub(crate) fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
         }
         c => fail_line(abi, b"vdso-task page owner/publishes", c.owner_tid as i64),
     }
+    let t_cv = batch(N_VDSO, || { core::hint::black_box(page.counters()); });
+    report(abi, b"taskinfo [vdso]", t_cv, N_VDSO, floor_ns);
+    let t_cs = batch(N_VDSO, || { core::hint::black_box(abi.ctx_switches()); });
+    report(abi, b"taskinfo [call]", t_cs, N_VDSO, floor_ns);
+    sensor_lanes(abi, &page, floor_ns);
+}
 
-    // Canary: the published slot's acquisition stamp is on the reader's clock. The interrupt reads the encoder itself, so the stamp is that publication's: never 0, never ahead of the reader, and younger than one second.
+/// Waits for a publication of the timer interrupt past number `past`. `false`: the publisher is not running.
+#[cfg(feature = "azos")]
+fn wait_publish(page: &azos_libsys::TaskPage, past: u64) -> bool {
+    for _ in 0..VDSO_PUBLISH_SPINS {
+        if page.counters().publishes > past { return true; }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// `sensor-read-vdso` and `sensor-read-call`. The odometry task acquires the encoder, so a kernel that parks its tasks has no reading and gives no number.
+#[cfg(feature = "azos")]
+fn sensor_lanes(abi: &impl Abi, page: &azos_libsys::TaskPage, floor_ns: u64) {
+    use azos_libsys as sys;
+    let Some(cap) = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_ENCODER) else {
+        fail_line(abi, b"sensor-read-vdso sensor endpoint lookup", -2);
+        return;
+    };
+    let mut buf = [0u8; 32];
+
+    // Canary: authority.
+    if sys::dev::sensor_bind_vdso(0).is_ok() {
+        fail_line(abi, b"vdso-sensor bind accepted a handle that names no sensor", 0);
+    }
+    // Canary: scope. The page was published at least once, so an unmasked publisher would have written by now.
+    if page.sensor(SENSOR_ENCODER, &mut buf).is_some()
+        || page.sensor(SENSOR_ODOM, &mut buf).is_some()
+    {
+        fail_line(abi, b"vdso-sensor data visible before any bind", -1);
+    }
+    if sys::dev::sensor_bind_vdso(cap) != Ok(true) {
+        fail_line(abi, b"vdso-sensor bind encoder", -1);
+        return;
+    }
+    // Canary: publication of the bound sensor, and still nothing for the unbound one after a publication that saw the bind.
+    if !wait_publish(page, page.counters().publishes) { fail_line(abi, b"vdso-task page stopped", -2); return; }
+    if page.sensor(SENSOR_ODOM, &mut buf).is_some() {
+        fail_line(abi, b"vdso-sensor odometry visible without a bind", -3);
+    }
+    if page.sensor(SENSOR_ENCODER, &mut buf).is_none() {
+        // The endpoint reads the stream the page is copied from: a reading here and none there is a lost publication.
+        match sys::dev::sensor_read(cap, &mut buf) {
+            Err(sys::dev::outcome::NOT_READY) => abi.write(b"[VSBENCH] sensor-read: nothing acquires the encoder on this kernel, no number\n"),
+            Ok(_) => fail_line(abi, b"vdso-sensor encoder never published", -2),
+            Err(c) => fail_line(abi, b"sensor-read", c as i64),
+        }
+        return;
+    }
+
+    // Canary: the published slot's acquisition stamp is on the reader's clock, the one its producer gave the sample: never 0, never ahead of the reader, and younger than one second.
+    let mut flags = None;
     match page.sensor(SENSOR_ENCODER, &mut buf) {
         Some(v) => {
+            flags = Some(v.flags);
             let now = sys::vdso_now_ns();
             if v.acq_ns == 0 || v.acq_ns > now || now - v.acq_ns >= 1_000_000_000 {
                 fail_line(abi, b"vdso-sensor encoder acq_ns", v.acq_ns as i64);
@@ -152,14 +172,14 @@ pub(crate) fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
         }
         None => fail_line(abi, b"vdso-sensor encoder unreadable", -5),
     }
-    // Canary: the reading's acquisition stamp is on the reader's clock, taken by the odometry task no later than the call and within a second before it, and the encoder's 16 bytes.
+    // Canary: the reading's acquisition stamp is on the reader's clock, taken by the odometry task no later than the call and within a second before it, the encoder's 16 bytes and the flags the page carries for it.
     let mut tsbuf = [0u8; 64];
     let t0 = sys::vdso_now_ns();
     let r = sys::dev::sensor_read(cap, &mut tsbuf);
     let t1 = sys::vdso_now_ns();
     match r {
-        Ok(smp) if smp.len == 16 && smp.acq_ns <= t1 && t0 - smp.acq_ns.min(t0) < 1_000_000_000 && smp.acq_ns != 0 => {}
-        Ok(smp) => fail_line(abi, b"sensor-read stamp/length", smp.len as i64),
+        Ok(smp) if smp.len == 16 && smp.acq_ns <= t1 && t0 - smp.acq_ns.min(t0) < 1_000_000_000 && smp.acq_ns != 0 && Some(smp.flags) == flags => {}
+        Ok(smp) => fail_line(abi, b"sensor-read stamp/length/flags", smp.len as i64),
         Err(c) => fail_line(abi, b"sensor-read", c as i64),
     }
 
@@ -167,10 +187,6 @@ pub(crate) fn vdso_task_lanes(abi: &impl Abi, floor_ns: u64) {
     report(abi, b"sensor-read-vdso", t_v, N_VDSO, floor_ns);
     let t_s = batch(N_VDSO, || { let _ = core::hint::black_box(sys::dev::sensor_read(cap, &mut buf)); });
     report(abi, b"sensor-read-call", t_s, N_VDSO, floor_ns);
-    let t_cv = batch(N_VDSO, || { core::hint::black_box(page.counters()); });
-    report(abi, b"taskinfo [vdso]", t_cv, N_VDSO, floor_ns);
-    let t_cs = batch(N_VDSO, || { core::hint::black_box(abi.ctx_switches()); });
-    report(abi, b"taskinfo [call]", t_cs, N_VDSO, floor_ns);
 }
 
 /// Wakes `timer-periodic` records, after [`TIMER_PERIODIC_WARM`].

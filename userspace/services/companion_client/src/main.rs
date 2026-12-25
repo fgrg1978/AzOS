@@ -5,12 +5,14 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
+use core::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use sys::dev::{outcome, BehaviorCall, MotorCall, MotorClient, MotorRing, Regs, Sample, SensorRing, StopTaken};
 
 // The kernel's Noise session. Every frame is one message, so there is no second MAC.
@@ -40,8 +42,8 @@ const SENSOR_PAYLOAD_SIZE: usize = 64;
 const SENSOR_FRAME_SIZE: usize = SENSOR_PAYLOAD_SIZE + FRAME_OVERHEAD;
 
 use sys::{
-    SENSOR_TYPE_IMU, SENSOR_TYPE_ODOM, SENSOR_TYPE_ENCODER,
-    SENSOR_TYPE_RANGE, SENSOR_TYPE_BATTERY, SENSOR_TYPE_GPIO_FLAGS,
+    SENSOR_INSTANCE_IMU, SENSOR_INSTANCE_ODOM, SENSOR_INSTANCE_ENCODER,
+    SENSOR_INSTANCE_RANGE, SENSOR_INSTANCE_BATTERY, SENSOR_INSTANCE_GPIO_FLAGS,
 };
 
 const ACT_HDR_SIZE: usize = 3;          // type(1) + n_channels(1) + flags(1)
@@ -55,8 +57,8 @@ const MOTOR_LEFT: u64 = 0;
 const MOTOR_RIGHT: u64 = 1;
 
 /// Both motor handles, looked up once. `cap_lookup` would be a syscall on the 20 Hz path. A handle does not go stale while its holder lives, and nothing revokes these.
-static mut CAP_LEFT: azos_abi::cap::HandleWord = 0;
-static mut CAP_RIGHT: azos_abi::cap::HandleWord = 0;
+static CAP_LEFT: AtomicUsize = AtomicUsize::new(0);
+static CAP_RIGHT: AtomicUsize = AtomicUsize::new(0);
 
 /// `false` if either motor capability is missing. No fallback: a client that cannot carry out a command, including the e-stop, must not look as if it can.
 fn motor_caps_init() -> bool {
@@ -66,20 +68,14 @@ fn motor_caps_init() -> bool {
     ) else {
         return false;
     };
-    // SAFETY: single-threaded ring-3 program; written once before `run()`
-    // reaches its connect loop and never again.
-    unsafe {
-        CAP_LEFT = l;
-        CAP_RIGHT = r;
-    }
+    CAP_LEFT.store(l, Ordering::Relaxed);
+    CAP_RIGHT.store(r, Ordering::Relaxed);
     true
 }
 
 /// `(0, 0)`, asked again when the kernel did not carry it out, then the e-stop latch.
 fn motor_stop() -> stopask::Stop<StopTaken> {
-    // SAFETY: written once by `motor_caps_init`, read by value so no
-    // reference to a `static mut` is ever formed.
-    let l = unsafe { CAP_LEFT };
+    let l = CAP_LEFT.load(Ordering::Relaxed);
     let did = stopask::stop_or_latch(
         || stopask::at_rest(sys::dev::value(MotorClient::new(Regs(l)).command(0, 0))),
         || Some(motor_estop()).filter(|did| *did != StopTaken::NotTaken),
@@ -100,22 +96,19 @@ fn stop_after_refusal() -> Option<Mode> {
 
 /// Publish `(left, right)` into the kernel's drivetrain effect loop.
 fn motor_command(left: i32, right: i32) {
-    // SAFETY: as in `motor_stop`.
-    let l = unsafe { CAP_LEFT };
+    let l = CAP_LEFT.load(Ordering::Relaxed);
     let _ = MotorClient::new(Regs(l)).command(left, right);
 }
 
 /// Companion frames that need the kernel's authority: e-stop, degraded mode, the operator's release, payload, configuration. 0 means the topology granted none.
-static mut CAP_AUTHORITY: azos_abi::cap::HandleWord = 0;
+static CAP_AUTHORITY: AtomicUsize = AtomicUsize::new(0);
 
 fn authority_init() {
     if let Some(c) = sys::dev::lookup(sys::dev::key::BEHAVIOR, 0) {
-        // SAFETY: single-threaded; written once before the engine loop.
-        unsafe { CAP_BEHAVIOR = c };
+        CAP_BEHAVIOR.store(c, Ordering::Relaxed);
     }
     match sys::dev::lookup(sys::dev::key::AUTHORITY, 0) {
-        // SAFETY: single-threaded; written once before the engine loop.
-        Some(c) => unsafe { CAP_AUTHORITY = c },
+        Some(c) => CAP_AUTHORITY.store(c, Ordering::Relaxed),
         None => sys::println(b"[companion_client] FAILED: no authority endpoint - the companion's authority frames are refused"),
     }
 }
@@ -125,21 +118,19 @@ fn report_link(state: u8) {
     let _ = authority_submit(PKT_LINK_STATE, &[state]);
 }
 
-static mut AUTHORITY_REFUSED_SAID: bool = false;
+static AUTHORITY_REFUSED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// What the kernel did with frame `kind`. `None` when it did not reach the kernel.
 fn authority_submit(kind: u8, payload: &[u8]) -> Option<StopTaken> {
-    // SAFETY: as in `motor_stop`.
-    let cap = unsafe { CAP_AUTHORITY };
+    let cap = CAP_AUTHORITY.load(Ordering::Relaxed);
     if cap == 0 {
         return None;
     }
     match sys::dev::authority::submit(&mut sys::dev::AuthorityClient::new(sys::dev::Ep(cap)), kind, payload) {
         Ok(did) => Some(did),
         Err(code) => {
-            // SAFETY: single-threaded; the flag only rate-limits the line.
-            if !unsafe { AUTHORITY_REFUSED_SAID } {
-                unsafe { AUTHORITY_REFUSED_SAID = true };
+            if !AUTHORITY_REFUSED_SAID.load(Ordering::Relaxed) {
+                AUTHORITY_REFUSED_SAID.store(true, Ordering::Relaxed);
                 let mut line = Line::new();
                 line.push(b"[companion_client] authority frame refused, outcome ");
                 line.push_i64(code as i64);
@@ -153,40 +144,37 @@ fn authority_submit(kind: u8, payload: &[u8]) -> Option<StopTaken> {
 
 /// `Motor::estop`. `NotTaken` when the kernel refused the call.
 fn motor_estop() -> StopTaken {
-    // SAFETY: written once by `motor_caps_init`; read by value.
-    let cap = unsafe { CAP_LEFT };
+    let cap = CAP_LEFT.load(Ordering::Relaxed);
     sys::dev::value(MotorClient::new(Regs(cap)).estop()).unwrap_or_default()
 }
 
 /// Handles for the `read_all` sensors, looked up once, like the motors. -1 was not granted, and is left unread instead of refused every tick.
-static mut CAP_IMU: isize = -1;
-static mut CAP_ODOM: isize = -1;
-static mut CAP_ENC: isize = -1;
-static mut CAP_RANGE: isize = -1;
-static mut CAP_BATT: isize = -1;
-static mut CAP_FLAGS: isize = -1;
+static CAP_IMU: AtomicIsize = AtomicIsize::new(-1);
+static CAP_ODOM: AtomicIsize = AtomicIsize::new(-1);
+static CAP_ENC: AtomicIsize = AtomicIsize::new(-1);
+static CAP_RANGE: AtomicIsize = AtomicIsize::new(-1);
+static CAP_BATT: AtomicIsize = AtomicIsize::new(-1);
+static CAP_FLAGS: AtomicIsize = AtomicIsize::new(-1);
 
 fn sensor_caps_init() {
     let look = |t: u64| sys::dev::lookup(sys::dev::key::SENSOR, t as u32).map_or(-1, |c| c as isize);
-    // SAFETY: single-threaded ring-3 program; written once before `run()`
-    // reaches its connect loop and never again.
-    unsafe {
-        CAP_IMU = look(SENSOR_TYPE_IMU);
-        CAP_ODOM = look(SENSOR_TYPE_ODOM);
-        CAP_ENC = look(SENSOR_TYPE_ENCODER);
-        CAP_RANGE = look(SENSOR_TYPE_RANGE);
-        CAP_BATT = look(SENSOR_TYPE_BATTERY);
-        CAP_FLAGS = look(SENSOR_TYPE_GPIO_FLAGS);
-    }
+    CAP_IMU.store(look(SENSOR_INSTANCE_IMU), Ordering::Relaxed);
+    CAP_ODOM.store(look(SENSOR_INSTANCE_ODOM), Ordering::Relaxed);
+    CAP_ENC.store(look(SENSOR_INSTANCE_ENCODER), Ordering::Relaxed);
+    CAP_RANGE.store(look(SENSOR_INSTANCE_RANGE), Ordering::Relaxed);
+    CAP_BATT.store(look(SENSOR_INSTANCE_BATTERY), Ordering::Relaxed);
+    CAP_FLAGS.store(look(SENSOR_INSTANCE_GPIO_FLAGS), Ordering::Relaxed);
 }
 
 /// `read_all`'s sensors, in `sensor_caps` order.
 const SENSORS: usize = 6;
 
 fn sensor_caps() -> [isize; SENSORS] {
-    // SAFETY: written once by `sensor_caps_init` before `run()` reaches its
-    // connect loop; read by value.
-    unsafe { [CAP_IMU, CAP_ODOM, CAP_ENC, CAP_RANGE, CAP_BATT, CAP_FLAGS] }
+    [
+        CAP_IMU.load(Ordering::Relaxed), CAP_ODOM.load(Ordering::Relaxed),
+        CAP_ENC.load(Ordering::Relaxed), CAP_RANGE.load(Ordering::Relaxed),
+        CAP_BATT.load(Ordering::Relaxed), CAP_FLAGS.load(Ordering::Relaxed),
+    ]
 }
 
 /// One reading of every granted sensor. `None` if it was never granted or is not ready. One `OP_CALL` per sensor in a single submit, or one typed call each when there is no ring or the submit is refused.
@@ -195,7 +183,7 @@ struct Readings([Option<Sample>; SENSORS]);
 impl Readings {
     fn take() -> Readings {
         let caps = sensor_caps();
-        if let Some(r) = ring().and_then(|ring| Readings::through_ring(ring, &caps)) {
+        if let Some(r) = RING.lock().as_ref().and_then(|ring| Readings::through_ring(ring, &caps)) {
             return r;
         }
         let mut out = [None; SENSORS];
@@ -229,9 +217,8 @@ impl Readings {
             }
         });
         // Once, on the first submit: how many were asked, and how many the ring answered.
-        // SAFETY: single-threaded ring-3 program.
-        if ok && unsafe { !SENSORS_REPORTED } {
-            unsafe { SENSORS_REPORTED = true };
+        if ok && !SENSORS_REPORTED.load(Ordering::Relaxed) {
+            SENSORS_REPORTED.store(true, Ordering::Relaxed);
             let mut line = Line::new();
             line.push(b"[companion_client] ioring sensors asked=");
             line.push_i64(asked);
@@ -265,7 +252,7 @@ impl Readings {
     }
 }
 
-static mut SENSORS_REPORTED: bool = false;
+static SENSORS_REPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Completion tag. A motor entry is `TAG_MOTOR + wheel`. A sensor read is `TAG_SENSOR` plus its index in `SENSORS`.
 const TAG_MOTOR: u64 = 1;
@@ -282,13 +269,7 @@ fn sensor_window(i: usize) -> u32 {
     ((2 + i) * sys::ring::CALL_WINDOW) as u32
 }
 
-static mut RING: Option<sys::ring::Ring<'static>> = None;
-
-fn ring() -> Option<&'static sys::ring::Ring<'static>> {
-    // SAFETY: written once by `motor_ring_init` before `run()` reaches its
-    // connect loop, and only read after.
-    unsafe { (*core::ptr::addr_of!(RING)).as_ref() }
-}
+static RING: sys::Lock<Option<sys::ring::Ring<'static>>> = sys::Lock::new(None);
 
 /// A completion's result as the wire word: the value, or `-errno`.
 fn cqe_word(c: &sys::ring::Cqe) -> i64 {
@@ -305,9 +286,7 @@ fn motor_ring_init() {
     let mut line = Line::new();
     match sys::ring::setup() {
         Ok(r) => {
-            // SAFETY: single-threaded ring-3 program; written once before
-            // `run()` reaches its connect loop and never again.
-            unsafe { *core::ptr::addr_of_mut!(RING) = Some(r) };
+            *RING.lock() = Some(r);
             return;
         }
         Err(e) => {
@@ -347,9 +326,9 @@ fn ring_drain(ring: &sys::ring::Ring, each: impl FnMut(sys::ring::Cqe)) -> bool 
 /// One `Motor::command` `OP_CALL` on the left wheel. `false` when there is no ring, and the caller uses the typed call.
 /// The row must list `motor`, the table must carry WRITE on both wheels, and both effects go through the gate. A latched e-stop answers `REFUSED` for motion.
 fn command_ring_submit(left: i32, right: i32) -> bool {
-    let Some(ring) = ring() else { return false };
-    // SAFETY: written once by `motor_caps_init`; read by value.
-    let Some(ep) = sys::CapRef::from_raw(unsafe { CAP_LEFT }) else { return false };
+    let held = RING.lock();
+    let Some(ring) = held.as_ref() else { return false };
+    let Some(ep) = sys::CapRef::from_raw(CAP_LEFT.load(Ordering::Relaxed)) else { return false };
     if !MotorRing::new(sys::ring::CallSlot::new(ring, ep, motor_window(0))).command(TAG_MOTOR, left, right) {
         sys::print(b"[companion_client] FAILED: ioring command: push refused\n");
         return false;
@@ -383,17 +362,18 @@ fn command_ring_submit(left: i32, right: i32) -> bool {
     true
 }
 
-/// Receive slot, and its mapping in `RECV_VA`. A zero `RECV_VA` means `recv_buf_init` failed and the poll uses the typed call.
+/// Receive slot and its owned mapping; without it the poll uses the typed call.
 const RECV_SLOT: u16 = 0;
-static mut RECV_VA: usize = 0;
+static RECV: sys::Lock<Option<sys::mem::Mapped>> = sys::Lock::new(None);
 
 /// Register one page, `RECV_RAW_SIZE` of it pinned as slot [`RECV_SLOT`]. The kernel fills it on `OP_NET_RECV` with no user range checked and nothing copied.
 /// On failure print a `FAILED:` line and keep the typed poll. The link still has to receive commands.
 fn recv_buf_init() {
-    let Some(ring) = ring() else { return };
+    let held = RING.lock();
+    let Some(ring) = held.as_ref() else { return };
     let mut line = Line::new();
-    let (region, va) = match sys::mem::create_mapped(1, sys::SHM_RW) {
-        Ok((shm, va)) => (shm.leak(), va.as_ptr() as usize),
+    let region = match sys::mem::mapped(RECV_RAW_SIZE) {
+        Ok(region) => region,
         Err(e) => {
             line.push(b"[companion_client] FAILED: receive buffer -> rc=");
             line.push_i64(e.word() as i64);
@@ -402,14 +382,12 @@ fn recv_buf_init() {
             return;
         }
     };
-    if !ring.register(region, 0, RECV_RAW_SIZE as u32, RECV_SLOT, TAG_REGISTER) {
+    if !ring.register(region.cap(), 0, RECV_RAW_SIZE as u32, RECV_SLOT, TAG_REGISTER) {
         return;
     }
     match ring_submit(ring, TAG_REGISTER) {
         Some(c) if cqe_word(&c) == 0 && cqe_flags(&c) == 0 => {
-            // SAFETY: single-threaded ring-3 program; written once before the
-            // connect loop.
-            unsafe { RECV_VA = va as usize };
+            *RECV.lock() = Some(region);
         }
         other => {
             line.push(b"[companion_client] FAILED: receive buffer register -> ");
@@ -428,31 +406,28 @@ fn recv_buf_init() {
     }
 }
 
-/// Non-blocking `OP_NET_RECV` into the registered buffer. `Some(n)` matches `sys::net::recv`, `n <= 0` included, and the bytes are in [`recv_bytes`]. `None` means there is no registered buffer.
-fn recv_ring(sock: azos_abi::cap::HandleWord) -> Option<isize> {
-    // SAFETY: written once by `recv_buf_init`; read by value.
-    if unsafe { RECV_VA } == 0 {
-        return None;
-    }
-    let ring = ring()?;
+/// Non-blocking `OP_NET_RECV` into the registered buffer. `Some(n)` matches `sys::net::recv`, `n <= 0` included, and the bytes are copied into `out`. `None` means there is no registered buffer.
+fn recv_ring(sock: azos_abi::cap::HandleWord, out: &mut [u8; RECV_RAW_SIZE]) -> Option<isize> {
+    let held = RING.lock();
+    let ring = held.as_ref()?;
+    let buffer = RECV.lock();
+    let buffer = buffer.as_ref()?;
     let Some(socket) = sys::CapRef::<sys::targets::NetStream>::from_raw(sock) else { return Some(-1) };
     if !ring.recv(socket, sys::ring::Buf::Fixed { slot: RECV_SLOT, off: 0, len: RECV_RAW_SIZE as u32 }, TAG_RECV) {
         return Some(-1);
     }
-    Some(match ring_submit(ring, TAG_RECV) {
+    let n = match ring_submit(ring, TAG_RECV) {
         // A refusal carries `-Status`, negative, the same shape as the typed call.
         Some(c) => cqe_word(&c) as isize,
         None => -1,
-    })
+    };
+    if n > 0 {
+        let nbytes = n as usize;
+        if nbytes > out.len() || !buffer.read(0, &mut out[..nbytes]) { return Some(-1); }
+    }
+    Some(n)
 }
 
-/// The `n` bytes the last [`recv_ring`] left in the registered buffer.
-fn recv_bytes(n: isize) -> &'static [u8] {
-    // SAFETY: `RECV_VA` is this task's mapping of the registered buffer, at
-    // least `RECV_RAW_SIZE` bytes, and the kernel writes it only inside
-    // `sys::ring::enter`, which has returned.
-    unsafe { core::slice::from_raw_parts(RECV_VA as *const u8, (n.max(0) as usize).min(RECV_RAW_SIZE)) }
-}
 
 /// One console line in a buffer, so it goes out in a single `write()`.
 struct Line {
@@ -718,14 +693,8 @@ fn exchange(sock: azos_abi::cap::HandleWord, sensors: &SensorData, remote: &mut 
         return false;
     }
     // `link::feed` opens frames before this client's own framing sees a byte. A frame that fails the AEAD ends the session.
-    let (n, wire): (isize, &[u8]) = match recv_ring(sock) {
-        Some(n) => (n, recv_bytes(n)),
-        None => {
-            let n = sys::call_error::word_of(sys::net::recv(sock, recv_raw));
-            (n, &recv_raw[..n.max(0) as usize])
-        }
-    };
-    if n < 0 {
+    let n = recv_ring(sock, recv_raw).unwrap_or_else(|| sys::call_error::word_of(sys::net::recv(sock, recv_raw)));
+    if n < 0 || n as usize > recv_raw.len() {
         sys::print(b"[companion_client] Recv error, disconnecting\n");
         return false;
     }
@@ -733,7 +702,7 @@ fn exchange(sock: azos_abi::cap::HandleWord, sensors: &SensorData, remote: &mut 
         return true;
     }
     *last_rx = sys::vdso_now_ns() / 1_000_000;
-    let fed = link::feed(wire, |inner| {
+    let fed = link::feed(&recv_raw[..n as usize], |inner| {
         let Some((pkt_type, pay_start, pay_len)) = parse_frame(inner, inner.len()) else { return };
         let body = &inner[pay_start..pay_start + pay_len];
         match pkt_type {
@@ -780,12 +749,12 @@ fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<azos_abi
         return None;
     }
     sys::println(b"[companion_client] Connected!");
-    // SAFETY: written once before the engine loop; read by value.
-    let (ep, pinned) = unsafe { (LINK_EP, COMPANION_PK) };
+    let ep = Some(LINK_EP.load(Ordering::Relaxed)).filter(|&h| h != 0);
+    let pinned = *COMPANION_PK.lock();
     let Some(ep) = ep else { sys::exit(1) };
     let Some(dh) = link::LinkDh::acquire(ep) else { sys::exit(1) };
     let Some(pinned) = pinned else { sys::exit(1) };
-    if !link::handshake(sock as azos_abi::cap::HandleWord, unsafe { ENTROPY_CAP }, dh, &pinned,
+    if !link::handshake(sock as azos_abi::cap::HandleWord, ENTROPY_CAP.load(Ordering::Relaxed), dh, &pinned,
                         rekey_secs.saturating_mul(1_000_000_000)) {
         link::end();
         let _ = sys::caps::close(sock as azos_abi::cap::HandleWord);
@@ -799,8 +768,7 @@ fn dial(ip: [u8; 4], port: u16, rekey_secs: u64, now_ms: u64) -> Option<azos_abi
 
 /// Bit `n` is the kernel's switch for layer `n`. A refused read has no new state.
 fn layers_now() -> Option<behave::Layers> {
-    // SAFETY: single-threaded; written once before the engine loop.
-    let cap = unsafe { CAP_BEHAVIOR };
+    let cap = CAP_BEHAVIOR.load(Ordering::Relaxed);
     if cap == 0 {
         return None;
     }
@@ -814,10 +782,10 @@ fn layers_now() -> Option<behave::Layers> {
 }
 
 /// The `behavior` endpoint, 0 for none.
-static mut CAP_BEHAVIOR: azos_abi::cap::HandleWord = 0;
+static CAP_BEHAVIOR: AtomicUsize = AtomicUsize::new(0);
 
 /// The camera message being sealed into the link's transmit buffer. In `.bss`, not on the 16 KiB user stack.
-static mut CAMERA_MSG: [u8; camera::MSG_MAX] = [0; camera::MSG_MAX];
+static CAMERA_MSG: sys::Lock<[u8; camera::MSG_MAX]> = sys::Lock::new([0; camera::MSG_MAX]);
 
 struct Camera {
     ep: azos_abi::cap::HandleWord,
@@ -881,10 +849,8 @@ impl Camera {
             }
         };
         let jpeg = self.buf.bytes(meta.len as usize);
-        // SAFETY: single-threaded; the buffer is used only here and sealed
-        // before this returns.
-        let msg = unsafe { &mut *core::ptr::addr_of_mut!(CAMERA_MSG) };
-        let n = if meta.format == sys::dev::frame::format::JPEG { camera::frame_message(msg, jpeg) } else { None };
+        let mut msg = CAMERA_MSG.lock();
+        let n = if meta.format == sys::dev::frame::format::JPEG { camera::frame_message(&mut *msg, jpeg) } else { None };
         let Some(n) = n else {
             if !self.skipped_said {
                 self.skipped_said = true;
@@ -1127,7 +1093,7 @@ fn fmt_addr_line(out: &mut [u8; 96], ip: [u8; 4], port: u16, from_cfg: bool) -> 
 }
 
 /// Looked up once by [`entropy_init`], before the first dial.
-static mut ENTROPY_CAP: azos_abi::cap::HandleWord = 0;
+static ENTROPY_CAP: AtomicUsize = AtomicUsize::new(0);
 
 /// Prove the entropy pool answers before the first dial.
 /// A missing capability is `NO_RESOURCE`, an unseeded pool is `NOT_READY`, otherwise the interface's own code. Every handshake draws its ephemeral key from this pool.
@@ -1137,21 +1103,17 @@ fn entropy_init() -> Result<(), u32> {
     };
     let mut probe = [0u8; 32];
     let r = sys::dev::entropy_read(ep, &mut probe);
-    for b in probe.iter_mut() {
-        // SAFETY: valid `&mut u8`; volatile so the wipe is not elided.
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
+    azos_crng::wipe(&mut probe);
     r?;
-    // SAFETY: single-threaded process; written once, before the first dial.
-    unsafe { ENTROPY_CAP = ep; }
+    ENTROPY_CAP.store(ep, Ordering::Relaxed);
     Ok(())
 }
 
 /// The `linkkey` endpoint that holds the robot's static key. The board key and the static private key never reach this task. `None` until [`link_key_init`], or if there is no endpoint or no key.
-static mut LINK_EP: Option<azos_abi::cap::HandleWord> = None;
+static LINK_EP: AtomicUsize = AtomicUsize::new(0);
 
 /// The companion's static Noise key, pinned by the signed topology. `None` until [`link_key_init`] finds one; without it the link does not start.
-static mut COMPANION_PK: Option<[u8; 32]> = None;
+static COMPANION_PK: sys::Lock<Option<[u8; 32]>> = sys::Lock::new(None);
 
 /// Check the link's static key answers, and load the companion's pinned key through the `linkkey` endpoint.
 /// `false` if the task holds no endpoint, the kernel answers short, the key is all zeros, or the topology pins no companion key. An all-zero key must not be easier to pass than a real one.
@@ -1165,12 +1127,8 @@ fn link_key_init() -> bool {
         sys::println(b"[companion_client] link: no companion pin in the topology");
         return false;
     };
-    // SAFETY: single-threaded process; written once here, before
-    // `companion_client_loop` (the only reader) can run.
-    unsafe {
-        LINK_EP = Some(ep);
-        COMPANION_PK = Some(pinned);
-    }
+    LINK_EP.store(ep, Ordering::Relaxed);
+    *COMPANION_PK.lock() = Some(pinned);
     true
 }
 
@@ -1269,6 +1227,7 @@ fn parse_u16(v: &[u8]) -> Option<u16> {
 
 
 
+#[sys::main]
 fn run() {
     sys::println(b"[companion_client] Starting the behaviour engine and companion protocol client");
 
@@ -1313,11 +1272,6 @@ fn run() {
 }
 
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
-    run();
-    sys::exit(0);
-}
 
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {

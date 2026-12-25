@@ -5,7 +5,7 @@
 //! record). The Linux `O_*` words and `struct stat` are made in
 //! `azos_linux_abi`.
 
-use crate::cap::CapPerms;
+use crate::cap::{CapPerms, DirRights};
 use crate::error::Status;
 use crate::syscall_nr::{STAT_BYTES, STAT_OFF_ATIME, STAT_OFF_CTIME, STAT_OFF_KIND, STAT_OFF_MTIME, STAT_OFF_RIGHTS, STAT_OFF_SIZE};
 
@@ -26,10 +26,15 @@ impl OpenFlags {
     pub const TRUNCATE: Self = Self(8);
     /// Every write lands at the end of the file.
     pub const APPEND: Self = Self(16);
+    /// With [`CREATE`](Self::CREATE): the name has to be free. One that is taken is `Exists`, decided in the step that makes the file.
+    pub const NEW: Self = Self(32);
+    /// The file does not fall with the directory it is opened through, only with what that one was made from. Asks the right to lend
+    /// ([`DirRights::LEND`]) of the directory; recorded.
+    pub const DETACHED: Self = Self(64);
     /// Read and write.
     pub const READ_WRITE: Self = Self(1 | 2);
     /// Every bit the type names.
-    pub const ALL: Self = Self(1 | 2 | 4 | 8 | 16);
+    pub const ALL: Self = Self(1 | 2 | 4 | 8 | 16 | 32 | 64);
 
     /// The word, `None` for a bit this type does not name.
     #[inline(always)]
@@ -69,6 +74,36 @@ impl OpenFlags {
             (false, true) => Some(CapPerms::WRITE),
             (false, false) => None,
         }
+    }
+
+    /// The bits of `self` without those of `other`.
+    #[inline(always)]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// The classes a directory has to give for this open, whether the name is there or not ([`DirRights`]). `None` for
+    /// [`NEW`](Self::NEW) without [`CREATE`](Self::CREATE), which asks for nothing that can be done.
+    pub const fn needs(self) -> Option<DirRights> {
+        if self.contains(Self::NEW) && !self.contains(Self::CREATE) {
+            return None;
+        }
+        let mut need = DirRights::NONE;
+        if self.contains(Self::READ) {
+            need = need.union(DirRights::READ);
+        }
+        if self.contains(Self::CREATE) {
+            need = need.union(DirRights::CREATE);
+        }
+        if self.contains(Self::NEW) {
+            return Some(need);
+        }
+        if self.contains(Self::TRUNCATE) || (self.contains(Self::WRITE) && !self.contains(Self::APPEND)) {
+            need = need.union(DirRights::MODIFY);
+        } else if self.contains(Self::WRITE) {
+            need = need.union(DirRights::APPEND);
+        }
+        Some(need)
     }
 
     /// The open changes the tree or a file: it writes, creates or truncates,
@@ -303,8 +338,8 @@ pub struct Stat {
     pub size: u64,
     /// What the name is.
     pub kind: NodeKind,
-    /// `READ`, and `WRITE` when a tree the caller holds with `WRITE` covers
-    /// the name (an open for writing would be admitted).
+    /// What the caller may do with the name, in two bits: `READ` for a file it may read and a directory it may list or read
+    /// in, `WRITE` for a file it may change or add to and a directory whose names it may make or take away.
     pub rights: CapPerms,
     /// Seconds since the Unix epoch, 0 when the filesystem keeps none.
     pub atime: u64,

@@ -9,10 +9,14 @@
 /// when the caller is a user-space process (user_pt != 0). Kernel tasks bypass
 /// the check (they have full access); user tasks hold what the topology seeds.
 
-use azos_abi::{cap::{ty, CapType}, fs::{OpenFlags, Place, RenameMode, DIR_BUF_MIN}, mem::{MapFlags, Prot}};
+use azos_abi::{cap::{ty, CapType, DirRights}, fs::{OpenFlags, Place, DIR_BUF_MIN}, mem::{MapFlags, Prot}};
 use azos_caps::cap_store::net_scope::Under;
 use azos_mm::pager;
 use crate::denial_record::{record_denial_decision, running_tid};
+use crate::dir_gate::{admit_open, allow, allow_change, entry_rights, judges, name_in_root, Admitted, Need, ScratchNames};
+pub use crate::folder_ops::{sys_renameat, sys_renameat_as, sys_subdir_typed};
+#[cfg(feature = "personality-linux")]
+use crate::dir_gate::{judge, scratch_reach, Judge, Who};
 use crate::file_ops::{file_ops, IO_BOUNCE, IO_CALL_MAX};
 use crate::rt_socket::{noting_wait, rt_socket_open};
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
@@ -538,10 +542,11 @@ pub fn cap_denial_task_exit(tid: u32) {
     }
 }
 
-/// The task-exit hook of the syscall layer: denial counts and the login exchange end with the task.
+/// The task-exit hook of the syscall layer: denial counts, the login exchange and an installer's disk end with the task.
 pub fn task_exit(tid: u32) {
     cap_denial_task_exit(tid);
     crate::keys::login_task_exit(tid);
+    crate::block_host::installer_exit(tid);
 }
 
 // ── Seccomp audit records ─────────────────────────────────────────────────
@@ -872,6 +877,15 @@ pub(crate) fn accept_failure(conn: i32) -> i64 {
 // that takes a raw VA range must reject addresses at or above this bound
 // before touching a PTE.
 pub(crate) const USER_VA_TOP: usize = azos_sched::process::USER_STACK_TOP;
+use azos_mm::aspace::HIGH_FLOOR;
+
+/// One past the highest address `space` is given: its high area's end, or [`USER_VA_TOP`] where it has none.
+pub(crate) fn user_va_top(space: azos_mm::aspace::SpaceRef) -> usize {
+    match space.high_end() {
+        0 => USER_VA_TOP,
+        end => end,
+    }
+}
 
 // ── ELF bounce buffers for SYS_SPAWN_EX and the Linux execve ───────────────────────────
 pub use crate::exec_bounce::exec_bounce_addr;
@@ -990,10 +1004,9 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
     // topology row its parent was seeded from, never copied from the
     // parent's table. See `crate::foreign_fork`.
     //
-    // A verbatim copy of the parent's table was built here and
-    // reverted: `userspace/tests/ipctest` phase C caught a child
-    // resolving its parent's runtime port and destroying it. Runtime objects
-    // (ports, shared memory, rings, channels, sockets) are still not
+    // A verbatim copy of the parent's table would let a child resolve its
+    // parent's runtime port and destroy it. Runtime objects
+    // (ports, shared memory, rings, channels, sockets) are not
     // inherited; a parent's handle on one is stale in the child. The
     // parent-owned endpoint bootstrap (`endpoint_inherit_at_fork`) is
     // unchanged and runs after this.
@@ -1005,7 +1018,7 @@ pub fn sys_fork(sepc: u64, user_sp: u64, regs: &azos_sched::UserRegs) -> i64 {
     let _mm = azos_sched::group::mm_lock();
     let parent = azos_sched::current_proc_tid();
     azos_sched::process::sys_fork_impl_hooked(sepc, user_sp, regs, &mut |child| {
-        if !fork_regions_to_child(child) {
+        if !fork_regions_to_child(&_mm, child) {
             return Err(azos_abi::error::Status::NoMemory.to_syscall_ret());
         }
         crate::foreign_fork::child_setup(parent, child).map_err(|e| e.to_syscall_ret())
@@ -1301,7 +1314,7 @@ pub fn time_warrant_recording(tid: u32, cap_raw: azos_abi::cap::HandleWord) -> R
     r
 }
 
-fn errno_for_file_err(e: azos_caps::cap::CapError) -> i64 {
+pub(crate) fn errno_for_file_err(e: azos_caps::cap::CapError) -> i64 {
     use azos_abi::error::Status;
     use azos_caps::cap::CapError;
     // Every typed refusal in this file reaches the recorder here — the one
@@ -1315,6 +1328,7 @@ fn errno_for_file_err(e: azos_caps::cap::CapError) -> i64 {
         CapError::Contained => Status::Contained.to_syscall_ret(),
         CapError::Spent | CapError::OverQuota => Status::Quota.to_syscall_ret(),
         CapError::NoSpace => Status::TableFull.to_syscall_ret(),
+        CapError::TooDeep => Status::TooDeep.to_syscall_ret(),
     }
 }
 
@@ -1325,255 +1339,47 @@ fn errno_for_file_err(e: azos_caps::cap::CapError) -> i64 {
 /// `-1` if the open fails, `Invalid` for flags [`open_flags_of`] refuses or a
 /// name that leaves the directory, `TableFull` if the cap table is full, the
 /// directory's capability error (`CapKind` for a handle that is not a
-/// directory), `CapPerms` when the flags change the tree and nothing the
-/// directory may be judged by covers the result with `WRITE` ([`sole_judge`]).
+/// directory), `CapPerms` when nothing gives the classes the flags ask
+/// ([`admit_open`]).
 pub fn sys_file_openat_typed(dir_raw: u64, rel_ptr: u64, flags: u64) -> i64 {
     let (flags, perms) = match open_flags_of(flags) {
         Ok(fp) => fp,
         Err(e) => return e,
     };
     let mut paths = NameAndPath::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match name_in_root(dir_raw, azos_abi::invoke::NODE_OPENAT, rel_ptr, false, &mut paths, JOINED, &mut root) {
-        Ok(n) => n,
+    let floor = match name_in_root(dir_raw, azos_abi::invoke::NODE_OPENAT, rel_ptr, false, &mut paths, JOINED) {
+        Ok(f) => f,
         Err(e) => return e,
     };
-    if flags.changes_tree() {
-        if let Err(e) = covering_tree(dir_raw, paths.get(JOINED), true, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_OPENAT) {
-            return e;
-        }
-    }
+    let admitted = match admit_open(dir_raw, paths.get(JOINED), flags) { Ok(a) => a, Err(e) => return e };
     paths.give_back(JOINED);
-    open_beneath(&root[..root_len], paths.get(JOINED), flags, perms)
-}
-
-/// `NODE_SUBDIR`: a0 = the directory (a `Cap<Dir>`), a1 = a NUL-terminated
-/// name beneath it, a2 = the rights (`READ` and/or `WRITE`, a subset of the
-/// directory's). Mints, into the caller's own table, a `Cap<Dir>` for that
-/// subdirectory: a child of the directory's capability in the warrant tree
-/// (its caveats, deadline and revocation), a tree of its own in the region
-/// reserved for minted ones. Returns the raw handle; `Unsupported` without
-/// Kconfig `FS_SUBDIR_CAPS`, `Invalid` for rights outside `READ | WRITE`, none,
-/// or a name that is not strictly beneath the directory (`.`, `a/..`, an
-/// escape), `NameTooLong`, the filesystem's answer for a missing name
-/// (`NotFound`) and `NotDir` for one that is not a directory, `CapPerms` for
-/// rights the directory lacks (one a row granted may take them from another tree
-/// of the caller that covers the name, and the handle is then that tree's child) or a `WRITE` tree in the installer's subtree
-/// ([`azos_caps::file_cap::mint_may_write`]), `TableFull` when no handle or no
-/// minted tree is left. Needs `READ` on the directory.
-///
-/// The name is asked of the filesystem beneath the DIRECTORY's root, as a
-/// stat is: a backend that follows links keeps the lookup beneath it.
-pub fn sys_subdir_typed(dir_raw: u64, name_ptr: u64, rights: u64) -> i64 {
-    use azos_abi::cap::CapPerms;
-    use azos_abi::error::Status;
-    let want = match u8::try_from(rights).ok().map(CapPerms::from_bits_truncate) {
-        Some(p) if p.bits() as u64 == rights && p.bits() != 0 && CapPerms::RW.contains(p) => p,
-        _ => return Status::Invalid.to_syscall_ret(),
-    };
-    let mut paths = NameAndPath::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match name_in_root(dir_raw, azos_abi::invoke::NODE_SUBDIR, name_ptr, false, &mut paths, JOINED, &mut root) {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
-    // After the handle is resolved, so a stale one answers as it does for every
-    // op of the table whether or not the option is built.
-    if !azos_limits::FS_SUBDIR_CAPS && !cfg!(feature = "subdir-option-ignored-canary") {
-        return Status::Unsupported.to_syscall_ret();
-    }
-    // Canary `subdir-naive-join-canary`: the name is appended to the root as
-    // written, `..` and an absolute name included.
-    #[cfg(feature = "subdir-naive-join-canary")]
-    {
-        let root = &root[..root_len];
-        let sep = usize::from(root_len > 1);
-        let room = root_len + sep + paths.name().len();
-        let _ = paths.write_with(JOINED, room, |name, out| {
-            out[..root_len].copy_from_slice(root);
-            out[root_len..root_len + sep].fill(b'/');
-            let len = name.len().min(out.len() - root_len - sep);
-            out[root_len + sep..root_len + sep + len].copy_from_slice(&name[..len]);
-            Ok(root_len + sep + len)
-        });
-    }
     let path = paths.get(JOINED);
-    // The directory itself is no subdirectory of it: lending the root of a
-    // tree would be lending the tree.
-    if path == &root[..root_len] && !cfg!(feature = "subdir-self-canary") {
-        return Status::Invalid.to_syscall_ret();
-    }
-    if path.len() > azos_caps::file_cap::TREE_PATH_MAX {
-        return Status::NameTooLong.to_syscall_ret();
-    }
-    if want.contains(CapPerms::WRITE) && !azos_caps::file_cap::mint_may_write(path) {
-        return errno_for_file_err(azos_caps::cap::CapError::MissingPerms);
-    }
-    let ops = match fs_for(&mut paths) { Ok(o) => o, Err(e) => return e };
-    let path = paths.get(JOINED);
-    match ops.stat_beneath(caller_root(&root[..root_len]), path) {
-        Ok(st) if st.kind == azos_abi::fs::NodeKind::Dir => {}
-        Ok(_) => return Status::NotDir.to_syscall_ret(),
-        Err(e) => return e,
-    }
-    let tid = azos_sched::current_task_tid();
-    // Looked at before a tree is interned, so a refused request never uses up
-    // an entry of the minted region; `mint_subtree` decides under the lock.
-    let dir = crate::caps::handle_or_return!(dir_raw);
-    let held = azos_caps::cap_store::with_table(tid, |t| t.peek_raw(dir).map(|(_, p, _)| p))
-        .flatten();
-    // Canary `subdir-rights-kept-canary`: the handle gets the directory's
-    // rights whatever was asked.
-    let want = match held {
-        Some(p) if cfg!(feature = "subdir-rights-kept-canary") => p,
-        _ => want,
-    };
-    // The handle hangs under the capability that has the rights: the directory's, or the row's own tree that covers the name.
-    let dir = match held {
-        Some(p) if !p.contains(want) => match covering_tree(dir_raw, path, false, want, azos_abi::invoke::NODE_SUBDIR) { Ok(t) => t, Err(e) => return e },
-        _ => dir,
-    };
-    let Some(resource) = azos_caps::file_cap::mint_tree(path) else {
-        return Status::TableFull.to_syscall_ret();
-    };
-    let r = azos_caps::cap_store::mint_subtree(tid, dir, resource, want);
-    // The new handle holds its own reference (or there is none): the mint's goes.
-    azos_caps::file_cap::tree_put(resource);
-    match r {
-        Ok(h) => crate::caps::seal_ret(azos_sched::current_task_tid(), h),
-        Err(e) => errno_for_file_err(e),
-    }
-}
-
-/// The one capability that judges what is done through the directory `dir_raw`. `Some` for a directory that was minted or
-/// lent: its rights are what its maker chose, and another tree of the caller never widens them. `None` for a directory the
-/// caller's row granted: the trees of one row complete each other, so the read-only root names and a write tree changes.
-/// A handle that is gone meanwhile judges alone too, and admits nothing.
-fn sole_judge(dir_raw: u64) -> Result<Option<azos_abi::cap::CapHandle>, i64> {
-    let tid = azos_sched::current_task_tid();
-    let dir = crate::caps::open_handle(tid, dir_raw)?;
-    Ok((!azos_caps::cap_store::is_granted_tree(tid, dir)).then_some(dir))
-}
-
-/// The capability that gives `need` over the joined `path` for `op`, asked through the directory `dir_raw`: that directory's
-/// when it judges alone ([`sole_judge`]), else any held tree's. So the root `Cap<Dir>` of a row, read-only, lets a task
-/// write exactly where the row granted a write tree. `CapPerms` when none covers it.
-fn covering_tree(dir_raw: u64, path: &[u8], strict: bool, need: azos_abi::cap::CapPerms, op: u16) -> Result<azos_abi::cap::CapHandle, i64> {
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    match held_tree_for(path, strict, need, op, sole_judge(dir_raw)?, &mut root) {
-        Some(Ok((tree, _))) => Ok(tree),
-        Some(Err(e)) => Err(errno_for_file_err(e)),
-        None => Err(errno_for_file_err(azos_caps::cap::CapError::MissingPerms)),
-    }
-}
-
-/// A tree `Cap<File>` the caller holds that covers `path` (`strict`: `path`
-/// is an entry of the tree, not its root) and resolves for `op` with `need`
-/// (`get_op`: every caveat of the warrant, an op mask against `op`'s class,
-/// a quota, a receipt), and the resource it names. Every covering tree is
-/// tried in turn, so a masked one does not hide an unmasked one; `Some(Err)`
-/// is the refusal of the last that was tried. `None`: no held tree covers the
-/// path with the right. With `only`, no other handle is asked. The tree's root
-/// path is written to `root`; the handle and the length are the answer.
-fn held_tree_for(
-    path: &[u8],
-    strict: bool,
-    need: azos_abi::cap::CapPerms,
-    op: u16,
-    only: Option<azos_abi::cap::CapHandle>,
-    root: &mut [u8; azos_caps::file_cap::TREE_PATH_MAX],
-) -> Option<Result<(azos_abi::cap::CapHandle, usize), azos_caps::cap::CapError>> {
-    use azos_abi::cap::ty;
-    use azos_caps::cap::{targets::File, Cap};
-    use azos_caps::file_cap::{still_covers, tree_in, tree_path};
-    let write = need.contains(azos_abi::cap::CapPerms::WRITE);
-    // The covering trees first, by index, under the tree table's lock alone;
-    // then the caller's capability table, under its own. Its handles pin the
-    // trees they name, so a minted tree's cover is checked again there and
-    // its root read there: its index may name another path by now.
-    let mask = if write {
-        azos_caps::file_cap::trees_covering_for_write(path, strict)
-    } else {
-        azos_caps::file_cap::trees_covering(path, strict)
-    };
-    if mask == 0 {
-        return None;
-    }
-    let tid = azos_sched::current_task_tid();
-    azos_caps::cap_store::with_table(tid, |t| {
-        let mut last = None;
-        let covering = |r: u32, p: azos_abi::cap::CapPerms| tree_in(r, mask) && p.contains(need) && still_covers(r, path, strict, write);
-        for h in t.handles_where(ty::FILE, |r, _, p| covering(r, p)).filter(|&h| only.is_none_or(|o| o == h)) {
-            match t.get_op(Cap::<File>::from_raw(h), need, op) {
-                Ok(r) => match tree_path(r, root) {
-                    Some(n) => return Some(Ok((h, n))),
-                    None => continue,
-                },
-                Err(e) => last = Some(Err(e)),
-            }
-        }
-        last
-    })
-    .flatten()
-}
-
-/// The root path of the directory capability `cap_raw`, written to `root`:
-/// a tree `Cap<File>` holding `need`, checked for `op` (its op mask names
-/// the op's class). A `Cap<File>` that names a descriptor is not a directory
-/// (`CapKind`), as a tree is not a descriptor ([`file_fd_for`]).
-fn dir_root_for(
-    cap_raw: u64,
-    need: azos_abi::cap::CapPerms,
-    op: u16,
-    root: &mut [u8; azos_caps::file_cap::TREE_PATH_MAX],
-) -> Result<usize, i64> {
-    use azos_abi::error::Status;
-    use azos_caps::cap::{targets::File, Cap};
-
-    let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(azos_sched::current_task_tid(), cap_raw)?);
-    let tid = azos_sched::current_task_tid();
-    // The root is read under the table's lock: the handle pins its tree, so a
-    // close racing this call cannot free the entry and give it to another path.
-    let found = azos_caps::cap_store::with_table(tid, |t| {
-        t.get_op(cap, need, op).map(|res| {
-            azos_caps::file_cap::is_tree_resource(res).then(|| azos_caps::file_cap::tree_path(res, root))
-        })
-    });
-    match found {
-        Some(Ok(Some(Some(n)))) => Ok(n),
-        Some(Ok(Some(None))) => Err(Status::CapStale.to_syscall_ret()),
-        Some(Ok(None)) => Err(errno_for_file_err(azos_caps::cap::CapError::WrongKind)),
-        Some(Err(e)) => Err(errno_for_file_err(e)),
-        None => Err(Status::Invalid.to_syscall_ret()),
-    }
+    open_beneath(floor.of(path), path, admitted, perms)
 }
 
 /// Open `path`, beneath `root`, and mint the `Cap<File>` for it: the one place a
 /// ring-3 file open reaches the filesystem.
-fn open_beneath(root: &[u8], path: &[u8], flags: OpenFlags, perms: azos_abi::cap::CapPerms) -> i64 {
+fn open_beneath(root: &[u8], path: &[u8], open: Admitted, perms: azos_abi::cap::CapPerms) -> i64 {
     let ops = match file_ops() { Some(o) => o, None => return fs_absent() };
-    let fd = ops.open_at(root, path, flags);
+    let fd = ops.open_at(root, path, open.flags);
     if fd < 0 {
         return fd;
     }
-    grant_opened_file(fd, perms)
+    grant_opened_file(fd, if open.lend { perms.union(azos_abi::cap::CapPerms::DELEGATE) } else { perms }, &open.under)
 }
 
-/// Mint the `Cap<File>` naming descriptor `fd`, just opened by the caller, or
-/// close it again. The second half of an open ([`open_beneath`]).
-fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms) -> i64 {
-    use azos_abi::error::Status;
-    use azos_caps::cap::targets::File;
+/// Mint the `Cap<File>` naming descriptor `fd`, just opened by the caller `under` a directory, or
+/// close it again: the table is full, or the directory went meanwhile. The second half of an open ([`open_beneath`]).
+fn grant_opened_file(fd: i64, perms: azos_abi::cap::CapPerms, under: &Under) -> i64 {
     let tid = azos_sched::current_task_tid();
-    // a file the task opened itself is giftable (DELEGATE), like a socket.
-    match azos_caps::cap_store::grant::<File>(tid, perms.union(azos_abi::cap::CapPerms::DELEGATE), fd as u32) {
-        Some(cap) => crate::caps::seal_ret(tid, cap.raw()),
-        None => {
+    match azos_caps::cap_store::grant_under::<azos_caps::cap::targets::File>(tid, perms, fd as u32, under) {
+        Ok(cap) => crate::caps::seal_ret(tid, cap.raw()),
+        Err(e) => {
             // Undo the open. A descriptor no capability names would hold one
             // of the task's `FDS_PER_TASK` slots until it exited. Nothing
             // names it yet, so the plain close is the right one.
             if let Some(o) = file_ops() { let _ = o.close(fd as i32); }
-            Status::TableFull.to_syscall_ret()
+            crate::ending::not_made(e)
         }
     }
 }
@@ -1593,10 +1399,10 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
     if !azos_caps::file_cap::path_is_plain(path) {
         return Status::Invalid.to_syscall_ret();
     }
-    let need = if flags.changes_tree() { azos_abi::cap::CapPerms::RW } else { azos_abi::cap::CapPerms::READ };
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match held_tree_for(path, true, need, azos_abi::invoke::NODE_OPENAT, None, &mut root) {
-        Some(Ok((_, n))) => n,
+    let Some(need) = flags.needs() else { return Status::Invalid.to_syscall_ret() };
+    let _call = azos_caps::cap_store::Call::begin();
+    let judge = match judge(path, true, Need::All(need), azos_abi::invoke::NODE_OPENAT, Who::Any) {
+        Some(Ok(j)) => j,
         // A holder while degraded mode is armed: a WRITE through a
         // capability is contained as the others are.
         Some(Err(e)) => return errno_for_file_err(e),
@@ -1605,14 +1411,20 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
             return Status::Denied.to_syscall_ret();
         }
     };
-    if let Err(e) = scratch_reach(&root[..root_len], path) {
+    if need.changes() && untyped_write_contained() {
+        return E_CONTAINED;
+    }
+    let root = &path[..judge.root_len];
+    if let Err(e) = scratch_reach(root, path) {
         return e;
     }
-    open_beneath(&root[..root_len], path, flags, perms)
+    let lend = judge.rights.meets(DirRights::LEND);
+    let under = match crate::dir_gate::hangs(judge.handle, flags, lend) { Ok(u) => u, Err(e) => return e };
+    open_beneath(root, path, Admitted { flags: flags.without(OpenFlags::DETACHED), lend, under }, perms)
 }
 
 /// The directory a path the Linux personality holds is stat'ed or listed
-/// beneath: the held tree `Cap<File>` with `READ` that covers the path (the
+/// beneath: the held tree `Cap<File>` that lets it be seen and covers the path (the
 /// tree's root itself counts, so a task holding `/fat` lists it), resolved
 /// for `op` as the open's is ([`file_open_typed_kpath`]). A path no held
 /// tree covers is refused (recorded) as the open is, so the personality's
@@ -1624,19 +1436,20 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
 /// tree is asked and every path is rooted at `/`.
 #[cfg(feature = "personality-linux")]
 pub(crate) struct KpathRoot {
-    buf: [u8; azos_caps::file_cap::TREE_PATH_MAX],
+    /// Where the tree ends in the path.
     len: usize,
+    /// The tree's folder, held while this lives.
+    _judge: Option<Judge>,
+    _call: azos_caps::cap_store::Call,
 }
 
 #[cfg(feature = "personality-linux")]
 impl KpathRoot {
     pub(crate) fn covering(path: &[u8], op: u16) -> Result<Self, i64> {
         use azos_abi::error::Status;
-        let mut root = Self { buf: [0u8; azos_caps::file_cap::TREE_PATH_MAX], len: 0 };
+        let call = azos_caps::cap_store::Call::begin();
         if cfg!(feature = "linux-path-unfloored-canary") {
-            root.buf[..1].copy_from_slice(azos_common::path::ROOT_DIR);
-            root.len = 1;
-            return Ok(root);
+            return Ok(Self { len: azos_common::path::ROOT_DIR.len(), _judge: None, _call: call });
         }
         if azos_sched::current_user_pt() == 0 {
             return Err(-1);
@@ -1644,11 +1457,11 @@ impl KpathRoot {
         if !azos_caps::file_cap::path_is_plain(path) {
             return Err(Status::Invalid.to_syscall_ret());
         }
-        match held_tree_for(path, false, azos_abi::cap::CapPerms::READ, op, None, &mut root.buf) {
-            Some(Ok((_, len))) => {
-                root.len = len;
-                scratch_reach(&root.buf[..len], path)?;
-                Ok(root)
+        let need = if op == azos_abi::invoke::NODE_READDIR { Need::LIST } else { Need::STAT };
+        match judge(path, false, need, op, Who::Any) {
+            Some(Ok(j)) => {
+                scratch_reach(&path[..j.root_len], path)?;
+                Ok(Self { len: j.root_len, _judge: Some(j), _call: call })
             }
             Some(Err(e)) => Err(errno_for_file_err(e)),
             None => {
@@ -1658,18 +1471,19 @@ impl KpathRoot {
         }
     }
 
-    fn root(&self) -> &[u8] {
-        caller_root(&self.buf[..self.len])
+    fn root<'a>(&self, path: &'a [u8]) -> &'a [u8] {
+        caller_root(&path[..self.len.min(path.len())])
     }
 
     /// The record of `path` beneath the root (`NODE_STATAT`'s seam).
     pub(crate) fn stat(&self, path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
-        fs_or_nosys()?.stat_beneath(self.root(), path).map(|st| azos_abi::fs::Stat { rights: entry_rights(path, st.kind, None), ..st })
+        fs_or_nosys()?.stat_beneath(self.root(path), path).map(|st| azos_abi::fs::Stat { rights: entry_rights(path, st.kind, Who::Any), ..st })
     }
 
     /// The entries of the directory `path` beneath the root from `cookie` on (`NODE_READDIR`'s seam).
     pub(crate) fn list(&self, path: &[u8], cookie: u64, each: &mut dyn FnMut(&azos_abi::fs::DirItem<'_>) -> bool) -> Result<bool, i64> {
-        fs_or_nosys()?.list(self.root(), path, cookie, each)
+        let scratches = ScratchNames::of(self.root(path), path);
+        fs_or_nosys()?.list(self.root(path), path, cookie, &mut |e| !scratches.shows(e.name) || each(e))
     }
 }
 
@@ -1688,13 +1502,15 @@ pub(crate) fn file_desc_of(handle: azos_abi::cap::CapHandle) -> Result<u64, i64>
 /// `sys_gpio_read_typed`, so a FAT32 read never holds a cap table.
 ///
 /// `op` is the op the use performs (`NODE_READ`, `NODE_WRITE`, ...): it
-/// discharges an `OP_MASK` caveat of the capability.
+/// discharges an `OP_MASK` caveat of the capability. An op that acts on the file
+/// begins its call before (`cap_store::Call`), so a revoke waits for it.
 pub(crate) fn file_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result<u64, i64> {
     use azos_abi::error::Status;
     use azos_caps::cap::{targets::File, Cap};
 
     let cap: Cap<File> = Cap::from_raw(crate::caps::open_handle(azos_sched::current_task_tid(), cap_raw)?);
     let tid = azos_sched::current_task_tid();
+    azos_caps::cap_store::uses(tid, cap.raw());
     match azos_caps::cap_store::get_op_read(tid, cap, need, op) {
         // A `Cap<File>` naming a directory TREE (
         // `azos_caps::file_cap`) names no descriptor: refused as the wrong
@@ -1708,35 +1524,8 @@ pub(crate) fn file_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) 
     }
 }
 
-/// The place programs of a Linux layer share in an open file (`FILE_CURSOR`, `NODE_SEEK`), for the runtime that hosts
-/// one: a thread that registered a foreign entry. A native program keeps its own place and is told the call is not served.
-mod shared_place {
-    use super::Place;
-    const NOT_SERVED: i64 = azos_abi::error::Status::Unsupported.to_syscall_ret();
-
-    /// Gate canary `shared-place-native-canary`: any caller is served.
-    pub fn served() -> bool {
-        #[cfg(feature = "personality-foreign")]
-        if azos_sched::foreign::current_entry() != 0 {
-            return true;
-        }
-        cfg!(feature = "shared-place-native-canary")
-    }
-
-    #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
-    pub use crate::linux_place::{read, seek, write};
-    #[cfg(not(any(feature = "personality-linux", feature = "personality-foreign")))]
-    pub fn read(_: u32, _: impl FnOnce(u64) -> i64) -> i64 { NOT_SERVED }
-    #[cfg(not(any(feature = "personality-linux", feature = "personality-foreign")))]
-    pub fn write(_: u32, _: impl FnOnce(Place) -> i64) -> i64 { NOT_SERVED }
-    #[cfg(not(any(feature = "personality-linux", feature = "personality-foreign")))]
-    pub fn seek(_: u32, _: i64, _: u32) -> i64 { NOT_SERVED }
-
-    /// `place` as the caller may name it, or the answer.
-    pub fn admit(place: Place) -> Result<Place, i64> {
-        if place == Place::Cursor && !served() { Err(NOT_SERVED) } else { Ok(place) }
-    }
-}
+#[path = "shared_place.rs"]
+mod shared_place;
 
 /// `NODE_READ`: a0=cap, a1=buf, a2=count, a3=the place. Requires `READ`.
 pub fn sys_file_read_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 {
@@ -1745,6 +1534,7 @@ pub fn sys_file_read_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 {
     };
     let place = match shared_place::admit(place) { Ok(p) => p, Err(e) => return e };
     let need = azos_abi::cap::CapPerms::READ;
+    let _call = azos_caps::cap_store::Call::begin();
     match file_fd_for(cap_raw, need, azos_abi::invoke::NODE_READ) {
         Ok(fd) => {
             let mut held = || file_cap_held(cap_raw, fd, need, azos_abi::invoke::NODE_READ);
@@ -1764,6 +1554,7 @@ pub fn sys_file_write_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 
     };
     let place = match shared_place::admit(place) { Ok(p) => p, Err(e) => return e };
     let need = azos_abi::cap::CapPerms::WRITE;
+    let _call = azos_caps::cap_store::Call::begin();
     match file_fd_for(cap_raw, need, azos_abi::invoke::NODE_WRITE) {
         Ok(fd) => {
             let mut held = || file_cap_held(cap_raw, fd, need, azos_abi::invoke::NODE_WRITE);
@@ -1877,6 +1668,7 @@ fn user_file_transfer(
 /// `write` of all of it (one hold of the description's position lock).
 #[cfg(feature = "personality-linux")]
 pub(crate) fn file_write_typed_kbuf(cap_raw: u64, place: Place, src: &[u8]) -> i64 {
+    let _call = azos_caps::cap_store::Call::begin();
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_WRITE) {
         Ok(fd) => {
             if untyped_write_contained() { return E_CONTAINED; }
@@ -1890,6 +1682,7 @@ pub(crate) fn file_write_typed_kbuf(cap_raw: u64, place: Place, src: &[u8]) -> i
 /// source, K2): the `READ` check of [`sys_file_read_at`], ONE `read`.
 #[cfg(feature = "personality-linux")]
 pub(crate) fn file_read_typed_kbuf(cap_raw: u64, at: u64, dst: &mut [u8]) -> i64 {
+    let _call = azos_caps::cap_store::Call::begin();
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::READ, azos_abi::invoke::NODE_READ) {
         Ok(fd) => match file_ops() { Some(o) => o.read(fd as i32, Place::At(at), dst), None => fs_absent() },
         Err(e) => e,
@@ -2206,113 +1999,18 @@ fn write_run(fd: u64, place: Place, buf: u64, count: u64, held: &mut dyn FnMut()
 
 // ── Filesystem ────────────────────────────────────────────────────────────────
 
-use crate::name_lease::{NameAndPath, NameAndTwoPaths, Paths};
+use crate::name_lease::{NameAndPath, Paths};
 
 /// The buffer of a [`Paths`] that holds the first joined path, and the one that holds a rename's second.
-const JOINED: usize = 1;
-const JOINED_TO: usize = 2;
-
-/// The authority for the ops that change the tree (`NODE_MKDIRAT`,
-/// `NODE_UNLINKAT`, `NODE_RENAMEAT`, `NODE_TRUNCATEAT`), asked of the path
-/// the name joins to beneath its directory. A ring-3 caller must hold a `Cap<File>` with `WRITE`
-/// naming a directory tree that covers `path` (`azos_caps::file_cap`; the directory `dir_raw` itself when
-/// it judges alone, [`sole_judge`]) and resolves for `op`: the tree's own caveats
-/// (an op mask, a quota) hold against the op, as an open's do. `strict`:
-/// `path` is an ENTRY of the tree (create, remove, rename — the directory it
-/// is in is what changes); otherwise the tree's root counts too (truncate —
-/// the file itself).
-///
-/// Asked after the path is copied and before the filesystem sees it, so a
-/// refusal says nothing about whether the path exists. `Invalid` for a path
-/// that is relative or has a `.`/`..` component (the check does not resolve
-/// them, so it does not accept them); `Denied` (recorded) for no covering capability; the capability refusal (recorded) for
-/// a covering tree whose caveats refuse `op`; `Contained` for a holder while
-/// degraded mode is armed — a WRITE through a capability, contained as the
-/// others are. Kernel tasks pass.
-fn fs_tree_gate(dir_raw: u64, path: &[u8], strict: bool, op: u16) -> Result<(), i64> {
-    use azos_abi::cap::CapPerms;
-    use azos_abi::error::Status;
-    if azos_sched::current_user_pt() == 0 {
-        return Ok(());
-    }
-    if !azos_caps::file_cap::path_is_plain(path) {
-        return Err(Status::Invalid.to_syscall_ret());
-    }
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    match held_tree_for(path, strict, CapPerms::WRITE, op, sole_judge(dir_raw)?, &mut root) {
-        Some(Ok(_)) => {}
-        // A holder while degraded mode is armed is contained (`Contained`, not
-        // recorded); a caveat that refuses `op` is that refusal, recorded.
-        Some(Err(e)) => return Err(errno_for_file_err(e)),
-        None => {
-            record_cap_denial(ty::FILE, 0, true);
-            return Err(Status::Denied.to_syscall_ret());
-        }
-    }
-    if untyped_write_contained() {
-        return Err(E_CONTAINED);
-    }
-    Ok(())
-}
+pub(crate) const JOINED: usize = 1;
+pub(crate) const JOINED_TO: usize = 2;
 
 /// The root a stat, listing, statfs or op that changes the tree tells the
 /// filesystem. Gate canary `beneath-root-canary` (never in a real build):
 /// the mount's own, so the filesystem is never told where the caller is
 /// rooted.
-fn caller_root(root: &[u8]) -> &[u8] {
+pub(crate) fn caller_root(root: &[u8]) -> &[u8] {
     if cfg!(feature = "beneath-root-canary") { azos_common::path::ROOT_DIR } else { root }
-}
-
-/// The name `name_ptr` beneath the directory the `Cap<Dir>` `dir_raw` names,
-/// joined into buffer `at` of `paths`: what every `*at` op and an open act on.
-/// The directory's root path goes to `root`, and its length is the answer.
-/// `READ` on the directory (checked under `op`, so its op mask is the op's
-/// class) names beneath it. The name stays beneath (`join_beneath`,
-/// `RESOLVE_BENEATH`): an absolute name, or a `..` that climbs above the
-/// directory, is `Invalid` before the filesystem sees anything. An `entry`
-/// (the name an op creates, removes, renames or truncates) whose last
-/// component is `.` or `..` is `Invalid` too: it names a directory by the way
-/// to it, not an entry of one. `Fault` for a name the caller cannot read,
-/// `NameTooLong` for a name or a join longer than a path may be.
-fn name_in_root<const N: usize>(
-    dir_raw: u64,
-    op: u16,
-    name_ptr: u64,
-    entry: bool,
-    paths: &mut Paths<N>,
-    at: usize,
-    root: &mut [u8; azos_caps::file_cap::TREE_PATH_MAX],
-) -> Result<usize, i64> {
-    use azos_abi::error::Status;
-    let root_len = dir_root_for(dir_raw, azos_abi::cap::CapPerms::READ, op, root)?;
-    if name_ptr == 0 {
-        return Err(Status::Fault.to_syscall_ret());
-    }
-    paths.copy(name_ptr)?;
-    if entry && matches!(paths.name().split(|&b| b == b'/').filter(|c| !c.is_empty()).last(), Some(b".") | Some(b"..")) {
-        return Err(Status::Invalid.to_syscall_ret());
-    }
-    paths.join(at, &root[..root_len])?;
-    scratch_reach(&root[..root_len], paths.get(at)).map(|()| root_len)
-}
-
-/// A row's private scratch is reached only through a tree of the caller's
-/// that is at or beneath the scratch root and covers `path`, never through
-/// a wider directory such as the read-only root
-/// ([`azos_caps::file_cap::scratch_guarded`]); `CapPerms` otherwise, recorded.
-fn scratch_reach(root: &[u8], path: &[u8]) -> Result<(), i64> {
-    use azos_caps::file_cap::{scratch_guarded, scratch_trees_covering, still_covers, tree_in};
-    if !scratch_guarded(root, path) {
-        return Ok(());
-    }
-    let mask = scratch_trees_covering(path);
-    let tid = azos_sched::current_task_tid();
-    let held = mask != 0
-        && azos_caps::cap_store::with_table(tid, |t| {
-            t.holds_kind_where(ty::FILE, azos_abi::cap::CapPerms::READ, |r| tree_in(r, mask) && still_covers(r, path, false, false))
-        })
-        .unwrap_or(false);
-    if held { Ok(()) } else { Err(errno_for_file_err(azos_caps::cap::CapError::MissingPerms)) }
 }
 
 /// The filesystem behind the seam, or `Unsupported` when none is installed.
@@ -2321,7 +2019,7 @@ fn fs_or_nosys() -> Result<&'static dyn crate::file_ops::FileOps, i64> {
 }
 
 /// [`fs_or_nosys`] for a call on the joined `paths`, whose units go back first ([`Paths::give_back`]).
-fn fs_for<const N: usize>(paths: &mut Paths<N>) -> Result<&'static dyn crate::file_ops::FileOps, i64> {
+pub(crate) fn fs_for<const N: usize>(paths: &mut Paths<N>) -> Result<&'static dyn crate::file_ops::FileOps, i64> {
     paths.give_back(JOINED);
     fs_or_nosys()
 }
@@ -2332,20 +2030,21 @@ fn fs_absent() -> i64 {
 }
 
 /// A `*at` op that changes the tree: the name beneath the directory, the
-/// write authority over the result ([`fs_tree_gate`]: `strict` for an entry
+/// class `need` over the result ([`allow_change`]: `strict` for an entry
 /// of a tree, as an open that changes the tree), then `f` on the directory's
 /// root ([`caller_root`]) and the joined path.
-fn mutate_at(dir_raw: u64, op: u16, name_ptr: u64, strict: bool, f: impl FnOnce(&dyn crate::file_ops::FileOps, &[u8], &[u8]) -> i64) -> i64 {
+fn mutate_at(dir_raw: u64, op: u16, name_ptr: u64, strict: bool, need: DirRights, f: impl FnOnce(&dyn crate::file_ops::FileOps, &[u8], &[u8]) -> i64) -> i64 {
     let mut paths = NameAndPath::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match name_in_root(dir_raw, op, name_ptr, true, &mut paths, JOINED, &mut root) { Ok(n) => n, Err(e) => return e };
-    if let Err(e) = fs_tree_gate(dir_raw, paths.get(JOINED), strict, op) { return e; }
-    match fs_for(&mut paths) { Ok(o) => f(o, caller_root(&root[..root_len]), paths.get(JOINED)), Err(e) => e }
+    let floor = match name_in_root(dir_raw, op, name_ptr, true, &mut paths, JOINED) { Ok(f) => f, Err(e) => return e };
+    if let Err(e) = allow_change(dir_raw, paths.get(JOINED), strict, need, op) { return e; }
+    let ops = match fs_for(&mut paths) { Ok(o) => o, Err(e) => return e };
+    let path = paths.get(JOINED);
+    f(ops, caller_root(floor.of(path)), path)
 }
 
 /// `NODE_MKDIRAT`: make the directory `name` beneath `dir`.
 pub fn sys_mkdirat(dir_raw: u64, name_ptr: u64) -> i64 {
-    mutate_at(dir_raw, azos_abi::invoke::NODE_MKDIRAT, name_ptr, true, |o, r, p| o.mkdir(r, p))
+    mutate_at(dir_raw, azos_abi::invoke::NODE_MKDIRAT, name_ptr, true, DirRights::CREATE, |o, r, p| o.mkdir(r, p))
 }
 
 /// `NODE_UNLINKAT`: remove the entry `name` beneath `dir`; with
@@ -2355,32 +2054,10 @@ pub fn sys_unlinkat(dir_raw: u64, name_ptr: u64, flags: u64) -> i64 {
     if flags & !UNLINK_DIR != 0 {
         return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
-    mutate_at(dir_raw, NODE_UNLINKAT, name_ptr, true, |o, r, p| if flags & UNLINK_DIR != 0 { o.rmdir(r, p) } else { o.unlink(r, p) })
-}
-
-/// [`sys_renameat_as`], replacing a file.
-pub fn sys_renameat(dir_raw: u64, from_ptr: u64, to_ptr: u64) -> i64 {
-    sys_renameat_as(dir_raw, from_ptr, to_ptr, RenameMode::Replace as u64)
-}
-
-/// `NODE_RENAMEAT`: rename `from` to `to`, both beneath `dir`, within one
-/// mounted filesystem, as `mode` says. Each end needs the write authority over its entry.
-pub fn sys_renameat_as(dir_raw: u64, from_ptr: u64, to_ptr: u64, mode: u64) -> i64 {
-    use azos_abi::invoke::NODE_RENAMEAT;
-    let Some(mode) = RenameMode::from_word(mode) else { return azos_abi::error::Status::Invalid.to_syscall_ret() };
-    let mut paths = NameAndTwoPaths::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let mut root_len = 0;
-    for (ptr, at) in [(from_ptr, JOINED), (to_ptr, JOINED_TO)] {
-        root_len = match name_in_root(dir_raw, NODE_RENAMEAT, ptr, true, &mut paths, at, &mut root) { Ok(n) => n, Err(e) => return e };
+    if flags & UNLINK_DIR == 0 {
+        return mutate_at(dir_raw, NODE_UNLINKAT, name_ptr, true, DirRights::DELETE, |o, r, p| o.unlink(r, p));
     }
-    for at in [JOINED, JOINED_TO] {
-        if let Err(e) = fs_tree_gate(dir_raw, paths.get(at), true, NODE_RENAMEAT) { return e; }
-    }
-    match fs_for(&mut paths) {
-        Ok(o) => o.rename_as(caller_root(&root[..root_len]), paths.get(JOINED), paths.get(JOINED_TO), mode),
-        Err(e) => e,
-    }
+    crate::folder_ops::sys_rmdirat(dir_raw, name_ptr)
 }
 
 /// `NODE_SETTIMESAT`: set the times of the file `name` beneath `dir`, in
@@ -2389,13 +2066,13 @@ pub fn sys_renameat_as(dir_raw: u64, from_ptr: u64, to_ptr: u64, mode: u64) -> i
 pub fn sys_settimesat(dir_raw: u64, name_ptr: u64, atime: u64, mtime: u64) -> i64 {
     use azos_abi::invoke::{NODE_SETTIMESAT, TIME_KEEP};
     let given = |t: u64| (t != TIME_KEEP).then_some(t);
-    mutate_at(dir_raw, NODE_SETTIMESAT, name_ptr, false, |o, r, p| o.set_times(r, p, given(atime), given(mtime)))
+    mutate_at(dir_raw, NODE_SETTIMESAT, name_ptr, false, DirRights::MODIFY, |o, r, p| o.set_times(r, p, given(atime), given(mtime)))
 }
 
 /// `NODE_TRUNCATEAT`: set the size of the file `name` beneath `dir` to
 /// `len`. The write authority covers the file itself (a tree's root counts).
 pub fn sys_truncateat(dir_raw: u64, name_ptr: u64, len: u64) -> i64 {
-    mutate_at(dir_raw, azos_abi::invoke::NODE_TRUNCATEAT, name_ptr, false, |o, r, p| o.truncate(r, p, len))
+    mutate_at(dir_raw, azos_abi::invoke::NODE_TRUNCATEAT, name_ptr, false, DirRights::MODIFY, |o, r, p| o.truncate(r, p, len))
 }
 
 /// What a `NODE_READDIR` wrote: how many records, the bytes they take, and whether the directory ended with them.
@@ -2422,14 +2099,17 @@ pub fn sys_readdirat(dir_raw: u64, name_ptr: u64, cookie: u64, out: u64, len: u6
         return Err(Status::Fault.to_syscall_ret());
     }
     let mut paths = NameAndPath::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = name_in_root(dir_raw, azos_abi::invoke::NODE_READDIR, name_ptr, false, &mut paths, JOINED, &mut root)?;
+    let floor = name_in_root(dir_raw, azos_abi::invoke::NODE_READDIR, name_ptr, false, &mut paths, JOINED)?;
+    allow(dir_raw, paths.get(JOINED), false, Need::LIST, azos_abi::invoke::NODE_READDIR)?;
     let ops = fs_for(&mut paths)?;
     let mut tmp = core::mem::MaybeUninit::<[u8; DIR_BOUNCE]>::uninit();
     let room = usize::try_from(len).unwrap_or(DIR_BOUNCE).min(DIR_BOUNCE);
     let recs = bounce_zeroed(&mut tmp, room);
     let (mut count, mut used) = (0usize, 0usize);
-    let r = ops.list(caller_root(&root[..root_len]), paths.get(JOINED), cookie, &mut |e| match e.put(&mut recs[used..]) {
+    let path = paths.get(JOINED);
+    let scratches = ScratchNames::of(floor.of(path), path);
+    let r = ops.list(caller_root(floor.of(path)), path, cookie, &mut |e| match e.put(&mut recs[used..]) {
+        _ if !scratches.shows(e.name) => true,
         Some(took) => {
             used += took;
             count += 1;
@@ -2462,33 +2142,6 @@ fn record_to_caller(ptr: u64, bytes: &[u8]) -> Result<(), i64> {
     }
 }
 
-/// What the caller's trees allow on the absolute `path`, a `kind`, reached
-/// through a directory held with `READ`: `READ`, and `WRITE` when a tree held
-/// with `WRITE` covers it (`only` that one, when the directory judges alone, [`sole_judge`]). For a file the tree must cover it as an entry (the
-/// rule an open for writing meets, [`covering_tree`]); for a
-/// directory the tree may be the directory itself, whose names it can then
-/// make and remove ([`fs_tree_gate`]). A presence test: it charges no quota
-/// and leaves no receipt.
-///
-/// Canary `rights-always-rw-canary`: every name reports `READ | WRITE`.
-pub(crate) fn entry_rights(path: &[u8], kind: azos_abi::fs::NodeKind, only: Option<azos_abi::cap::CapHandle>) -> azos_abi::cap::CapPerms {
-    use azos_abi::cap::CapPerms;
-    if cfg!(feature = "rights-always-rw-canary") {
-        return CapPerms::RW;
-    }
-    let strict = kind != azos_abi::fs::NodeKind::Dir;
-    let mask = azos_caps::file_cap::trees_covering(path, strict);
-    let tid = azos_sched::current_task_tid();
-    let covers = |r| azos_caps::file_cap::tree_in(r, mask) && azos_caps::file_cap::still_covers(r, path, strict, false);
-    let write = mask != 0
-        && azos_caps::cap_store::with_table(tid, |t| match only {
-            Some(h) => t.peek_raw(h).is_some_and(|(_, p, r)| p.contains(CapPerms::WRITE) && covers(r)),
-            None => t.holds_kind_where(ty::FILE, CapPerms::WRITE, covers),
-        })
-        .unwrap_or(false);
-    if write { CapPerms::RW } else { CapPerms::READ }
-}
-
 /// `NODE_STATAT`: the record of `name` beneath `dir` (`.` the directory
 /// itself) into `out`, at least `STAT_BYTES` long ([`azos_abi::fs::Stat`]),
 /// its rights the caller's ([`entry_rights`]). `0`, `NotFound` for no such
@@ -2498,13 +2151,13 @@ pub fn sys_statat(dir_raw: u64, name_ptr: u64, out: u64) -> i64 {
     use azos_abi::syscall_nr::STAT_BYTES;
     if out == 0 { return azos_abi::error::Status::Fault.to_syscall_ret(); }
     let mut paths = NameAndPath::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATAT, name_ptr, false, &mut paths, JOINED, &mut root) { Ok(n) => n, Err(e) => return e };
+    let floor = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATAT, name_ptr, false, &mut paths, JOINED) { Ok(f) => f, Err(e) => return e };
+    if let Err(e) = allow(dir_raw, paths.get(JOINED), false, Need::STAT, azos_abi::invoke::NODE_STATAT) { return e; }
     let ops = match fs_for(&mut paths) { Ok(o) => o, Err(e) => return e };
     let path = paths.get(JOINED);
-    let st = match ops.stat_beneath(caller_root(&root[..root_len]), path) { Ok(st) => st, Err(e) => return e };
-    let only = match sole_judge(dir_raw) { Ok(o) => o, Err(e) => return e };
-    let st = azos_abi::fs::Stat { rights: entry_rights(path, st.kind, only), ..st };
+    let st = match ops.stat_beneath(caller_root(floor.of(path)), path) { Ok(st) => st, Err(e) => return e };
+    let who = match judges(dir_raw) { Ok(w) => w, Err(e) => return e };
+    let st = azos_abi::fs::Stat { rights: entry_rights(path, st.kind, who), ..st };
     match record_to_caller(out, &st.to_bytes()[..STAT_BYTES]) { Ok(()) => 0, Err(e) => e }
 }
 
@@ -2517,10 +2170,11 @@ pub fn sys_statfsat(dir_raw: u64, name_ptr: u64, out: u64, out_len: u64) -> i64 
     if out_len < STATFS_BYTES as u64 { return Status::Invalid.to_syscall_ret(); }
     if out == 0 { return Status::Fault.to_syscall_ret(); }
     let mut paths = NameAndPath::empty();
-    let mut root = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
-    let root_len = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATFS, name_ptr, false, &mut paths, JOINED, &mut root) { Ok(n) => n, Err(e) => return e };
+    let floor = match name_in_root(dir_raw, azos_abi::invoke::NODE_STATFS, name_ptr, false, &mut paths, JOINED) { Ok(f) => f, Err(e) => return e };
+    if let Err(e) = allow(dir_raw, paths.get(JOINED), false, Need::LIST, azos_abi::invoke::NODE_STATFS) { return e; }
     let ops = match fs_for(&mut paths) { Ok(o) => o, Err(e) => return e };
-    let st = match ops.statfs_beneath(caller_root(&root[..root_len]), paths.get(JOINED)) { Ok(st) => st, Err(e) => return e };
+    let path = paths.get(JOINED);
+    let st = match ops.statfs_beneath(caller_root(floor.of(path)), path) { Ok(st) => st, Err(e) => return e };
     match record_to_caller(out, &st.to_bytes()[..STATFS_BYTES]) { Ok(()) => STATFS_BYTES as i64, Err(e) => e }
 }
 
@@ -2530,6 +2184,7 @@ pub fn sys_statfsat(dir_raw: u64, name_ptr: u64, out: u64, out_len: u64) -> i64 
 /// refusal recorded — and the descriptor it names is synced. `0` or a
 /// negative errno (owner round 23).
 pub fn sys_fsync_typed(cap_raw: u64) -> i64 {
+    let _call = azos_caps::cap_store::Call::begin();
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::NONE, azos_abi::invoke::NODE_FSYNC) {
         Ok(fd) => {
             // The file's mapped pages first: they are part of what it holds.
@@ -2548,7 +2203,7 @@ pub fn sys_file_stat(cap_raw: u64, out: u64) -> i64 {
     let fd = match file_fd_for(cap_raw, CapPerms::NONE, azos_abi::invoke::NODE_STAT) { Ok(fd) => fd, Err(e) => return e };
     let st = match file_ops().ok_or(fs_absent()).and_then(|o| o.stat_file(fd as i32)) { Ok(st) => st, Err(e) => return e };
     let tid = azos_sched::current_task_tid();
-    let held = crate::caps::open_handle(tid, cap_raw).ok()
+    let held = crate::caps::peek_handle(tid, cap_raw)
         .and_then(|h| azos_caps::cap_store::with_table(tid, |t| t.peek_raw(h)).flatten())
         .map_or(CapPerms::NONE, |(_, perms, _)| perms);
     let rights = CapPerms::from_bits_truncate(held.bits() & CapPerms::RW.bits());
@@ -2561,6 +2216,7 @@ pub fn sys_file_stat(cap_raw: u64, out: u64) -> i64 {
 
 /// `NODE_TRUNCATE`: set the size of the file a `Cap<File>` names. Requires `WRITE`.
 pub fn sys_file_truncate(cap_raw: u64, len: u64) -> i64 {
+    let _call = azos_caps::cap_store::Call::begin();
     match file_fd_for(cap_raw, azos_abi::cap::CapPerms::WRITE, azos_abi::invoke::NODE_TRUNCATE) {
         Ok(fd) => match file_ops() { Some(o) => o.truncate_file(fd as i32, len), None => fs_absent() },
         Err(e) => e,
@@ -2810,16 +2466,20 @@ fn socket_owner_for_caller() -> Option<u32> {
     }
 }
 
-/// The socket `fd` as the current caller uses it: its egress envelope holds
-/// beside the owner's. A user task with no TID uses nothing.
+/// The socket `fd` as the current caller uses it: its process's egress envelope and
+/// the calling thread's hold beside the owner's, and what it sends carries the thread's
+/// label. A user task with no TID uses nothing.
 fn socket_use(fd: u64) -> Option<azos_net::socket::Use> {
-    Some(socket_use_by(i32::try_from(fd).ok()?, socket_owner_for_caller()?))
+    let caller = socket_owner_for_caller()?;
+    let on = socket_use_by(i32::try_from(fd).ok()?, caller);
+    let on = if caller == azos_net::SOCK_OWNER_KERNEL { on } else { on.on_thread(azos_sched::current_task_tid()) };
+    Some(on.carrying(azos_ipc::endpoint::label::outgoing(azos_sched::current_task_tid(), 0)))
 }
 
 /// Socket `fd` as task `caller` uses it. A clearance of its envelope is kept for its
-/// Domain, whose key carries a generation, never for a task id that comes round again.
+/// Domain's label, which no later Domain gets, never for a task id or a key that comes round again.
 pub(crate) fn socket_use_by(fd: i32, caller: u32) -> azos_net::socket::Use {
-    azos_net::socket::Use::by(fd, caller, azos_sched::tid_domain(caller).unwrap_or(0))
+    azos_net::socket::Use::by(fd, caller, azos_sched::tid_domain(caller).map_or(0, azos_sched::domain::launch_id))
 }
 
 /// The kernel's `cap_store::MoveClaimHook`: a socket's owner goes with its
@@ -3161,9 +2821,7 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // A zero is an empty datagram only when the stack named a sender; on a
         // stream it is "nothing yet" and the caller's address stays as it was.
         if n == 0 && src.family == 0 { return 0; }
-        if label != 0 {
-            azos_ipc::endpoint::label::absorb(azos_sched::current_task_tid(), label);
-        }
+        socket_read_label(azos_sched::current_task_tid(), fd as i32, n, label);
         if n > 0
             && azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]).is_err()
         {
@@ -3341,6 +2999,17 @@ pub fn sys_recv_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
     recv_bounced(fd, buf_ptr, (len as usize).min(4096))
 }
 
+/// The scope `tid` is left in after reading `n` bytes labelled `label` from socket `fd`. A datagram on a socket with no
+/// peer is a request of its own (`label::request`); bytes of a stream and a connected socket's datagrams add to the scope.
+pub(crate) fn socket_read_label(tid: u32, fd: i32, n: i32, label: u32) {
+    use azos_ipc::endpoint::label as l;
+    if n >= 0 && azos_net::socket::socket_takes_requests(fd) {
+        l::request(tid, label);
+    } else {
+        l::read(tid, label);
+    }
+}
+
 /// What a receive on a TCP socket answers once the connection has ended and
 /// nothing is left to read: `Eof`, the end of the stream, where every other
 /// refusal stays a bare `-1`. The `std` port reads the difference; a caller
@@ -3367,9 +3036,7 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
     if n == -1 && azos_net::socket::socket_stream_ended(fd as i32) {
         return end_of_stream();
     }
-    if label != 0 {
-        azos_ipc::endpoint::label::absorb(azos_sched::current_task_tid(), label);
-    }
+    socket_read_label(azos_sched::current_task_tid(), fd as i32, n, label);
     if n > 0 {
         if azos_sched::current_user_pt() != 0 {
             if azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]).is_err() {
@@ -3398,6 +3065,7 @@ pub(crate) fn errno_for_socket_err(kind: azos_abi::cap::CapType, e: azos_caps::c
         CapError::Contained => Status::Contained.to_syscall_ret(),
         CapError::Spent | CapError::OverQuota => Status::Quota.to_syscall_ret(),
         CapError::NoSpace => Status::TableFull.to_syscall_ret(),
+        CapError::TooDeep => Status::TooDeep.to_syscall_ret(),
     }
 }
 
@@ -3452,6 +3120,7 @@ fn socket_fd_for(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16) -> Result
     let tid = running_tid();
     rt_socket_open(tid)?;
     let handle = crate::caps::open_handle(azos_sched::current_task_tid(), cap_raw)?;
+    azos_caps::cap_store::uses(tid, handle);
     // The calls the companion-link exemption reaches: for the holder of
     // the link grant a containment refusal is retried without that step, and the
     // untyped handler they end in decides it. Every other caller is refused here.
@@ -3478,8 +3147,10 @@ fn live_socket(resolved: Option<Result<u32, azos_caps::cap::CapError>>, op: u16)
 /// [`socket_fd_for`] for an op that names an address: the socket, and what `f` must hold the address to.
 fn on_scoped(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16, f: impl FnOnce(u64, &Under) -> i64) -> i64 {
     let tid = running_tid();
+    let _call = acts(op);
     let found = rt_socket_open(tid)
         .and_then(|()| crate::caps::open_handle(azos_sched::current_task_tid(), cap_raw))
+        .inspect(|&handle| azos_caps::cap_store::uses(tid, handle))
         .and_then(|handle| match crate::net_cap::resolve_scoped(tid, handle, need, op) {
             Some(Ok((fd, under))) => live_socket(Some(Ok(fd)), op).map(|fd| (fd, under)),
             Some(Err(e)) => live_socket(Some(Err(e)), op).map(|fd| (fd, Under::NONE)),
@@ -3491,8 +3162,16 @@ fn on_scoped(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16, f: impl FnOnc
     }
 }
 
+/// The call of op `op` on a socket: a revoke waits until it is over, so nothing leaves after. One that waits for the other side ends when
+/// its socket is closed, and is not waited for.
+fn acts(op: u16) -> Option<azos_caps::cap_store::Call> {
+    use azos_abi::invoke::{NET_ACCEPT, NET_RECV, NET_RECVFROM, NODE_ACCEPT, NODE_RECV, NODE_RECVFROM};
+    (!matches!(op, NODE_RECV | NODE_RECVFROM | NODE_ACCEPT | NET_RECV | NET_RECVFROM | NET_ACCEPT)).then(azos_caps::cap_store::Call::begin)
+}
+
 /// Run `f` on the socket a capability names.
 fn on_socket(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16, f: impl FnOnce(u64) -> i64) -> i64 {
+    let _call = acts(op);
     match socket_fd_for(cap_raw, need, op) {
         Ok(fd) => settle(fd, op, f(fd)),
         Err(e) => e,
@@ -3583,7 +3262,10 @@ pub(crate) fn accept_typed(cap_raw: u64, op: u16) -> i64 {
         let Some(owner) = socket_owner_for_caller() else { return -1 };
         let tid = running_tid();
         match accept_into(fd as i32, owner, tid, op, under) {
-            Ok(h) => crate::caps::seal_ret(tid, h),
+            Ok(h) => {
+                azos_ipc::endpoint::label::request(tid, 0);
+                crate::caps::seal_ret(tid, h)
+            }
             Err(e) => e,
         }
     })
@@ -3655,6 +3337,7 @@ fn errno_for_mcast_err(e: azos_net::socket::McastError) -> i64 {
         McastError::SocketFull => Status::Quota.to_syscall_ret(),
         McastError::TableFull => Status::NoSpace.to_syscall_ret(),
         McastError::BadSocket => Status::CapStale.to_syscall_ret(),
+        McastError::Refused => Status::Denied.to_syscall_ret(),
     }
 }
 
@@ -3696,8 +3379,8 @@ pub(crate) fn mcast_typed(cap_raw: u64, group: u64, op: u16) -> i64 {
         if join && !under.joins(g) {
             return crate::net_cap::out_of_scope();
         }
-        let fd = fd as i32;
-        let done = if join { azos_net::socket::socket_mcast_join(fd, &g) } else { azos_net::socket::socket_mcast_leave(fd, &g) };
+        let Some(on) = socket_use(fd) else { return -1 };
+        let done = if join { azos_net::socket::socket_mcast_join(on, &g) } else { azos_net::socket::socket_mcast_leave(on, &g) };
         match done {
             Ok(()) => 0,
             Err(azos_net::socket::McastError::BadSocket) => stale_socket(op),
@@ -3737,10 +3420,8 @@ pub(crate) const RT_CLASS_MAX: u8 = 2;
 /// `MM_PRECOMMIT_RT` for a real-time-class task (a control loop never takes a
 /// demand fault inside its period).
 fn mmap_precommit(flags: u64) -> bool {
-    !pager::DEMAND_PAGING
-        || flags & (MMAP_MAP_POPULATE | MMAP_MAP_LOCKED) != 0
-        || azos_sched::current_mem_locked()
-        || (pager::PRECOMMIT_RT && azos_sched::current_sched_params().1 <= RT_CLASS_MAX)
+    flags & (MMAP_MAP_POPULATE | MMAP_MAP_LOCKED) != 0
+        || pager::taken_whole(azos_sched::current_mem_locked(), azos_sched::current_sched_params().1 <= RT_CLASS_MAX)
 }
 
 /// May a request of the current task grow its Domain's budget past the base
@@ -3822,6 +3503,9 @@ pub(crate) fn mmap_place_shared(user_pt: usize, span: usize) -> Result<usize, i6
 
 /// Move the cursor of the mmap area down to a mapping [`mmap_place_shared`] placed.
 pub(crate) fn mmap_area_placed(start: usize) {
+    if high_placed(start) {
+        return;
+    }
     let low = azos_sched::update_user_mmap_low(0) as usize;
     if low == 0 || start < low {
         azos_sched::update_user_mmap_low(start as u64);
@@ -3874,7 +3558,27 @@ fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<u
         }
         end = p;
     }
-    Err(-1)
+    if mmap_at_break() { place_high(user_pt, span) } else { Err(-1) }
+}
+
+/// Below what the space's high area handed out last. `-1` with no such area (`aspace::high_end`) or no room in it.
+fn place_high(user_pt: usize, span: usize) -> Result<usize, i64> {
+    let start = azos_sched::current_aspace().and_then(|s| s.high_low().checked_sub(span));
+    match start {
+        Some(s) if s >= HIGH_FLOOR && azos_mm::vmm::user_range_vacant(user_pt, s, s + span) => Ok(s),
+        _ => Err(-1),
+    }
+}
+
+/// Did a mapping at `start` come from [`place_high`]? Then its cursor moves, not the mmap area's.
+fn high_placed(start: usize) -> bool {
+    if start < HIGH_FLOOR {
+        return false;
+    }
+    if let Some(space) = azos_sched::current_aspace() {
+        space.set_high_low(start);
+    }
+    true
 }
 
 /// Does the calling task's mmap go at its break first (a native or hosted
@@ -3887,6 +3591,9 @@ fn mmap_at_break() -> bool {
 /// break moves past it when it went at the break, the cursor of the mmap area
 /// down to it when it went there, as every Linux task's.
 pub(crate) fn mmap_placed(start: usize, end: usize) {
+    if high_placed(start) {
+        return;
+    }
     if mmap_at_break() {
         let page = azos_arch::PAGE_SIZE;
         let brk = azos_sched::update_user_brk(0) as usize;
@@ -3907,6 +3614,12 @@ pub(crate) fn mmap_placed(start: usize, end: usize) {
 /// (zig's allocator trims each slab's head, just below the cursor).
 /// Called with `mm_lock` held, once no leaf, record, booking or lease names the range: the next map may have it.
 pub(crate) fn mmap_unmapped(start: usize, end: usize) {
+    if start >= HIGH_FLOOR {
+        if let Some(space) = azos_sched::current_aspace().filter(|s| start <= s.high_low() && end > s.high_low()) {
+            space.set_high_low(end.min(space.high_end()));
+        }
+        return;
+    }
     let (_, ceiling) = azos_sched::user_mmap_area();
     let low = azos_sched::update_user_mmap_low(0) as usize;
     if low != 0 && start <= low && end > low {
@@ -3918,6 +3631,9 @@ pub(crate) fn mmap_unmapped(start: usize, end: usize) {
 /// (`[cursor, ceiling)`)? `sys_mprotect` maps a missing page there, as it does
 /// below the break: musl reserves a thread stack `PROT_NONE` and opens it.
 fn mmap_handed_out(va: usize) -> bool {
+    if va >= HIGH_FLOOR {
+        return azos_sched::current_aspace().is_some_and(|s| va >= s.high_low() && va < s.high_end());
+    }
     if !azos_sched::scheduler::current_is_linux() {
         return false;
     }
@@ -4052,6 +3768,11 @@ pub(crate) fn commit_now(user_pt: usize, base: usize, pages: usize, writable: bo
     true
 }
 
+/// Whose a refused free is on a page of the caller's address space.
+pub(crate) fn own_books() -> azos_mm::pmm::Books {
+    azos_mm::pmm::Books::of(azos_sched::scheduler::current_domain())
+}
+
 /// Free and unmap the pages `sys_mmap` installed in `[base, end)` after a
 /// mid-loop failure.  No side table is needed: every page in that range was
 /// allocated by this call and mapped USER_RW, so `translate_user` resolves it
@@ -4064,7 +3785,7 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
     while v < end {
         if let Some(pa) = azos_mm::vmm::translate_user(user_pt, v, false) {
             azos_mm::vmm::unmap(user_pt, v);
-            azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa & !(page_size - 1)));
+            azos_mm::pmm::free_page_of(azos_mm::addr::PhysAddr(pa & !(page_size - 1)), own_books());
         }
         v = v.saturating_add(page_size);
     }
@@ -4118,7 +3839,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     if write && start < vdso + page_size && vdso < end && azos_mm::vmm::user_leaf_is_kernel_shared(user_pt, vdso) {
         return Status::Denied.to_syscall_ret();
     }
-    if start < azos_mm::vmm::USER_GUARD_LIMIT || end > azos_sched::user_mmap_area().1 {
+    if start < azos_mm::vmm::USER_GUARD_LIMIT || (end > azos_sched::user_mmap_area().1 && !space.in_high(start, end)) {
         return Status::NoMemory.to_syscall_ret();
     }
     // A file mapping keeps the permission it was made with: a shared one's
@@ -4170,7 +3891,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
             Ok(n) => n as u32,
             Err(_) => return Status::NoMemory.to_syscall_ret(),
         };
-        let freed = azos_mm::vmm::unmap_user_range_and_free(user_pt, start, end).saturating_add(reserved);
+        let freed = azos_mm::vmm::unmap_user_range_and_free_tracking(user_pt, start, end, &mut [], own_books()).saturating_add(reserved);
         azos_sched::mm_discharge(freed);
         return 0;
     }
@@ -4249,11 +3970,10 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     // Rejecting (rather than clamping) keeps the failure visible to the caller
     // instead of silently unmapping a different range than it asked for.
     let start = addr as usize & !(page_size - 1);
-    if start >= USER_VA_TOP { return -1; }
     if len > pager::MAX_MAP_BYTES { return -1; }
     let end = (addr as usize).checked_add(len).and_then(|e| e.checked_add(page_size - 1));
     let end = match end.map(|e| e & !(page_size - 1)) {
-        Some(e) if e <= USER_VA_TOP => e,
+        Some(e) if e <= USER_VA_TOP || space.in_high(start, e) => e,
         _ => return -1,
     };
     // Rounding the start down would take a page the caller did not name, on the kernels
@@ -4357,7 +4077,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
         Ok(n) => n as u32,
         Err(_) => return azos_abi::error::Status::NoMemory.to_syscall_ret(),
     };
-    let freed: u32 = azos_mm::vmm::unmap_user_range_and_free_tracking(user_pt, start, end, &mut spans[..nfiles])
+    let freed: u32 = azos_mm::vmm::unmap_user_range_and_free_tracking(user_pt, start, end, &mut spans[..nfiles], own_books())
         .saturating_add(reserved);
     // Canary `budget-munmap-keeps-charge-canary`: the pages are freed and the
     // charge is kept, which ratchets a long-lived task to its limit.
@@ -4593,10 +4313,9 @@ fn route_stored_binding(irq: u32, tid: u32, serial: u64) -> bool {
 
 /// A sharer's bind: the line goes to ring 3 once, the first time a sharer binds it. The reply is 0 (acknowledge with the line's seed);
 /// the event tells the CPU the line is on, which may not be the one the caller asked for.
-fn route_shared_line(irq: u32, tid: u32, bound: &azos_ipc::irq_bind::Bound) -> i64 {
+fn route_shared_line(irq: u32, tid: u32, seed: azos_abi::cap::CapHandle, bound: &azos_ipc::irq_bind::Bound) -> i64 {
     use azos_irq::CHIP;
-    if azos_ipc::irq_shared::route(&CHIP, irq, bound.serial, route_report::cpu(bound.cpu)).is_none() {
-        azos_ipc::irq_bind::irq_unbind_generation(&CHIP, irq, tid, bound.serial);
+    if !azos_ipc::irq_shared::open(&CHIP, irq, tid, seed, bound.serial, route_report::cpu(bound.cpu)) {
         return azos_abi::error::Status::NoDevice.to_syscall_ret();
     }
     if bound.throttled {
@@ -4635,7 +4354,7 @@ pub fn sys_irq_bind(
     tid: u32, seed: azos_abi::cap::CapHandle, irq: u32, port_ref: u32, key: u64, cpu_word: u64,
 ) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::irq_bind::{irq_bind_port, irq_hold_lines, BindError, Route, MSI_LINE};
+    use azos_ipc::irq_bind::{irq_bind_port, irq_hold_lines, MSI_LINE};
     // A message-signalled slot has no controller input to check or route. A sharer's slot stands on the line its device raises.
     let shared = azos_ipc::irq_shared::is_slot(irq);
     if irq & MSI_LINE != 0 && !shared {
@@ -4645,17 +4364,11 @@ pub fn sys_irq_bind(
     if !wired.is_some_and(arch_irq_bindable) {
         return Status::Invalid.to_syscall_ret();
     }
-    let route = if cpu_word == azos_abi::invoke::DEVICE_IRQ_CPU_ANY {
-        Route::Any(default_irq_cpu(tid))
-    } else if cpu_word < azos_sched::smp::NUM_ONLINE_CPUS.load(core::sync::atomic::Ordering::Acquire) as u64 {
-        Route::Cpu(cpu_word as u32)
-    } else {
-        return Status::Invalid.to_syscall_ret();
-    };
+    let Some(route) = irq_route(tid, cpu_word) else { return Status::Invalid.to_syscall_ret() };
     match irq_bind_port(irq, tid, port_ref, key, route) {
         Ok(bound) => {
             if shared {
-                return route_shared_line(irq, tid, &bound);
+                return route_shared_line(irq, tid, seed, &bound);
             }
             if !route_stored_binding(irq, tid, bound.serial) {
                 return Status::NoDevice.to_syscall_ret();
@@ -4667,26 +4380,90 @@ pub fn sys_irq_bind(
                 irq_hold_lines(&azos_irq::CHIP, tid);
             }
             let resource = azos_ipc::irq_bind::binding_resource(irq, bound.gen);
-            let minted = azos_caps::cap_store::with_table(tid, |t| {
-                if !azos_ipc::irq_bind::irq_generation_live(irq, bound.serial) {
-                    return Err(azos_caps::cap::CapError::Stale);
-                }
-                t.mint_irq_binding(seed, resource)
-            }).unwrap_or(Err(azos_caps::cap::CapError::Stale));
-            match minted {
-                Ok(cap) => crate::caps::seal_ret(tid, cap),
-                Err(e) => {
-                    azos_ipc::irq_bind::irq_unbind_generation(&azos_irq::CHIP, irq, tid, bound.serial);
-                    crate::invoke::errno_cap(e)
-                }
-            }
+            answer_handle(tid, || azos_ipc::irq_bind::irq_generation_live(irq, bound.serial), |t| t.mint_irq_binding(seed, resource),
+                || { azos_ipc::irq_bind::irq_unbind_generation(&azos_irq::CHIP, irq, tid, bound.serial); })
         }
-        Err(BindError::Port(e)) => crate::ipc_handlers::errno_for_port_err(e),
-        Err(BindError::Budget(_)) => Status::Refused.to_syscall_ret(),
-        Err(BindError::Route) => Status::Invalid.to_syscall_ret(),
-        Err(BindError::Busy | BindError::Sweeping | BindError::CpuGone) => Status::Busy.to_syscall_ret(),
-        Err(BindError::NoMsi | BindError::NoLine) => Status::NoDevice.to_syscall_ret(),
+        Err(e) => errno_irq_bind(e),
     }
+}
+
+/// The handle that acknowledges a new binding, minted while the binding is `live`; without one the binding is undone.
+fn answer_handle(
+    tid: u32, live: impl Fn() -> bool, mint: impl FnOnce(&azos_caps::cap::CapTable) -> Result<azos_abi::cap::CapHandle, azos_caps::cap::CapError>,
+    undo: impl FnOnce(),
+) -> i64 {
+    use azos_caps::cap::CapError;
+    let minted = azos_caps::cap_store::with_table(tid, |t| if live() { mint(t) } else { Err(CapError::Stale) });
+    match minted.unwrap_or(Err(CapError::Stale)) {
+        Ok(cap) => crate::caps::seal_ret(tid, cap),
+        Err(e) => {
+            undo();
+            crate::invoke::errno_cap(e)
+        }
+    }
+}
+
+/// The route a CPU word asks for, `None` for a CPU that is not online.
+fn irq_route(tid: u32, cpu_word: u64) -> Option<azos_ipc::irq_bind::Route> {
+    use azos_ipc::irq_bind::Route;
+    if cpu_word == azos_abi::invoke::DEVICE_IRQ_CPU_ANY {
+        return Some(Route::Any(default_irq_cpu(tid)));
+    }
+    let online = azos_sched::smp::NUM_ONLINE_CPUS.load(core::sync::atomic::Ordering::Acquire) as u64;
+    (cpu_word < online).then_some(Route::Cpu(cpu_word as u32))
+}
+
+fn errno_irq_bind(e: azos_ipc::irq_bind::BindError) -> i64 {
+    use azos_abi::error::Status;
+    use azos_ipc::irq_bind::BindError;
+    match e {
+        BindError::Port(e) => crate::ipc_handlers::errno_for_port_err(e),
+        BindError::Budget(_) => Status::Refused.to_syscall_ret(),
+        BindError::Route => Status::Invalid.to_syscall_ret(),
+        BindError::Busy | BindError::Sweeping | BindError::CpuGone => Status::Busy.to_syscall_ret(),
+        BindError::NoMsi | BindError::NoLine => Status::NoDevice.to_syscall_ret(),
+    }
+}
+
+/// [`PORT_SRC_MSI`](azos_abi::syscall_nr::PORT_SRC_MSI): bind vector `at >> 32` of the PCI function `dev` (its capability was
+/// checked, `WRITE`) to the port, on the CPU the low half of `at` names (all ones: the kernel chooses). The
+/// binding's handle, minted from the function's `seed`, or a negative errno.
+pub fn sys_msi_bind(tid: u32, seed: azos_abi::cap::CapHandle, dev: u32, port_ref: u32, key: u64, at: u64) -> i64 {
+    use azos_abi::error::Status;
+    use azos_ipc::msi_bind::{self, MsiError};
+    let cpu = at as u32;
+    let cpu_word = if cpu == u32::MAX { azos_abi::invoke::DEVICE_IRQ_CPU_ANY } else { u64::from(cpu) };
+    let (Some(route), Ok(k)) = (irq_route(tid, cpu_word), u16::try_from(at >> 32)) else {
+        return Status::Invalid.to_syscall_ret();
+    };
+    let rid = match azos_ipc::mmio_cap::mmio_message_source(dev) {
+        Ok(rid) => rid,
+        Err(s) => return s.to_syscall_ret(),
+    };
+    match msi_bind::bind(&azos_irq::CHIP, rid, k, tid, port_ref, key, route) {
+        Ok(bound) => {
+            if bound.throttled {
+                azos_ipc::irq_bind::irq_hold_lines(&azos_irq::CHIP, tid);
+            }
+            let Some(resource) = msi_bind::handle_resource(rid, k, &bound) else { return Status::Invalid.to_syscall_ret() };
+            answer_handle(tid, || msi_bind::binding_live(rid, k, bound.serial), |t| t.mint_message_binding(seed, dev, resource),
+                || msi_bind::unbind_generation(&azos_irq::CHIP, rid, k, tid, bound.serial))
+        }
+        Err(MsiError::Unsupported) => Status::Unsupported.to_syscall_ret(),
+        Err(MsiError::NoVector) => Status::Invalid.to_syscall_ret(),
+        Err(MsiError::OverCeiling) => Status::Quota.to_syscall_ret(),
+        Err(MsiError::NotWritten) => Status::NoDevice.to_syscall_ret(),
+        Err(MsiError::Bind(e)) => errno_irq_bind(e),
+    }
+}
+
+/// `PORT_BIND_F_REMOVE` of [`sys_msi_bind`]: 0, or `NotFound` when `tid` binds no such vector.
+pub fn sys_msi_unbind(tid: u32, dev: u32, at: u64) -> i64 {
+    use azos_abi::error::Status;
+    let (Ok(rid), Ok(k)) = (azos_ipc::mmio_cap::mmio_message_source(dev), u16::try_from(at >> 32)) else {
+        return Status::NotFound.to_syscall_ret();
+    };
+    if azos_ipc::msi_bind::remove(&azos_irq::CHIP, rid, k, tid) { 0 } else { Status::NotFound.to_syscall_ret() }
 }
 
 // ── Trace (AQ8), 518 ─────────────────────────────────────────────────────────

@@ -3,7 +3,7 @@
 # ota-pkg: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 crates/core/{ota,pkg}/**	ota-pkg
 kernel/src/boot/{ota,pkg_boot,livepatch,config_auth}.rs	ota-pkg
-userspace/services/{pkgd,pkg}/**	ota-pkg
+userspace/services/{pkgd,azpkg}/**	ota-pkg
 userspace/lib/packages/**	ota-pkg
 tools/lint/check_livepatch_layout.py	ota-pkg
 tools/lint/pkgd_recipe_lint.py	ota-pkg
@@ -15,7 +15,8 @@ kernel/src/boot/Kconfig.livepatch	ota-pkg
 tools/dev/ota_send.py	ota-pkg
 tools/image/azpkg*	ota-pkg
 tools/sign/{sign_ota,gen_config_sig,corrupt_sig}.py	ota-pkg
-tools/sign/test_sign_ota_epoch.py	ota-pkg
+tools/sign/{test_sign_ota_epoch,test_sign_topology_size}.py	ota-pkg
+tools/sign/tpm_approval.py	ota-pkg
 tools/image/mk_ucode.py	ota-pkg
 tools/gate/rows/ota-pkg.{sh,tsv,d/**}	ota-pkg
 tools/gate/ci/area/ota-pkg.sh	ota-pkg

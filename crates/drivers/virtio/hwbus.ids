@@ -20,6 +20,7 @@
 
 # virtio-mmio: the transport reports the device id; PCI: the modern ids.
 virtio-blk       virtio:2
+virtio-blk-pci   pci:1af4:1042      dma if=DRV_PCI
 virtio-net       virtio:1
 virtio-rng       virtio:4           if=DRV_VIRTIO_RNG_PLACEMENT_KERNEL
 virtio-input     virtio:18          if=DRV_VIRTIO_INPUT

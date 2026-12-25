@@ -229,6 +229,17 @@ fn every_slot_has_a_rank_the_three_passes_visit() {
     }
 }
 
+/// Under weighted arbitration the last queue is the urgent commands' alone, and theirs first. Every other slot is still anybody's.
+#[test]
+fn urgent_commands_have_a_queue() {
+    assert_eq!([(true, 4), (true, 1), (false, 4)].map(|(w, n)| urgent_queue(w, n)), [Some(3), None, None], "never the only queue");
+    let rank = |urgent, lane, t| slot_rank_for(urgent, lane, t, 4, 1, 0b1111);
+    assert_eq!([3, 7].map(|t| (rank(false, Some(3), t), rank(true, Some(3), t))), [(None, Some(0)); 2]);
+    assert_eq!([0, 1].map(|t| (rank(false, Some(3), t), rank(true, Some(3), t))), [(Some(1), Some(1)), (Some(0), Some(1))]);
+    assert_eq!([0, 1, 3].map(|t| (rank(false, None, t), rank(true, None, t))), [(Some(1), Some(1)), (Some(0), Some(0)), (Some(1), Some(1))]);
+    assert_eq!(slot_rank_for(true, Some(3), 3, 4, 1, 0b0111), Some(2), "nobody takes its completions");
+}
+
 const SLOTS: usize = 8;
 
 /// Canary: `queue_of(slot, queues) != qi` for `==`. The good completion is refused.
@@ -255,6 +266,55 @@ fn a_completion_that_is_not_this_queues_is_refused() {
     // The first slot past the end is on queue 0 (8 mod 4): only the bound refuses it.
     assert_eq!(completion_slot(0, 4, qid_of(0), SLOTS as u16, SLOTS), None, "one past the last slot");
     assert_eq!(completion_slot(1, 4, qid_of(1), u16::MAX, SLOTS), None);
+}
+
+/// Mutation: `free > 0` whatever was found (the boot disk, behind the last controller, has no place left).
+#[test]
+fn a_data_disk_leaves_the_last_place_to_the_boot_disk() {
+    assert!(may_be_data(2, false) && !may_be_data(1, false));
+    assert!(may_be_data(1, true) && !may_be_data(0, true));
+}
+
+/// The id carries the generation, so an answer to the slot's last command is not taken for this one's.
+/// Mutation: `cid_of` without the generation.
+/// The queue is as deep as the controller takes, and the slots fit in one queue less its empty entry.
+/// Mutation: answer `want` whatever the controller takes.
+#[test]
+fn depth_follows_the_controller() {
+    assert_eq!([depth_of(64, 65536), depth_of(64, 64), depth_of(64, 16), depth_of(64, 2)], [Some(64), Some(64), Some(16), Some(2)]);
+    assert_eq!(depth_of(64, 1), None, "a queue of one entry holds nothing");
+    assert_eq!([slots_for(32, 64), slots_for(32, 33), slots_for(32, 16), slots_for(32, 2)], [32, 32, 15, 1]);
+}
+
+/// A slot without memory is never handed out: its bit is held from the start.
+#[test]
+fn absent_slots_are_held() {
+    assert_eq!(slots_absent(32), 0);
+    assert_eq!(slots_absent(1), !1);
+    for n in 1..=32 {
+        assert_eq!((slots_absent(n).trailing_zeros().min(32), slots_absent(n).count_ones()), (n as u32, 32 - n as u32));
+    }
+}
+
+#[test]
+fn a_command_id_names_one_command_of_the_slot() {
+    for slot in 0..SLOTS {
+        for gen in [0, 1, 2046, 2047, u32::MAX] {
+            let cid = cid_of(slot, gen);
+            assert_eq!(completion_slot(slot % 4, 4, qid_of(slot % 4), cid, SLOTS), Some(slot));
+            assert_ne!(cid, cid_of(slot, gen.wrapping_add(1)), "slot {slot}, generation {gen}");
+        }
+    }
+    assert!((0..5000).all(|gen| cid_of(31, gen) != u16::MAX), "the id the error log uses for no command");
+}
+
+/// Canary `nvme-reset-first-canary`. Mutation: `late & aborted != late` (a mixed set never resets).
+#[test]
+fn a_late_command_is_aborted_once_before_the_reset() {
+    assert!(abort_first(0b0110, 0));
+    assert!(abort_first(0b0110, 0b1000), "another slot's Abort says nothing of these");
+    assert!(!abort_first(0b0110, 0b0100), "one outlived its Abort");
+    assert!(!abort_first(0b0110, 0b0110));
 }
 
 /// With one queue every slot is on it, yet the queue id still has to match.
@@ -317,3 +377,8 @@ fn disarmed_tokens_match_nothing() {
         assert_eq!(t.matches(token), None, "token {token}");
     }
 }
+
+#[path = "../../../../crates/drivers/block/src/list_read.rs"]
+mod list_read;
+#[path = "list_read_tests.rs"]
+mod list_read_tests;

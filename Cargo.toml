@@ -114,6 +114,8 @@ exclude = [
     # x86-platform-tests pulls the pure halves of arch-x86_64 (ACPI tables,
     # PVH boot information, APIC/IOAPIC words, clock scaling) via #[path].
     "tests/host/x86-platform-tests",
+    # uefi-tests runs arch/uefi: maps, placement, the tree it hands on.
+    "tests/host/uefi-tests",
     # drivers-tests pulls driver modules via #[path]; their `crate::` paths
     # resolve to the test crate, which provides root-level stand-ins for the
     # MMIO modules.
@@ -169,6 +171,10 @@ exclude = [
     # and the stored slack. Run with:  cd tests/host/decision-replay-tests && cargo test --release
     "tests/host/decision-replay-tests",
     "userspace/lib/decisions",
+    # The AML interpreter of the ring-3 ACPI service, and its host tests.
+    "userspace/lib/aml",
+    "tests/host/aml-tests",
+    "tests/host/acpid-tests",
     # The console login: the Login object (userspace/lib/login), the login
     # service (a ring-3 image with its own [workspace]) and its host suite.
     "userspace/lib/login",
@@ -179,7 +185,13 @@ exclude = [
     "userspace/lib/inspect",
     "tests/host/inspect-tests",
     "userspace/services/decisd",
+    "userspace/services/acpid",
     "userspace/services/why",
+    # The installer: what it does to a disk (userspace/lib/install), its program and the suite that
+    # reads what it wrote with the kernel's partition parser.
+    "userspace/lib/install",
+    "userspace/services/install",
+    "tests/host/install-tests",
     # The input server (the Input object: focus is a warrant) and the host
     # tests of its decisions and interface.
     "userspace/services/inputd",
@@ -452,6 +464,8 @@ members = [
     "crates/drivers/input",
     "crates/drivers/virtio",
     "crates/drivers/virtio-proto",
+    # Its PCI transport, for the kernel's drivers and the ring-3 entropy one.
+    "crates/drivers/virtio-pci",
     # The virtio entropy device, for its ring-3 host (userspace/drivers/rng_drv).
     "crates/drivers/virtio-rng",
     "crates/drivers/block",
@@ -483,6 +497,7 @@ members = [
     "crates/core/recovery",
     "crates/domains/robot/bench",
     "crates/lib/bench",
+    "crates/lib/fdt-write",
     "crates/drivers/camera",
     "crates/drivers/display",
     "crates/drivers/fb",
@@ -557,6 +572,8 @@ members = [
     # riscv64; `tools/gate/ci_check.sh` builds and tests it for aarch64 so it cannot
     # rot unnoticed the way the parked copy did for a month.
     "arch/aarch64",
+    # What the UEFI entries of the ISAs share, and the aarch64 application.
+    "arch/uefi",
     # The frame class's pool: refcounted camera frame buffers, many readers.
     # Pure no_std; host-tested via tests/host/cam-ring-tests.
     "crates/drivers/cam-ring",
@@ -647,6 +664,7 @@ azos_hwbus_match = { path = "crates/core/hwbus-match" }
 azos_drv_input = { path = "crates/drivers/input" }
 azos_input_wire = { path = "crates/drivers/input/wire" }
 azos_drv_virtio = { path = "crates/drivers/virtio" }
+azos_virtio_pci = { path = "crates/drivers/virtio-pci" }
 azos_virtio_proto = { path = "crates/drivers/virtio-proto" }
 azos_virtio_rng = { path = "crates/drivers/virtio-rng" }
 azos_drv_block = { path = "crates/drivers/block" }

@@ -4,7 +4,7 @@
 //! deferred (`filled_by`), and what the boot does when a required image is missing.
 
 use crate::memory::RING3_DEFAULT_PAGES;
-use crate::types::{CapSpec, MaybeStr, TaskSpec, Topology};
+use crate::types::{CapSpec, MaybeStr, TaskSpec, Topology, WakeSpec};
 
 /// Whether a row's image must be on the volume at boot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,13 +119,27 @@ pub struct Fill<'c> {
     pub digest_of: &'c dyn Fn(&[u8]) -> Option<[u8; 32]>,
 }
 
-/// The frames a row's budget may reach, as admission counts them.
+/// The frames one instance of a row may reach, as admission counts them.
 fn frames(t: &TaskSpec<'_>) -> u64 {
     let base = u64::from(if t.mem_pages == 0 { RING3_DEFAULT_PAGES } else { t.mem_pages });
-    (base.max(u64::from(t.mem_pages_max)) + u64::from(t.mem_huge_mib) * 256) * u64::from(t.instance_count())
+    base.max(u64::from(t.mem_pages_max)) + u64::from(t.mem_huge_mib) * 256
+}
+
+/// May a package row filling a slot declare the wake source `spec`? Only as the slot itself does: a filler restates
+/// the slot's sources and adds none.
+pub fn wake_in_slot(topo: &Topology<'_>, spec: &WakeSpec<'_>) -> bool {
+    topo.wakes().iter().any(|w| w == spec)
+}
+
+/// May a package row filling the slot `root` declare the `wake_closure` `rows`? Only the slot's own.
+pub fn closure_in_slot(topo: &Topology<'_>, root: &[u8], rows: &[MaybeStr<'_>]) -> bool {
+    topo.closure_of(root).is_some_and(|c| c.rows() == rows)
 }
 
 fn cap_within(slot: &CapSpec<'_>, c: &CapSpec<'_>) -> bool {
+    if let (Some(most), Some(asked)) = (slot.dir_rights(), c.dir_rights()) {
+        return slot.target == c.target && most.allows(asked);
+    }
     slot.kind == c.kind
         && slot.target == c.target
         && slot.perms.contains(c.perms)
@@ -134,8 +148,9 @@ fn cap_within(slot: &CapSpec<'_>, c: &CapSpec<'_>) -> bool {
 }
 
 /// Does `row`, a package's row, stay inside `slot`, the deferred row it replaces? The slot says what the
-/// row is (class, priority, profile, placement, personality, isolation) and the row restates it; a grant, an
-/// import, a received or exported name and the frames may be fewer, never more.
+/// row is (class, priority, profile, placement, personality, isolation, restart, timer slack, trust class, period)
+/// and the row restates it; a grant, an import, a received or exported name, the instances and each instance's frames
+/// may be fewer, never more. Wake sources and the wake closure are compared as the row is read ([`wake_in_slot`]).
 pub fn within_slot<'a>(topo: &Topology<'a>, slot: &TaskSpec<'a>, row: &TaskSpec<'a>) -> bool {
     if cfg!(feature = "fill-envelope-canary") {
         return true;
@@ -156,18 +171,27 @@ pub fn within_slot<'a>(topo: &Topology<'a>, slot: &TaskSpec<'a>, row: &TaskSpec<
         && row.isolated == slot.isolated
         && row.kmem_kib == slot.kmem_kib
         && row.principal == slot.principal
+        && row.requests_apart == slot.requests_apart
         && row.security_boundary == slot.security_boundary
         && row.partition_id == slot.partition_id
         && row.time_protection == slot.time_protection
+        && row.trust_class == slot.trust_class
         && row.export_decisions == slot.export_decisions
+        && row.sees_origin == slot.sees_origin
         && row.nodump == slot.nodump
-        && row.lazy == slot.lazy;
+        && row.lazy == slot.lazy
+        && row.restart == slot.restart
+        && row.timer_slack == slot.timer_slack
+        && row.periodic == slot.periodic
+        && row.required == slot.required;
     #[cfg(feature = "foreign-drivers-lx")]
     let same = same && row.lx_class == slot.lx_class;
     let narrower = (!row.start || slot.start)
         && (!row.safe || slot.safe)
         && (!row.auditor || slot.auditor)
         && (!row.kernel_proxy || slot.kernel_proxy)
+        && (!row.wide_va || slot.wide_va)
+        && row.instance_count() <= slot.instance_count()
         && frames(row) <= frames(slot);
     let grants = topo.caps_of(row).iter().all(|c| topo.caps_of(slot).iter().any(|s| cap_within(s, c)));
     let exports = topo

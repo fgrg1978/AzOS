@@ -129,6 +129,9 @@ pub struct MockDev {
     pub in_queue: Vec<VecDeque<Vec<u8>>>,
     /// Bytes received on OUT endpoints: (endpoint number, data).
     pub out_log: Vec<(u8, Vec<u8>)>,
+    /// The same for endpoints with streams: (endpoint number, stream, data).
+    pub stream_in: Vec<(u8, u16, Vec<u8>)>,
+    pub stream_out: Vec<(u8, u16, Vec<u8>)>,
     /// Stall the control request with this bRequest.
     pub stall_requests: Vec<u8>,
     /// NAK control requests with this (bmRequestType, bRequest), until a test clears them.
@@ -136,6 +139,8 @@ pub struct MockDev {
     /// HID report descriptors by interface number.
     pub report_descs: Vec<(u8, Vec<u8>)>,
     pub fail_everything: bool,
+    /// It was asked to wake its port when it has something to say.
+    pub wakes: bool,
     /// Fixed answers, checked before the generic arms: (bmRequestType, bRequest, answer).
     pub canned: Vec<(u8, u8, Vec<u8>)>,
     /// Vendor requests (bmRequestType type 2), answered by the test's chip model.
@@ -156,10 +161,13 @@ impl MockDev {
             requests: Vec::new(),
             in_queue: (0..16).map(|_| VecDeque::new()).collect(),
             out_log: Vec::new(),
+            stream_in: Vec::new(),
+            stream_out: Vec::new(),
             stall_requests: Vec::new(),
             nak_requests: Vec::new(),
             report_descs: Vec::new(),
             fail_everything: false,
+            wakes: false,
             canned: Vec::new(),
             vendor: None,
         }
@@ -225,6 +233,10 @@ impl MockDev {
             }
             (0x00, 9) => {
                 self.configuration = value as u8;
+                // A hub configured anew has every port off (USB 2.0, 11.11 and 11.24.2.7.1).
+                for p in self.hub.iter_mut().flat_map(|h| &mut h.ports) {
+                    (p.powered, p.enabled) = (false, false);
+                }
                 Ok(vec![])
             }
             (0xa0, 6) => {
@@ -269,7 +281,13 @@ impl MockDev {
                 let h = self.hub.as_mut().ok_or(())?;
                 let p = h.ports.get_mut((index as usize).wrapping_sub(1)).ok_or(())?;
                 match value {
-                    8 => p.powered = true,
+                    8 => {
+                        // What is already plugged in connects when its port gets power.
+                        if p.connected && !p.powered {
+                            p.change |= 1;
+                        }
+                        p.powered = true;
+                    }
                     4 => {
                         // Reset completes at once: enabled, reset change.
                         if p.connected {
@@ -302,12 +320,21 @@ impl MockDev {
             // A class request to an interface: echo a recognisable byte.
             (0xa1, _) | (0x21, _) => Ok(vec![req]),
             (0x02, 1) => Ok(vec![]),
+            (0x00, 3) if value == 1 && self.config[7] & 0x20 != 0 => {
+                self.wakes = true;
+                Ok(vec![])
+            }
             (0x80, 0) | (0x81, 0) | (0x82, 0) => Ok(vec![0, 0]),
             _ => Err(()),
         }
     }
 
-    pub fn poll_in(&mut self, ep: u8, is_hub_status: bool) -> Option<Vec<u8>> {
+    /// `stream` 0: an endpoint without streams.
+    pub fn poll_in(&mut self, ep: u8, stream: u16, is_hub_status: bool) -> Option<Vec<u8>> {
+        if stream != 0 {
+            let at = self.stream_in.iter().position(|(e, s, _)| (*e, *s) == (ep, stream))?;
+            return Some(self.stream_in.remove(at).2);
+        }
         if is_hub_status {
             return self.hub_status_bitmap();
         }
@@ -366,6 +393,40 @@ pub fn stick() -> DevRef {
     let mut d = MockDev::new(3, dd, cfg);
     d.bos = Some(bos_desc(false));
     d.strings = vec![string_desc("SanDisk"), string_desc("Cruzer Blade")];
+    d.into_ref()
+}
+
+/// Interface 0 of a USB Attached SCSI drive with `2^exponent` streams: commands on 0x04, status on 0x83, data on 0x81 and 0x02.
+/// `bot`: that is setting 1, and setting 0 is Bulk-Only on 0x81 and 0x02. Otherwise it is setting 0, and the only one.
+pub fn uas_config(bot: bool, exponent: u8) -> Vec<u8> {
+    let bulk = |body: &mut Vec<u8>, addr: u8, streams: u8| {
+        body.extend([7, 5, addr, 2, 0, 4, 0]);
+        body.extend([6, 48, 15, streams, 0, 0]);
+    };
+    let mut body = Vec::new();
+    if bot {
+        body.extend([9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
+        bulk(&mut body, 0x81, 0);
+        bulk(&mut body, 0x02, 0);
+    }
+    body.extend([9, 4, 0, bot as u8, 4, 8, 6, 0x62, 0]);
+    for (usage, addr, streams) in [(1, 0x04, 0), (2, 0x83, exponent), (3, 0x81, exponent), (4, 0x02, exponent)] {
+        bulk(&mut body, addr, streams);
+        body.extend([4, 0x24, usage, 0]);
+    }
+    let mut c = vec![9, 2];
+    c.extend((9 + body.len() as u16).to_le_bytes());
+    c.extend([1, 1, 0, 0x80, 50]);
+    c.extend(body);
+    c
+}
+
+pub fn uas_drive(bot: bool, exponent: u8) -> DevRef {
+    let dd = device_desc(0x0300, 0, 0, 0, 9, 0x174c, 0x55aa, 1, 2);
+    let mut d = MockDev::new(4, dd, uas_config(bot, exponent));
+    d.bos = Some(bos_desc(true));
+    d.strings = vec![string_desc("ASMT"), string_desc("Attached Disk")];
+    d.canned = vec![(0x01, 11, vec![])];
     d.into_ref()
 }
 

@@ -1107,6 +1107,82 @@ mod aia_layout {
     }
 }
 
+/// Which supervisor file each hart gets, from the AIA device-tree binding.
+/// Canary `imsic-flat-stride` (gate row `ktest IMSIC flat stride canary (rv)`).
+#[cfg(test)]
+mod aia_files {
+    use super::imsic::*;
+
+    const BASE: u64 = 0x2800_0000;
+
+    /// QEMU `virt,aia=aplic-imsic -smp 8,sockets=2`: four harts a socket,
+    /// the second socket's group 16 MiB up.
+    fn two_sockets() -> (Geometry, [(u64, u64); 2]) {
+        let g = Geometry::from_dt(0, Some(2), 1, Some(24), 8).unwrap();
+        (g, [(BASE, 0x4000), (BASE + 0x100_0000, 0x4000)])
+    }
+
+    #[test]
+    fn the_second_group_starts_at_its_own_region() {
+        let (g, r) = two_sockets();
+        let addrs: Vec<_> = (0..8).map(|i| g.file_addr(&r, i)).collect();
+        assert_eq!(addrs[3], Some(BASE + 0x3000));
+        assert_eq!(addrs[4], Some(0x2900_0000), "not base + 4 pages");
+        assert_eq!(addrs[7], Some(0x2900_3000));
+        assert_eq!(g.file_addr(&r, 8), None, "past the last region");
+        let index: Vec<_> = addrs.iter().map(|a| g.hart_index(a.unwrap()).unwrap()).collect();
+        assert_eq!(index, [0, 1, 2, 3, 4, 5, 6, 7], "group 1 << 2 | hart");
+    }
+
+    #[test]
+    fn the_file_index_is_the_entry_not_the_hart_id() {
+        let g = Geometry::from_dt(0, None, 0, None, 2).unwrap();
+        let r = [(BASE, 0x2000)];
+        let files: Vec<_> = resolve(&g, &r, [(0, 7), (1, 3)].into_iter()).collect();
+        assert_eq!(files, [File { hart: 7, addr: BASE, index: 0 }, File { hart: 3, addr: BASE + 0x1000, index: 1 }]);
+    }
+
+    #[test]
+    fn guest_bits_widen_the_stride_and_a_guest_file_is_no_supervisor_file() {
+        let g = Geometry::from_dt(2, None, 0, None, 4).unwrap();
+        assert_eq!((g.stride(), g.hart_index_bits), (0x4000, 2));
+        assert_eq!(g.file_addr(&[(BASE, 0x10000)], 1), Some(BASE + 0x4000));
+        assert_eq!(g.hart_index(BASE + 0x1000), None);
+        assert_eq!(g.hart_index(BASE + 0xc000), Some(3));
+    }
+
+    #[test]
+    fn the_defaults_and_the_refusals_are_the_bindings() {
+        let bits = |n| Geometry::from_dt(0, None, 0, None, n).unwrap().hart_index_bits;
+        assert_eq!((bits(0), bits(1), bits(2), bits(5), bits(8), bits(9)), (0, 0, 1, 3, 3, 4));
+        assert_eq!(Geometry::from_dt(0, None, 0, None, 4).unwrap().group_index_shift, 24);
+        assert_eq!(Geometry::from_dt(0, Some(2), 1, Some(14), 8), None, "group field below 24");
+        assert_eq!(Geometry::from_dt(6, Some(7), 1, Some(24), 8), None, "hart field runs into the group field");
+        assert_eq!(Geometry::from_dt(0, Some(13), 2, Some(40), 8), None, "past an APLIC target's 14 bits");
+        assert_eq!(Geometry::from_dt(0, Some(2), 0, Some(64), 8), None, "a shift of 64");
+        assert_eq!(Geometry::from_dt(60, None, 0, None, 8), None, "past 64 bits");
+    }
+
+    #[test]
+    fn regions_that_disagree_on_the_base_resolve_nothing() {
+        let (g, _) = two_sockets();
+        assert_eq!(g.file_addr(&[(BASE, 0x4000), (0x3000_0000, 0x4000)], 0), None);
+    }
+
+    #[test]
+    fn a_published_file_is_found_by_hart_id_and_lies_in_its_group() {
+        let (g, r) = two_sockets();
+        let entries = (0..8usize).map(|i| (i, 10 + i as u32));
+        assert_eq!(publish(resolve(&g, &r, entries), &r), 8);
+        let f = file_of_hart(14).unwrap();
+        assert_eq!((f.addr, f.index), (0x2900_0000, 4));
+        assert_eq!(file_of_hart(18), None);
+        assert_eq!(file_of_hart(u32::MAX), None);
+        assert!(in_group(f.addr, g.stride()));
+        assert!(!in_group(BASE + 0x4000, g.stride()), "the flat-stride address of hart 4 is in no region");
+    }
+}
+
 /// One vCPU entry with a guest file, against a hart that records what the
 /// entry asks of it (`guest::Hart`).
 #[cfg(test)]

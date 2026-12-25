@@ -32,6 +32,8 @@ REPO="$PWD"
 . tools/lib/kconfiglib.sh
 # Outputs live under $AZOS_OUT (tools/lib/out_dir.py), never in the checkout.
 AZOS_OUT="${AZOS_OUT:-$(python3 "$REPO/tools/lib/out_dir.py")}"; export AZOS_OUT
+python3 tools/gate/gate_out.py hold $$ || exit 2
+export AZOS_OUT_HELD="gate:$$:$AZOS_OUT"
 export CARGO_TARGET_DIR="$AZOS_OUT/target"
 export TOPOLOGY_PUBKEY_PATH="${TOPOLOGY_PUBKEY_PATH:-$REPO/tools/keys/test_pub.bin}"
 ISAS="${CHECK_FAST_ISAS:-rv arm x86}"

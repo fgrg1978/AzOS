@@ -15,6 +15,10 @@ azos_drvkit = { path = "../../../crates/drivers/kit" }
 
 [features]
 vtd-window-canary = ["azos_iommu/vtd-window-canary"]
+vtd-needs-pt-canary = ["azos_iommu/vtd-needs-pt-canary"]
+vtd-pt-assumed-canary = ["azos_iommu/vtd-pt-assumed-canary"]
+rid-untranslated-canary = ["azos_iommu/rid-untranslated-canary"]
+shared-id-canary = ["azos_iommu/shared-id-canary"]
 # A ring-3 object recorded as bound without entering its domain
 # (`a_device_reaches_its_object_and_no_other_page` goes red).
 dma-bind-skip-map-canary = ["azos_dma/dma-bind-skip-map-canary"]

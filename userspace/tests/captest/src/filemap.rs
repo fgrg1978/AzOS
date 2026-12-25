@@ -39,7 +39,7 @@ pub(crate) fn run() {
     };
     let takes = |at: u64, len: u64| sys::invoke(console.raw(), LOG_CONSOLE_WRITE, [at, len, 0, 0]).0;
 
-    let (at, _) = sys::invoke(file.raw(), NODE_MMAP, [sys::PAGE_SIZE as u64, 0, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]);
+    let (at, _) = sys::invoke(file.raw(), NODE_MMAP, [sys::page_size() as u64, 0, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]);
     report(b"filemap: a shared writable mapping through the file capability", at > 0, at);
     if at > 0 {
         let at = at as u64;

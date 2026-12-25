@@ -34,7 +34,7 @@ $(IMAGE_HASHES_BOARD): userspace/image_hashes.py $(if $(LXRT_NEED),$(LXRT_ELF)) 
                $(UHELLO_ELF) $(REFLEX_ELF) $(COMPCLI_ELF) $(CAPTEST_ELF) \
                $(LATBENCH_ELF) $(ABITEST_ELF) $(IPCTEST_ELF) $(MEMPRESS_ELF) $(STRESS_ELF) $(ACCEL_ELF) $(VSBENCH_ELF) \
                $(EPSRV_ELF) $(ABICHILD_ELF) $(VSSRV_ELF) $(BUZZ_DRV_ELF) $(INA_DRV_ELF) \
-               $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(TRACECTL_ELF) $(DECISD_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(RG_ELF) $(FD_ELF) $(KIBI_ELF) $(PKGD_ELF_BOARD) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF) $(FAM_ELFS) $(LXSRV_ELF) $(LXHELLO_ELF)
+               $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(TRACECTL_ELF) $(DECISD_ELF) $(ACPID_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(RG_ELF) $(FD_ELF) $(KIBI_ELF) $(INSTALL_ELF) $(PKGD_ELF_BOARD) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF) $(FAM_ELFS) $(LXSRV_ELF) $(LXHELLO_ELF)
 	@mkdir -p $(BOARD_DIR)
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOARD) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF))
 
@@ -42,6 +42,9 @@ $(IMAGE_HASHES_BOARD): userspace/image_hashes.py $(if $(LXRT_NEED),$(LXRT_ELF)) 
 # the recorded links of the selected images, which it packs in place as its
 # clients (tools/build/sysimage_link.py). Made after every image and before the
 # table that binds their digests, which then also names SYSIMG.ELF's.
+# The same step writes the image of the programs on `std` beside it, STDIMG.ELF,
+# when the selection has two of them, and removes it when it has not.
+std_image = $(dir $(1))STDIMG.ELF
 SYSIMG_ELF         := $(OUT_BUILD)/SYSIMG.ELF
 SYSIMG_ELF_AARCH64 := $(AARCH64_DIR)/SYSIMG.ELF
 SYSIMG_ELF_X86_64  := $(X86_64_DIR)/SYSIMG.ELF
@@ -49,7 +52,7 @@ sysimg_conf = $(shell sed -n 's/^CONFIG_$(1)=//p' '$(KCONFIG_CONFIG)' 2>/dev/nul
 SYSIMG_TOOLS := tools/build/sysimage_link.py tools/image/sysimage_pack.py tools/build/sysimage_ld.py
 # $(call sysimage_link,<isa>,<NAME=path ...>,<page size>,<work dir>)
 define sysimage_link
-	python3 tools/build/sysimage_link.py --isa $(1) --records $(SYSIMG_RECORDS) --work $(4) --out $@ \
+	python3 tools/build/sysimage_link.py --isa $(1) --records $(SYSIMG_RECORDS) --work $(4) --out $@ --std-out $(call std_image,$@) \
 	    --window-kib $(call sysimg_conf,SYSIMAGE_WINDOW_KIB) --page $(3) \
 	    $(if $(filter y,$(call sysimg_conf,SYSIMAGE_CRYPTO)),,--no-crypto) \
 	    $(if $(filter y,$(call sysimg_conf,SYSIMAGE_LX_CORE)),--lx-core) \
@@ -68,7 +71,7 @@ $(IMAGE_HASHES): userspace/image_hashes.py $(IMAGE_ELF_PATHS_BOUND) $(USER_ON_ST
                $(if $(LXRT_NEED),$(LXRT_ELF)) $(if $(LXVDSO_NEED),$(LXVDSO_SO)) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_BOUND)))
-	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF))
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF) --stdimage=$(call std_image,$(SYSIMG_ELF)))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES) $(THIRDPARTY_ELFS_RISCV64)
 
 # The image table and uhello.elf the host suites that bind images compile in
@@ -123,7 +126,7 @@ $(IMAGE_HASHES_AARCH64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_AARCH64_BOU
                $(wildcard $(RELIBC_HELLO_ELF_aarch64))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_BOUND)))
-	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF_AARCH64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_AARCH64))
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF_AARCH64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_AARCH64) --stdimage=$(call std_image,$(SYSIMG_ELF_AARCH64)))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES_AARCH64) $(THIRDPARTY_ELFS_AARCH64)
 
 # Two disk images from one recipe, differing only in which ELF `autorun` starts.
@@ -211,7 +214,9 @@ $(OUT_BUILD)/disk-lxbench-base.img: AUTORUN_ELF := /fat/LXSRV.ELF
 # device and a counter. Each image gets a fresh random device id in its
 # reserved tail (`tools/sign/device_provision.py`, sector 2, floor 0) and its
 # CONFIG.INI is signed for that id at counter 1. Usage, in a recipe whose image
-# is already formatted: $(call provision_and_sign_config,<ini>,<sig-out>)
+# is already formatted: $(call provision_and_sign_config,<ini>,<sig-out>). The
+# optional fourth argument is the image's .config: its size limit and its board
+# (only QEMU's may be signed with the TEST key) are checked.
 CONFIG_SIG_TOOLS := tools/sign/gen_config_sig.py tools/sign/device_provision.py
 PIN_TOOL := tools/sign/companion_pin_provision.py
 
@@ -237,7 +242,7 @@ provision_link_key = dd if=/dev/urandom of=$@.tmp_seed bs=32 count=1 2>/dev/null
 	mcopy -i $@ $@.tmp_robotpin ::ROBOT.PIN && \
 	rm -f $@.tmp_seed $@.tmp_robotpin
 provision_and_sign_config = python3 tools/sign/device_provision.py $@ >/dev/null && \
-	python3 tools/sign/gen_config_sig.py $(1) --config-sidecar --counter 1 --image $@ --priv $(or $(3),$(TEST_PRIV_KEY)) --out $(2)
+	python3 tools/sign/gen_config_sig.py $(1) --config-sidecar --counter 1 --image $@ --priv $(or $(3),$(TEST_PRIV_KEY)) $(if $(4),--kconfig $(4) )--out $(2)
 
 # Temporaries live next to their target (`$@.tmp_*`), not in fixed /tmp paths:
 # two disk builds at once (parallel fronts in separate worktrees, or `make -j`)
@@ -258,14 +263,14 @@ $(OUT_BUILD)/disk-envelope.img $(OUT_BUILD)/disk-companionlies.img \
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32
 	# U06-9/#30: extend the raw image by
-	# TAIL_SECTORS (8 sectors = 4 KiB) and format ONLY the
+	# TAIL_SECTORS (16 sectors = 8 KiB) and format ONLY the
 	# first 32768 1-KiB blocks (32 MiB) as FAT32, leaving the tail
 	# reserved -- see `kernel/src/reserved_tail.rs::TAIL_SECTORS`.
 	# Without this the reserved region LINK.KEY/the entropy seed file live
 	# in does not exist on this image (`reserved_tail::read`/`write` then
 	# fail closed -- safe, but the key/seed never load). 65536 sectors x
 	# 512 B = 32 MiB = 32768 KiB, the mkfs.fat BLOCKS unit.
-	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
+	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=65536 conv=notrunc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	$(volume_notices)
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello.txt
@@ -335,7 +340,7 @@ $(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_D
 # SH.ELF, TOOLBOX.ELF and POWER.ELF. The only gate image that carries them: on every
 # other volume `/fat/SH.ELF` is absent, so the kernel console is the recovery
 # console at once, as before, and no scenario gains a task.
-$(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(FAM_ELFS) $(TRACECTL_ELF) $(DECISD_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(call image_if,RG,$(RG_ELF)) $(call image_if,FD,$(FD_ELF)) $(call image_if,KIBI,$(KIBI_ELF)) $(PKGD_ELF) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF)
+$(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(FAM_ELFS) $(TRACECTL_ELF) $(DECISD_ELF) $(call image_if,ACPID,$(ACPID_ELF)) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(call image_if,RG,$(RG_ELF)) $(call image_if,FD,$(FD_ELF)) $(call image_if,KIBI,$(KIBI_ELF)) $(INSTALL_ELF) $(PKGD_ELF) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF)
 	cp $(OUT_BUILD)/disk-drvbase.img $@
 	mmd -i $@ ::PKG
 	mmd -i $@ ::AUDIT
@@ -354,6 +359,7 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 	mcopy -i $@ $(OTA_ELF) ::OTA.ELF
 	mcopy -i $@ $(TRACECTL_ELF) ::TRACECTL.ELF
 	mcopy -i $@ $(DECISD_ELF) ::DECISD.ELF
+	$(call image_if,ACPID,mcopy -i $@ $(ACPID_ELF) ::ACPID.ELF)
 	mcopy -i $@ $(INPUTD_ELF) ::INPUTD.ELF
 	mcopy -i $@ $(COMPSRV_ELF) ::COMPSRV.ELF
 	mcopy -i $@ $(LOGD_ELF) ::LOGD.ELF
@@ -361,8 +367,9 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 	$(call image_if,RG,mcopy -i $@ $(RG_ELF) ::RG.ELF)
 	$(call image_if,FD,mcopy -i $@ $(FD_ELF) ::FD.ELF)
 	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF) ::KIBI.ELF)
+	mcopy -i $@ $(INSTALL_ELF) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF) ::PKGD.ELF
-	mcopy -i $@ $(PKG_ELF) ::PKG.ELF
+	mcopy -i $@ $(PKG_ELF) ::AZPKG.ELF
 	mcopy -i $@ $(RPCSRV_ELF) ::RPCSRV.ELF
 	mcopy -i $@ $(ZENOHD_ELF) ::ZENOHD.ELF
 	mcopy -i $@ $(PTPD_ELF) ::PTPD.ELF
@@ -375,7 +382,7 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 	mcopy -i $@ $(AUDREF_ELF) ::AUDREF.ELF
 	mcopy -i $@ $(PRESSD_ELF) ::PRESSD.ELF
 	mcopy -i $@ $(VMMD_ELF) ::VMMD.ELF
-	@echo "[DISK] FAT32 image: $@ (user shell SH.ELF with its terminal server TERMD.ELF and name server NAMESD.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, PKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, NTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
+	@echo "[DISK] FAT32 image: $@ (user shell SH.ELF with its terminal server TERMD.ELF and name server NAMESD.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, AZPKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, NTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
 
 # The Linux-server disk -- the drivers base (no autorun) plus
 # LXSRV.ELF and its test module. The only gate image that carries them; a
@@ -385,8 +392,9 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 # also its key in `build/module_hashes.rs`. When `make
 # lx-kbuild` has built them, the Kbuild modules LXBASE.KO and XZ_DEC.KO and
 # the fixture XZTEST.XZ go on too (the only volumes that ever carry a
-# Linux-compiled object).
-$(OUT_BUILD)/disk-lx.img: $(OUT_BUILD)/disk-drvbase.img $(LXSRV_ELF) $(COMPMGR_ELF) $(LXTEST_KO) $(LX_KO_RV) $(LX_XZTEST)
+# Linux-compiled object). LXLICENS.TXT, written from the finished volume, lists
+# its modules and the source offer (tools/build/lx_licences.py).
+$(OUT_BUILD)/disk-lx.img: $(OUT_BUILD)/disk-drvbase.img $(LXSRV_ELF) $(COMPMGR_ELF) $(LXTEST_KO) $(LX_KO_RV) $(LX_XZTEST) tools/build/lx_licences.py
 	cp $(OUT_BUILD)/disk-drvbase.img $@
 	mcopy -i $@ $(LXSRV_ELF) ::LXSRV.ELF
 	mcopy -i $@ $(COMPMGR_ELF) ::COMPMGR.ELF
@@ -396,6 +404,7 @@ $(OUT_BUILD)/disk-lx.img: $(OUT_BUILD)/disk-drvbase.img $(LXSRV_ELF) $(COMPMGR_E
 		mcopy -i $@ $(LX_KBUILD_DIR)/riscv64/xz_dec.ko ::XZ_DEC.KO && \
 		mcopy -i $@ $(LX_KBUILD_DIR)/XZTEST.XZ ::XZTEST.XZ && \
 		echo "[DISK] $@: + Kbuild modules LXBASE.KO, XZ_DEC.KO, fixture XZTEST.XZ"; fi
+	python3 tools/build/lx_licences.py --write $@
 	@echo "[DISK] FAT32 image: $@ (Linux server skeleton LXSRV.ELF, test module LXTEST.KO)"
 
 # The user-shell disk plus LXHELLO.ELF, the static Linux
@@ -491,14 +500,14 @@ $(VF2_DISK) $(OUT_BUILD)/disk-board-k1.img $(OUT_BUILD)/disk-board-fleet.img: \
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32
 	# U06-9/#30: extend the raw image by
-	# TAIL_SECTORS (8 sectors = 4 KiB) and format ONLY the
+	# TAIL_SECTORS (16 sectors = 8 KiB) and format ONLY the
 	# first 32768 1-KiB blocks (32 MiB) as FAT32, leaving the tail
 	# reserved -- see `kernel/src/reserved_tail.rs::TAIL_SECTORS`.
 	# Without this the reserved region LINK.KEY/the entropy seed file live
 	# in does not exist on this image (`reserved_tail::read`/`write` then
 	# fail closed -- safe, but the key/seed never load). 65536 sectors x
 	# 512 B = 32 MiB = 32768 KiB, the mkfs.fat BLOCKS unit.
-	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
+	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=65536 conv=notrunc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	$(volume_notices)
 	@printf "$(DISK_INI_riscv64)autorun=$(AUTORUN_ELF)\n" \
@@ -597,14 +606,14 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarc
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32
 	# U06-9/#30: extend the raw image by
-	# TAIL_SECTORS (8 sectors = 4 KiB) and format ONLY the
+	# TAIL_SECTORS (16 sectors = 8 KiB) and format ONLY the
 	# first 32768 1-KiB blocks (32 MiB) as FAT32, leaving the tail
 	# reserved -- see `kernel/src/reserved_tail.rs::TAIL_SECTORS`.
 	# Without this the reserved region LINK.KEY/the entropy seed file live
 	# in does not exist on this image (`reserved_tail::read`/`write` then
 	# fail closed -- safe, but the key/seed never load). 65536 sectors x
 	# 512 B = 32 MiB = 32768 KiB, the mkfs.fat BLOCKS unit.
-	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
+	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=65536 conv=notrunc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	$(volume_notices)
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello_aarch64.txt
@@ -656,7 +665,7 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64
 	@echo "[DISK] aarch64 FAT32 image: $@ (ring-3 drivers BUZZDRV.ELF, INADRV.ELF, RNGDRV.ELF, RTCDRV.ELF, and COMPMGR.ELF, which starts them)"
 
 # See `build/disk-sh.img`.
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(SH_ELF_AARCH64) $(TERMD_ELF_AARCH64) $(NAMESD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(TOOLBOX_ELF_AARCH64) $(COREUTIL_ELF_AARCH64) $(EXT4D_ELF_AARCH64) $(POWER_ELF_AARCH64) $(FAM_ELFS_AARCH64) $(TRACECTL_ELF_AARCH64) $(DECISD_ELF_AARCH64) $(INPUTD_ELF_AARCH64) $(COMPSRV_ELF_AARCH64) $(LOGD_ELF_AARCH64) $(WHY_ELF_AARCH64) $(call image_if,RG,$(RG_ELF_AARCH64)) $(call image_if,FD,$(FD_ELF_AARCH64)) $(call image_if,KIBI,$(KIBI_ELF_AARCH64)) $(PKGD_ELF_AARCH64) $(PKG_ELF_AARCH64) $(RPCSRV_ELF_AARCH64) $(ZENOHD_ELF_AARCH64) $(VMMD_ELF_AARCH64) $(PTPD_ELF_AARCH64) $(NTPD_ELF_AARCH64) $(AUDIOD_ELF_AARCH64) $(RPCQUIC_ELF_AARCH64) $(MCPD_ELF_AARCH64) $(SSHD_ELF_AARCH64) $(LOGIND_ELF_AARCH64) $(AUDREF_ELF_AARCH64) $(PRESSD_ELF_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(SH_ELF_AARCH64) $(TERMD_ELF_AARCH64) $(NAMESD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(TOOLBOX_ELF_AARCH64) $(COREUTIL_ELF_AARCH64) $(EXT4D_ELF_AARCH64) $(POWER_ELF_AARCH64) $(FAM_ELFS_AARCH64) $(TRACECTL_ELF_AARCH64) $(DECISD_ELF_AARCH64) $(call image_if,ACPID,$(ACPID_ELF_AARCH64)) $(INPUTD_ELF_AARCH64) $(COMPSRV_ELF_AARCH64) $(LOGD_ELF_AARCH64) $(WHY_ELF_AARCH64) $(call image_if,RG,$(RG_ELF_AARCH64)) $(call image_if,FD,$(FD_ELF_AARCH64)) $(call image_if,KIBI,$(KIBI_ELF_AARCH64)) $(INSTALL_ELF_AARCH64) $(PKGD_ELF_AARCH64) $(PKG_ELF_AARCH64) $(RPCSRV_ELF_AARCH64) $(ZENOHD_ELF_AARCH64) $(VMMD_ELF_AARCH64) $(PTPD_ELF_AARCH64) $(NTPD_ELF_AARCH64) $(AUDIOD_ELF_AARCH64) $(RPCQUIC_ELF_AARCH64) $(MCPD_ELF_AARCH64) $(SSHD_ELF_AARCH64) $(LOGIND_ELF_AARCH64) $(AUDREF_ELF_AARCH64) $(PRESSD_ELF_AARCH64)
 	cp $< $@
 	mmd -i $@ ::PKG
 	mmd -i $@ ::AUDIT
@@ -675,6 +684,7 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$
 	mcopy -i $@ $(OTA_ELF_AARCH64) ::OTA.ELF
 	mcopy -i $@ $(TRACECTL_ELF_AARCH64) ::TRACECTL.ELF
 	mcopy -i $@ $(DECISD_ELF_AARCH64) ::DECISD.ELF
+	$(call image_if,ACPID,mcopy -i $@ $(ACPID_ELF_AARCH64) ::ACPID.ELF)
 	mcopy -i $@ $(INPUTD_ELF_AARCH64) ::INPUTD.ELF
 	mcopy -i $@ $(COMPSRV_ELF_AARCH64) ::COMPSRV.ELF
 	mcopy -i $@ $(LOGD_ELF_AARCH64) ::LOGD.ELF
@@ -682,8 +692,9 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$
 	$(call image_if,RG,mcopy -i $@ $(RG_ELF_AARCH64) ::RG.ELF)
 	$(call image_if,FD,mcopy -i $@ $(FD_ELF_AARCH64) ::FD.ELF)
 	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF_AARCH64) ::KIBI.ELF)
+	mcopy -i $@ $(INSTALL_ELF_AARCH64) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF_AARCH64) ::PKGD.ELF
-	mcopy -i $@ $(PKG_ELF_AARCH64) ::PKG.ELF
+	mcopy -i $@ $(PKG_ELF_AARCH64) ::AZPKG.ELF
 	mcopy -i $@ $(RPCSRV_ELF_AARCH64) ::RPCSRV.ELF
 	mcopy -i $@ $(ZENOHD_ELF_AARCH64) ::ZENOHD.ELF
 	mcopy -i $@ $(PTPD_ELF_AARCH64) ::PTPD.ELF
@@ -696,27 +707,27 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$
 	mcopy -i $@ $(AUDREF_ELF_AARCH64) ::AUDREF.ELF
 	mcopy -i $@ $(PRESSD_ELF_AARCH64) ::PRESSD.ELF
 	mcopy -i $@ $(VMMD_ELF_AARCH64) ::VMMD.ELF
-	@echo "[DISK] aarch64 FAT32 image: $@ (user shell SH.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, PKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, NTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
+	@echo "[DISK] aarch64 FAT32 image: $@ (user shell SH.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, AZPKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, NTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
 
 # The ring-3 ext4 rows (Kconfig FS_EXT4_RING3, tools/gate/ci_check.sh
 # `ext4_ring3_rows`): the ext4 volume they read, made by the host's mke2fs
 # (tools/image/make_ext4_fixture.py for its tree), and the shell volume with
-# EXT4D.ELF on it (every shell volume carries it) as partition 1 of an MBR medium whose partition 2 is that
-# volume (`FS_EXT4_RING3_PARTITION`'s default).
+# EXT4D.ELF on it (every shell volume carries it) as the first partition of a GPT medium whose second is that
+# volume. `--id ext4` gives it the GUID of `FS_EXT4_RING3_PARTITION`'s default.
 EXT4_FIXTURE := $(OUT_BUILD)/ext4-fixture.img
 $(EXT4_FIXTURE): tools/image/make_ext4_fixture.py
 	@mkdir -p $(OUT_BUILD)
 	python3 tools/image/make_ext4_fixture.py $@
 
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ext4.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img $(EXT4D_ELF_AARCH64) \
-		$(EXT4_FIXTURE) tools/image/make_parted_disk.py
+		$(EXT4_FIXTURE) tools/image/make_parted_disk.py tools/image/azos_records.py
 	cp $< $@.vol
-	python3 tools/image/make_parted_disk.py --part1 $(EXT4_FIXTURE) $@.vol $@
+	python3 tools/image/make_parted_disk.py --gpt --id ext4 --vol $(EXT4_FIXTURE) $@.vol $@
 	@rm -f $@.vol
-	@echo "[DISK] aarch64 ext4 medium: $@ (the shell volume with EXT4D.ELF, and partition 2 ext4)"
+	@echo "[DISK] aarch64 ext4 medium: $@ (the shell volume with EXT4D.ELF, and an ext4 partition)"
 
 # See `build/disk-lx.img`.
-$(OUT_BUILD)/disk-aarch64-lx.img: $(OUT_BUILD)/disk-aarch64-drvbase.img $(LXSRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(LXTEST_KO_AARCH64) $(LX_KO_A64) $(LX_XZTEST)
+$(OUT_BUILD)/disk-aarch64-lx.img: $(OUT_BUILD)/disk-aarch64-drvbase.img $(LXSRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(LXTEST_KO_AARCH64) $(LX_KO_A64) $(LX_XZTEST) tools/build/lx_licences.py
 	cp $(OUT_BUILD)/disk-aarch64-drvbase.img $@
 	mcopy -i $@ $(LXSRV_ELF_AARCH64) ::LXSRV.ELF
 	mcopy -i $@ $(COMPMGR_ELF_AARCH64) ::COMPMGR.ELF
@@ -726,13 +737,14 @@ $(OUT_BUILD)/disk-aarch64-lx.img: $(OUT_BUILD)/disk-aarch64-drvbase.img $(LXSRV_
 		mcopy -i $@ $(LX_KBUILD_DIR)/aarch64/xz_dec.ko ::XZ_DEC.KO && \
 		mcopy -i $@ $(LX_KBUILD_DIR)/XZTEST.XZ ::XZTEST.XZ && \
 		echo "[DISK] $@: + Kbuild modules LXBASE.KO, XZ_DEC.KO, fixture XZTEST.XZ"; fi
+	python3 tools/build/lx_licences.py --write $@
 	@echo "[DISK] aarch64 FAT32 image: $@ (Linux server skeleton LXSRV.ELF, test module LXTEST.KO)"
 
 # The comparison volumes (`make lx-compare`): the lx disk's
 # files (taken from that disk, so each image keeps ONE recipe line that copies
 # it, which tests/host/seccomp-tests checks against IMAGE_ELFS) on a volume
 # whose CONFIG.INI autoruns LXSRV.ELF.
-LX_BENCH_FILES := LXSRV.ELF LXTEST.KO LXBASE.KO XZ_DEC.KO XZTEST.XZ
+LX_BENCH_FILES := LXSRV.ELF LXTEST.KO LXBASE.KO XZ_DEC.KO XZTEST.XZ LXLICENS.TXT
 $(OUT_BUILD)/disk-lxbench.img: $(OUT_BUILD)/disk-lxbench-base.img $(OUT_BUILD)/disk-lx.img
 	rm -rf $(OUT_BUILD)/lx/bench-rv && mkdir -p $(OUT_BUILD)/lx/bench-rv
 	for f in $(LX_BENCH_FILES); do mcopy -i $(OUT_BUILD)/disk-lx.img ::$$f $(OUT_BUILD)/lx/bench-rv/$$f || exit 1; done
@@ -801,11 +813,12 @@ $(OUT_BUILD)/disk-aarch64-recovery.img: $(OUT_BUILD)/disk-aarch64.img $(OUT_BUIL
 # Autorun opens /fat/ABITEST.ELF, the digest is uhello's, so uhello runs under
 # UHELLO.ELF's profile and its getpid is refused. Bound by name, it would run
 # under ABITEST.ELF's wider row, which allows getpid.
-# Gate row: the captest volume inside partition 0 of an
-# MBR medium, with a 64-sector raw partition 1 after it for `block.part.1`.
+# Gate row: the captest volume inside partition 0 of a GPT medium, with a
+# 64-sector raw partition after it. `disk-part-row` grants both by the GUIDs
+# `--id disk-part` gives them.
 # See tools/image/make_parted_disk.py for the layout.
 $(OUT_BUILD)/disk-parted.img: $(OUT_BUILD)/disk-captest.img tools/image/make_parted_disk.py tools/image/azos_records.py
-	python3 tools/image/make_parted_disk.py $(OUT_BUILD)/disk-captest.img $@
+	python3 tools/image/make_parted_disk.py --gpt --id disk-part --raw 64 $(OUT_BUILD)/disk-captest.img $@
 
 # Gate row `riscv64: GPT records partition`: disk.img's FAT32 volume inside
 # partition 0 of a GPT medium laid out to its end, disk.img's reserved tail
@@ -949,8 +962,8 @@ $(OUT_BUILD)/disk-signed.img: $(OUT_BUILD)/disk.img $(OUT_BUILD)/KERN_A.BIN $(OU
 	@echo "[DISK] FAT32 image with signed slot A: $@"
 
 # The shell volume with the signed slot A: the QEMU volume of the whole-system
-# update rows that stage a bundle over the network (`pkg fetch-update`, then
-# `ota switch`), which need the installer, `pkg` and `ota` (the shell image)
+# update rows that stage a bundle over the network (`azpkg fetch-update`, then
+# `ota switch`), which need the installer, `azpkg` and `ota` (the shell image)
 # and a slot A that verifies under the test key (the secure-boot kernel).
 $(OUT_BUILD)/disk-sh-signed.img: $(OUT_BUILD)/disk-sh.img $(OUT_BUILD)/KERN_A.BIN $(OUT_BUILD)/KERN_A.SIG
 	cp $(OUT_BUILD)/disk-sh.img $@
@@ -1036,9 +1049,9 @@ $(OUT_BUILD)/disk-recovery.img: $(OUT_BUILD)/disk.img $(OUT_BUILD)/KERN_R.BIN $(
 $(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_BOUND) $(USER_ON_STAMP) \
                $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(if $(LXVDSO_NEED_X86_64),$(LXVDSO_SO_X86_64)) $(THIRDPARTY_HASHES_X86_64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	@mkdir -p $(OUT_BUILD)
-	$(if $(or $(SYSIMG_ON),$(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND))),python3 tools/lint/user_entry_lint.py --image $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64)) $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)))
+	$(if $(or $(SYSIMG_ON),$(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND))),python3 tools/lint/user_entry_lint.py --image $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64) --sysimage=$(call std_image,$(SYSIMG_ELF_X86_64))) $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)))
 	$(if $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)))
-	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_BOUND) $(if $(LXRT_NEED_X86_64),--runtime=$(LXRT_ELF_X86_64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64))
+	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_BOUND) $(if $(LXRT_NEED_X86_64),--runtime=$(LXRT_ELF_X86_64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64) --stdimage=$(call std_image,$(SYSIMG_ELF_X86_64)))
 
 $(THIRDPARTY_HASHES_X86_64): userspace/image_hashes.py $(wildcard $(RELIBC_HELLO_ELF_x86_64))
 	@mkdir -p $(OUT_BUILD)
@@ -1070,7 +1083,7 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS) $(INA219_AZ_X86_64) $(VOLUME_NOTICES)
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32
-	dd if=/dev/zero of=$@ bs=512 count=8 seek=65536 conv=notrunc
+	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=65536 conv=notrunc
 	mkfs.fat -F 32 -n "ROBTOS" $@ 32768
 	$(volume_notices)
 	@printf "Hello from AzOS FAT32!\n" > $@.tmp_hello.txt
@@ -1112,6 +1125,7 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 	mcopy -i $@ $(POWER_ELF_X86_64) ::POWER.ELF
 	mcopy -i $@ $(TRACECTL_ELF_X86_64) ::TRACECTL.ELF
 	mcopy -i $@ $(DECISD_ELF_X86_64) ::DECISD.ELF
+	$(call image_if,ACPID,mcopy -i $@ $(ACPID_ELF_X86_64) ::ACPID.ELF)
 	mcopy -i $@ $(INPUTD_ELF_X86_64) ::INPUTD.ELF
 	mcopy -i $@ $(COMPSRV_ELF_X86_64) ::COMPSRV.ELF
 	mcopy -i $@ $(LOGD_ELF_X86_64) ::LOGD.ELF
@@ -1119,8 +1133,9 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 	$(call image_if,RG,mcopy -i $@ $(RG_ELF_X86_64) ::RG.ELF)
 	$(call image_if,FD,mcopy -i $@ $(FD_ELF_X86_64) ::FD.ELF)
 	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF_X86_64) ::KIBI.ELF)
+	mcopy -i $@ $(INSTALL_ELF_X86_64) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF_X86_64) ::PKGD.ELF
-	mcopy -i $@ $(PKG_ELF_X86_64) ::PKG.ELF
+	mcopy -i $@ $(PKG_ELF_X86_64) ::AZPKG.ELF
 	mcopy -i $@ $(RPCSRV_ELF_X86_64) ::RPCSRV.ELF
 	mcopy -i $@ $(ZENOHD_ELF_X86_64) ::ZENOHD.ELF
 	mcopy -i $@ $(PTPD_ELF_X86_64) ::PTPD.ELF
@@ -1191,8 +1206,8 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 #   TOPO_COUNTER           the signed counter (default 1: the gate rows pin it)
 #   TOPO_DEVICE            32 hex digits, instead of the image's own id
 #   TOPO_PRIV              topo-volume's signing key (default the TEST key:
-#                          QEMU fixtures only; board volumes sign with
-#                          TOPOLOGY_PRIVKEY_PATH, below)
+#                          refused for a .config that is not a QEMU board's;
+#                          board volumes sign with TOPOLOGY_PRIVKEY_PATH, below)
 #
 # Only the dedicated -topo images carry the files, not build/disk.img itself:
 # one gate disk is booted by kernels whose built-in topologies differ (every
@@ -1236,14 +1251,15 @@ endef
 
 # $(call topo_bind,<isa>,<.config>,<kernel selection>,<out dir>,<image>,<priv key>):
 # emit bound to <image>'s device id (or TOPO_DEVICE) and TOPO_COUNTER, sign
-# CAPS.TOM with <priv key>, put the three files on <image> (and drop a stale
-# SCHED.SIG). The image must already carry its device record.
+# CAPS.TOM with <priv key> (the TEST key only for a QEMU board, or a board image of
+# BUILD_TYPE=DEV), put the three files on <image> (and drop a stale SCHED.SIG).
+# The image must already carry its device record.
 define topo_bind
 	@mkdir -p $(dir $(4)); dev="$(or $(TOPO_DEVICE),$$(python3 tools/sign/device_provision.py --show --id-only $(5)))"; \
 	case "$$dev" in [0-9a-f][0-9a-f]*) ;; *) echo "[TOPO] $(5): no device record (tools/sign/device_provision.py) to bind the topology to"; exit 1;; esac; \
 	echo "$$dev" > $(4).device
 	$(call topo_emit,$(1),$(2),$(3),$(4),--device $$(cat "$(4).device") --counter $(TOPO_COUNTER))
-	python3 tools/sign/gen_config_sig.py $(4)/CAPS.TOM --priv "$(6)" --out $(4)/CAPS.SIG
+	python3 tools/sign/gen_config_sig.py $(4)/CAPS.TOM --kconfig $(4).kconfig $(if $(BOARD_DEV),--allow-test )--priv "$(6)" --out $(4)/CAPS.SIG
 	for f in CAPS.TOM CAPS.SIG SCHED.TOM; do mcopy -o -i $(5) $(4)/$$f ::$$f || exit 1; done
 	@mdel -i $(5) ::SCHED.SIG >/dev/null 2>&1 || true
 endef
@@ -1274,11 +1290,11 @@ $(TOPO_DIR_X86_64)/SCHED.TOM: $(TOPO_DIR_X86_64)/CAPS.TOM ; @true
 # A bare 64-byte Ed25519 signature over CAPS.TOM (the CAPS.SIG format), TEST
 # key: these are QEMU fixtures.
 $(OUT_BUILD)/topo/riscv64/CAPS.SIG: $(TOPO_DIR_RISCV64)/CAPS.TOM $(TEST_PRIV_KEY) tools/sign/gen_config_sig.py
-	python3 tools/sign/gen_config_sig.py $< --priv $(TEST_PRIV_KEY) --out $@
+	python3 tools/sign/gen_config_sig.py $< --kconfig $(@D).kconfig --priv $(TEST_PRIV_KEY) --out $@
 $(OUT_BUILD)/topo/aarch64/CAPS.SIG: $(TOPO_DIR_AARCH64)/CAPS.TOM $(TEST_PRIV_KEY) tools/sign/gen_config_sig.py
-	python3 tools/sign/gen_config_sig.py $< --priv $(TEST_PRIV_KEY) --out $@
+	python3 tools/sign/gen_config_sig.py $< --kconfig $(@D).kconfig --priv $(TEST_PRIV_KEY) --out $@
 $(OUT_BUILD)/topo/x86_64/CAPS.SIG: $(TOPO_DIR_X86_64)/CAPS.TOM $(TEST_PRIV_KEY) tools/sign/gen_config_sig.py
-	python3 tools/sign/gen_config_sig.py $< --priv $(TEST_PRIV_KEY) --out $@
+	python3 tools/sign/gen_config_sig.py $< --kconfig $(@D).kconfig --priv $(TEST_PRIV_KEY) --out $@
 
 # Parse the emitter's files in a separate build with pkgd's features and limits.
 .PHONY: test-pkg-base-riscv64 test-pkg-base-aarch64 test-pkg-base-x86_64

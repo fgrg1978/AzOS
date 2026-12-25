@@ -201,11 +201,11 @@ fn release(_: &mut u32) {
 fn lease_disarms_before_release() {
     use core::sync::atomic::Ordering::SeqCst;
     let mut r = 0u32;
-    let mut lease = Lease::new(&mut r, release).disarmed_by(disarm);
+    let mut lease = Lease::new(&mut r, release).disarmed_by(&disarm);
     lease.running();
     drop(lease);
     assert_eq!((DISARMED_AT.load(SeqCst), RELEASED_AT.load(SeqCst)), (0, 0), "a running driver keeps its route armed");
-    let mut lease = Lease::new(&mut r, release).disarmed_by(disarm);
+    let mut lease = Lease::new(&mut r, release).disarmed_by(&disarm);
     lease.quiet();
     drop(lease);
     let (d, g) = (DISARMED_AT.load(SeqCst), RELEASED_AT.load(SeqCst));

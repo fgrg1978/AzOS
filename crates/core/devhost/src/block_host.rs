@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Kernel `Block` host: raw sectors of `block.part.<n>` (badge `n + 1`), relative to the partition. A run past the end is refused and recorded. A real-time task's request is refused with `Refused`: it never does block I/O.
+//! Kernel `Block` host: raw sectors of one partition, by its badge (`azos_devif::block`), relative to its start, on whichever disk it is. A run past the end is refused and recorded. A real-time task's request is refused with `Refused`: it never does block I/O.
 
 use azos_abi::cap::ty;
 use azos_abi::cap::{CapPerms};
 use azos_abi::error::Status;
-use azos_devif::block::SECTOR_BYTES;
-use azos_drv_api::block::partition_of_badge;
+use azos_devif::block::{self as wire, BlankDisk, INSTALL_TARGET, SECTOR_BYTES};
+use azos_drv_api::block::{BlockError, DiskName, DiskPath, IdKind};
+use azos_drv_block::install::{self, Answer, Blank, Erase, Why};
+use azos_drv_block::registry::{self, Disk, Miss};
 use azos_devif::{outcome, Out};
 use azos_ipc::io_ring::{OpResult, SharedWindow, IO_ERR_PERM};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -17,22 +19,184 @@ use crate::caller::Caller;
 /// The durable trace is the `SAFETY_CAP_DENIED` record each refusal also makes.
 pub static BLOCK_SCOPE_REFUSALS: AtomicU32 = AtomicU32::new(0);
 
+azos_common::ro_hook! {
+    /// Show the person the disk, what is asked about it, and a code. The answer goes to [`install::answer`]. `Err`: an outcome code, and nothing is shown.
+    static SHOW: fn(&Blank) -> Result<(), u32>;
+}
+
+azos_common::ro_hook! {
+    /// Look for the answer: what was typed since the last look, the time, and whether anybody still asks.
+    static LOOK: fn();
+}
+
+azos_common::ro_hook! {
+    /// An erase a person said yes to is over: which disk, and what it came to.
+    static ERASED: fn(&DiskName, Erase);
+}
+
+/// Installed once at boot, in a build that has [`install::ON`]. `show` answers an outcome code when it cannot.
+pub fn set_install_hooks(show: fn(&Blank) -> Result<(), u32>, look: fn(), erased: fn(&DiskName, Erase)) {
+    SHOW.set(show);
+    LOOK.set(look);
+    ERASED.set(erased);
+}
+
+fn blank_disk(b: Blank) -> BlankDisk {
+    BlankDisk {
+        name: b.name.digest(),
+        at: match b.name.path {
+            DiskPath::Pci { function, port } => function as u64 | port.map_or(0, |p| p as u64 + 1) << 32,
+            DiskPath::Mmio(base) => base | wire::BLANK_AT_MMIO,
+            DiskPath::Usb { controller, port, route, unit } => wire::BLANK_AT_USB | (unit as u64) << 48 | (controller as u64) << 40 | (port as u64) << 32 | route as u64,
+        },
+        id: *b.name.id.padded(),
+        id_kind: match b.name.id.kind() {
+            IdKind::Serial => wire::BLANK_ID_SERIAL,
+            IdKind::Wwn => wire::BLANK_ID_WWN,
+        },
+        id_len: b.name.id.as_bytes().len() as u8,
+        block_shift: b.block_shift,
+        sectors: b.sectors,
+    }
+}
+
 pub struct BlockServer(pub Caller);
+
+impl BlockServer {
+    /// The gate of the installer's ops.
+    fn installer<T: Default + azos_idl::Wire>(&self, class: CapPerms) -> Result<(), Out<T>> {
+        if !install::ON || self.0.badge != INSTALL_TARGET {
+            return Err(Out::err(outcome::UNSUPPORTED));
+        }
+        self.0.gate::<T>(class)
+    }
+
+    fn question(&self, name: u64, erase: bool) -> Out<()> {
+        if let Err(o) = self.installer(CapPerms::WRITE) {
+            return o;
+        }
+        let Some(show) = SHOW.get() else { return Out::err(outcome::UNSUPPORTED) };
+        let disk = match install::ask(name, erase, self.0.tid) {
+            Ok(b) => b,
+            Err(Why::Busy) => return Out::err(outcome::BUSY),
+            Err(Why::Used) => return Out::err(outcome::REFUSED),
+            Err(_) => return Out::err(outcome::NO_RESOURCE),
+        };
+        match show(&disk) {
+            Ok(()) => Out::ok(()),
+            Err(code) => {
+                install::answer(disk.question, false);
+                Out::err(code)
+            }
+        }
+    }
+}
+
+fn offered(n: u32, used: bool) -> Out<BlankDisk> {
+    install::offered(n as usize, used).map_or(Out::err(outcome::NO_RESOURCE), |b| Out::ok(blank_disk(b)))
+}
+
+/// Task `tid` ended, in its own context: its question comes off the screen, and the disk it was given is closed.
+pub fn installer_exit(tid: u32) {
+    if install::ON && install::holder_gone(tid) {
+        if let Some(look) = LOOK.get() {
+            look();
+        }
+    }
+}
 
 impl azos_devif::Block for BlockServer {
     fn sectors(&self) -> Out<u64> {
         if let Err(o) = self.0.gate::<u64>(CapPerms::READ) {
             return o;
         }
-        let Some(part) = partition_of_badge(self.0.badge) else {
-            return Out::err(outcome::BAD_ARGUMENT);
-        };
-        match azos_drv_block::partition::partition(part) {
-            Some((_, len)) => Out::ok(len),
-            // A capability can name only a published partition, and the table is published once: a missing one is not an answer to guess.
-            None => Out::err(outcome::NOT_READY),
+        match registry::sectors(self.0.badge) {
+            Ok(len) => Out::ok(len),
+            Err(Miss::Badge) => Out::err(outcome::BAD_ARGUMENT),
+            // Not published, or taken out since.
+            Err(_) => Out::err(outcome::NOT_READY),
         }
     }
+
+    fn blank(&self, n: u32) -> Out<BlankDisk> {
+        if let Err(o) = self.installer(CapPerms::READ) {
+            return o;
+        }
+        offered(n, false)
+    }
+
+    fn used(&self, n: u32) -> Out<BlankDisk> {
+        if let Err(o) = self.installer(CapPerms::READ) {
+            return o;
+        }
+        offered(n, true)
+    }
+
+    fn ask(&mut self, name: u64) -> Out<()> {
+        self.question(name, false)
+    }
+
+    fn erase(&mut self, name: u64) -> Out<()> {
+        self.question(name, true)
+    }
+
+    fn asked(&mut self) -> Out<u32> {
+        if let Err(o) = self.installer(CapPerms::READ) {
+            return o;
+        }
+        if let Some(look) = LOOK.get() {
+            look();
+        }
+        // Here, and not where the answer was heard: this task can wait for any disk.
+        if let (Some((name, how)), Some(erased)) = (install::erase_due(self.0.tid), ERASED.get()) {
+            erased(&name, how);
+        }
+        Out::ok(match install::answered() {
+            Answer::None => wire::ASKED_NOTHING,
+            Answer::Waiting => wire::ASKED_WAITING,
+            Answer::Open => wire::ASKED_OPEN,
+            Answer::Refused => wire::ASKED_REFUSED,
+            Answer::Erased(Erase::Whole) => wire::ASKED_ERASED | wire::ASKED_WHOLE,
+            Answer::Erased(_) => wire::ASKED_ERASED,
+            Answer::Erasing(part) => wire::ASKED_ERASING | (part as u32) << 16,
+        })
+    }
+
+    fn installed(&mut self) -> Out<u32> {
+        if let Err(o) = self.installer(CapPerms::WRITE) {
+            return o;
+        }
+        match install::named() {
+            Ok(n) => Out::ok(n as u32),
+            Err(Why::Table) => Out::err(outcome::NO_RESOURCE),
+            Err(Why::Lost) => Out::err(outcome::FAULT),
+            Err(Why::Twin) => Out::err(outcome::REFUSED),
+            Err(_) => Out::err(outcome::NOT_READY),
+        }
+    }
+}
+
+/// The status a ring-3 caller gets for a failed request.
+/// Canary `blk-status-collapse-canary`: every failure is `Io`.
+pub fn status_of(e: BlockError) -> Status {
+    if cfg!(feature = "blk-status-collapse-canary") {
+        return Status::Io;
+    }
+    match e {
+        BlockError::Io | BlockError::PreFlush => Status::Io,
+        BlockError::Medium => Status::Medium,
+        BlockError::DataCheck => Status::DataCheck,
+        BlockError::Timeout => Status::TimedOut,
+        BlockError::Deadline => Status::Deadline,
+        BlockError::NoDevice => Status::NoDevice,
+        BlockError::Unsupported => Status::Unsupported,
+        BlockError::Refused => Status::Refused,
+        BlockError::Range | BlockError::Invalid => Status::Invalid,
+    }
+}
+
+fn failed(e: BlockError) -> i32 {
+    status_of(e).to_syscall_ret() as i32
 }
 
 /// `len` zeroed bytes for this call, or `None` when the heap cannot give them.
@@ -110,63 +274,65 @@ fn domain_key(tid: u32) -> u32 {
     azos_caps::cap_store::domain_key_of(tid)
 }
 
-/// Partition `badge - 1`, `len` whole-sector bytes from the relative `sector`, as `(lba, count)`. A run that does not fit is refused and recorded. `Err` is the entry's negative errno.
-pub fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(u64, u32), i32> {
-    let Some(part) = partition_of_badge(badge) else {
-        return Err(Status::Invalid.to_syscall_ret() as i32);
-    };
+/// `len` whole-sector bytes from the relative `sector` of the partition `badge` names, as `(disk, lba, count)`. A run that does not fit is refused and recorded. `Err` is the entry's negative errno.
+pub fn scope(badge: u32, write: bool, sector: u64, len: usize) -> Result<(Disk, u64, u32), i32> {
     let count = (len / SECTOR_BYTES) as u64;
     if len == 0 || len % SECTOR_BYTES != 0 {
         return Err(Status::Invalid.to_syscall_ret() as i32);
     }
     let resolved = if cfg!(feature = "block-scope-canary") {
         // CANARY, never in a real build: the start is added, the end is not checked.
-        azos_drv_block::partition::partition(part).map(|(start, _)| start.wrapping_add(sector))
+        registry::resolve(badge, 0, 1).map(|(disk, start)| (disk, start.wrapping_add(sector)))
     } else {
-        azos_drv_block::partition::resolve(part, sector, count)
+        registry::resolve(badge, sector, count)
     };
-    let Some(lba) = resolved else {
+    if resolved == Err(Miss::Badge) {
+        return Err(Status::Invalid.to_syscall_ret() as i32);
+    }
+    // A disk that was taken out. The capability is already dead, so only an entry that raced it gets here.
+    if resolved == Err(Miss::Gone) {
+        return Err(Status::NoDevice.to_syscall_ret() as i32);
+    }
+    let Ok((disk, lba)) = resolved else {
         let prior = BLOCK_SCOPE_REFUSALS.fetch_add(1, Ordering::Relaxed);
         crate::denial::untyped(ty::ENDPOINT, badge, write);
         if prior < 8 {
             azos_records::kwarn!(
-                "[BLOCK] scope: tid {} partition {} refused {} sector {}+{}",
-                azos_sched::current_task_tid(), part,
+                "[BLOCK] scope: tid {} partition {:#x} refused {} sector {}+{}",
+                azos_sched::current_task_tid(), badge,
                 if write { "write" } else { "read" }, sector, count);
         }
         return Err(IO_ERR_PERM);
     };
     // `resolve` bounds `count` by the partition, which fits a u32 request.
-    Ok((lba, count as u32))
+    Ok((disk, lba, count as u32))
 }
 
 /// Inline read or write when the entry cannot be queued: the whole-sector bytes of `buf` at the relative `sector`, then wait. [`scope`] checks the run. A real-time caller gets `Refused` before anything is billed or sent. `buf` is copied once, through the bounce buffer.
 pub fn block_io(badge: u32, write: bool, sector: u64, buf: SharedWindow<'_>) -> OpResult {
     let len = buf.len();
-    let (lba, count) = scope(badge, write, sector, len)?;
+    let (disk, lba, count) = scope(badge, write, sector, len)?;
     let op = if write { azos_drv_block::blkdev::RT_OP_WRITE } else { azos_drv_block::blkdev::RT_OP_READ };
-    if azos_drv_block::blkdev::rt_io_check(op, lba).is_err() {
-        return Err(Status::Refused.to_syscall_ret() as i32);
-    }
+    azos_drv_block::blkdev::rt_io_check(op, lba).map_err(failed)?;
     let Some(mut kbuf) = BilledBounce::new(azos_sched::current_task_tid(), len, false) else {
         return Err(Status::NoMemory.to_syscall_ret() as i32);
     };
     if write {
         buf.copy_out(&mut kbuf);
-        let r = azos_drv_block::blkdev::write_raw(lba, count, &kbuf);
-        // The block cache may hold these sectors: tell it after the device answers, whatever it answered. The cache lock is a leaf.
-        azos_drv_block::blkdev::note_external_write(lba, count);
-        r.map(|()| len as i32).map_err(|()| Status::Io.to_syscall_ret() as i32)
+        let r = azos_drv_block::blkdev::write_raw(disk, lba, count, &kbuf);
+        // The block cache may hold these sectors of the boot disk: tell it after the device answers, whatever it answered. The cache lock is a leaf.
+        if disk == Disk::Boot {
+            azos_drv_block::blkdev::note_external_write(lba, count);
+        }
+        r.map(|()| len as i32).map_err(failed)
     } else {
         // Write back any queued sector of this range before the device read.
-        azos_drv_block::blkdev::note_external_read(lba, count);
-        match azos_drv_block::blkdev::read_raw(lba, count, &mut kbuf) {
-            Ok(()) => {
-                buf.copy_in(&kbuf);
-                Ok(len as i32)
-            }
-            Err(()) => Err(Status::Io.to_syscall_ret() as i32),
+        if disk == Disk::Boot {
+            azos_drv_block::blkdev::note_external_read(lba, count);
         }
+        azos_drv_block::blkdev::read_raw(disk, lba, count, &mut kbuf).map_err(failed)?;
+        buf.copy_in(&kbuf);
+        Ok(len as i32)
     }
 }
 

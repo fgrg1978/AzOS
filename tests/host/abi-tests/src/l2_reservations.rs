@@ -80,12 +80,13 @@ fn share_flag_is_not_known() {
 #[test]
 fn reserved_port_numbers_are_free() {
     use azos_abi::syscall_nr::*;
-    assert_eq!((PORT_SRC_OBJECT, PORT_SRC_LAZY + 1), (12, 12));
-    let reserved = [PORT_EVENT_OBJECT, PORT_EVENT_PRESSURE_FULL, PORT_EVENT_PRESSURE_CPU];
-    assert_eq!(reserved, [12, 13, 14]);
+    assert_eq!((PORT_SRC_OBJECT, PORT_SRC_LAZY + 1, PORT_SRC_MSI), (12, 12, 13));
+    let reserved = [PORT_EVENT_PRESSURE_FULL, PORT_EVENT_PRESSURE_CPU];
+    assert_eq!(reserved, [13, 14]);
     let served = [
         PORT_EVENT_RING, PORT_EVENT_IRQ, PORT_EVENT_TIMER, PORT_EVENT_NO_SENDERS, PORT_EVENT_SOURCE_GONE,
         PORT_EVENT_PRESSURE, PORT_EVENT_CALL_NOTICE, PORT_EVENT_CALLS, PORT_EVENT_DOORBELL, PORT_EVENT_LAZY,
+        PORT_EVENT_OBJECT,
     ];
     for r in reserved {
         assert!(!served.contains(&r), "event {r} is served");
@@ -206,7 +207,7 @@ fn multishot_flag_is_not_known() {
 fn too_long_is_a_status() {
     use azos_abi::call_error::IpcError;
     use azos_abi::error::Status;
-    assert_eq!((Status::MessageTooLong as u16, Status::LAST, Status::MessageTooLong.text()), (50, 59, "message too long"));
+    assert_eq!((Status::MessageTooLong as u16, Status::LAST, Status::MessageTooLong.text()), (50, 60, "message too long"));
     assert_eq!(Status::from_code(90), None, "an errno clone");
     assert_eq!(IpcError::from_word(Status::MessageTooLong.to_syscall_ret() as isize), IpcError::TooLong);
     assert_eq!(IpcError::from_word(-90), IpcError::Other(core::num::NonZeroU16::new(90).unwrap()));
@@ -290,7 +291,7 @@ fn online_mask_checks_the_page() {
 fn vdso_minors_are_ordered() {
     use azos_abi::vdso::*;
     let data = [VDSO_LAYOUT_MINOR_RNG, VDSO_LAYOUT_MINOR_PAGE_SIZE, VDSO_LAYOUT_MINOR_CLOCK, VDSO_LAYOUT_MINOR_NCPU];
-    let task = [VDSO_TASK_RESERVED_UNUSED, VDSO_TASK_RESERVED_RUNTIME, VDSO_TASK_MINOR_SYSCALLS, VDSO_TASK_MINOR_DOMAIN_LABEL, VDSO_TASK_RESERVED_SENSORS, VDSO_TASK_RESERVED_VA_TOP];
+    let task = [VDSO_TASK_RESERVED_UNUSED, VDSO_TASK_RESERVED_RUNTIME, VDSO_TASK_MINOR_SYSCALLS, VDSO_TASK_MINOR_DOMAIN_LABEL, VDSO_TASK_MINOR_SENSORS, VDSO_TASK_MINOR_VA_TOP];
     assert_eq!((data, task), ([1, 2, 3, 4], [1, 2, 3, 4, 5, 6]));
     for w in [data.as_slice(), task.as_slice()] {
         assert!(w.windows(2).all(|p| p[0] < p[1]));
@@ -340,6 +341,17 @@ fn counter_scale_converts() {
 fn no_scale_asks_the_kernel() {
     use azos_abi::time::{counter_ticks, ClockWords, CounterWords};
     assert_eq!(counter_ticks(&ClockWords::new(), &CounterWords::new(0, 0, 0), || 7), None);
+}
+
+#[test]
+fn counter_rate_from_scale() {
+    use azos_abi::time::{counter_hz, COUNTER_MULT_ONE};
+    for hz in [4_000_000u64, 10_000_000, 19_200_000, 24_000_000, 1_000_000_000] {
+        let mult = ((1_000_000_000u128 << 32) / hz as u128) as u64;
+        assert_eq!(counter_hz(1_000_000_000, mult), hz);
+    }
+    assert_eq!(counter_hz(54_000_000, COUNTER_MULT_ONE), 54_000_000);
+    assert_eq!(counter_hz(1_000_000_000, 0), 0);
 }
 
 /// A scale rewritten between the scale and the counter is read again: never the old scale on the new counter.

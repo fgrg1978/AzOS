@@ -13,6 +13,18 @@ pub const STAGE_DMA: u8 = 4;
 /// Separate MeasuredBoot record. Subject is the posture word, n[1] holds the
 /// blocked (low) and pass-through (high) counts, n[2] the count without an IOMMU.
 pub const DMA_COUNTS_RECORD: u64 = 0x100;
+/// Separate MeasuredBoot record: the device tree of the boot. n[1] is the first bytes of the digest of the hardware it
+/// describes, n[2] is 1 when the image carried it and 0 when the firmware did; refused, n[2] is the `MergeFault`. It is no link
+/// of the chain: it names the board, not the software.
+pub const DEVICE_TREE_RECORD: u64 = 0x102;
+
+/// Separate MeasuredBoot record of the firmware's own log. Admitted: the log replays to PCRs 0 to 7; the subject
+/// counts PCR 4's measurements, n[1] is the prefix of its value, n[2] the events. Refused: the subject is the PCR that differs,
+/// or all ones for a log that is empty (n[2] 0), too long to read (its length) or does not parse (the error).
+pub const FIRMWARE_LOG_RECORD: u64 = 0x101;
+
+// A verifier tells the records apart by this number alone.
+const _: () = assert!(DMA_COUNTS_RECORD != FIRMWARE_LOG_RECORD && DEVICE_TREE_RECORD != FIRMWARE_LOG_RECORD && DEVICE_TREE_RECORD != DMA_COUNTS_RECORD);
 
 #[derive(Default, Clone, Copy)]
 pub struct DmaCounts {
@@ -78,8 +90,20 @@ pub fn extended(e: &MeasureEvent) -> [u8; KEY_LEN] {
 
 /// A PCR that started at zero and took `extended` once.
 pub fn pcr_after(extended: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
+    pcr_extended(&[0; KEY_LEN], extended)
+}
+
+/// The TCG separator event (`EV_SEPARATOR`): what closes a PCR once its measurements are in.
+pub const SEPARATOR: [u8; 4] = [0; 4];
+
+/// The PCR at `value` after its separator.
+pub fn pcr_closed(value: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
+    pcr_extended(value, &sha256(&SEPARATOR))
+}
+
+fn pcr_extended(value: &[u8; KEY_LEN], digest: &[u8; KEY_LEN]) -> [u8; KEY_LEN] {
     let mut h = Sha256::new();
-    h.update(&[0; KEY_LEN]);
-    h.update(extended);
+    h.update(value);
+    h.update(digest);
     h.finalize()
 }

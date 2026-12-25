@@ -26,8 +26,7 @@ sup_row() { # sup_row <label> <isa: rv|arm> <features> <expect: PASS|NOT-RESTART
     mkdir -p "$CI_LOG_DIR"; rm -f "$log" "$img"
     if [ "$isa" = "rv" ]; then
         # The pristine disk first: its snapshot keeps the primary manager.
-        pristine_disk $AZOS_OUT/build/disk-drv.img $AZOS_OUT/build/disk-drvbase.img
-        cp $AZOS_OUT/build/disk-drv.img.pristine "$img"
+        row_disk $AZOS_OUT/build/disk-drv.img "$img"
         if [ -n "${SUP_ROW_CONFIG:-}" ] && { ! sup_table "$SUP_ROW_CONFIG" \
             || ! mcopy -o -i "$img" $AZOS_OUT/build/compmgr.elf ::COMPMGR.ELF; }; then
             rm -f "$img"
@@ -46,11 +45,7 @@ sup_row() { # sup_row <label> <isa: rv|arm> <features> <expect: PASS|NOT-RESTART
         if ! a64_kbuild "$feats"; then
             bad; echo "      aarch64 kernel ($feats) did not build"; return
         fi
-        rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-        if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-aarch64-drv.img "$img"
+        row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
         kimg="$CI_LOG_DIR/${tag}-kernel.img"
         cp "$A64_IMG" "$kimg"
         par_ready
@@ -121,10 +116,12 @@ sup_row() { # sup_row <label> <isa: rv|arm> <features> <expect: PASS|NOT-RESTART
     fi
     ok; rm -f "$log"
 }
+# covers: svc:ina_drv death
 par_row -s sup_row "userspace: a crashed ring-3 driver is restarted (arm)" arm "qemu,sup-smoke" PASS
 par_row -s sup_row "userspace: a crashed ring-3 driver is restarted, hold canary (arm)" arm "qemu,sup-smoke" HOLD "canary=manager-hold-skip"
 SUP_SMP=1 par_row -s sup_row "userspace: a crashed ring-3 driver is restarted, one hart (arm)" arm "qemu,sup-smoke" PASS
 par_row -s sup_row "userspace: the manager stays down, the machine resets (arm)" arm "qemu,sup-smoke" MANAGER-RESET "canary=sup-manager-spent"
+# covers: svc:compmgr death
 par_row -s sup_row "userspace: the manager stays down, safe mode (arm)" arm "qemu,sup-smoke,CONFIG_MANAGER_LOST_SAFE_MODE=y" MANAGER-SAFE "canary=sup-manager-spent"
 } # gate rows
 
@@ -192,13 +189,13 @@ aarch64_ipctest_row() {
     if ! a64_kbuild "qemu"; then
         bad; echo "      aarch64 kernel (--features qemu) did not build"; return
     fi
-    if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
+    if ! try_disk $AZOS_OUT/build/disk-aarch64-ipctest.img; then
         bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
     fi
     local img_copy="$ROW_DIR/kernel.img"
     local disk_copy="$ROW_DIR/disk.img"
     cp "$A64_IMG" "$img_copy" || { bad; echo "      could not copy the kernel image"; return; }
-    cp "$AZOS_OUT/build/disk-aarch64-ipctest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
+    row_disk "$AZOS_OUT/build/disk-aarch64-ipctest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
         -kernel "$img_copy" \
@@ -276,14 +273,10 @@ aarch64_ring3_drivers_row() {
     if ! a64_kbuild "qemu,ring3-drv-smoke"; then
         bad; echo "      aarch64 kernel (--features qemu,ring3-drv-smoke) did not build"; return
     fi
-    rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-    if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
-        bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
-    fi
     local img_copy="$CI_LOG_DIR/kernel-aarch64-drv.img"
     local disk_copy="$CI_LOG_DIR/disk-aarch64-drv-run.img"
     cp "$A64_IMG" "$img_copy"
-    cp $AZOS_OUT/build/disk-aarch64-drv.img "$disk_copy"
+    row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$disk_copy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
         -kernel "$img_copy" \
@@ -315,34 +308,111 @@ aarch64_ring3_drivers_row() {
 par "aarch64 ring-3 drivers" aarch64_ring3_drivers_row
 } # gate rows
 
+# gate-slot: aarch64_ring3_drivers_row 20
+gate_rows_barrier_record_row() {
+# ── The predictor barrier's record (aarch64) ──
+#
+# The ring-3 drivers' boot (buzzer, INA219, the component manager: several Domains on few CPUs) on the gate column
+# with a predictor barrier policy and every decision record on the console. `all`: each Domain the barrier switched
+# into has one `time-protection` record, and at least two Domains have one. `never`: no record (the control).
+# `canary`: `all` with `tp-no-record-canary`, which writes none, so the `all` check fails.
+barrier_record_row() { # barrier_record_row <label> <all|never|canary>
+    local label="$1" mode="$2" policy=ALL feats="qemu,ring3-drv-smoke" why=""
+    printf "  %-26s" "${label}..."
+    [ "$mode" = never ] && policy=NEVER
+    [ "$mode" = canary ] && feats="$feats,tp-no-record-canary"
+    local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
+    local cfg log="$ROW_DIR/${tag}.log" kimg="$ROW_DIR/kernel.img" img="$ROW_DIR/volume.img"
+    mkdir -p "$CI_LOG_DIR"; rm -f "$log"
+    cfg="$(gate_config_plus a64 "barrier-$mode" "CONFIG_PREDICTOR_BARRIER_$policy=y" CONFIG_DECISION_RECORDS_DEV=y \
+        CONFIG_DECISION_RECORDS_CONSOLE=y)" || { bad; echo "      no aarch64 Kconfig with PREDICTOR_BARRIER_$policy and console records"; return; }
+    AARCH64_CONFIG="$cfg" a64_kbuild "$feats" || { bad; echo "      aarch64 kernel ($feats, $cfg) did not build"; return; }
+    cp "$A64_IMG" "$kimg"
+    row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      the drivers volume did not build"; rm -f "$kimg"; return; }
+    par_ready
+    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
+        -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+        -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+    local pid=$! i=0
+    while [ "$i" -lt 240 ]; do
+        grep -aqE 'DRV1\] ina219 (PASS|FAIL)' "$log" 2>/dev/null && break
+        grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    sleep 2
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$kimg" "$img"
+    local subjects distinct total
+    subjects="$(sed -n 's/.*\[DECISION\] time-protection [a-z]* subject=\([0-9][0-9]*\) .*/\1/p' "$log" | tr -d '\r')"
+    distinct="$(printf '%s\n' "$subjects" | sed '/^$/d' | sort -u | wc -l | tr -d ' ')"
+    total="$(printf '%s\n' "$subjects" | sed '/^$/d' | wc -l | tr -d ' ')"
+    grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" && why="kernel panic or fatal exception"
+    [ -n "$why" ] || grep -aqF '[DRV1] ina219 PASS' "$log" || why="the boot of the drivers did not reach its reading"
+    if [ -z "$why" ]; then
+        case "$mode" in
+            all)
+                [ "$distinct" -ge 2 ] || why="$distinct Domain(s) with a time-protection record, wanted two or more"
+                [ "$total" = "$distinct" ] || why="a Domain has its time-protection record twice"
+                ;;
+            never|canary) [ "$distinct" = 0 ] || why="$distinct Domain(s) with a time-protection record" ;;
+        esac
+    fi
+    if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+    bad; echo "      $why"
+    grep -aE '\[DECISION\] time-protection' "$log" | tr -d '\r' | sed -n '1,6p' | sed 's|^|        |'
+    echo "      log kept: $log"
+}
+par "aarch64: predictor barrier records each Domain" barrier_record_row "aarch64: predictor barrier records each Domain" all
+par "aarch64: no predictor barrier, no record" barrier_record_row "aarch64: no predictor barrier, no record" never
+par "aarch64: predictor barrier record canary" barrier_record_row "aarch64: predictor barrier record canary" canary
+} # gate rows
+
 # gate-slot: rng3_row 10
 gate_rows_rng3_row() {
-rng3_row() { # rng3_row rv|a64 <label> <extra kernel features or ""> fed|silent|refused|map-refused|killed
+rng3_row() { # rng3_row rv|a64 <label> <extra kernel features or ""> fed|silent|refused|map-refused|killed|suspended|unasked|pci|pci-killed|pci-iommu
     local isa="$1" label="$2" feats="qemu${3:+,$3}" want="$4" why=""
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local slug; slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
     local log="$CI_LOG_DIR/${slug}.log" kimg="$CI_LOG_DIR/kernel-${slug}" disk="$CI_LOG_DIR/disk-${slug}.img"
-    local cfg disk_target table drvfeat="" append=""
+    local cfg disk_target table drvfeat="" append="" smp=2 suspend="" pci=""
+    local -a rng=(-device virtio-rng-device)
+    # Behind a root port the function has a PCI Express capability and a Function Level Reset: what its stop needs.
+    case "$want" in
+        pci) want=fed; pci=pci ;;
+        pci-killed) want=killed; pci=pci ;;
+        pci-iommu) want=held; pci=pci-iommu ;;
+    esac
+    [ -n "$pci" ] && rng=(-device pcie-root-port,id=rp0 -device virtio-rng-pci,bus=rp0)
+    local rv_machine=virt a64_machine=virt,gic-version=3
+    if [ "$pci" = pci-iommu ]; then
+        rv_machine=virt,aia=aplic-imsic a64_machine=virt,gic-version=3,iommu=smmuv3
+        rng=(-device pcie-root-port,id=rp0 -device virtio-rng-pci,bus=rp0,disable-legacy=on,iommu_platform=on)
+        [ "$isa" = rv ] && rng=(-device riscv-iommu-pci "${rng[@]}")
+    fi
     [ "$want" = killed ] && drvfeat=exit-mid-request
     [ "$want" = refused ] && append="canary=dma-ring3-refusal"
     [ "$want" = map-refused ] && append="canary=dma-ring3-refusal,dma-ring3-window-anyway"
+    # A system suspend wants the other CPUs off.
+    case "$want" in suspended|unasked) smp=1; suspend=suspend; append="canary=suspend-notice-run" ;; esac
+    [ "$want" = unasked ] && append="$append,suspend-notice-skip"
     rm -f "$log"
     # One configuration per row: a parallel row removes its own after its boot.
     case "$isa" in
         rv)  cfg="${PRIMARY_DIR}/${slug}.config"; disk_target=$AZOS_OUT/build/disk-drv.img; table=$AZOS_OUT/build/image_hashes.rs
-             rng3_config "$PRIMARY_CONFIG" "$cfg" || { bad; echo "      no ring-3 virtio-rng configuration from $PRIMARY_CONFIG"; return; } ;;
+             rng3_config "$PRIMARY_CONFIG" "$cfg" $suspend$pci || { bad; echo "      no ring-3 virtio-rng configuration from $PRIMARY_CONFIG"; return; } ;;
         a64) cfg="${AARCH64_DIR}/${slug}.config"; disk_target=$AZOS_OUT/build/disk-aarch64-drv.img; table=$AZOS_OUT/build/image_hashes_aarch64.rs
-             rng3_config "$AARCH64_CONFIG" "$cfg" || { bad; echo "      no ring-3 virtio-rng configuration from $AARCH64_CONFIG"; return; } ;;
+             rng3_config "$AARCH64_CONFIG" "$cfg" $suspend$pci || { bad; echo "      no ring-3 virtio-rng configuration from $AARCH64_CONFIG"; return; } ;;
     esac
     # The kernel includes the digests of the images this configuration enables
     # (RNGDRV.ELF as the disk carries it), so the table is made with the disk,
     # before the kernel; the gate's table is made again after it.
-    rm -f "$disk_target"
-    if ! KCONFIG_CONFIG="$cfg" logged make "$disk_target" "$table" RNG_DRV_FEATURES="$drvfeat"; then
+    if ! KCONFIG_CONFIG="$cfg" try_disk "$disk_target" "$table" RNG_DRV_FEATURES="$drvfeat"; then
         why="make $disk_target $table did not build"
     else
-        cp "$disk_target" "$disk"
+        KCONFIG_CONFIG="$cfg" row_disk "$disk_target" "$disk" RNG_DRV_FEATURES="$drvfeat" || why="no copy of $disk_target"
         case "$isa" in
             rv)  { KCONFIG_CONFIG="$cfg" kbuild "$feats" && cp "$KERNEL" "$kimg"; } \
                      || why="riscv64 kernel (--features $feats) did not build" ;;
@@ -350,23 +420,22 @@ rng3_row() { # rng3_row rv|a64 <label> <extra kernel features or ""> fed|silent|
                      || why="aarch64 kernel (--features $feats) did not build" ;;
         esac
     fi
-    # The next drivers disk is built without the gate mode.
-    [ -n "$drvfeat" ] && rm -f "$disk_target"
     logged make "$table" || why="${why:-$table was not made again for the gate configuration}"
     if [ -n "$why" ]; then bad; echo "      $why"; rm -f "${kimg:?}" "${disk:?}" "${cfg:?}"; return; fi
     par_ready
     while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
     case "$isa" in
-        rv)  "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -kernel "$kimg" \
+        rv)  "$QEMU_RV" -machine "$rv_machine" -nographic -bios default -cpu "$QEMU_RV_ZKR_CPU" -smp "$smp" -kernel "$kimg" \
                  ${append:+-append "$append"} -global virtio-mmio.force-legacy=false \
                  -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
-                 -device virtio-rng-device >"$log" 2>&1 & ;;
-        a64) "$QEMU_A64" --tcg -M virt,gic-version=3 -cpu max -smp 2 -nographic -kernel "$kimg" \
+                 "${rng[@]}" >"$log" 2>&1 & ;;
+        a64) "$QEMU_A64" --tcg -M "$a64_machine" -cpu max -smp "$smp" -nographic -kernel "$kimg" \
                  ${append:+-append "$append"} -global virtio-mmio.force-legacy=false \
                  -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
-                 -device virtio-rng-device >"$log" 2>&1 & ;;
+                 "${rng[@]}" >"$log" 2>&1 & ;;
     esac
     local pid=$! i=0 stop='\[rngdrv\] (fed the pool 3 times|FAIL)'
+    [ -n "$suspend" ] && stop='\[NOTICE\] (PASS|FAIL)'
     [ "$want" = killed ] && stop='kept from the allocator|\[compmgr\] give-up RNGDRV'
     while [ "$i" -lt 180 ]; do
         grep -aqE "$stop" "$log" 2>/dev/null && break
@@ -381,6 +450,8 @@ rng3_row() { # rng3_row rv|a64 <label> <extra kernel features or ""> fed|silent|
         why="the kernel crashed"
     else
         why="$(rng3_verdict "$log" "$want" "$isa")"
+        [ -z "$why" ] && [ -n "$pci" ] && ! grep -aqF '[rngdrv] virtio-rng-pci up: BAR named by the configuration space' "$log" \
+            && why="the driver did not find its registers through the configuration space"
     fi
     if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
     bad; echo "      $why"; echo "      log kept: $log"
@@ -388,11 +459,22 @@ rng3_row() { # rng3_row rv|a64 <label> <extra kernel features or ""> fed|silent|
 par "aarch64 ring-3 virtio-rng" rng3_row a64 "aarch64 ring-3 virtio-rng" "" fed
 par "aarch64 ring-3 virtio-rng, ACK canary" rng3_row a64 "aarch64 ring-3 virtio-rng, ACK canary" irq-ack-canary silent
 par "aarch64 ring-3 virtio-rng, refused" rng3_row a64 "aarch64 ring-3 virtio-rng, refused" "" refused
+# covers: svc:rng_drv death
 par "aarch64 ring-3 virtio-rng, killed mid-request" rng3_row a64 "aarch64 ring-3 virtio-rng, killed mid-request" "" killed
 par "riscv64 ring-3 virtio-rng" rng3_row rv "riscv64 ring-3 virtio-rng" "" fed
 par "riscv64 ring-3 virtio-rng, ACK canary" rng3_row rv "riscv64 ring-3 virtio-rng, ACK canary" irq-ack-canary silent
 par "riscv64 ring-3 virtio-rng, refused" rng3_row rv "riscv64 ring-3 virtio-rng, refused" "" refused
 par "riscv64 ring-3 virtio-rng, refused, window canary" rng3_row rv "riscv64 ring-3 virtio-rng, refused, window canary" "" map-refused
+par "riscv64 ring-3 virtio-rng, system suspend" rng3_row rv "riscv64 ring-3 virtio-rng, system suspend" "" suspended
+par "riscv64 ring-3 virtio-rng, suspend notice canary" rng3_row rv "riscv64 ring-3 virtio-rng, suspend notice canary" "" unasked
+par "aarch64 ring-3 virtio-rng, system suspend" rng3_row a64 "aarch64 ring-3 virtio-rng, system suspend" "" suspended
+par "aarch64 ring-3 virtio-rng, suspend notice canary" rng3_row a64 "aarch64 ring-3 virtio-rng, suspend notice canary" "" unasked
+par "riscv64 ring-3 virtio-rng-pci" rng3_row rv "riscv64 ring-3 virtio-rng-pci" "" pci
+par "riscv64 ring-3 virtio-rng-pci, killed mid-request" rng3_row rv "riscv64 ring-3 virtio-rng-pci, killed mid-request" "" pci-killed
+par "aarch64 ring-3 virtio-rng-pci" rng3_row a64 "aarch64 ring-3 virtio-rng-pci" "" pci
+par "riscv64 ring-3 virtio-rng-pci, IOMMU" rng3_row rv "riscv64 ring-3 virtio-rng-pci, IOMMU" "" pci-iommu
+par "aarch64 ring-3 virtio-rng-pci, SMMU" rng3_row a64 "aarch64 ring-3 virtio-rng-pci, SMMU" "" pci-iommu
+par "aarch64 ring-3 virtio-rng-pci, killed mid-request" rng3_row a64 "aarch64 ring-3 virtio-rng-pci, killed mid-request" "" pci-killed
 } # gate rows
 
 # gate-slot: rtc3_row 10
@@ -416,10 +498,7 @@ rtc3_row() { # rtc3_row rv|a64 <label> fed|absent
              AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 kernel (--features qemu) did not build"; return; }
              kernel_src="$A64_IMG" ;;
     esac
-    rm -f "$disk_target"
-    KCONFIG_CONFIG="$cfg" logged make "$disk_target" \
-        || { bad; echo "      make $disk_target did not build"; rm -f "$kimg"; return; }
-    if ! ci_clone "$kernel_src" "$kimg" || ! ci_clone "$disk_target" "$disk"; then
+    if ! ci_clone "$kernel_src" "$kimg" || ! KCONFIG_CONFIG="$cfg" row_disk "$disk_target" "$disk"; then
         bad; echo "      could not copy the RTC kernel and disk"; rm -f "${kimg:?}" "${disk:?}" "${cfg:?}"; return
     fi
     if [ "$want" = absent ] && ! rtc3_without_driver "$disk"; then
@@ -526,8 +605,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
         if [ "$kind" = buzz-kernel ]; then
             src_why="$(python3 tools/lint/chip_source_check.py buzzer "$KERNEL" 2>&1)"
         fi
-        pristine_disk $AZOS_OUT/build/disk-drv.img $AZOS_OUT/build/disk-drvbase.img
-        cp $AZOS_OUT/build/disk-drv.img.pristine "$img"
+        row_disk $AZOS_OUT/build/disk-drv.img "$img"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -540,11 +618,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
         if [ "$kind" = buzz-kernel ]; then
             src_why="$(python3 tools/lint/chip_source_check.py buzzer "$A64_KERNEL" 2>&1)"
         fi
-        rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-drv.img
-        if ! logged make $AZOS_OUT/build/disk-aarch64-drv.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-aarch64-drv.img "$img"
+        row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-drv.img"; return; }
         kimg="$CI_LOG_DIR/${tag}-kernel.img"
         cp "$A64_IMG" "$kimg"
         par_ready
@@ -573,7 +647,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
     local why=""
     case "$kind" in
         ina-kernel)
-            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA [0-9]+% \(kernel tid=" "$log" \
+            grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA [0-9]+ mAh \(kernel tid=" "$log" \
                 || why="no '[DRV1] ina219 PASS 7400 mV 1500 mA .. (kernel tid=' line"
             grep -aqF "[DRV1] ina219 FAIL" "$log" && why="an ina219 FAIL line"
             ;;
@@ -834,7 +908,6 @@ mm_quota_refused_row() {
     local log="$CI_LOG_DIR/mm-quota-refusals-numeric.log"
     rm -f "$log"
 
-    rm -f $AZOS_OUT/build/disk-abitest.img
     make_disk $AZOS_OUT/build/disk-abitest.img
     job_disk $AZOS_OUT/build/disk-abitest.img
 
@@ -1120,6 +1193,7 @@ host_job host_canary_row "ipc: delegate to a dead thread canary" ipc-fast-tests 
     a_delegate_to_a_thread_that_is_gone_completes_the_call_peer_died
 host_job host_canary_row "ipc: delegate to an exiting thread canary" ipc-fast-tests ipc-delegate-dead-canary \
     a_delegate_to_an_exiting_but_still_indexed_thread_completes_the_call
+host_job host_canary_row "port: lost page canary" ipc-tests port-object-silent-canary lost_page_told_to_watchers
 host_job mutant_row "port: source count untold canary" port-source-count-untold
 host_job host_canary_row "port: doorbell canary" ipc-tests port-doorbell-canary a_doorbell_reaches_the_ports_bound_to_its_word
 host_job host_canary_row "port: doorbell leak canary" ipc-tests port-bell-leak-canary a_freed_doorbell_leaves_the_filter_with_nothing_to_look_up
@@ -1186,6 +1260,7 @@ host_job host_canary_row "endpoint: serves rollback epochless canary" ipc-tests 
 host_job host_canary_row "inspect: admin check apart canary" ipc-tests inspect-admin-check-apart-canary admin_grant_after_drop_refused
 host_job host_canary_row "cap seed: refusal for want of room canary" topology-tests seed-room-ignored-canary room_refusal_differs_from_decline
 host_job host_canary_row "cap seed: row walk without room canary" topology-tests seed-room-ignored-canary full_table_row_is_listed
+host_job host_canary_row "cap seed: class mask dropped canary" topology-tests seed-class-mask-dropped-canary seed_mints_the_named_classes
 } # gate rows
 
 # gate-slot: opt_s_canary_row 460
@@ -1227,6 +1302,8 @@ host_job host_canary_row "ring: batch deadline canary" ipc-tests ring-deadline-c
     a_header_deadline_refuses_the_entries_that_find_it_expired_with_a_receipt
 host_job host_canary_row "ring: batch link canary" ipc-tests ring-deadline-canary \
     a_linked_batch_stops_at_the_first_entry_that_finds_the_deadline_expired
+host_job host_canary_row "ring: block deadline canary" ipc-tests ring-deadline-canary \
+    a_block_entry_past_the_pass_deadline_never_starts
 } # gate rows
 
 # gate-slot: usb_limits_row 130
@@ -1514,6 +1591,12 @@ host_job host_canary_row "memobj: clone inside a fork inherit canary (ipc)" ipc-
 gate_rows_ring_3_msi_vector_reissue_canary() {
 host_job host_canary_row "ring-3: msi vector reissue canary" ipc-tests msi-reissue-canary \
     a_given_back_msi_vector_is_reissued_only_to_its_own_slot
+host_job host_canary_row "ring-3: message with no requester canary" ipc-tests msi-no-requester-canary \
+    function_vector_is_written
+host_job host_canary_row "ring-3: vectors past the row canary" ipc-tests msi-no-ceiling-canary \
+    function_vector_is_written
+host_job host_canary_row "ring-3: vector of two tasks canary" ipc-tests msi-vector-shared-canary \
+    function_vector_is_written
 host_job host_canary_row "ring-3: msi slot bound canary" ipc-tests msi-slot-unbounded-canary \
     a_slot_cannot_take_more_vectors_than_its_bound
 host_job host_canary_row "ring-3: msi table entry leak canary" ipc-tests msi-out-leak-canary \
@@ -1607,9 +1690,18 @@ gate_rows_x86_rng3_row() {
     # ring-3 drivers row, says what it checks): `-M microvm`'s virtio-mmio
     # slot, the disk that carries every image, a configuration derived from
     # the gate's x86_64 cell.
-    x86_rng3_row() { # x86_rng3_row <label> <extra kernel features or ""> fed|silent|refused
-        local label="$1" feats="$2" want="$3" why="" append=""
+    x86_rng3_row() { # x86_rng3_row <label> <extra kernel features or ""> fed|silent|refused|suspended|unasked|pci|pci-silent|pci-killed
+        local label="$1" feats="$2" want="$3" why="" append="" smp=2 suspend="" pci="" drvfeat="" stop='\[rngdrv\] (fed the pool 3 times|FAIL)'
+        local -a machine=(-M microvm -device virtio-blk-device,drive=d0 -device virtio-rng-device)
+        case "$want" in
+            pci) want=fed; pci=pci ;;
+            pci-silent) want=silent; pci=pci ;;
+            pci-killed) want=killed; pci=pci; drvfeat=exit-mid-request; stop='kept from the allocator|\[compmgr\] give-up RNGDRV' ;;
+        esac
+        [ -n "$pci" ] && machine=(-M q35 -nic none -device nvme,serial=d0,drive=d0 -device pcie-root-port,id=rp0 -device virtio-rng-pci,bus=rp0)
         [ "$want" = refused ] && append="canary=dma-ring3-refusal"
+        case "$want" in suspended|unasked) smp=1; suspend=suspend; append="canary=suspend-notice-run"; stop='\[NOTICE\] (PASS|FAIL)' ;; esac
+        [ "$want" = unasked ] && append="$append,suspend-notice-skip"
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local slug; slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
@@ -1619,27 +1711,27 @@ gate_rows_x86_rng3_row() {
         # (make re-expands an X86_64_KCONFIG whose defconfig changed), one
         # pair per row: a parallel row removes its own after its boot.
         local base="$AZOS_OUT/build/x86_64-$def.config" src="$AZOS_OUT/build/${slug}-src.config" cfg="$AZOS_OUT/build/${slug}.config"
-        rng3_config "$base" "$src" || { bad; echo "      no ring-3 virtio-rng configuration from $base"; return; }
+        rng3_config "$base" "$src" $suspend$pci || { bad; echo "      no ring-3 virtio-rng configuration from $base"; return; }
         # `make x86_64` makes the digest table under KCONFIG_CONFIG: this
         # configuration's, with RNGDRV.ELF; the gate's is made again after.
-        local table="$AZOS_OUT/build/image_hashes_x86_64.rs" kargs="X86_64_DEFCONFIG=$src X86_64_KCONFIG=$cfg"
+        local table="$AZOS_OUT/build/image_hashes_x86_64.rs" kargs="X86_64_DEFCONFIG=$src X86_64_KCONFIG=$cfg RNG_DRV_FEATURES=$drvfeat"
         if ! KCONFIG_CONFIG="$src" X86_KBUILD_ARGS="$kargs" x86_kbuild "$feats" "$kimg"; then
             why="x86_64 kernel (${feats:-plain}) did not build"
-        elif ! logged make $AZOS_OUT/build/disk-x86_64.img $kargs; then
+        elif ! try_disk $AZOS_OUT/build/disk-x86_64.img $kargs; then
             why="make $AZOS_OUT/build/disk-x86_64.img did not build"
         else
-            cp $AZOS_OUT/build/disk-x86_64.img "$disk"
+            row_disk $AZOS_OUT/build/disk-x86_64.img "$disk" $kargs
         fi
         logged make $(x86_cell "$feats") "$table" || why="${why:-$table was not made again for the gate configuration}"
         if [ -n "$why" ]; then bad; echo "      $why"; rm -f "${kimg:?}" "${disk:?}" "${src:?}" "${cfg:?}"; return; fi
         par_ready
         while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
-        qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot -smp 2 \
-            -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
-            -device virtio-rng-device -kernel "$kimg" ${append:+-append "$append"} >"$log" 2>&1 &
+        qemu-system-x86_64 "${machine[@]}" -cpu max -m 256M -nographic -no-reboot -smp "$smp" \
+            -drive "file=$disk,if=none,format=raw,id=d0" -kernel "$kimg" ${append:+-append "$append"} >"$log" 2>&1 &
         local pid=$! i=0
         while [ "$i" -lt 180 ]; do
-            grep -aqE '\[rngdrv\] (fed the pool 3 times|FAIL)' "$log" 2>/dev/null && break
+            grep -aqE "$stop" "$log" 2>/dev/null && break
+            [ "$want" = killed ] && [ "$(grep -acF '[rngdrv] fed the pool from the device' "$log" 2>/dev/null)" -ge 2 ] && break
             grep -aqE 'KERNEL PANIC|\[X86-TRAP\]' "$log" 2>/dev/null && break
             kill -0 "$pid" 2>/dev/null || break
             i=$((i + 1)); sleep 1
@@ -1650,6 +1742,11 @@ gate_rows_x86_rng3_row() {
             why="$(grep -aE 'KERNEL PANIC|\[X86-TRAP\]' "$log" | sed -n 1p)"
         else
             why="$(rng3_verdict "$log" "$want" x86)"
+            # The local APIC takes a message, so the driver never looks at the queue unasked.
+            [ -z "$why" ] && [ -n "$pci" ] && ! grep -aqF 'queue in a DMA object, message on a port' "$log" \
+                && why="the driver got no message-signalled interrupt"
+            [ -z "$why" ] && [ -n "$pci" ] && ! grep -aqF '[rngdrv] virtio-rng-pci up: BAR named by the configuration space' "$log" \
+                && why="the driver did not find its registers through the configuration space"
         fi
         if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
@@ -1657,6 +1754,11 @@ gate_rows_x86_rng3_row() {
     par "x86_64 ring-3 virtio-rng" x86_rng3_row "x86_64 ring-3 virtio-rng" "" fed
     par "x86_64 ring-3 virtio-rng, ACK canary" x86_rng3_row "x86_64 ring-3 virtio-rng, ACK canary" irq-ack-canary silent
     par "x86_64 ring-3 virtio-rng, refused" x86_rng3_row "x86_64 ring-3 virtio-rng, refused" "" refused
+    par "x86_64 ring-3 virtio-rng, system suspend" x86_rng3_row "x86_64 ring-3 virtio-rng, system suspend" "" suspended
+    par "x86_64 ring-3 virtio-rng, suspend notice canary" x86_rng3_row "x86_64 ring-3 virtio-rng, suspend notice canary" "" unasked
+    par "x86_64 ring-3 virtio-rng-pci" x86_rng3_row "x86_64 ring-3 virtio-rng-pci" "" pci
+    par "x86_64 ring-3 virtio-rng-pci, masked message canary" x86_rng3_row "x86_64 ring-3 virtio-rng-pci, masked message canary" pci,azos_pci/msix-armed-masked-canary pci-silent
+    par "x86_64 ring-3 virtio-rng-pci, killed mid-request" x86_rng3_row "x86_64 ring-3 virtio-rng-pci, killed mid-request" "" pci-killed
     # The INA219 placement rows of riscv64 (`drivers: INA219 placed in kernel`,
     # `... wrong-value canary`) and aarch64, on x86_64. x86_64, like them, reads the QEMU simulation of
     # the INA219 (crates/drivers/bus/src/i2c.rs: no controller driver is
@@ -1686,7 +1788,7 @@ gate_rows_x86_rng3_row() {
         rm -f "$kimg" "$kimg.features" "$disk"
         case "$kind" in
             ina-kernel)
-                grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA [0-9]+% \(kernel tid=" "$log" \
+                grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA [0-9]+ mAh \(kernel tid=" "$log" \
                     || why="no '[DRV1] ina219 PASS 7400 mV 1500 mA .. (kernel tid=' line"
                 grep -aqF "[DRV1] ina219 FAIL" "$log" && why="an ina219 FAIL line"
                 ;;
@@ -1762,7 +1864,6 @@ gate_rows_behave_engine_row() {
             source="$AZOS_OUT/build/disk.img"
         fi
         disk="$CI_LOG_DIR/${slug}-disk.img"; kimg="$CI_LOG_DIR/${slug}-kernel"
-        rm -f "$source"
         # The volume and the table come from the robot's configuration before the
         # kernel that will authorize COMPCLI.ELF's exec is built.
         KCONFIG_CONFIG="$cfg" make_disk "$source" "$table" || return
@@ -1772,7 +1873,7 @@ gate_rows_behave_engine_row() {
         else
             KCONFIG_CONFIG="$cfg" kbuild "$feats" && cp "$KERNEL" "$kimg" && built=1
         fi
-        cp "$source" "$disk" || built=0
+        KCONFIG_CONFIG="$cfg" row_disk "$source" "$disk" || built=0
         make_disk "$table" || return
         [ "$built" = 1 ] || { bad; echo "      robot kernel build with $feats failed"; return; }
         if [ "$isa" = arm ]; then
@@ -1834,7 +1935,6 @@ gate_rows_record_reaches_the_ring_scenario() {
         mkdir -p "$CI_LOG_DIR"
 
         kbuild "qemu,reflex-smoke,actuation-smoke" || return
-        rm -f $AZOS_OUT/build/disk-reflex.img
         make_disk $AZOS_OUT/build/disk-reflex.img
         job_disk $AZOS_OUT/build/disk-reflex.img
         par_ready
@@ -1937,7 +2037,6 @@ gate_rows_ring3_actuation_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-compcli.img $AZOS_OUT/build/disk-compcli-linkkey.img $AZOS_OUT/build/compcli_robotpin.txt
         make_disk $AZOS_OUT/build/disk-compcli-linkkey.img
 
         # Companion_client runs the encrypted link, whose
@@ -2015,7 +2114,6 @@ gate_rows_ring3_actuation_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-compcli.img $img $AZOS_OUT/build/compcli_robotpin.txt
         make_disk $img
         tmp=$(mktemp)
         if ! mcopy -n -i "$img" "::BEHAVIOR.MBL" "$tmp" 2>/dev/null \
@@ -2063,7 +2161,6 @@ gate_rows_ring3_actuation_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-compcli.img $AZOS_OUT/build/disk-compcli-linkkey.img $AZOS_OUT/build/compcli_robotpin.txt
         make_disk $AZOS_OUT/build/disk-compcli-linkkey.img
         PEER_BOOT_DONE_RE='\[COMPANION\] link lost' \
             run_companion_peer_boot "$log" "$blog" $AZOS_OUT/build/disk-compcli-linkkey.img 60 \
@@ -2112,7 +2209,7 @@ gate_rows_ring3_actuation_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-compcli.img $AZOS_OUT/build/disk-compcli-linkkey.img $AZOS_OUT/build/compcli_robotpin.txt $AZOS_OUT/build/companion_client.elf
+        rm -f $AZOS_OUT/build/companion_client.elf
         make_disk $AZOS_OUT/build/disk-compcli-linkkey.img
         # The rebuilt ELF must be the bytes the kernel's seccomp table lists, or
         # autorun refuses it and the scenario reads like a kernel fault. Userspace
@@ -2188,7 +2285,7 @@ gate_rows_ring3_actuation_scenario() {
         # The ring-3 ELF carries half of this path, so it must be rebuilt too —
         # a stale `companion_client.elf` would test yesterday's userspace against
         # today's kernel and pass either way.
-        rm -f $AZOS_OUT/build/disk-compcli.img $AZOS_OUT/build/disk-compcli-linkkey.img $AZOS_OUT/build/compcli_robotpin.txt $AZOS_OUT/build/companion_client.elf
+        rm -f $AZOS_OUT/build/companion_client.elf
         make_disk $AZOS_OUT/build/disk-compcli-linkkey.img
         # As in `userspace: ring-3 reconnects`: the rebuilt ELF must be the bytes
         # the kernel's seccomp table lists, or autorun refuses it.
@@ -2310,7 +2407,7 @@ gate_rows_ring3_entropy_refused_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-compcli.img $AZOS_OUT/build/disk-compcli-linkkey.img $AZOS_OUT/build/compcli_robotpin.txt $AZOS_OUT/build/companion_client.elf
+        rm -f $AZOS_OUT/build/companion_client.elf
         make_disk $AZOS_OUT/build/disk-compcli-linkkey.img
         if ! python3 userspace/image_hashes.py --check $AZOS_OUT/build/image_hashes.rs \
                 COMPCLI.ELF=$AZOS_OUT/build/companion_client.elf; then
@@ -2369,16 +2466,14 @@ gate_rows_usb_hid3_row() {
         python3 tools/build/kconfig_to_cargo.py --select qemu,pci,usb-xhci,CONFIG_DRV_USB_HID_PLACEMENT_RING3=y --out "$cfg" "$base" >/dev/null \
             && grep -qxF CONFIG_USERSPACE_HIDDRV=y "$cfg" \
             && grep -qxF CONFIG_DRV_USB_HID_PLACEMENT_RING3=y "$cfg" || { bad; echo "      the ring-3 HID configuration did not expand"; return; }
-        rm -f "$dsrc"
         KCONFIG_CONFIG="$cfg" make_disk "$dsrc" "$table" || return
-        cp "$dsrc" "$disk" || { bad; return; }
+        KCONFIG_CONFIG="$cfg" row_disk "$dsrc" "$disk" || { bad; return; }
         if [ "$isa" = riscv64 ]; then
             KCONFIG_CONFIG="$cfg" kbuild "qemu,pci,usb-xhci" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy"
         else
             AARCH64_CONFIG="$cfg" a64_kbuild "qemu,pci,usb-xhci" || return; a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
         fi
-        rm -f "$dsrc"
-        KCONFIG_CONFIG="$base" make_disk "$dsrc" "$table" || return
+        KCONFIG_CONFIG="$base" make_disk "$table" || return
         rm -f "$log"
         par_ready
         local dev=(-m 256M -global virtio-mmio.force-legacy=false -drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0 -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0)
@@ -2445,16 +2540,14 @@ gate_rows_sh_rg_finds_a_string_in_a_file_ush_isa() {
             fi
             python3 tools/build/kconfig_to_cargo.py --select "$feats,$port" --out "$cfg" "$base" >/dev/null \
                 && grep -qxF "$port" "$cfg" || { bad; echo "      the configuration with $port did not expand"; return; }
-            rm -f "$source"
             KCONFIG_CONFIG="$cfg" make_disk "$source" "$table" || return
             if [ "$isa" = rv ]; then
                 KCONFIG_CONFIG="$cfg" kbuild "$feats" && cp "$KERNEL" "$kern" || return
             else
                 AARCH64_CONFIG="$cfg" a64_kbuild "$feats" && cp "$A64_IMG" "$kern" || return
             fi
-            cp "$source" "$img" || { bad; return; }
-            rm -f "$source"
-            KCONFIG_CONFIG="$base" make_disk "$source" "$table" || return
+            KCONFIG_CONFIG="$cfg" row_disk "$source" "$img" || { bad; return; }
+            KCONFIG_CONFIG="$base" make_disk "$table" || return
             USH_IMG="$img" USH_KERNEL="$kern" ushell_row "$@"
             rm -f "$img" "$kern" "$cfg"
         }
@@ -2498,7 +2591,7 @@ gate_rows_rv_masked_ipctest() {
         local label="riscv64 ipctest masked handles" cfg="$ROW_DIR/rv-mask.config"
         cap_mask_cfg "$KCONFIG_CONFIG" "$cfg" || { bad; return; }
         KCONFIG_CONFIG="$cfg" kbuild qemu || { bad; return; }
-        cp "$AZOS_OUT/build/disk-ipctest.img.pristine" "$ROW_DIR/disk.img" || { bad; echo "      could not copy the disk image"; return; }
+        row_disk "$AZOS_OUT/build/disk-ipctest.img" "$ROW_DIR/disk.img" || { bad; echo "      could not copy the disk image"; return; }
         CI_LOG_DIR="$ROW_DIR" qemu_run "$label" "IPCTEST] ALL PASSED" 180 \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$ROW_DIR/disk.img",if=none,format=raw,id=hd0 \
@@ -2509,7 +2602,7 @@ gate_rows_rv_masked_ipctest() {
         local label="riscv64 ipctest server groups" cfg="$ROW_DIR/rv-group.config"
         ipc_group_cfg "$KCONFIG_CONFIG" "$cfg" || { bad; return; }
         KCONFIG_CONFIG="$cfg" kbuild qemu || { bad; return; }
-        cp "$AZOS_OUT/build/disk-ipctest.img.pristine" "$ROW_DIR/disk.img" || { bad; echo "      could not copy the disk image"; return; }
+        row_disk "$AZOS_OUT/build/disk-ipctest.img" "$ROW_DIR/disk.img" || { bad; echo "      could not copy the disk image"; return; }
         CI_LOG_DIR="$ROW_DIR" qemu_run "$label" "$IPC_GROUP_LINE" 180 \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$ROW_DIR/disk.img",if=none,format=raw,id=hd0 \
@@ -2538,7 +2631,13 @@ host_job opt_canary_row "irq: shared line left behind at offline canary" ipc-tes
 host_job opt_canary_row "irq: eject by owner canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-eject-by-owner-canary rebind_survives_the_eject
 host_job opt_canary_row "irq: one eject per tick canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-eject-one-per-tick-canary false_claim_burst_all_go
 host_job opt_canary_row "irq: vector id taken for a line canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y msi-dispatch-takes-sharer-canary vector_is_not_a_line
+host_job opt_canary_row "irq: sharer of a gone device untold canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-gone-untold-canary gone_device_tells_its_sharer
+host_job opt_canary_row "irq: slot of a gone device joined canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-gone-slot-joins-canary bind_meets_a_leaving_device
+host_job opt_canary_row "irq: slot of a gone device reused early canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-gone-slot-early-canary bind_meets_a_leaving_device
+host_job opt_canary_row "irq: shared bind without its seed canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-open-without-seed-canary open_needs_the_seed
 host_job mutant_row "irq: bind gone cpu stays attached canary" bind-gone-cpu-stays-attached
+host_job mutant_row "irq: slot capability outlives its device canary" cap-slot-no-line
+host_job mutant_row "irq: slot capability moves past the walk canary" cap-slot-moves-in-walk
 } # gate rows
 
 # gate-slot: userspace_abi_conformance 30
@@ -2546,9 +2645,8 @@ gate_rows_ntest_rv() {
 # ntest: the native system from ring 3 (NTEST.ELF autorun, four CPUs). Each ISA's row is judged by the program's last
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
-rm -f "${AZOS_OUT:?}/build/disk-ntest.img"
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 93 ok, 0 failed" 300 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 130 ok, 0 failed" 300 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2562,6 +2660,8 @@ gate_rows_aarch64_ntest_row() {
 #                                                     queue keeps the capability it moved; that check alone fails
 #   ntest: cow break canary (arm)                     feature `memobj-cow-no-break-canary`: a clone's write mapping keeps
 #                                                     the frame it shares; the clone checks fail
+#   ntest: rt own cpu canary (arm)                    feature `rt-admit-own-cpu-canary`: a real-time thread is asked for on
+#                                                     its own CPU alone, so some are refused with others free
 #   ntest: schedctl move canary (arm)                 feature `schedctl-no-move-canary`: SYS_SCHEDCTL answers 0 and moves
 #                                                     nothing; the real-time checks fail
 # A canary that turns several checks red states the count and that at least one failed, with the one named.
@@ -2572,11 +2672,11 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     if ! a64_kbuild "$feats"; then
         bad; echo "      aarch64 kernel (--features $feats) did not build"; return
     fi
-    if ! logged make "$AZOS_OUT/build/disk-aarch64-ntest.img"; then
+    if ! try_disk "$AZOS_OUT/build/disk-aarch64-ntest.img"; then
         bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ntest.img"; return
     fi
     cp "$A64_IMG" "$img_copy" || { bad; echo "      could not copy the kernel image"; return; }
-    cp "$AZOS_OUT/build/disk-aarch64-ntest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
+    row_disk "$AZOS_OUT/build/disk-aarch64-ntest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
     local -a app=()
     [ -n "$canary" ] && app=(-append "canary=$canary")
     par_ready
@@ -2616,20 +2716,22 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     fi
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 93 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 93 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 130 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 130 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 93 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 130 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 93 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 130 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 130 + \
+    "" "sched: rt threads fill every cpu at the first call"
 } # gate rows
 
 # gate-slot: x86_user_shell_row 64
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 93 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 130 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"

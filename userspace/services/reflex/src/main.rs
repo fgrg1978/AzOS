@@ -33,7 +33,7 @@ const BACKUP_DURATION_MS: u64 = 500;
 const TURN_DURATION_MS: u64 = 400;
 const ESTOP_HOLD_MS: u64 = 2000;
 
-use sys::{SENSOR_TYPE_IMU, SENSOR_TYPE_RANGE};
+use sys::{SENSOR_INSTANCE_IMU, SENSOR_INSTANCE_RANGE};
 
 /// Oldest sample still accepted: five periods of the stream rate, never under this floor. A read returns the newest sample, not a measurement taken during the call.
 const SAMPLE_FLOOR_NS: u64 = 200_000_000;
@@ -128,8 +128,8 @@ fn motor_caps_init() -> bool {
     let l = sys::dev::lookup(sys::dev::key::MOTOR, MOTOR_LEFT as u32);
     let r = sys::dev::lookup(sys::dev::key::MOTOR, MOTOR_RIGHT as u32);
     // At startup, so a missing grant fails here instead of a silent read in the loop.
-    let rng = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_TYPE_RANGE as u32);
-    let imu = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_TYPE_IMU as u32);
+    let rng = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_INSTANCE_RANGE as u32);
+    let imu = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_INSTANCE_IMU as u32);
     let (Some(l), Some(r), Some(rng), Some(imu)) = (l, r, rng, imu) else { return false };
     // No rangefinder means NOT_READY (a simulated distance exists only under QEMU). Starting anyway would call a blind robot watched.
     // The stream may not have published yet, so wait a few of its periods.

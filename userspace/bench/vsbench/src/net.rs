@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Network lanes: NIC egress, UDP and TCP bulk.
-use crate::bench_core::{batch, ticks_to_ns, Abi, Net, Proc, N_EGRESS, N_NET, TCP_BULK_BYTES, TCP_CHUNK, TCP_CMD_RX, TCP_CMD_TX, TCP_DONE, TCP_STALL_NS};
+use crate::bench_core::{batch, ticks_to_ns, Abi, Net, Proc, N_EGRESS, N_NET, N_PPS, NICQ_BATCH, NICQ_BUF, NICQ_DATA, NICQ_ETHERTYPE, NICQ_FRAME, NICQ_MAC, NICQ_SLOTS, NICQ_START, NICQ_STOP, PPS_FULL, PPS_SMALL, TCP_BULK_BYTES, TCP_CHUNK, TCP_CMD_RX, TCP_CMD_TX, TCP_DONE, TCP_STALL_NS};
 use crate::{put_i, put_u, report, fail_line};
 
 /// Datagrams that leave through the NIC. `udp-roundtrip` is loopback and never reaches a driver. Destination is the limited broadcast, so no ARP and no received frame.
@@ -48,6 +48,160 @@ pub(crate) fn nic_egress_lane(abi: &(impl Abi + Net), floor_ns: u64) {
     put_u(abi, sent);
     abi.write(b" refused=");
     put_u(abi, attempts - sent);
+    abi.write(b"\n");
+    // Only here: the socket is set up and the NIC took frames.
+    pps_lane(abi, b"net-pps-64", PPS_SMALL, floor_ns);
+    pps_lane(abi, b"net-pps-1500", PPS_FULL, floor_ns);
+}
+
+/// Sustained transmit rate for one frame size: [`N_PPS`] datagrams as fast as the kernel takes them, refused sends and the yield after each included. ns/op is the inverse of the frames per second.
+fn pps_lane(abi: &(impl Abi + Net), label: &[u8], payload: usize, floor_ns: u64) {
+    let (mut sent, mut refused) = (0u64, 0u64);
+    let t0 = crate::bench_core::rdtime();
+    while sent < N_PPS && refused < N_PPS * 100 {
+        if abi.egress_send_len(payload) {
+            sent += 1;
+        } else {
+            refused += 1;
+            abi.yield_now();
+        }
+    }
+    let ticks = crate::bench_core::rdtime() - t0;
+    if sent < N_PPS {
+        fail_line(abi, label, -110);
+        return;
+    }
+    report_rate(abi, label, ticks, sent, floor_ns, b"refused=", refused);
+    abi.write(b"\n");
+}
+
+/// The lane's number and its line of detail, left open.
+fn report_rate(abi: &impl Abi, label: &[u8], ticks: u64, frames: u64, floor_ns: u64, what: &[u8], n: u64) {
+    report(abi, label, ticks, frames, floor_ns);
+    abi.write(b"[VSBENCH] ");
+    abi.write(label);
+    abi.write(b": ");
+    put_u(abi, (frames as u128 * 1_000_000_000 / ticks_to_ns(ticks).max(1) as u128) as u64);
+    abi.write(b" frames/s guest clock, ");
+    abi.write(what);
+    put_u(abi, n);
+}
+
+/// A frame of the `nicq` lanes from `mac`. The destination is the source program's, which takes any.
+fn nicq_frame(mac: [u8; 6], what: u8) -> [u8; NICQ_FRAME] {
+    let mut f = [0u8; NICQ_FRAME];
+    f[..6].copy_from_slice(&[2, 0, 0, 0, 0, 2]);
+    f[6..12].copy_from_slice(&mac);
+    f[12..14].copy_from_slice(&NICQ_ETHERTYPE);
+    f[14] = what;
+    f
+}
+
+/// `nicq-tx-pps` and `nicq-rx-pps`: 64-byte frames through a NIC queue this program holds, one packet ring each way and no frame
+/// through the stack: `Cap<NicQueue>` on AzOS, `AF_XDP` in copy mode on Linux. Both copy each frame once in the program and once in the
+/// kernel, and both call the kernel only when it asks. A system without the queue prints why and no number.
+pub(crate) fn nicq_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
+    let mac = match abi.nicq_open() {
+        Ok(mac) => mac,
+        Err(code) => {
+            abi.write(b"[VSBENCH] nicq: no NIC queue for this program rc=");
+            put_i(abi, code);
+            abi.write(b" (-1 no second NIC or no grant), no number\n");
+            return;
+        }
+    };
+    if mac != NICQ_MAC {
+        abi.write(b"[VSBENCH] nicq: eth1 is not the NIC the frame source is on, no number\n");
+        return;
+    }
+    nicq_tx_lane(abi, mac, floor_ns);
+    nicq_rx_lane(abi, mac, floor_ns);
+}
+
+/// [`N_PPS`] frames, from the first push until the kernel has handed the last one to the NIC. Rings found full and the yield after
+/// each are in the time, as in [`pps_lane`].
+fn nicq_tx_lane(abi: &(impl Abi + Net), mac: [u8; 6], floor_ns: u64) {
+    let frame = nicq_frame(mac, NICQ_DATA);
+    let (mut sent, mut full) = (0u64, 0u64);
+    let wait = |full: &mut u64| {
+        *full += 1;
+        abi.nicq_flush();
+        abi.yield_now();
+        *full < N_PPS * 100
+    };
+    let t0 = crate::bench_core::rdtime();
+    let done = loop {
+        if sent == N_PPS {
+            abi.nicq_flush();
+            while !abi.nicq_all_sent() {
+                if !wait(&mut full) { break; }
+            }
+            break abi.nicq_all_sent();
+        }
+        if abi.nicq_push(&frame) {
+            sent += 1;
+            if sent % NICQ_BATCH == 0 { abi.nicq_flush(); }
+        } else if !wait(&mut full) {
+            break false;
+        }
+    };
+    let ticks = crate::bench_core::rdtime() - t0;
+    if !done {
+        fail_line(abi, b"nicq-tx-pps", -110);
+        return;
+    }
+    report_rate(abi, b"nicq-tx-pps", ticks, sent, floor_ns, b"full=", full);
+    abi.write(b"\n");
+}
+
+/// [`N_PPS`] frames off the receive ring while the source on the host sends faster than the guest takes. The first ring of them is
+/// not timed. `lost` counts what the guest did not keep up with. With none lost the source was the slower one: no number, `FAIL` -75.
+fn nicq_rx_lane(abi: &(impl Abi + Net), mac: [u8; 6], floor_ns: u64) {
+    let mut buf = [0u8; NICQ_BUF];
+    // Frames taken, the last one's sequence number, empty looks.
+    let mut take = |n: u64, empty: &mut u64| -> Option<u32> {
+        let (mut got, mut last) = (0u64, 0u32);
+        let mut moved_at = crate::bench_core::rdtime();
+        while got < n {
+            let Some((at, len)) = abi.nicq_pop(&mut buf) else {
+                *empty += 1;
+                if ticks_to_ns(crate::bench_core::rdtime() - moved_at) > TCP_STALL_NS { return None; }
+                abi.yield_now();
+                continue;
+            };
+            let f = &buf[at..at + len];
+            if len >= 19 && f[12..14] == NICQ_ETHERTYPE && f[14] == NICQ_DATA {
+                got += 1;
+                last = u32::from_be_bytes([f[15], f[16], f[17], f[18]]);
+                moved_at = crate::bench_core::rdtime();
+            }
+        }
+        Some(last)
+    };
+    let say = |what: u8| {
+        let sent = abi.nicq_push(&nicq_frame(mac, what));
+        abi.nicq_flush();
+        sent
+    };
+    let mut empty = 0u64;
+    let first = if say(NICQ_START) { take(NICQ_SLOTS as u64, &mut empty) } else { None };
+    empty = 0;
+    let t0 = crate::bench_core::rdtime();
+    let last = if first.is_some() { take(N_PPS, &mut empty) } else { None };
+    let ticks = crate::bench_core::rdtime() - t0;
+    say(NICQ_STOP);
+    let Some((first, last)) = first.zip(last) else {
+        fail_line(abi, b"nicq-rx-pps", -110);
+        return;
+    };
+    let lost = (last.wrapping_sub(first) as u64).saturating_sub(N_PPS);
+    if lost == 0 {
+        fail_line(abi, b"nicq-rx-pps", -75);
+        return;
+    }
+    report_rate(abi, b"nicq-rx-pps", ticks, N_PPS, floor_ns, b"lost=", lost);
+    abi.write(b" empty=");
+    put_u(abi, empty);
     abi.write(b"\n");
 }
 

@@ -42,7 +42,7 @@ static FIRST_READ_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Reserve the pool: boot, once, before the secondaries.
 pub(crate) fn init_pool() {
-    match azos_mm::vmm::kmod_pool_init(azos_limits::AZ_KMOD_POOL_KIB * 1024) {
+    match azos_mm::vmm::kmod_pool_init(azos_limits::AZ_KMOD_POOL_KIB * 1024, crate::boot::placement::module_pool()) {
         Some((va, len)) => kprintln!("[AZ] ring-0 module pool {:#x}+{:#x}", va, len),
         None => kwarn!("[AZ] no ring-0 module pool: no module loads into the kernel"),
     }
@@ -66,6 +66,13 @@ extern "C" fn kit_i2c_write(dev: u32, data: *const u8, len: usize) -> bool {
     // SAFETY: the module passes a live slice of `len` bytes (the kit contract).
     let d = unsafe { core::slice::from_raw_parts(data, len) };
     azos_drv_bus::i2c::i2c_write(bus, addr, d) == 0
+}
+
+extern "C" fn kit_i2c_row(dev: u32, out: *mut u32) -> bool {
+    let Some(row) = granted(dev).and_then(|(bus, addr)| azos_devhost::devices::i2c_row(bus, addr)) else { return false };
+    // SAFETY: the module passes `ROW_WORDS` exclusive, writable words (the kit contract).
+    unsafe { core::slice::from_raw_parts_mut(out, azos_devif::i2c::ROW_WORDS) }.copy_from_slice(&row.words());
+    true
 }
 
 extern "C" fn kit_i2c_read(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool {
@@ -222,6 +229,7 @@ impl Kernel for KernelSide {
         let f: usize = match name {
             b"azk_i2c_write" => kit_i2c_write as *const () as usize,
             b"azk_i2c_read" => kit_i2c_read as *const () as usize,
+            b"azk_i2c_row" => kit_i2c_row as *const () as usize,
             b"azk_now_us" => kit_now_us as *const () as usize,
             b"azk_log" => kit_log as *const () as usize,
             b"azk_abort" => kit_abort as *const () as usize,

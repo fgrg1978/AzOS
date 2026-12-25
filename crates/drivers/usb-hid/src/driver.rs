@@ -8,10 +8,11 @@ use azos_devif::Out;
 use azos_input_wire::event::EV_KEY;
 use azos_rings::Push;
 use azos_usb::class::{Claim, Host, Match, UsbClass, UsbDevice};
+use azos_usb::confirm::Subject;
 use azos_usb::hw::{DmaBuf, Memory, PAGE};
 use azos_usb::usbcore::desc::{Setup, RT_RECIP_INTERFACE, RT_TYPE_CLASS};
 use azos_usb::usbcore::pipe::{Dir, PipeEnd, PipeRings, Status, Transfer};
-use azos_usb::{MAX_PIPES, PIPE_DEPTH};
+use azos_usb::PIPE_DEPTH;
 
 use crate::authorize::{conflicting_class, decide, record, Facts, Policy, Reason};
 use crate::boot;
@@ -46,6 +47,16 @@ pub trait Sink {
     fn event(&mut self, dev: u8, ty: u16, code: u16, value: u32);
     /// State kept for `dev` is stale. Keys and buttons still down were released before this call.
     fn gone(&mut self, dev: u8);
+    /// A device the policy admitted, before anything is read from it.
+    fn seen(&mut self, _who: &Subject) {}
+    /// `dev` is `claim` from here on, and its reports start. `keys`: it has keys.
+    fn bound(&mut self, _dev: u8, _claim: Claim, _keys: bool) {}
+    /// The keys of `dev` are taken for what they are, and not for a code it is asked for.
+    fn trusted(&mut self, _dev: u8) -> bool {
+        true
+    }
+    /// The device behind `claim` left.
+    fn left(&mut self, _claim: Claim) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +97,8 @@ struct Bind<'q> {
     since_ms: u64,
     /// The pipe died with the device. Send no more transfers.
     dead: bool,
+    /// What the core was told last ([`UsbDevice::idle`]).
+    idle: bool,
 }
 
 impl<'q> Bind<'q> {
@@ -105,6 +118,7 @@ impl<'q> Bind<'q> {
             errors: 0,
             since_ms: 0,
             dead: false,
+            idle: false,
         }
     }
 
@@ -130,24 +144,31 @@ fn drop_end(end: &mut Option<PipeEnd<'_>>) {
 
 /// Class driver for the HID interfaces the policy admits.
 pub struct HidClass<'q> {
-    rings: &'q [PipeRings; MAX_PIPES],
+    rings: &'q [PipeRings],
     policy: Policy,
     binds: [Bind<'q>; MAX_BINDS],
     /// The descriptor being parsed. Only one parse runs at a time.
     scratch: [u8; DESC_MAX],
     /// Reports decoded so far, for the owner to show.
     pub reports: u64,
+    /// `USB_AUTOSUSPEND_MS` is not 0.
+    autosuspend: bool,
 }
 
 impl<'q> HidClass<'q> {
     /// `const`: the kernel keeps the driver in a static (it is about 15 KiB, too much to build on a stack).
-    pub const fn new(rings: &'q [PipeRings; MAX_PIPES], policy: Policy) -> HidClass<'q> {
-        HidClass { rings, policy, binds: [const { Bind::free() }; MAX_BINDS], scratch: [0; DESC_MAX], reports: 0 }
+    pub const fn new(rings: &'q [PipeRings], policy: Policy) -> HidClass<'q> {
+        HidClass { rings, policy, binds: [const { Bind::free() }; MAX_BINDS], scratch: [0; DESC_MAX], reports: 0, autosuspend: azos_limits::USB_AUTOSUSPEND_MS != 0 }
     }
 
     /// Match every interface of class 3.
     pub const fn rule() -> Match {
         Match::interface_class(CLASS_HID)
+    }
+
+    /// Override Kconfig `USB_AUTOSUSPEND_MS` (the host tests run both).
+    pub fn set_autosuspend(&mut self, on: bool) {
+        self.autosuspend = on;
     }
 
     pub fn state(&self, ix: usize) -> State {
@@ -166,12 +187,23 @@ impl<'q> HidClass<'q> {
     /// One turn after `usb.service`. `now_ms` is a monotonic clock.
     pub fn poll<H: Host<'q>>(&mut self, usb: &mut H, now_ms: u64, sink: &mut dyn Sink) {
         for ix in 0..MAX_BINDS {
-            self.step(ix, usb, now_ms, sink);
+            if usb.drives(self.binds[ix].claim) {
+                self.step(ix, usb, now_ms, sink);
+            }
         }
     }
 
+    /// Every interface is set up or left alone, and no key is held: only a report gives the next [`HidClass::poll`] something to do.
+    pub fn at_rest(&self) -> bool {
+        self.binds.iter().all(|b| match b.state {
+            State::Free | State::Refused | State::Ignored | State::Failed => true,
+            State::Running => !b.rep.holds(),
+            State::New | State::Descriptor | State::Protocol | State::Idle | State::Gone => false,
+        })
+    }
+
     fn step<H: Host<'q>>(&mut self, ix: usize, usb: &mut H, now_ms: u64, sink: &mut dyn Sink) {
-        let HidClass { rings, policy, binds, scratch, reports } = self;
+        let HidClass { rings, policy, binds, scratch, reports, autosuspend } = self;
         let b = &mut binds[ix];
         let dev = ix as u8;
         match b.state {
@@ -195,17 +227,25 @@ impl<'q> HidClass<'q> {
                     composite_conflict: d.composite_conflict,
                 };
                 let reason = decide(policy, &facts);
-                record(&facts, reason);
+                record(b.claim.controller(), &facts, reason);
                 if reason != Reason::Authorized {
                     b.state = State::Refused;
                     return;
                 }
-                let Some(buf) = usb.mem().alloc_region(PAGE, PAGE, usb.dma_mask()) else {
+                sink.seen(&Subject {
+                    claim: b.claim,
+                    root_port: d.root_port,
+                    vid_pid: b.vid_pid,
+                    triple: b.triple,
+                    before: d.before,
+                    named: d.named,
+                });
+                let Some(buf) = usb.mem(b.claim).alloc_region(PAGE, PAGE, usb.dma_mask()) else {
                     b.state = State::Failed;
                     return;
                 };
                 // The zeroes the CPU wrote must not be written back over what the device stores.
-                usb.mem().to_device(buf.cpu(), PAGE);
+                usb.mem(b.claim).to_device(buf.cpu(), PAGE);
                 b.buf = Some(buf);
                 let Some(end) = open_pipe(usb, rings, b.claim, 0) else {
                     b.state = State::Failed;
@@ -232,7 +272,7 @@ impl<'q> HidClass<'q> {
                 let parsed = match (c.status, b.buf) {
                     (Status::Ok, Some(buf)) => {
                         let n = (c.actual as usize).min(DESC_MAX);
-                        usb.mem().from_device(buf.cpu(), n);
+                        usb.mem(b.claim).from_device(buf.cpu(), n);
                         buf.read_bytes(0, &mut scratch[..n]);
                         Layout::parse(&scratch[..n]).ok()
                     }
@@ -278,6 +318,9 @@ impl<'q> HidClass<'q> {
                 };
                 // SET_IDLE is optional (a device may stall it).
                 start_reports(usb, rings, b, now_ms);
+                if b.state == State::Running {
+                    sink.bound(dev, b.claim, b.layout.keys);
+                }
             }
             State::Running => {
                 let Some(buf) = b.buf else { return };
@@ -290,7 +333,7 @@ impl<'q> HidClass<'q> {
                             *errors = 0;
                             let n = (c.actual as usize).min(SLICE);
                             let off = DESC_MAX + (c.tag as usize % IN_DEPTH) * SLICE;
-                            usb.mem().from_device(buf.cpu().wrapping_add(off), n);
+                            usb.mem(b.claim).from_device(buf.cpu().wrapping_add(off), n);
                             buf.read_bytes(off, &mut data[..n]);
                             *reports = reports.saturating_add(1);
                             dec.report(layout, &data[..n], |ty, code, value| {
@@ -330,11 +373,18 @@ impl<'q> HidClass<'q> {
                 if let Some(code) = b.rep.due(now_ms, azos_limits::USB_HID_REPEAT_PERIOD_MS as u64) {
                     sink.event(dev, EV_KEY, code, 2);
                 }
+                // Not a pointer: most wake at a button and lose the movement before it. Not one that is still asked for its code.
+                let idle = *autosuspend && b.layout.keys && !b.layout.pointer && !b.rep.holds() && sink.trusted(dev);
+                if idle != b.idle {
+                    b.idle = idle;
+                    let _ = usb.session(b.claim).idle(idle as u32);
+                }
             }
             State::Gone => {
                 release(b, dev, sink);
+                sink.left(b.claim);
                 if let Some(buf) = b.buf.take() {
-                    usb.mem().free_region(buf);
+                    usb.mem(b.claim).free_region(buf);
                 }
                 *b = Bind::free();
             }
@@ -386,7 +436,7 @@ fn send_idle(b: &mut Bind<'_>, now_ms: u64) {
 
 fn open_pipe<'q, H: Host<'q>>(
     usb: &mut H,
-    rings: &'q [PipeRings; MAX_PIPES],
+    rings: &'q [PipeRings],
     claim: Claim,
     ep: u8,
 ) -> Option<PipeEnd<'q>> {
@@ -415,7 +465,7 @@ fn abandon<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>, state: State) {
     close_pipe(usb, b.claim, &mut b.ctl);
     close_pipe(usb, b.claim, &mut b.intr);
     if let Some(buf) = b.buf.take() {
-        usb.mem().free_region(buf);
+        usb.mem(b.claim).free_region(buf);
     }
     b.state = state;
 }
@@ -424,7 +474,7 @@ fn ignore<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>) {
     abandon(usb, b, State::Ignored);
 }
 
-/// Count a strike on the port. The device stalled or garbled a setup stage.
+/// Give the device up: it stalled or garbled a setup stage.
 fn charge<'q, H: Host<'q>>(usb: &mut H, b: &Bind<'_>) {
     let _ = usb.session(b.claim).misbehaved();
 }
@@ -435,7 +485,7 @@ fn fail<'q, H: Host<'q>>(usb: &mut H, b: &mut Bind<'_>) {
 
 fn start_reports<'q, H: Host<'q>>(
     usb: &mut H,
-    rings: &'q [PipeRings; MAX_PIPES],
+    rings: &'q [PipeRings],
     b: &mut Bind<'q>,
     _now_ms: u64,
 ) {

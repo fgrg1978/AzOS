@@ -6,10 +6,11 @@
 //! Checked when the queue is taken: the NIC and the peer's route can change after the seed.
 
 use crate::ip::{self, IfIndex, MAX_IFS, PRIMARY_IF};
+use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// One receive ring and one transmit ring on each NIC.
-pub const QUEUES_PER_NIC: u8 = 1;
+pub const QUEUES_PER_NIC: u16 = 1;
 
 /// Why a queue was not taken.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +24,9 @@ pub enum Refusal {
     LinkPath,
 }
 
+/// `why` of a `Rule::NicQueue` record that is no refusal: the holder's capability was revoked or moved, so its attachment ended.
+pub const WHY_AUTHORITY_GONE: u64 = 3;
+
 impl Refusal {
     /// `why` of a `Rule::NicQueue` record. `Primary` is 1, `LinkPath` is 2. The rest are 0 and are not recorded.
     pub const fn code(self) -> u64 {
@@ -35,7 +39,7 @@ impl Refusal {
 }
 
 /// `has_nic`: a NIC is attached. `taken`: an attachment holds it. `link_egress`: the peer's route, or `None`.
-pub fn verdict(ifindex: IfIndex, queue: u8, has_nic: bool, taken: bool, link_egress: Option<IfIndex>) -> Result<(), Refusal> {
+pub fn verdict(ifindex: IfIndex, queue: u16, has_nic: bool, taken: bool, link_egress: Option<IfIndex>) -> Result<(), Refusal> {
     if !has_nic {
         return Err(Refusal::NoNic);
     }
@@ -54,8 +58,25 @@ pub fn verdict(ifindex: IfIndex, queue: u8, has_nic: bool, taken: bool, link_egr
     Ok(())
 }
 
-/// One frame and its monotonic stamp in ns, read at the driver. No lock of this crate is held. Must not block.
-pub type Sink = fn(ifindex: IfIndex, frame: &[u8], stamp_ns: u64);
+/// When a frame crossed, in ns of the monotonic clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    pub ns: u64,
+    /// The NIC took it on the wire. Otherwise the kernel, at the driver.
+    pub hw: bool,
+}
+
+impl Stamp {
+    /// The NIC's (`at`), or else the kernel's, now.
+    #[inline]
+    pub fn of(at: Option<u64>) -> Stamp {
+        let now = || azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+        Stamp { ns: at.unwrap_or_else(now), hw: at.is_some() }
+    }
+}
+
+/// One frame and its stamp. No lock of this crate is held. Must not block.
+pub type Sink = fn(ifindex: IfIndex, frame: &[u8], stamp: Stamp);
 /// The receive pass is done with a taken interface. The sink rings its reader once.
 pub type SinkEnd = fn(ifindex: IfIndex);
 /// Address of the node's link peer, when it has one.
@@ -91,14 +112,17 @@ pub fn taken(ifindex: IfIndex) -> bool {
 }
 
 /// Take the queue. Frames then go to the sink and the stack sends nothing. `tid` is the subject of a refusal record.
-pub fn take(tid: u32, ifindex: IfIndex, queue: u8) -> Result<[u8; 6], Refusal> {
+pub fn take(tid: u32, ifindex: IfIndex, queue: u16) -> Result<[u8; 6], Refusal> {
     let iface = ip::iface_get(ifindex).filter(|i| i.attached());
     let link_egress = LINK_PEER.get().and_then(|f| f()).and_then(|peer| ip::route(&peer)).map(|e| e.ifindex);
     let now_taken = taken(ifindex);
     let r = verdict(ifindex, queue, iface.is_some(), now_taken, link_egress);
     let r = match (r, iface, slot(ifindex)) {
         (Ok(()), Some(i), Some(t)) => match t.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(i.mac),
+            Ok(_) => {
+                super::rx_filter_changed();
+                Ok(i.mac)
+            }
             Err(_) => Err(Refusal::Taken),
         },
         (Ok(()), _, _) => Err(Refusal::NoNic),
@@ -119,8 +143,75 @@ pub fn take(tid: u32, ifindex: IfIndex, queue: u8) -> Result<[u8; 6], Refusal> {
 
 pub fn give_back(ifindex: IfIndex) {
     if let Some(t) = slot(ifindex) {
+        // The next holder starts with every group again.
+        forget_groups(ifindex);
         t.store(false, Ordering::Release);
+        super::rx_filter_changed();
     }
+}
+
+/// Groups one taken queue may name.
+pub const MAX_GROUPS: usize = azos_limits::NET_NICQ_GROUPS as usize;
+
+/// What the holder of a taken queue asked to receive.
+#[derive(Clone, Copy)]
+struct Named {
+    macs: [[u8; 6]; MAX_GROUPS],
+    n: usize,
+    /// It named a group, so every other one stops. It stays so once the last is left.
+    any: bool,
+}
+
+const NAMED_NONE: Named = Named { macs: [[0; 6]; MAX_GROUPS], n: 0, any: false };
+static NAMED: SpinLock<[Named; MAX_IFS]> = SpinLock::new([NAMED_NONE; MAX_IFS]);
+
+fn forget_groups(ifindex: IfIndex) {
+    if let Some(g) = (ifindex as usize).checked_sub(1).filter(|i| *i < MAX_IFS) {
+        NAMED.lock()[g] = NAMED_NONE;
+    }
+}
+
+/// Why a group was not joined or left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GroupError {
+    NotTaken,
+    /// [`MAX_GROUPS`] are joined.
+    Full,
+    /// Not joined, so not left.
+    Absent,
+}
+
+/// The holder of `ifindex`'s queue joins the multicast group `mac`, or leaves it.
+pub fn group(ifindex: IfIndex, mac: [u8; 6], join: bool) -> Result<(), GroupError> {
+    if !taken(ifindex) {
+        return Err(GroupError::NotTaken);
+    }
+    {
+        let mut t = NAMED.lock();
+        let g = &mut t[ifindex as usize - 1];
+        match (join, g.macs[..g.n].iter().position(|m| *m == mac)) {
+            (true, Some(_)) => return Ok(()),
+            (true, None) if g.n == MAX_GROUPS => return Err(GroupError::Full),
+            (true, None) => {
+                g.macs[g.n] = mac;
+                g.n += 1;
+                g.any = true;
+            }
+            (false, Some(k)) => {
+                g.n -= 1;
+                g.macs[k] = g.macs[g.n];
+            }
+            (false, None) => return Err(GroupError::Absent),
+        }
+    }
+    super::rx_filter_changed();
+    Ok(())
+}
+
+/// The groups a taken queue receives. `None`: every one, its holder named none.
+pub fn groups(ifindex: IfIndex) -> Option<([[u8; 6]; MAX_GROUPS], usize)> {
+    let g = *NAMED.lock().get((ifindex as usize).checked_sub(1)?)?;
+    g.any.then_some((g.macs, g.n))
 }
 
 #[inline]
@@ -128,20 +219,20 @@ pub fn stack_may_send(ifindex: IfIndex) -> bool {
     !taken(ifindex)
 }
 
-/// Monotonic ns for a frame crossing the driver boundary.
-#[inline]
-pub fn stamp_now() -> u64 {
-    azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ)
-}
-
-/// Up to `budget` frames via `recv` (the NIC `reap_rx`). `None` when the stack still owns the interface.
-pub fn pass(ifindex: IfIndex, budget: usize, recv: &mut dyn FnMut(usize, &mut dyn FnMut(&[u8])) -> usize) -> Option<usize> {
+/// Up to `budget` frames via `recv` (the NIC `reap_rx`), each stamped by the NIC if it says when it `came`.
+/// `None` when the stack still owns the interface.
+pub fn pass(
+    ifindex: IfIndex,
+    budget: usize,
+    came: &dyn Fn() -> Option<u64>,
+    recv: &mut dyn FnMut(usize, &mut dyn FnMut(&[u8])) -> usize,
+) -> Option<usize> {
     if cfg!(feature = "nic-queue-blind-canary") || !taken(ifindex) {
         return None;
     }
     let sink = SINK.get();
     let mut deliver = |frame: &[u8]| {
-        let stamp = stamp_now();
+        let stamp = Stamp::of(came());
         if let Some(f) = sink {
             f(ifindex, frame, stamp);
         }
@@ -167,6 +258,7 @@ pub fn reset_for_tests() {
     for t in TAKEN.iter() {
         t.store(false, Ordering::Release);
     }
+    *NAMED.lock() = [NAMED_NONE; MAX_IFS];
     SINK.clear_for_tests();
     SINK_END.clear_for_tests();
     LINK_PEER.clear_for_tests();

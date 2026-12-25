@@ -8,7 +8,7 @@ use azos_devif::Out;
 use azos_rings::Push;
 
 use super::cdc::{open_one, Fail, NetStats, SendError, State, BUFS, CTL_TIMEOUT_US, FRAME_MAX, FRAME_MIN, MAX_BAD_RUN};
-use super::net::NetFunction;
+use super::net::{AddressOf, NetFunction};
 use crate::class::{Claim, Match, Owed, UsbClass, UsbDevice};
 use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{Setup, RT_DIR_IN, RT_RECIP_DEVICE, RT_TYPE_VENDOR};
@@ -230,6 +230,7 @@ enum RxSlot {
 pub struct Smsc95xx<'q, M: Memory, C: Clock> {
     mem: M,
     clock: C,
+    /// Highest bus address of the claim's controller ([`Memory::aim`]).
     mask: u64,
     rings: &'q [PipeRings],
     state: State,
@@ -252,7 +253,7 @@ pub struct Smsc95xx<'q, M: Memory, C: Clock> {
     waiting: bool,
     chip: u32,
     mac: [u8; 6],
-    mac_hint: [u8; 6],
+    address: AddressOf,
     rx: [RxSlot; BUFS],
     fifo: [u8; BUFS],
     fifo_head: usize,
@@ -268,12 +269,12 @@ pub struct Smsc95xx<'q, M: Memory, C: Clock> {
 }
 
 impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
-    /// A function with no device. `mask` is the DMA mask, `rings` the pipe rings, `mac` the address the kernel gives.
-    pub fn new(mem: M, clock: C, mask: u64, rings: &'q [PipeRings], mac: [u8; 6]) -> Self {
+    /// A function with no device. `rings` are the pipe rings. `address`: these chips come with none.
+    pub fn new(mem: M, clock: C, rings: &'q [PipeRings], address: AddressOf) -> Self {
         Smsc95xx {
             mem,
             clock,
-            mask,
+            mask: 0,
             rings,
             state: State::Idle,
             claim: None,
@@ -294,7 +295,7 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
             waiting: false,
             chip: 0,
             mac: [0; 6],
-            mac_hint: mac,
+            address,
             rx: [RxSlot::Free; BUFS],
             fifo: [0; BUFS],
             fifo_head: 0,
@@ -382,6 +383,11 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
         Ok(())
     }
 
+    /// [`crate::class::cdc::CdcNet::at_rest`].
+    pub fn at_rest(&self) -> bool {
+        !self.gone && !matches!(self.state, State::Claimed | State::Setup)
+    }
+
     fn open_claim(&mut self, dev: &mut dyn UsbDevice) {
         if self.state != State::Claimed {
             return;
@@ -393,7 +399,10 @@ impl<'q, M: Memory, C: Clock> Smsc95xx<'q, M, C> {
             Some(r) => self.region = Some(r),
             None => return self.fail(Fail::NoMemory),
         }
-        self.mac = self.mac_hint;
+        let Some(mac) = (self.address)(self.claim.map_or(0, |c| c.controller()), dev.info(8).value) else {
+            return self.fail(Fail::NoAddress);
+        };
+        self.mac = mac;
         self.state = State::Setup;
         self.pc = 0;
         self.reached = 0;
@@ -744,6 +753,8 @@ impl<M: Memory, C: Clock> UsbClass for Smsc95xx<'_, M, C> {
         if self.gone || self.state != State::Idle {
             return Out::new(BUSY, 0);
         }
+        let Some(mask) = self.mem.aim(c.controller()) else { return Out::new(UNSUPPORTED, 0) };
+        self.mask = mask;
         self.claim = Some(c);
         self.vid_pid = vid_pid;
         self.state = State::Claimed;

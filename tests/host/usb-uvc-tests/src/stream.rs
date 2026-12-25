@@ -78,7 +78,7 @@ impl<const SZ: usize> Bench<SZ> {
         let ring: &'static Ring<SZ> = Box::leak(Box::new(Ring::<SZ>::new(Policy::OverwriteOldest)));
         let buffers: Vec<usize> = (0..4).map(|_| Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize).collect();
         ring.install(&buffers).expect("buffers for the pool");
-        let uvc = RefCell::new(Uvc::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..], ring, want, stamp));
+        let uvc = RefCell::new(Uvc::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..], ring, want, stamp));
         rig.hw.attach_root(1, dev.clone());
         Bench { rig, ring, uvc, dev, cam, fid: false }
     }
@@ -711,6 +711,19 @@ fn a_camera_that_stalls_probe_is_charged_to_its_port() {
 }
 
 #[test]
+fn given_up_camera_comes_back() {
+    let cam = Cam::new();
+    let dev = cam.device(3);
+    dev.borrow_mut().canned.push((0xa1, 0x81, probe_block(34, 1, 1, 2, 1_000_000, 38_400, 400)));
+    dev.borrow_mut().stall_requests.push(0x01);
+    let mut b: Bench<8192> = Bench::with(cam, dev.clone(), Want { width: 160, height: 120, fps: 10, max_frame: 8192, max_jpeg: 8192 });
+    b.negotiate();
+    assert_eq!(b.state(), State::Failed(Fail::Negotiation));
+    dev.borrow_mut().stall_requests.clear();
+    assert!(b.until(|b| b.state() == State::Ready, 5_000), "{:?}", b.state());
+}
+
+#[test]
 fn a_stream_given_up_on_is_charged_to_its_port() {
     let mut b = bench();
     b.negotiate();
@@ -826,6 +839,9 @@ fn a_camera_that_fails_while_starting_gives_its_pipe_back() {
     assert!(b.until(|b| matches!(b.state(), State::Failed(_)), 400));
     assert_eq!(b.state(), State::Failed(Fail::Transport));
     b.run(5);
-    let slot = b.rig.slot_of(&dev) as usize;
-    assert_eq!(b.rig.hw.ep_info(slot, 3).3, 0, "the endpoint is dropped, the bandwidth is free");
+    // The device is reset next, and its slot goes with the endpoint.
+    let held = b.rig.hw.slot_of(&dev).map(|slot| b.rig.hw.ep_info(slot, 3).3);
+    assert!(held.is_none_or(|e| e == 0), "the endpoint is dropped, the bandwidth is free");
+    dev.borrow_mut().stall_requests.clear();
+    assert!(b.until(|b| b.state() == State::Streaming, 5_000), "{:?}", b.state());
 }

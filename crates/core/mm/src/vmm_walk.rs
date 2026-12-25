@@ -530,7 +530,7 @@ pub fn map_contig_range(pt_phys: usize, vaddr: usize, phys: &[usize], flags: Pag
 /// Canary `phys-memtype-canary`: every range is mapped write-back, so device registers are cached and merged.
 pub fn phys_leaf_perms(write: bool, mem: azos_arch_api::MemType) -> PagePerms {
     let mem = if cfg!(feature = "phys-memtype-canary") { azos_arch_api::MemType::WB } else { mem };
-    PagePerms { read: true, write, exec: false, user: true, mem, accessed: true, dirty: true }
+    PagePerms { read: true, write, exec: false, user: true, mem, accessed: true, dirty: true, guarded: false }
 }
 
 /// A failure leaves the pages done mapped: the range's record releases them.
@@ -862,6 +862,16 @@ pub fn translate_user_readable_nofault(pt_phys: usize, vaddr: usize) -> Option<u
     let f = ARCH.pte_perms(leaf.pte);
     let pa = ARCH.pte_phys(leaf.pte) + (vaddr & leaf.mask);
     (f.user && f.read && kernel_reaches(f.mem, pa)).then_some(pa)
+}
+
+/// Already executable by ring 3, readable or not: the kernel reads the text of an execute-only page through the linear map, which no `R` bit gates.
+/// Canary `insn-fetch-read-canary`: `R` is required as for a data read.
+pub fn translate_user_exec_nofault(pt_phys: usize, vaddr: usize) -> Option<usize> {
+    let UserLeaf { pte, mask, .. } = user_leaf_nowait(pt_phys, vaddr)?;
+    let f = ARCH.pte_perms(pte);
+    let pa = ARCH.pte_phys(pte) + (vaddr & mask);
+    let readable = f.read || !cfg!(feature = "insn-fetch-read-canary");
+    (f.user && f.exec && readable && kernel_reaches(f.mem, pa)).then_some(pa)
 }
 
 /// The linear map holds RAM. A copy through a device window would turn one `read` into a burst of register accesses. Both the memory type (riscv64 only with Svpbmt) and the PMM range (a device in the x86 32-bit hole can sit inside it).

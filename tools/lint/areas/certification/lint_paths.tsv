@@ -2,3 +2,4 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
 req trace lint	formal/** @src tools/gate/ci_check.sh tools/gate/rows/*.sh
+test table lint	@src config/** crates/**/Kconfig* kernel/**/Kconfig* userspace/** formal/** tools/** MAINTAINERS.tsv third_party/known_cves.tsv third_party/models/MODELS.tsv tests/host/decisions-tests/src/record_numbers.tsv

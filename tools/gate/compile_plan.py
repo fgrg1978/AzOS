@@ -51,7 +51,7 @@ BUILD_WIDE = ["Cargo.toml", "Cargo.lock", "Kconfig", "config/**", "*/Kconfig*", 
 USER_WIDE = ["userspace/**", "sdk/**", "Makefile", "tools/build/userspace_*", "tools/build/sdk_*"]
 ROBOT_RE = re.compile(r"use[-_]robot|domains/robot")
 MICROVM_RE = re.compile(r'microvm|boot[-_]slots|pkg[-_]boot[-_]apply|'
-                        r'feature = "(tpm|usb-host|personality-linux|virtio-input|virtio-snd|ps2|wdt-sbsa|wdt-bcm2835-pm|rpi-firmware)"')
+                        r'feature = "(tpm|usb-host|personality-linux|virtio-input|virtio-snd|ps2|wdt-sbsa|wdt-bcm2835-pm|rpi-firmware|gpio-power-key)"')
 
 
 def isa_of(path):

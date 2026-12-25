@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! xHCI rings (xHCI 1.2, section 4.9). One page. The last TRB is a Link that toggles the cycle bit.
+//! xHCI rings (xHCI 1.2, section 4.9): one page, or a part of one. The last TRB is a Link that toggles the cycle bit.
 //! A TRB belongs to the consumer while its cycle matches the consumer's. The producer starts at cycle 1 on a zeroed page and flips on each wrap, so a stale lap never looks valid.
 
-use super::trb::{Trb, C_CYCLE, TRB_BYTES};
+use super::trb::{Trb, C_CH, C_CYCLE, TRB_BYTES};
 use crate::hw::{DmaBuf, Memory, PAGE};
 
 /// TRBs in a one-page ring, Link TRB included.
@@ -34,10 +34,27 @@ pub struct ProducerRing {
 }
 
 impl ProducerRing {
-    /// Ring over the zeroed page `buf`.
+    /// Ring over the zeroed `buf`.
     pub fn new(buf: DmaBuf) -> ProducerRing {
-        debug_assert!(buf.len() >= PAGE);
-        ProducerRing { buf, enq: 0, cycle: true }
+        ProducerRing::at(buf, 0, true)
+    }
+
+    /// The ring in `buf` with its producer at TRB `enq`.
+    pub fn at(buf: DmaBuf, enq: usize, cycle: bool) -> ProducerRing {
+        debug_assert!(buf.len() <= PAGE && enq < buf.len() / TRB_BYTES);
+        ProducerRing { buf, enq, cycle }
+    }
+
+    /// TRBs in the ring, Link TRB included.
+    pub fn trbs(&self) -> usize {
+        self.buf.len() / TRB_BYTES
+    }
+    /// Longest descriptor it takes.
+    pub fn max_td(&self) -> usize {
+        self.trbs() - 4
+    }
+    pub fn index(&self) -> usize {
+        self.enq
     }
 
     pub fn buf(&self) -> DmaBuf {
@@ -57,16 +74,19 @@ impl ProducerRing {
 
     pub fn index_of(&self, bus: u64) -> Option<usize> {
         let off = bus.checked_sub(self.buf.bus())? as usize;
-        (off < RING_TRBS * TRB_BYTES && off % TRB_BYTES == 0).then_some(off / TRB_BYTES)
+        (off < self.buf.len() && off % TRB_BYTES == 0).then_some(off / TRB_BYTES)
     }
 
-    pub const MAX_TD: usize = RING_TRBS - 4;
-
-    fn advance<M: Memory>(&mut self, m: &M) {
+    /// Step past the TRB just written. `chained`: its descriptor goes on, and so a Link in between is part of it (xHCI 1.2, 4.11.7).
+    fn advance<M: Memory>(&mut self, m: &M, chained: bool) {
         self.enq += 1;
-        if self.enq == RING_TRBS - 1 {
+        if self.enq == self.trbs() - 1 {
             // The Link TRB carries the current cycle so the controller follows it. The producer flips afterwards.
-            put(&self.buf, self.enq, Trb::link(self.buf.bus(), true), self.cycle);
+            let mut link = Trb::link(self.buf.bus(), true);
+            if chained {
+                link.control |= C_CH;
+            }
+            put(&self.buf, self.enq, link, self.cycle);
             m.to_device(self.buf.cpu().wrapping_add(self.enq * TRB_BYTES), TRB_BYTES);
             #[cfg(not(feature = "canary-cycle"))]
             {
@@ -81,13 +101,13 @@ impl ProducerRing {
         let at = self.buf.bus_at(self.enq * TRB_BYTES);
         put(&self.buf, self.enq, t, self.cycle);
         m.to_device(self.buf.cpu().wrapping_add(self.enq * TRB_BYTES), TRB_BYTES);
-        self.advance(m);
+        self.advance(m, t.control & C_CH != 0);
         at
     }
 
     /// Append a TD the controller sees whole or not at all. The first cycle bit is written last. Returns the first and last bus addresses.
     pub fn push_td<M: Memory>(&mut self, m: &M, td: &[Trb]) -> (u64, u64) {
-        debug_assert!(!td.is_empty() && td.len() <= Self::MAX_TD);
+        debug_assert!(!td.is_empty() && td.len() <= self.max_td());
         let first_idx = self.enq;
         let first_cycle = self.cycle;
         let first_at = self.buf.bus_at(first_idx * TRB_BYTES);
@@ -99,7 +119,7 @@ impl ProducerRing {
                 put(&self.buf, self.enq, *t, !self.cycle);
                 m.to_device(self.buf.cpu().wrapping_add(self.enq * TRB_BYTES), TRB_BYTES);
                 last_at = at;
-                self.advance(m);
+                self.advance(m, t.control & C_CH != 0);
             } else {
                 last_at = self.push(m, *t);
             }
@@ -115,7 +135,7 @@ impl ProducerRing {
     /// Put the ring back at its start, after Set TR Dequeue Pointer has parked the controller there.
     pub fn reset<M: Memory>(&mut self, m: &M) {
         self.buf.zero();
-        m.to_device(self.buf.cpu(), PAGE);
+        m.to_device(self.buf.cpu(), self.buf.len());
         self.enq = 0;
         self.cycle = true;
     }
@@ -156,6 +176,11 @@ impl EventRing {
             self.ccs = !self.ccs;
         }
         Some(t)
+    }
+
+    /// Bus address of the next event.
+    pub fn dequeue(&self) -> u64 {
+        self.buf.bus_at(self.deq * TRB_BYTES)
     }
 
     /// ERDP after a drain: the next TRB, with EHB set. The controller raises no interrupt while EHB stays set.

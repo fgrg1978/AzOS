@@ -53,6 +53,7 @@ const fn field(reg: u64, shift: u32) -> u64 {
 }
 
 /// Features from `ID_AA64ISAR0_EL1`, `ID_AA64ISAR1_EL1` and `ID_AA64PFR1_EL1`.
+/// `pauth` misses a core with only the QARMA3 algorithm: [`IdRegs::features`] adds it.
 pub const fn decode(isar0: u64, isar1: u64, pfr1: u64) -> Features {
     // Atomic [23:20] >= 2 is FEAT_LSE. APA [7:4] or API [11:8] is FEAT_PAuth.
     let lse = field(isar0, 20) >= 2;
@@ -68,6 +69,23 @@ pub const fn decode(isar0: u64, isar1: u64, pfr1: u64) -> Features {
         sha2: field(isar0, 12) >= 1,
         rng: field(isar0, 60) >= 1,
     }
+}
+
+/// One bit per extension the boot CPU's answer decides for every CPU: an instruction patched in or run by a shared path, or a protection.
+/// Not here: what only ring 3 and SHA-256 use, whose shared hwcap word drops what a CPU lacks; MTE and SVE, which nothing switches on.
+pub mod shared {
+    pub const LSE: u64 = 1 << 0;
+    pub const WFXT: u64 = 1 << 1;
+    pub const TLBIRANGE: u64 = 1 << 2;
+    pub const RNG: u64 = 1 << 3;
+    pub const PAN: u64 = 1 << 4;
+    pub const BTI: u64 = 1 << 5;
+    /// RAS with IESB: without both an SError from EL0 cannot be charged to its task.
+    pub const IESB: u64 = 1 << 6;
+    pub const SPECRES: u64 = 1 << 7;
+    pub const SPECRES2: u64 = 1 << 8;
+    pub const MPAM: u64 = 1 << 9;
+    pub const PMU: u64 = 1 << 10;
 }
 
 /// ID registers the level check reads, captured together.
@@ -87,14 +105,26 @@ pub struct IdRegs {
 }
 
 impl IdRegs {
-    pub fn shared_instruction_mask(&self, use_pan: bool) -> u64 {
+    /// The [`shared`] extensions this CPU has.
+    pub fn shared_features(&self) -> u64 {
         let f = self.features();
-        f.lse as u64 | (self.wfxt() as u64) << 1 | (self.tlbirange() as u64) << 2
-            | (f.rng as u64) << 3 | (u64::from(use_pan && self.pan()) << 4)
+        let specres = field(self.isar1, 40);
+        [(f.lse, shared::LSE), (self.wfxt(), shared::WFXT), (self.tlbirange(), shared::TLBIRANGE), (f.rng, shared::RNG),
+         (self.pan(), shared::PAN), (f.bti, shared::BTI), (self.ras() && self.iesb(), shared::IESB),
+         (specres >= 1, shared::SPECRES), (specres >= 2, shared::SPECRES2),
+         (field(self.pfr0, 40) != 0 || field(self.pfr1, 16) != 0, shared::MPAM), (self.pmuv3(), shared::PMU)]
+            .iter()
+            .fold(0, |m, &(on, bit)| if on { m | bit } else { m })
+    }
+
+    /// ID_AA64ISAR1_EL1.{APA, API} and ID_AA64ISAR2_EL1.APA3: which algorithm signs, 0 for none.
+    /// A return address signed on one CPU is checked on another, so the CPUs must agree, not only have one.
+    pub const fn pauth_algorithm(&self) -> u64 {
+        ((self.isar1 >> 4) & 0xFF) | (field(self.isar2, 12) << 8)
     }
 
     pub const fn features(&self) -> Features {
-        decode(self.isar0, self.isar1, self.pfr1)
+        Features { pauth: self.pauth_algorithm() != 0, ..decode(self.isar0, self.isar1, self.pfr1) }
     }
 
     /// FEAT_SVE: ID_AA64PFR0_EL1.SVE [35:32] >= 1.
@@ -319,25 +349,9 @@ pub fn init_ras() {
     }
 }
 
-/// [`Features::NONE`] off bare-metal aarch64. The host is EL0, so these `mrs` are illegal.
+/// [`Features::NONE`] off bare-metal aarch64, where [`read_id_regs`] reads zeros.
 pub fn detect() -> Features {
-    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-    {
-        let isar1: u64;
-        let pfr1: u64;
-        let isar0: u64;
-        // SAFETY: architectural reads of EL1-readable ID registers.
-        unsafe {
-            asm!("mrs {}, ID_AA64ISAR1_EL1", out(reg) isar1, options(nostack, nomem, preserves_flags));
-            asm!("mrs {}, ID_AA64PFR1_EL1",  out(reg) pfr1,  options(nostack, nomem, preserves_flags));
-            asm!("mrs {}, ID_AA64ISAR0_EL1", out(reg) isar0, options(nostack, nomem, preserves_flags));
-        }
-        decode(isar0, isar1, pfr1)
-    }
-    #[cfg(not(all(target_arch = "aarch64", target_os = "none")))]
-    {
-        Features::NONE
-    }
+    read_id_regs().features()
 }
 
 #[cfg(test)]
@@ -405,13 +419,47 @@ mod tests {
         assert!(!f.crc32 && !f.aes && !f.sha2 && !f.pmull);
     }
 
+    /// Canary: drop a row of `shared_features` and its CPU comes online.
     #[test]
-    fn secondary_requires_selected_pan() {
-        let secondary = IdRegs::default();
-        let boot = IdRegs { mmfr1: 1 << 20, ..secondary };
-        let missing = |pan| boot.shared_instruction_mask(pan) & !secondary.shared_instruction_mask(pan);
-        assert_ne!(missing(true), 0);
-        assert_eq!(missing(false), 0);
+    fn missing_extension_shows_its_bit() {
+        use shared::*;
+        let z = IdRegs::default();
+        let of = |r: IdRegs| r.shared_features();
+        for (r, bits) in [
+            (IdRegs { isar0: 2 << 20, ..z }, LSE),
+            (IdRegs { isar2: 2, ..z }, WFXT),
+            (IdRegs { isar0: 2 << 56, ..z }, TLBIRANGE),
+            (IdRegs { isar0: 1 << 60, ..z }, RNG),
+            (IdRegs { mmfr1: 1 << 20, ..z }, PAN),
+            (IdRegs { isar0: 0x1_1020, ..z }, 0),
+            (IdRegs { pfr1: 1, ..z }, BTI),
+            (IdRegs { pfr0: 1 << 28, mmfr2: 1 << 12, ..z }, IESB),
+            (IdRegs { pfr0: 1 << 28, ..z }, 0),
+            (IdRegs { isar1: 1 << 40, ..z }, SPECRES),
+            (IdRegs { isar1: 2 << 40, ..z }, SPECRES | SPECRES2),
+            (IdRegs { pfr0: 1 << 40, ..z }, MPAM),
+            (IdRegs { pfr1: 1 << 16, ..z }, MPAM),
+            (IdRegs { dfr0: 1 << 8, ..z }, PMU),
+        ] {
+            assert_eq!(of(r) & !of(z), bits, "{r:x?}");
+        }
+    }
+
+    #[test]
+    fn other_pauth_algorithm_differs() {
+        let z = IdRegs::default();
+        let (qarma5, own, qarma3) = (IdRegs { isar1: 1 << 4, ..z }, IdRegs { isar1: 1 << 8, ..z }, IdRegs { isar2: 1 << 12, ..z });
+        assert_eq!(z.pauth_algorithm(), 0);
+        for (a, b) in [(qarma5, own), (own, qarma3), (qarma3, qarma5), (qarma5, z)] {
+            assert_ne!(a.pauth_algorithm(), b.pauth_algorithm());
+        }
+        let noise = IdRegs { isar1: !(0xFF << 4), isar2: !(0xF << 12), ..z };
+        assert_eq!(noise.pauth_algorithm(), 0, "neighbours leaked");
+        for r in [qarma5, own, qarma3] {
+            assert!(r.features().pauth, "{r:x?}");
+            assert_ne!(level_missing(&IdRegs { isar0: !0, mmfr1: !0, mmfr2: !0, isar1: r.isar1 | !(0xFF << 4), ..r }, 3), Some("FEAT_PAuth"));
+        }
+        assert!(!z.features().pauth && !noise.features().pauth);
     }
 
     #[test]

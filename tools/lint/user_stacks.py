@@ -27,9 +27,11 @@ chain reaches it or not, since a function called through a pointer is on no
 chain; a few path buffers sized by a grown constant do that. The indirect
 calls and recursive blocks are listed, not guessed.
 
-A stripped image has no symbols to read a chain from: it is reported and only
-its request is checked against the ceiling (the relibc programs are the
-first). A thread that runs on a stack of its own is a second root, named in
+A stripped image has no symbols to read a chain from: they are read from the
+`NAME.sym` its rule leaves beside it (`strip_image` in mk/userspace.mk). With
+none, nobody has measured the image: it fails unless it asks for a stack, a
+figure its author took from a build with symbols. `PKGD.ELF` ran on the default
+and died in one 16 KiB frame while this read `not checked`. A thread that runs on a stack of its own is a second root, named in
 THREADS below with the symbol that is its stack.
 
 `--stack-kb` replaces every request: the canary of the gate row, which must
@@ -38,6 +40,8 @@ fail for the images that need more than that.
 Exit status 1 when an image is over, 2 when one cannot be read.
 """
 import argparse
+import contextlib
+import io
 import os
 import re
 import struct
@@ -76,7 +80,7 @@ def elf_info(path):
     """`(entry, GNU_STACK p_memsz or None, e_machine)` of an ELF64 little-endian image."""
     with open(path, "rb") as f:
         data = f.read()
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         raise ValueError(f"{path}: not an ELF64 little-endian image")
     machine = struct.unpack_from("<H", data, 18)[0]
     entry = struct.unpack_from("<Q", data, 24)[0]
@@ -102,6 +106,28 @@ def symbols(path):
     return syms
 
 
+def sibling(path, entry, memsz):
+    """The unstripped ELF the rule of image `path` left beside it, or None. One of another build is no measure."""
+    sym = os.path.splitext(path)[0] + ".sym"
+    try:
+        same = elf_info(sym)[:2] == (entry, memsz)
+    except (OSError, ValueError, struct.error):
+        return None
+    return sym if same else None
+
+
+def unmeasured(name, request, memsz, why):
+    """`(ok, line)` of an image no chain is read from: only one that asks for its stack passes."""
+    if memsz:
+        return True, f"{name}: {why}, not checked (asks {request // 1024} KiB)"
+    return False, (f"UNMEASURED {name}: {why}, and it asks for no stack: build it through `strip_image`,"
+                   f" or have it ask for a measured one (the default is {request // 1024} KiB)")
+
+
+def entry_name(syms, entry):
+    return next((n for n, (a, _) in syms.items() if a == entry and not n.startswith(".L")), None)
+
+
 def check(path, args, default_kb, max_kb):
     name = os.path.basename(path)
     entry, memsz, machine = elf_info(path)
@@ -111,13 +137,18 @@ def check(path, args, default_kb, max_kb):
         print(f"OVER {name}: asks {request // 1024} KiB, USER_STACK_MAX_KB is {max_kb}")
         return False
     if machine not in (EM_RISCV, EM_AARCH64, EM_X86_64):
-        print(f"{name}: chain not read for e_machine {machine}; asks {request // 1024} KiB, {kind}")
-        return True
+        ok, line = unmeasured(name, request, memsz, f"no chain is read for e_machine {machine}")
+        print(line)
+        return ok
     syms = symbols(path)
-    root = next((n for n, (a, _) in syms.items() if a == entry and not n.startswith(".L")), None)
+    root = entry_name(syms, entry)
+    if root is None and (sym := sibling(path, entry, memsz)):
+        path, syms = sym, symbols(sym)
+        root = entry_name(syms, entry)
     if root is None:
-        print(f"{name}: no symbols, not checked (stack {request // 1024} KiB, {kind})")
-        return True
+        ok, line = unmeasured(name, request, memsz, "no symbols")
+        print(line)
+        return ok
     runs = [(root, request, "main thread", kind)]
     for fn, sym in THREADS.get(name, []):
         if sym not in syms:
@@ -202,6 +233,21 @@ def self_test():
             with open(path, "wb") as f:
                 f.write(blob)
             expect(f"elf_info {name}", elf_info(path), want)
+        # The unstripped ELF beside a stripped image: this build's, not another's, and not one that is missing.
+        for stem, blob, want in (("same", elf(0x9000), True), ("other", elf(0x5000), False), ("short", b"\x7fELF", False)):
+            with open(os.path.join(d, stem + ".sym"), "wb") as f:
+                f.write(blob)
+            got = sibling(os.path.join(d, stem + ".elf"), 0x10000, 0x9000)
+            expect(f"sibling {stem}", got, os.path.join(d, stem + ".sym") if want else None)
+        expect("sibling missing", sibling(os.path.join(d, "none.elf"), 0x10000, 0x9000), None)
+        # An image with no symbols and no sibling: red unless it asks for its stack.
+        for stem, blob, want in (("asks", elf(0x9000), True), ("silent", elf(0), False), ("headless", elf(0, with_header=False), False)):
+            path = os.path.join(d, stem + ".elf")
+            with open(path, "wb") as f:
+                f.write(blob)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                got = check(path, argparse.Namespace(stack_kb=0, margin=25), 16, 256)
+            expect(f"unmeasured {stem}", (got, out.getvalue().startswith("UNMEASURED ")), (want, not want))
         cfg = os.path.join(d, "config")
         with open(cfg, "w") as f:
             f.write("CONFIG_USER_STACK_SIZE_KB=16\n# CONFIG_USER_STACK_MAX_KB is not set\n")

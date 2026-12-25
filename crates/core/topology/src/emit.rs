@@ -7,6 +7,7 @@ use core::fmt::Write;
 use crate::parser::Binding;
 use crate::placement::Host;
 use crate::types::{Envelope, FwProto, MaybeStr, PolicyScope, PrincipalKind, RestartPolicy, Topology};
+use azos_crypto::key_handover::Proof;
 
 mod capdl;
 pub use capdl::{emit_capdl, emit_grant_schema, CapdlError};
@@ -26,9 +27,6 @@ pub enum EmitError {
     /// A name or string holds a byte the parser cannot read back (a quote,
     /// a backslash, a line end; in a section name also `]`, `#` or a space).
     Unrepresentable,
-    /// The topology declares an energy model; the emitter does not write the
-    /// `[energy]` sections yet.
-    EnergyModel,
 }
 
 impl From<core::fmt::Error> for EmitError {
@@ -64,10 +62,6 @@ fn write_hex<W: Write>(out: &mut W, bytes: &[u8]) -> Result<(), EmitError> {
 
 /// Write `SCHED.TOML`: `[sched]`, then one `[class.NAME]` per class in order.
 pub fn emit_sched<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitError> {
-    #[cfg(feature = "energy")]
-    if *topo.energy() != azos_energy::EnergySpec::DEFAULT {
-        return Err(EmitError::EnergyModel);
-    }
     writeln!(out, "# SCHED.TOML, the scheduler classes of the topology.")?;
     writeln!(out, "[sched]")?;
     writeln!(out, "partition_window_us = {}", topo.sched_config().partition_window_us)?;
@@ -90,12 +84,56 @@ pub fn emit_sched<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), Emit
         if c.envelope != Envelope::Full { writeln!(out, "envelope = \"{}\"", c.envelope.as_str())?; }
         if c.principal != PrincipalKind::System { writeln!(out, "principal = \"{}\"", c.principal.as_str())?; }
     }
+    #[cfg(feature = "energy")]
+    emit_energy(topo.energy(), out)?;
     Ok(())
 }
 
-fn perm_letters(p: azos_abi::cap::CapPerms) -> ([u8; 8], usize) {
+/// `[energy]`, whose mode is always written: a signed file does not lean on the image's Kconfig. Then the model's domains.
+#[cfg(feature = "energy")]
+fn emit_energy<W: Write>(spec: &azos_energy::EnergySpec, out: &mut W) -> Result<(), EmitError> {
+    writeln!(out)?;
+    writeln!(out, "[energy]")?;
+    writeln!(out, "mode = \"{}\"", spec.mode.as_str())?;
+    for (i, d) in spec.model.domains().iter().enumerate() {
+        writeln!(out)?;
+        writeln!(out, "[energy.domain.d{}]", i)?;
+        writeln!(out, "cpus = {}", d.cpus)?;
+        if d.wcet_ref_khz != 0 {
+            writeln!(out, "wcet_ref_khz = {}", d.wcet_ref_khz)?;
+        }
+        writeln!(out, "opps = [")?;
+        for o in d.opps() {
+            writeln!(out, "  {{ freq_khz = {}, capacity = {}, power_mw = {} }},", o.freq_khz, o.capacity, o.power_mw)?;
+        }
+        writeln!(out, "]")?;
+        if !d.idle_states().is_empty() {
+            writeln!(out, "idle = [")?;
+            for s in d.idle_states() {
+                writeln!(
+                    out, "  {{ name = \"{}\", exit_latency_us = {}, target_residency_us = {}, power_mw = {} }},",
+                    quoted(&MaybeStr::from_bytes(s.name()))?, s.exit_latency_us, s.target_residency_us, s.power_mw,
+                )?;
+            }
+            writeln!(out, "]")?;
+        }
+    }
+    Ok(())
+}
+
+/// What `perm` spells for a grant. On a directory the letters are its classes, `t` included, and say all of it: no
+/// `transfer` and no `ops` go with them.
+fn perm_letters(c: &crate::types::CapSpec<'_>) -> ([u8; 8], usize) {
     let mut b = [0u8; 8];
     let mut n = 0;
+    if let Some(rights) = c.dir_rights() {
+        for &(ch, _) in crate::parser::dir_letters().iter().filter(|(_, class)| rights.meets(*class)) {
+            b[n] = ch;
+            n += 1;
+        }
+        return (b, n);
+    }
+    let p = c.perms;
     for &(ch, bit) in crate::parser::perm_letters() {
         if p.contains(bit) {
             b[n] = ch;
@@ -205,6 +243,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.isolated { writeln!(out, "isolated = true")?; }
         if t.kmem_kib != 0 { writeln!(out, "kmem_kib = {}", t.kmem_kib)?; }
         if let Some(p) = t.principal { writeln!(out, "principal = \"{}\"", p.as_str())?; }
+        if t.requests_apart { writeln!(out, "requests_apart = true")?; }
         if t.security_boundary { writeln!(out, "security_boundary = true")?; }
         if t.partition_id != 0 { writeln!(out, "partition_id = {}", t.partition_id)?; }
         if t.time_protection { writeln!(out, "time_protection = true")?; }
@@ -231,7 +270,9 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
             writeln!(out, " }}")?;
         }
         if t.required { writeln!(out, "required = true")?; }
+        if t.wide_va { writeln!(out, "wide_va = true")?; }
         if t.export_decisions { writeln!(out, "export_decisions = true")?; }
+        if t.sees_origin { writeln!(out, "sees_origin = true")?; }
         if t.nodump { writeln!(out, "nodump = true")?; }
         let imports = topo.imports_of(t);
         if !imports.is_empty() {
@@ -274,14 +315,29 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         for c in caps {
             let word = crate::parser::cap_kind_word(c.kind)
                 .ok_or(EmitError::UnnamedCapKind(c.kind as u8))?;
-            let (letters, n) = perm_letters(c.perms);
+            let (letters, n) = perm_letters(c);
             let perm = core::str::from_utf8(&letters[..n]).map_err(|_| EmitError::Unrepresentable)?;
             write!(out, "    {{ kind = \"{}\", target = \"{}\", perm = \"{}\"", word, quoted(&c.target)?, perm)?;
-            if c.transfer {
+            if c.transfer && !c.is_folder() {
                 write!(out, ", transfer = true")?;
             }
-            if c.ops != 0 {
-                write!(out, ", ops = {}", c.ops)?;
+            if c.ops != 0 && !c.is_folder() {
+                match crate::parser::grant_class_kind(c.kind, c.target.as_bytes()) {
+                    Some(kind) => {
+                        if c.ops >> 16 != 0 {
+                            return Err(EmitError::Unrepresentable);
+                        }
+                        write!(out, ", ops = [")?;
+                        let mut first = true;
+                        for class in (0..16u8).filter(|&n| c.ops >> n & 1 != 0) {
+                            let name = azos_abi::cap::registry::op_class::class_name(kind, class).ok_or(EmitError::Unrepresentable)?;
+                            write!(out, "{}\"{}\"", if first { "" } else { ", " }, name)?;
+                            first = false;
+                        }
+                        write!(out, "]")?;
+                    }
+                    None => write!(out, ", ops = {}", c.ops)?,
+                }
             }
             if c.actuator {
                 write!(out, ", class = \"actuator\"")?;
@@ -307,6 +363,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         writeln!(out, "match = \"{}\"", quoted(&d.select)?)?;
         if !d.driver.is_empty() { writeln!(out, "driver = \"{}\"", quoted(&d.driver)?)?; }
         if !d.admit { writeln!(out, "admit = false")?; }
+        if let Some(n) = d.irq_vectors { writeln!(out, "irq.vectors = {}", n)?; }
         if !d.safe_state.is_empty() { writeln!(out, "safe_state = \"{}\"", quoted(&d.safe_state)?)?; }
         if d.commit_ns != 0 { writeln!(out, "commit_ns = {}", d.commit_ns)?; }
         if !d.compensate.is_empty() { writeln!(out, "compensate = \"{}\"", quoted(&d.compensate)?)?; }
@@ -328,13 +385,14 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if sg.rt { writeln!(out, "rt = true")?; }
         writeln!(out, "mem_pages_max = {}", sg.mem_pages_max)?;
         if sg.auditor { writeln!(out, "auditor = true")?; }
-        let warrants = topo.warrants_of(sg);
-        if !warrants.is_empty() {
-            write!(out, "warrants = [")?;
-            for (i, w) in warrants.iter().enumerate() {
-                write!(out, "{}\"{}\"", if i == 0 { "" } else { ", " }, quoted(w)?)?;
+        for (key, names) in [("warrants", topo.warrants_of(sg)), ("classes", topo.classes_of(sg))] {
+            if !names.is_empty() {
+                write!(out, "{key} = [")?;
+                for (i, w) in names.iter().enumerate() {
+                    write!(out, "{}\"{}\"", if i == 0 { "" } else { ", " }, quoted(w)?)?;
+                }
+                writeln!(out, "]")?;
             }
-            writeln!(out, "]")?;
         }
     }
     for pe in topo.peers() {
@@ -387,7 +445,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         writeln!(out)?;
         writeln!(out, "[swap.{}]", section_name(&sw.name)?)?;
         if sw.volume.as_bytes().is_empty() {
-            writeln!(out, "partition = {}", sw.partition)?;
+            gpt_line(out, "partition", &sw.partition)?;
         } else {
             writeln!(out, "volume = \"{}\"", quoted(&sw.volume)?)?;
         }
@@ -413,7 +471,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
     for v in topo.volumes() {
         writeln!(out)?;
         writeln!(out, "[volume.{}]", section_name(&v.name)?)?;
-        writeln!(out, "partition = {}", v.partition)?;
+        gpt_line(out, "partition", &v.partition)?;
         writeln!(out, "mount = \"{}\"", quoted(&v.mount)?)?;
         if v.read_only { writeln!(out, "read_only = true")?; }
         if v.aead { writeln!(out, "aead = true")?; }
@@ -489,12 +547,40 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
     if topo.has_operator_pubkey() {
         writeln!(out)?;
         writeln!(out, "[operator]")?;
-        write!(out, "pubkey = \"")?;
-        for b in topo.operator_pubkey() {
-            write!(out, "{:02x}", b)?;
+        hex_line(out, "pubkey", &topo.operator_pubkey())?;
+        if let Some(r) = topo.operator_rotation() {
+            hex_line(out, "previous", &r.previous)?;
+            writeln!(out, "sequence = {}", r.sequence)?;
+            hex_line(out, "accepted", &r.accepted)?;
+            match &r.proof {
+                Proof::Handover(sig) => hex_line(out, "handover", sig)?,
+                Proof::Lost => writeln!(out, "lost = true")?,
+            }
         }
-        writeln!(out, "\"")?;
     }
+    if let Some(g) = topo.storage_root() {
+        writeln!(out)?;
+        writeln!(out, "[storage]")?;
+        gpt_line(out, "root", &g)?;
+    }
+    Ok(())
+}
+
+fn gpt_line<W: Write>(out: &mut W, key: &str, g: &[u8; 16]) -> Result<(), EmitError> {
+    write!(out, "{} = \"gpt:", key)?;
+    for (i, at) in [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15].into_iter().enumerate() {
+        write!(out, "{}{:02x}", if matches!(i, 4 | 6 | 8 | 10) { "-" } else { "" }, g[at])?;
+    }
+    writeln!(out, "\"")?;
+    Ok(())
+}
+
+fn hex_line<W: Write>(out: &mut W, key: &str, bytes: &[u8]) -> Result<(), EmitError> {
+    write!(out, "{} = \"", key)?;
+    for b in bytes {
+        write!(out, "{:02x}", b)?;
+    }
+    writeln!(out, "\"")?;
     Ok(())
 }
 
@@ -529,6 +615,10 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.sched_config().irq_return != b.sched_config().irq_return {
         return Some("sched irq_return");
     }
+    #[cfg(feature = "energy")]
+    if a.energy().mode != b.energy().mode || a.energy().model.domains() != b.energy().model.domains() {
+        return Some("energy");
+    }
     if a.tasks().len() != b.tasks().len() {
         return Some("task count");
     }
@@ -553,6 +643,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.isolated != y.isolated { return Some("task isolated"); }
         if x.kmem_kib != y.kmem_kib { return Some("task kmem_kib"); }
         if x.principal != y.principal { return Some("task principal"); }
+        if x.requests_apart != y.requests_apart { return Some("task requests_apart"); }
         if x.security_boundary != y.security_boundary { return Some("task security_boundary"); }
         if x.partition_id != y.partition_id { return Some("task partition_id"); }
         if x.time_protection != y.time_protection { return Some("task time_protection"); }
@@ -565,7 +656,9 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.image != y.image { return Some("task image"); }
         if x.install != y.install || x.filled_by != y.filled_by { return Some("task install"); }
         if x.required != y.required { return Some("task required"); }
+        if x.wide_va != y.wide_va { return Some("task wide_va"); }
         if x.export_decisions != y.export_decisions { return Some("task export_decisions"); }
+        if x.sees_origin != y.sees_origin { return Some("task sees_origin"); }
         if x.nodump != y.nodump { return Some("task nodump"); }
         if topo_imports_differ(a, b, x, y) { return Some("task imports"); }
         if topo_receives_differ(a, b, x, y) { return Some("task receives"); }
@@ -598,7 +691,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         }
         if x.safe_state != y.safe_state || x.commit_ns != y.commit_ns || x.compensate != y.compensate
             || x.lease_period_us != y.lease_period_us || x.lease_fallback != y.lease_fallback || x.axis != y.axis
-            || x.max_age_us != y.max_age_us || x.cite_required != y.cite_required {
+            || x.irq_vectors != y.irq_vectors || x.max_age_us != y.max_age_us || x.cite_required != y.cite_required {
             return Some("device failure contract");
         }
     }
@@ -613,6 +706,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if p.len() != q.len() || p.iter().zip(q).any(|(m, n)| m.as_bytes() != n.as_bytes()) {
             return Some("signer warrants");
         }
+        if a.classes_of(x) != b.classes_of(y) { return Some("signer classes"); }
     }
     if a.peers().len() != b.peers().len() {
         return Some("peer count");
@@ -763,10 +857,17 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
     if a.nics() != b.nics() { return Some("nic"); }
     if a.models() != b.models() { return Some("model"); }
     if a.usb_rules() != b.usb_rules() { return Some("usb"); }
+    if a.sensors() != b.sensors() { return Some("sensor"); }
     if a.device_allows() != b.device_allows() { return Some("device allow"); }
     if a.irq_threads() != b.irq_threads() { return Some("irq_thread"); }
     if a.operator_pubkey() != b.operator_pubkey() {
         return Some("operator pubkey");
+    }
+    if a.storage_root() != b.storage_root() {
+        return Some("storage root");
+    }
+    if a.operator_rotation() != b.operator_rotation() {
+        return Some("operator rotation");
     }
     None
 }
@@ -948,7 +1049,24 @@ fn emit_format8<W: Write>(topo: &Topology<'_>, out: &mut W) -> Result<(), EmitEr
         if let Some(p) = r.pid { writeln!(out, "pid = \"{:04x}\"", p)?; }
         if let Some(c) = r.class { writeln!(out, "class = {}", c)?; }
         if let Some(n) = r.port { writeln!(out, "port = {}", n)?; }
+        if !r.hc.is_empty() { writeln!(out, "hc = \"{}\"", quoted(&r.hc)?)?; }
         writeln!(out, "authorize = \"{}\"", r.authorize.as_str())?;
+        if r.bulk_only { writeln!(out, "transport = \"bulk-only\"")?; }
+    }
+    for r in topo.sensors() {
+        writeln!(out)?;
+        writeln!(out, "[sensor.{}]", section_name(&r.name)?)?;
+        writeln!(out, "compatible = \"{}\"", r.chip.as_str())?;
+        match r.place {
+            crate::types::SensorPlace::I2c { bus, addr } => writeln!(out, "bus = {}\naddr = \"0x{:02x}\"", bus, addr)?,
+            crate::types::SensorPlace::Uart { port, baud } => writeln!(out, "uart = {}\nbaud = {}", port, baud)?,
+        }
+        if let Some(s) = r.shunt {
+            writeln!(out, "shunt_uohm = {}\nmax_current_ma = {}", s.uohm, s.max_current_ma)?;
+        }
+        if let Some(pin) = r.pps_gpio {
+            writeln!(out, "pps_gpio = {}", pin)?;
+        }
     }
     for r in topo.device_allows() {
         writeln!(out)?;

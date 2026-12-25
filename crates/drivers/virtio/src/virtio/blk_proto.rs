@@ -2,14 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Virtio-blk request types, feature bits, and queue arithmetic (virtio 1.2, section 5.2).
 
-use azos_drv_api::block::HwStatus;
+use azos_drv_api::block::{HwStatus, BLOCK_SHIFT_MAX, SECTOR_SHIFT};
 use azos_virtio_proto::blk as wire;
 
 pub const OP_DATA: u8 = 0;
 pub const OP_FLUSH: u8 = 1;
 pub const OP_DISCARD: u8 = 2;
 
-/// Wall-clock budget (500 ms), not a spin count. It bounds a dead device: one reset per boot (`azos_drv_api::recovery`), then the driver latches dead.
+/// Wall-clock budget (500 ms), not a spin count. It bounds a dead device: a reset (`azos_drv_api::recovery`), then the driver latches dead.
 pub const BLK_TIMEOUT_US: u64 = 500_000;
 
 /// For a command whose time scales with device state, not with one request.
@@ -24,8 +24,8 @@ pub const fn budget_us(op: u8) -> u64 {
 }
 
 pub use azos_virtio_proto::blk::{
-    discard_segment, CFG_MAX_DISCARD_SECTORS, CFG_MAX_DISCARD_SEG, CFG_NUM_QUEUES_WORD, DISCARD_SEG_BYTES, S_OK,
-    S_UNSUPP, T_DISCARD, T_FLUSH, T_IN, T_OUT,
+    discard_segment, CFG_BLK_SIZE, CFG_MAX_DISCARD_SECTORS, CFG_MAX_DISCARD_SEG, CFG_NUM_QUEUES_WORD, DISCARD_SEG_BYTES, ID_BYTES,
+    S_OK, S_UNSUPP, T_DISCARD, T_FLUSH, T_GET_ID, T_IN, T_OUT,
 };
 
 pub const S_PENDING: u8 = 0xFF;
@@ -36,6 +36,8 @@ pub const S_RESET: u8 = 0xFD;
 
 pub const F_RO: u32 = word0(wire::F_RO);
 pub const F_FLUSH: u32 = word0(wire::F_FLUSH);
+/// The device names its logical block.
+pub const F_BLK_SIZE: u32 = word0(wire::F_BLK_SIZE);
 /// Several request queues; `num_queues` is valid.
 pub const F_MQ: u32 = word0(wire::F_MQ);
 /// `T_DISCARD` is implemented; the discard limits are valid.
@@ -60,8 +62,17 @@ pub fn queues_used(mq: bool, num_queues: u16, wanted: usize, cpus: usize) -> usi
     (num_queues as usize).min(wanted).min(cpus).max(1)
 }
 
-pub fn slots_usable(configured: usize, queues: usize, queue_size: usize) -> usize {
-    configured.min(queues * (queue_size / DESCS_PER_REQUEST)).max(1)
+/// Entries of a request queue that holds `slots` commands, a power of two and at least the 16 every device has. The device may grant fewer.
+pub const fn queue_entries(slots: usize) -> usize {
+    let n = (slots * DESCS_PER_REQUEST).next_power_of_two();
+    if n < 16 { 16 } else { n }
+}
+
+/// Requests in the device at once: at most `configured`, and what the descriptors of `queues` queues of `queue_size` entries hold.
+/// `None` when a queue does not hold one.
+pub fn slots_usable(configured: usize, queues: usize, queue_size: usize) -> Option<usize> {
+    let held = queue_size / DESCS_PER_REQUEST;
+    (held != 0).then(|| configured.min(queues * held).max(1))
 }
 
 pub const fn queue_of(tag: usize, queues: usize) -> usize {
@@ -75,6 +86,14 @@ pub const fn tag_preferred(tag: usize, queues: usize, pref: usize) -> bool {
 
 pub fn max_discard(offered: bool, max_sectors: u32, max_segments: u32) -> u32 {
     if offered && max_segments >= 1 { max_sectors } else { 0 }
+}
+
+/// The device's logical block as a power of two of bytes, 512 when it names none. `None` for a size the request layer does not take.
+pub fn block_shift(named: bool, blk_size: u32) -> Option<u8> {
+    if !named {
+        return Some(SECTOR_SHIFT);
+    }
+    (SECTOR_SHIFT..=BLOCK_SHIFT_MAX).find(|&s| blk_size == 1 << s)
 }
 
 /// `S_UNSUPP` fails a data command and means the device has no such command for flush or discard. `S_TIMEOUT` and `S_RESET` are the driver's own marks.

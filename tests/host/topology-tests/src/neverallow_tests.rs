@@ -62,11 +62,11 @@ fn a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers() {
 /// **Canary.** `sshd-open-canary`: the rule finds nothing.
 #[test]
 fn ssh_starts_only_with_login() {
-    use azos_topology::parse_caps;
+    use azos_topology::{parse_caps, parser::CAPS_FORMAT_MINOR};
     let rule_id = rule("ssh-row-needs-login");
     let row = |start: bool, login: bool| -> Option<u8> {
         let text = format!(
-            "[task.SSHD.ELF]\n{}caps = [ {{ kind = \"node\", target = \"/fat\", perm = \"r\" }} ]\n{}",
+            "format = \"1.{CAPS_FORMAT_MINOR}\"\n[task.SSHD.ELF]\n{}caps = [ {{ kind = \"node\", target = \"/fat\", perm = \"r\" }} ]\n{}",
             if start { "start = true\n" } else { "" },
             if login { "\n[login.alice]\nid = 1\nssh_key = [\"1111111111111111111111111111111111111111111111111111111111111111\"]\n" } else { "" },
         );
@@ -89,10 +89,10 @@ fn ssh_starts_only_with_login() {
 /// **Canary.** `linux-innovation-neverallow-canary`: the rule finds nothing.
 #[test]
 fn a_linux_class_row_is_native_only() {
-    use azos_topology::parse_caps;
+    use azos_topology::{parse_caps, parser::CAPS_FORMAT_MINOR};
     let id = rule("linux-row-native-only");
     let found = |abi: &str, principal: &str, caps: &str| {
-        let text = format!("format = 1\n[task.L.ELF]\nabi = \"{abi}\"\nclass = \"best_effort\"\n{principal}{caps}{EGRESS_LIMIT}");
+        let text = format!("format = \"1.{CAPS_FORMAT_MINOR}\"\n[task.L.ELF]\nabi = \"{abi}\"\nclass = \"best_effort\"\n{principal}{caps}{EGRESS_LIMIT}");
         let mut t = Box::new(Topology::empty());
         parse_caps(text.as_bytes(), &mut t).unwrap();
         neverallow::check_always(&t, &SERVER).err().map(|r| (r.rule, r.row))
@@ -546,4 +546,18 @@ fn admission_check_refuses_a_row_a_rule_forbids() {
     let want = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: 0, row, kind: CapKind::Endpoint.denial_code(), grant: 0 }));
     assert_eq!(t.admission_check(), want);
     assert_eq!(refusal(&t, &SERVER).map(|r| (r.rule, r.row)), Some((0, row)));
+}
+
+/// The right to ask for a whole disk is the installer's: any other row that holds it, a package's too, is refused, also by the always-on rules alone.
+///
+/// **Canary** `install-target-any-row-canary`: the rule finds nothing.
+#[test]
+fn install_target_is_the_installers() {
+    let ask = cap(CapKind::Endpoint, CapPerms::RW, b"block.install_target");
+    let want = Some(NeverallowRefusal { rule: rule("install-target-installer-only"), row: 0, kind: CapKind::Endpoint.denial_code(), grant: 0 });
+    assert_eq!(refusal(&one_row(b"APP.PKG", &[ask]), &SERVER), want);
+    assert_eq!(refusal(&one_row(b"INSTALL.ELF", &[ask]), &SERVER), None);
+    assert_eq!(refusal(&one_row(b"autorun", &[ask]), &SERVER).is_none(), cfg!(feature = "disk-install-row"));
+    let part = cap(CapKind::Endpoint, CapPerms::RW, b"block.gpt.c12a7328-f81f-11d2-ba4b-00a0c93ec93b");
+    assert_eq!(refusal(&one_row(b"APP.PKG", &[part]), &SERVER), None, "a partition by its GUID");
 }

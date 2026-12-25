@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `pkg`'s command line and output (`userspace/lib/packages/src/cli.rs`),
+//! `azpkg`'s command line and output (`userspace/lib/packages/src/cli.rs`),
 //! driven through the generated client stub and a loopback, with the installer
 //! over an in-memory volume beyond it.
 
@@ -65,9 +65,31 @@ fn the_command_line_is_read_exactly() {
     let ab = "ab".repeat(32);
     assert!(matches!(cli::parse(&args(&["remove", &ab])), Ok(Cmd::Remove(id)) if id[0] == 0xab));
     let zz = "zz".repeat(32);
-    for bad in [&[][..], &["install"], &["list", "x"], &["fetch", "x"], &["remove", "abc"], &["remove", &zz], &["remove", "0a0b0c0d.PKG"], &["remove", "X.PKG"], &["format"], &["admit", "a", "b"]] {
+    for bad in [&[][..], &["install"], &["list", "x"], &["fetch", "x"], &["remove", "abc"], &["remove", &zz], &["remove", "0a0b0c0d.AZP"], &["remove", "X.PKG"], &["format"], &["admit", "a", "b"]] {
         assert!(parsed(bad).is_err(), "{bad:?}");
     }
+}
+
+/// A package that only fills a deferred row of the signed topology says which row it fills, not "0 row(s)".
+///
+/// Mutants `pkg-reply-filled-dropped`, `pkg-cli-filled-silent`.
+#[test]
+fn tool_names_filled_rows() {
+    let d = crate::deferred::slot_device("signer = \"acme\"", crate::deferred::GRANT);
+    let slot = d.topology().tasks().iter().position(|t| t.name.as_bytes() == b"ACME.ELF").unwrap();
+    let vol = RefCell::new(MemVol::device(&d, &owner()));
+    let mut work = Box::new(Work::new());
+    let mut topo = Box::new(Topology::empty());
+    let svc = RefCell::new(Service::new(Shared(&vol), NoRemote, &mut work, &mut topo, *owner().verifying_key().as_bytes(), device()));
+    let mut c = PackagesClient::new(Loop(&svc));
+    let mut files = Files { vol: &vol, named: vec![(b"/fat/ACME.AZP", build(&Spec::acme(), &author()))], next: 0 };
+    let (r, out) = run(&["admit", "/fat/ACME.AZP"], &mut files, &mut c);
+    assert_eq!(r, Ok(0), "{out}");
+    assert!(out.contains(", 0 row(s) from row ") && out.contains(&format!(", 1 deferred row(s) filled from row {slot}\n")), "{out}");
+    let words = azos_packages::RowsReply { rows: 2, first_row: 7, filled: 1, first_filled: 3 }.words();
+    assert_eq!(azos_packages::RowsReply::of(words[0], words[1]), azos_packages::RowsReply { rows: 2, first_row: 7, filled: 1, first_filled: 3 });
+    let plain = azos_packages::RowsReply { rows: 1, first_row: 9, filled: 0, first_filled: 0 }.words();
+    assert_eq!(plain, [1, 9], "a package that fills nothing reads as before");
 }
 
 #[test]
@@ -98,7 +120,7 @@ fn the_tool_installs_lists_and_removes_through_the_installer() {
     let (r, out) = run(&["list"], &mut files, &mut c);
     assert_eq!(r, Ok(0));
     let want: String = id.iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(out, format!("{want}\n"));
+    assert_eq!(out, listing(&[("acme-vision", "1.2.0", &want)]));
 
     // A refusal is named by its step.
     let (r, out) = run(&["install", "/fat/EVIL.AZP"], &mut files, &mut c);
@@ -138,7 +160,7 @@ fn tool_discards_an_unread_file() {
     vol.borrow_mut().unread = Some(path.clone().into_bytes());
     for cmd in [&["list"][..], &["install", "/fat/ACME.AZP"]] {
         let (r, out) = run(cmd, &mut files, &mut c);
-        assert_eq!((r, out.contains(&format!("pkg remove {name}"))), (Ok(1), true), "{out}");
+        assert_eq!((r, out.contains(&format!("azpkg remove {name}"))), (Ok(1), true), "{out}");
     }
     let (r, out) = run(&["remove", name], &mut files, &mut c);
     assert_eq!((r, out.starts_with("removed: ")), (Ok(0), true), "{out}");
@@ -149,6 +171,7 @@ fn tool_discards_an_unread_file() {
 #[test]
 fn every_refusal_prints_the_name_of_its_step() {
     use azos_pkg::{Refusal, MetaError};
+    use azos_topology::PackageKey;
     use azos_pkg::container::ParseError;
     let cases = [
         (Refusal::Container(ParseError::Short), "container"),
@@ -164,6 +187,12 @@ fn every_refusal_prints_the_name_of_its_step() {
         (Refusal::Rows(azos_topology::ParseError::BadValue), "rows"),
         (Refusal::RowsImages, "rows and images"),
         (Refusal::OutsideWarrants { row: 0, grant: 0 }, "warrants"),
+        (Refusal::OutsideClass(1), "class outside the signer's"),
+        (Refusal::OutsidePrincipal(1), "principal outside the class's"),
+        (Refusal::OutsideKey { row: 1, key: PackageKey::TrustClass }, "trust class is the kernel's to give"),
+        (Refusal::OutsideKey { row: 1, key: PackageKey::Partition }, "partition in use by another"),
+        (Refusal::OutsideKey { row: 1, key: PackageKey::CpuWeight }, "CPU weight past a package's"),
+        (Refusal::OutsideKey { row: 1, key: PackageKey::KernelMemory }, "kernel memory past the signer's"),
         (Refusal::OutsideImports { row: 0, import: 0 }, "imports"),
         (Refusal::RealTime(0), "real time"),
         (Refusal::Frames(0), "frames"),
@@ -176,6 +205,8 @@ fn every_refusal_prints_the_name_of_its_step() {
         (Refusal::Boot(azos_pkg::apply::BootWhy::StageName), "volume"),
         (Refusal::Boot(azos_pkg::apply::BootWhy::Duplicate), "volume"),
         (Refusal::Boot(azos_pkg::apply::BootWhy::Binding), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::NoVolume), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::Fewer), "volume"),
         (Refusal::Index(azos_pkg::index::IndexWhy::Signature), "index signature"),
         (Refusal::Index(azos_pkg::index::IndexWhy::Stale), "index older than the stored one"),
         (Refusal::Upgrade(azos_pkg::index::UpgradeWhy::Downgrade), "older than the installed version"),
@@ -184,6 +215,7 @@ fn every_refusal_prints_the_name_of_its_step() {
         (Refusal::OutsideReceives { row: 0, receive: 0 }, "receives"),
         (Refusal::DeferredFiller(0), "deferred filler"),
         (Refusal::Profile(0), "profile"),
+        (Refusal::OutsideMatch { row: 0, grant: 0 }, "driver match"),
     ];
     for (r, name) in cases {
         assert_eq!(azos_packages::step_name(r.code()), name, "{r:?}");
@@ -196,16 +228,16 @@ fn every_refusal_prints_the_name_of_its_step() {
 fn every_boot_refusal_has_a_step_name() {
     use azos_pkg::apply::BootWhy::*;
     use azos_pkg::Refusal;
-    let all = [Admission, Unconfirmed, Volume, StageLimit, StageName, Duplicate, Binding];
+    let all = [Admission, Unconfirmed, Volume, StageLimit, StageName, Duplicate, Binding, NoVolume, Fewer];
     for why in all {
         match why {
-            Admission | Unconfirmed | Volume | StageLimit | StageName | Duplicate | Binding => {}
+            Admission | Unconfirmed | Volume | StageLimit | StageName | Duplicate | Binding | NoVolume | Fewer => {}
         }
         assert_ne!(azos_packages::step_name(Refusal::Boot(why).code()), "?", "{why:?}");
     }
 }
 
-/// `pkg fetch` asks the installer to get the package from its source, and prints
+/// `azpkg fetch` asks the installer to get the package from its source, and prints
 /// what the installer answered: the package, or the step that said no.
 #[test]
 fn the_tool_fetches_through_the_installer() {
@@ -236,7 +268,59 @@ fn the_tool_fetches_through_the_installer() {
     let (r, out) = run(&["fetch"], &mut files, &mut c);
     assert_eq!((r, out.starts_with("installed: package ")), (Ok(0), true), "{out}");
     let (r, out) = run(&["list"], &mut files, &mut c);
-    assert_eq!((r, out), (Ok(0), format!("{want}\n")));
+    assert_eq!((r, out), (Ok(0), listing(&[("acme-vision", "1.2.0", &want)])));
+}
+
+/// What `azpkg list` prints for `rows` of name, version (or a whole cell) and id.
+fn listing(rows: &[(&str, &str, &str)]) -> String {
+    let mut s = format!("{:<34}{:<26}ID\n", "PACKAGE", "VERSION");
+    for (name, version, id) in rows {
+        s += &format!("{name:<34}{version:<26}{id}\n");
+    }
+    s
+}
+
+/// **`azpkg list` says what the signed metadata says.** A staged file renamed keeps the name and version its signed
+/// head carries; a file whose head no signer of the topology signed shows no name, only that it does not verify.
+/// **Mutant** `pkg-listed-unverified-meta`: the name is read from the metadata without verifying it.
+#[test]
+fn list_names_from_signed_metadata() {
+    use azos_packages::{status, step, PackagesCall, LISTED_UNVERIFIED, LISTED_VERIFIED};
+    let d = Device0::with_signers(&signer_text("acme", &author(), CEILING));
+    let vol = RefCell::new(MemVol::device(&d, &owner()));
+    let mut work = Box::new(Work::new());
+    let mut topo = Box::new(Topology::empty());
+    let svc = RefCell::new(Service::new(Shared(&vol), NoRemote, &mut work, &mut topo, *owner().verifying_key().as_bytes(), device()));
+    let mut c = PackagesClient::new(Loop(&svc));
+    let good = build(&Spec::acme(), &author());
+    let hex = |b: &[u8]| -> String { azos_pkg::Package::parse(b).unwrap().id().iter().map(|x| format!("{x:02x}")).collect() };
+    let mut files = Files { vol: &vol, named: vec![(b"/fat/ACME.AZP", good.clone())], next: 0 };
+    assert_eq!(run(&["install", "/fat/ACME.AZP"], &mut files, &mut c).0, Ok(0));
+
+    // The file is given another staged name: the name it lists by is still the signed one.
+    let staged = vol.borrow().staged()[0].clone().into_bytes();
+    let bytes = vol.borrow_mut().files.remove(&staged).unwrap();
+    vol.borrow_mut().files.insert(b"/fat/PKG/0BADF00D.AZP".to_vec(), bytes);
+    let (r, out) = run(&["list"], &mut files, &mut c);
+    assert_eq!((r, out), (Ok(0), listing(&[("acme-vision", "1.2.0", &hex(&good))])));
+
+    // A head signed by nobody the topology names lists as such, beside the good one.
+    let mut other = Spec::acme();
+    other.name = "acme-forged".into();
+    let forged = build(&other, &stranger());
+    vol.borrow_mut().files.insert(b"/fat/PKG/0000F00D.AZP".to_vec(), forged.clone());
+    let (r, out) = run(&["list"], &mut files, &mut c);
+    assert_eq!(r, Ok(0));
+    assert!(!out.contains("acme-forged"), "{out}");
+    assert!(out.contains(&format!("(signature does not verify: signer) {}", hex(&forged))), "{out}");
+    assert!(out.contains(&format!("{:<34}{:<26}{}", "acme-vision", "1.2.0", hex(&good))), "{out}");
+
+    // The words themselves: the forged file is first in the directory.
+    assert_eq!(c.listed(0, 0).unwrap()[0], status(step::ROW, LISTED_UNVERIFIED));
+    assert_eq!(c.listed(0, 1).unwrap(), [0; 4]);
+    assert_eq!(c.listed(1, 0).unwrap()[0], status(step::ROW, LISTED_VERIFIED));
+    assert_eq!(c.listed(2, 0).unwrap(), [0; 4]);
+    assert_eq!(c.listed(0, 2).unwrap()[0], status(step::BAD_ARG, 1));
 }
 
 #[test]
@@ -252,7 +336,7 @@ fn the_outdated_and_upgrade_commands_are_read_exactly() {
     }
 }
 
-/// `pkg outdated` and `pkg upgrade` through the installer: the report, the
+/// `azpkg outdated` and `azpkg upgrade` through the installer: the report, the
 /// upgrade of what is behind, and what a refusal prints.
 #[test]
 fn the_tool_reports_what_is_outdated_and_upgrades_it() {

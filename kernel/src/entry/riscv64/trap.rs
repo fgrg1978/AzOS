@@ -9,25 +9,6 @@ use azos_syscall_api::services::{Disposition, KernelFault};
 use crate::*;
 use azos_arch::trap;
 
-// Past the shipped syscall table, so the probe arm cannot collide with one. The spin is long enough for the local timer.
-#[cfg(all(target_arch = "riscv64", feature = "irq-in-syscall-probe"))]
-pub(crate) const PROBE_IRQ_IN_SYSCALL_NR: usize = 4_000_000;
-
-#[cfg(all(target_arch = "riscv64", feature = "irq-in-syscall-probe"))]
-pub(crate) fn probe_irq_in_syscall() -> usize {
-    use azos_arch::Interrupts;
-    azos_arch::ARCH.enable_all();
-    let tick_before = azos_actuation::watchdog::ticks();
-    let hz = azos_time::TIMER_FREQ;
-    let deadline = azos_arch::ARCH.now_ticks() + hz / 20; // ~50 ms
-    while azos_arch::ARCH.now_ticks() < deadline {}
-    let tick_after = azos_actuation::watchdog::ticks();
-    kprintln!("[IRQ-PROBE] tick_before={} tick_after={} advanced={}",
-        tick_before, tick_after, tick_after > tick_before);
-    0
-}
-
-
 /// `a0..a5` in, `a1..a6` out.
 #[cfg(target_arch = "riscv64")]
 pub(crate) struct EcallRegs<'a>(&'a mut TrapFrame);
@@ -130,17 +111,14 @@ impl ArchFrame for TrapFrame {
         signal_return(self, from_syscall);
     }
 
-    #[inline]
-    fn irq_stack_intact(cpu: usize) -> bool {
-        super::irq::irq_stack_intact(cpu)
+    #[inline(always)]
+    fn arch_page_fault(&mut self) -> bool {
+        false
     }
 
-    #[cfg(feature = "irq-in-syscall-probe")]
-    fn probe(num: u64) -> Option<u64> {
-        (num == PROBE_IRQ_IN_SYSCALL_NR as u64).then(|| probe_irq_in_syscall() as u64)
-    }
-
-    /// Cause 2 from U-mode with FS Off is the first touch of the F/D file: give it the file and retry.
+    /// Cause 2 from U-mode is a first touch: of the vector unit (VS Off, a vector instruction), then of the F/D file
+    /// (FS Off). Each gives the task its state and retries; a vector FP instruction takes both, one trap each. A hart
+    /// with no F/D file has none to give.
     fn arch_exception(&mut self) -> Disposition {
         let cause = self.scause as usize;
         // A misaligned load or store, AMO included, taken in S-mode.
@@ -152,7 +130,11 @@ impl ArchFrame for TrapFrame {
             self.sepc = pc as _;
             return Disposition::Resume;
         }
-        if cause == 2 && self.came_from_user() && azos_sched::fp::first_use(self as *mut Self as usize, self.sstatus as u64) {
+        #[cfg(feature = "rvv")]
+        if cause == 2 && self.came_from_user() && super::fp::first_use(self) {
+            return Disposition::Resume;
+        }
+        if cause == 2 && self.came_from_user() && azos_arch::ext::user_isa::has_fd() && azos_sched::fp::first_use(self as *mut Self as usize, self.sstatus as u64) {
             return Disposition::Resume;
         }
         Disposition::Default

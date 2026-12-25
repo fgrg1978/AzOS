@@ -30,17 +30,15 @@ pub(super) fn irq_arm(frame: &mut TrapFrame) {
     azos_syscall::trap::irq::arm::<Kernel, TrapFrame>(frame, handle_irq);
 }
 
-/// Arm the EL1 virtual timer for periodic ticks and record the period so
-/// [`handle_irq`] can keep re-arming it. Call AFTER GIC distributor +
-/// redistributor + CPU-interface init and `enable_ppi(0, TIMER_PPI_ENABLED)`, BEFORE
-/// unmasking IRQs — `kernel_main` is the only caller.
-pub fn arm_periodic_timer(period_ticks: u64) {
+/// Arm this PE's virtual timer for its first tick; [`handle_irq`] re-arms it.
+/// After its GIC CPU interface and timer PPI are set up, before IRQs are unmasked.
+pub fn arm_periodic_timer() {
     use azos_arch::{Cpu, ARCH};
-    TICK_PERIOD.store(period_ticks, Ordering::Relaxed);
+    TICK_ARMED.store(true, Ordering::Relaxed);
     let now = ARCH.now_ticks();
     // Through `timebase`, which records what this core programmed: a task
     // blocking on a timer deadline compares against that record.
-    azos_time::program_at(0, now.wrapping_add(period_ticks));
+    azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
 }
 
 /// Keep the pattern live in v8 across local timer interrupts. A single asm
@@ -159,7 +157,6 @@ fn handle_irq(_frame: &mut TrapFrame) {
     // GICv3 §4.2: a spurious read (nothing was actually pending) must NOT be
     // deactivated: there is nothing to complete.
     let Some(intid) = CHIP.claim(cpu as u32) else { return };
-    const INTID_EL1_VIRT_TIMER: u32 = azos_arch::irq::gic::PPI_VIRT_TIMER; // PPI 27
     // SGI 0 — this kernel's cross-core IPI, both for the scheduler's own
     // cross-CPU wake doorbell (`crates/core/sched::scheduler::cpu_enqueue_locked`
     // → `arch-api::Interrupts::send_ipi` → `arch-aarch64::api_impl`'s
@@ -224,14 +221,14 @@ fn handle_irq(_frame: &mut TrapFrame) {
         return;
     }
 
-    if intid == INTID_EL1_VIRT_TIMER {
+    if intid == azos_arch::irq::gic::virt_timer_ppi() {
         // The sampling profiler (Kconfig `PROFILER`): the interrupted code.
         crate::prof::on_tick(|| interrupted(_frame));
         // Kconfig `KHEAP_MTE_ASYNC`: this CPU's own tag-check fault flag, one register read; absent in the other modes.
         if azos_limits::KHEAP_MTE_ASYNC {
             azos_mm::kheap::tags_poll();
         }
-        // Re-arm BEFORE EOI, not after. PPI 27 is level-triggered on
+        // Re-arm BEFORE EOI, not after. The line is level-triggered on
         // CNTV_CTL_EL0.ISTATUS, which stays asserted until CNTV_CVAL_EL0
         // moves past CNTVCT_EL0 — EOI only deactivates the GIC's record of
         // the interrupt, not the timer line itself. EOI-then-rearm leaves
@@ -245,12 +242,12 @@ fn handle_irq(_frame: &mut TrapFrame) {
         // earlier, is programmed after the wake sweep below (ONESHOT). Not folded into one write here: before the sweep the
         // nearest deadline is the one that just expired, and programming a
         // past instant would leave the line asserted.
-        let period = TICK_PERIOD.load(Ordering::Relaxed);
+        let armed = TICK_ARMED.load(Ordering::Relaxed);
         let mut now = 0u64;
-        if period != 0 {
+        if armed {
             use azos_arch::{Cpu, ARCH};
             now = ARCH.now_ticks();
-            azos_time::program_at(0, now.wrapping_add(period));
+            azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
         }
         let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
         if let Some(slot) = TICK_PER_HART.get(cpu) {
@@ -275,11 +272,11 @@ fn handle_irq(_frame: &mut TrapFrame) {
         // The nearest remaining timer
         // sleeper, when it is earlier than the tick programmed above — what
         // riscv64's handler gets from `set_next_tick_smart`. Without it this
-        // handler programmed `now + period` unconditionally, and a sleeper on
+        // handler programmed one period out unconditionally, and a sleeper on
         // a hart that stayed busy woke at the next tick (the `lat:` rows'
         // ~1790 of 2000 late periods). `oneshot-canary` compiles it out.
         #[cfg(not(feature = "oneshot-canary"))]
-        if period != 0 {
+        if armed {
             if let Some(d) = azos_sched::nearest_timer_deadline() {
                 azos_time::arm_if_earlier(d);
             }
@@ -299,7 +296,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         request_resched();
         // Done: the tick does not walk the device ladder below (K1 L10: it
         // ran the LPI, virtio, input, sound and user-SPI tests on every tick,
-        // and a driver that claimed INTID 27 would have acted on the timer).
+        // and a driver that claimed the tick's INTID would have acted on the timer).
         CHIP.complete(cpu as u32, intid);
         return;
     }
@@ -316,7 +313,8 @@ fn handle_irq(_frame: &mut TrapFrame) {
             counter.fetch_add(1, Ordering::Release);
         }
         // The device that owns the vector (`boot::line_handlers`), registered under the LPI's INTID with the slot as its token.
-        if crate::boot::line_handlers::dispatch(intid) {
+        // No kernel driver: a function ring 3 drives.
+        if crate::boot::line_handlers::serve(intid).unwrap_or_else(|| azos_ipc::irq_msi_dispatch(slot as u32)) {
             request_resched();
         }
         CHIP.complete(cpu as u32, intid);

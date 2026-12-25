@@ -62,6 +62,12 @@ fn latch_failsafe(asserted: bool) {
     }
 }
 
+/// How long the cancel gesture is held.
+const LAND_CANCEL_HOLD_MS: u64 = 1_000;
+
+/// How long a fresh link and matching sticks are seen before the pilot takes back a landing the lost link started.
+const LINK_BACK_MS: u64 = 500;
+
 /// The ESCs of a flight that is over. A zero an armed ESC refused is not left standing: they are disarmed, which asks again through the holding write. The flight is disarmed already, so this cuts nothing a person or a crash did not.
 /// An ESC that refuses both is asked again on every tick, and the first refusal takes the e-stop.
 fn zero_escs() {
@@ -120,6 +126,8 @@ pub fn flight_control_task(_: usize) {
     use azos_flight::*;
     use azos_ahrs::{CH_ATTITUDE, CH_IMU};
 
+    /// The stick sample is no older than this to count in the cancel gesture.
+    const RC_FRESH_US: u64 = 200_000;
     /// Design rate, 1 kHz. The tickless grid wakes slower than this.
     const FLIGHT_TICK_INTERVAL: u64 = TIMER_FREQ / 1000;
     #[inline]
@@ -134,6 +142,11 @@ pub fn flight_control_task(_: usize) {
     let mut last_time = azos_time::now();
     let mut contained = ContainedPanics::new();
     let mut pilot_disarm = StickDisarm::default();
+    // The mode before a landing, and how far the pilot's cancel has come.
+    let mut land_prior: Option<FlightMode> = None;
+    // The landing under way began with a lost RC link: a fresh link may end it.
+    let mut link_landing = false;
+    let mut cancel = azos_actuation::liveness::Cancel::default();
 
     loop {
         FLIGHT_TICKS.fetch_add(1, Ordering::Relaxed);
@@ -154,10 +167,53 @@ pub fn flight_control_task(_: usize) {
         // The timer found the wheel loops dead and this loop alive, or a task found a cause to come down: land, with the ESCs up. Each records its own cause.
         if (estop::take_land_request() || fault_stop::waiting()) && armed && azos_flight::flight_mode() != azos_flight::FlightMode::Land {
             azos_records::kerr!("[FLIGHT] landing asked for: Land");
+            let prior = azos_flight::flight_mode();
             if !come_down(azos_flight::FlightMode::Land) {
                 flight_tick_sleep();
                 continue;
             }
+            land_prior = Some(prior);
+        }
+        if armed && azos_flight::flight_mode() != azos_flight::FlightMode::Land {
+            azos_actuation::estop::land_clear();
+        }
+        if !armed || azos_flight::flight_mode() != azos_flight::FlightMode::Land || !estop::landing() {
+            land_prior = None;
+            link_landing = false;
+            cancel = azos_actuation::liveness::Cancel::default();
+        }
+        // The pilot may end a landing once the loops have been calm long enough: a deliberate gesture on a fresh link, held, arms the cancel. A landing a lost RC link started ends with a fresh link held for a moment. Either way the controls change hands when the sticks are back at centre with the throttle where the landing holds it; until then the landing goes on.
+        let calm_since = azos_actuation::estop::ground_calm_since().filter(|_| azos_limits::ESTOP_LAND_CALM_MS != 0);
+        // Not one a fault of the machine asked for: that one ends on the ground, or with a person's stop.
+        let hand_back = match (land_prior.filter(|_| !fault_stop::waiting()), link_landing, calm_since) {
+            (Some(prior), true, _) => Some((prior, None)),
+            (Some(prior), false, Some(calm_since)) => Some((prior, Some(calm_since))),
+            _ => None,
+        };
+        match hand_back {
+            Some((prior, stall_calm)) => {
+                let pilot_now = azos_time::now();
+                let rc = CH_RC_INPUT.read().val;
+                let (roll, pitch, yaw) = (rc.channel_signed(RC_CH_ROLL), rc.channel_signed(RC_CH_PITCH), rc.channel_signed(RC_CH_YAW));
+                let calm_ticks = azos_time::TIMER_FREQ.saturating_mul(azos_limits::ESTOP_LAND_CALM_MS as u64) / 1_000;
+                let sticks = azos_actuation::liveness::Pilot {
+                    calm: stall_calm.map_or(true, |since| azos_actuation::liveness::calm_enough(since, pilot_now, calm_ticks)),
+                    fresh: !rc.failsafe && CH_RC_INPUT.age_us(pilot_now, azos_time::TIMER_FREQ) < RC_FRESH_US,
+                    gesture: stall_calm.is_none() || azos_actuation::liveness::land_cancel_sticks(roll, pitch, yaw),
+                    matched: sticks_match(roll, pitch, yaw, rc.channel_unsigned(RC_CH_THROTTLE) as i32, LAND_THROTTLE as i32),
+                };
+                let hold_ms = if stall_calm.is_none() { LINK_BACK_MS } else { LAND_CANCEL_HOLD_MS };
+                let (next, hand_over) = azos_actuation::liveness::cancel_step(cancel, sticks, pilot_now, azos_time::TIMER_FREQ / 1_000 * hold_ms);
+                cancel = next;
+                if hand_over {
+                    azos_records::kerr!("[FLIGHT] landing cancelled by the pilot");
+                    // Before the mode: a stall between the two asks for a landing of its own.
+                    azos_actuation::estop::land_clear();
+                    azos_flight::set_flight_mode(azos_flight::handback_mode(prior));
+                    land_prior = None;
+                }
+            }
+            None => cancel = azos_actuation::liveness::Cancel::default(),
         }
         // Before the sticks, the attitude and the mixer: a throttle computed from them is written under this number or retracted.
         let permit = azos_common::order::Permit::at(estop::estop_arming());
@@ -223,20 +279,28 @@ pub fn flight_control_task(_: usize) {
             }
             FailsafeAction::Land => {
                 if flight_mode() != FlightMode::Land {
-                    azos_records::kerr!("[FLIGHT] FAILSAFE: Land (attitude loss)");
+                    azos_records::kerr!("[FLIGHT] FAILSAFE: Land (attitude or companion loss)");
+                    let prior = flight_mode();
                     if !come_down(FlightMode::Land) {
                         flight_tick_sleep();
                         continue;
                     }
+                    land_prior = Some(prior);
+                    azos_actuation::estop::request_land();
                 }
             }
             FailsafeAction::RTL => {
                 if flight_mode() != FlightMode::RTL && flight_mode() != FlightMode::Land {
-                    azos_records::kerr!("[FLIGHT] FAILSAFE: RTL (RC link loss)");
-                    if !come_down(FlightMode::RTL) {
+                    // The tree has no home position to return to: the vehicle comes down, and the pilot may take it back once the link is.
+                    azos_records::kerr!("[FLIGHT] FAILSAFE: RC link loss, no home position: Land");
+                    let prior = flight_mode();
+                    if !come_down(FlightMode::Land) {
                         flight_tick_sleep();
                         continue;
                     }
+                    land_prior = Some(prior);
+                    link_landing = true;
+                    azos_actuation::estop::request_land();
                 }
             }
             FailsafeAction::PosHold => {

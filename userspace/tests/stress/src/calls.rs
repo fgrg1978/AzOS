@@ -68,6 +68,7 @@ extern "C" fn client(_z: u64, _top: u64, me: u64) -> ! {
     sys::thread_exit(0)
 }
 
+// covers: SYS_IPC_CALL race death
 pub fn serve(seed: u64, ms: u64) -> ! {
     let mut rng = Rng::new(seed, 0);
     for i in CLIENTS {
@@ -138,6 +139,8 @@ extern "C" fn partner(_z: u64, _top: u64, arg: u64) -> ! {
     sys::thread_exit(0)
 }
 
+// covers: SYS_FUTEX_WAIT race
+// covers: SYS_FUTEX_WAKE race
 pub fn words(ms: u64) -> ! {
     for (i, arg) in [0b01, 0b10, 0b11].into_iter().enumerate() {
         thread(i, partner, arg);

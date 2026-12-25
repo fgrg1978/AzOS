@@ -27,7 +27,7 @@ fn every_served_endpoint_is_classified() {
             }
             seen += 1;
             let ep = c.target.as_str();
-            let in_table = crate::contracts::SERVED.iter().any(|(e, _)| *e == ep.as_bytes());
+            let in_table = crate::contracts::ops_of(ep.as_bytes()).is_some();
             let exempt = NO_INTERFACE.contains(&ep);
             assert!(
                 in_table != exempt,
@@ -60,9 +60,10 @@ fn served_table_names_declared_endpoints() {
             b"endpoint.packages" => azos_topology::builder::PKGD_ROW,
             b"endpoint.vmctl" => azos_topology::builder::VMMD_ROW,
             b"endpoint.input" => azos_topology::builder::INPUTD_ROW,
+            b"endpoint.acpi" => azos_topology::builder::ACPID_ROW,
             b"endpoint.login" => azos_topology::builder::LOGIND_ROW,
             b"endpoint.compositor" => azos_topology::builder::COMPOSITOR_ROW,
-            b"endpoint.pm-ina" | b"endpoint.powermon" => azos_topology::builder::INADRV_ROW,
+            b"endpoint.powermon" => azos_topology::builder::INADRV_ROW,
             b"endpoint.buzzer" => azos_topology::builder::BUZZDRV_ROW,
             b"endpoint.audio" => azos_topology::builder::AUDIOD_ROW,
             b"endpoint.ext4" => azos_topology::builder::EXT4D_ROW,
@@ -70,7 +71,6 @@ fn served_table_names_declared_endpoints() {
             b"endpoint.term" => azos_limits::USERSPACE_TERMD,
             b"endpoint.decisions" => azos_limits::USERSPACE_DECISD,
             b"endpoint.infer" => azos_limits::USERSPACE_MLSRV,
-            b"endpoint.pm-gpio" => azos_limits::USERSPACE_GPIODRV,
             _ => true,
         };
         if row_built {

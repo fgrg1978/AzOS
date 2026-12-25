@@ -33,6 +33,19 @@ static MODE: AtomicU8 = AtomicU8::new(SaveMode::Fxsave as u8);
 static XCR0: AtomicU64 = AtomicU64::new(XCR0_X87 | XCR0_SSE);
 static AREA_BYTES: AtomicUsize = AtomicUsize::new(LEGACY_BYTES);
 
+/// What Kconfig lets ring 3 have: `n` for `X86_XSAVE`, `X86_AVX` or `X86_AVX512F` drops that state and all above it. Zero is FXSAVE.
+pub const fn allowed_xcr0(xsave: bool, avx: bool, avx512f: bool) -> u64 {
+    if !xsave {
+        return 0;
+    }
+    let base = XCR0_X87 | XCR0_SSE;
+    match (avx, avx512f) {
+        (false, _) => base,
+        (true, false) => base | XCR0_AVX,
+        (true, true) => base | XCR0_AVX | XCR0_AVX512,
+    }
+}
+
 pub fn choose_xcr0(supported: u64, max_area: usize, mut size_of: impl FnMut(u64) -> usize) -> Option<(u64, usize)> {
     let base = XCR0_X87 | XCR0_SSE;
     if supported & base != base {
@@ -94,9 +107,20 @@ fn xsetbv(xcr0: u64) {
     }
 }
 
-/// Every CPU runs this. The boot CPU's choice is the system's.
+/// The size of the state this CPU has enabled, which tells the sets of [`choose_xcr0`] apart. What a secondary must share with the boot CPU.
 #[cfg(target_arch = "x86_64")]
-pub fn init_cpu(max_area: usize, use_xsaveopt: bool) -> Result<SaveMode, FpuInitError> {
+pub fn enabled_bytes_this_cpu() -> usize {
+    const CPUID1_ECX_OSXSAVE: u32 = 1 << 27;
+    if cpuid(1, 0).2 & CPUID1_ECX_OSXSAVE == 0 {
+        return LEGACY_BYTES;
+    }
+    cpuid(0xD, 0).1 as usize
+}
+
+/// Every CPU runs this and sets its own registers. The choice of the `boot` CPU is the system's: a CPU that differs is refused later and must not have changed it.
+/// `allowed` is [`allowed_xcr0`].
+#[cfg(target_arch = "x86_64")]
+pub fn init_cpu(max_area: usize, allowed: u64, use_xsaveopt: bool, boot: bool) -> Result<SaveMode, FpuInitError> {
     const CR0_MP: u64 = 1 << 1;
     const CR0_EM: u64 = 1 << 2;
     const CR0_TS: u64 = 1 << 3;
@@ -111,7 +135,14 @@ pub fn init_cpu(max_area: usize, use_xsaveopt: bool) -> Result<SaveMode, FpuInit
     if max_area < needed {
         return Err(FpuInitError::AreaTooSmall { needed, max: max_area });
     }
-    let has_xsave = cpuid(1, 0).2 & CPUID1_ECX_XSAVE != 0;
+    let has_xsave = allowed != 0 && cpuid(1, 0).2 & CPUID1_ECX_XSAVE != 0;
+    let publish = |mode: SaveMode, mask: u64, bytes: usize| {
+        if boot {
+            XCR0.store(mask, Ordering::Relaxed);
+            AREA_BYTES.store(bytes, Ordering::Relaxed);
+            MODE.store(mode as u8, Ordering::Relaxed);
+        }
+    };
     // SAFETY: CPL0 updates that only enable FP/SSE for ring 3. The kernel is soft-float and executes neither.
     unsafe {
         let mut cr0: u64;
@@ -120,7 +151,8 @@ pub fn init_cpu(max_area: usize, use_xsaveopt: bool) -> Result<SaveMode, FpuInit
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+        // Firmware may leave OSXSAVE set: ring 3 would reach registers FXSAVE does not keep apart.
+        cr4 = (cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT) & !CR4_OSXSAVE;
         if has_xsave {
             cr4 |= CR4_OSXSAVE;
         }
@@ -128,15 +160,13 @@ pub fn init_cpu(max_area: usize, use_xsaveopt: bool) -> Result<SaveMode, FpuInit
         core::arch::asm!("fninit", options(nomem, nostack));
     }
     if !has_xsave {
-        MODE.store(SaveMode::Fxsave as u8, Ordering::Relaxed);
-        XCR0.store(XCR0_X87 | XCR0_SSE, Ordering::Relaxed);
-        AREA_BYTES.store(LEGACY_BYTES, Ordering::Relaxed);
+        publish(SaveMode::Fxsave, XCR0_X87 | XCR0_SSE, LEGACY_BYTES);
         return Ok(SaveMode::Fxsave);
     }
     let (eax, _, _, edx) = cpuid(0xD, 0);
     let supported = ((edx as u64) << 32) | eax as u64;
     // CPUID.(0xD,0):EBX is the area size for the XCR0 currently set.
-    let chosen = choose_xcr0(supported, max_area, |m| {
+    let chosen = choose_xcr0(supported & allowed, max_area, |m| {
         xsetbv(m);
         cpuid(0xD, 0).1 as usize
     });
@@ -150,9 +180,7 @@ pub fn init_cpu(max_area: usize, use_xsaveopt: bool) -> Result<SaveMode, FpuInit
     } else {
         SaveMode::Xsave
     };
-    XCR0.store(mask, Ordering::Relaxed);
-    AREA_BYTES.store(bytes, Ordering::Relaxed);
-    MODE.store(mode as u8, Ordering::Relaxed);
+    publish(mode, mask, bytes);
     Ok(mode)
 }
 

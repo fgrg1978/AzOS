@@ -3,7 +3,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-//! Sensors at the topology's `sensor.<n>` instance numbers (`azos_abi::sensor_sample::instance`). Without this extension those numbers stay reserved and a read answers `NOT_READY`.
+//! Sensors at the topology's `sensor.<n>` instance numbers (`azos_devif::sensor::instance`). Without this extension those numbers stay reserved and a read answers `NOT_READY`.
 //! That `NOT_READY` is what a capability on one was granted for. The power monitor (instance 9) is the board's I/O.
 
 mod set;

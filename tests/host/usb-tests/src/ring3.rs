@@ -100,7 +100,7 @@ fn bulk_in_lands_in_window() {
     let mut f = Fixture::new(Config::default());
     let claim = f.attach();
     let (mut end, _) = f.open(claim, 0x81);
-    let buf = f.port.mem().alloc_region(4096, 4096, u64::MAX).unwrap();
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
     end.sq.push(Transfer { tag: 7, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(0), len: 8 });
     f.round();
     f.kernel.borrow().rig.hw.inject_in(&f.dev, 1, b"ringthre");
@@ -116,7 +116,7 @@ fn bulk_out_reaches_device() {
     let mut f = Fixture::new(Config::default());
     let claim = f.attach();
     let (mut end, _) = f.open(claim, 0x02);
-    let buf = f.port.mem().alloc_region(4096, 4096, u64::MAX).unwrap();
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
     buf.write_bytes(0, b"to the stick");
     end.sq.push(Transfer { tag: 1, dir: Dir::Out, setup: [0; 8], buf: buf.bus_at(0), len: 12 });
     let c = f.reap(&mut end);
@@ -130,7 +130,7 @@ fn noncoherent_sync_by_bridge() {
     let claim = f.attach();
     let (mut out, _) = f.open(claim, 0x02);
     let (mut inn, _) = f.open(claim, 0x81);
-    let buf = f.port.mem().alloc_region(4096, 4096, u64::MAX).unwrap();
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
     buf.write_bytes(0, b"dirty line");
     out.sq.push(Transfer { tag: 1, dir: Dir::Out, setup: [0; 8], buf: buf.bus_at(0), len: 10 });
     assert_eq!(f.reap(&mut out).status, Status::Ok);
@@ -229,6 +229,131 @@ fn unplug_detaches_claim() {
         }
     }
     panic!("no detach event");
+}
+
+/// Unplugged with one transfer at the controller and one the driver queues after: both complete as disconnected before the
+/// `Detach`, the claim is refused from then on, and the device plugged in again is a new claim whose pipe runs nothing stale.
+#[test]
+fn unplug_fails_queued_transfers() {
+    let mut f = Fixture::new(Config::default());
+    let claim = f.attach();
+    let (mut end, id) = f.open(claim, 0x81);
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
+    end.sq.push(Transfer { tag: 5, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(0), len: 8 });
+    f.round();
+    f.kernel.borrow().rig.hw.detach_root(1);
+    end.sq.push(Transfer { tag: 6, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(64), len: 8 });
+    f.port.pump();
+    let mut detached = false;
+    for _ in 0..200 {
+        f.turns(1);
+        if let Some(Event::Detach { claim: c }) = f.port.next_event() {
+            assert_eq!(c, claim);
+            detached = true;
+            break;
+        }
+    }
+    assert!(detached, "no detach event");
+    let mut done: Vec<(u32, Status)> = std::iter::from_fn(|| end.cq.pop()).map(|c| (c.tag, c.status)).collect();
+    done.sort_by_key(|d| d.0);
+    assert_eq!(done, [(5, Status::Disconnected), (6, Status::Disconnected)]);
+    assert_eq!(f.port.session(claim).info(0).code, DENIED, "a removed device's claim still answers");
+    drop(end);
+
+    f.kernel.borrow().rig.hw.attach_root(1, vendor_device());
+    let again = f.attach();
+    assert_ne!(again, claim);
+    let (mut end, id2) = f.open(again, 0x81);
+    assert_eq!(id, id2);
+    f.round();
+    f.round();
+    assert!(end.cq.pop().is_none(), "the new pipe answered a transfer of the removed device");
+}
+
+/// A driver that reads no completion after an unplug, with its completion ring full and more queued: the gone pipe and the claim's
+/// slot are freed after a bounded number of pumps, the answers it never made room for are counted, it takes one strike, and the
+/// device plugged in again is offered and gets the same pipe.
+#[test]
+fn stuck_driver_frees_gone_pipe() {
+    let mut f = Fixture::new(Config::default());
+    let claim = f.attach();
+    let (mut end, id) = f.open(claim, 0x81);
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
+    let depth = azos_usb::PIPE_DEPTH as u32;
+    for tag in 0..2 * depth {
+        assert!(matches!(end.sq.push(Transfer { tag, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(0), len: 8 }), azos_rings::Push::Pushed));
+        if tag + 1 == depth {
+            f.port.pump();
+            f.turns(1);
+        }
+    }
+    f.port.pump();
+    let before = f.kernel.borrow().bridge.strikes();
+    f.kernel.borrow().rig.hw.detach_root(1);
+    let view = f.kernel.borrow().view;
+    let mut pumps = 0;
+    while view.evt().len() == 0 {
+        assert!(pumps < 400, "the Detach waits for ever on a driver that reads nothing");
+        f.turns(1);
+        pumps += 1;
+    }
+    let lost = f.kernel.borrow().bridge.lost();
+    assert!(lost > 0, "nothing was owed: the scene did not stall");
+    assert_eq!(f.kernel.borrow().bridge.strikes(), before + 1);
+    assert_eq!(f.port.next_event(), Some(Event::Detach { claim }));
+    let answered = std::iter::from_fn(|| end.cq.pop()).inspect(|c| assert_eq!(c.status, Status::Disconnected)).count() as u32;
+    assert_eq!(answered + lost, 2 * depth, "an owed answer was neither given nor counted");
+    drop(end);
+
+    f.kernel.borrow().rig.hw.attach_root(1, vendor_device());
+    let again = f.attach();
+    let (_end, id2) = f.open(again, 0x81);
+    assert_eq!(id, id2);
+}
+
+/// A driver that has not read the `Detach` yet queues an OUT for the removed device, then opens a pipe of another device and gets the
+/// same id: that device receives nothing. A transfer queued for the open it has now does reach it.
+#[test]
+fn stale_transfer_skips_reused_pipe() {
+    use azos_usb::ring3::wire::{encode_sub, decode_sub};
+    let mut f = Fixture::new(Config::default());
+    let first = f.attach();
+    let other = vendor_device();
+    f.kernel.borrow().rig.hw.attach_root(2, other.clone());
+    let second = f.attach();
+    assert_ne!(first.slot(), second.slot());
+    let (mut end, id) = f.open(first, 0x02);
+    let buf = f.port.mem(first).alloc_region(4096, 4096, u64::MAX).unwrap();
+    buf.write_bytes(0, b"for the first");
+    let view = f.kernel.borrow().view;
+    f.kernel.borrow().rig.hw.detach_root(1);
+    for _ in 0..200 {
+        f.turns(1);
+        if view.evt().len() != 0 {
+            break;
+        }
+    }
+    assert_eq!(view.evt().len(), 1, "no detach event");
+
+    let t = Transfer { tag: 9, dir: Dir::Out, setup: [0; 8], buf: buf.bus_at(0), len: 13 };
+    assert!(matches!(end.sq.push(t), azos_rings::Push::Pushed));
+    f.port.pump();
+    assert_eq!(view.sub(id as usize).len(), 1, "the late transfer is not in the ring");
+    let strikes = f.kernel.borrow().bridge.strikes();
+    let o = f.port.session(second).pipe_open(0x02);
+    assert_eq!((o.code, o.value), (OK, id as u32), "the id is not reused: the scene is not the one under test");
+    f.turns(8);
+    assert!(other.borrow().out_log.is_empty(), "the second device received data meant for the first");
+    assert_eq!(view.sub(id as usize).len(), 0);
+    assert_eq!(f.kernel.borrow().bridge.strikes(), strikes, "a late transfer is no breach of the contract");
+
+    // The removed device had the first open of the id, this one the second.
+    let now = encode_sub(id, 2, &t);
+    assert_eq!(decode_sub(now), Some((id, 2, t)));
+    view.sub(id as usize).try_push(&now);
+    f.turns(8);
+    assert_eq!(other.borrow().out_log.len(), 1);
+    assert_eq!(f.port.next_event(), Some(Event::Detach { claim: first }));
 }
 
 #[test]

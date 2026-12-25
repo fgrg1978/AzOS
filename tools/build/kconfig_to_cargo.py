@@ -137,8 +137,9 @@ X86_64_REQUIRE_FEATURES: dict[str, tuple[list[str], list[str]]] = {
 
 # riscv64: the level's codegen features. Zaamo/Zalrsc are the A extension
 # (implied by the triple; spelled out as .cargo/config.toml always has).
-# F, D and V never reach global codegen: the kernel and the user images are
-# soft-float (`riscv64imac-unknown-none-elf`, `riscv64imac-unknown-azos`).
+# F, D and V never come from here: the kernel is soft-float
+# (`riscv64imac-unknown-none-elf`), and a user image has F and D when its
+# target spec says so (Kconfig RV_USER_LP64D, sdk/targets/riscv64gc-unknown-azos.json).
 RISCV64_BASE_FEATURES: list[str] = ["zaamo", "zalrsc"]
 # `require` on these compiles them in everywhere (the K1's old K1_ISA).
 RISCV64_REQUIRE_FEATURES: dict[str, str] = {
@@ -858,6 +859,18 @@ def arch_target(cfg: dict[str, str]) -> str:
     return DEFAULT_TARGET
 
 
+# rustc knows the LLVM feature that works around Cortex-A53 erratum 835769 only in a target description: named with
+# `-C target-feature` it warns in every crate. The file keeps the built-in target's name, and so the output directory's.
+A53_835769_TARGET = "arch/aarch64/boot/aarch64-unknown-none-softfloat.json"
+
+
+def target_args(cfg: dict[str, str]) -> str:
+    """The `--target` words of a kernel build."""
+    if cfg.get("CONFIG_ARCH_AARCH64") == "y" and cfg.get("CONFIG_A64_ERRATUM_835769") == "y":
+        return f"-Zjson-target-spec --target {A53_835769_TARGET}"
+    return f"--target {arch_target(cfg)}"
+
+
 def enabled_features(cfg: dict[str, str]) -> list[str]:
     """Return a deduplicated, ordered list of cargo features to enable.
 
@@ -1011,8 +1024,7 @@ def main() -> int:
     parts: list[str] = []
 
     # --target (always emitted; defaults to riscv64 if not set)
-    target = arch_target(cfg)
-    parts.append(f"--target {target}")
+    parts.append(target_args(cfg))
 
     # --features: the kernel has no `default` list, so this is every feature
     # (and a selection's test hooks after them)

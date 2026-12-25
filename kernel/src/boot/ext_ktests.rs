@@ -65,7 +65,7 @@ azos_ktest::ktest! {
 
 azos_ktest::ktest! {
     fn ext_robot_sensors_are_attached_at_their_topology_numbers() {
-        use azos_abi::sensor_sample::instance as n;
+        use azos_devif::sensor::instance as n;
         use azos_drv_base::sensors::{self, Sensor};
         use azos_robot_sensors as r;
         let is = |i: u32, want: &'static Sensor| sensors::get(i).is_some_and(|got| core::ptr::eq(&*got, want));

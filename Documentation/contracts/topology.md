@@ -56,6 +56,7 @@ Every rule is checked at step 7. The rules whose `always` field is set are the o
 | `agent-row-needs-egress-limit` | an agent whose class has no egress limit below full |
 | `safe-row-minimal-authority` | a `safe = true` row that is not the name server or log sink, or holds more than they need |
 | `pressure-service-needs-reserve` | the pressure service without locked frames and a CPU profile of its own |
+| `install-target-installer-only` | a grant on `block.install_target` by any row but `INSTALL.ELF`: its holder may have the kernel ask the person at the machine for a whole disk |
 | `required-row-system` | a `required = true` row that is not platform code the component manager starts at boot |
 | `pressure-service-holds-only-its-list` | a Domain grant (`victim.<ROW>`) held by any row but the `[pressure_service]` task, by it for a row it does not end, or with rights other than `READ` and `WRITE`; and any other Domain grant of that task |
 | `bus-actuator-outside-actuation-row` | a ring-3 row that is not an actuation row holding `WRITE` on an I2C or SPI device the topology marks `class = "actuator"` on any grant |
@@ -126,6 +127,7 @@ bounds with checked arithmetic: a hostile header refuses the image and never res
 | `FileSizeOverMemSize` | `p_filesz` is larger than `p_memsz` |
 | `FileRangeOutOfBlob` | the file range overflows or leaves the image |
 | `Descending` | it starts below the previous segment's end |
+| `UnderAligned` | its `p_align` is below the kernel's page: linked for a smaller granule |
 | `SharedPageMixedPerms` | it shares a page with the previous segment under different permissions |
 | `ExecMapsHeaders` | an executable file range covers the ELF or program headers |
 | `Span` | a position-independent foreign image does not fit between the guard and the lowest address something else owns |

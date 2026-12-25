@@ -26,3 +26,4 @@ tools/gate/{ipv6_fw_row.sh,ipv6_tcp_row.sh}	net-stack
 tools/gate/rows/net-stack.{sh,tsv,d/**}	net-stack
 tools/gate/ci/area/net-stack.sh	net-stack
 tools/lint/areas/net-stack/**	net-stack
+tools/gate/dns_peer.py	net-stack

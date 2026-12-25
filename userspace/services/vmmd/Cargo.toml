@@ -9,6 +9,7 @@ description = "The AzOS virtual-machine monitor, ring 3 (hypervisor plan H1): th
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_abi = { path = "../../../crates/core/abi" }
+azos_fdt_write = { path = "../../../crates/lib/fdt-write" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_rings = { path = "../../../crates/core/rings" }
 azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }

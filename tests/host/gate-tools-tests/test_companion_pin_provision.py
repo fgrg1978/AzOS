@@ -12,6 +12,7 @@ ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 sys.path.insert(0, os.path.join(ROOT, "tools/sign"))
 sys.path.insert(0, os.path.join(ROOT, "tools/lib"))
 import companion_pin_provision  # noqa: E402
+import azos_records  # noqa: E402  (on the path since the import above)
 
 TOOL = os.path.join(ROOT, "tools/sign/companion_pin_provision.py")
 VECTORS = os.path.join(ROOT, "tests/host/aead-link-tests/vectors.json")
@@ -83,16 +84,20 @@ class NobodyYet(unittest.TestCase):
             want = companion_pin_provision.nobody_record(bytes.fromhex(vectors()["board_seed"]))
             self.assertEqual(len(want), 92)
             with open(image, "r+b") as f:
-                self.assertEqual(f.read().count(want), 1)
+                self.assertEqual(f.read().count(want), 2, "the device sector is kept twice")
                 sectors = f.tell() // 512
-                f.seek(32)  # a FAT32 volume that ends before the tail
-                f.write((sectors - 8).to_bytes(4, "little"))
+                f.seek(11)  # a FAT32 volume that ends before the tail
+                f.write((512).to_bytes(2, "little"))
+                f.seek(32)
+                f.write((sectors - azos_records.TAIL_SECTORS).to_bytes(4, "little"))
                 f.seek(510)
                 f.write(b"\x55\xaa")
             tool = os.path.join(ROOT, "tools/sign/device_provision.py")
             subprocess.run([sys.executable, tool, image], capture_output=True, check=True)
             with open(image, "rb") as f:
-                self.assertEqual(f.read().count(want), 1)
+                self.assertEqual(f.read().count(want), 2)
+                sector, _ = azos_records.read_pair(f, sectors - azos_records.TAIL_SECTORS, azos_records.DEVICE_COPIES)
+            self.assertEqual((sector[:4], sector[128:128 + len(want)]), (b"KDEV", want))
 
 
 class RandomSeed(unittest.TestCase):
@@ -128,7 +133,7 @@ class NothingSharedLeaves(unittest.TestCase):
             with open(image, "rb") as f:
                 data = f.read()
             sectors = [i for i in range(0, len(data), 512) if any(data[i:i + 512])]
-            self.assertEqual([(s - sectors[0]) // 512 for s in sectors], [0, companion_pin_provision.DEVICE_SECTOR])
+            self.assertEqual([(s - sectors[0]) // 512 for s in sectors], [0, *azos_records.DEVICE_COPIES])
 
 
 if __name__ == "__main__":

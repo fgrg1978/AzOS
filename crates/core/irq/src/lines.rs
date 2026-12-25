@@ -17,6 +17,27 @@ pub const IRQ_LINE_BITS: u32 = 10;
 /// The generation a binding capability carries: the low bits of its line's descriptor era, never 0 (a bound era is odd).
 pub const IRQ_GEN_MAX: u32 = (1 << (31 - IRQ_LINE_BITS)) - 1;
 
+/// A message-signalled slot that is vector `k` of the PCI function `rid`: bits 0 to 10 are `k` (a table has at most 2048
+/// entries), 11 to 26 the requester id. Bit 31 is every message-signalled slot's.
+const FUNCTION_SLOT: u32 = 0b11 << 30;
+const VECTOR_BITS: u32 = 11;
+/// Numbers a function's message binding may have, from 1.
+pub const MESSAGE_GEN_MAX: u32 = !FUNCTION_SLOT;
+/// The line whose sweep is that of every message's handle: 0, which nothing binds.
+pub const MESSAGE_SWEEP: u32 = 0;
+
+pub const fn function_slot(rid: u16, k: u16) -> Option<u32> {
+    if (k as u32) < 1 << VECTOR_BITS { Some(FUNCTION_SLOT | (rid as u32) << VECTOR_BITS | k as u32) } else { None }
+}
+
+/// The function and the vector `slot` names, if it is one.
+pub const fn slot_function(slot: u32) -> Option<(u16, u16)> {
+    if slot & FUNCTION_SLOT != FUNCTION_SLOT {
+        return None;
+    }
+    Some(((slot >> VECTOR_BITS) as u16, (slot & ((1 << VECTOR_BITS) - 1)) as u16))
+}
+
 /// Wired lines that can hold a binding: the descriptors, up to what a capability's line field names. Line `n` has its entry at index `n`.
 pub const WIRED_LINES: usize = if azos_limits::IRQ_DESC_MAX < 1 << IRQ_LINE_BITS { azos_limits::IRQ_DESC_MAX } else { 1 << IRQ_LINE_BITS };
 /// Message-signalled bindings: a slot's vectors at most, after the wired entries.
@@ -185,6 +206,8 @@ pub struct MsiEntry {
     /// Deliveries dropped since the last throttle, still waiting on [`msi_dropped`].
     pub msi_dropped: u32,
     pub domain: u32,
+    /// The number of a function's message ([`slot_function`]); 0 for a slot the topology names.
+    pub gen: u32,
     /// The vector or identity.
     pub hw: u32,
     pub owner: u32,
@@ -203,7 +226,7 @@ pub struct MsiEntry {
 impl MsiEntry {
     pub const fn empty() -> Self {
         Self {
-            active: false, serial: 0, irq: 0, home: 0, throttled: false, throttled_at: 0, moved: false, msi_dropped: 0, domain: 0, hw: 0, owner: 0, port: 0,
+            active: false, serial: 0, irq: 0, home: 0, throttled: false, throttled_at: 0, moved: false, msi_dropped: 0, domain: 0, gen: 0, hw: 0, owner: 0, port: 0,
             epoch: 0, key: 0, cpu: 0, budgeted: false, shared: false, place: 0, lost: false,
         }
     }
@@ -217,7 +240,7 @@ impl MsiEntry {
     pub fn view(&self) -> IrqBinding {
         IrqBinding {
             active: self.active, serial: self.serial, irq: self.irq, home: self.home, throttled: self.throttled, moved: self.moved,
-            msi_dropped: self.msi_dropped, domain: self.domain, msi: true, hw: self.hw, owner_task: self.owner, port: self.port,
+            msi_dropped: self.msi_dropped, domain: self.domain, msi: true, gen: self.gen, hw: self.hw, owner_task: self.owner, port: self.port,
             epoch: self.epoch, key: self.key, cpu: self.cpu, budgeted: self.budgeted, shared: self.shared, place: self.place,
             lost: self.lost, ..IrqBinding::empty()
         }
@@ -235,12 +258,14 @@ pub struct BindingTable {
     wired: [Entry; WIRED_LINES],
     msis: [MsiEntry; MSI_BINDINGS],
     last_serial: u64,
+    /// The number the last function's message took.
+    last_message: u32,
     /// The line whose earlier capabilities are being revoked: no bind of it meanwhile, and no second sweep.
     sweeping: Option<u32>,
 }
 
 impl BindingTable {
-    const EMPTY: Self = Self { wired: [Entry::empty(); WIRED_LINES], msis: [MsiEntry::empty(); MSI_BINDINGS], last_serial: 0, sweeping: None };
+    const EMPTY: Self = Self { wired: [Entry::empty(); WIRED_LINES], msis: [MsiEntry::empty(); MSI_BINDINGS], last_serial: 0, last_message: 0, sweeping: None };
 
     /// The binding of wired line `irq`.
     pub fn wired(&self, irq: u32) -> Option<&Entry> {
@@ -507,13 +532,27 @@ pub fn generation_live(irq: u32, serial: u64) -> bool {
     table.sweeping != Some(irq) && table.wired(irq).is_some_and(|e| e.serial == serial)
 }
 
+/// The number the last function's message took, for a host test of the wrap.
+#[cfg(not(target_os = "none"))]
+pub fn set_messages_taken_for_tests(n: u32) {
+    IRQ_BINDINGS.lock_irqsave().last_message = n;
+}
+
+/// A copy of the first live message-signalled binding `f` accepts.
+pub fn message_where(f: impl Fn(&IrqBinding) -> bool) -> Option<IrqBinding> {
+    IRQ_BINDINGS.lock_irqsave().msis.iter().filter(|m| m.active).map(MsiEntry::view).find(|b| f(b))
+}
+
 /// Return the replaced binding and the new binding's capability generation and kernel serial. A wired line's generation is its descriptor's
 /// era. When the era comes round to a generation an old capability may still carry, the line is reserved and every capability of it is
 /// revoked, without the binding lock, before the new binding is stored. A charge the bind took and then lost to the descriptor goes back
 /// through `refund`.
+/// The binding of a function's vector takes a number of its own, which its handle carries; before the numbers come round, the handles of
+/// every message are revoked, and a driver that still holds one binds its vector again.
 pub fn store_with_wrap(
     fresh: IrqBinding, mut purge_line: impl FnMut(u32), charge: impl FnOnce(u32) -> bool, refund: impl FnOnce(u32),
 ) -> Result<(IrqBinding, u32, u64), StoreError> {
+    let message = fresh.msi && slot_function(fresh.irq).is_some();
     let mut bindings = IRQ_BINDINGS.lock_irqsave();
     if bindings.sweeping == Some(fresh.irq) {
         return Err(StoreError::Sweeping);
@@ -521,7 +560,9 @@ pub fn store_with_wrap(
     let (i, existing) = match wired_index(fresh.irq).filter(|_| !fresh.msi) {
         Some(i) => (i, bindings.wired[i].active),
         None if fresh.msi => {
-            match bindings.msis.iter().position(|m| m.active && m.irq == fresh.irq && m.owner == fresh.owner_task) {
+            // One device writes the message of a function's vector, so one task holds it, as a line.
+            let single = message && !cfg!(feature = "msi-vector-shared-canary");
+            match bindings.msis.iter().position(|m| m.active && m.irq == fresh.irq && (single || m.owner == fresh.owner_task)) {
                 Some(at) => (WIRED_LINES + at, true),
                 None => (WIRED_LINES + bindings.msis.iter().position(|m| !m.active).ok_or(StoreError::Full)?, false),
             }
@@ -532,7 +573,12 @@ pub fn store_with_wrap(
     if existing && was.owner_task != fresh.owner_task && !cfg!(feature = "irq-store-takes-busy-canary") {
         return Err(StoreError::Busy);
     }
-    if !fresh.msi && bindings.sweeping.is_some() && DESCS.would_wrap(fresh.irq, IRQ_GEN_MAX, existing) {
+    let wraps = |t: &BindingTable| match message {
+        true => t.last_message >= MESSAGE_GEN_MAX,
+        false => !fresh.msi && DESCS.would_wrap(fresh.irq, IRQ_GEN_MAX, existing),
+    };
+    let swept = if message { MESSAGE_SWEEP } else { fresh.irq };
+    if bindings.sweeping.is_some() && wraps(&bindings) {
         return Err(StoreError::Sweeping);
     }
     let mut domain = was.domain;
@@ -544,14 +590,24 @@ pub fn store_with_wrap(
             return Err(StoreError::Quota);
         }
     }
-    if !fresh.msi && DESCS.would_wrap(fresh.irq, IRQ_GEN_MAX, existing) {
+    if wraps(&bindings) {
         // The old binding stays whole, in its descriptor and its entry, until the capabilities of the generation about to come round are gone.
-        bindings.sweeping = Some(fresh.irq);
+        bindings.sweeping = Some(swept);
         drop(bindings);
-        purge_line(fresh.irq);
+        purge_line(swept);
         azos_decision::record(Rule::LineGrant, Verdict::Place, fresh.owner_task, [u64::from(fresh.irq), 0, azos_decision::numbers::LineWhy::SlotWrapped.code()]);
         bindings = IRQ_BINDINGS.lock_irqsave();
         bindings.sweeping = None;
+        if message {
+            bindings.last_message = 0;
+        }
+        if message && !existing && bindings.serial(i).is_some() {
+            // Another slot's bind took the free entry meanwhile.
+            if !cfg!(feature = "irq-store-skips-charge-canary") {
+                refund(domain);
+            }
+            return Err(StoreError::Busy);
+        }
         if existing && bindings.serial(i) != Some(was.serial) {
             // Exit or unbind won while the sweep ran. Its binding must stay gone.
             return Err(StoreError::Busy);
@@ -567,6 +623,10 @@ pub fn store_with_wrap(
         return Err(StoreError::CpuGone);
     }
     let mut gen = 0;
+    if message {
+        bindings.last_message += 1;
+        gen = bindings.last_message;
+    }
     if !fresh.msi {
         let spec = Spec {
             owner: fresh.owner_task, port: fresh.port, epoch: fresh.epoch, key: fresh.key, cpu, budgeted: fresh.budgeted,
@@ -593,7 +653,7 @@ pub fn store_with_wrap(
     let serial = bindings.last_serial;
     if fresh.msi {
         bindings.msis[i - WIRED_LINES] = MsiEntry {
-            active: true, serial, irq: fresh.irq, home: fresh.home, domain, hw: fresh.hw, owner: fresh.owner_task, port: fresh.port,
+            active: true, serial, irq: fresh.irq, home: fresh.home, domain, gen, hw: fresh.hw, owner: fresh.owner_task, port: fresh.port,
             epoch: fresh.epoch, key: fresh.key, cpu: fresh.cpu, budgeted: fresh.budgeted, shared: fresh.shared, place: fresh.place,
             ..MsiEntry::empty()
         };
@@ -683,6 +743,14 @@ pub fn ack_delivered<C: IrqChip>(chip: &C, tid: u32, port: u32) -> usize {
         at = end;
     }
     acked
+}
+
+/// The ACK of a PCI function's message by the generation of its binding, whoever holds its handle. There is nothing to unmask:
+/// [`Ack::Held`] while the owner's reservation is throttled and messages are dropped.
+pub fn ack_message(gen: u32) -> Result<Ack, StaleBinding> {
+    let bindings = IRQ_BINDINGS.lock_irqsave();
+    let e = bindings.msis.iter().find(|m| m.active && gen != 0 && m.gen == gen).ok_or(StaleBinding)?;
+    Ok(if e.throttled { Ack::Held } else { Ack::Unmask })
 }
 
 /// A line `owner` was told of and has not acknowledged. It is masked: it rings no more until then.

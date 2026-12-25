@@ -15,7 +15,7 @@ pub(crate) fn await_server(caller_idx: usize, caller_tid: u32, ep_raw: u64, dead
     if !azos_limits::LAZY_START {
         return Err(REFUSED);
     }
-    let raw = crate::caps::open_handle(caller_tid, ep_raw).map_err(|_| REFUSED)?.to_word();
+    let raw = crate::caps::peek_handle(caller_tid, ep_raw).ok_or(REFUSED)?.to_word();
     let (ep, name, n) = azos_ipc::endpoint::unserved_name(caller_tid, raw).ok_or(REFUSED)?;
     let topo = azos_topology::get().ok_or(REFUSED)?;
     let LazyGate::Wake(row) = topo.lazy_call_gate(&name[..n], deadline_ns) else { return Err(REFUSED) };

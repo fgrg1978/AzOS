@@ -311,6 +311,8 @@ pub trait Scanout: Sync {
     fn copy_rect(&self, src: &[AtomicU8], stride: u32, top: u32, rect: Rect) -> bool;
     /// `rect` was drawn. A source that scans a copy runs its flip hook. A scanout the CPU draws into directly does nothing.
     fn flip(&self, rect: Rect);
+    /// One look by whoever watches the display: `Some(beat)`, the milliseconds a still picture may go before the display is asked whether it is alive (0: never). Answers the milliseconds to the next look, `None` for a display that needs none. `None`: nobody watches any more.
+    fn service(&self, beat_ms: Option<u32>) -> Option<u64>;
     /// A panic owns the screen. Nothing may draw over it.
     fn panic_active(&self) -> bool;
     /// Stop drawing the kernel's text console. `false` when it was stopped already.

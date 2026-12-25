@@ -28,6 +28,7 @@ impl ArchEntry for Entry {
     fn kernel_cmdline(&self, fw_table: usize, out: &mut [u8]) -> Option<usize> {
         crate::boot_hooks::kernel_cmdline(fw_table, out)
     }
+    fn boot_partition(&self) -> Option<azos_arch_api::BootPartition> { crate::boot_hooks::boot_partition() }
     fn irqchip_probe(&self, fw: &Self::Firmware) { crate::boot_hooks::irqchip_probe(fw) }
     fn timer_probe(&self, fw: &Self::Firmware) { crate::boot_hooks::timer_probe(fw) }
     fn cpu_features(&self, fw: &Self::Firmware) { crate::boot_hooks::cpu_features(fw) }
@@ -73,13 +74,19 @@ impl ArchEntry for Entry {
         crate::boot::spin_patch::patch(text_start, text_end)
     }
     fn cpu_commitments(&self) -> (u64, u64) {
-        // XCR0 sizes and lays out every saved FP state; PCID and INVPCID key the
-        // address space switch. A `require`d SMEP, SMAP or UMIP is a guard every CPU must have.
+        // The enabled FP state sizes and lays out every saved one, and XSAVEOPT saves it;
+        // PCID and INVPCID key the address space switch. A `require`d SMEP, SMAP or UMIP is a guard every CPU must have.
         use azos_arch_api::isa::x86_64 as p;
         let mut f = azos_arch::cpu::features::detect();
         f.smap &= !(canary!("x86-ap-smap-absent") && ap_is_last());
         let guards = azos_arch::cpu::guards::required_present(&azos_arch::cpu::guards::user_guards(&f, p::SMEP, p::SMAP, p::UMIP));
-        (azos_arch::fp::xcr0(), f.pcid as u64 | (f.invpcid as u64) << 1 | guards << 2)
+        (azos_arch::fp::enabled_bytes_this_cpu() as u64,
+         f.pcid as u64 | (f.invpcid as u64) << 1 | guards << 2 | (p::XSAVEOPT.gate(f.xsaveopt) as u64) << 5)
+    }
+
+    /// From this CPU's own CPUID and MSRs; every CPU applies the boot CPU's plan.
+    fn open_defects(&self) -> (u64, bool) {
+        azos_arch::ext::mitigations::exposure_this_cpu(&crate::boot_hooks::mitigation_policies())
     }
 
     fn wake_secondaries(&self, num_cpus: usize) {
@@ -106,15 +113,15 @@ impl ArchEntry for Entry {
 
     fn secondary_irq_init(&self, cpu: usize) {
         azos_arch::irq::apic::init_local(cpu);
+        crate::entry::x86_64::ext::mca::start_this_cpu(cpu);
         azos_arch::pmu::start_this_cpu();
         azos_irq::user_irq::hart_ready(cpu as u32);
     }
 
     fn secondary_timer_init(&self, _cpu: usize) {
         azos_arch::timer::init_local();
-        let period = crate::entry::x86_64::irq::TICK_PERIOD.load(core::sync::atomic::Ordering::Relaxed);
-        if period != 0 {
-            crate::entry::x86_64::irq::arm_periodic_timer(period);
+        if crate::entry::x86_64::irq::TICK_ARMED.load(core::sync::atomic::Ordering::Relaxed) {
+            crate::entry::x86_64::irq::arm_periodic_timer();
         }
     }
 

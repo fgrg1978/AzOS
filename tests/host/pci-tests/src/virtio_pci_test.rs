@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-#[path = "../../../../crates/drivers/virtio/src/virtio/pci.rs"]
+#[path = "../../../../crates/drivers/virtio-pci/src/transport.rs"]
 mod virtio_pci;
 
 use azos_drvkit::Width;
@@ -317,7 +317,7 @@ fn init_runs_the_full_handshake_and_ends_driver_ok() {
     dev.mmio_poke_device_features(0, 0xffff_ffff);
     dev.mmio_poke_device_features(1, 0x1);
 
-    dev.init(&clock(), 0, 0).expect("full handshake must succeed when VERSION_1 is offered");
+    dev.init(&clock(), 0).expect("full handshake must succeed when VERSION_1 is offered");
     assert_eq!(dev.mmio_read_status(), STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
 }
 
@@ -354,7 +354,7 @@ fn begin_stops_at_features_ok_and_set_driver_ok_finishes() {
     dev.mmio_poke_device_features(0, 0xffff_ffff);
     dev.mmio_poke_device_features(1, 0x1);
 
-    dev.begin(&clock(), 0, 0).expect("VERSION_1 offered");
+    dev.begin(&clock(), 0, false).expect("VERSION_1 offered");
     assert_eq!(dev.mmio_read_status() & STATUS_DRIVER_OK, 0,
         "queues are set up between FEATURES_OK and DRIVER_OK; begin must not set DRIVER_OK");
     assert_ne!(dev.mmio_read_status() & STATUS_FEATURES_OK, 0);
@@ -362,6 +362,42 @@ fn begin_stops_at_features_ok_and_set_driver_ok_finishes() {
     assert_ne!(dev.mmio_read_status() & STATUS_DRIVER_OK, 0);
     assert!(dev.reset(&clock()));
     assert_eq!(dev.mmio_read_status(), 0);
+}
+
+/// The common transport over PCI: a queue is taken with its vector, and a kept doorbell rings without selecting the queue again.
+#[test]
+fn transport_rings_kept_doorbells() {
+    use azos_drvkit::fake::Access;
+    let mut dev = make_device();
+    dev.mmio_poke_num_queues(2);
+    dev.mmio_poke_queue_size(64);
+    dev.mmio_poke_queue_notify_off(0, 3);
+    assert_eq!((dev.queue_max(1), dev.queue_max(2)), (64, 0));
+    assert_eq!(dev.window(), 0, "the BAR's own address");
+    assert!(dev.keep_doorbells(2));
+    dev.queue_vector = 1;
+    assert!(dev.start_queue(1, 16, [0x1000_0000, 0x1000_1000, 0x1000_2000]));
+    assert_eq!((dev.mmio_read_queue_size(), dev.mmio_read_queue_msix_vector()), (16, 1));
+    dev.mmio_window().flat.take_log();
+    dev.notify(1);
+    dev.notify(2);
+    let log = dev.mmio_window().flat.take_log();
+    let at = NOTIFY_OFF as usize + 3 * NOTIFY_MULT as usize;
+    assert_eq!(log.len(), 1, "no doorbell was kept for queue 2");
+    assert!(matches!(log[0], Access::Write { off, width: 2, val: 1 } if off == at));
+    assert!(!dev.keep_doorbells(MAX_DOORBELLS as u16 + 1));
+    dev.mmio_poke_queue_notify_off(0, 0x1000);
+    assert!(!dev.keep_doorbells(1), "outside the notify window");
+}
+
+/// A device an IOMMU stands in front of must take the unit's addresses (virtio 1.2 section 6, bit 33).
+#[test]
+fn translated_device_needs_platform_access() {
+    let mut dev = make_device();
+    dev.mmio_poke_device_features(1, 0x1);
+    assert_eq!(dev.begin(&clock(), 0, true), Err(NegotiateError::NoPlatformAccess));
+    dev.mmio_poke_device_features(1, 0x3);
+    assert_eq!(dev.begin(&clock(), 0, true).map(|f| f.accepted), Ok(0x3 << 32));
 }
 
 /// A 1 MHz clock that moves 1 us per read, so a wait for `RESET_WAIT_US` gives up after that many polls.
@@ -376,16 +412,16 @@ fn clock() -> azos_drvkit::fake::FakeTicks {
 fn reset_reports_a_silent_device() {
     let mut dev = make_device();
     dev.mmio_poke_device_features(1, 0x1);
-    dev.init(&clock(), 0, 0).unwrap();
+    dev.init(&clock(), 0).unwrap();
     dev.mmio_window().reset_lag.set(50);
     assert!(dev.reset(&clock()), "a device that takes 50 reads is waited for");
     assert_eq!(dev.status(), 0);
 
-    dev.init(&clock(), 0, 0).unwrap();
+    dev.init(&clock(), 0).unwrap();
     dev.mmio_window().reset_lag.set(u32::MAX);
     assert!(!dev.reset(&clock()), "status never read 0");
     assert_ne!(dev.status(), 0);
-    assert_eq!(dev.begin(&clock(), 0, 0), Err(NegotiateError::ResetTimeout));
+    assert_eq!(dev.begin(&clock(), 0, false), Err(NegotiateError::ResetTimeout));
 }
 
 /// A driver that gives its device up leaves it unable to master the bus even when it never confirms the reset.
@@ -400,13 +436,13 @@ fn give_up_turns_the_master_off_and_waits_for_the_reset() {
     let info = azos_pci::probe_function(&mut bus, Bdf::new(0, 3, 0)).unwrap();
     let mut dev = make_device();
     dev.mmio_poke_device_features(1, 0x1);
-    dev.init(&clock(), 0, 0).unwrap();
+    dev.init(&clock(), 0).unwrap();
     assert!(dev.give_up(&mut bus, &info, &clock()));
     assert_eq!(bus.funcs[3].as_ref().unwrap().command(), azos_pci::CMD_MEM_SPACE);
     assert_eq!(dev.status(), 0);
 
     bus.funcs[3].as_mut().unwrap().write_u16(azos_pci::OFF_COMMAND, azos_pci::CMD_BUS_MASTER);
-    dev.init(&clock(), 0, 0).unwrap();
+    dev.init(&clock(), 0).unwrap();
     dev.mmio_window().reset_lag.set(u32::MAX);
     assert!(!dev.give_up(&mut bus, &info, &clock()), "a silent device is reported");
     assert_eq!(bus.funcs[3].as_ref().unwrap().command() & azos_pci::CMD_BUS_MASTER, 0);
@@ -471,4 +507,18 @@ fn config_window_size_is_exact() {
     assert!(!dev.device_cfg_holds(0x101));
     assert_eq!(dev.status_offset(), COMMON_OFF as usize + 0x14);
     let _: fn(&azos_pci::FunctionInfo, u8) -> u64 = bar_size;
+}
+
+/// The capabilities read through a mapped page are the function's; past the page there is nothing.
+#[test]
+fn config_page_names_the_bar() {
+    let cfg = build_caps();
+    let page = azos_drvkit::fake::FakeMmio::<256>::new();
+    for (i, &b) in cfg.bytes.iter().enumerate() {
+        page.poke8(i, b);
+    }
+    let page = ConfigPage::new(page, 256);
+    let at = Bdf::new(0, 0, 0);
+    assert_eq!(find_virtio_caps(&page, at), find_virtio_caps(&cfg, at));
+    assert_eq!(page.read32(at, 256), u32::MAX);
 }

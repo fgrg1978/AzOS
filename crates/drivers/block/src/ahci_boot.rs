@@ -33,17 +33,19 @@ where
         kprintln!("[AHCI] controller {} not used: BAR {} is not a memory BAR", f.bdf, ABAR);
         return false;
     }
-    let mut route = Lease::new(route, R::release_quiesced).disarmed_by(crate::ahci::disarm);
+    let mut route = Lease::new(route, R::release_quiesced).disarmed_by(&crate::ahci::disarm);
     // One MSI, programmed before the HBA's interrupts are enabled (the driver enables them last).
     let token = f.msi.and_then(|msi| {
         if !route.prepare(1) {
             return None;
         }
-        let (addr, data) = route.target(0);
-        if let Err(e) = azos_dma::registry::domain_for(Some(f.bdf.requester_id())).allow_msi(addr) {
-            kprintln!("[AHCI] controller {} polled: its DMA domain refused the MSI doorbell: {:?}", f.bdf, e);
-            return None;
-        }
+        let (addr, data) = match azos_dma::registry::domain_for(Some(f.bdf.requester_id())).message(route.target(0)) {
+            Ok(message) => message,
+            Err(e) => {
+                kprintln!("[AHCI] controller {} polled: its DMA domain refused the MSI doorbell: {:?}", f.bdf, e);
+                return None;
+            }
+        };
         (azos_pci::program_msi(cfg, f.bdf, &msi, addr, data) && azos_pci::msi_is_enabled(cfg, f.bdf, &msi))
             .then(|| route.isr_token(0))
     });

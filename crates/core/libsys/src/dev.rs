@@ -183,7 +183,12 @@ pub fn sensor_read(ep: azos_abi::cap::HandleWord, buf: &mut [u8]) -> Result<Samp
     Ok(s)
 }
 
-/// Publish the sensor behind `ep` into this task's vDSO page ([`crate::vdso_task_map`] first). `Ok(false)`: bound, but no interrupt-safe source, so the slot stays unpublished.
+/// Value `index` of the record of the sensor behind `ep` (`READ`): what it measures, its place and its scale. `UNSUPPORTED` past the last.
+pub fn sensor_describe(ep: azos_abi::cap::HandleWord, index: u32) -> Result<sensor::Channel, u32> {
+    value(SensorClient::new(Ep(ep)).describe(index))
+}
+
+/// Publish the sensor behind `ep` into this task's vDSO page ([`crate::vdso_task_map`] first). `Ok(false)`: only `read` samples it, and the slot stays unpublished.
 pub fn sensor_bind_vdso(ep: azos_abi::cap::HandleWord) -> Result<bool, u32> {
     value(SensorClient::new(Ep(ep)).bind_vdso())
 }
@@ -205,9 +210,9 @@ impl FrameBuffer {
 
 /// A [`FrameBuffer`] of at least `bytes` (ask with [`frame_buffer_bytes`]). `FAULT` if the object could not be made or mapped.
 pub fn frame_buffer(bytes: usize) -> Result<FrameBuffer, u32> {
-    let pages = bytes.div_ceil(crate::PAGE_SIZE).max(1);
+    let pages = bytes.div_ceil(crate::page_size()).max(1);
     let (cap, base) = crate::mem::create_mapped(pages as u64, crate::SHM_RW).map_err(|_| outcome::FAULT)?;
-    Ok(FrameBuffer { cap: cap.into_raw(), base: base.as_ptr(), bytes: pages * crate::PAGE_SIZE })
+    Ok(FrameBuffer { cap: cap.into_raw(), base: base.as_ptr(), bytes: pages * crate::page_size() })
 }
 
 impl Drop for FrameBuffer {
@@ -247,7 +252,7 @@ pub fn keys_login_report(ep: azos_abi::cap::HandleWord, kind: u32, admitted: boo
 }
 
 /// Arm this Domain's one-shot grant for `user`, admitted by this task. The next `SPAWN_F_USER` spawn is that user's session.
-pub fn keys_login_grant(ep: azos_abi::cap::HandleWord, user: &[u8]) -> Result<u32, u32> {
+pub fn keys_login_grant(ep: azos_abi::cap::HandleWord, user: &[u8]) -> Result<u64, u32> {
     let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
     value(KeysClient::new(Ep(ep)).login_grant(user))
 }
@@ -257,19 +262,19 @@ pub fn keys_login_drop(ep: azos_abi::cap::HandleWord, end_session: bool) -> Resu
     value(KeysClient::new(Ep(ep)).login_drop(end_session as u32))
 }
 
-/// Run `f` with a read-write memory object the keys server can touch, `input` copied to its start, mapped at the pointer. One page, or the whole pages of a longer input in one contiguous run. Released before return.
-fn with_key_buf<R>(input: &[u8], f: impl FnOnce(*const u8, Cap<keys::KeyBuf>) -> Result<R, u32>) -> Result<R, u32> {
+/// Run `f` with a read-write memory object the kernel can touch, `input` copied to its start, mapped at the pointer. One page, or the whole pages of a longer input in one contiguous run. Released before return.
+fn with_buf<T, R>(input: &[u8], f: impl FnOnce(*const u8, Cap<T>) -> Result<R, u32>) -> Result<R, u32> {
     use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
     if input.len() > keys::KEX_INPUT_MAX {
         return Err(outcome::BAD_ARGUMENT);
     }
-    let pages = input.len().div_ceil(crate::PAGE_SIZE).max(1);
+    let pages = input.len().div_ceil(crate::page_size()).max(1);
     let kind = if pages > 1 { SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT } else { 0 };
     let (cap, base) = crate::mem::create_mapped(pages as u64, crate::SHM_RW | kind).map_err(|_| outcome::FAULT)?;
     // SAFETY: `base` is the start of a `pages`-page read-write mapping this task owns until the release below, and `input` fits in it.
-    let mapped = unsafe { core::slice::from_raw_parts_mut(base.as_ptr(), pages * crate::PAGE_SIZE) };
+    let mapped = unsafe { core::slice::from_raw_parts_mut(base.as_ptr(), pages * crate::page_size()) };
     mapped[..input.len()].copy_from_slice(input);
-    let result = f(mapped.as_mut_ptr(), Cap::<keys::KeyBuf>::from_raw(cap.raw()));
+    let result = f(mapped.as_mut_ptr(), Cap::<T>::from_raw(cap.raw()));
     // The exchange input ends with the shared secret, including when signing fails.
     crate::rand::wipe(&mut mapped[..input.len()]);
     let _ = crate::mem::release(cap);
@@ -303,11 +308,33 @@ pub fn keys_sign_kex(ep: azos_abi::cap::HandleWord, key: u32, input: &[u8]) -> R
     signed(input, |cap| KeysClient::new(Ep(ep)).sign_kex(key, cap, input.len() as u32))
 }
 
+/// One transaction with the I2C device of `ep`: send `out` (needs `WRITE` when not empty), then read `back` (`READ`) after a repeated start. At most [`i2c::TRANSFER_MAX`] bytes together, fewer where the build says so.
+/// The error is the outcome code, and with `FAULT` how the bus failed ([`i2c::fault`]), else 0. `back` is written only by a transfer that worked.
+pub fn i2c_transfer(ep: azos_abi::cap::HandleWord, out: &[u8], back: &mut [u8]) -> Result<(), (u32, u32)> {
+    if out.len() + back.len() > i2c::TRANSFER_MAX {
+        return Err((outcome::BAD_ARGUMENT, 0));
+    }
+    let mut why = 0;
+    let done = with_buf(out, |base, cap| match I2cClient::new(Ep(ep)).transfer(out.len() as u32, back.len() as u32, cap) {
+        Ok(o) if o.is_ok() => {
+            // SAFETY: `base` is the mapping `with_buf` holds until it returns, a page at least; the kernel wrote `back.len()` bytes at its start.
+            unsafe { core::ptr::copy_nonoverlapping(base, back.as_mut_ptr(), back.len()) };
+            Ok(())
+        }
+        Ok(o) => {
+            why = o.value;
+            Err(o.code)
+        }
+        Err(_) => Err(outcome::NO_SERVER),
+    });
+    done.map_err(|code| (code, why))
+}
+
 fn signed(input: &[u8], call: impl FnOnce(Cap<keys::KeyBuf>) -> azos_idl::Result<Out<u32>>) -> Result<[u8; keys::SIG_BYTES], u32> {
-    with_key_buf(input, |base, cap| match call(cap) {
+    with_buf(input, |base, cap| match call(cap) {
         Ok(o) if o.is_ok() => {
             let mut sig = [0u8; keys::SIG_BYTES];
-            // SAFETY: `base` is the mapping `with_key_buf` holds until it returns; the kernel wrote the signature at its start.
+            // SAFETY: `base` is the mapping `with_buf` holds until it returns; the kernel wrote the signature at its start.
             unsafe { core::ptr::copy_nonoverlapping(base, sig.as_mut_ptr(), keys::SIG_BYTES) };
             Ok(sig)
         }
@@ -324,7 +351,7 @@ pub fn keys_login_prove(ep: azos_abi::cap::HandleWord, user: &[u8], key: &[u8; 3
     proof[..32].copy_from_slice(key);
     proof[32..64].copy_from_slice(session_id);
     proof[64..].copy_from_slice(signature);
-    with_key_buf(&proof, |_, cap| match KeysClient::new(Ep(ep)).login_prove(cap, user) {
+    with_buf(&proof, |_, cap| match KeysClient::new(Ep(ep)).login_prove(cap, user) {
         Ok(o) if o.is_ok() => Ok(()),
         Ok(o) => Err(o.code),
         Err(_) => Err(outcome::NO_SERVER),

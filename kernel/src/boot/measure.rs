@@ -79,13 +79,15 @@ pub(crate) fn chain_cdi(seed: &[u8; 32]) -> Option<Cdi> {
     LOG.lock().cdi(seed)
 }
 
-/// The boot's stages are all in: seal the log and record the chain's digest. Once, at the end of boot.
+/// The boot's stages are all in: seal the log, close their PCRs and record the chain's digest. Once, at the end of boot, after the keystore root was read under them.
 pub(crate) fn finish() {
     let (digest, events, complete) = {
         let mut log = LOG.lock();
         log.seal();
         (log.digest(), log.events().len(), log.complete())
     };
+    #[cfg(feature = "tpm")]
+    super::tpm::close_stages();
     let verdict = if complete { Verdict::Admit } else { Verdict::Refuse };
     azos_decision::record(Rule::MeasuredBoot, verdict, 0, [CHAIN_RECORD, digest_prefix(&digest), events as u64]);
     kprintln!("[MEASURE] chain of {} stages, digest {:016x}", events, digest_prefix(&digest));

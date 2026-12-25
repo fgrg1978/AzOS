@@ -3,8 +3,10 @@
 //! Ring-3 reader: public and admin as one namespace. Mappings may be read-only, and a read does no system call.
 //! A read makes up to [`RETRIES`] attempts per region across rebuilds or writer contention.
 #![no_std]
+#![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
+use core::sync::atomic::AtomicU64;
 
 pub use azos_inspect::{Class, Error, Hist, Kind, Name, NodeId, NodeInfo, Region, Str, Value, FORMAT_VERSION};
 pub use azos_inspect::Reader;
@@ -40,18 +42,9 @@ impl<'a> Inspector<'a> {
         Ok(Inspector { public, admin })
     }
 
-    /// Mappings the caller already made, as `(address, bytes)`.
-    /// # Safety
-    /// As [`Region::from_raw`], for both.
-    pub unsafe fn from_mapped(public: (*const u8, usize), admin: Option<(*const u8, usize)>) -> Result<Inspector<'a>, Error> {
-        // SAFETY: the caller's contract.
-        let public = unsafe { Region::from_raw(public.0, public.1)? };
-        let admin = match admin {
-            // SAFETY: as above.
-            Some((p, n)) => Some(unsafe { Region::from_raw(p, n)? }),
-            None => None,
-        };
-        Inspector::new(public, admin)
+    /// [`Inspector::new`] over the words of mappings the caller already made (libsys `inspect_map`).
+    pub fn from_words(public: &'a [AtomicU64], admin: Option<&'a [AtomicU64]>) -> Result<Inspector<'a>, Error> {
+        Inspector::new(Region::from_atomics(public), admin.map(Region::from_atomics))
     }
 
     /// Whether the admin region is open.

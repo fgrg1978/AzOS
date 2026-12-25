@@ -9,8 +9,8 @@ pub(crate) fn wire_virtio_input_irq() {
     crate::boot::hwbus::settle(&[]);
     let n = azos_drv_virtio::virtio::input::device_count();
     for i in 0..n {
-        let Some((slot, base, kind)) = azos_drv_virtio::virtio::input::device(i) else { continue };
-        let Some(line) = crate::boot_hooks::virtio_mmio_line(slot, base) else {
+        let Some((slot, _, kind)) = azos_drv_virtio::virtio::input::device(i) else { continue };
+        let Some(line) = super::blk_irq::virtio_line(slot) else {
             kprintln!("[VIRTIO-INPUT] no interrupt line for slot {}: idle", slot);
             continue;
         };

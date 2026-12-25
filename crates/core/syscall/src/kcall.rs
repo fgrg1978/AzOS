@@ -63,10 +63,15 @@ pub enum Purpose {
 /// Call `name` with no capability of the running task, so that task gains no handle.
 /// Under containment only [`Purpose::Observe`] is sent. Unbadged, moves no capability.
 pub fn call_named(name: &[u8], purpose: Purpose, msg: &mut MsgDesc) -> Result<(), i64> {
+    call_named_badged(name, purpose, 0, msg)
+}
+
+/// [`call_named`] with the badge a server reads the kernel's rights from (0: none).
+pub fn call_named_badged(name: &[u8], purpose: Purpose, badge: u32, msg: &mut MsgDesc) -> Result<(), i64> {
     admit_blocking()?;
     let r = azos_ipc::endpoint::endpoint_ref_by_name(name).ok_or(Status::Refused.to_syscall_ret())?;
     let req = *msg;
-    match crate::ipc_v2::call_v2_kernel(r, purpose == Purpose::Observe, &req, msg) {
+    match crate::ipc_v2::call_v2_kernel(r, purpose == Purpose::Observe, badge, &req, msg) {
         0 => open_reply_caps(azos_sched::current_task_tid(), msg),
         e => Err(e),
     }

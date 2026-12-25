@@ -15,6 +15,7 @@ topology: dry boot on 1 hart	2	the kernel boots and the simulator checks its rec
 topology: dry boot on 4 harts	2	the kernel boots and the simulator checks its records
 sh: power-off keeps a written file (rv)	2	the first boot writes the file and the second reads it back
 sh: power-off keeps a written file (arm)	2	the first boot writes the file and the second reads it back
+sh: power-off keeps a written file (x86)	2	the first boot writes the file and the second reads it back
 usb: crash log exported to the stick (rv)	2	the guest exports the files and the host checks the volume
 usb: crash log exported to the stick (arm)	2	the guest exports the files and the host checks the volume
 power-off: the log ring is drained (rv)	2	the first boot queues the record, the second reads it back
@@ -23,3 +24,13 @@ power-off: the log ring is drained (arm)	2	the first boot queues the record, the
 power-off: the log ring is drained (arm), canary	2	the first boot queues the record, the second reads it back
 power-off: the log ring is drained (x86)	2	the first boot queues the record, the second reads it back
 power-off: the log ring is drained (x86), canary	2	the first boot queues the record, the second reads it back
+release: power-off keeps a written file (desktop x86_64)	2	the first boot writes to the volume and the second boots what it left
+release: power-off keeps a written file (desktop x86_64) canary	2	the first boot writes to the volume and the second boots what it left
+release: reboot keeps a written file (server x86_64)	2	the first boot writes to the volume and the second boots what it left
+release: reboot keeps a written file (server x86_64) canary	2	the first boot writes to the volume and the second boots what it left
+release: back after a power cut (desktop x86_64)	2	the first boot writes to the volume and the second boots what it left
+release: back after a power cut (desktop x86_64) canary	2	the first boot writes to the volume and the second boots what it left
+release: back after a power cut (desktop aarch64)	2	the first boot writes to the volume and the second boots what it left
+release: back after a power cut (desktop aarch64) canary	2	the first boot writes to the volume and the second boots what it left
+release: sound played to the host (desktop x86_64)	2	the guest counts the periods played, then the host reads the tone
+release: sound played to the host (desktop x86_64) canary	2	the guest counts the periods played, then the host reads the tone

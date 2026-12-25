@@ -4,6 +4,7 @@
 
 use super::ethernet::{self, ETH_TYPE_IP};
 use super::arp;
+use azos_abi::nic_queue::GENERATION_SPENT;
 use wcet_macro::wcet;
 use core::sync::atomic::AtomicU32;
 use azos_sync::SpinLock;
@@ -213,6 +214,7 @@ struct HeldPacket {
     len: usize,
     mac: [u8; 6],
     ip:  [u8; 4],
+    label: u32,
     data: [u8; ETH_MTU],
 }
 
@@ -224,13 +226,13 @@ struct HeldQueue {
 impl HeldQueue {
     const fn new() -> Self {
         Self {
-            slots: [const { HeldPacket { owner: HELD_FREE, order: 0, len: 0, mac: [0; 6], ip: [0; 4], data: [0; ETH_MTU] } };
+            slots: [const { HeldPacket { owner: HELD_FREE, order: 0, len: 0, mac: [0; 6], ip: [0; 4], label: 0, data: [0; ETH_MTU] } };
                 LOOPBACK_HELD_MAX],
         }
     }
 
     #[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never queues a held packet"))]
-    fn push(&mut self, owner: usize, packet: &[u8], mac: &[u8; 6], ip: &[u8; 4]) -> bool {
+    fn push(&mut self, owner: usize, packet: &[u8], mac: &[u8; 6], ip: &[u8; 4], label: u32) -> bool {
         if packet.len() > ETH_MTU { return false; }
         // An owner's sequence starts over when empty and lasts at most one bounded drain.
         let order = self.slots.iter().filter(|s| s.owner == owner).map(|s| s.order)
@@ -241,16 +243,17 @@ impl HeldQueue {
         slot.len = packet.len();
         slot.mac = *mac;
         slot.ip = *ip;
+        slot.label = label;
         slot.data[..packet.len()].copy_from_slice(packet);
         true
     }
 
     /// The oldest packet `owner` held.
-    fn pop(&mut self, owner: usize, out: &mut [u8; ETH_MTU]) -> Option<(usize, [u8; 6], [u8; 4])> {
+    fn pop(&mut self, owner: usize, out: &mut [u8; ETH_MTU]) -> Option<(usize, [u8; 6], [u8; 4], u32)> {
         let slot = self.slots.iter_mut().filter(|s| s.owner == owner).min_by_key(|s| s.order)?;
         slot.owner = HELD_FREE;
         out[..slot.len].copy_from_slice(&slot.data[..slot.len]);
-        Some((slot.len, slot.mac, slot.ip))
+        Some((slot.len, slot.mac, slot.ip, slot.label))
     }
 
     fn clear(&mut self, owner: usize) {
@@ -264,19 +267,20 @@ static LOOPBACK_HELD: SpinLock<HeldQueue> = SpinLock::new(HeldQueue::new());
 
 /// Hand up what the deliveries before this one on `hart` held, in the order it was sent, until nothing is left. Another hart's packets wait for that hart.
 #[cfg_attr(feature = "loopback-guard-canary", allow(dead_code, reason = "the guard canary never drains the held queue"))]
-fn loopback_drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {
+fn loopback_drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4], u32)) {
     let mut buf = [0u8; ETH_MTU];
     for _ in 0..LOOPBACK_DRAIN_MAX {
         let next = LOOPBACK_HELD.lock().pop(hart, &mut buf);
-        let Some((len, mac, ip)) = next else { return };
-        deliver(&buf[..len], &mac, &ip);
+        let Some((len, mac, ip, label)) = next else { return };
+        deliver(&buf[..len], &mac, &ip, label);
     }
     LOOPBACK_HELD.lock().clear(hart);
 }
 
 /// One level deep per call stack: a packet sent from inside a delivery is held and handed up when the delivery returns, so the stack never grows. `false` when it cannot be held (the hold is full).
+/// `label` is what the sender's data carries ([`Ingress::Loopback`]).
 /// Per hart, with preemption off. `loopback-guard-canary` restores the global flag and the drop; `loopback-preempt-probe` reschedules inside the window.
-fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool {
+fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], label: u32) -> bool {
     #[cfg(not(feature = "loopback-guard-canary"))]
     let _pinned = loopback_pin();
     #[cfg(not(feature = "loopback-guard-canary"))]
@@ -288,16 +292,16 @@ fn loopback_deliver(packet: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) -> bool 
         #[cfg(feature = "loopback-guard-canary")]
         return false;
         #[cfg(not(feature = "loopback-guard-canary"))]
-        return LOOPBACK_HELD.lock().push(hart, packet, our_mac, our_ip);
+        return LOOPBACK_HELD.lock().push(hart, packet, our_mac, our_ip, label);
     }
-    deliver(packet, our_mac, our_ip, Ingress::Loopback);
+    deliver(packet, our_mac, our_ip, Ingress::Loopback { label });
     #[cfg(feature = "loopback-preempt-probe")]
     {
         azos_sync::preempt::set_need_resched();
         drop(azos_sync::critical_section());
     }
     #[cfg(not(feature = "loopback-guard-canary"))]
-    loopback_drain(hart, |p, mac, ip| deliver(p, mac, ip, Ingress::Loopback));
+    loopback_drain(hart, |p, mac, ip, label| deliver(p, mac, ip, Ingress::Loopback { label }));
     active.store(false, Ordering::Release);
     true
 }
@@ -317,7 +321,7 @@ pub(crate) mod loopback_test {
 
     /// What that delivery does when it returns.
     pub(crate) fn close_delivery(hart: usize) {
-        loopback_drain(hart, |p, mac, ip| deliver(p, mac, ip, Ingress::Loopback));
+        loopback_drain(hart, |p, mac, ip, label| deliver(p, mac, ip, Ingress::Loopback { label }));
         LOOPBACK_ACTIVE[hart].store(false, Ordering::Release);
     }
 
@@ -326,11 +330,11 @@ pub(crate) mod loopback_test {
     }
 
     pub(crate) fn hold(hart: usize, packet: &[u8]) -> bool {
-        LOOPBACK_HELD.lock().push(hart, packet, &[0; 6], &[0; 4])
+        LOOPBACK_HELD.lock().push(hart, packet, &[0; 6], &[0; 4], 0)
     }
 
-    pub(crate) fn drain(hart: usize, deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {
-        loopback_drain(hart, deliver);
+    pub(crate) fn drain(hart: usize, mut deliver: impl FnMut(&[u8], &[u8; 6], &[u8; 4])) {
+        loopback_drain(hart, |p, mac, ip, _| deliver(p, mac, ip));
     }
 }
 
@@ -345,6 +349,11 @@ pub fn send(
     payload:  &[u8],
 ) -> i32 {
     send_ecn(our_mac, our_ip, dst_ip, proto, payload, 0)
+}
+
+/// [`send`] of a datagram whose data carries `label`. Only a delivery inside the node keeps it: a frame has no room for one.
+pub(crate) fn send_datagram(our_mac: &[u8; 6], our_ip: &[u8; 4], dst_ip: &[u8; 4], payload: &[u8], label: u32) -> i32 {
+    send_flags(our_mac, our_ip, dst_ip, IP_PROTO_UDP, &[], payload, 0, 0, label)
 }
 
 /// ECT(0) (RFC 3168 §5). The sender reacts to marks, so a router may mark this packet instead of dropping it.
@@ -364,7 +373,7 @@ pub fn send_ecn(
     ecn:      u8,
 ) -> i32 {
     let flags = if proto == IP_PROTO_TCP { IP_FLAG_DF } else { 0 };
-    send_flags(our_mac, our_ip, dst_ip, proto, &[], payload, flags, ecn & ECN_MASK)
+    send_flags(our_mac, our_ip, dst_ip, proto, &[], payload, flags, ecn & ECN_MASK, 0)
 }
 
 /// [`send`] with options already padded to a 32-bit boundary (see [`build_header_with_options`]).
@@ -377,7 +386,7 @@ pub fn send_with_options(
     options:  &[u8],
     payload:  &[u8],
 ) -> i32 {
-    send_flags(our_mac, our_ip, dst_ip, proto, options, payload, 0, 0)
+    send_flags(our_mac, our_ip, dst_ip, proto, options, payload, 0, 0, 0)
 }
 
 fn send_flags(
@@ -389,6 +398,7 @@ fn send_flags(
     payload:  &[u8],
     flags:    u16,
     ecn:      u8,
+    label:    u32,
 ) -> i32 {
     if options.len() % 4 != 0 || options.len() > IP_OPTS_MAX { return -1; }
     let hdr_len   = IpHdr::MIN_SIZE + options.len();
@@ -419,12 +429,12 @@ fn send_flags(
     // With several interfaces, a datagram to another interface's address is delivered as arriving there.
     if let Some((lo_mac, lo_ip)) = loopback_endpoint(our_mac, our_ip, dst_ip) {
         // A TCP ACK over loopback is sent from inside the delivery of the segment it answers: `loopback_deliver` holds it.
-        return if loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip) { 0 } else { -1 };
+        return if loopback_deliver(&ip_payload[..total_len], &lo_mac, &lo_ip, label) { 0 } else { -1 };
     }
 
     // A joined group receives its own send (`IP_MULTICAST_LOOP` default 1). Other hosts are members too, so this still goes out.
     if super::igmp::is_multicast(dst_ip) && super::igmp::is_joined(dst_ip) {
-        let _ = loopback_deliver(&ip_payload[..total_len], our_mac, our_ip);
+        let _ = loopback_deliver(&ip_payload[..total_len], our_mac, our_ip, label);
     }
 
     // Longest prefix (RFC 1122 §3.3.1). No route is -1, not an ARP on whatever link exists.
@@ -446,6 +456,19 @@ fn send_flags(
         }
     };
     emit(&mut frame, total_len, dst_ip, &eg, is_multicast)
+}
+
+/// What a send answers when the NIC's transmit ring is full: `Again`. The frame did not leave and the ring drains, so it is worth another try.
+/// `-1` is every other refusal.
+pub const SEND_FULL: i32 = -(azos_abi::error::Status::Again as i32);
+
+/// The answer of a send whose frame [`net_raw_send`](super::net_raw_send) answered `n` for: 0 once the driver took it.
+pub(crate) fn sent(n: i32) -> i32 {
+    match n {
+        1.. => 0,
+        SEND_FULL => SEND_FULL,
+        _ => -1,
+    }
 }
 
 fn emit(
@@ -489,7 +512,7 @@ fn emit(
     frame[6..12].copy_from_slice(our_mac);
     frame[12..14].copy_from_slice(&ETH_TYPE_IP.to_be_bytes());
 
-    if super::net_raw_send(&frame[..frame_len]) > 0 { 0 } else { -1 }
+    sent(super::net_raw_send(&frame[..frame_len]))
 }
 
 // Numbers start at 1. 0 means none. Lock order: `IFACES`, then `ROUTES`. Neither is held across ARP or a send.
@@ -651,6 +674,23 @@ pub fn iface_attach(nic: u8, mac: [u8; 6], mtu: u16, ip6_link_local: [u8; 16]) -
     Some(slot as IfIndex + 1)
 }
 
+/// How often the NIC of each interface was taken away (`azos_abi::nic_queue::at_generation`), by `ifindex - 1`.
+static GENERATIONS: [AtomicU16; MAX_IFS] = [const { AtomicU16::new(0) }; MAX_IFS];
+
+/// Which NIC the interface has now, or waits for: a capability for the queue of an earlier one is stale.
+pub fn iface_generation(ifindex: IfIndex) -> u16 {
+    let slot = (ifindex as usize).checked_sub(1).and_then(|s| GENERATIONS.get(s));
+    slot.map_or(GENERATION_SPENT, |g| g.load(Ordering::Acquire))
+}
+
+/// NIC `nic` is gone: its interface keeps its number and address for the next one, not its queue's holders. The interface.
+/// The count stops at `GENERATION_SPENT` instead of coming round to a generation an old holder has.
+pub fn iface_left(nic: u8) -> Option<IfIndex> {
+    let slot = with_ifaces(|t| t.iter().position(|i| i.is_some_and(|i| i.nic == nic)))?;
+    let _ = GENERATIONS[slot].fetch_update(Ordering::AcqRel, Ordering::Acquire, |g| (g < GENERATION_SPENT).then_some(g + 1));
+    Some(slot as IfIndex + 1)
+}
+
 pub fn iface_get(ifindex: IfIndex) -> Option<Iface> {
     let slot = (ifindex as usize).checked_sub(1)?;
     with_ifaces(|t| t.get(slot).copied().flatten())
@@ -658,6 +698,11 @@ pub fn iface_get(ifindex: IfIndex) -> Option<Iface> {
 
 pub fn iface_count() -> usize {
     with_ifaces(|t| t.iter().flatten().count())
+}
+
+/// The interface of the driver's NIC number `nic`.
+pub fn iface_by_nic(nic: usize) -> Option<IfIndex> {
+    with_ifaces(|t| t.iter().position(|i| i.is_some_and(|i| i.attached() && i.nic as usize == nic)).map(|s| s as IfIndex + 1))
 }
 
 pub fn iface_by_mac(mac: &[u8; 6]) -> Option<IfIndex> {
@@ -808,6 +853,7 @@ fn best_route(dst: &[u8; 4], default_only: bool) -> Option<Egress> {
 /// Forget every interface and route, so the host seam answers interface 1 again.
 pub fn ifaces_reset_for_test() {
     *IFACES.lock() = [None; MAX_IFS];
+    for g in &GENERATIONS { g.store(0, Ordering::Release); }
     *ROUTES.lock() = [None; MAX_STATIC_ROUTES];
 }
 
@@ -1189,7 +1235,8 @@ pub fn handle(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4]) {
 }
 
 enum Ingress {
-    Loopback,
+    /// `label`: the provenance of a datagram's data, from its sender. A TCP segment's is its sending connection's.
+    Loopback { label: u32 },
     Wire { l2_ours: bool },
 }
 
@@ -1271,7 +1318,10 @@ fn deliver(payload: &[u8], our_mac: &[u8; 6], our_ip: &[u8; 4], ingress: Ingress
     match proto {
         IP_PROTO_ICMP => handle_icmp(&hdr.src, &hdr.dst, data, our_mac, our_ip),
         super::igmp::IP_PROTO_IGMP => super::igmp::handle(data),
-        IP_PROTO_UDP  => super::udp::handle_ingress(&hdr.src, &hdr.dst, data, remote),
+        IP_PROTO_UDP  => match ingress {
+            Ingress::Loopback { label } => super::udp::handle_local(&hdr.src, &hdr.dst, data, label),
+            Ingress::Wire { .. } => super::udp::handle_ingress(&hdr.src, &hdr.dst, data, true),
+        },
         IP_PROTO_TCP  => super::tcp::handle_ingress(&hdr.src, &hdr.dst, data,
                                                      hdr.dscp_ecn & ECN_MASK == ECN_CE, remote),
         _             => {}

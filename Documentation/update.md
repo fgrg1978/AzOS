@@ -11,8 +11,7 @@ Four mechanisms change a running system, from the largest unit to the smallest:
 
 A fifth piece, the rollback floor, makes the first three monotonic. Signed
 application packages, which add programs and topology rows without replacing
-the slot, are described under "Application packages" below; installing one is not
-available in this release. Signature
+the slot, are described under "Application packages" below. Signature
 formats and keys are in [security.md](security.md); the decision records and
 console lines each step writes are in [observability.md](observability.md).
 
@@ -33,7 +32,9 @@ The boot volume has room for two kernel slots and one recovery slot, under these
 | `/fat/KERN_A.BIN`, `/fat/KERN_B.BIN` | Raw kernel binaries of slots A and B; no header |
 | `KERN_A.SIG`, `KERN_B.SIG` | Their `RSIG` signature sidecars ([security.md](security.md)) |
 | `KERN_R.BIN`, `KERN_R.SIG` | The recovery slot R. OTA never writes it; `ota_inactive_slot_pure` never returns it. In a `SECURE_BOOT_ENFORCED` build, boot steering selects it when the running slot fails secure-boot verification and R's own signature verifies. |
+| `KERN_A.TPL`, `KERN_B.TPL`, `KERN_R.TPL` | With `KEYSTORE_TPM_NV_AUTHORIZE`, the release key's approval of that slot's kernel and of its loaders ("The release's TPM approval" below) |
 | `BOOTMETA.A`, `BOOTMETA.B` | The boot record, two files |
+| `FLOORS.A`, `FLOORS.B` | With `OTA_FLOOR_TPM_NV`, the floors a TPM index vouches for, the same in both |
 | `BOOTMETA` | The same record as plain INI with no sequence number or CRC, rewritten after every record write for U-Boot (`tools/image/boot.cmd`, `env import -t`), which picks the slot it loads from this file |
 
 A new volume does not hold all of them. It starts with the plain `BOOTMETA`, and an x86_64 EFI volume
@@ -43,6 +44,8 @@ it installs, and the recovery slot is there only if whoever prepares the device 
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
 `boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,
+`packages` (how many packages the last confirmed boot that had them all ran with), with `pkg_log`
+(records in the installer's journal then) and `pkg_out` (the last confirmed boot ran with none of them),
 `min_fw_version`, the authenticated firmware version of each slot, `sec_epoch_a`,
 `sec_epoch_b`, `min_sec_epoch`, `min_issued` (once a set has been switched to), and a `bad_slots` mask. Each write goes to the
 older of the two files with an incremented sequence number and a CRC; a read
@@ -50,9 +53,17 @@ selects the newer valid record using wrapping 32-bit sequence numbers. A power l
 leaves the other file intact, so a record is replaced atomically. A write that raises a floor goes
 into both files, so losing either one lowers nothing.
 
+**A record of another version.** The two slots can run different versions, and either may rewrite the
+record. A key a version does not know, or a module floor past its table, is skipped when read and
+copied whole into every record and plain file that version writes, so an older slot erases no floor a
+newer one added. The contract for a new key: it keeps `format=1`, its meaning must not matter to a
+version that does not know it, and all the keys an older version does not know take at most 256 bytes (`META_KEPT_MAX`) as
+`key=value` lines. A record with more, a longer file or another `format` is refused, never cut.
+`format`, `seq`, `crc` and `factory` are never copied; comments are not kept.
+
 **A lost record.** A file that cannot be read is not a missing file, and a damaged one is not an
 old one. While one file holds a valid record it is used. With none, the record is lost
-(`MetaLoss`: another format, unreadable, or gone): every floor reads as its maximum, nothing is
+(`MetaLoss`: another format, unreadable, gone, or floors the TPM's anchor does not vouch for): every floor reads as its maximum, nothing is
 written, no boot is confirmed, no update, key record or module below a floor is accepted, and
 the boot records `hardening-fallback` subject 15. An A/B slot then clears no floor. In every
 build whose loader named slot A or B, the kernel checks the recovery slot's signature, names
@@ -170,7 +181,7 @@ trusts no key of the set and no record is applied.
 It covers kernel images, update manifests and livepatches (microcode is
 applied before the volume is mounted, so it keeps the embedded key). The recovery slot
 is signed by the key it was flashed with: re-sign it before raising the floor above
-that key's epoch. The ring-3 package stager (`pkgd`, `pkg update`) verifies bundles against its own embedded
+that key's epoch. The ring-3 package stager (`pkgd`, `azpkg update`) verifies bundles against its own embedded
 key, outside the set, so a rotation neither revokes a retired key there nor accepts the new one;
 microcode likewise keeps the embedded key, so a retired key still signs microcode.
 Off, the embedded key is the only trust. A release build with A/B slots starts it on in every
@@ -210,7 +221,8 @@ signed set is refused, and a `SECURE_BOOT_ENFORCED` build refuses the boot. Neit
 entry boots an installed slot, so both the whole-system switch (`LoaderSlot`) and the
 kernel-only receive (`OwnKernel`) refuse there: replace the file the entry starts
 instead. A firmware that always loads the same file (Raspberry Pi) can say `azos.slot=a`
-in its own command line when that file is the image installed as slot A; an update
+in its own command line when that file is the image installed as slot A, and
+`azos.part=` there names the partition ([storage.md](storage.md), "The boot partition"); an update
 switched to there is then seen as a disagreement and never confirmed. The boot-good mark
 is a compare-and-confirm against the mark this boot wrote: if an install moved the
 record in between, nothing is confirmed. A BOOTMETA write counts only once the record
@@ -320,9 +332,10 @@ together because they share one slot.
  roll back
 ```
 
-1. **Stage** (`update::stage`, driven by `pkgd` for `pkg update FILE`, or for
-   `pkg fetch-update`, where the installer gets the bundle itself from the
-   source `/fat/PKG/SOURCE.CFG` names: HTTPS, or TFTP in a development build;
+1. **Stage** (`update::stage`, driven by `pkgd` for `azpkg update FILE`, or for
+   `azpkg fetch-update`, where the installer gets the bundle itself from the
+   source `SOURCE.CFG` names (on the package volume, `/pkg`, where there is one, and
+   otherwise in `/fat/PKG`): HTTPS, or TFTP in a development build;
    it arrives in the installer's package buffer, so it is at most
    `PKG_MAX_KB`). The running system is never touched. A crash, a full volume or a forged part
    leaves no marker, and "no marker" is what the switch reads as "not staged".
@@ -498,7 +511,10 @@ code itself.
    first byte), each followed by a serialising IPI, and a CPU that fetches the
    site in between takes the breakpoint, where `bp_resume` hands it the address to
    continue at. A failure unwinds the entries already redirected, and the entries
-   of an apply are claimed in the patch table before any byte is written.
+   of an apply are claimed in the patch table before any byte is written. An
+   entry the unwind cannot put back still jumps to its body: the apply is
+   refused as `UndoStuck`, its bodies stay in the pool and its entries stay
+   claimed.
 3. One bounded QSBR grace (`LIVEPATCH_GRACE_MS`): when it ends no CPU is inside an
    old body. A miss is recorded as `GraceMissed` and is not undone. No CPU is
    stopped.
@@ -568,18 +584,37 @@ between servers is not transferred: the successor starts from its image.
 
 ## Application packages
 
-Source: `crates/core/pkg/src`, `userspace/services/pkgd`, `userspace/services/pkg`,
+Source: `crates/core/pkg/src`, `userspace/services/pkgd`, `userspace/services/azpkg`,
 `crates/core/ota/src/pkg_apply.rs`, `crates/core/pkg/Kconfig.packages`.
 
-**Installing, fetching or upgrading a package on a device is not available in this release.** It
-needs a package volume, which the images do not carry and this release has no supported way to add;
-the installer refuses. The package format, its signing, its admission and the installer service
-exist, and the rest of this section describes how they work together.
+Packages live on a volume of their own, the package volume: an azvol volume mounted at `/pkg`
+([storage.md](storage.md)). It holds the staged packages, the installer's journal, the stored
+indexes, the source rows (`SOURCE.CFG`), the applied programs (`APPS/`) and the restore points.
+Kconfig `PKG_VOLUME` turns it on: by default in the desktop and server presets, and off in every
+other one, where it has to be turned on to install packages. With it, installing, fetching and
+upgrading a package needs three things of a device:
+
+| What | Where it comes from |
+|------|---------------------|
+| The partition with the GUID `PKG_VOLUME_PARTITION`, holding an azvol volume | The disk `make build` makes, `PKG_VOLUME_MIB` large (`tools/image/mkazvol.py`, `tools/image/make_parted_disk.py --packages`). A disk that the system installer (`INSTALL.ELF`) writes, or that a board flashes, does not have it: whoever lays that disk out adds it |
+| The `[volume.pkg]` row and the installer's write tree on `/pkg` | The built-in topology. A signed topology replaces it and carries both itself; `make topo-volume` writes them |
+| A signer | A `[signer.NAME]` section of the signed topology ([static-topology.md](design/static-topology.md)). The kernel and the installer admit packages against a signed topology only, so a device with none installs no package. A development build (`BUILD_TYPE_DEV`, TEST topology key) names the TEST key (`tools/keys/test_pub.bin`) as `[signer.test]` in its built-in topology, with no warrant, so `make topo-volume` carries it; every other build, a development one with a fleet's topology key included, refuses a topology that names that key, under any name. A build made without that file cannot tell the key: a release build then fails, and any other admits no signer |
+
+Ten machines made from one disk have the same GUID and each opens its own: with a copy of the boot
+disk beside it, the boot disk's partition is the one ([storage.md](storage.md)). A machine that boots
+from another disk and finds two opens neither.
+
+Without the volume, because the option is off or the disk has no such partition, the machine boots
+as it does without packages, says on the console that the volume is not mounted when its topology
+declares it, and the installer answers `refused: no package volume mounted at /pkg`. The
+whole-system update (above) does not need it. With the volume declared, the boot says whose packages
+it admits: none (`the built-in topology admits no package`, or `the signed topology names no package
+signer`), or how many signers, and whether the TEST key is one of them.
 
 A package (`.azpkg`, built by `tools/image/azpkg.py`) is images plus the topology rows
-they ask for, signed by a signer the signed topology names. `pkg install FILE`
-(or `pkg fetch`) has `PKGD.ELF` verify and admit it and stage it as
-`XXXXXXXX.PKG` on its native volume with a journal record; nothing it decides is
+they ask for, signed by a signer the signed topology names. `azpkg install FILE`
+(or `azpkg fetch`) has `PKGD.ELF` verify and admit it and stage it as
+`XXXXXXXX.AZP` on its native volume with a journal record; nothing it decides is
 trusted by the kernel. At the next boot, before the topology is published,
 `pkg_apply` verifies and admits every staged package again, merges its rows into
 the candidate topology and writes its programs to `APPS/` after a snapshot of the
@@ -587,22 +622,35 @@ volume. That boot is a trial judged by the same attempt count as an A/B slot:
 confirmed, or rolled back to the snapshot with the packages removed and a
 `package-install` refusal on record. The trial is confirmed only by a boot that
 BOOTMETA's confirmed-boot counter `good` records as good; an orderly reboot before
-the boot-good mark leaves it pending. A package with an image named like a deferred
+the boot-good mark leaves it pending. A boot whose
+topology declares the package volume and that gets nothing from it (it does not open, or its state
+does not read), while the boot record says a confirmed boot had packages, says how many it
+lacks on the console and leaves a `package-install` refusal on record (step 21, detail 5). A slot on
+trial is not confirmed then if the last confirmed boot ran with them, and the rollback returns to it;
+if that boot already went without them (`pkg_out`), the new slot is judged like any other, so a disk
+lost for good does not stop the updates. A slot confirmed before is confirmed again without
+them: no other slot has the missing disk, and held it would end in safe mode. A volume that opens
+with fewer packages than the record, blank or with a file gone, and whose journal holds no removal since,
+is said and recorded too (detail 6) and holds nothing. The number stays in the record until as many are
+there again, the journal has the removal of those that are not, or the topology stops declaring the volume. A package with an image named like a deferred
 topology row (`install = "deferred"`) is refused (`deferred filler`, step 28) when its
 signer or that image's SHA-256 is not what the row's `filled_by` names. An image that runs
 under the row of such an image (`row`, below) is asked the same: a pin on a SHA-256 admits those
 bytes alone, a pin on a signer the signer's whole set. A package that
 passes brings a row of that name, which takes the deferred row's place (same index, so the
 manager's table and its launch grant stay), provided the row restates what the deferred
-row declares and asks for no more grants, imports, names or frames than it; a refusal or
+row declares (its `restart`, `timer_slack`, wake sources and `wake_closure` included: an
+equal source is restated, a new one refused) and asks for no more grants, imports, names,
+instances or frames per instance than it; a refusal or
 a rollback puts the deferred row back, and a boot without the package finds it deferred
 again. The signer's ceiling and the topology's whole admission apply to the filled row as
 to any other. A package that only fills adds no row: the apply and its console line count the
-rows it filled with the rows it appended. The limits are Kconfig `PKG_MAX_KB`,
+rows it filled with the rows it appended, and `pkg admit` and `pkg install` name the first
+row filled. The limits are Kconfig `PKG_MAX_KB`,
 `PKG_META_MAX_KB`, `PKG_MAX_IMAGES`, `PKG_MAX_STAGED`, `PKG_MAX_API` and
 `PKG_SNAPSHOTS_KEPT`; `PKG_INDEX_MAX_ENTRIES` and `PKG_SEC_FLOOR_ENFORCE` (what is out of
-date and what may no longer launch: `pkg outdated`, `pkg upgrade`, `Documentation/services.md`);
-`PKG_FETCH_TFTP` (development builds only) lets `pkg fetch`
+date and what may no longer launch: `azpkg outdated`, `azpkg upgrade`, `Documentation/services.md`);
+`PKG_FETCH_TFTP` (development builds only) lets `azpkg fetch`
 use a TFTP source. The signature and admission rules are "Packages" in
 [security.md](security.md); the commands are under `pkgd` in
 [services.md](services.md).
@@ -651,6 +699,86 @@ Reserved: no code implements this contract, and no driver passes a firmware comm
 
 A UEFI capsule additionally carries the platform's own signature, which the platform firmware checks; the contract does not replace it. The NVMe controller likewise applies its own image checks. The kernel's check runs first and a refusal there never reaches the device.
 
+## The release's TPM approval
+
+Source: `tools/sign/tpm_approval.py`, `crates/drivers/tpm/src/approval.rs`,
+`kernel/src/boot/tpm.rs`, Kconfig `KEYSTORE_TPM_NV_AUTHORIZE`,
+`KEYSTORE_TPM_POLICY_KEY`, `KEYSTORE_TPM_BOOT_CODE`.
+
+With `KEYSTORE_TPM_NV_AUTHORIZE` the TPM opens the keystore root only for a
+kernel the release key approved. The approval is the file `KERN_<slot>.TPL`
+beside the kernel, with two signatures of one P-256 key: one over the TPM policy
+"the kernel stage PCR holds this image", one over the list of loaders the
+release may start from, bound to the same image. This key is not the update key
+of `KERN_<slot>.SIG`: a TPM has no Ed25519.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `TPOL` |
+| 4 | 2 | Version, 2. A kernel takes no other |
+| 6 | 2 | Number of loaders, 1 to 8 |
+| 8 | 4 | Epoch, `0xFFFFFFFF`: none. The kernel and the tool take no other |
+| 12 | 32 | Image id of the kernel (`tools/sign/image_id.py`) |
+| 44 | 64 | Signature of the policy, r then s |
+| 108 | 64 | Signature of the loaders, r then s |
+| 172 | 32 each | Authenticode SHA-256 of a loader |
+
+The tool takes the image id from the kernel ELF and each digest from the EFI
+application itself. It has no option for a digest and none for a private key: it
+writes what has to be signed, and refuses a signature that is not the release
+key's. The only private key it opens is this tree's TEST key.
+
+**Once, on the machine that keeps the key.** Make the key and print its public
+half. The private file never leaves that machine.
+
+```sh
+openssl ecparam -name prime256v1 -genkey -noout -out release-tpm.priv
+openssl pkey -in release-tpm.priv -pubout -out release-tpm.pub
+```
+
+On the build machine, `python3 tools/sign/tpm_approval.py pubkey release-tpm.pub`
+prints the 128 digits of `KEYSTORE_TPM_POLICY_KEY`.
+
+**For each release.**
+
+1. `make build`. With no approval for this kernel it stops, prints the kernel's
+   id and the digest of each loader, and leaves two files in
+   `$AZOS_OUT/build/tpm-approval/`: `policy.msg` and `loaders.msg`. A machine that
+   starts through a shim or another boot manager names it with
+   `TPM_LOADERS=shimx64.efi`.
+2. Take the two files to the machine with the key and sign each:
+
+   ```sh
+   openssl dgst -sha256 -sign release-tpm.priv -out policy.sig policy.msg
+   openssl dgst -sha256 -sign release-tpm.priv -out loaders.sig loaders.msg
+   ```
+
+   A key in a token or an HSM signs the same way: ECDSA P-256 with SHA-256 over
+   the file, DER output.
+3. Back on the build machine, put them together. A signature by another key, or
+   the two swapped, is refused.
+
+   ```sh
+   python3 tools/sign/tpm_approval.py assemble $AZOS_OUT/build/tpm-approval \
+       --policy-sig policy.sig --loaders-sig loaders.sig -o release.tpl
+   ```
+4. `make build TPM_APPROVAL=release.tpl`. The build checks the approval against
+   the kernel and the loaders it has just made and copies it to the volume as
+   `KERN_A.TPL`. A loader missing from the list, one more than the build has, an
+   approval of another kernel or of an earlier version stops it.
+
+`TPM_APPROVAL=none` makes an image without one, and says that its kernel refuses
+the TPM root. `tpm_approval.py check` verifies a finished file against a kernel
+and its loaders at any time.
+
+A development build whose `KEYSTORE_TPM_POLICY_KEY` is the TEST key
+(`tpm_approval.py pubkey --test`) is signed by the build itself. A release build
+with that key is refused.
+
+The build writes slot A's approval. An update set carries none: the kernel an
+update puts in slot B has the TPM root once its own approval is on the volume as
+`KERN_B.TPL`.
+
 ## Rollback floor and its backends
 
 Source: `crates/core/ota/src/floor.rs`, `crates/core/ota/src/pure.rs`,
@@ -683,7 +811,7 @@ same number where the volume cannot reach it. The choice is Kconfig
 and no secret, and the volume can be exported over USB mass storage, so whoever
 can write the volume can write an older record back and lower the floor; only
 the signature check is left then. `OTA_FLOOR_TPM_NV` needs a TPM and closes
-that.
+that, for this floor as a number and for the others through the anchor below.
 
 The policy is in `floor.rs`, all of it pure:
 
@@ -717,13 +845,28 @@ PCRs, the loader extended it and the image declares a measured boot chain
 (Kconfig `KEYSTORE_TPM_CHAIN`, as for the TPM root); otherwise no index exists,
 the boot records `hardening-fallback` subject 11, and BOOTMETA's floor holds
 alone. An index with
-any other definition, such as a password index of an earlier build or one bound
-to other PCR values, is not ours: the boot reports it, never uses or undefines
-it, and BOOTMETA's floor holds alone. An index that platform provisioning
+any other definition, such as a password index of an earlier build, is not
+ours: the boot reports it, never uses or undefines it, and BOOTMETA's floor
+holds alone. An index of ours bound to other PCR values is taken over (below). An index that platform provisioning
 defined before the OS runs, with exactly this definition, is adopted and
 reported "(undeletable)" (the board integration material has the procedure; the
-property is in "Sealed security log" in [security.md](security.md)). The floor
-tops out at 64 (`FLOOR_MAX`; a higher epoch is refused, not wrapped), and
+property is in "Sealed security log" in [security.md](security.md)). One
+index holds floors up to 64. A higher one continues in further indexes with the
+same definition, `0x01500011` to `0x01500013` for this floor (and `0x01500051`,
+`0x01500061`, `0x01500071` onward for the key set's): each is defined and marked
+as opened before the one below it fills up. A full index with none after it, one
+that lacks the mark, or one that is not full below another that holds levels, means that
+somebody undefined an index: the boot records it (`hardening-fallback` subject 4, second
+number 1). The highest level the remaining indexes prove is then the TPM's floor, a
+lower bound of what it was, and the boot says so. The way back is the first raise: a
+confirmed boot of an image with a higher epoch, or a longer key chain, defines and marks
+what is missing, fills what is below and raises the floor (`Sealed::floor_reopen`). A
+floor that reached 64 in a build with one index continues the same way. A floor of 64
+or less is in one index, and undefining that one leaves nothing that contradicts it: it
+reads as zero, which is why the boot calls an owner-hierarchy floor advisory. The kernel defines the further indexes in the owner hierarchy: with only
+the first one provisioned undeletable, the part of the floor above 64 is no
+stronger than an owner index. The floor tops out at 253 (`FLOOR_MAX`; a higher
+epoch is refused, not wrapped), and
 `sign_ota.py bundle` refuses to sign an `--epoch` above it when the `.config`
 has `OTA_FLOOR_TPM_NV` (`--kconfig`, default `$KCONFIG_CONFIG`, then `.config`).
 
@@ -734,7 +877,7 @@ What the TPM floor does not cover:
   `PolicyPCR` and can set the floor to `FLOOR_MAX`, which refuses every image
   below it), and, with the default mask `0x80` (firmware PCR only), any OS
   signed under the same Secure Boot authority. That denies updates but is
-  recoverable (see the reprovisioning steps below) and it cannot lower the
+  recoverable (undefine the floor's indexes with the owner auth and reboot) and it cannot lower the
   floor.
 - The kernel reads the bound PCRs with an unauthenticated `PCR_Read` when it
   defines the indexes, so a device on the bus at that moment chooses the values
@@ -744,23 +887,23 @@ What the TPM floor does not cover:
   a second home beside BOOTMETA's, never the only one: the boot says "ADVISORY"
   and records `hardening-fallback` subject 4 unless it adopted a
   platform-provisioned index.
-- Any change to a bound PCR leaves the index with a policy for the old values:
-  the kernel reports it not ours, BOOTMETA's floor holds, and the index needs
-  provisioning again. With `KEYSTORE_TPM_CHAIN` a kernel OTA changes PCR 4 on
-  every board whose loader measures the kernel image, so after each update the
-  floor indexes and the security log's seal are unused until reprovisioned, and
-  the security log records `binding-changed` at every boot. To reprovision,
-  undefine the owner-hierarchy indexes (`0x01500001`, and with `KEY_ROTATION`
-  `0x01500005` to `0x01500007`; the security log's `0x01500003` and `0x01500004`
-  likewise) with the owner auth (`tpm2_nvundefine -C o <index>`) and reboot: the boot defines them
-  again under the current PCR values, with the floor restarting at zero beside
-  BOOTMETA's. An index that platform provisioning made undeletable and bound to
-  PCR values that later changed can never be undefined: it stays unusable for the
-  life of the TPM, so integration material must not provision these indexes
-  undeletable on a board whose loader or kernel PCRs move. Binding the floor to
-  the release signing key (`PolicyAuthorize`) instead of PCR values removes the
-  stranding, and a rebind that carries the old floor forward is the other
-  remedy; neither is implemented.
+- Any change to a bound PCR leaves the index with a policy for the old values.
+  With `KEYSTORE_TPM_CHAIN` a kernel update changes PCR 4 on every board whose
+  loader measures the kernel image, so this is every update. The floor indexes are
+  carried over, every index of a floor, the highest first (`Sealed::floor_carry_banks`): the
+  boot reads the old index under the salted session, writes its bits into a spare one bound to
+  the current values (the index's number plus `0x100`), reads it back, and only then undefines
+  the old index, defines it again, sets the same bits and drops the spare one. A power cut at any
+  step leaves an index that holds the level, and the next boot, of whichever kernel,
+  goes by the higher of the two and ends the move. An index the kernel cannot undefine,
+  made undeletable by platform provisioning or behind an owner password, is still
+  readable: its level holds for good and nothing raises it further, and the boot records
+  that (`hardening-fallback` subject 4, second number 2). Later raises
+  are then in BOOTMETA alone, so integration material should not provision these
+  indexes undeletable on a board whose loader or kernel PCRs move. The floors' anchor and the
+  security log's anchor and counter cannot be carried, since their values cannot be set: the log records
+  `binding-changed` at every boot until somebody undefines `0x01500003`, `0x01500004` and `0x01500008`
+  with the owner auth (`tpm2_nvundefine -C o <index>`) and reboots.
 - With no loader measurement in the bound PCRs, or no declared measured chain
   (QEMU, boards whose firmware does not measure the loader) no TPM floor exists.
 - The TPM's answer to `NV_SetBits` under a policy session is not authenticated,
@@ -782,6 +925,34 @@ the chain proves (the replay before BOOTMETA's values are applied, or the record
 applied), never to a value BOOTMETA alone claims. A record that would leave a floor above 64
 is refused (`Epoch`), and `keyset_record.py` refuses such an `--epoch` or `--seq` when the
 `.config` has `OTA_FLOOR_TPM_NV`.
+
+### Floors in files, and their anchor
+
+`min_fw_version`, `min_issued` and the module floors do not fit a 64-bit field. With
+`OTA_FLOOR_TPM_NV` they are also kept in `/fat/FLOORS.A` and `/fat/FLOORS.B`
+(`floor_anchor.rs`), and an NV extend index (`0x01500008`), the **anchor**, vouches for the two
+files. Each holds `AZF1`, the value the anchor had before the file was made (32 bytes) and
+`name=value` lines, at most 564 bytes in all. A file counts only while the anchor is
+`SHA-256(that value || SHA-256(lines))`. The floors in force are the higher of BOOTMETA's and the
+file's.
+
+- **A raise** writes the file that is not in force, reads it back, extends the anchor, then writes
+  the other file. A cut before the extend leaves the old floors in force, one after it the new
+  ones; the boot writes a file left behind again. There is one extend for each floor that rises,
+  none for a boot that raises nothing.
+- **What is anchored** is what this boot verified: the version the running slot's signature binds,
+  at its confirmation; the issue date of a set, at its switch; a module's epoch, when it is loaded.
+  A floor BOOTMETA alone claims is not anchored, so a forged volume pins nothing in the TPM.
+- **Lost floors.** An anchor that was extended with neither file being the one it vouches for (an
+  older volume written back, the files deleted, a reflashed card) makes the boot record lost, as above. Only
+  `ota bootmeta repair` on the signed recovery slot starts the files again, at the floors the
+  recovery image and the BOOTMETA record still show.
+- **No anchor.** With no TPM, no measured loader or an index that is not ours (the PCRs moved),
+  BOOTMETA's floors hold alone and no floor file is written. Floors raised meanwhile
+  are BOOTMETA's only; when the anchor can be read again the higher of the two holds.
+- A name a version does not know is kept in the files by every raise that version makes. An index
+  undefined by whoever holds the owner auth starts at zeros, which vouches for no floor: the limits
+  listed for the epoch index hold for this one too.
 
 ### Module floors
 

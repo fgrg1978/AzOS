@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Items of the test table another card rewrites: glob on the item, TAB, card, TAB, why (tools/lint/test_table.py).
+SYS_FOREIGN_*	lx-one-implementation	the foreign-program entry
+SYS_GETPID	lx-one-implementation	answers only a foreign program
+DOMAIN_SUBREAPER	lx-one-implementation	answers only a foreign program
+cmd:lxsrv	lx-one-implementation	the Linux personality
+CONFIG_PERSONALITY_*	lx-one-implementation	the Linux personality
+CONFIG_LX_*	lx-one-implementation	the Linux personality
+CONFIG_*_LX	lx-one-implementation	the Linux driver layer
+CONFIG_*LINUX*	lx-one-implementation	the Linux personality

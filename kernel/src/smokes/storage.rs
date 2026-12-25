@@ -194,14 +194,15 @@ fn mmc_irq_smoke_task(_arg: usize) {
 }
 
 /// `BLOCK_SCOPE_REFUSALS` stays 0 until the partition-scope path bumps it.
-/// A `SAFETY_CAP_DENIED` record under `CapKind::Endpoint` whose detail is partition 1's badge (2) with the write bit. Other endpoint refusals on this boot carry other details.
+/// A `SAFETY_CAP_DENIED` record under `CapKind::Endpoint` whose detail is the raw partition's badge with the write bit. Other endpoint refusals on this boot carry other details.
 #[cfg(feature = "disk-part-row")]
 pub(crate) fn disk_part_row_task(_arg: usize) {
     const ATTEMPTS: u32 = 120;
     const INTERVAL: u64 = azos_time::TIMER_FREQ / 2;
     let endpoint = azos_abi::cap::CapKind::Endpoint.denial_code();
-    // Partition 1 is badge 2; the refused entry is the write one past its end.
-    let detail = 2u32 | (1 << 31);
+    // `RESOURCE_DISK_RAW` of the topology's `disk-part-row`; the refused entry is the write one past its end.
+    let raw = azos_devif::block::guid_from_text(b"ffb505c5-ca1f-5662-a0fa-fbcc58c6ba3b").unwrap_or_default();
+    let detail = azos_devif::block::badge_of_guid(&raw) | (1 << 31);
     let code = azos_actuation::logger::SAFETY_CAP_DENIED;
     let mut attempts = 0u32;
     let (mut found, mut records) = (false, 0u32);

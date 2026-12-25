@@ -8,7 +8,7 @@ use crate::api_impl::Riscv64;
 use azos_arch_api::{ArchPlatform, Mmu, ThreadPointer};
 
 impl ArchPlatform for Riscv64 {
-    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = 0;
+    const KERNEL_PHYS_TO_VIRT_OFFSET: usize = crate::mmu::kaslr::LINEAR_OFFSET as usize;
     const KERNEL_IMAGE_OFFSET: usize = 0;
 
     #[inline(always)]
@@ -28,7 +28,18 @@ impl ArchPlatform for Riscv64 {
 
     const KERNEL_HALF_IN_USER_ROOT: bool = true;
     const KERNEL_ROOT_SEPARATE: bool = false;
+    /// The lower half of Sv39.
+    const DEVICE_REACH: usize = 1 << 38;
     const ELF_MACHINE: u16 = 0xf3;
+
+    // lui t0, at; sd zero, 0(t0); sd zero, 0(zero)
+    fn store_then_fault(at: u32) -> [u32; 6] {
+        [at | 0x2b7, 0x0002_b023, 0x0000_3023, 0, 0, 0]
+    }
+
+    fn user_elf_flags(&self) -> u32 {
+        crate::ext::user_isa::elf_flags()
+    }
 
     #[inline(always)]
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
@@ -42,6 +53,9 @@ impl ArchPlatform for Riscv64 {
 
     #[inline]
     fn tlb_leave(&self, cpu: usize) -> usize {
+        if crate::ipi::on() {
+            return crate::ipi::leave(cpu);
+        }
         let old = crate::tlb::AZOS_HART_SATP[cpu].load(core::sync::atomic::Ordering::Relaxed);
         crate::tlb::publish(cpu, 0);
         old
@@ -51,6 +65,8 @@ impl ArchPlatform for Riscv64 {
     fn tlb_return(&self, cpu: usize, word: usize) {
         crate::tlb::publish(cpu, word);
         crate::cpu::sfence_vma();
+        // SAFETY: an instruction-fetch fence only.
+        unsafe { core::arch::asm!("fence.i", options(nostack, preserves_flags)) };
     }
 
     #[inline]
@@ -119,9 +135,8 @@ impl ArchPlatform for Riscv64 {
     /// Local `fence rw, rw` + `fence.i`, then SBI RFENCE `remote_fence_i` to
     /// every hart (`hart_mask_base == -1`). A refused remote fence is retried
     /// once and then stops the kernel: a hart would run stale instructions
-    /// (`tlb::settle_remote_fence`). RFENCE is the only way this kernel reaches
-    /// a remote hart (no IPI handler fences, no legacy SBI call), so
-    /// `NOT_SUPPORTED` with other harts running is fatal too.
+    /// (`tlb::settle_remote_fence`), `NOT_SUPPORTED` with other harts running
+    /// included. With [`crate::ipi::on`] an IPI instead of RFENCE.
     #[inline]
     fn icache_sync_all(&self) {
         // SAFETY: memory and instruction-fetch fences only.
@@ -130,6 +145,9 @@ impl ArchPlatform for Riscv64 {
         // without RFENCE (which has no other path in this kernel) is not asked.
         if crate::tlb::hart_bound() <= 1 {
             return;
+        }
+        if crate::ipi::on() {
+            return crate::ipi::request(&crate::ipi::everyone(), crate::ipi::Remote::Fetch);
         }
         let fence = || crate::firmware::remote_fence_i(0, usize::MAX);
         if let Err(e) = crate::tlb::settle_remote_fence(fence(), fence) {
@@ -144,8 +162,8 @@ impl ArchPlatform for Riscv64 {
         azos_arch_api::VdsoSyscallEntry { code: [0x73, 0, 0, 0, 0x67, 0x80, 0, 0], fill: 0, trap_pc: 0 }
     }
 
-    /// The SBI remote fence waits in firmware; no other hart takes an interrupt.
-    fn tlb_remote_flush_masked_ok(&self) -> bool { true }
+    /// The SBI remote fence waits in firmware; no other hart takes an interrupt. The IMSIC's needs one, or a wait that serves.
+    fn tlb_remote_flush_masked_ok(&self) -> bool { !crate::ipi::on() }
 
     /// Local `sfence.vma va`, then SBI `remote_sfence_vma` of that page to
     /// every hart. A refused remote fence is retried for the whole space and
@@ -155,6 +173,9 @@ impl ArchPlatform for Riscv64 {
         Mmu::flush_tlb_page(self, va);
         if crate::tlb::hart_bound() <= 1 {
             return;
+        }
+        if crate::ipi::on() {
+            return crate::ipi::request(&crate::ipi::everyone(), crate::ipi::Remote::KernelPage(va));
         }
         let rc = crate::firmware::remote_sfence_vma(0, usize::MAX, va, crate::mmu::PAGE_SIZE);
         let all = || crate::firmware::remote_sfence_vma(0, usize::MAX, 0, usize::MAX);
@@ -203,6 +224,12 @@ impl ArchPlatform for Riscv64 {
         crate::tlb::publish(crate::cpu::hart_id(), word);
     }
 
+    /// The word's ASID is not 0, so entries of every other space stay.
+    #[inline]
+    fn order_root_walks_local(&self, word: usize) {
+        crate::cpu::sfence_vma_asid(self.user_root_asid(word) as usize);
+    }
+
     /// `csrw satp` + `sfence.vma` (and the publish `write_satp` does).
     /// Written unconditionally.
     #[inline]
@@ -245,7 +272,7 @@ impl ArchPlatform for Riscv64 {
     }
 
     const TASK_ENTRY_SP_BIAS: usize = 0;
-    const KERNEL_BELOW_USER_CEILING: bool = true;
+    const KERNEL_BELOW_USER_CEILING: bool = crate::mmu::kaslr::LINEAR_OFFSET == 0;
 
     /// The kernel table's `satp` (ASID 0); the live `satp` until it exists.
     #[inline]
@@ -296,11 +323,26 @@ impl ArchPlatform for Riscv64 {
     #[inline(always)]
     fn user_tp_forget_selectors(&self) {}
 
+    #[inline]
+    unsafe fn user_copy(&self, dst: *mut u8, src: *const u8, n: usize) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe { crate::user_copy::copy(dst, src, n) }
+    }
+
+    fn user_copy_recovery(&self, pc: usize) -> Option<usize> {
+        crate::user_copy::recovery(pc)
+    }
+
     type UserAccess = crate::cpu::UserAccess;
 
     #[inline]
     fn user_access(&self) -> Self::UserAccess {
         crate::cpu::UserAccess::enable()
+    }
+
+    #[inline]
+    fn user_access_open(&self) -> bool {
+        crate::cpu::read_sstatus() & crate::cpu::SSTATUS_SUM != 0
     }
 }
 

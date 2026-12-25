@@ -19,7 +19,7 @@ impl GuestAccess {
 
 /// User, accessed and dirty: the monitor does not track guest page use.
 pub const fn leaf_perms(a: GuestAccess) -> PagePerms {
-    PagePerms { read: true, write: a.write, exec: a.exec, user: true, mem: MemType::WB, accessed: true, dirty: true }
+    PagePerms { read: true, write: a.write, exec: a.exec, user: true, mem: MemType::WB, accessed: true, dirty: true, guarded: false }
 }
 
 /// Caller invalidates the guest TLB (`TLB_CTL`) before the next `VMRUN` when this replaced a mapping.

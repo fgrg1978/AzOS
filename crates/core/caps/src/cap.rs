@@ -60,7 +60,7 @@ use azos_abi::cap::registry::op_class as class_registry;
 use azos_abi::invoke::{is_per_kind_class, op_class, op_kind, CLASS_ESCAPE};
 use core::marker::PhantomData;
 
-pub use azos_abi::cap::{slot_word, targets, ty, CapHandle, CapKind, CapPerms, CapTarget, CapType, CAP_NULL};
+pub use azos_abi::cap::{slot_word, targets, ty, CapHandle, CapKind, CapPerms, CapTarget, CapType, DirRights, CAP_NULL};
 use wcet_macro::wcet;
 
 #[path = "degrade.rs"]
@@ -391,8 +391,8 @@ impl CapSlotCell {
 //   ext bits 32..48  device generation (`azos_common::devgen`): the generation of
 //                    the device the badge names when the kernel granted it; 0 for
 //                    a capability to no device that has one
-//   ext bits 48..56  rights width: `CapExt::STICKY`, `CapExt::FILES`; the rest are reserved (0).
-//                    A mint with a bit outside `CapExt::KNOWN` is refused.
+//   ext bits 48..56  rights width: `CapExt::STICKY` and `CapExt::FILES` on an endpoint, four classes of `DirRights` on a
+//                    directory; the rest are reserved (0). A mint with a bit outside `CapExt::known` is refused.
 //   ext bits 56..64  unused (0)
 //
 // The parent link and the expiry are the slot's WARRANT (`Warrant`), a third
@@ -428,8 +428,8 @@ pub struct CapExt {
     /// device's generation has moved on. 0: none.
     pub gen: u16,
     /// Bit [`CapExt::STICKY`]: the badge is the kernel's and every copy keeps
-    /// it. Bit [`CapExt::FILES`]: the server takes open files. The other bits are
-    /// reserved (eight more permission bits).
+    /// it. Bit [`CapExt::FILES`]: the server takes open files. On a directory, the
+    /// classes above the six common rights ([`DirRights::above`]). The other bits are reserved.
     pub rights_hi: u8,
 }
 
@@ -751,8 +751,9 @@ const META_DEPTH_SHIFT: u32 = 56;
 /// The meta word's caveat block: 0 none, else the block's index + 1.
 const META_BLOCK_SHIFT: u32 = 48;
 const META_KIDS: u64 = 1 << 61;
-/// Shared-mapping leases hang under this slot: a revoke owes the sweep, a delete re-parents them itself.
-const META_LEASE: u64 = 1 << 60;
+/// What began in this table hangs under this slot ([`made`]), the lease of a file's mapping too: a revoke owes the sweep, a delete
+/// re-parents it by itself.
+const META_LOCAL: u64 = 1 << 60;
 const META_WEAK: u64 = 1 << 62;
 const META_STAMPED: u64 = 1 << 63;
 
@@ -962,7 +963,7 @@ impl Stamp {
 /// the one asked; its caveats are the
 /// source's followed by the ones asked (`MissingPerms` for a kind unknown to
 /// the kernel, `NoSpace` past [`CAVEATS_MAX`]). A chain already
-/// [`WARRANT_DEPTH_MAX`] deep takes no more links (`NoSpace`). A source that
+/// [`WARRANT_DEPTH_MAX`] deep takes no more links (`TooDeep`). A source that
 /// carries a [`caveat::DECLASSIFY`] has no copy, and no request names one
 /// (`MissingPerms`).
 pub fn derive_warrant(
@@ -972,7 +973,7 @@ pub fn derive_warrant(
     spec: &DeriveSpec,
 ) -> Result<(CapPerms, Warrant), CapError> {
     if src.depth as usize >= WARRANT_DEPTH_MAX {
-        return Err(CapError::NoSpace);
+        return Err(CapError::TooDeep);
     }
     // A declassification warrant is spent by its holder, never copied: a copy
     // would carry a second use of one human decision.
@@ -1530,6 +1531,17 @@ pub enum Fate {
 pub mod objref;
 #[path = "cap_lease.rs"]
 mod cap_lease;
+#[path = "cap_dir.rs"]
+mod cap_dir;
+#[path = "cap_anchor.rs"]
+mod cap_anchor;
+#[path = "made.rs"]
+pub(crate) mod made;
+#[path = "table_end.rs"]
+mod table_end;
+#[path = "row_entry.rs"]
+mod row_entry;
+pub use row_entry::RowEntry;
 #[path = "cap_chunk.rs"]
 pub mod chunk;
 
@@ -1548,7 +1560,7 @@ const fn cache_index(kind: u8, resource: u32) -> usize {
 
 /// For each raw kind byte (a handle's kind field is 6 bits), the mask of a
 /// resource's index half: the pool index for the packed kinds
-/// ([`objref::layout`]), every bit otherwise. One load where a `match` on
+/// ([`objref::layout`]), the queue's name for a NIC queue, every bit otherwise. One load where a `match` on
 /// the kind was a jump table, on the lookup path.
 const IDX_MASK: [u32; 64] = {
     let mut t = [u32::MAX; 64];
@@ -1561,6 +1573,7 @@ const IDX_MASK: [u32; 64] = {
         }
         i += 1;
     }
+    t[ty::NIC_QUEUE.raw() as usize] = azos_abi::nic_queue::NAME_MASK;
     t
 };
 
@@ -1639,6 +1652,8 @@ pub struct CapTable {
     /// ([`CapTable::get`]) and were refused here since the table was claimed:
     /// a record is written when it is a power of two.
     opless_refused: core::sync::atomic::AtomicU32,
+    /// Where what hung under closed capabilities hangs now ([`cap_anchor`]).
+    anchors: cap_anchor::Anchors,
     /// Uses a `QUOTA` caveat refused here, and stops that went through a spent
     /// one: a record is written when it is a power of two.
     quota_events: core::sync::atomic::AtomicU32,
@@ -1661,6 +1676,7 @@ impl CapTable {
             derived: core::sync::atomic::AtomicU16::new(0),
             kids: core::sync::atomic::AtomicU16::new(0),
             notices: core::sync::atomic::AtomicU16::new(0),
+            anchors: cap_anchor::Anchors::NONE,
             weak_tid: core::sync::atomic::AtomicU32::new(0),
             shadow_refused: core::sync::atomic::AtomicU32::new(0),
             owner: core::sync::atomic::AtomicU32::new(0),
@@ -1693,6 +1709,12 @@ impl CapTable {
         true
     }
 
+    /// Is this table a shadow task's ([`Self::mark_weak`])?
+    #[inline(always)]
+    pub fn is_weak(&self) -> bool {
+        self.weak_tid.load(core::sync::atomic::Ordering::Relaxed) != 0
+    }
+
     /// `warrant`, weak if this table is.
     #[inline(always)]
     fn admit_warrant(&self, warrant: Warrant) -> Warrant {
@@ -1705,11 +1727,7 @@ impl CapTable {
         } else {
             warrant
         };
-        if self.weak_tid.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-            Warrant { flags: warrant.flags | Warrant::WEAK, ..warrant }
-        } else {
-            warrant
-        }
+        Warrant { flags: warrant.flags | if self.is_weak() { Warrant::WEAK } else { 0 }, ..warrant }
     }
 
     /// A use of a weak slot was refused for its permissions. When the stored
@@ -1821,15 +1839,17 @@ impl CapTable {
         let w = cell.word();
         // A delete's row goes into the table while the slot is still alive.
         if mode == Free::Delete
-            && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_LEASE != 0
+            && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_LOCAL != 0
             && !cfg!(feature = "file-lease-reparent-eager-canary")
         {
-            self.reparent_leases(i, w);
+            self.reparent_local(i, w);
         }
         let handed = mode == Free::Delete && self.hand_on(i, w);
+        self.mark_below(i, w, mode);
         cell.clear();
         self.note_sender(w, -1);
         serving::gone(w);
+        self.tell_below(i, w, mode);
         Self::note_minted(w, -1);
         self.release_warrant(i, w, mode, handed);
         if CapSlotCell::w_generation(w) == CapHandle::MAX_GENERATION {
@@ -1847,13 +1867,13 @@ impl CapTable {
     }
 
     /// Slot `i` (hot word `w`) is about to be deleted: when something was
-    /// derived from it, its children are handed on to its own parent by a
+    /// derived from it, its children are handed on ([`Self::heir`]) by a
     /// pending row ([`forward_push`]). `false` when there is no row to
     /// commit: nothing derived from the slot, a table of no domain, a full
     /// row table (or the `delete-revokes-canary`).
     #[inline(always)]
     fn hand_on(&self, i: usize, w: u64) -> bool {
-        match self.try_hand_on(i, w) {
+        match self.try_hand_on(i, w, |parent| self.heir(parent, true)) {
             Err(Some((from, parent))) => {
                 forward_full_record(self.owner.load(core::sync::atomic::Ordering::Relaxed), from, parent);
                 false
@@ -1866,14 +1886,20 @@ impl CapTable {
     /// [`hand_on`](Self::hand_on) without the record: `Err(Some((slot ref,
     /// parent)))` when the row table was full, `Err(None)` for the other
     /// reasons nothing is recorded.
-    fn try_hand_on(&self, i: usize, w: u64) -> Result<(), Option<(u64, u64)>> {
+    fn try_hand_on(&self, i: usize, w: u64, heir: impl FnOnce(u64) -> u64) -> Result<(), Option<(u64, u64)>> {
         let wc = &self.warrant(i);
         if wc.meta.load(core::sync::atomic::Ordering::Relaxed) & META_KIDS == 0 || cfg!(feature = "delete-revokes-canary") {
             return Err(None);
         }
         let Some(from) = self.slot_ref(i, w) else { return Err(None) };
-        let parent = wc.parent.load(core::sync::atomic::Ordering::Relaxed);
-        if forward_push(from, parent) { Ok(()) } else { Err(Some((from, parent))) }
+        let parent = heir(wc.parent.load(core::sync::atomic::Ordering::Relaxed));
+        if forward_push(from, parent) {
+            return Ok(());
+        }
+        if made::lists(CapSlotCell::decode(w).ty) {
+            crate::cap_store::below::unhanded(from, parent);
+        }
+        Err(Some((from, parent)))
     }
 
     /// Slot `i`, whose hot word was `w`, was just freed: its warrant goes (a
@@ -1888,7 +1914,7 @@ impl CapTable {
         // The word is cleared and reaches a lock-free reader before any wipe
         // does (`stable_after`). A slot with no warrant has nothing to wipe.
         if m | wc.expiry.load(Relaxed) | wc.parent.load(Relaxed) != 0 { core::sync::atomic::fence(Release) }
-        if m & (META_KIDS | META_LEASE) != 0 {
+        if m & (META_KIDS | META_LOCAL) != 0 {
             if m & META_KIDS != 0 {
                 self.kids.store(self.kids.load(Relaxed).wrapping_sub(1), Relaxed);
             }
@@ -1943,95 +1969,6 @@ impl CapTable {
     fn uncache_all(&self) {
         for e in self.cache.iter() {
             e.store(0, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// Wipe every slot, generations included (a table handed to a new
-    /// owner, `cap_store`'s claim and exit reset). The warrant cells are left
-    /// as they were: nothing reads the warrant of a free slot, and every
-    /// writer of a hot word (`grant_warranted`, `install_at`) stores the
-    /// slot's warrant first. The caveat pool is wiped: a block is free iff its
-    /// owner is 0.
-    pub fn clear_all(&self) {
-        // The send capabilities go too ([`senders`]): counted out before the
-        // wipe, which keeps nothing to count from. Canary
-        // `ipc-no-senders-wipe`: skipped.
-        if self.senders.load(core::sync::atomic::Ordering::Relaxed) != 0 && !senders::canary_armed() {
-            for (_, cell) in self.live() {
-                self.note_sender(cell.word(), -1);
-            }
-        }
-        self.senders.store(0, core::sync::atomic::Ordering::Relaxed);
-        // So do the handles to minted trees, each its tree's reference.
-        // Canary `minted-exit-kept-canary`: they are not counted out.
-        if crate::file_cap::MINT_SLOTS != 0 && !cfg!(feature = "minted-exit-kept-canary") {
-            for (_, cell) in self.live() {
-                let w = cell.word();
-                if CapSlotCell::w_occupied(w) {
-                    Self::note_minted(w, -1);
-                }
-            }
-        }
-        // What was derived from a slot here stays (delete is not revoke): each
-        // slot with children hands them on to its own parent, by a pending row
-        // pushed while the slot is alive and committed once the wipe is
-        // stored. `refused`: a slot that found no row to spare (or no domain):
-        // its children are revoked.
-        let key = self.owner.load(core::sync::atomic::Ordering::Relaxed);
-        let (mut handed, mut refused) = (false, false);
-        let (mut first_full, mut full_rows) = (None, 0u64);
-        if self.kids.load(core::sync::atomic::Ordering::Relaxed) != 0 {
-            for (i, cell) in self.live() {
-                let w = cell.word();
-                if CapSlotCell::w_occupied(w)
-                    && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_KIDS != 0
-                {
-                    match self.try_hand_on(i, w) {
-                        Ok(()) => handed = true,
-                        Err(full) => {
-                            refused = true;
-                            if let Some((from, _)) = full {
-                                first_full.get_or_insert(from);
-                                // Canary `forward-full-per-slot-canary`: one record a slot.
-                                if cfg!(feature = "forward-full-per-slot-canary") {
-                                    forward_full_record(key, from, 0);
-                                }
-                                full_rows += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // One record for the whole wipe, not one per slot: the slot refs of
-        // the first, and in the parent word how many were revoked.
-        if let Some(from) = first_full {
-            forward_full_record(key, from, full_rows);
-        }
-        self.kids.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.derived.store(0, core::sync::atomic::Ordering::Release);
-        self.notices.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.weak_tid.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.shadow_refused.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.receipt_refused.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.opless_refused.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.quota_events.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.owner.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.zero_slots();
-        self.drop_far(key);
-        self.uncache_all();
-        self.used.store(0, core::sync::atomic::Ordering::Release);
-        self.free_from.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.parked.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.no_slot.store(0, core::sync::atomic::Ordering::Relaxed);
-        self.restarts.store(0, core::sync::atomic::Ordering::Relaxed);
-        // The wipe is stored: the rows take effect, and a slot with no row
-        // revokes. The sweep is owed either way.
-        if handed {
-            forward_commit_domain(key);
-        }
-        if refused {
-            forward_refused();
         }
     }
 
@@ -2094,7 +2031,7 @@ impl CapTable {
         if kind == CapType::NULL || kind.is_reserved() {
             return None;
         }
-        if ext.rights_hi & !CapExt::KNOWN != 0 {
+        if ext.rights_hi & !CapExt::known(kind) != 0 {
             return None;
         }
         let at = self.allocate(!warrant.caveats.is_empty())?;
@@ -2349,19 +2286,6 @@ impl CapTable {
         }
     }
 
-    /// [`get_op`](Self::get_op) for an op of the network that names an address
-    /// or a port or makes an object, and what of its warrant the caller must
-    /// hold the address to and the object keeps. Every other resolve refuses an
-    /// op that names an address on a capability with a scope. Under the table's
-    /// lock. `contain` as in [`get`](Self::get).
-    pub fn get_op_scoped<T: CapTarget>(
-        &self, cap: Cap<T>, need: CapPerms, op: u16, contain: bool,
-    ) -> Result<(u32, crate::cap_store::net_scope::Under), CapError> {
-        let w = self.resolve_word(cap, need, Probe::Scoped(op), contain)?;
-        let warrant = if CapSlotCell::w_expires(w) { self.warrant_of(cap.raw()).ok_or(CapError::Stale)? } else { Warrant::ROOT };
-        Ok((CapSlotCell::w_resource(w), crate::cap_store::net_scope::Under::of(&warrant)))
-    }
-
     /// [`get_op`](Self::get_op) without its containment step, as
     /// [`get_uncontained`](Self::get_uncontained) is to [`get`](Self::get).
     #[inline]
@@ -2563,7 +2487,7 @@ impl CapTable {
     #[inline]
     pub fn parent_of(&self, slot: u16, generation: u16) -> Option<u64> {
         use core::sync::atomic::Ordering;
-        let cell = self.cell(slot as usize)?;
+        let Some(cell) = self.cell(slot as usize) else { return self.anchor_parent(slot, generation) };
         let w1 = cell.word();
         if !CapSlotCell::w_occupied(w1) || CapSlotCell::w_generation(w1) != generation {
             return None;
@@ -2582,7 +2506,7 @@ impl CapTable {
     #[inline]
     pub fn depth_of(&self, slot: u16, generation: u16) -> Option<u8> {
         use core::sync::atomic::Ordering;
-        let cell = self.cell(slot as usize)?;
+        let Some(cell) = self.cell(slot as usize) else { return self.anchor_depth(slot, generation) };
         let w1 = cell.word();
         if !CapSlotCell::w_occupied(w1) || CapSlotCell::w_generation(w1) != generation {
             return None;
@@ -3182,9 +3106,15 @@ impl CapTable {
     /// [`get_uncontained`]: Self::get_uncontained
     #[inline]
     pub fn word_grants(w: u64, raw: CapHandle, kind: CapType, need: CapPerms) -> Option<u32> {
+        Self::word_names(w, raw, kind, need).filter(|_| !revocation_in_flight())
+    }
+
+    /// [`word_grants`](Self::word_grants) by the word alone: with a revocation in flight, a slot below the revoked one
+    /// still says yes. For a caller that has asked about revocations itself, before it loaded `w`.
+    #[inline]
+    pub fn word_names(w: u64, raw: CapHandle, kind: CapType, need: CapPerms) -> Option<u32> {
         (!raw.is_null()
             && !CapSlotCell::w_expires(w)
-            && !revocation_in_flight()
             && CapSlotCell::w_occupied(w)
             && u32::from(CapSlotCell::w_generation(w)) == raw.generation()
             && CapSlotCell::w_ty_is(w, kind)
@@ -3310,10 +3240,10 @@ impl CapTable {
     }
 
     /// Does anything hang under the capability `handle` names? The hint a
-    /// derive sets ([`Self::note_child`]); false for a stale handle.
+    /// derive ([`Self::note_child`]) or [`made`] sets; false for a stale handle.
     pub(crate) fn has_children(&self, handle: CapHandle) -> bool {
         let i = handle.slot() as usize;
-        self.peek_word(handle).is_some() && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_KIDS != 0
+        self.peek_word(handle).is_some() && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & (META_KIDS | META_LOCAL) != 0
     }
 
     fn free_raw(&self, handle: CapHandle, mode: Free) -> bool {
@@ -3369,15 +3299,20 @@ impl CapTable {
     /// reached the handle's generation. A fork's child table was wiped when its
     /// slot was claimed, so every counter in it starts at 0.
     pub fn install_at(&self, handle: CapHandle, perms: CapPerms, resource: u32, warrant: &Warrant) -> bool {
+        self.install_with(handle, perms, resource, CapExt::NONE, warrant)
+    }
+
+    /// [`install_at`](Self::install_at) with the extension word: NONE, or a directory's classes.
+    fn install_with(&self, handle: CapHandle, perms: CapPerms, resource: u32, ext: CapExt, warrant: &Warrant) -> bool {
         let Some((kind, gen, cell)) = self.place_for(handle) else { return false };
         // An index a wrap sweep is walking: a copy installed now would outlive the sweep.
         if objref::being_swept(kind, resource) && !cfg!(feature = "install-at-swept-canary") {
             return false;
         }
-        // The slot's extension word is written too, NONE: the
-        // fork copy (the only caller) never carries a badge, and a wiped
+        // The slot's extension word is written too: the
+        // fork copy never carries a badge, and a wiped
         // table keeps the previous owner's extension words, so without this
-        // store the child's capability would read a stranger's badge.
+        // store the child's capability would read a stranger's badge or classes.
         // Same order as `grant_warranted`: extension word, then the hot word
         // that publishes it. Canary [`canary_install_keeps_ext`]: skip the
         // store (one load on the fork copy, never on a syscall's check).
@@ -3401,7 +3336,7 @@ impl CapTable {
         }
         if let Some(e) = self.ext(handle.slot() as usize) {
             if !CANARY_INSTALL_KEEPS_EXT.load(core::sync::atomic::Ordering::Relaxed) {
-                e.store(CapExt::NONE.encode(), core::sync::atomic::Ordering::Relaxed);
+                e.store(ext.encode(), core::sync::atomic::Ordering::Relaxed);
             }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
@@ -3452,9 +3387,9 @@ impl CapTable {
     }
 
     /// Install `handle` in the slot reserved for exactly its generation, as
-    /// [`Self::install_at`] does. A refused install releases the reservation
-    /// with that generation. The caller holds the table lock throughout.
-    pub fn fill_reserved(&self, handle: CapHandle, perms: CapPerms, resource: u32, warrant: &Warrant) -> bool {
+    /// [`Self::install_at`] does, with the extension word [`Self::plain_root`] gave. A refused install releases the
+    /// reservation with that generation. The caller holds the table lock throughout.
+    pub fn fill_reserved(&self, handle: CapHandle, perms: CapPerms, resource: u32, ext: CapExt, warrant: &Warrant) -> bool {
         let Ok(gen) = u16::try_from(handle.generation()) else { return false };
         let Some(cell) = self.cell(handle.slot() as usize) else { return false };
         let w = cell.word();
@@ -3462,7 +3397,7 @@ impl CapTable {
             return false;
         }
         cell.0.store(0, core::sync::atomic::Ordering::Relaxed);
-        if self.install_at(handle, perms, resource, warrant) {
+        if self.install_with(handle, perms, resource, ext, warrant) {
             return true;
         }
         self.release_reserved(cell, w);
@@ -3833,56 +3768,6 @@ impl CapTable {
         Ok(h)
     }
 
-    /// Mint, in this table, the capability for a subtree of the tree `handle`
-    /// names: `resource` is the new tree (`azos_caps::file_cap::mint_tree`),
-    /// `rights` a subset of the source's (`MissingPerms` otherwise, never
-    /// masked), and the source its warrant parent ([`derive_warrant`]: its
-    /// caveats and deadline are the copy's, its revocation reaches it).
-    /// Neither `DUP` nor `TRANSFER` can be asked for. A quota is shared out
-    /// as a copy's is (`MissingPerms` for a rate). Refused: a stale handle
-    /// (`Stale`), one past its deadline (`Revoked`), one that is not a tree
-    /// (`WrongKind`), a chain at its depth limit, no free slot, or a table that
-    /// names its share of minted trees (`file_cap::MINT_SHARE`; `NoSpace`).
-    /// Caller holds the table's lock.
-    pub fn mint_subtree(
-        &self,
-        owner_key: u32,
-        handle: CapHandle,
-        resource: u32,
-        rights: CapPerms,
-    ) -> Result<CapHandle, CapError> {
-        let (kind, perms, src_resource) = self.peek_raw(handle).ok_or(CapError::Stale)?;
-        if kind != ty::FILE || !crate::file_cap::is_tree_resource(src_resource) {
-            return Err(CapError::WrongKind);
-        }
-        if self.is_void(handle) {
-            return Err(CapError::Revoked);
-        }
-        if rights.bits() & !CapPerms::RW.bits() != 0 {
-            return Err(CapError::MissingPerms);
-        }
-        if self.minted_beside(resource) >= crate::file_cap::MINT_SHARE && !cfg!(feature = "mint-share-ignored-canary") {
-            return Err(CapError::NoSpace);
-        }
-        let sw = self.warrant_of(handle).ok_or(CapError::Stale)?;
-        let src_ref = azos_decision::warrant_ref(owner_key, u16::try_from(handle.slot()).expect("receipt slot fits"), u16::try_from(handle.generation()).expect("receipt generation fits"));
-        let spec = DeriveSpec { rights: Some(rights), ..DeriveSpec::SAME };
-        let (granted, mut w) = derive_warrant(src_ref, perms, &sw, &spec)?;
-        // Canary `subtree-root-warrant-canary`: the minted handle is a root of
-        // its own, shedding the parent's caveats, deadline and revocation.
-        if cfg!(feature = "subtree-root-warrant-canary") {
-            w = Warrant::ROOT;
-        }
-        let (caveats, taken) = self.split_quota_for_copy(handle, w.caveats)?;
-        w.caveats = caveats;
-        let Some(h) = self.grant_warranted(kind, granted, resource, CapExt::NONE, w) else {
-            self.refund_quota_copy(handle, &taken);
-            return Err(CapError::NoSpace);
-        };
-        self.note_child(handle);
-        Ok(h)
-    }
-
     /// Mint the ACK handle as a child of the line seed. Bind needs READ even
     /// when the seed has no DUP. The child keeps its delegation limits.
     pub fn mint_irq_binding(
@@ -3890,13 +3775,32 @@ impl CapTable {
     ) -> Result<CapHandle, CapError> {
         let (kind, perms, held) = self.peek_raw(seed).ok_or(CapError::Stale)?;
         let line = resource & ((1 << objref::IRQ_LINE_BITS) - 1);
-        if kind != ty::IRQ || objref::sweep_slot(kind, resource).is_none() || held != line
-            || self.is_void(seed) || objref::being_swept(kind, resource)
-        {
+        if kind != ty::IRQ || held != line {
             return Err(CapError::Stale);
         }
         if !perms.contains(CapPerms::READ) {
             return Err(CapError::MissingPerms);
+        }
+        self.mint_ack_handle(seed, perms, resource)
+    }
+
+    /// Mint the ACK handle of a PCI function's message as a child of the function's handle `seed`, which names `device` with
+    /// `WRITE`: it goes when that handle is revoked. It acknowledges and no more, with the delegation limits of the function's.
+    pub fn mint_message_binding(&self, seed: CapHandle, device: u32, resource: u32) -> Result<CapHandle, CapError> {
+        let (kind, perms, held) = self.peek_raw(seed).ok_or(CapError::Stale)?;
+        if kind != ty::MMIO || held != device || resource & objref::IRQ_MESSAGE != objref::IRQ_MESSAGE {
+            return Err(CapError::Stale);
+        }
+        if !perms.contains(CapPerms::WRITE) {
+            return Err(CapError::MissingPerms);
+        }
+        self.mint_ack_handle(seed, perms.intersection(CapPerms::READ.union(CapPerms::DELEGATE)), resource)
+    }
+
+    fn mint_ack_handle(&self, seed: CapHandle, perms: CapPerms, resource: u32) -> Result<CapHandle, CapError> {
+        let kind = ty::IRQ;
+        if objref::sweep_slot(kind, resource).is_none() || self.is_void(seed) || objref::being_swept(kind, resource) {
+            return Err(CapError::Stale);
         }
         let owner = self.owner.load(core::sync::atomic::Ordering::Relaxed);
         let parent = azos_decision::warrant_ref(owner, u16::try_from(seed.slot()).expect("receipt slot fits"), u16::try_from(seed.generation()).expect("receipt generation fits"));
@@ -3933,16 +3837,6 @@ impl CapTable {
         }
         r.caveats = caveats?;
         Some(r)
-    }
-
-    /// Is `handle` a plain root: no badge, no caveat, no deadline or quota,
-    /// not derived from another slot? Weakness (a shadow table's) does not
-    /// count. A copy that rebuilds a capability from its kind, rights and
-    /// resource alone (`azos_syscall::foreign_fork`) stands for it only when this holds;
-    /// otherwise the copy would shed the badge or the caveats.
-    pub fn is_plain_root(&self, handle: CapHandle) -> bool {
-        let (Some(w), Some(e)) = (self.warrant_of(handle), self.ext_of(handle)) else { return false };
-        e == CapExt::NONE && Warrant { flags: w.flags & !Warrant::WEAK, ..w } == Warrant::ROOT
     }
 
     /// Note that a copy was derived from the capability `handle` names: the
@@ -3987,7 +3881,7 @@ impl CapTable {
     ) -> Option<(usize, usize, usize)> {
         use core::sync::atomic::Ordering::Relaxed;
         let (base, cells) = self.run_of(n)?;
-        let (mut cleared, mut moved) = (0, 0);
+        let (mut cleared, mut moved) = (0, if n == 0 { self.sweep_anchors(&fate) } else { 0 });
         for (k, cell) in cells.iter().enumerate() {
             let i = base + k;
             let w = cell.word();
@@ -4023,13 +3917,12 @@ impl CapTable {
         self.live().filter(|(_, s)| CapSlotCell::w_occupied(s.word())).count()
     }
 
-    /// Distinct minted trees this table names besides `resource`.
-    fn minted_beside(&self, resource: u32) -> u32 {
+    /// Handles on minted trees in this table.
+    fn minted_held(&self) -> usize {
         self.live()
             .map(|(_, s)| s.word())
-            .filter(|&w| CapSlotCell::w_ty_is(w, ty::FILE) && CapSlotCell::w_resource(w) != resource)
-            .fold(0u64, |seen, w| seen | crate::file_cap::minted_bit(CapSlotCell::w_resource(w)))
-            .count_ones()
+            .filter(|&w| CapSlotCell::w_ty_is(w, ty::FILE) && crate::file_cap::is_minted_resource(CapSlotCell::w_resource(w)))
+            .count()
     }
 
     /// Does this table hold **any** occupied cap of `kind` whose permissions
@@ -4066,7 +3959,7 @@ impl CapTable {
     /// weak-table load on a miss in a strong table, a scan only in a weak one.
     #[inline(always)]
     fn refused_by_mask(&self, need: CapPerms, hit: impl FnMut(u64) -> bool) -> bool {
-        if self.weak_tid.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+        if self.is_weak() {
             self.record_mask_refusal(need, hit);
         }
         false
@@ -4252,10 +4145,15 @@ impl CapTable {
         if objref::layout(kind).is_none() && kind != ty::IRQ {
             return 0;
         }
+        self.revoke_where(kind, |r| objref::sweep_slot(kind, r) == Some(idx))
+    }
+
+    /// Revoke every capability of `kind` whose resource `takes` accepts; how many.
+    pub fn revoke_where(&self, kind: CapType, takes: impl Fn(u32) -> bool) -> usize {
         let mut revoked = 0;
         for (i, cell) in self.live() {
             let w = cell.word();
-            if CapSlotCell::w_ty_is(w, kind) && objref::sweep_slot(kind, CapSlotCell::w_resource(w)) == Some(idx) {
+            if CapSlotCell::w_ty_is(w, kind) && takes(CapSlotCell::w_resource(w)) {
                 self.clear_at(i, cell, Free::Revoke);
                 revoked += 1;
             }
@@ -4397,8 +4295,8 @@ mod kani_proofs {
     #[kani::unwind(17)]
     fn cap_forge_impossible_empty_slot() {
         let t = CapTable::empty();
-        let raw_bits: u32 = kani::any();
-        let forged: Cap<Port> = Cap::from_raw(CapHandle::from_word(raw_bits as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL));
+        let raw_bits: azos_abi::cap::HandleWord = kani::any();
+        let forged: Cap<Port> = Cap::from_raw(CapHandle::from_word(raw_bits).unwrap_or(azos_abi::cap::CAP_NULL));
         // No slot is occupied ⇒ every dereference must fail Stale.
         match t.get(forged, CapPerms::READ) {
             Err(CapError::Stale) => (),
@@ -5038,6 +4936,13 @@ mod tests {
         assert_eq!(t.lookup(ty::PORT, 2), Some(p.raw()));
         assert_eq!(t.lookup(ty::PORT, objref::PORT.pack(2, 9)), None, "the query is an index");
         assert_eq!(t.lookup(ty::PORT, 9), None);
+
+        // A NIC queue is asked for by its name: the program does not know the generation.
+        use azos_abi::nic_queue::{at_generation, resource};
+        let q: Cap<super::targets::NicQueue> = t.grant(CapPerms::RW, at_generation(resource(2, 0), 5)).unwrap();
+        assert_eq!(t.lookup(ty::NIC_QUEUE, resource(2, 0)), Some(q.raw()));
+        assert_eq!(t.lookup(ty::NIC_QUEUE, resource(2, 1)), None);
+        assert_eq!(t.get(q, CapPerms::RW), Ok(at_generation(resource(2, 0), 5)));
     }
 
     /// Both presence checks refuse `Null` and the packed kinds; only the

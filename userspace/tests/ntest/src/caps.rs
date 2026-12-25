@@ -32,6 +32,7 @@ pub fn run(t: &mut Tap) {
         Ok(mut dom) => {
             domain_copies(t, &dom);
             revoke_race(t, &mut dom);
+            withdrawing_stop(t, &dom);
             crate::end(dom);
         }
         Err(rc) => t.check(b"a child to lend its Domain", false, rc),
@@ -44,6 +45,18 @@ pub fn child(mode: &[u8]) {
         b"pledge" => pledge_child(),
         _ => {}
     }
+}
+
+/// Stop `dom` so that its end takes back what it lent: the first answer says that this is not over, a later one that it is.
+fn withdrawing_stop(t: &mut Tap, dom: &Cap<Domain>) {
+    let how = sys::domain::Stop::force(sys::StopReason::TEST);
+    let first = sys::domain::stop_and_withdraw(dom.as_ref(), how);
+    let mut last = first;
+    let over = until(PATIENCE_MS, || {
+        last = sys::domain::stop_and_withdraw(dom.as_ref(), how);
+        last == Ok((0, Revoked::Done))
+    });
+    t.check(b"a stop that withdraws says when all has ended", first == Ok((1, Revoked::Pending)) && over, last.map_or_else(|e| e.word(), |(n, _)| n as isize));
 }
 
 fn lent_child() -> Result<Cap<Domain>, isize> {
@@ -101,7 +114,7 @@ fn stale<T>(r: Result<T, sys::call_error::TableError>) -> bool {
 }
 
 /// Revoke `cap` until the answer is [`Revoked::Done`], within [`PATIENCE_MS`].
-fn revoke_done<T: sys::CapTarget>(cap: &mut Cap<T>) -> bool {
+pub(crate) fn revoke_done<T: sys::CapTarget>(cap: &mut Cap<T>) -> bool {
     let mut said = sys::caps::revoke(cap);
     until(PATIENCE_MS, || {
         if said == Ok(Revoked::Pending) {
@@ -177,6 +190,7 @@ struct Rounds {
     kept: u32,
 }
 
+// covers: SYS_CAP_REVOKE good
 fn revoke_race(t: &mut Tap, dom: &mut Cap<Domain>) {
     let label = sys::domain::label(dom.as_ref()).map_err(|e| e.word());
     let rights = sys::caps::info(dom.as_ref()).map(|i| i.rights).map_err(|e| e.word());
@@ -194,6 +208,7 @@ fn revoke_race(t: &mut Tap, dom: &mut Cap<Domain>) {
     t.check(b"the revoker's replacement keeps its rights and child", r.kept == ROUNDS, r.kept as isize);
 }
 
+// covers: SYS_CAP_REVOKE race
 /// One round: false when the worker could not be started or did not end, so the stack is not reused.
 fn round(dom: &mut Cap<Domain>, r: &mut Rounds, label: Result<u64, isize>, rights: Result<u8, isize>) -> bool {
     let Ok(mid) = sys::caps::narrow(dom.as_ref(), CapPerms::READ.union(CapPerms::DUP), 0, 0) else { return false };
@@ -205,7 +220,8 @@ fn round(dom: &mut Cap<Domain>, r: &mut Rounds, label: Result<u64, isize>, right
     GIVE_UP_NS.store(crate::now_ns().saturating_add(2 * PATIENCE_MS * 1_000_000), Ordering::Relaxed);
     ALIVE.store(1, Ordering::Release);
     let top = (&raw mut STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(worker, top, 0, ALIVE.as_ptr()).is_err() {
+    // SAFETY: STACK is this one thread's until ALIVE, a static, reads 0.
+    if unsafe { sys::thread::create_with_tls(worker, top, 0, ALIVE.as_ptr(), 0) }.is_err() {
         ALIVE.store(0, Ordering::Release);
         return false;
     }
@@ -239,6 +255,7 @@ const PLEDGE_STEPS: [&[u8]; 7] = [
     b"a pledge bit that names nothing is refused [Invalid]",
 ];
 
+// covers: DOMAIN_PLEDGE good
 fn pledge(t: &mut Tap) {
     let code = run_child(b"caps", b"pledge", PATIENCE_MS);
     report_steps(t, b"the pledge child reported", code, &PLEDGE_STEPS);
@@ -262,13 +279,15 @@ fn pledge_child() -> ! {
 }
 
 fn page_round_trip() -> bool {
-    let Ok(at) = sys::mem::map_anon(sys::PAGE_SIZE, sys::Prot::READ_WRITE) else { return false };
+    let page = sys::page_size();
+    let Ok(at) = sys::mem::map_anon(page, sys::Prot::READ_WRITE) else { return false };
     let p = at.as_ptr();
-    // SAFETY: a fresh private page of PAGE_SIZE bytes, this thread's alone until the unmap below.
+    // SAFETY: a fresh private page of `page` bytes, this thread's alone until the unmap below.
     let back = unsafe {
         p.write_volatile(0xA5);
-        p.add(sys::PAGE_SIZE - 1).write_volatile(0x5A);
-        (p.read_volatile(), p.add(sys::PAGE_SIZE - 1).read_volatile())
+        p.add(page - 1).write_volatile(0x5A);
+        (p.read_volatile(), p.add(page - 1).read_volatile())
     };
-    sys::mem::unmap_anon(at, sys::PAGE_SIZE).is_ok() && back == (0xA5, 0x5A)
+    // SAFETY: the test has finished accessing its mapping.
+    unsafe { sys::mem::unmap_anon(at, page) }.is_ok() && back == (0xA5, 0x5A)
 }

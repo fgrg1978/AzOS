@@ -8,7 +8,7 @@ use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Mmu, PagePerms, PAGE_SIZE};
 use azos_sync::SpinLock;
 use crate::addr::PhysAddr;
-use crate::kstack_lists::Lists;
+use crate::kstack_lists::{area_step, slot_in, Lists};
 use crate::pmm;
 use crate::vmm;
 
@@ -24,7 +24,8 @@ const PENDING_ROOM: usize = PENDING_MAX + 2 * CPUS;
 pub const SLOTS: usize = azos_limits::MAX_TASKS + CPUS * CACHE + PENDING_ROOM + 1;
 /// At least 1 GiB, which costs no memory, so `BASE >> WINDOW_SHIFT` fits the trap entry's immediates.
 pub const WINDOW: usize = {
-    let w = (SLOTS * STRIDE).next_power_of_two();
+    // One spare step, so the area always has somewhere to move.
+    let w = ((SLOTS + azos_limits::KASLR_KSTACK as usize) * STRIDE).next_power_of_two();
     if w < 1 << 30 { 1 << 30 } else { w }
 };
 
@@ -34,7 +35,11 @@ const END: usize = azos_arch::mmu::KSTACK_WINDOW_END;
 const END: usize = 1 << 46;
 const BASE: usize = END - WINDOW;
 
-pub const TABLES: usize = (SLOTS * STRIDE).div_ceil(L0_SPAN) + WINDOW.div_ceil(L0_SPAN * L0_SPAN / PAGE_SIZE);
+pub const TABLES: usize = {
+    // A moved area can start inside a leaf table's span and end inside one more.
+    let off_grid = if azos_limits::KASLR_KSTACK { L0_SPAN - PAGE_SIZE } else { 0 };
+    (SLOTS * STRIDE + off_grid).div_ceil(L0_SPAN) + WINDOW.div_ceil(L0_SPAN * L0_SPAN / PAGE_SIZE)
+};
 const L0_SPAN: usize = PAGE_SIZE * (PAGE_SIZE / 8);
 
 const _: () = assert!(SIZE % PAGE_SIZE == 0, "KERNEL_STACK_SIZE_KB must be a whole number of pages");
@@ -54,24 +59,36 @@ static LISTS: SpinLock<Lists<SLOTS>> = SpinLock::new(Lists::new());
 static CPU_CACHE: [[AtomicUsize; CACHE]; CPUS] = [const { [const { AtomicUsize::new(0) }; CACHE] }; CPUS];
 static READY: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes from the window's start to slot 0, a multiple of `STRIDE`. Written once, before the first stack.
+static AREA: AtomicUsize = AtomicUsize::new(0);
+
 #[inline]
-fn slot_base(slot: u32) -> usize { BASE + slot as usize * STRIDE }
+fn area_base() -> usize {
+    BASE + if azos_limits::KASLR_KSTACK { AREA.load(Ordering::Relaxed) } else { 0 }
+}
+
+/// The places the area can take. 1 without `KASLR_KSTACK`.
+pub const AREA_STEPS: usize = if azos_limits::KASLR_KSTACK { WINDOW / STRIDE - SLOTS + 1 } else { 1 };
+
+/// Which of [`AREA_STEPS`] this boot took.
+pub fn area_step_taken() -> usize { (area_base() - BASE) / STRIDE }
+
 #[inline]
-fn slot_of(base: usize) -> u32 { ((base - BASE) / STRIDE) as u32 }
+fn slot_base(slot: u32) -> usize { area_base() + slot as usize * STRIDE }
+#[inline]
+fn slot_of(base: usize) -> u32 { ((base - area_base()) / STRIDE) as u32 }
 
 /// No `virt_to_phys` of a window address is meaningful.
 #[inline]
 pub fn in_window(va: usize) -> bool { va.wrapping_sub(BASE) < WINDOW }
 
 pub fn slot_holding(sp: usize) -> usize {
-    if !in_window(sp) || sp == BASE { return usize::MAX; }
-    let off = (sp - 1 - BASE) % STRIDE;
-    if off >= SIZE { return usize::MAX; }
-    (sp - 1 - BASE) / STRIDE
+    slot_in(sp.wrapping_sub(1).wrapping_sub(area_base()), SLOTS, STRIDE, SIZE).unwrap_or(usize::MAX)
 }
 
 /// Before any user root copies the kernel half. False when the window overlaps a mapping. Canary `stack-guard-skip` (`guard_too`): every stack is mapped with its guard, so an overflow runs into the slot above.
-pub fn init(guard_too: bool) -> bool {
+/// `word` picks the area's place; `None` leaves it at the window's start.
+pub fn init(guard_too: bool, word: Option<u64>) -> bool {
     let kpt = vmm::kernel_pagetable();
     if kpt == 0 { return false; }
     let mut probe = BASE;
@@ -82,13 +99,16 @@ pub fn init(guard_too: bool) -> bool {
     let Ok(pa) = pmm::alloc_page() else { return false };
     // A page mapped and unmapped in every level-0 span of the slots builds the
     // window's tables now, while the boot may still write them freely.
-    let (first, mut ok) = (slot_base(1), true);
-    let mut at = first;
-    while ok && at < BASE + SLOTS * STRIDE {
+    if let Some(w) = word {
+        AREA.store(area_step(w, AREA_STEPS) * STRIDE, Ordering::Relaxed);
+    }
+    let mut ok = true;
+    let mut at = slot_base(1);
+    while ok && at < slot_base(SLOTS as u32) {
         ok = vmm::map(kpt, at, pa.as_usize(), PagePerms::KERNEL_RW).is_ok();
         vmm::unmap_kernel(kpt, at);
         ARCH.flush_tlb_page(at);
-        at += L0_SPAN;
+        at = (at & !(L0_SPAN - 1)) + L0_SPAN;
     }
     pmm::free_page(pa);
     if !ok { return false; }
@@ -138,7 +158,8 @@ pub fn alloc() -> Option<usize> {
 }
 
 pub fn free(base: usize) {
-    if base == 0 || !in_window(base) { return; }
+    let off = base.wrapping_sub(area_base());
+    if off % STRIDE != 0 || !(1..SLOTS).contains(&(off / STRIDE)) { return; }
     if cache_push(base) { return; }
     let slot = slot_of(base);
     {

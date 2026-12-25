@@ -585,3 +585,12 @@ fn imageoff_no_image_is_recorded_without_its_option() {
     azos_decision::image_admitted(&[0xc3; 32], 1, || ([0; 32], 0));
     assert_eq!(images(from), vec![]);
 }
+
+/// The region is zero in the image: the boot's first step writes the header a debugger finds the rings by.
+#[test]
+fn early_header_names_the_rings() {
+    let want = azos_records::record::header(azos_records::EARLY_RINGS, 0);
+    let words = azos_records::open_early();
+    let got: Vec<u8> = words.iter().take(want.len() / 8).flat_map(|w| w.load(std::sync::atomic::Ordering::Relaxed).to_ne_bytes()).collect();
+    assert_eq!(got, want);
+}

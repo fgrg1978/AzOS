@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// Devices the simulation can hold.
+/// Devices the simulation can hold (Kconfig I2C_SIM).
 pub const I2C_MAX_DEVICES: usize = 16;
 pub const I2C_BUS_COUNT:   usize = 4;
 
@@ -52,6 +52,9 @@ impl I2cDevice {
 #[cfg(all(feature = "i2c-dw", feature = "spacemit"))]
 compile_error!("I2C: the DesignWare and the SpacemiT K1 controller drivers are one board's choice, not both");
 
+#[cfg(all(feature = "i2c-sim", any(feature = "i2c-dw", feature = "spacemit")))]
+compile_error!("I2C: the simulated devices are for a build with no controller driver");
+
 #[cfg(not(any(feature = "i2c-dw", feature = "spacemit")))]
 mod sim {
     use super::*;
@@ -80,8 +83,14 @@ mod sim {
     /// One lock for every simulated bus: `devices` is one array, and there is no `IC_TAR`.
     static I2C: SpinLock<I2cState> = SpinLock::new(I2cState::new());
 
+    /// Without Kconfig I2C_SIM the table stays empty: no address answers.
     pub fn i2c_init() {
-        let mut state = I2C.lock();
+        #[cfg(any(feature = "i2c-sim", feature = "i2c-sim-always-canary"))]
+        register_simulated(&mut I2C.lock());
+    }
+
+    #[cfg(any(feature = "i2c-sim", feature = "i2c-sim-always-canary"))]
+    fn register_simulated(state: &mut I2cState) {
         // MPU-6050 at 0x68: WHO_AM_I 0x75 = 0x68; 0x3B burst is accel (0, 0, +1g = 16384), temp raw 0 (≈36.5 °C), gyro 0.
         if state.count < I2C_MAX_DEVICES {
             let i = state.count;
@@ -145,13 +154,14 @@ mod sim {
 
     /// INA219 at bus 1 / 0x40. Registers are 16-bit, so current (0x04) must not return calibration (0x05).
     /// 7400 mV, 1500 mA. Current reads 0 until a non-zero calibration is written.
+    #[cfg(any(feature = "i2c-sim", feature = "i2c-sim-always-canary"))]
     pub mod ina219_sim {
         use azos_sync::SpinLock;
 
         pub const BUS: u8 = 1;
         pub const ADDR: u8 = 0x40;
-        /// Bus voltage for 7400 mV: `(7400 / 4) << 3`.
-        pub const BUS_VOLTAGE_RAW: u16 = (7400 / 4) << 3;
+        /// Bus voltage for 7400 mV, `(7400 / 4) << 3`, with the bit that says a conversion has finished.
+        pub const BUS_VOLTAGE_RAW: u16 = ((7400 / 4) << 3) | (1 << 1);
         /// Current for 1500 mA at the 0.1 mA LSB that calibration 4096 sets.
         pub const CURRENT_RAW: u16 = 15_000;
 
@@ -193,8 +203,11 @@ mod sim {
 
     pub fn i2c_write(bus: u8, addr: u8, data: &[u8]) -> i32 {
         if data.is_empty() { return -1; }
-        if ina219_sim::is(bus, addr) && i2c_detect(bus, addr) {
-            return ina219_sim::write(data);
+        #[cfg(any(feature = "i2c-sim", feature = "i2c-sim-always-canary"))]
+        {
+            if ina219_sim::is(bus, addr) && i2c_detect(bus, addr) {
+                return ina219_sim::write(data);
+            }
         }
         let mut state = I2C.lock();
         match state.find(bus, addr) {
@@ -210,8 +223,11 @@ mod sim {
     }
 
     pub fn i2c_read(bus: u8, addr: u8, reg: u8, buf: &mut [u8]) -> i32 {
-        if ina219_sim::is(bus, addr) && i2c_detect(bus, addr) {
-            return ina219_sim::read(reg, buf);
+        #[cfg(any(feature = "i2c-sim", feature = "i2c-sim-always-canary"))]
+        {
+            if ina219_sim::is(bus, addr) && i2c_detect(bus, addr) {
+                return ina219_sim::read(reg, buf);
+            }
         }
         let state = I2C.lock();
         match state.find(bus, addr) {
@@ -229,6 +245,18 @@ mod sim {
         I2C.lock().find(bus, addr).is_some()
     }
 
+    /// Send `wr`, then read `rd`: a register, bytes for the ones from it on, and a read from where they end.
+    pub fn i2c_transfer(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> azos_devif::Out<u32> {
+        let reg = wr.first().map_or(0, |r| r.wrapping_add((wr.len() - 1) as u8));
+        let only_sets_the_register = wr.is_empty() || wr.len() == 1 && !rd.is_empty();
+        let wrote = only_sets_the_register || i2c_write(bus, addr, wr) == 0;
+        if wrote && (rd.is_empty() || i2c_read(bus, addr, reg, rd) >= 0) {
+            azos_devif::Out::ok(rd.len() as u32)
+        } else {
+            azos_devif::Out::new(azos_devif::outcome::FAULT, azos_devif::i2c::fault::NO_ACK)
+        }
+    }
+
     /// Runs the read now and stamps `now`. `None` when the queue is full or `len` is out of range.
     pub fn i2c_submit_read(bus: u8, addr: u8, reg: u8, len: usize, now: u64) -> Option<u32> {
         if len == 0 || len > crate::i2c_txn::TXN_RD_MAX {
@@ -239,7 +267,8 @@ mod sim {
         let ticket = q.lock().alloc_ticket()?;
         let mut buf = [0u8; crate::i2c_txn::TXN_RD_MAX];
         let ok = i2c_read(bus, addr, reg, &mut buf[..len]) == len as i32;
-        q.lock().complete_now(ticket, ok, &buf[..len], now);
+        let end = if ok { crate::i2c_txn::End::Done } else { crate::i2c_txn::End::NoAck };
+        q.lock().complete_now(ticket, end, &buf[..len], now);
         Some(ticket)
     }
 
@@ -255,8 +284,38 @@ pub use sim::*;
 
 /// A bus that sleeps between steps is not served from an io_ring pass. The simulation does not sleep.
 pub const fn transfer_may_sleep() -> bool {
-    cfg!(any(feature = "i2c-dw", feature = "spacemit"))
+    cfg!(any(feature = "i2c-dw", feature = "spacemit", feature = "smbus-i801"))
 }
+
+#[cfg(all(feature = "smbus-i801", any(feature = "i2c-dw", feature = "spacemit")))]
+use board as controllers;
+#[cfg(all(feature = "smbus-i801", not(any(feature = "i2c-dw", feature = "spacemit"))))]
+use sim as controllers;
+
+/// The chipset's SMBus beside the I2C controllers. These names win over the glob re-exports.
+#[cfg(feature = "smbus-i801")]
+mod with_smbus {
+    use super::controllers;
+    use crate::smbus;
+
+    pub fn i2c_read(bus: u8, addr: u8, reg: u8, buf: &mut [u8]) -> i32 {
+        if bus == smbus::BUS { smbus::read(addr, reg, buf) } else { controllers::i2c_read(bus, addr, reg, buf) }
+    }
+
+    pub fn i2c_write(bus: u8, addr: u8, data: &[u8]) -> i32 {
+        if bus == smbus::BUS { smbus::write(addr, data) } else { controllers::i2c_write(bus, addr, data) }
+    }
+
+    pub fn i2c_detect(bus: u8, addr: u8) -> bool {
+        if bus == smbus::BUS { smbus::detect(addr) } else { controllers::i2c_detect(bus, addr) }
+    }
+
+    pub fn i2c_transfer(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> azos_devif::Out<u32> {
+        if bus == smbus::BUS { smbus::transfer(addr, wr, rd) } else { controllers::i2c_transfer(bus, addr, wr, rd) }
+    }
+}
+#[cfg(feature = "smbus-i801")]
+pub use with_smbus::{i2c_detect, i2c_read, i2c_transfer, i2c_write};
 
 #[cfg(any(feature = "i2c-dw", feature = "spacemit"))]
 mod board {
@@ -317,12 +376,12 @@ mod board {
         let base = bus_base(bus)?;
         let slot = i2c_bus_lock_slot(bus)?;
         let q = I2C_QUEUES.get(slot)?;
-        let bound_ns = crate::i2c_txn::I2cBus::<I2C_TXN_QUEUE_DEPTH>::wait_bound(
-            azos_limits::I2C_XFER_TIMEOUT_US as u64,
-            azos_limits::I2C_SERVICE_POLL_US as u64,
-        )
-        .saturating_mul(1_000);
-        let deadline = azos_time::deadline_after_ns(bound_ns);
+        // From what is queued now: a later one goes behind.
+        let bound = || {
+            let us = q.lock().wait_bound(azos_limits::I2C_XFER_TIMEOUT_US as u64, azos_limits::I2C_SERVICE_POLL_US as u64);
+            azos_time::deadline_after_ns(us.saturating_mul(1_000))
+        };
+        let deadline = bound();
         let ticket = loop {
             // SAFETY: `wr` and `rd` outlive the wait, which returns only once this ticket is claimed or withdrawn.
             let r = unsafe { q.lock().submit_ext(addr, wr.as_ptr(), wr.len(), rd.as_mut_ptr(), rd.len()) };
@@ -337,7 +396,7 @@ mod board {
                 Err(SubmitError::BadLength) => return None,
             }
         };
-        let deadline = azos_time::deadline_after_ns(bound_ns);
+        let deadline = bound();
         Some(crate::i2c_txn::wait_completion(
             || {
                 let _ = step(base, slot);
@@ -366,8 +425,26 @@ mod board {
     }
 
     pub fn i2c_detect(bus: u8, addr: u8) -> bool {
-        // One-byte write of 0x00: ACK or abort.
-        matches!(transfer(bus, addr, &[0], &mut []), Some(c) if c.ok)
+        use crate::i2c_txn::{PROBE_RD_LEN, PROBE_WR};
+        let mut rd = [0u8; PROBE_RD_LEN];
+        matches!(transfer(bus, addr, PROBE_WR, &mut rd), Some(c) if c.ok)
+    }
+
+    /// Send `wr`, then, after a repeated start, read `rd`: one transaction. `FAULT` says how it ended.
+    pub fn i2c_transfer(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> azos_devif::Out<u32> {
+        use azos_devif::{i2c::fault, outcome, Out};
+        use crate::i2c_txn::End;
+        if bus_base(bus).is_none() {
+            return Out::err(outcome::NO_RESOURCE);
+        }
+        let n = rd.len() as u32;
+        let why = match transfer(bus, addr, wr, rd).map(|c| c.end) {
+            Some(End::Done) => return Out::ok(n),
+            Some(End::NoAck) => fault::NO_ACK,
+            Some(End::Lost) => fault::LOST,
+            Some(End::TimedOut) | None => fault::TIMEOUT,
+        };
+        Out::new(outcome::FAULT, why)
     }
 
     /// `I2C_XFER_TIMEOUT_US` in timebase ticks.

@@ -10,6 +10,8 @@ pub mod outcome {
     pub const NOT_READY: u32 = 3;
     /// This build opens a console nobody can log in to.
     pub const UNSUPPORTED: u32 = 5;
+    /// Another writer holds the records the first user is written to: the person asks again.
+    pub const BUSY: u32 = 6;
     /// The device has a user already.
     pub const NO_RESOURCE: u32 = 7;
 }
@@ -29,9 +31,9 @@ pub trait Kernel {
     /// Is anybody enrolled (a `[login.NAME]` row in the signed topology)? A system that cannot say answers `true`: a login wrongly asked for is a console that waits, a login wrongly waived is a console open to anyone.
     fn enrolled(&mut self) -> bool;
     /// The kernel's `login` op of `keys`: `Ok(owner_root)` when the credential verifies and the one-shot grant is armed, else the interface's outcome code.
-    fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u32, u32>;
+    fn verify(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS]) -> Result<u64, u32>;
     /// The kernel's `first_user` op of `keys`, with an empty `user` the question whether one can be made: `Ok(owner_root)` (0 for the question), else the outcome code.
-    fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u32, u32>;
+    fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u64, u32>;
     /// Start the shell for `name` as a session (`SPAWN_F_USER`, spending the grant): the shell's TID, else a negative errno.
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize>;
     /// Drop the one-shot grant `verify` armed and the shell did not spend (`login_drop`): an admitted credential whose shell did not start must not leave a grant for a later spawn to find.
@@ -113,7 +115,7 @@ impl<K: Kernel> Daemon<K> {
     }
 
     /// Forget the credential and act on the kernel's verdict: the grant it armed is spent on the user's shell, or dropped.
-    fn settle(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], verdict: Result<u32, u32>) -> u32 {
+    fn settle(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], verdict: Result<u64, u32>) -> u32 {
         wipe(credential);
         // The frames the verdict's call used held copies of the words.
         if !cfg!(feature = "logind-keep-credential-canary") {
@@ -136,6 +138,7 @@ impl<K: Kernel> Daemon<K> {
                 }
             },
             Err(outcome::NOT_READY) => status::NOT_READY,
+            Err(outcome::BUSY) => status::NOT_NOW,
             Err(_) => status::REFUSED,
         }
     }

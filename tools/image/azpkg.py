@@ -36,6 +36,9 @@ package.toml (TOML; paths relative to the file):
     [api]                               # lowest level needed of each IDL interface
     Names = 1
 
+    [driver]                            # only for a package that drives devices
+    place = "ring3"
+    match = ["virtio:4"]                # its rows' mmio. and irq. grants must be of these
     [image."ACME.ELF"]                  # upper case, .ELF, at most 28 before it (a name above 8.3 requires metadata minor 4 or later); its row has its name
     path = "out/acme.elf"
     licence = "Apache-2.0 OR MIT"
@@ -331,6 +334,11 @@ def load_spec(path: Path) -> dict:
     for n, lvl in api.items():
         if not IFACE_RE.match(n) or not isinstance(lvl, int) or not 0 < lvl <= 0xFFFF:
             raise Refused(f"[api] {n} = {lvl!r}")
+    driver = spec.get("driver")
+    if driver is not None:
+        if set(driver) != {"place", "match"}:
+            raise Refused("[driver] has place and match, and nothing else")
+        driver_ok(driver["place"], driver["match"])
     images, calls, marks = [], {}, {}
     for name, im in spec.get("image", {}).items():
         if not LONG_IMAGE_RE.match(name):
@@ -348,7 +356,7 @@ def load_spec(path: Path) -> dict:
     rows = (base / pk["rows"]).read_bytes()
     row_marks_ok(marks, rows_ok(rows))
     twins_ok([(n, sha(data), marks[n], calls[n]) for n, data, _ in images])
-    return {"pk": pk, "api": api, "images": images, "calls": calls, "marks": marks, "rows": rows, "components": spec.get("component", []),
+    return {"pk": pk, "api": api, "driver": driver, "images": images, "calls": calls, "marks": marks, "rows": rows, "components": spec.get("component", []),
             "sbom": spec.get("sbom", {}), "base": base, "abi": pk.get("abi", None), "epoch": pk.get("sec_epoch", 0)}
 
 
@@ -415,12 +423,28 @@ def sbom_licences(sbom: bytes):
 
 
 # ── metadata text (crates/core/pkg/src/meta.rs) ──────────────────────────────
+DRIVER_MINOR = 3
+SELECTOR_RE = re.compile(
+    r"pci:([0-9a-fA-F]{1,4}|\*):([0-9a-fA-F]{1,4}|\*)|pciclass:[0-9a-fA-F]{1,6}:[0-9a-fA-F]{1,6}|dt:[^\s#\"\\]+|virtio:[0-9]{1,9}")
+
+
+def driver_ok(place, match) -> None:
+    """The `[driver]` section (crates/core/pkg/src/driver.rs)."""
+    if place != "ring3":
+        raise Refused(f"[driver] place {place!r}: only ring3 has a consumer")
+    if not isinstance(match, list) or not match or not all(isinstance(m, str) for m in match) or len(set(match)) != len(match):
+        raise Refused(f"[driver] match {match!r}: one or more selectors, none twice")
+    for m in match:
+        if not SELECTOR_RE.fullmatch(m):
+            raise Refused(f"[driver] match: {m!r} is no selector")
+
+
 def make_meta(spec, sbom: bytes) -> bytes:
     pk = spec["pk"]
     abi = spec["abi"] if spec["abi"] is not None else abi_version()
     hw = ", ".join(f'"{h}"' for h in pk["hardware"])
     long_names = any(not IMAGE_RE.match(n) for n, _, _ in spec["images"])
-    minor = CALLS_MINOR if any(spec["calls"].values()) else LONG_NAME_MINOR if long_names else ROW_MINOR if any(spec["marks"].values()) else 0
+    minor = CALLS_MINOR if any(spec["calls"].values()) else LONG_NAME_MINOR if long_names else DRIVER_MINOR if spec["driver"] else ROW_MINOR if any(spec["marks"].values()) else 0
     out = [
         f'format = "1.{minor}"', f'name = "{pk["name"]}"', f'version = "{pk["version"]}"', f"abi = {abi}",
         f"sec_epoch = {spec['epoch']}", f"hardware = [{hw}]", f'sbom_sha256 = "{sha(sbom).hex()}"',
@@ -431,6 +455,9 @@ def make_meta(spec, sbom: bytes) -> bytes:
         out += ["", f"[image.{name}]", f"size = {len(data)}", f'sha256 = "{sha(data).hex()}"']
         out += [f'row = "{spec["marks"][name]}"'] if spec["marks"][name] else []
         out += [f"{k} = [{', '.join(map(str, v))}]" for k, v in spec["calls"][name].items()]
+    if spec["driver"]:
+        match = ", ".join(f'"{m}"' for m in spec["driver"]["match"])
+        out += ["", "[driver]", f'place = "{spec["driver"]["place"]}"', f"match = [{match}]"]
     return ("\n".join(out) + "\n").encode()
 
 
@@ -440,8 +467,9 @@ def parse_meta(meta: bytes) -> dict:
         text = meta.decode("utf-8")
     except UnicodeDecodeError:
         raise Refused("metadata: not UTF-8")
-    top, api, images = {}, {}, {}
-    sect, cur, minor = "top", None, 0
+    top, api, images, driver = {}, {}, {}, {}
+    minor = 0
+    sect, cur = "top", None
 
     def quoted(v):
         m = re.fullmatch(r'"([^"\\]*)"', v)
@@ -464,7 +492,11 @@ def parse_meta(meta: bytes) -> dict:
             if len(top) != 7:
                 raise Refused("metadata: a section before every top-level key")
             inner = line[1:-1]
-            if inner == "api" and sect != "api" and not images and not api:
+            if sect == "driver":
+                raise Refused(f"metadata: section {inner!r} after [driver]")
+            if inner == "driver" and minor >= DRIVER_MINOR and images:
+                sect = "driver"
+            elif inner == "api" and sect != "api" and not images and not api:
                 sect = "api"
             elif inner.startswith("image."):
                 n = inner[len("image."):]
@@ -486,7 +518,7 @@ def parse_meta(meta: bytes) -> dict:
             if k == "format":
                 if re.fullmatch(r"(0|[1-9][0-9]{0,9})\..*", v):
                     raise Refused('metadata: format is a string, write format = "1.0"')
-                if v not in ("1", '"1.0"', f'"1.{ROW_MINOR}"', f'"1.{LONG_NAME_MINOR}"', f'"1.{CALLS_MINOR}"'):
+                if v != "1" and not any(v == f'"1.{m}"' for m in (0, ROW_MINOR, DRIVER_MINOR, LONG_NAME_MINOR, CALLS_MINOR)):
                     raise Refused("metadata: unsupported format")
                 minor = 0 if v == "1" else int(v[3:-1])
                 top[k] = 1
@@ -505,6 +537,11 @@ def parse_meta(meta: bytes) -> dict:
             api[k] = uint(v)
             if not 0 < api[k] <= 0xFFFF:
                 raise Refused(f"metadata: level of {k}")
+        elif sect == "driver":
+            if k not in ("place", "match") or k in driver:
+                raise Refused(f"metadata: driver key {k!r}")
+            m = re.fullmatch(r'\[[ \t]*("[^"\\]*"(?:[ \t]*,[ \t]*"[^"\\]*")*)[ \t]*\]', v)
+            driver[k] = quoted(v) if k == "place" else re.findall(r'"([^"]*)"', m.group(1)) if m else []
         else:
             keys = ("size", "sha256", *(("row",) if minor >= ROW_MINOR else ()), *(CALL_KEYS if minor >= CALLS_MINOR else ()))
             if k not in keys or k in cur:
@@ -529,11 +566,15 @@ def parse_meta(meta: bytes) -> dict:
     for n, im in images.items():
         if set(im) - {"row", *CALL_KEYS} != {"size", "sha256"} or not im["size"] or not re.fullmatch(r"[0-9a-f]{64}", im["sha256"]):
             raise Refused(f"metadata: image {n!r}")
-    return {**top, "api": api, "image": images}
+    if sect == "driver":
+        driver_ok(driver.get("place"), driver.get("match"))
+    return {**top, "api": api, "image": images, "driver": driver}
 
 
 # ── commands ─────────────────────────────────────────────────────────────────
 def cmd_keygen(a):
+    if any(os.path.lexists(a.prefix + end) for end in (".priv", ".pub")):
+        raise Refused(f"{a.prefix} already has a key: what it signed would be lost with it")
     priv = Ed25519PrivateKey.generate()
     seed = priv.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())
     pub = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
@@ -810,6 +851,14 @@ def cmd_selftest(_):
         expect("a digest under two rows", lambda: twins_ok([("A.ELF", "d", None, {}), ("B.ELF", "d", None, {})]))
         expect("a digest with other calls", lambda: twins_ok([("A.ELF", "d", None, {}), ("B.ELF", "d", "A.ELF", {"ops": []})]))
         expect("the row of an image with none", lambda: row_marks_ok({"A.ELF": None, "B.ELF": "A.ELF", "C.ELF": "B.ELF"}, ["A.ELF"]))
+        expect("a later minor", lambda: parse_meta(meta.replace(b'format = "1.0"', b'format = "1.6"', 1)))
+        drv = b'\n[driver]\nplace = "ring3"\nmatch = ["virtio:4", "dt:sifive,test1"]\n'
+        got = parse_meta(meta.replace(b'format = "1.0"', b'format = "1.3"', 1) + drv)["driver"]
+        if got != {"place": "ring3", "match": ["virtio:4", "dt:sifive,test1"]}:
+            raise SystemExit(f"selftest: [driver] read as {got}")
+        expect("[driver] in format 1.0", lambda: parse_meta(meta + drv))
+        expect("a device by its place on the bus", lambda: parse_meta(
+            meta.replace(b'format = "1.0"', b'format = "1.3"', 1) + drv.replace(b"virtio:4", b"virtio:4#1")))
         long_meta = meta.replace(b"ACME.ELF", b"ACME_VISION_DAEMON.ELF")
         expect("a long image name at minor 0", lambda: parse_meta(long_meta))
         parse_meta(long_meta.replace(b'format = "1.0"', f'format = "1.{LONG_NAME_MINOR}"'.encode(), 1))

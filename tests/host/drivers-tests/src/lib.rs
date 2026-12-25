@@ -4,6 +4,7 @@
 //! crate aliases supply the same stand-ins for local and cross-crate driver references.
 
 
+extern crate alloc;
 extern crate self as azos_drv_base;
 extern crate self as azos_drv_irqchip;
 extern crate self as azos_records;
@@ -106,6 +107,11 @@ impl time_source::TimeSource for HostClock {
     fn arm(&self, _deadline_ticks: u64) {}
 }
 
+/// `azos_time::vdso_ns`.
+pub const fn vdso_ns(ticks: u64) -> u64 {
+    if ticks == 0 { 0 } else { azos_abi::time::ticks_to_ns(ticks, TIMER_FREQ) }
+}
+
 /// `azos_time::deadline_after_ns`: the instant `ns` from now, rounded up.
 pub fn deadline_after_ns(ns: u64) -> u64 {
     time_source::deadline_after_ns(&HostClock, ns)
@@ -116,7 +122,14 @@ pub mod kit_irq;
 
 /// The host has no UART to receive input bytes.
 pub mod uart {
-    pub fn rx_push(_c: u8) -> bool { false }
+    thread_local! {
+        /// What the drivers of this thread gave the console. The ring itself takes nothing.
+        pub static RX: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    pub fn rx_push(c: u8) -> bool {
+        RX.with(|r| r.borrow_mut().push(c));
+        false
+    }
     pub fn rx_nudge() {}
 }
 
@@ -181,6 +194,12 @@ mod drvkit_tests;
 
 #[cfg(test)]
 mod pcspk_tests;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/bus/src/smbus_i801.rs"]
+mod smbus_i801;
+#[cfg(test)]
+mod smbus_i801_tests;
 
 #[cfg(test)]
 mod i2c_fake;
@@ -248,6 +267,9 @@ mod pid {
 #[path = "../../../../crates/drivers/net/src/net_queue.rs"]
 mod net_queue;
 
+#[path = "../../../../crates/drivers/net/src/place.rs"]
+mod place;
+
 #[cfg(test)]
 mod net_queue_tests;
 
@@ -264,6 +286,13 @@ mod igc;
 #[path = "../../../../crates/drivers/net/src/pci_nic.rs"]
 mod pci_nic;
 
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/net/src/stamp.rs"]
+mod stamp;
+
+#[path = "../../../../crates/drivers/net/src/per_cpu.rs"]
+mod per_cpu;
+
 #[cfg(test)]
 mod pci_nic_tests;
 
@@ -278,6 +307,9 @@ pub mod keymap;
 #[path = "../../../../crates/drivers/input/src/events.rs"]
 pub mod events;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/input/src/vouch.rs"]
+pub mod vouch;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/scancode.rs"]
 pub mod scancode;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
@@ -289,6 +321,9 @@ pub mod stream;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/input/src/i8042.rs"]
 pub mod i8042;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/input/src/ps2.rs"]
+pub mod ps2;
 
 // `unused_imports` too: `blk.rs` imports `kprintln` for paths this suite does
 // not reach, which is the module's shape rather than a defect in it.
@@ -304,6 +339,33 @@ mod blkdev;
 #[path = "../../../../crates/drivers/block/src/queue.rs"]
 mod queue;
 
+#[path = "../../../../crates/drivers/block/src/sub_block.rs"]
+mod sub_block;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/block/src/boot_part.rs"]
+mod boot_part;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/block/src/partition.rs"]
+mod partition;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/block/src/registry.rs"]
+mod registry;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/block/src/data_disks.rs"]
+mod data_disks;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/block/src/own_erase.rs"]
+mod own_erase;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/block/src/install.rs"]
+mod install;
+
 #[cfg(test)]
 mod block_queue_tests;
 
@@ -317,6 +379,10 @@ mod blk_proto_tests;
 mod virtio_proto_tests;
 #[cfg(test)]
 mod virtio_rng_tests;
+#[cfg(test)]
+mod virtio_slots;
+#[cfg(test)]
+mod virtio_transport_tests;
 
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../userspace/services/toolbox/src/beep.rs"]
@@ -465,7 +531,7 @@ mod virtio_net_queue {
 
     #[test]
     fn an_oversized_frame_is_a_bad_length() {
-        let huge = [0u8; 1515]; // TX_BUF_SIZE (1514) + 1
+        let huge = [0u8; azos_drv_api::net::ETH_FRAME_MAX + 1];
         assert_eq!(VirtioNetQueue.post(&huge), Err(NetError::BadLength));
     }
 
@@ -1870,7 +1936,90 @@ mod gic_select;
 
 #[cfg(test)]
 mod gic_select_tests {
-    use super::gic_select::{from_node, Finder, Gic};
+    use super::gic_select::{self, Gic, GicV3, ItsNodes, Node, MAX_ITS, MAX_RDIST_REGIONS};
+
+    type Win = (u64, u64);
+
+    fn with<R>(compatible: &[u8], regs: &[Win], regions: u32, stride: u64, f: impl FnOnce(&Node<'_>) -> R) -> R {
+        f(&Node { compatible, reg: &|i| regs.get(i).copied(), rdist_regions: regions, rdist_stride: stride })
+    }
+
+    fn from_node(compatible: &[u8], reg: Win, reg2: Option<Win>) -> Option<Gic> {
+        let regs: Vec<Win> = [Some(reg), reg2].into_iter().flatten().collect();
+        with(compatible, &regs, 1, 0, gic_select::from_node)
+    }
+
+    #[derive(Default)]
+    struct Finder(gic_select::Finder);
+    impl Finder {
+        fn new() -> Self {
+            Self::default()
+        }
+        fn node(&mut self, compatible: &[u8], reg: Win, reg2: Option<Win>) {
+            let regs: Vec<Win> = [Some(reg), reg2].into_iter().flatten().collect();
+            with(compatible, &regs, 1, 0, |n| self.0.node(n));
+        }
+        fn done(&self) -> Option<Gic> {
+            self.0.done()
+        }
+    }
+
+    fn v3(regs: &[Win], regions: u32, stride: u64) -> Result<GicV3, &'static str> {
+        match with(&compat(&["arm,gic-v3"]), regs, regions, stride, gic_select::from_node) {
+            Some(Gic::V3(g)) => Ok(g),
+            Some(Gic::Refused(why)) => Err(why),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Canary: ignore `#redistributor-regions` and the second region is lost.
+    #[test]
+    fn gicv3_every_region_and_its() {
+        let regs = [(0x2f00_0000, 0x1_0000), (0x2f10_0000, 0x4_0000), (0x40_0000_0000, 0x6_0000), (0x2c00_0000, 0x2000)];
+        let g = v3(&regs, 2, 0x4_0000).unwrap();
+        assert_eq!((g.gicd, g.stride, g.its.windows()), ((0x2f00_0000, 0x1_0000), 0x4_0000, &[][..]));
+        assert_eq!(g.rdist(), [(0x2f10_0000, 0x4_0000), (0x40_0000_0000, 0x6_0000)], "the third window is the GICC");
+
+        let mut f = Finder::new();
+        f.node(&compat(&["arm,gic-v3-its"]), (0x2f02_0000, 0x2_0000), None);
+        assert_eq!(f.done(), None, "an ITS alone is no controller");
+        f.node(&compat(&["arm,gic-v3"]), regs[0], Some(regs[1]));
+        f.node(&compat(&["arm,gic-v3-its"]), (0x3f02_0000, 0x2_0000), None);
+        let Some(Gic::V3(g)) = f.done() else { panic!("{:?}", f.done()) };
+        assert_eq!((g.its.windows(), g.its.left_out), (&[(0x2f02_0000, 0x2_0000), (0x3f02_0000, 0x2_0000)][..], 0));
+
+        for i in 0..MAX_ITS as u64 {
+            f.node(&compat(&["arm,gic-v3-its"]), (0x50_0000_0000 + (i << 20), 0x2_0000), None);
+        }
+        let Some(Gic::V3(g)) = f.done() else { panic!("{:?}", f.done()) };
+        assert_eq!((g.its.windows().len(), g.its.left_out), (MAX_ITS, 2), "what does not fit is counted");
+    }
+
+    #[test]
+    fn a_gicv3_it_cannot_drive_whole_is_refused_not_cut() {
+        let one = [(0x1000_0000, 0x1_0000), (0x2000_0000, 0x2_0000)];
+        assert!(v3(&one, 1, 0).is_ok());
+        for (regs, regions, stride) in [
+            (&one[..], 2, 0), (&one[..1], 1, 0), (&[][..], 1, 0), (&one[..], 0, 0),
+            (&one[..], MAX_RDIST_REGIONS as u32 + 1, 0), (&one[..], 1, 0x2_0001),
+        ] {
+            assert!(v3(regs, regions, stride).is_err(), "{regs:x?} {regions} {stride:#x}");
+        }
+    }
+
+    #[test]
+    fn a_window_over_ram_is_seen_in_every_part() {
+        let mut g = v3(&[(0x1000_0000, 0x1_0000), (0x2000_0000, 0x2_0000), (0x3000_0000, 0x2_0000)], 2, 0).unwrap();
+        for hit in [0x1000_0000, 0x2001_f000, 0x3000_0000] {
+            assert!(g.overlaps(hit, 0x1000), "{hit:#x}");
+        }
+        assert!(!g.overlaps(0x4000_0000, 0x4000_0000) && !g.overlaps(0x2002_0000, 0x1000) && !g.overlaps(0, 0));
+        let mut its = ItsNodes::default();
+        its.push((0x1100_0000, 0x1000));
+        its.push((0x4000_0000, 0x1000));
+        g.its = its;
+        assert!(g.overlaps(0x4000_0000, 0x4000_0000));
+    }
 
     fn compat(names: &[&str]) -> Vec<u8> {
         names.iter().flat_map(|n| n.bytes().chain([0])).collect()
@@ -1905,7 +2054,7 @@ mod gic_select_tests {
     #[test]
     fn only_a_whole_compatible_entry_names_a_gic() {
         let w = (0x1000, 0x1000);
-        assert_eq!(from_node(&compat(&["arm,gic-v3"]), w, Some(w)), Some(Gic::V3));
+        assert!(matches!(from_node(&compat(&["arm,gic-v3"]), w, Some(w)), Some(Gic::V3(_))));
         assert_eq!(from_node(&compat(&["x,y", "arm,gic-400"]), w, Some(w)),
             Some(Gic::V2 { gicd: (0x1000, 0x1000), gicc: (0x1000, 0x1000) }));
         assert_eq!(from_node(&compat(&["arm,gic-v3-its"]), w, Some(w)), None);
@@ -1939,9 +2088,9 @@ mod gic_select_tests {
         f.node(&compat(&["arm,gic-400"]), (0x1000, 0x1000), Some((0x2000, 0x1000)));
         assert_eq!(f.done(), Some(Gic::V2 { gicd: (0x1000, 0x1000), gicc: (0x2000, 0x1000) }));
         let mut f = Finder::new();
-        f.node(&compat(&["arm,gic-v3"]), (0x0800_0000, 0x1_0000), None);
+        f.node(&compat(&["arm,gic-v3"]), (0x0800_0000, 0x1_0000), Some((0x080a_0000, 0xf6_0000)));
         f.node(&compat(&["arm,gic-400"]), (0x1000, 0x1000), Some((0x2000, 0x1000)));
-        assert_eq!(f.done(), Some(Gic::V3), "the first GIC node wins, as before");
+        assert!(matches!(f.done(), Some(Gic::V3(_))), "the first GIC node wins");
     }
 }
 
@@ -2147,6 +2296,41 @@ mod console_ownership {
         assert_eq!(wire.text(), "[IPCTEST] ALL PASSED\n[SCHED-DBG]   ASKS-SCHED 3\n");
         let st = lock.0.lock().unwrap();
         assert!(!st.is_owned() && !st.has_residual());
+    }
+
+    /// What `uart::trusted_write` runs. A code goes out in one piece between the lines of a kernel that prints all the
+    /// while, and once it is out this module holds no byte of it.
+    #[test]
+    fn code_line_goes_out_alone() {
+        let lock = HostLock::<256>::new();
+        let wire = Wire::default();
+        {
+            let mut st = lock.0.lock().unwrap();
+            st.take();
+            st.kernel_write(b"old line\n", &mut |_: &[u8]| panic!("owned: must defer"));
+            st.release();
+        }
+        let code = b"\n[TRUSTED] type 407177 on it\n";
+        let mut calls = 0;
+        owner_alone(
+            &lock,
+            &mut |b: &[u8]| {
+                calls += 1;
+                for &c in b {
+                    wire.put_slow(&[c]);
+                    if c == b'7' {
+                        lock.isr_line(&wire, b"k\n");
+                    }
+                }
+            },
+            |w| w(code),
+        );
+        let text = wire.text();
+        assert_eq!(text, "old line\n\n[TRUSTED] type 407177 on it\nk\nk\nk\n");
+        assert_eq!(calls, 3, "the residual, the code in one piece, the kernel's lines");
+        let st = lock.0.lock().unwrap();
+        assert!(!st.is_owned() && !st.has_residual());
+        assert_eq!(st.total_deferred(), "old line\nk\nk\nk\n".len() as u64, "the code was never in the buffer");
     }
 
     /// Unowned, a kernel line goes straight to the wire — after anything a
@@ -3383,6 +3567,17 @@ mod ads1115_pipeline {
         }
     }
 
+    /// A result is scaled by the gain it was converted at, not by one set meanwhile. Canary `ads1115-gain-not-read-back`.
+    #[test]
+    fn gain_change_keeps_the_scale() {
+        let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset(0);
+        *HOOK.lock().unwrap() = Some(|| ads1115_set_gain(GAIN_0_256V));
+        assert_eq!(ads1115_read_mv(0), Some(125), "1000 counts at 4.096 V full scale");
+        *HOOK.lock().unwrap() = None;
+        assert_eq!(ads1115_read_mv(0), Some(7), "the next conversion runs at the new gain");
+    }
+
     /// **A NAK is no reading, never a value.** A bus that does not
     /// acknowledge the start gives `None` from both reads; one that stops
     /// acknowledging between the start and the result does not give the
@@ -3580,6 +3775,8 @@ mod i2c_txn_model {
         tx_tl: Cell<u32>,
         stop_det: Cell<bool>,
         abrt: Cell<bool>,
+        /// Bit 0: the 7-bit address was not acknowledged.
+        abrt_source: Cell<u32>,
         /// IC_ENABLE; the model's disable takes effect at once (an idle bus).
         enabled: Cell<bool>,
         dropped_writes: Cell<u32>,
@@ -3588,6 +3785,8 @@ mod i2c_txn_model {
         tar_ignored: Cell<u32>,
         /// Register reads and writes: what one service step costs.
         accesses: Cell<u32>,
+        /// IC_DATA_CMD writes that carry a data byte (no CMD_READ).
+        data_writes: Cell<u32>,
     }
 
     impl Model {
@@ -3611,11 +3810,13 @@ mod i2c_txn_model {
                 tx_tl: Cell::new(0),
                 stop_det: Cell::new(false),
                 abrt: Cell::new(false),
+                abrt_source: Cell::new(1),
                 enabled: Cell::new(false),
                 dropped_writes: Cell::new(0),
                 rx_overflows: Cell::new(0),
                 tar_ignored: Cell::new(0),
                 accesses: Cell::new(0),
+                data_writes: Cell::new(0),
             }
         }
 
@@ -3680,6 +3881,8 @@ mod i2c_txn_model {
                 }
                 IC_DATA_CMD => self.rx.borrow_mut().pop_front().unwrap_or(0) as u32,
                 IC_RXFLR => self.rx.borrow().len() as u32,
+                // The clear empties it.
+                IC_TX_ABRT_SOURCE => u32::from(self.abrt.get()) * self.abrt_source.get(),
                 IC_CLR_INTR => { self.stop_det.set(false); self.abrt.set(false); 0 }
                 IC_CLR_TX_ABRT => { self.abrt.set(false); 0 }
                 IC_CLR_STOP_DET => { self.stop_det.set(false); 0 }
@@ -3705,6 +3908,7 @@ mod i2c_txn_model {
                 IC_RX_TL => self.rx_tl.set(val),
                 IC_TX_TL => self.tx_tl.set(val),
                 IC_DATA_CMD => {
+                    if val & CMD_READ == 0 { self.data_writes.set(self.data_writes.get() + 1); }
                     if self.tx.borrow().len() >= self.tx_depth {
                         self.dropped_writes.set(self.dropped_writes.get() + 1);
                     } else {
@@ -3772,6 +3976,26 @@ mod i2c_txn_model {
         assert_eq!(m.rx_overflows.get(), 0);
     }
 
+    /// The presence probe sends no data byte: the device's register pointer is
+    /// where it was, and an absent address answers false.
+    /// **Canary** `i2c-detect-write-canary`: the probe writes 0x00 again.
+    #[test]
+    fn the_presence_probe_writes_no_byte() {
+        let m = Model::new(8, 8);
+        m.ptr.set(0x3B);
+        m.addr_phase.set(false);
+        let mut bus = I2cBus::<4>::new(8);
+        let t = bus.submit(0x68, PROBE_WR, PROBE_RD_LEN).unwrap();
+        let (c, _, _) = run_irq(&mut bus, &m, t);
+        assert!(c.ok, "a present device must answer the probe");
+        assert_eq!(m.data_writes.get(), 0, "the probe wrote a data byte to the device");
+        assert_eq!(m.ptr.get(), 0x3C, "the probe moved the register pointer");
+        let t = bus.submit(0x50, PROBE_WR, PROBE_RD_LEN).unwrap();
+        let (c, _, _) = run_irq(&mut bus, &m, t);
+        assert!(!c.ok, "an absent address answered the probe");
+        assert_eq!(m.data_writes.get(), 0);
+    }
+
     /// The canary bucket for the RX-room rule: the same engine told the RX
     /// FIFO is 8 deep on a controller whose RX FIFO holds 2 pushes reads it
     /// cannot hold, and the model sees the overflow. (The property above is
@@ -3817,6 +4041,45 @@ mod i2c_txn_model {
         assert_eq!(bus.aborts, 1);
         let (c2, _, _) = run_irq(&mut bus, &m, good);
         assert!(c2.ok);
+    }
+
+    /// An aborted transaction says why: nobody at the address, or the bus lost to another master.
+    #[test]
+    fn abort_source_says_why() {
+        const ARB_LOST: u32 = 1 << 12;
+        for (source, end) in [(1, End::NoAck), (1 << 3, End::NoAck), (ARB_LOST, End::Lost)] {
+            let m = Model::new(8, 8);
+            m.abrt_source.set(source);
+            let mut bus = I2cBus::<4>::new(8);
+            let t = bus.submit(0x50, &[0x00], 2).unwrap();
+            let (c, _, _) = run_irq(&mut bus, &m, t);
+            assert_eq!((c.ok, c.end), (false, end), "source {source:#x}");
+        }
+    }
+
+    /// A long transfer has time for its length; one that hangs still ends, and says so.
+    #[test]
+    fn long_transfer_has_its_time() {
+        // The time of an inline read; 101 bytes, one a tick, take longer.
+        const SHORT: u64 = 40;
+        let m = Model::new(8, 8);
+        let (wr, mut rd) = ([0x10u8], [0u8; 100]);
+        let mut bus = I2cBus::<4>::new(8);
+        // SAFETY: both outlive the bus's use of them.
+        let t = unsafe { bus.submit_ext(0x68, wr.as_ptr(), 1, rd.as_mut_ptr(), rd.len()) }.unwrap();
+        let done = (0..200).find_map(|now| {
+            m.step();
+            bus.service(&m, now, SHORT);
+            bus.claim(t)
+        });
+        assert_eq!(done.map(|c| c.end), Some(End::Done), "ended before its bytes were through");
+        // SAFETY: as above.
+        let t = unsafe { bus.submit_ext(0x68, wr.as_ptr(), 1, rd.as_mut_ptr(), rd.len()) }.unwrap();
+        let hung = (200..1000).find_map(|now| {
+            bus.service(&m, now, SHORT);
+            bus.claim(t).map(|c| (c.end, now))
+        });
+        assert_eq!(hung, Some((End::TimedOut, 200 + 4 * SHORT)));
     }
 
     /// Each transaction addresses its own device: `IC_TAR` is written while
@@ -4167,7 +4430,7 @@ mod i2c_dw_tests {
 // The QEMU simulation's queued read (i2c.rs `sim::i2c_submit_read`): it
 // completes at submit, stamped with the caller's clock, through the same
 // per-bus completion slots the DesignWare path fills.
-#[cfg(test)]
+#[cfg(all(test, feature = "i2c-sim"))]
 mod i2c_sim_queued {
     use super::i2c;
 
@@ -4183,6 +4446,25 @@ mod i2c_sim_queued {
         let t2 = i2c::i2c_submit_read(0, 0x51, 0x00, 2, 1300).expect("refused");
         assert!(!i2c::i2c_take(0, t2).unwrap().ok);
         assert!(i2c::i2c_submit_read(0, 0x68, 0x00, 0, 1).is_none());
+    }
+}
+
+// Kconfig I2C_SIM off: a build with no controller driver has no I2C device.
+#[cfg(all(test, not(feature = "i2c-sim")))]
+mod i2c_without_sim {
+    use super::i2c;
+
+    /// **Canary** `i2c-sim-always-canary`: the simulated devices are registered anyway.
+    #[test]
+    fn no_simulated_device_without_i2c_sim() {
+        i2c::i2c_init();
+        assert!(!i2c::i2c_detect(0, 0x68), "the simulated IMU answers without I2C_SIM");
+        assert!(!i2c::i2c_detect(0, 0x76), "the simulated barometer answers without I2C_SIM");
+        assert!(!i2c::i2c_detect(1, 0x40), "the simulated INA219 answers without I2C_SIM");
+        let mut b = [0u8; 1];
+        assert_eq!(i2c::i2c_read(0, 0x68, 0x75, &mut b), -1);
+        let t = i2c::i2c_submit_read(0, 0x76, 0xD0, 1, 7).expect("refused");
+        assert!(!i2c::i2c_take(0, t).expect("not complete at submit").ok);
     }
 }
 
@@ -4355,8 +4637,7 @@ mod dev_queue_tests {
 //
 // `keymap.rs` (the input crate's, shared with PS/2) and `virtio/input_cfg.rs`
 // are pure; the latter comes in with the rest of `virtio/mod.rs`. The
-// interrupt handler needs a device and is covered by the gate's `virtio-input`
-// rows instead.
+// interrupt handler runs over a device of memory in `input_wiring`.
 
 #[cfg(test)]
 mod virtio_input_keymap;
@@ -4367,8 +4648,8 @@ mod virtio_input_config;
 // ---- PS/2: set-2 scancodes, mouse packets, the byte stream, the i8042 -------
 //
 // `azos_drv_input`'s `scancode`, `mouse`, `stream` and `i8042` are pure and
-// come in at the root above. The port I/O and the interrupt arm (`ps2.rs`) need
-// a PC: the gate's x86 boot rows cover them.
+// come in at the root above. What the interrupt arm (`ps2.rs`) reads comes from
+// fake ports in `input_wiring`; the real ones need a PC (the gate's x86 boot rows).
 
 #[cfg(test)]
 mod ps2_scancode;
@@ -4384,6 +4665,10 @@ mod ps2_i8042;
 
 #[cfg(test)]
 mod input_events;
+#[cfg(test)]
+mod input_vouch;
+#[cfg(test)]
+mod input_wiring;
 
 // ── The `Spi` interface over the simulated bus (S4 HAL H3) ───────────────────
 //
@@ -4555,6 +4840,16 @@ mod gpio_k1;
 #[cfg(test)]
 mod gpio_k1_tests;
 
+// The PL061 (QEMU aarch64 `virt`'s GPIO), the real file, against a register model.
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/gpio/src/pl061.rs"]
+mod pl061;
+
+#[cfg(test)]
+mod gpio_pl061_tests;
+#[cfg(test)]
+mod pl061_tests;
+
 // The JH7110 sys pin controller's GPIO interrupt registers and the kill
 // switch's debounce (front gpio-edge-irq), the real files, the first against
 // a model of the block.
@@ -4564,6 +4859,13 @@ mod gpio_jh7110_irq;
 
 #[cfg(test)]
 mod gpio_jh7110_irq_tests;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/gpio/src/gpio_jh7110_out.rs"]
+mod gpio_jh7110_out;
+
+#[cfg(test)]
+mod gpio_jh7110_out_tests;
 
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/debounce.rs"]
@@ -4596,6 +4898,10 @@ mod gpio;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gpio/src/hold.rs"]
 mod hold;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/gpio/src/edges.rs"]
+mod edges;
 
 #[allow(dead_code, unused_imports, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/actuator/src/pwm.rs"]
@@ -4642,5 +4948,20 @@ mod sensors;
 #[cfg(test)]
 mod sensor_class_tests;
 
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/gps/src/nmea.rs"]
+mod nmea;
+
+#[cfg(test)]
+#[path = "../../../../crates/drivers/gps/src/pulse.rs"]
+mod pulse;
+
+#[cfg(test)]
+#[path = "../../../../crates/drivers/cam-ring/src/pixels.rs"]
+mod pixels;
+
+#[cfg(test)]
+mod fuzz;
+
 // The contract level this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_drvkit::API_LEVEL == 2);
+const _: () = assert!(azos_drvkit::API_LEVEL == 4);

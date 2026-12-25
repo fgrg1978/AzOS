@@ -65,6 +65,19 @@ fn reply(msg_type: u8, xid: u32, yiaddr: [u8; 4], server_id: Option<[u8; 4]>) ->
     d
 }
 
+/// A DISCOVER the NIC refused is sent again once the link takes it, and one that left is not repeated.
+/// Canary `link-refused-forgotten-canary`: nothing reaches the wire.
+#[test]
+fn refused_discover_is_sent_again() {
+    let _g = begin();
+    raw::REFUSE.store(3, std::sync::atomic::Ordering::SeqCst);
+    fn second() {
+        azos_drv_irqchip::clint::set_test_time(azos_time::now() + azos_time::TIMER_FREQ);
+    }
+    assert!(!dhcp::dhcp_start(second), "no server answers");
+    assert_eq!(raw::count(), 1);
+}
+
 /// The honest exchange, end to end. Without it every rejection below would
 /// pass on a client that refuses everything.
 #[test]

@@ -140,9 +140,20 @@ impl Trb {
     pub fn stop_endpoint(slot: u8, dci: u8) -> Trb {
         Trb::new(ty::STOP_ENDPOINT, 0, 0, (slot as u32) << 24 | (dci as u32) << 16)
     }
+    /// A Stop Endpoint before the device is suspended (SP).
+    pub fn suspending(mut self) -> Trb {
+        self.control |= 1 << 23;
+        self
+    }
     /// Set TR Dequeue Pointer. `deq` is the TRB bus address. `dcs` is the cycle the controller must expect there.
     pub fn set_tr_dequeue(slot: u8, dci: u8, deq: u64, dcs: bool) -> Trb {
         Trb::new(ty::SET_TR_DEQUEUE, (deq & !0xf) | dcs as u64, 0, (slot as u32) << 24 | (dci as u32) << 16)
+    }
+    /// A Set TR Dequeue Pointer for one stream of the endpoint, whose context is a transfer ring's (type 1).
+    pub fn on_stream(mut self, stream: u16) -> Trb {
+        self.param |= 1 << 1;
+        self.status = (stream as u32) << 16;
+        self
     }
 
     /// Setup stage. The 8 setup bytes ride in the parameter (IDT). `data_len` picks the transfer type.

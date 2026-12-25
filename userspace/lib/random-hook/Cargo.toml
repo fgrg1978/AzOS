@@ -1,0 +1,18 @@
+[package]
+name = "azos_random_hook"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[target.'cfg(target_os = "azos")'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+getrandom04 = { package = "getrandom", version = "0.4", default-features = false, optional = true }
+
+[features]
+v04 = ["dep:getrandom04"]
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

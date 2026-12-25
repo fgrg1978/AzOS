@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
+build	lx_cve_map.py	placed	-
 build	lx_device_table.py	placed	-
 build	lx_kbuild/	placed	-
+build	lx_licences.py	placed	-
 build	lx_module_map.py	placed	-
+build	lx_placement.py	placed	-
 build	module_hashes.py	placed	-
 lint	lx_license_lint.py	placed	-
 lint	lx_limits.py	placed	-

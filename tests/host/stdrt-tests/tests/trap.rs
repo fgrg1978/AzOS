@@ -47,6 +47,7 @@ const STUBS: &[(&str, &str)] = &[
     ("hello", include_str!("../../../../userspace/tests/hello/src/main.rs")),
     ("syscall_test", include_str!("../../../../userspace/tests/syscall_test/src/main.rs")),
     ("ipctest", include_str!("../../../../userspace/tests/ipctest/src/main.rs")),
+    ("abichild fork", include_str!("../../../../userspace/tests/abichild/src/fork.rs")),
     ("abitest fpu", include_str!("../../../../userspace/tests/abitest/src/fpu.rs")),
     ("abitest process", include_str!("../../../../userspace/tests/abitest/src/process.rs")),
 ];

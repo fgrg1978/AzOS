@@ -96,7 +96,7 @@ pub fn check_proxy(is_proxy: bool, class_raw: impl FnOnce() -> u8, caller_tid: u
 pub fn check_caps(d: &MsgDesc, now_mono_ns: u64, sender_tid: u32) -> Result<(), i64> {
     for c in d.caps.iter().take(d.n_caps as usize) {
         if rederive::expired(c.expiry_ns, now_mono_ns) {
-            let held = crate::caps::open_handle(sender_tid, c.handle).map_or(0, |h| h.to_word() as u64);
+            let held = crate::caps::peek_handle(sender_tid, c.handle).map_or(0, |h| h.to_word() as u64);
             azos_decision::record_slack(
                 Rule::DeadlineExpired,
                 Verdict::Refuse,

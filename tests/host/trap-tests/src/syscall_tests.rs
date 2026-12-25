@@ -165,15 +165,6 @@ fn personality_registers_are_not_judged() {
 }
 
 #[test]
-fn the_probe_number_answers_first() {
-    reset();
-    with(|s| s.probe = Some(5));
-    let mut f = arm_call(4_000_000, [0, 0]);
-    assert_eq!(enter::<_, false>(&mut f), 5);
-    assert!(logged().is_empty(), "no interrupts, no census, no filter: {:?}", logged());
-}
-
-#[test]
 fn an_exec_returns_the_new_address_space() {
     reset();
     publish_exec(0xA5A5);

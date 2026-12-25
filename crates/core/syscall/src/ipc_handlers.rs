@@ -19,16 +19,16 @@ fn bind_op(source: CapType) -> u16 {
 }
 
 /// Does a descriptor a task sends (`SYS_IPC_CALL`, `SYS_IPC_REPLY`) leave the
-/// words only the kernel writes alone: no flag but `MSG_KEEP` (`MSG_BADGED`
+/// words only the kernel writes alone: no flag but `MSG_KEEP` and `MSG_FOR` (`MSG_BADGED`
 /// and `MSG_MORE` are the receiver's, `MSG_HANDOVER` is reserved), and no badge (the receiver reads the
 /// one the kernel stamps from the sender's capability) nor endpoint, and
-/// `origin` and `label_wide` zero? A descriptor that sets one is refused, so a
+/// `label_wide` zero, `origin` too but with `MSG_FOR`? A descriptor that sets one is refused, so a
 /// later version can give it a meaning on send. Canaries
 /// `ipc-send-badge-canary` (a badge passes), `msg-tail-ignored-canary` and
 /// `msg-handover-known-canary` (the reserved flag passes).
 #[inline(always)]
 pub(crate) const fn sent_desc_kernel_words_clear(d: &azos_abi::ipc_msg::MsgDesc) -> bool {
-    d.flags & !azos_abi::ipc_msg::MSG_SEND_FLAGS == 0 && (d.badge == 0 || cfg!(feature = "ipc-send-badge-canary")) && d.endpoint == 0 && d.tail_zero()
+    d.flags & !azos_abi::ipc_msg::MSG_SEND_FLAGS == 0 && (d.badge == 0 || cfg!(feature = "ipc-send-badge-canary")) && d.endpoint == 0 && d.sent_tail()
 }
 
 /// The label bits a descriptor may carry: the kinds the ABI knows, or none
@@ -164,6 +164,7 @@ pub(crate) fn errno_for_port_err(e: azos_ipc::port::PortCapError) -> i64 {
         PortCapError::Cap(CapError::Contained) => Status::Contained.to_syscall_ret(),
         PortCapError::Cap(CapError::Spent | CapError::OverQuota) => Status::Quota.to_syscall_ret(),
         PortCapError::Cap(CapError::NoSpace) => Status::TableFull.to_syscall_ret(),
+        PortCapError::Cap(CapError::TooDeep) => Status::TooDeep.to_syscall_ret(),
         PortCapError::Full => Status::TableFull.to_syscall_ret(),
         PortCapError::Empty => Status::Again.to_syscall_ret(),
         PortCapError::Closed => Status::BadHandle.to_syscall_ret(),
@@ -298,7 +299,7 @@ pub fn sys_port_destroy_typed(cap_raw: u64) -> i64 {
 
 /// Port source types in `SYS_PORT_BIND`'s (512) encoding, which 575 keeps.
 use azos_abi::syscall_nr::{
-    PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_LAZY, PORT_SRC_PRESSURE, PORT_SRC_RING,
+    PORT_SRC_CALLS, PORT_SRC_DOMAIN, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_LAZY, PORT_SRC_OBJECT, PORT_SRC_PRESSURE, PORT_SRC_RING,
     PORT_SRC_STOP, PORT_SRC_TIMER,
 };
 
@@ -340,6 +341,7 @@ fn errno_for_source_cap(kind: azos_abi::cap::CapType, e: azos_caps::cap::CapErro
         CapError::Contained => Status::Contained.to_syscall_ret(),
         CapError::Spent | CapError::OverQuota => Status::Quota.to_syscall_ret(),
         CapError::NoSpace => Status::TableFull.to_syscall_ret(),
+        CapError::TooDeep => Status::TooDeep.to_syscall_ret(),
     }
 }
 
@@ -494,6 +496,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         Endpoint(u32),
         Calls(u32),
         Doorbell(u32),
+    Object(u32),
         /// The key of a child Domain.
         Domain(u32),
         Timer { due_ns: u64, attr: azos_ipc::port::TimerAttr },
@@ -511,7 +514,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     let ty = source_type & 0xFF;
     let port: Cap<Port> = Cap::from_raw(crate::caps::handle_or_return!(port_raw));
     // A source that is a handle is one only in 32 bits; a timer's is a deadline.
-    let handle = crate::caps::open_handle(azos_sched::current_task_tid(), source).ok();
+    let handle = crate::caps::peek_handle(azos_sched::current_task_tid(), source);
     let tid = azos_sched::current_task_tid();
     let resolved = cap_store::with_table(tid, |table| {
         let r = table.get_op(port, CapPerms::WRITE, azos_abi::invoke::PORT_BIND).map_err(Refusal::Port)?;
@@ -522,7 +525,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         // pressure (Kconfig SCHED_PSI). Type 0 was the
         // channel; no source has it now.
         let known = match ty {
-            PORT_SRC_RING | PORT_SRC_TIMER | PORT_SRC_CALLS => true,
+            PORT_SRC_RING | PORT_SRC_TIMER | PORT_SRC_CALLS | PORT_SRC_OBJECT => true,
             PORT_SRC_ENDPOINT => azos_limits::IPC_PORT_NOTICES,
             PORT_SRC_PRESSURE => azos_limits::MM_RECLAIM_COMPRESS || azos_limits::SCHED_PSI,
             // A doorbell is a shared futex word: none without shared keys.
@@ -531,7 +534,6 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             PORT_SRC_DOMAIN => DOMAIN_BIND,
             PORT_SRC_STOP => cfg!(feature = "stop-source-open-canary"),
             PORT_SRC_LAZY => azos_limits::LAZY_START,
-            azos_abi::syscall_nr::PORT_SRC_OBJECT => cfg!(feature = "port-object-known-canary"),
             _ => false,
         };
         let own_bits = if ty == PORT_SRC_TIMER { azos_abi::syscall_nr::PORT_TIMER_BITS } else { 0 };
@@ -577,6 +579,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 PORT_SRC_PRESSURE => port::PORT_EVENT_PRESSURE,
                 PORT_SRC_DOMAIN => port::PORT_EVENT_SOURCE_GONE,
                 PORT_SRC_LAZY => port::PORT_EVENT_LAZY,
+                PORT_SRC_OBJECT => port::PORT_EVENT_OBJECT,
                 _ => return Err(Refusal::Status(Status::Invalid)),
             };
             return Ok((r, Source::Remove(ev)));
@@ -590,6 +593,10 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 let c: Cap<Endpoint> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::ENDPOINT, CapError::Stale))?);
                 let e = table.get_op(c, CapPerms::READ, bind_op(ty::ENDPOINT)).map_err(|e| Refusal::Source(ty::ENDPOINT, e))?;
                 if ty == PORT_SRC_CALLS { Source::Calls(e) } else { Source::Endpoint(e) }
+            }
+            PORT_SRC_OBJECT => {
+                let c: Cap<Shm> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::SHM, CapError::Stale))?);
+                Source::Object(table.get_op(c, CapPerms::READ, bind_op(ty::SHM)).map_err(|e| Refusal::Source(ty::SHM, e))?)
             }
             PORT_SRC_DOORBELL => {
                 let c: Cap<Shm> = Cap::from_raw(handle.ok_or(Refusal::Source(ty::SHM, CapError::Stale))?);
@@ -700,6 +707,20 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                 }
                 Err(e) => errno_for_port_err(e),
             }
+        }
+        Source::Object(obj) => {
+            let kind = PortSourceKind::Object(obj);
+            if let Err(e) = port::port_bind_object_as(r, kind, crate::caps::seal_handle(tid, handle), key, binder) {
+                return errno_for_port_err(e);
+            }
+            let held = cap_store::with_table(tid, |t| {
+                port::source_still_held(t, Cap::<Shm>::from_raw(handle), obj, bind_op(ty::SHM))
+            }) == Some(true);
+            if !held {
+                port::port_unbind_kind(r, kind);
+                return Status::CapStale.to_syscall_ret();
+            }
+            0
         }
         Source::Domain(_) if !DOMAIN_BIND => Status::Invalid.to_syscall_ret(),
         Source::Domain(dom) => {
@@ -822,7 +843,7 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
     if out_ptr == 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    let Some(h) = crate::caps::open_handle(azos_sched::current_task_tid(), cap_raw).ok() else {
+    let Some(h) = crate::caps::peek_handle(azos_sched::current_task_tid(), cap_raw) else {
         return errno_for_port_err(PortCapError::Cap(azos_caps::cap::CapError::Stale));
     };
     let cap: Cap<Port> = Cap::from_raw(h);
@@ -871,6 +892,7 @@ pub(crate) fn errno_for_memobj_err(e: memobj::MemObjError) -> i64 {
         MemObjError::Cap(CapError::Contained) => Status::Contained.to_syscall_ret(),
         MemObjError::Cap(CapError::Spent | CapError::OverQuota) => Status::Quota.to_syscall_ret(),
         MemObjError::Cap(CapError::NoSpace) => Status::TableFull.to_syscall_ret(),
+        MemObjError::Cap(CapError::TooDeep) => Status::TooDeep.to_syscall_ret(),
         MemObjError::NoMem => Status::NoMemory.to_syscall_ret(),
         MemObjError::Quota => Status::Quota.to_syscall_ret(),
         MemObjError::BadArg => Status::Invalid.to_syscall_ret(),
@@ -1177,6 +1199,21 @@ pub(crate) fn admit_pinned_map(tid: u32, r: u32, pages: usize) -> Result<(), i64
     let errno = Status::Busy;
     azos_decision::numbers::record_pin_restore(tid, u64::from(r), PinSite::Map, errno.to_syscall_ret().unsigned_abs());
     Err(errno.to_syscall_ret())
+}
+
+/// `MEMOBJ_DESCRIBE`: the reply words of the region `cap_raw` names (`READ`), or the errno. No reference is taken.
+pub fn shm_describe(cap_raw: u64) -> Result<[u64; 3], i64> {
+    use azos_abi::error::Status;
+    use azos_caps::cap::{targets::Shm, Cap, CapPerms};
+    let tid = azos_sched::current_proc_tid();
+    let cap: Cap<Shm> = Cap::from_raw(crate::caps::open_handle(tid, cap_raw)?);
+    let op = azos_abi::invoke::MEMOBJ_DESCRIBE;
+    let r = cap_store::with_table(tid, |t| t.get_op(cap, CapPerms::READ, op))
+        .ok_or(Status::Invalid.to_syscall_ret())?
+        .map_err(|e| errno_for_memobj_err(e.into()))?;
+    let d = memobj::memobj_describe_ref(r).map_err(errno_for_memobj_err)?;
+    let loan = memobj::memobj_loan_pages(tid, r).map_err(errno_for_memobj_err)?;
+    Ok([d.page_count as u64, u64::from(d.perms == memobj::MemPerms::ReadWrite), u64::from(loan)])
 }
 
 /// `MEMOBJ_RESTORE`: a0=cap (`Cap<Shm>`, `READ`). The caller's reference on the
@@ -1520,6 +1557,7 @@ pub(crate) fn errno_for_ioring_err(e: azos_ipc::io_ring::IoRingCapError) -> i64 
         IoRingCapError::Cap(CapError::Contained) => Status::Contained.to_syscall_ret(),
         IoRingCapError::Cap(CapError::Spent | CapError::OverQuota) => Status::Quota.to_syscall_ret(),
         IoRingCapError::Cap(CapError::NoSpace) => Status::TableFull.to_syscall_ret(),
+        IoRingCapError::Cap(CapError::TooDeep) => Status::TooDeep.to_syscall_ret(),
         IoRingCapError::NoMem => Status::NoMemory.to_syscall_ret(),
         IoRingCapError::Closed => Status::BadHandle.to_syscall_ret(),
         IoRingCapError::Full => Status::TableFull.to_syscall_ret(),

@@ -124,6 +124,12 @@ pub mod file_map;
 pub mod file_lease;
 #[path = "../../../../crates/core/syscall/src/name_lease.rs"]
 pub mod name_lease;
+#[path = "../../../../crates/core/syscall/src/dir_gate.rs"]
+mod dir_gate;
+#[path = "../../../../crates/core/syscall/src/folder_ops.rs"]
+mod folder_ops;
+#[path = "../../../../crates/core/syscall/src/ending.rs"]
+pub mod ending;
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 #[path = "../../../../crates/core/syscall/src/fork_regions.rs"]
 mod fork_regions;
@@ -132,6 +138,8 @@ mod fork_regions;
 // `handlers.rs` names it as `crate::image_cache` (`sys_execpath`).
 #[path = "../../../../crates/core/syscall/src/image_cache.rs"]
 pub mod image_cache;
+#[path = "../../../../crates/core/syscall/src/image_by_name.rs"]
+pub mod image_by_name;
 
 // The IPC handlers live beside `handlers.rs` in `crates/core/syscall/src/ipc_handlers.rs`,
 // and `dispatch.rs` names them through `crate::ipc_handlers`, so this module
@@ -186,6 +194,10 @@ pub mod link_key;
 
 #[path = "../../../../crates/core/syscall/src/ipc_deadline.rs"]
 pub mod ipc_deadline;
+#[path = "../../../../crates/core/syscall/src/acting_for.rs"]
+mod acting_for;
+#[cfg(test)]
+mod acting_for_tests;
 #[path = "../../../../crates/core/syscall/src/ipc_fast_gate.rs"]
 pub mod ipc_fast_gate;
 #[path = "../../../../crates/core/syscall/src/ipc_path_count.rs"]
@@ -283,6 +295,24 @@ pub mod frame_host;
 pub mod power;
 #[path = "../../../../crates/core/syscall/src/power_assert.rs"]
 pub mod power_assert;
+/// `kcall::call_named_badged` over the servers a test installs: `ipc_v2`, which blocks the caller, is not compiled here.
+pub mod kcall {
+    use azos_abi::ipc_msg::MsgDesc;
+
+    pub enum Purpose {
+        Act,
+    }
+    pub type Serve = fn(name: &[u8], badge: u32, msg: &mut MsgDesc) -> Result<(), i64>;
+    pub static SERVE: std::sync::Mutex<Option<Serve>> = std::sync::Mutex::new(None);
+
+    pub fn call_named_badged(name: &[u8], purpose: Purpose, badge: u32, msg: &mut MsgDesc) -> Result<(), i64> {
+        let Purpose::Act = purpose;
+        let serve = *SERVE.lock().unwrap_or_else(|e| e.into_inner());
+        serve.map_or(Err(azos_abi::error::Status::Refused.to_syscall_ret()), |f| f(name, badge, msg))
+    }
+}
+#[path = "../../../../crates/core/syscall/src/suspend_notice.rs"]
+pub mod suspend_notice;
 // The flight/behavior/config/OTA typed calls, the real file.
 #[path = "../../../../crates/core/syscall/src/families.rs"]
 pub mod families;
@@ -349,44 +379,198 @@ mod motor_commander_tests {
 
 #[cfg(test)]
 mod module_tokens_tests {
-    use crate::module_tokens::Tokens;
+    use crate::module_tokens::{as_caller, holder, Holder, Tokens};
+    use azos_sync::SpinLock;
+    use std::cell::Cell;
 
-    /// A task that exits holding a token frees its slot at once: the next
-    /// four tasks each get a free slot and nobody's token is evicted, and
-    /// the dead task's TID, reused, cannot map with the old token. Canary
-    /// `module-token-leak-canary` (no release): the dead token still holds
-    /// its slot and a fourth live task evicts one of the others.
-    #[test]
-    fn a_dead_tasks_token_is_released_at_exit() {
-        let mut t: Tokens<4> = Tokens::new();
-        let dead = t.grant(10, 0x11, 3, 0);
-        assert_eq!(t.release_all(10), 1, "the exiting task's token was not released");
-        assert_eq!(t.live_of(10), 0);
-        // Four live servers verify: with the dead token gone, all four fit.
-        let mut slots = [0usize; 4];
-        for (k, tid) in [20u32, 21, 22, 23].iter().enumerate() {
-            slots[k] = t.grant(*tid, 0x21 + 2 * k as u32, 1, 0);
-        }
-        for (k, tid) in [20u32, 21, 22, 23].iter().enumerate() {
-            assert_eq!(t.live_of(*tid), 1, "tid {} lost its token to an eviction", tid);
-            assert_eq!(t.take(slots[k] + 1, *tid, 0x21 + 2 * k as u32), Some((1, 0)));
-        }
-        // A reused TID 10 never inherits the dead token.
-        assert_eq!(t.take(dead + 1, 10, 0x11), None);
+    type Table = Tokens<(), 4>;
+
+    /// Host `n`: a Domain of one process.
+    fn host(n: u32) -> Holder {
+        Holder { process: n, domain: n, space: 0x9000 + n as usize }
     }
 
-    /// The token is one-shot and bound to its task and nonce.
+    /// A host that exits holding a token frees its slot at once: the next four
+    /// hosts each get a slot, and the old token maps nothing. Canary
+    /// `module-token-leak-canary` (no release): the dead token still holds its
+    /// slot and a fourth live host is refused one.
     #[test]
-    fn a_token_is_one_shot_and_bound_to_its_task() {
-        let mut t: Tokens<4> = Tokens::new();
-        let s = t.grant(7, 0x31, 2, 5) + 1;
-        assert_eq!(t.take(s, 8, 0x31), None, "another task used the token");
-        assert_eq!(t.take(s, 7, 0x33), None, "a wrong nonce was accepted");
-        assert_eq!(t.take(0, 7, 0x31), None);
-        assert_eq!(t.take(5, 7, 0x31), None);
-        assert_eq!(t.take(s, 7, 0x31), Some((2, 5)), "the token lost its module row");
-        assert_eq!(t.take(s, 7, 0x31), None, "the token was used twice");
-        assert_eq!(t.release_all(7), 0, "a consumed token is not live");
+    fn a_dead_hosts_token_is_released_at_exit() {
+        let mut t = Table::new();
+        let dead = t.grant(host(10), 0x11, 3, 0, None).unwrap();
+        assert_eq!(t.release(11), 0, "another host's exit took the token");
+        assert_eq!(t.release(10), 1, "the exiting host's token was not released");
+        assert!(!t.holds(host(10)));
+        for n in 20..24 {
+            assert!(t.grant(host(n), 0x21 + 2 * n, 1, 0, None).is_some(), "host {n} has no slot");
+        }
+        assert_eq!(t.take(dead + 1, host(10), 0x11), None, "a dead token was accepted");
+    }
+
+    /// The token is one-shot and bound to its nonce.
+    #[test]
+    fn a_token_is_one_shot() {
+        let mut t = Table::new();
+        let s = t.grant(host(7), 0x31, 2, 5, None).unwrap() + 1;
+        assert_eq!(t.take(s, host(7), 0x33), None, "a wrong nonce was accepted");
+        assert_eq!(t.take(0, host(7), 0x31), None);
+        assert_eq!(t.take(5, host(7), 0x31), None);
+        assert_eq!(t.take(s, host(7), 0x31), Some((2, 5, None)), "the token lost its module row");
+        assert_eq!(t.take(s, host(7), 0x31), None, "the token was used twice");
+        assert_eq!(t.release(7), 0, "a consumed token is not live");
+    }
+
+    /// Canary `module-receipt-cross-domain-canary`: the Domain is not compared.
+    #[test]
+    fn another_domain_is_refused_the_token() {
+        let mut t = Table::new();
+        let who = host(7);
+        let s = t.grant(who, 0x31, 2, 5, None).unwrap() + 1;
+        let other = Holder { process: 8, domain: 8, ..who };
+        assert_eq!(t.take(s, other, 0x31), None, "another Domain used the token");
+        assert!(!t.holds(other), "another Domain may place in the window");
+        assert_eq!(t.take(s, who, 0x31), Some((2, 5, None)), "the refused attempt spent the token");
+    }
+
+    /// A driver swap puts the successor in the old server's Domain, in its own
+    /// address space: what the old one verified is not the successor's, and
+    /// each holds its own. Canary `module-receipt-any-space-canary`: the space
+    /// is not compared.
+    #[test]
+    fn a_swapped_in_server_is_refused_the_old_ones_token() {
+        let mut t = Table::new();
+        let old = host(7);
+        let new = Holder { process: 8, space: 0xa000, ..old };
+        let s = t.grant(old, 0x41, 2, 1, None).unwrap() + 1;
+        assert!(!t.holds(new), "the successor may place by the old server's token");
+        assert_eq!(t.take(s, new, 0x41), None, "the successor used the old server's token");
+        let n = t.grant(new, 0x43, 1, 0, None).unwrap() + 1;
+        assert_eq!(t.take(s, old, 0x41), Some((2, 1, None)), "the successor's verify took the old server's token");
+        assert_eq!(t.take(n, new, 0x43), Some((1, 0, None)));
+    }
+
+    /// Every slot taken: one more host is told so, and no live token is lost.
+    /// Its own token a host may replace. Canary `module-receipt-evict-canary`:
+    /// one is evicted, so any host can end another's load.
+    #[test]
+    fn a_full_table_refuses_and_evicts_nobody() {
+        let mut t = Table::new();
+        let slots: Vec<usize> = (1..5).map(|n| t.grant(host(n), 0x51 + 2 * n, 1, 0, None).unwrap()).collect();
+        assert_eq!(t.grant(host(5), 0x71, 1, 0, None), None, "a full table took one more");
+        assert_eq!(t.grant(host(2), 0x73, 9, 3, None), Some(slots[1]), "a host replaces its own");
+        assert_eq!(t.take(slots[1] + 1, host(2), 0x73), Some((9, 3, None)));
+        for n in [1u32, 3, 4] {
+            assert_eq!(t.take(slots[n as usize - 1] + 1, host(n), 0x51 + 2 * n), Some((1, 0, None)), "host {n} lost its token");
+        }
+    }
+
+    /// Two threads of one process: what one verifies the other may map, and
+    /// both hold one token. A task in no Domain, or with no address space of
+    /// its own, holds none. Canary `module-receipt-by-tid-canary`: the token is
+    /// its verifier's alone.
+    #[test]
+    fn another_thread_of_the_host_finishes_the_load() {
+        const DOMAIN: u32 = 0x1_0003;
+        let (first, second) = (holder(41, 41, DOMAIN, Some(0x9000)).unwrap(), holder(42, 41, DOMAIN, Some(0x9000)).unwrap());
+        let mut t = Table::new();
+        let s = t.grant(first, 0x81, 2, 1, None).unwrap() + 1;
+        assert!(t.holds(second), "the window is shut to the host's other thread");
+        assert_eq!(t.take(s, second, 0x81), Some((2, 1, None)), "another thread of the host could not finish the load");
+        let slot = t.grant(first, 0x83, 1, 0, None);
+        assert_eq!(t.grant(second, 0x85, 1, 0, None), slot, "one token for each process");
+        assert_eq!(holder(44, 44, 0, Some(0x9000)), None, "a task in no Domain was given a holder");
+        assert_eq!(holder(44, 44, DOMAIN, None), None, "a task with no address space was given a holder");
+    }
+
+    /// Verify, then exec, in as many processes as there are slots: the new
+    /// images hold nothing, not even one whose space key equals the old one's,
+    /// and other hosts still get every slot. One process that goes round takes
+    /// one slot. Canary `module-token-exec-canary`: each exec leaves its token.
+    #[test]
+    fn an_exec_frees_the_old_images_token() {
+        let mut t = Table::new();
+        for n in 1..5 {
+            let old = host(n);
+            let s = t.grant(old, 0x91 + 2 * n, 1, 0, None).unwrap() + 1;
+            assert_eq!(t.execed(n), 1, "process {n}: the exec left a token behind");
+            assert!(!t.holds(old));
+            assert_eq!(t.take(s, old, 0x91 + 2 * n), None, "a space key that came round again took the old token");
+        }
+        for n in 11..15 {
+            assert!(t.grant(host(n), 0xa1 + 2 * n, 1, 0, None).is_some(), "host {n} has no slot");
+        }
+    }
+
+    /// The verdict takes long and names nobody: a driver swap meanwhile moves
+    /// the caller to another Domain and clears its old one. What the verify
+    /// stores then is the new Domain's, so the caller maps it and its exit
+    /// frees it. The holder is asked with the table locked. Canary
+    /// `module-holder-early-canary`: it is asked before.
+    #[test]
+    fn a_verify_that_meets_a_swap_leaves_nothing_behind() {
+        const OWN: u32 = 0x1_0001;
+        const JOINED: u32 = 0x1_0002;
+        let table = SpinLock::new(Table::new());
+        let domain = Cell::new(OWN);
+        let locked = Cell::new(false);
+        let who = || {
+            locked.set(table.try_lock().is_none());
+            holder(41, 41, domain.get(), Some(0x9000))
+        };
+        // The swap: the move, then the clearing under the lock.
+        domain.set(JOINED);
+        table.lock().release(41);
+        let slot = as_caller(&table, &who, |t, who| t.grant(who, 0xb1, 1, 0, None)).flatten().unwrap();
+        assert!(locked.get(), "the holder was read with the table unlocked: a swap fits between");
+        assert_eq!(as_caller(&table, &who, |t, who| t.take(slot + 1, who, 0xb1)).flatten(), Some((1, 0, None)));
+        // The other order: granted, then moved.
+        domain.set(OWN);
+        as_caller(&table, &who, |t, who| t.grant(who, 0xb3, 1, 0, None)).flatten().unwrap();
+        domain.set(JOINED);
+        assert_eq!(table.lock().release(41), 1, "the swap left the token in the Domain it ended");
+        assert_eq!(as_caller(&table, || None, |t: &mut Table, who| t.holds(who)), None);
+    }
+
+    /// The kernel's side, read from its source (these files are not compiled
+    /// here): the exec hook and the swap release, the swap after the move, and
+    /// no table is locked but through `as_caller` or a release. By hand: delete
+    /// either call, or lock `TOKENS` in `grant`, and it is red.
+    #[test]
+    fn exec_and_swap_reach_the_token_table() {
+        fn code(src: &str) -> String {
+            src.lines().map(|l| l.split("//").next().unwrap()).collect::<Vec<_>>().join("\n").split_whitespace().collect()
+        }
+        let task = code(include_str!("../../../../kernel/src/boot/sched/task.rs"));
+        let exec = &task[task.find("fntask_execed(").expect("the exec hook")..];
+        let exec = &exec[..exec.find("fninstall_task_hooks(").expect("the next hook")];
+        assert!(exec.contains("module_host_execed(tid);"), "an exec keeps the old image's token");
+        let sup = code(include_str!("../../../../kernel/src/drv_supervisor.rs"));
+        let adopt = sup.find("task_adopt_domain(new,old)").expect("the move");
+        let moved = sup.find("module_host_moved(new,own,joined);").expect("the swap clears the old Domain");
+        assert!(adopt < moved, "cleared before the move: a verify in flight still names the old Domain");
+        let ops = code(include_str!("../../../../crates/core/syscall/src/module_ops.rs"));
+        for (table, own) in [("TOKENS.lock().", &["release(", "execed("][..]), ("PINS.lock().", &["moved("][..])] {
+            for (at, _) in ops.match_indices(table) {
+                let next = &ops[at + table.len()..];
+                assert!(own.iter().any(|f| next.starts_with(f)), "{table}{}: the caller is not read under this lock", &next[..next.len().min(24)]);
+            }
+        }
+    }
+
+    /// A native module's signed record comes back with the token it was granted
+    /// for, whatever slot that is, and once.
+    #[test]
+    fn a_token_brings_back_its_own_record() {
+        let mut t: Tokens<&'static str, 4> = Tokens::new();
+        let a = t.grant(host(1), 0x61, 1, usize::MAX, Some("INA219")).unwrap() + 1;
+        let b = t.grant(host(2), 0x63, 1, usize::MAX, Some("BMP280")).unwrap() + 1;
+        let c = t.grant(host(3), 0x65, 1, 0, None).unwrap() + 1;
+        assert_eq!(t.take(b, host(2), 0x63), Some((1, usize::MAX, Some("BMP280"))));
+        assert_eq!(t.take(a, host(1), 0x61), Some((1, usize::MAX, Some("INA219"))));
+        assert_eq!(t.take(c, host(3), 0x65), Some((1, 0, None)));
+        t.grant(host(1), 0x67, 1, usize::MAX, Some("OLD")).unwrap();
+        let s = t.grant(host(1), 0x69, 1, 0, None).unwrap() + 1;
+        assert_eq!(t.take(s, host(1), 0x69), Some((1, 0, None)), "a replaced token left its record behind");
     }
 }
 
@@ -509,10 +693,10 @@ mod module_map_tests {
 
     /// With the per-device option a task serves one leaf: the second is refused
     /// whatever the devices want, what the first needs stays admitted, and the
-    /// pin goes with the task. Without it (`justified` alone) both load.
+    /// pin goes with its Domain. Without it (`justified` alone) both load.
     /// Canary `module-pin-canary` (the pin is not kept): the refusal goes red.
     #[test]
-    fn a_server_serves_one_device_and_the_pin_goes_with_the_task() {
+    fn a_server_serves_one_device_and_the_pin_goes_with_its_domain() {
         let both = ["HID_X.KO", "HID_Y.KO"];
         let mut pins = Pins::<4>::new();
         assert_eq!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), Ok(()), "a dependency pins nothing");
@@ -522,7 +706,7 @@ mod module_map_tests {
         assert_eq!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), Ok(()), "what the pinned leaf needs");
         assert_eq!(pins.permit(8, MAP, "usb", &both, "HID_X.KO"), Ok(()), "another server, another device");
         pins.release(7);
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), Ok(()), "a task that exited left its pin behind");
+        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), Ok(()), "a server that ended left its pin behind");
         assert_eq!(pins.permit(9, MAP, "usb", &both, "STRAY.KO"), Err(PinRefusal::Unjustified), "justification still applies");
         // Without the option every wanted leaf loads: the rule is `justified` alone.
         assert!(justified(MAP, "usb", &both, "HID_X.KO") && justified(MAP, "usb", &both, "HID_Y.KO"));
@@ -536,6 +720,21 @@ mod module_map_tests {
         assert_eq!(pins.permit(1, MAP, "usb", &["HID_X.KO"], "HID_X.KO"), Ok(()));
         assert_eq!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "HID_Y.KO"), Err(PinRefusal::NoPin));
         assert_eq!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"), Ok(()));
+    }
+
+    /// A driver swap takes the successor's pin into the Domain it joins; a pin
+    /// that Domain already has stays, and nothing is left under the old one.
+    #[test]
+    fn a_swap_takes_the_pin_along() {
+        let both = ["HID_X.KO", "HID_Y.KO"];
+        let mut pins = Pins::<2>::new();
+        assert_eq!(pins.permit(1, MAP, "usb", &both, "HID_X.KO"), Ok(()));
+        pins.moved(1, 2);
+        assert_eq!(pins.permit(2, MAP, "usb", &both, "HID_Y.KO"), Err(PinRefusal::OtherLeaf), "the pin did not move");
+        assert_eq!(pins.permit(3, MAP, "usb", &both, "HID_Y.KO"), Ok(()));
+        pins.moved(3, 2);
+        assert_eq!(pins.permit(2, MAP, "usb", &both, "HID_X.KO"), Ok(()), "the Domain's own pin was replaced");
+        assert_eq!(pins.permit(4, MAP, "usb", &both, "HID_Y.KO"), Ok(()), "a pin was left under the ended Domain");
     }
 
     /// A dependency cycle the build refuses must still terminate, and a map
@@ -644,17 +843,17 @@ pub mod swap_ctl;
 #[cfg_attr(not(test), expect(dead_code, reason = "The harness drives capability queries without the full dispatch table"))]
 pub mod caps;
 
-// `handlers.rs`'s `sys_fork` names `crate::foreign_fork`. The real file
-// needs the topology and the cap store; the sched shim's
-// `sys_fork_impl_hooked` never runs its hook, so this is never reached.
+// The capabilities of a fork's child. The sched shim's `sys_fork_impl_hooked` never runs its hook, so
+// `foreign_fork_tests` calls `child_setup` itself.
 #[cfg(feature = "personality-foreign")]
-pub mod foreign_fork {
-    pub(crate) fn child_setup(_parent: u32, _child: u32) -> Result<(), azos_abi::error::Status> {
-        todo!("not reached: the sched shim never runs a fork's before_release hook")
-    }
-}
+#[path = "../../../../crates/core/syscall/src/foreign_fork.rs"]
+pub mod foreign_fork;
+#[path = "../../../../crates/core/syscall/src/row_seed.rs"]
+pub mod row_seed;
 
 pub mod seed_row {
+    #[cfg(feature = "personality-foreign")]
+    pub use azos_sched::seed_row::record_row;
     pub use azos_sched::seed_row::row_of;
 }
 
@@ -675,7 +874,7 @@ mod handlers {
     // physical file it appears in (`src/lib.rs` -> `src/`) regardless of
     // module nesting, so it finds these siblings directly.
     #[cfg(any(test, fuzzing))]
-    mod harness {
+    pub(crate) mod harness {
         use super::*;
         include!("harness.rs");
     }
@@ -726,6 +925,12 @@ mod handlers {
     mod uaccess_mmio {
         use super::*;
         include!("uaccess_mmio.rs");
+    }
+
+    #[cfg(test)]
+    mod uaccess_insn {
+        use super::*;
+        include!("uaccess_insn.rs");
     }
 
     #[cfg(test)]
@@ -788,6 +993,12 @@ mod handlers {
     mod age_table {
         use super::*;
         include!("age_table.rs");
+    }
+
+    #[cfg(test)]
+    mod swap_no_room {
+        use super::*;
+        include!("swap_no_room.rs");
     }
 
     #[cfg(test)]
@@ -1131,6 +1342,11 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod image_by_name_tests {
+        include!("image_by_name.rs");
+    }
+
+    #[cfg(test)]
     mod image_binding {
         use super::*;
         include!("image_binding.rs");
@@ -1183,6 +1399,12 @@ mod handlers {
     mod subtree_policy {
         use super::*;
         include!("subtree_policy.rs");
+    }
+
+    #[cfg(all(test, feature = "personality-foreign"))]
+    mod foreign_fork_tests {
+        use super::*;
+        include!("foreign_fork_tests.rs");
     }
 
     #[cfg(test)]
@@ -1238,6 +1460,11 @@ mod handlers {
         mod window {
             use super::*;
             include!("ioring_window.rs");
+        }
+
+        mod containment {
+            use super::*;
+            include!("ioring_containment.rs");
         }
 
         mod buf_rights {
@@ -1342,6 +1569,12 @@ mod handlers {
     mod power_assert_guards {
         use super::*;
         include!("power_assert_guards.rs");
+    }
+
+    #[cfg(test)]
+    mod suspend_notice_tests {
+        use super::*;
+        include!("suspend_notice_tests.rs");
     }
 
     #[cfg(test)]

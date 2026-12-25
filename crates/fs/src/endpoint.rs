@@ -339,6 +339,11 @@ impl FileSystem for EndpointFs {
         self.read(key, offset, dst)
     }
 
+    /// The server's block is not known here: no device has one smaller than a sector.
+    fn read_before_error(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr> {
+        crate::vfs::read_by_halves(offset, dst, azos_drv_api::block::SECTOR, |at, part| self.read(key, at, part))
+    }
+
     fn write_at(&self, _key: &InodeKey, _offset: u64, _src: &[u8]) -> Result<usize, FsErr> {
         Err(FsErr::Io)
     }

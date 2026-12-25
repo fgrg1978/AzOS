@@ -18,6 +18,29 @@ pub const SEED_DT: u64 = 2;
 
 // `#[inline(always)]` on everything the boot calls before relocations: a GOT slot still holds zero.
 
+/// The word the slide drew on, kept for the placements the kernel makes later. Each ISA has its own static of it:
+/// before relocations only a static of the running crate is reached PC-relative.
+pub struct BootSeed(core::sync::atomic::AtomicU64);
+
+impl BootSeed {
+    #[allow(clippy::new_without_default, reason = "only a static holds one")]
+    pub const fn new() -> Self {
+        Self(core::sync::atomic::AtomicU64::new(0))
+    }
+
+    #[inline(always)]
+    pub fn keep(&self, entropy: Option<u64>) {
+        if let Some(e) = entropy {
+            self.0.store(e, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Once: no copy stays behind. `None` without a source, or when already taken.
+    pub fn take(&self) -> Option<u64> {
+        Some(self.0.swap(0, core::sync::atomic::Ordering::Relaxed)).filter(|&s| s != 0)
+    }
+}
+
 /// Bytes from the window's start, so no value has to represent 2^64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {

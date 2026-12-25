@@ -303,7 +303,9 @@ fn recipe_copies_under(suffix: &str, on: &[&str]) -> Vec<String> {
 /// configuration without the image.
 #[test]
 fn a_volume_copies_a_ported_program_only_when_its_symbol_is_on() {
-    let ports = port_images();
+    let mut ports = port_images();
+    // No ported program, but optional as they are (Kconfig X86_ACPI_SERVICE).
+    ports.push("ACPID.ELF".to_string());
     let mut header = String::new();
     let mut in_recipe = false;
     let mut conditional = 0;
@@ -320,7 +322,7 @@ fn a_volume_copies_a_ported_program_only_when_its_symbol_is_on() {
         in_recipe = true;
         let Some((cond, var, name)) = copy_line(l) else { continue };
         if !ports.iter().any(|p| p == name) {
-            assert!(cond.is_none(), "{name} is not a ported program but its copy is conditional");
+            assert!(cond.is_none(), "{name} is not an optional program but its copy is conditional");
             continue;
         }
         let sym = name.trim_end_matches(".ELF");

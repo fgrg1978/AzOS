@@ -11,6 +11,9 @@ use wcet_macro::wcet;
 
 #[path = "tcp/cookie.rs"]
 mod cookie;
+#[path = "tcp/provenance.rs"]
+mod provenance;
+pub(crate) use provenance::{label_sent, recv, recv_labeled};
 #[path = "tcp/heap_fit.rs"]
 pub mod heap_fit;
 #[path = "tcp/backlog.rs"]
@@ -503,8 +506,9 @@ pub struct TcpConn {
     pub rx_buf:       [u8; TCP_BUF_SIZE],
     pub rx_head:      usize,
     pub rx_tail:      usize,
-    // Once remote bytes enter a stream, its data may depend on them for its lifetime.
-    rx_remote:        bool,
+    // Provenance of the bytes received and, for a peer inside the node, of the bytes sent. Once a label enters a stream, its data may depend on it for its lifetime.
+    rx_label:         u8,
+    tx_label:         u8,
 
     /// SND.UNA. `seq` is SND.NXT; in-flight is exactly `snd_una != seq`.
     snd_una:          u32,
@@ -634,7 +638,8 @@ impl TcpConn {
             rx_buf:       [0u8; TCP_BUF_SIZE],
             rx_head:      0,
             rx_tail:      0,
-            rx_remote:    false,
+            rx_label:     0,
+            tx_label:     0,
 
             snd_una:      0,
             tx_buf:       [0u8; TCP_SND_BUF_SIZE],
@@ -741,7 +746,8 @@ impl TcpConn {
         self.pmtu_mss         = 0;
         self.rx_head          = 0;
         self.rx_tail          = 0;
-        self.rx_remote        = false;
+        self.rx_label         = 0;
+        self.tx_label         = 0;
         // Negotiated per connection. A stale shift would misread every window the new peer sends.
         self.wscale_ok        = false;
         self.snd_wscale       = 0;
@@ -1867,7 +1873,8 @@ fn send_data_inner(r: Ref, data: &[u8]) -> i32 {
         if c.rtt_on && c.rtt_seq == end {
             c.rtt_on = false;
         }
-        return -1;
+        // A full transmit ring takes nothing for now, like a full window.
+        return if result == ip::SEND_FULL { 0 } else { -1 };
     }
     // The bytes are queued. -1 here would make the caller send them twice.
     n as i32
@@ -1956,20 +1963,7 @@ pub(crate) fn send_all_until<F: FnMut()>(
     sent_total
 }
 
-/// Bytes copied, 0 if none are queued, -1 if the connection is gone.
-pub(crate) fn recv(r: impl Into<Ref>, buf: &mut [u8]) -> i32 {
-    recv_labeled(r, buf, &mut false)
-}
-
-pub(crate) fn recv_labeled(r: impl Into<Ref>, buf: &mut [u8], remote: &mut bool) -> i32 {
-    let r = r.into();
-    let n = recv_inner(r, buf, remote);
-    // A held window update has a delayed-ACK deadline.
-    if n > 0 { note_conn(r.idx); }
-    n
-}
-
-fn recv_inner(r: Ref, buf: &mut [u8], remote: &mut bool) -> i32 {
+fn recv_inner(r: Ref, buf: &mut [u8], label: &mut u32) -> i32 {
     let idx = r.idx;
     let (n, params, kick) = {
         let mut t = TCP.lock();
@@ -1984,7 +1978,7 @@ fn recv_inner(r: Ref, buf: &mut [u8], remote: &mut bool) -> i32 {
             return 0;
         }
         let n = avail.min(buf.len()).min(TCP_RECV_MAX_PER_CALL);
-        if n > 0 { *remote = c.rx_remote; }
+        if n > 0 { *label = c.rx_label.into(); }
         for i in 0..n {
             buf[i] = c.rx_buf[c.rx_head & TCP_BUF_MASK];
             c.rx_head = (c.rx_head + 1) & TCP_BUF_MASK;
@@ -2188,6 +2182,7 @@ fn process_inbound_payload(
     if seq == expected_ack {
         // ACK only bytes actually stored. Acking past a full ring would drop the tail while the sender advanced.
         let mut t = TCP.lock();
+        let label = t.data_label(r, remote);
         let Some(c) = t.conn(r) else { return };
         let mut stored: u32 = 0;
         for &b in payload {
@@ -2200,7 +2195,7 @@ fn process_inbound_payload(
             c.rx_tail = next;
             stored += 1;
         }
-        if stored != 0 { c.rx_remote |= remote; }
+        if stored != 0 { c.rx_label |= label; }
         c.ack = seq.wrapping_add(stored);
         c.last_activity = now;
         c.rcv_unacked = c.rcv_unacked.saturating_add(stored);
@@ -2229,8 +2224,9 @@ fn process_inbound_payload(
     } else if seq.wrapping_sub(expected_ack) < rcv_wnd {
         // Out of order, still inside the window.
         let mut t = TCP.lock();
+        let label = t.data_label(r, remote);
         let Some(c) = t.conn(r) else { return };
-        store_ooo_segment(c, seq, payload, remote);
+        store_ooo_segment(c, seq, payload, label);
         c.ooo_recent = seq;
         c.last_activity = now;
         // Duplicate ACK at once (RFC 5681 §4.2). SACK names what arrived.
@@ -3269,7 +3265,7 @@ fn send_invalid_ack(r: Ref, mac: &[u8; 6], ip: &IpAddr, now: u64) {
 const _: () = assert!(OOO_MAX_SEGMENTS <= SACK_MAX_BLOCKS && SACK_MAX_BLOCKS_TS <= OOO_MAX_SEGMENTS);
 
 /// Hold an out-of-order segment, or drop it when no slot is free.
-fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8], remote: bool) {
+fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8], label: u8) {
     let copy_len = data.len().min(OOO_SEGMENT_MAX_LEN);
     if copy_len == 0 { return; }
 
@@ -3279,7 +3275,7 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8], remote: bool) {
             if copy_len > c.ooo_buf[i].len as usize {
                 c.ooo_buf[i].data[..copy_len].copy_from_slice(&data[..copy_len]);
                 c.ooo_buf[i].len = copy_len as u16;
-                c.rx_remote |= remote;
+                c.rx_label |= label;
             }
             return;
         }
@@ -3292,7 +3288,7 @@ fn store_ooo_segment(c: &mut TcpConn, seg_seq: u32, data: &[u8], remote: bool) {
     c.ooo_buf[s].len = copy_len as u16;
     c.ooo_buf[s].data[..copy_len].copy_from_slice(&data[..copy_len]);
     c.ooo_buf[s].valid = true;
-    c.rx_remote |= remote;
+    c.rx_label |= label;
 }
 
 /// Deliver held segments RCV.NXT has reached. Skip a front a retransmission already covered. A SACK block must not name a range below the cumulative ACK.

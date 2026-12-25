@@ -27,6 +27,12 @@ Build
   ucode                  The signed x86 microcode image, $AZOS_OUT/build/UCODE.BIN, from the Intel and AMD files under $AZOS_DL (mk/firmware.mk).
   az                     Build and sign a native driver module: make az MOD=<driver> [AZ_ISA=riscv64|aarch64|x86_64],
                          crates/drivers/<driver>/az to $AZOS_OUT/az/<isa>/<NAME>.AZ (test key; the kernel is not rebuilt).
+  keys                   Every key a development build signs with (test, update, packages): made when missing, kept when there. Never a production key.
+  sign-key               A key pair to sign packages with: SIGN_KEY=<prefix> (default $AZOS_OUT/keys/pkg). Never writes over one.
+  sign-pkg               Build, sign and check a package, into $AZOS_OUT/pkg: make sign-pkg PKG=<dir>/package.toml [SIGN_KEY=<prefix>].
+  sign-index             The signed index of a package source: make sign-index PKGS="a.azpkg ..." SERIAL=<n> [SIGN_KEY=<prefix>].
+  sign-kernel            Sign a kernel image: make sign-kernel KERNEL=<file> VERSION=<n> [UPDATE_KEY=<file>] writes <file>.sig.
+  sign-update            The signed update of a whole system: make sign-update FROM=<dir> VERSION=<n> EPOCH=<n> [UPDATE_KEY=<file>], into $AZOS_OUT/pkg/UPDATE.AZU.
   relibc                 Build relibc and the C programs against it, for each ISA whose configuration sets CONFIG_RELIBC (needs zig, cbindgen, tools/build/third_party_fetch.sh relibc).
   check                  Type-check the kernel without linking: make check ARCH=riscv64|aarch64|x86_64.
   micro-config           Expand config/defconfigs/generic-embedded-riscv64-dev+board-generic+micro.config into $AZOS_OUT/build/micro.config (AzOS-micro, the MCU kernel).
@@ -88,6 +94,8 @@ Test & gate
   size-update REASON=..  Rebuild it and move tools/lint/size_budget.tsv, recording why.
   size-check-microvm     Build the x86_64 and aarch64 microvm kernels; their sizes against the same file.
   size-update-microvm REASON=..  Rebuild them and move their lines, recording why.
+  size-check-programs-riscv64  Build the enabled ring-3 programs; their zeroed bytes and pages against tools/lint/size_programs.tsv (also -aarch64, -x86_64).
+  size-update-programs-riscv64  Rebuild them and record lower numbers; REASON=.. also raises one (also -aarch64, -x86_64).
   advisories             RustSec advisories for every registry crate a lockfile resolves, against third_party/advisory-db (offline).
   advisories-update      Network, by hand: fetch the RustSec database and rewrite third_party/advisory-db with its date.
   bootstrap              Fetch pinned external sources and build tools. DRY_RUN=1 prints the full plan without
@@ -110,6 +118,7 @@ Release & OTA
   $AZOS_OUT/build/disk-signed.img  FAT32 image with KERN_A.BIN and a valid KERN_A.SIG.
   $AZOS_OUT/build/disk-badsig.img  Same, with one bit of the signature flipped.
   $AZOS_OUT/build/disk-sh-signed.img  The shell volume (installer, pkg, ota) with a signed slot A.
+  build TPM_APPROVAL=<file>  The image with the release key's TPM approval as KERN_A.TPL (none: without one). TPM_LOADERS=: loaders started before this build's.
   topology-files         Write the signed capability topology files for both ISAs.
   sim                    Dry-boot a topology on the host (SIM_DEFCONFIG=, SIM_TOPOLOGY=, SIM_CPUS=).
   ota-send               Send firmware to a robot over TCP (ROBOT=, PORT=, PLATFORM=, FW_VER=).
@@ -126,7 +135,7 @@ Maintenance
 Variables
   QEMU_LOG_LEVEL=err|warn|info|debug   Log level of the QEMU kernels (default debug).
   QEMU_X86_64_UCODE=<UCODE.BIN>        x86_64 `make qemu`: the microcode image as the boot module.
-  AARCH64_PAGE_SIZE=4096|16384|65536   Page size of the aarch64 kernel and programs.
+  AARCH64_PAGE_SIZE=4096|16384|65536   Page size of the aarch64 kernel (one program image runs on all three).
   ARCH=riscv64|aarch64|x86_64          Target of `make check`, `make doc` and `make azos-guest`; default: the ISA of .config.
   TOPOLOGY_PUBKEY_PATH=<file>          Fleet public key; vf2, k1 and build-fleet refuse to build without it.
   NETBOOT_CASE=<case>                  netboot-row: the row to run (default x86-pxe; the list is at the top of tools/gate/netboot/row.sh).

@@ -61,7 +61,7 @@ fn an_exec_into_another_row_takes_that_rows_scheduling() {
     let linux = include_str!("../../../../crates/core/syscall/src/linux.rs");
     let exec = code(&body(linux, "fn exec_image("));
     let asks = exec.find("crate::topo_sched::exec_asks(me,own,m,profile,&Kept{pipes:&pipes[..n]}).refusal()").expect("the row is asked");
-    let may = exec.find("ifletErr(refused)=exec_grant::admit_execve(me,profile.image,&img.digest,into){").expect("the exec is admitted");
+    let may = exec.find("ifletErr(refused)=exec_grant::admit_execve(me,profile.image,&digest,into){").expect("the exec is admitted");
     assert!(asks < may && may < exec.find("with_elf(").expect("the image is built"), "refused before anything is built");
     let enter = code(&body(linux, "fn enter_row("));
     assert!(enter.contains("apply_exec_row(me,profile.image)"), "the row's scheduling is applied with its caps and filter");
@@ -97,7 +97,7 @@ fn every_exec_installs_its_image() {
     );
     let short = "=seeded.whole().map_err(|short|{exec_grant::refuse_row(me,digest);";
     assert!(code(&body(linux, "fn enter_row(")).contains(short), "an image short of capabilities ends, and the refusal is recorded");
-    assert!(code(&body(linux, "fn exec_image(")).contains("digest:img.digest"), "the digest the checks were made on");
+    assert!(code(&body(linux, "fn exec_image(")).contains("Image{prepared,profile,digest,left:"), "the digest the checks were made on");
     let (other, own) = (enter.find("matchleft{Some((row,len))=>enter_row(").unwrap(), enter.find("None=>azos_caps::seccomp::narrow_to_image(profile),}").unwrap());
     assert!(other < own, "into another program of its own row it gives up what that one gave up");
 
@@ -209,7 +209,7 @@ fn fork_passes_a_dead_descriptor() {
     let linux = include_str!("../../../../crates/core/syscall/src/linux.rs");
     let dup = code(&body(linux, "fn dup_handle_into("));
     assert!(dup.contains("cap_store::fork_source(parent,h)else{returnSome(DEAD_HANDLE)};"), "a dead source fails the fork");
-    assert!(code(linux).contains("constDEAD_HANDLE:u32=0;"), "a dead descriptor names a handle");
+    assert!(code(linux).contains("constDEAD_HANDLE:azos_abi::cap::HandleWord=0;"), "a dead descriptor names a handle");
 }
 
 /// A Linux `futex` answers what the native futex answered only through the

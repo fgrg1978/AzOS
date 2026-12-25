@@ -240,7 +240,7 @@ fn a_remembered_floor_stays_while_an_index_floors_it() {
     use azos_pkg::index::{floors_to_remember, mark_key, name_hash};
     let d = dev();
     let topo = d.topology();
-    let key = mark_key(&topo.signers()[0].key_id);
+    let key = mark_key(&topo.signers().iter().find(|s| s.name.as_bytes() == b"acme").expect("[signer.acme]").key_id);
     let h = |n: &str| name_hash(&key, n);
     let v = |s: &str| Version::parse(s).unwrap();
     let bytes = listing(7, &[("pa", Some("1.0")), ("pb", Some("2.0")), ("pc", Some("3.0")), ("pd", None)]);

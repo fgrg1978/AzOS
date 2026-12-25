@@ -83,6 +83,9 @@ pub fn stay() -> ! {
     }
 }
 
+// covers: SYS_SPAWN_EX good
+// covers: SYS_STOP good race
+// covers: DOMAIN_WAIT good race
 pub fn nest(seed: u64, ms: u64) -> ! {
     let mut rng = Rng::new(seed, 0);
     let end = now_ms() + ms;

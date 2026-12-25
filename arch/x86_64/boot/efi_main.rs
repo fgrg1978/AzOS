@@ -26,120 +26,35 @@ mod app {
     use core::{arch::asm, mem, ptr, slice};
     use efi::{EfiBootInfo, Extras, GopInfo};
 
-    type Status = usize;
-    type Handle = *mut core::ffi::c_void;
-    const SUCCESS: Status = 0;
-    const INVALID_PARAMETER: Status = (1 << 63) | 2;
-    const PAGE: usize = 4096;
-    const SYSTEM_SIGNATURE: u64 = 0x5453595320494249;
-    const RUNTIME_SIGNATURE: u64 = 0x56524553544e5552;
-    const BOOT_SIGNATURE: u64 = 0x56524553544f4f42;
+    use azos_uefi::tables::*;
+
     #[repr(align(4))]
     struct Guid([u8; 16]);
     static GLOBAL_VARIABLE_GUID: Guid = Guid([
         0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b,
         0x8c,
     ]);
-    static GOP_GUID: Guid = Guid([
-        0xde, 0xa9, 0x42, 0x90, 0xdc, 0x23, 0x38, 0x4a, 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51,
-        0x6a,
+    static LOADED_IMAGE_GUID: Guid = Guid([
+        0xa1, 0x31, 0x1b, 0x5b, 0x62, 0x95, 0xd2, 0x11, 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72,
+        0x3b,
     ]);
-    static RNG_GUID: Guid = Guid([
-        0xa5, 0xbc, 0x52, 0x31, 0xde, 0xea, 0x3d, 0x43, 0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f,
-        0x44,
+    static DEVICE_PATH_GUID: Guid = Guid([
+        0x91, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72,
+        0x3b,
     ]);
     static PAYLOAD: &[u8] = include_bytes!(env!("AZOS_EFI_PAYLOAD"));
     /// SHA-256 of [`PAYLOAD`], taken when it was packed. The kernel finds the slot that holds this image by it.
     static PAYLOAD_SHA256: &[u8; 32] = include_bytes!(concat!(env!("AZOS_EFI_PAYLOAD"), ".sha256"));
 
     #[repr(C)]
-    struct Header {
-        signature: u64,
+    struct LoadedImage {
         revision: u32,
-        size: u32,
-        crc32: u32,
-        reserved: u32,
+        parent: Handle,
+        system: *const SystemTable,
+        device: Handle,
     }
 
-    #[repr(C)]
-    struct SystemTable {
-        header: Header,
-        firmware_vendor: usize,
-        firmware_revision: u32,
-        console: [usize; 6],
-        runtime_services: *const RuntimeServices,
-        boot: *const BootServices,
-        table_count: usize,
-        tables: *const u8,
-    }
-
-    #[repr(C)]
-    struct RuntimeServices {
-        header: Header,
-        before_get_variable: [usize; 6],
-        get_variable: unsafe extern "efiapi" fn(
-            *const u16,
-            *const u8,
-            *mut u32,
-            *mut usize,
-            *mut u8,
-        ) -> Status,
-    }
-
-    #[repr(C)]
-    struct BootServices {
-        header: Header,
-        tpl: [usize; 2],
-        allocate_pages: unsafe extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
-        free_pages: usize,
-        get_memory_map: unsafe extern "efiapi" fn(
-            *mut usize,
-            *mut u8,
-            *mut usize,
-            *mut usize,
-            *mut u32,
-        ) -> Status,
-        before_exit: [usize; 21],
-        exit_boot_services: unsafe extern "efiapi" fn(Handle, usize) -> Status,
-        before_locate: [usize; 10],
-        locate_protocol: unsafe extern "efiapi" fn(*const u8, Handle, *mut Handle) -> Status,
-    }
-
-    #[repr(C)]
-    struct GopProtocol {
-        methods: [usize; 3],
-        mode: *const GopMode,
-    }
-    #[repr(C)]
-    struct GopMode {
-        max_mode: u32,
-        mode: u32,
-        info: *const GopModeInfo,
-        info_size: usize,
-        base: u64,
-        size: usize,
-    }
-    #[repr(C)]
-    struct GopModeInfo {
-        version: u32,
-        width: u32,
-        height: u32,
-        format: u32,
-        masks: [u32; 4],
-        pixels: u32,
-    }
-    #[repr(C)]
-    struct RngProtocol {
-        get_info: usize,
-        get_rng: unsafe extern "efiapi" fn(Handle, Handle, usize, *mut u8) -> Status,
-    }
-
-    const _: () = assert!(mem::offset_of!(SystemTable, runtime_services) == 88);
-    const _: () = assert!(mem::offset_of!(RuntimeServices, get_variable) == 72);
-    const _: () = assert!(mem::offset_of!(SystemTable, boot) == 96);
-    const _: () = assert!(mem::offset_of!(BootServices, get_memory_map) == 56);
-    const _: () = assert!(mem::offset_of!(BootServices, exit_boot_services) == 232);
-    const _: () = assert!(mem::offset_of!(BootServices, locate_protocol) == 320);
+    const _: () = assert!(mem::offset_of!(LoadedImage, device) == 24);
 
     #[repr(align(8))]
     struct MapBuffer([u8; efi::MAP_BYTES]);
@@ -196,52 +111,25 @@ mod app {
         refuse("stub panic")
     }
 
-    // SAFETY: called before ExitBootServices with the firmware's live protocol table.
-    unsafe fn gop(boot: &BootServices) -> Option<GopInfo> {
-        let mut handle = ptr::null_mut();
-        // SAFETY: the GUID and out pointer are valid; returned protocol belongs to firmware.
+    /// The partition the firmware loaded this application from.
+    // SAFETY: called before ExitBootServices with the live boot services table and this image's handle.
+    unsafe fn boot_path(boot: &BootServices, image: Handle) -> efi::BootPath {
+        let (mut loaded, mut path) = (ptr::null_mut(), ptr::null_mut());
+        // SAFETY: the GUIDs and out pointers are valid. The protocols belong to the firmware, and a device
+        // path is a run of nodes that each give their length, up to an end node.
         unsafe {
-            if (boot.locate_protocol)(GOP_GUID.0.as_ptr(), ptr::null_mut(), &mut handle) != SUCCESS
+            if (boot.handle_protocol)(image, LOADED_IMAGE_GUID.0.as_ptr(), &mut loaded) != SUCCESS || loaded.is_null() {
+                return efi::BootPath::default();
+            }
+            let device = (*loaded.cast::<LoadedImage>()).device;
+            if device.is_null()
+                || (boot.handle_protocol)(device, DEVICE_PATH_GUID.0.as_ptr(), &mut path) != SUCCESS
+                || path.is_null()
             {
-                return None;
+                return efi::BootPath::default();
             }
-            let mode = (handle.cast::<GopProtocol>().as_ref()?.mode).as_ref()?;
-            if mode.mode >= mode.max_mode || mode.info_size < mem::size_of::<GopModeInfo>() {
-                return None;
-            }
-            let info = mode.info.as_ref()?;
-            if info.version != 0 {
-                return None;
-            }
-            efi::gop(
-                mode.base,
-                mode.size as u64,
-                info.width,
-                info.height,
-                info.pixels,
-                info.format,
-                [info.masks[0], info.masks[1], info.masks[2]],
-            )
+            efi::path_partition(|at| path.cast::<u8>().add(at).read()).unwrap_or_default()
         }
-    }
-
-    // SAFETY: called before ExitBootServices with the live boot services table.
-    unsafe fn entropy(boot: &BootServices, seed: &mut [u8; 32]) -> u32 {
-        let mut handle = ptr::null_mut();
-        // SAFETY: the output buffer is owned by the loader, and the protocol's default algorithm is selected by NULL.
-        unsafe {
-            if (boot.locate_protocol)(RNG_GUID.0.as_ptr(), ptr::null_mut(), &mut handle) == SUCCESS
-                && !handle.is_null()
-            {
-                let rng = &*handle.cast::<RngProtocol>();
-                if (rng.get_rng)(handle, ptr::null_mut(), seed.len(), seed.as_mut_ptr()) == SUCCESS
-                {
-                    return seed.len() as u32;
-                }
-            }
-        }
-        seed.fill(0);
-        0
     }
 
     // SAFETY: called before ExitBootServices with the runtime table supplied by firmware.
@@ -295,48 +183,19 @@ mod app {
             if ptr::read_volatile(&RELOCATION) as *const () != efi_main as *const () {
                 refuse("PE relocation");
             }
-            if system.is_null() || !system.is_aligned() {
-                refuse("missing system table");
-            }
-            let header = &*system.cast::<Header>();
-            if header.signature != SYSTEM_SIGNATURE
-                || (header.size as usize) < mem::size_of::<SystemTable>()
-            {
-                refuse("bad system table");
-            }
-            let system = &*system;
-            if system.boot.is_null() || !system.boot.is_aligned() {
-                refuse("missing boot services");
-            }
-            let header = &*system.boot.cast::<Header>();
-            if header.signature != BOOT_SIGNATURE
-                || (header.size as usize) < mem::size_of::<BootServices>()
-            {
-                refuse("bad boot services");
-            }
-            let boot = &*system.boot;
-            let Some(table_bytes) = system
-                .table_count
-                .checked_mul(24)
-                .filter(|_| system.table_count <= efi::MAX_TABLES)
-            else {
-                refuse("configuration table count")
-            };
-            if system.tables.is_null()
-                || (system.tables as usize).checked_add(table_bytes).is_none()
-            {
-                refuse("configuration table bounds");
-            }
-            let tables = slice::from_raw_parts(system.tables, table_bytes);
+            let system = SystemTable::get(system).unwrap_or_else(|why| refuse(why));
+            let boot = system.boot_services().unwrap_or_else(|why| refuse(why));
+            let tables = system.config_tables().unwrap_or_else(|why| refuse(why));
             let Some(rsdp) = efi::rsdp(tables) else {
                 refuse("missing RSDP")
             };
             let extras = Extras {
                 smbios32: efi::config_table(tables, &efi::GUID_SMBIOS).unwrap_or(0),
                 smbios64: efi::config_table(tables, &efi::GUID_SMBIOS3).unwrap_or(0),
-                gop: gop(boot).unwrap_or_default(),
+                gop: boot.screen().unwrap_or_default(),
                 secure_boot: secure_boot(system.runtime_services),
                 image_sha256: *PAYLOAD_SHA256,
+                boot: boot_path(boot, image),
             };
 
             // Reserve the entire linked extent of the embedded kernel,
@@ -357,7 +216,7 @@ mod app {
                 refuse("kernel extent");
             }
             let mut addr = base as u64;
-            if (boot.allocate_pages)(2, 1, (end - base) / PAGE + 1, &mut addr) != SUCCESS
+            if (boot.allocate_pages)(ALLOCATE_ADDRESS, 1, (end - base) / PAGE + 1, &mut addr) != SUCCESS
                 || addr != base as u64
             {
                 refuse("kernel allocation");
@@ -366,7 +225,7 @@ mod app {
             ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len());
             let info = &mut *(end as *mut EfiBootInfo);
             info.extras = extras;
-            info.seed_len = entropy(boot, &mut info.seed);
+            info.seed_len = if boot.random(&mut info.seed) { info.seed.len() as u32 } else { 0 };
             info.start = bootinfo::HvmStartInfo {
                 magic: bootinfo::PVH_MAGIC,
                 version: 1,

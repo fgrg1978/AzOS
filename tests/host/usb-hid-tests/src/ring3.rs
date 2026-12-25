@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The same HID scenarios in the kernel and in ring 3. Both must see the same events and states.
+//! Between the driver and the sink stands the kernel's [`Guard`], as in both placements. The gate is off unless a scenario asks for it ([`Place::gated`]).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -12,27 +13,34 @@ use azos_usb::listing::Lister;
 use azos_usb::ring3::{Bridge, Event, Layout, Port, Sys, View, Window, WindowMemory};
 use azos_usb::usbcore::pipe::PipeRings;
 use azos_usb::MAX_PIPES;
+use azos_usb::confirm::{Code, Gate, Prompt, RootPort};
+use azos_usb_hid::guard::Guard;
 use azos_usb_hid::ring3::{Proxy, RingSink, POLICY, UPPER_BYTES};
 use azos_usb_hid::{HidClass, Policy, Sink, State};
 use azos_usb_tests::devices::*;
-use azos_usb_tests::harness::Rig;
+use azos_usb_tests::harness::{Rig, TestUsb};
 use azos_usb_tests::mock::{Config, Hw};
 use azos_usb_tests::ring3_rig::WINDOW;
 
 use crate::fixtures::*;
+use crate::vouch::Vouch;
 
-const ADMIT: Policy = Policy { admit_hid: true, max_tier: 5, refuse_composite: true };
+pub(crate) const ADMIT: Policy = Policy { admit_hid: true, max_tier: 5, refuse_composite: true };
 
-type Events = Vec<(u8, u16, u16, u32)>;
+pub(crate) type Events = Vec<(u8, u16, u16, u32)>;
 
 #[derive(Default)]
 struct Collect {
     events: Events,
     gone: Vec<u8>,
+    keys: Vouch,
 }
 
 impl Sink for Collect {
     fn event(&mut self, dev: u8, ty: u16, code: u16, value: u32) {
+        if self.keys.key(ty, code, value) {
+            return;
+        }
         self.events.push((dev, ty, code, value));
     }
     fn gone(&mut self, dev: u8) {
@@ -40,8 +48,69 @@ impl Sink for Collect {
     }
 }
 
-trait Place {
+/// The trusted screen. The code changes each time.
+#[derive(Default)]
+pub(crate) struct Screen {
+    pub works: bool,
+    pub shown: Option<[u8; 6]>,
+    /// The port named with the last code.
+    pub at: Option<RootPort>,
+    pub challenges: u64,
+}
+
+impl Prompt for Screen {
+    fn challenge(&mut self, at: RootPort) -> Option<Code> {
+        if !self.works {
+            return None;
+        }
+        self.challenges += 1;
+        let code = Code::from_random(self.challenges * 7_919);
+        self.shown = Some(*code.ascii());
+        self.at = Some(at);
+        Some(code)
+    }
+    fn withdraw(&mut self) {
+        self.shown = None;
+    }
+}
+
+/// The kernel's side of a turn, after the core's.
+pub(crate) struct Desk {
+    pub gate: Gate,
+    guard: Guard,
+    pub screen: Screen,
+    sink: Collect,
+}
+
+impl Desk {
+    fn new() -> Desk {
+        Desk { gate: Gate::new(false), guard: Guard::new(), screen: Screen::default(), sink: Collect::default() }
+    }
+    fn turn<T>(&mut self, now_us: u64, driver: impl FnOnce(&mut dyn Sink) -> T) -> T {
+        let r = driver(&mut self.guard.over(&mut self.gate, &mut self.sink, now_us / 1000));
+        for (digit, on_purpose) in self.sink.keys.take() {
+            self.gate.heard(digit, on_purpose);
+        }
+        self.gate.tend(now_us / 1000, &mut self.screen);
+        self.sink.keys.watch(self.gate.asking());
+        r
+    }
+}
+
+pub(crate) trait Place: Sized {
     fn new(policy: Policy) -> Self;
+    fn with_desk<T>(&mut self, f: impl FnOnce(&mut Desk) -> T) -> T;
+    fn with_usb<T>(&mut self, f: impl FnOnce(&mut TestUsb) -> T) -> T;
+
+    /// With the gate on, and a trusted screen that works.
+    fn gated() -> Self {
+        let mut p = Self::new(ADMIT);
+        p.with_desk(|d| {
+            d.gate = Gate::new(true);
+            d.screen.works = true;
+        });
+        p
+    }
     fn hw(&self) -> Rc<Hw>;
     fn tick(&mut self);
     fn events(&self) -> Events;
@@ -60,10 +129,10 @@ trait Place {
     }
 }
 
-struct Direct {
+pub(crate) struct Direct {
     rig: Rig,
     hid: UsbClassDirect<HidClass<'static>>,
-    sink: Collect,
+    desk: Desk,
     now: u64,
 }
 
@@ -71,7 +140,13 @@ impl Place for Direct {
     fn new(policy: Policy) -> Direct {
         let rig = Rig::new();
         let hid = UsbClassDirect(HidClass::new(rig.rings, policy));
-        Direct { rig, hid, sink: Collect::default(), now: 1000 }
+        Direct { rig, hid, desk: Desk::new(), now: 1000 }
+    }
+    fn with_desk<T>(&mut self, f: impl FnOnce(&mut Desk) -> T) -> T {
+        f(&mut self.desk)
+    }
+    fn with_usb<T>(&mut self, f: impl FnOnce(&mut TestUsb) -> T) -> T {
+        f(&mut self.rig.usb)
     }
     fn hw(&self) -> Rc<Hw> {
         self.rig.hw.clone()
@@ -82,15 +157,16 @@ impl Place for Direct {
         reg.register(1, HidClass::rule(), &mut self.hid).unwrap();
         self.rig.usb.service(&mut reg);
         drop(reg);
-        self.hid.0.poll(&mut self.rig.usb, self.now, &mut self.sink);
+        let Direct { rig, hid, desk, now } = self;
+        desk.turn(rig.hw.clock().now_us(), |sink| hid.0.poll(&mut rig.usb, *now, sink));
         self.rig.hw.clock().delay_us(1_000);
         self.now += 1;
     }
     fn events(&self) -> Events {
-        self.sink.events.clone()
+        self.desk.sink.events.clone()
     }
     fn gone(&self) -> Vec<u8> {
-        self.sink.gone.clone()
+        self.desk.sink.gone.clone()
     }
     fn state(&self, ix: usize) -> State {
         self.hid.0.state(ix)
@@ -106,7 +182,7 @@ impl Place for Direct {
 struct Kernel {
     rig: Rig,
     proxy: UsbClassDirect<Proxy<'static>>,
-    sink: Collect,
+    desk: Desk,
 }
 
 impl Kernel {
@@ -116,7 +192,8 @@ impl Kernel {
         reg.register(1, Proxy::rule(), &mut self.proxy).unwrap();
         self.rig.usb.service(&mut reg);
         drop(reg);
-        self.proxy.0.poll(&mut self.rig.usb, &mut self.sink);
+        let Kernel { rig, proxy, desk } = self;
+        desk.turn(rig.hw.clock().now_us(), |sink| proxy.0.poll(&mut rig.usb, sink));
         self.rig.hw.clock().delay_us(1_000);
     }
 }
@@ -131,7 +208,7 @@ impl Sys for KSys {
     }
 }
 
-struct Ring3 {
+pub(crate) struct Ring3 {
     kernel: Rc<RefCell<Kernel>>,
     port: Port<'static, KSys>,
     hid: UsbClassDirect<HidClass<'static>>,
@@ -147,16 +224,22 @@ impl Place for Ring3 {
         let region = rig.buffer(layout.total);
         // SAFETY: the mock's region is zeroed, page aligned and ours.
         let view = unsafe { View::create(region.cpu() as usize, layout) };
-        let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.window_len };
+        let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.slice_len() };
         let proxy = UsbClassDirect(Proxy::new(Bridge::new(rig.rings, window), view, policy));
-        let kernel = Rc::new(RefCell::new(Kernel { rig, proxy, sink: Collect::default() }));
+        let kernel = Rc::new(RefCell::new(Kernel { rig, proxy, desk: Desk::new() }));
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         // SAFETY: the window of the region the mock allocated, used by nothing else here.
-        let mem = unsafe { WindowMemory::new(view.window(), layout.window_len) }.unwrap();
+        let mem = unsafe { WindowMemory::slices(&view) }.unwrap();
         let mut port = Port::new(view, KSys(kernel.clone()), mem, local);
         assert!(port.hello());
         let hid = UsbClassDirect(HidClass::new(local, POLICY));
         Ring3 { kernel, port, hid, ring: RingSink::new(view.upper()), view, now: 1000 }
+    }
+    fn with_desk<T>(&mut self, f: impl FnOnce(&mut Desk) -> T) -> T {
+        f(&mut self.kernel.borrow_mut().desk)
+    }
+    fn with_usb<T>(&mut self, f: impl FnOnce(&mut TestUsb) -> T) -> T {
+        f(&mut self.kernel.borrow_mut().rig.usb)
     }
     fn hw(&self) -> Rc<Hw> {
         self.kernel.borrow().rig.hw.clone()
@@ -179,10 +262,10 @@ impl Place for Ring3 {
         self.now += 1;
     }
     fn events(&self) -> Events {
-        self.kernel.borrow().sink.events.clone()
+        self.kernel.borrow().desk.sink.events.clone()
     }
     fn gone(&self) -> Vec<u8> {
-        self.kernel.borrow().sink.gone.clone()
+        self.kernel.borrow().desk.sink.gone.clone()
     }
     fn state(&self, ix: usize) -> State {
         self.hid.0.state(ix)
@@ -196,12 +279,12 @@ impl Place for Ring3 {
     }
 }
 
-fn device(vid: u16, pid: u16, ifaces: &[Iface]) -> DevRef {
+pub(crate) fn device(vid: u16, pid: u16, ifaces: &[Iface]) -> DevRef {
     let dd = device_desc(0x0110, 0, 0, 0, 8, vid, pid, 0, 0);
     MockDev::new(1, dd, config_desc(1, ifaces)).into_ref()
 }
 
-fn keyboard_with_descriptor(vid: u16, pid: u16) -> DevRef {
+pub(crate) fn keyboard_with_descriptor(vid: u16, pid: u16) -> DevRef {
     let d = device(vid, pid, &[iface(0, 3, 1, 1, vec![ep(0x81, 3, 8, 10)])]);
     d.borrow_mut().report_descs.push((0, BOOT_KEYBOARD.to_vec()));
     d
@@ -323,7 +406,7 @@ fn restart_gets_its_interface_again() {
     b.settle();
     assert_eq!(b.running(), 1);
     let rings: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
-    let mem = unsafe { WindowMemory::new(b.view.window(), b.view.layout.window_len) }.unwrap();
+    let mem = unsafe { WindowMemory::slices(&b.view) }.unwrap();
     let mut port = Port::new(b.view, KSys(b.kernel.clone()), mem, rings);
     assert!(port.hello());
     b.port = port;

@@ -21,7 +21,7 @@
 use azos_abi::cap::CapHandle;
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{
-    CapDesc, CapDescError, MsgDesc, MSG_BADGED, MSG_KEEP, MSG_LATE, MSG_VERSION,
+    CapDesc, CapDescError, MsgDesc, MSG_BADGED, MSG_FOR, MSG_KEEP, MSG_LATE, MSG_VERSION,
 };
 use azos_abi::version::Header;
 use azos_caps::cap_store::{self, CapXfer};
@@ -61,6 +61,7 @@ pub fn canary_desc_as_regs() {
 }
 
 
+use crate::acting_for::{self, Carried};
 use crate::ipc_handlers::{label_mask, read_msg_desc as read_desc, sent_desc_ok, take_back, tell};
 
 /// Write `d` at `ptr`, into a descriptor whose header is `declared`: never
@@ -110,7 +111,7 @@ fn xfers(d: &MsgDesc, now_ns: u64, sender_tid: u32, via: Via, xs: &mut [CapXfer;
         if e.dup {
             crate::lazy_call::note_lend(sender_tid, handle.to_word());
         }
-        *x = CapXfer { rights: e.rights, expiry_ns: e.expiry_ns, ..CapXfer::new(handle, e.dup) };
+        *x = CapXfer { rights: e.rights, expiry_ns: e.expiry_ns, asked: matches!(via, Via::Reply), ..CapXfer::new(handle, e.dup) };
     }
     if n > 0 {
         cap_store::check_message_caps(sender_tid, &xs[..n], via.takes_files(sender_tid)).map_err(crate::invoke::errno_cap)?;
@@ -140,6 +141,7 @@ fn desc_of(receiver_tid: u32, p: &Payload, badge: Option<u32>) -> MsgDesc {
     d.deadline = p.deadline;
     d.clock_id = p.clock_id;
     d.label = p.label;
+    d.request = p.request;
     d.flags |= p.flags & MSG_LATE;
     if let Some(b) = badge {
         d.flags |= MSG_BADGED;
@@ -268,6 +270,10 @@ fn call_v2_after<H: Hop>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bo
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
+    let with = match acting_for::carried(caller_tid, d) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let (dest, hint) = match crate::dispatch::resolve_endpoint_dest_slot(caller_idx, caller_tid, ep_raw) {
         Some(r) => r,
         // Unserved: for the endpoint of a lazy row the wake, bounded by the
@@ -323,8 +329,8 @@ fn call_v2_after<H: Hop>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bo
             return ADMISSION;
         }
     }
-    let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    let Some((badge, label)) = crate::caps::open_handle(caller_tid, ep_raw).ok()
+    let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label | with.label);
+    let Some((badge, label)) = crate::caps::peek_handle(caller_tid, ep_raw)
         .and_then(|ep| azos_ipc::endpoint::label::call_metadata(caller_tid, ep, label))
     else {
         return REFUSED;
@@ -332,16 +338,16 @@ fn call_v2_after<H: Hop>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bo
     // An interface the kernel hosts is served here, on the caller's own
     // stack: no queue, no task switch.
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
-        return call_kernel_hosted(key, caller_tid, ep_raw, d, eff, label, nx, out);
+        return call_kernel_hosted(key, caller_tid, ep_raw, d, eff, label, with, nx, out);
     }
-    call_task_served(caller_idx, caller_tid, dest, hint, &xs[..nx], badge, label, d, eff, hop, out)
+    call_task_served(caller_idx, caller_tid, dest, hint, &xs[..nx], badge, label, with, d, eff, hop, out)
 }
 
 /// The kernel's own call to the task-served endpoint `r` (a packed
 /// endpoint reference), made in the running task's context but with no
 /// capability of it: `crate::kcall::call_named`. The running task is still the
 /// one that blocks, lends and is answered, as in [`call_v2`]; what differs is
-/// the authority, which is the kernel's (badge 0, no capability moved, no
+/// the authority, which is the kernel's (`badge` is its own, no capability moved, no
 /// declassify warrant spent), so nothing is looked up in, or minted into, the
 /// caller's table. `REFUSED` when `r` is stale, unserved, hosted by the
 /// kernel or a proxy to another node, or when the request carries a
@@ -351,7 +357,7 @@ fn call_v2_after<H: Hop>(ep_raw: u64, d: &MsgDesc, out: &mut MsgDesc, waited: bo
 /// a `WRITE` use of a capability, unless the call only reads (`observe`: the
 /// caller says so, as the power read does); a refusal is recorded like the
 /// capability's.
-pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
+pub(crate) fn call_v2_kernel(r: u32, observe: bool, badge: u32, d: &MsgDesc, out: &mut MsgDesc) -> i64 {
     if d.n_caps != 0 {
         return REFUSED;
     }
@@ -364,6 +370,10 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
     if let Err(e) = crate::ipc_deadline::check(d, now, caller_tid) {
         return e;
     }
+    let with = match acting_for::carried(caller_tid, d) {
+        Ok(c) => c,
+        Err(e) => return e,
+    };
     let owner = match azos_ipc::endpoint::endpoint_owner_ref(r) {
         Ok(o) if o != azos_ipc::endpoint::UNCLAIMED && azos_ipc::endpoint::host_key(o).is_none() => o,
         _ => return REFUSED,
@@ -388,8 +398,8 @@ pub(crate) fn call_v2_kernel(r: u32, observe: bool, d: &MsgDesc, out: &mut MsgDe
             return ADMISSION;
         }
     }
-    let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label);
-    call_task_served(caller_idx, caller_tid, dest, usize::MAX, &[], 0, label, d, eff, &mut NoHop, out)
+    let label = azos_ipc::endpoint::label::outgoing(caller_tid, d.label | with.label);
+    call_task_served(caller_idx, caller_tid, dest, usize::MAX, &[], badge, label, with, d, eff, &mut NoHop, out)
 }
 
 /// May the kernel make a call by name while containment is `contained`? Only
@@ -424,7 +434,7 @@ pub fn canary_timeout_strands() {
 #[allow(clippy::too_many_arguments, reason = "one parameter per field of the call")]
 fn call_task_served<H: Hop>(
     caller_idx: usize, caller_tid: u32, dest: azos_ipc::endpoint::Dest, hint: usize, xs: &[CapXfer], badge: u32, label: u32,
-    d: &MsgDesc, eff: u64, hop: &mut H, out: &mut MsgDesc,
+    with: Carried, d: &MsgDesc, eff: u64, hop: &mut H, out: &mut MsgDesc,
 ) -> i64 {
     let nx = xs.len();
     let server = dest.owner;
@@ -459,6 +469,7 @@ fn call_task_served<H: Hop>(
     // descriptor it receives (inheritance).
     p.deadline = eff;
     p.clock_id = d.clock_id;
+    (p.origin, p.request) = (with.origin, with.request);
     // The first capability fills the v1 record's `moved_cap`, which the exit
     // and drain paths revoke, and which a register-form accept delivers in
     // `a6` when the whole request fits its registers: at most four words, at
@@ -466,7 +477,8 @@ fn call_task_served<H: Hop>(
     // accept enters the caller's scope, `label::accepted`, which is the rest
     // of the label). Any other call it refuses (N11c).
     let moved_cap = got.first().map_or(0, |h| h.to_word());
-    let fits_regs = ipc_fast_gate::fits_regs(d, eff, label_mask());
+    let own_label = (d.label | with.label) & label_mask();
+    let fits_regs = ipc_fast_gate::fits_regs(d, eff, own_label, with.request);
     // Every call lends the caller to its server (the wait-graph call edge), as
     // the register form does: the server runs at the caller's urgency and, as a
     // passive server, on the caller's reservation (`azos_sched::rt` proxy
@@ -475,7 +487,7 @@ fn call_task_served<H: Hop>(
     let lend = !cfg!(feature = "ipc-desc-no-lend-canary") || eff != 0;
     let v1_words = first_words(&p);
     // The hand-off to a parked server leaves the caller resumed: its answer is waited for from the collect on.
-    let hopped = if H::ON && ipc_fast_gate::fast_desc_eligible(d, eff, label_mask(), lend) {
+    let hopped = if H::ON && ipc_fast_gate::fast_desc_eligible(d, eff, own_label, with.request, lend) {
         hop.parked(&HopCall { caller_idx, caller_tid, dest, hint, words: v1_words, label, badge, msg: &p })
     } else {
         None
@@ -688,19 +700,14 @@ fn admit_call(now: u64, deadline: u64, caller_idx: usize, caller_tid: u32, serve
 /// request that carries capabilities is refused (`Invalid`) unless the interface
 /// takes queues or memory (`khost::takes_caps`: `Uart`, `Adc`, `Vm`), whose server resolves the
 /// entries in the caller's table and moves none; nothing moved before this point.
-fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: u64, label: u32, n_caps: usize, out: &mut MsgDesc) -> i64 {
+fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: u64, label: u32, with: Carried, n_caps: usize, out: &mut MsgDesc) -> i64 {
     if n_caps != 0 && !crate::khost::takes_caps(key) {
         return einval();
     }
     // The interface reads the deadline the call is held to: its own, or the
     // ceiling it inherits (`ipc_deadline::held_chain_soft`).
-    let held;
-    let d = if eff != d.deadline {
-        held = MsgDesc { deadline: eff, ..*d };
-        &held
-    } else {
-        d
-    };
+    let held = acting_for::hosted(d, eff, with);
+    let d = held.as_ref().unwrap_or(d);
     let header = if d.n_words > 0 { d.words[0] } else { 0 };
     let who = match crate::khost::admit_word(key, caller_tid, ep_raw, header) {
         Ok(who) => who,
@@ -710,6 +717,7 @@ fn call_kernel_hosted(key: u16, caller_tid: u32, ep_raw: u64, d: &MsgDesc, eff: 
     // causes is held to the request's label (innovation B4).
     let _scope = azos_ipc::endpoint::label::scope(caller_tid, label);
     crate::khost::serve(key, &who, d, out);
+    out.request = with.request;
     0
 }
 
@@ -748,6 +756,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     } else {
         fastcall::accept_msg(handle, tid)
     };
+    let origin = acting_for::seen_by(tid, caller, v2.as_ref().map(|p| p.origin));
     let d = match v2 {
         Some(p) => desc_of(tid, &p, Some(fastcall::accept_badge(handle, tid).unwrap_or(0))),
         // A v1 call: four words and a moved capability. It has
@@ -758,7 +767,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
             ..desc_of_v1(tid, words, moved)
         },
     };
-    let d = MsgDesc { endpoint, ..d };
+    let d = MsgDesc { endpoint, origin, ..d };
     // A call that carries a deadline: the server works under its warrant until
     // it answers, and a call it makes meanwhile is held to its ceiling.
     if d.deadline != 0 {
@@ -786,10 +795,11 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
         Ok(n) => n,
         Err(e) => return e,
     };
-    let Some((caller, v2)) = fastcall::warrant_peer(handle, tid) else {
+    let Some(call) = fastcall::served(handle, tid) else {
         fastcall::retained_answered(tid, handle);
         return NOT_HOLDER;
     };
+    let (caller, v2, request) = (call.caller, call.told.is_some(), call.told.map_or(0, |t| t.request));
     // The ceiling of a call that carried a deadline, read before the reply is
     // published: this reply ends the warrant the server worked under, and one
     // given after the ceiling says so (`MSG_LATE`, one record).
@@ -797,7 +807,8 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     let held_to = ceiling.is_some();
     let late = ceiling.filter(|&c| late_on() && crate::ipc_deadline::is_late(now, c));
     // A v1 caller collects four words and no capability.
-    if d.reply_caps != 0 || (!v2 && (nx > 0 || d.n_words as usize > WORDS)) {
+    // An answer is made for nobody else, and to the request the call was.
+    if d.flags & MSG_FOR != 0 || (d.request != 0 && d.request != request) || d.reply_caps != 0 || (!v2 && (nx > 0 || d.n_words as usize > WORDS)) {
         return einval();
     }
     // Refused before the move, so a server cannot fill the table of a caller that asked for nothing. The call stays open.
@@ -822,6 +833,7 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     }
     let reply_label = azos_ipc::endpoint::label::outgoing(tid, d.label);
     let mut p = Payload::of(&d, got, reply_label);
+    p.request = request;
     if late.is_some() {
         p.flags |= MSG_LATE;
     }
@@ -839,7 +851,7 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
     };
     let refusal = match replied {
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
-            azos_ipc::endpoint::label::enter(tid, 0);
+            azos_ipc::endpoint::label::leave(tid);
             if let Some(c) = late {
                 crate::ipc_deadline::late(now, c, caller_tid, tid);
             }

@@ -36,6 +36,7 @@ fn guard_numbers_are_fixed() {
         (G::Smep, 1), (G::Smap, 2), (G::Pan, 3), (G::FloorAdvisory, 4), (G::RootVacuous, 6), (G::RootVacuousRefused, 7),
         (G::NvPassword, 8), (G::PageTablePool, 9), (G::InterruptRemapping, 10), (G::FloorUnmeasured, 11), (G::SeclogAdvisory, 12),
         (G::SeclogRefused, 13), (G::HandleMaskUnseeded, 14), (G::BootRecordLost, 15), (G::KeyFloorOnVolume, 16), (G::PcidErratum, 17),
+        (G::NicByOrder, 22),
         (G::BelowLevel, 23),
     ];
     for (i, &(guard, n)) in all.iter().enumerate() {
@@ -45,7 +46,7 @@ fn guard_numbers_are_fixed() {
         match guard {
             G::Smep | G::Smap | G::Pan | G::FloorAdvisory | G::RootVacuous | G::RootVacuousRefused | G::NvPassword | G::PageTablePool
             | G::InterruptRemapping | G::FloorUnmeasured | G::SeclogAdvisory | G::SeclogRefused | G::HandleMaskUnseeded
-            | G::BootRecordLost | G::KeyFloorOnVolume | G::PcidErratum | G::BelowLevel => {}
+            | G::BootRecordLost | G::KeyFloorOnVolume | G::PcidErratum | G::NicByOrder | G::BelowLevel => {}
         }
     }
 }

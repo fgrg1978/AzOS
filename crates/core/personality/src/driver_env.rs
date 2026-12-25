@@ -57,6 +57,8 @@ pub struct ForeignDriverEnv {
     pub tokens: usize,
     /// Modules one server is handed at most.
     pub modules_per_server: usize,
+    /// Longest entry of the module list a server is handed, in bytes.
+    pub module_arg_max: usize,
     pub licence: Licence,
 }
 
@@ -73,6 +75,9 @@ pub const LX: ForeignDriverEnv = ForeignDriverEnv {
     window: ModuleWindow { base: azos_limits::AZ_MODULE_WINDOW_BASE, size: azos_limits::AZ_MODULE_WINDOW_SIZE },
     tokens: azos_limits::LX_MODULE_TOKENS,
     modules_per_server: azos_limits::LX_MODULES_PER_SERVER,
+    // `NAME1234.KO`, and with fixed slots `:<text>:<data>`, each in pages
+    // from the window base as at most 8 hex digits.
+    module_arg_max: 11 + 2 * (1 + 8),
     licence: Licence::Gpl2Only,
 };
 
@@ -140,6 +145,19 @@ pub const fn modules_per_server(envs: &[&ForeignDriverEnv]) -> usize {
     n
 }
 
+/// Bytes the longest module list a server of `envs` is handed takes, a separator with each entry. 0 without an environment.
+pub const fn module_list_bytes(envs: &[&ForeignDriverEnv]) -> usize {
+    let (mut n, mut i) = (0, 0);
+    while i < rows(envs) {
+        let list = envs[i].modules_per_server * (envs[i].module_arg_max + 1);
+        if list > n {
+            n = list;
+        }
+        i += 1;
+    }
+    n
+}
+
 /// What makes a table unservable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -151,7 +169,7 @@ pub enum Fault {
     OutOfReach,
     /// Two windows overlap.
     Overlap,
-    /// A row has no tokens or hands a server no module.
+    /// A row has no tokens, or hands a server no module or an empty entry.
     NoSlots,
 }
 
@@ -190,7 +208,7 @@ pub const fn fault(envs: &[&ForeignDriverEnv], page: usize, lo: usize, hi: usize
         if let Some(f) = window_fault(w, page, lo, hi) {
             return Some(f);
         }
-        if e.tokens == 0 || e.modules_per_server == 0 {
+        if e.tokens == 0 || e.modules_per_server == 0 || e.module_arg_max == 0 {
             return Some(Fault::NoSlots);
         }
         let mut j = 0;

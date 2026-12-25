@@ -34,16 +34,39 @@ pub fn switch(cpu: usize, exists: bool, next: usize, next_tid: u32) {
         if ARCH.fp_live(cpu) != 0 {
             release_live(cpu, exists);
         }
-        // SAFETY: interrupts are off in the scheduler's switch; `next` is
-        // parked, about to run here.
-        unsafe { USER_FP.acquire(&ARCH, cpu, (next, next_tid)) };
+        acquire(cpu, (next, next_tid));
     }
+}
+
+/// From the scheduler's switch, or [`unpark`]: interrupts are off, no file is live on `cpu`, and `next` is parked, about to run here.
+#[inline]
+fn acquire(cpu: usize, next: (usize, u32)) {
+    // SAFETY: the two callers' state, above.
+    unsafe { USER_FP.acquire(&ARCH, cpu, next) }
 }
 
 #[inline(never)]
 fn release_live(cpu: usize, exists: bool) {
     // SAFETY: interrupts are off in the scheduler's switch.
     unsafe { USER_FP.release(&ARCH, cpu, exists) }
+}
+
+/// Before the hart may lose its registers with the task still current: save the task's file, as a switch away does.
+/// Interrupts off until [`unpark`]. Nothing on an ISA whose file the switch does not move.
+pub fn park() {
+    // percpu-hint: the caller keeps interrupts off until [`unpark`]
+    let cpu = crate::smp::current_cpu_id();
+    if SWITCH_STATE && ARCH.fp_live(cpu) != 0 {
+        release_live(cpu, true);
+    }
+}
+
+/// The hart is back, or never lost them: load the file [`park`] saved.
+pub fn unpark() {
+    if let Some(cur) = crate::scheduler::current_task_slot().filter(|_| SWITCH_STATE) {
+        // percpu-hint: interrupts are off since [`park`]
+        acquire(crate::smp::current_cpu_id(), cur);
+    }
 }
 
 /// `true` retries the instruction: `FS = Off` is first use of the F/D file. `false` is a real illegal instruction.

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! AMD-Vi (spec rev 3.x). Host tests model the unit; QEMU's `amd-iommu` with `dma-remap=on` walks the tables. Command buffer and event log are polled. `NpCache` sits in the PCI capability, which this driver cannot read, so every new mapping is invalidated, not only a replaced one.
-//! An all-zero DTE does not block: `V` clear passes DMA untranslated (AMD IOMMU spec, DTE `V`). Mode 0 with `V` and `TV` set is not a safe block either: QEMU treats it as pass-through. Blocking is `V` and `TV` set, `Mode` above 0 over a root page that is all zero (no present entry: `IO_PAGE_FAULT`), `IR`/`IW` clear. Bring-up writes that into every entry, and `attach` rewrites through it, never through zero. `IV` stays clear (no interrupt remapping).
+//! An all-zero DTE does not block: `V` clear passes DMA untranslated (AMD IOMMU spec, DTE `V`). Mode 0 with `V` and `TV` set is not a safe block either: QEMU treats it as pass-through. Blocking is `V` and `TV` set, `Mode` above 0 over a root page that is all zero (no present entry: `IO_PAGE_FAULT`), `IR`/`IW` clear. Bring-up writes that into every entry, and `attach` rewrites through it, never through zero. Interrupts: with `IV` clear the unit forwards them as they came, so sealing writes `IV` into every entry, with no table (`IntCtl` 0: aborted) until a requester is routed.
 
 use crate::pgtable::{PtFormat, PtKind};
 use crate::{
-    rd64, wait_for, wr64, DmaFault, DomainMode, FaultKind, Flavour, IntrMsi, IommuError, IommuUnit, TableMem, Tags, POLL, TAGS,
+    rd64, wait_for, wr64, ApicIds, DmaFault, DomainMode, FaultKind, Flavour, IntrMsi, IommuError, IommuUnit, TableMem, Tags, POLL, TAGS,
 };
 use azos_drvkit::Mmio;
 
@@ -54,6 +54,9 @@ const DTE_INTCTL_PASS: u64 = 1 << 60;
 const DTE_INTCTL_MASK: u64 = 3 << 60;
 const DTE_INTCTL_REMAP: u64 = 2 << 60;
 const DTE_IV: u64 = 1;
+/// Qword 2 of a requester with no table once the unit is sealed: valid and `IntCtl` 0, so an interrupt of it is aborted. The pass bits
+/// (INIT, external, NMI, LINT, bits 56-58 and 62-63) are clear, so those are aborted too.
+pub const DTE_INTR_ABORT: u64 = DTE_IV;
 const DTE_INTTABLEN_SHIFT: u32 = 1;
 const DTE_INTTABLEN_MASK: u64 = 0xf << DTE_INTTABLEN_SHIFT;
 const DTE_IRP_MASK: u64 = 0x000f_ffff_ffff_ffc0;
@@ -70,13 +73,13 @@ pub const fn dte_intr_table(table_pa: u64, len: u8) -> u64 {
 }
 
 /// Qword 2 for a mode, given the qword 2 the entry holds (`old`) and the one the mode has with no table (`bare`). A device with a table
-/// keeps it: remapping stays on while it translates or passes DMA; a blocked device aborts its interrupts and keeps only where the table is.
+/// keeps it: remapping stays on while it translates or passes DMA; a blocked device aborts its interrupts and remembers where the table is.
 pub const fn dte_with_old_table(old: u64, bare: u64, blocked: bool) -> u64 {
     let table = old & (DTE_IRP_MASK | DTE_INTTABLEN_MASK);
     if table & DTE_IRP_MASK == 0 {
         return bare;
     }
-    if blocked { table } else { table | DTE_INTCTL_REMAP | DTE_IV }
+    if blocked { table | DTE_INTR_ABORT } else { table | DTE_INTCTL_REMAP | DTE_IV }
 }
 
 /// DTE for `mode`. `levels` is the table depth (1..=6). `Block` walks `zero_root`, a page of zeros, with no permission: `IO_PAGE_FAULT`, no domain id.
@@ -195,6 +198,10 @@ pub struct AmdVi<M: Mmio> {
     sem_seq: u64,
     zero_root: u64,
     tags: Tags,
+    /// `EFR.IASup`.
+    ia_sup: bool,
+    /// No entry forwards an interrupt as it came.
+    sealed: bool,
 }
 
 impl<M: Mmio> AmdVi<M> {
@@ -257,8 +264,10 @@ impl<M: Mmio> AmdVi<M> {
             sem_seq: 0,
             zero_root,
             tags: Tags::new(DOMAIN_FIRST, TAGS),
+            ia_sup: efr & EFR_IASUP != 0,
+            sealed: false,
         };
-        unit.invalidate_all(efr & EFR_IASUP != 0)?;
+        unit.invalidate_all()?;
         Ok(unit)
     }
 
@@ -275,8 +284,8 @@ impl<M: Mmio> AmdVi<M> {
     }
 
     /// Drop cached device-table and page-table state. `INVALIDATE_IOMMU_ALL` without `EFR.IASup` is `ILLEGAL_COMMAND`.
-    fn invalidate_all(&mut self, ia_sup: bool) -> Result<(), IommuError> {
-        if ia_sup {
+    fn invalidate_all(&mut self) -> Result<(), IommuError> {
+        if self.ia_sup {
             self.command(cmd_inv_all())?;
             return self.wait_complete();
         }
@@ -309,8 +318,8 @@ impl<M: Mmio> AmdVi<M> {
         Ok(())
     }
 
-    /// Give `dev` an interrupt remapping table of [`INTTAB_ENTRIES`] entries, all invalid, and route its interrupts through it. A device
-    /// that blocks DMA keeps the table for later and aborts its interrupts.
+    /// Give `dev` an interrupt remapping table of [`INTTAB_ENTRIES`] entries, all invalid, and route its interrupts through it, whatever its
+    /// DMA does: an IOAPIC does none.
     pub fn enable_intr_table(&mut self, dev: u32) -> Result<(), IommuError> {
         if dev > self.max_dev {
             return Err(IommuError::DeviceOutOfRange);
@@ -322,9 +331,12 @@ impl<M: Mmio> AmdVi<M> {
         let bytes = INTTAB_ENTRIES * 4;
         let table = self.mem.alloc_aligned(bytes, INTTAB_ALIGN).ok_or(IommuError::NoMemory)?;
         self.mem.clean(table, bytes);
-        let blocked = rd64(self.mem, slot, 0) & DTE_IR == 0;
-        let q2 = dte_intr_table(table, INTTABLEN_512);
-        wr64(self.mem, slot, 2, if blocked { q2 & !(DTE_INTCTL_MASK | DTE_IV) } else { q2 });
+        self.write_intr(dev, dte_intr_table(table, INTTABLEN_512))
+    }
+
+    fn write_intr(&mut self, dev: u32, q2: u64) -> Result<(), IommuError> {
+        let slot = self.devtab + dev as u64 * DTE_BYTES;
+        wr64(self.mem, slot, 2, q2);
         self.mem.clean(slot, DTE_BYTES as usize);
         self.command(cmd_inv_dev_entry(dev))?;
         self.command(cmd_inv_int_table(dev))?;
@@ -382,7 +394,8 @@ impl<M: Mmio + Send> IommuUnit for AmdVi<M> {
         let slot = self.devtab + dev as u64 * DTE_BYTES;
         // Blocking first: a not-valid entry passes DMA through. Then the body, then the qword that carries the mode.
         wr64(self.mem, slot, 0, encode_dte(DomainMode::Block, self.pt.levels, 0, self.zero_root)[0]);
-        let intr = dte_with_old_table(rd64(self.mem, slot, 2), dte[2], matches!(mode, DomainMode::Block));
+        let bare = if self.sealed { DTE_INTR_ABORT } else { dte[2] };
+        let intr = dte_with_old_table(rd64(self.mem, slot, 2), bare, matches!(mode, DomainMode::Block));
         for (i, q) in [dte[1], intr, dte[3]].into_iter().enumerate() {
             wr64(self.mem, slot, i + 1, q);
         }
@@ -407,16 +420,27 @@ impl<M: Mmio + Send> IommuUnit for AmdVi<M> {
         self.wait_complete()
     }
 
-    fn intr_remap_enable(&mut self, x2apic: bool) -> Result<(), IommuError> {
-        if x2apic {
-            return Err(IommuError::Unsupported("amd-vi: 32-bit APIC ids need the 128-bit entry format"));
+    /// Nothing to turn on: a requester is remapped from its first route. An entry holds an 8-bit APIC id, which x2APIC delivers to as well
+    /// as long as every CPU has one.
+    fn intr_remap_enable(&mut self, ids: ApicIds) -> Result<(), IommuError> {
+        if ids.above_255 {
+            return Err(IommuError::Unsupported("amd-vi: APIC ids above 255 need the 128-bit entry format"));
         }
         Ok(())
     }
 
-    /// An unmapped interrupt is aborted by `IntCtl` as soon as a device has a table: there is no old format left to refuse.
+    /// Every entry of the table, a requester nobody knows too, stops forwarding interrupts as they came.
     fn intr_remap_seal(&mut self) -> Result<(), IommuError> {
-        Ok(())
+        self.sealed = true;
+        let bytes = ((self.max_dev as u64 + 1) * DTE_BYTES).next_multiple_of(4096);
+        for i in 0..bytes / DTE_BYTES {
+            let slot = self.devtab + i * DTE_BYTES;
+            if rd64(self.mem, slot, 2) & DTE_IRP_MASK == 0 {
+                wr64(self.mem, slot, 2, DTE_INTR_ABORT);
+            }
+        }
+        self.mem.clean(self.devtab, bytes as usize);
+        self.invalidate_all()
     }
 
     /// The entry is the vector: the MSI data of a device is the index into its own table.
@@ -425,8 +449,12 @@ impl<M: Mmio + Send> IommuUnit for AmdVi<M> {
         if rid > self.max_dev {
             return Err(IommuError::DeviceOutOfRange);
         }
-        if rd64(self.mem, self.devtab + rid as u64 * DTE_BYTES, 2) & DTE_IRP_MASK == 0 {
+        let q2 = rd64(self.mem, self.devtab + rid as u64 * DTE_BYTES, 2);
+        if q2 & DTE_IRP_MASK == 0 {
             self.enable_intr_table(rid)?;
+        } else if q2 & DTE_INTCTL_MASK != DTE_INTCTL_REMAP {
+            // Blocked since its last route.
+            self.write_intr(rid, dte_with_old_table(q2, 0, false))?;
         }
         self.set_irte(rid, vector as usize, irte(vector, dest, false))?;
         Ok(IntrMsi { address: INTR_MSI_ADDRESS, data: vector as u32 })

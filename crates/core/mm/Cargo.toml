@@ -18,8 +18,11 @@ azos_chaos = { workspace = true }
 azos_crypto = { workspace = true }
 azos_bytepipe = { workspace = true }
 azos_decision = { workspace = true }
+azos_dma = { workspace = true }
 
 [features]
+# Host-test canary of dma_pages.rs (`tests/host/drivers-tests`): DMA runs are counted in 4 KiB pages instead of the kernel granule.
+dma-pages-4k-unit-canary = []
 # Sealed frame runs (`sealed`): the system image's window, the Linux
 # runtime's shared segments and the Linux vDSO object. Off, nothing is sealed and no frame is one.
 sealed = []
@@ -111,6 +114,7 @@ pmm-inflight-canary = []
 # a frame no free takes (host rows, tests/host/mm-tests and syscall-tests).
 pmm-claim-reserved-canary = []
 pmm-bad-free-uncounted-canary = []
+bad-free-level-ignored-canary = []
 bad-free-unrecorded-canary = []
 # Kconfig `PMM_PAGE_OWNER`: the allocating site and Domain in every frame descriptor (`page_owner.rs`).
 page-owner = []
@@ -275,11 +279,11 @@ fork-wait-counted-canary = []
 # the task's and kills it: `syscall-tests` pte_truth.rs
 # `a_fault_another_install_resolved_is_spurious` fails.
 spurious-fault-canary = []
-# Host-suite canaries of the slot chunks (`anon_obj.rs`): charged past the
-# Domain's limit (`slot-chunk-promised-canary`), kept after a `munmap` of every
+# Host-suite canaries of the slot chunks (`anon_obj.rs`): refused past the
+# Domain's limit (`slot-chunk-refused-canary`), kept after a `munmap` of every
 # page they hold (`slot-chunk-kept-canary`): `syscall-tests` table_promised.rs
 # and pte_truth.rs fail.
-slot-chunk-promised-canary = []
+slot-chunk-refused-canary = []
 slot-chunk-kept-canary = []
 # Host-suite canary: a copy-on-write break moves the leaf and not the slot:
 # `syscall-tests` pte_truth.rs copy-on-write rows fail.
@@ -332,6 +336,9 @@ teardown-run-base-canary = []
 # so a user device window passes the user walk again: `syscall-tests`'
 # `uaccess_mmio` and ktest `uaccess_refuses_a_user_device_window` fail.
 uaccess-mmio-canary = []
+# Canary: the ring-3 instruction fetch demands R, so `syscall-tests`' `uaccess_insn` execute-only tests fail.
+insn-fetch-read-canary = []
+mmio-any-leaf-canary = []
 parked-walk-waits-canary = []
 # Canary only (DEMANDPAGE): the fault path never asks the pagers, so
 # the first touch of a page of a mapping (`mmap`, `brk`) kills the task (and a
@@ -383,10 +390,14 @@ swap-verify-canary = []
 # Domain's storm starts.
 swap-plain-canary = []
 restore-flip-canary = []
+# Canary only (Kconfig MM_SWAP_BACKEND): a fault on a swapped page with no room for its segment fails.
+swap-fault-dies-when-full-canary = []
 storm-ignore-locked-canary = []
 # A storm cut short by a full pool does not go on below the high watermark
 # (host row, tests/host/mm-tests).
 storm-no-resume-canary = []
+# A Domain found dry at its high mark still asks for a reclaim pass every poll (host row, tests/host/mm-tests).
+reclaim-dry-ignored-canary = []
 # The slow allocation path leaves the free count unchecked: no reclaim kick (host row, tests/host/mm-tests).
 reclaim-kick-ignored-canary = []
 # A storm for system-wide pressure asks only a Domain over its own high watermark.
@@ -456,6 +467,7 @@ swap-claim-shared-canary = []
 swap-hold-any-row-canary = []
 # Extents attach without a grant from the topology.
 swap-path-attach-canary = []
+swap-other-disk-canary = []
 # A store takes the last resident slot, which a restore wrote a segment out for.
 swap-no-restore-slot-canary = []
 # A swap step told Busy rings the faults that wait for a step to end.
@@ -591,4 +603,6 @@ retire-ignored-canary = []
 # A merged block is looked at, not claimed: a frame retired after the look is freed.
 merge-held-late-store-canary = []
 retire-no-cap-canary = []
+# A frame reported from an interrupt is never retired.
+retire-defer-lost-canary = []
 scrub-skip-canary = []

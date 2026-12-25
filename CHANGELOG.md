@@ -9,14 +9,71 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
+- A capability handle is 64 bits on the 64-bit machines: bit 63 is always 0, the type is in bits 57 to 62, and the rest is the
+  kernel's, under the program's mask with a check that has to vanish. A program that kept a handle in 32 bits loses it
+  ([Documentation/abi.md](Documentation/abi.md#handles)).
+- A spawn lends a directory and an endpoint, and no longer takes them: the spawner's handle stays good, the child's is a child of
+  it, and a revoke of it ends that launch's loan and no other's. A spawner that does not want to take the loan back closes its
+  handle after the spawn, as `std` and relibc do ([Documentation/abi.md](Documentation/abi.md)).
+- `SYS_STOP` takes `STOP_WITHDRAW`: the Domains it stops, and those they start meanwhile, take back all they lent when they end,
+  and the call says when that is over as `SYS_CAP_REVOKE` does (`azos_libsys::domain::stop_and_withdraw`). An end nobody asked so
+  is a close, as before ([Documentation/capabilities.md](Documentation/capabilities.md)).
+- `SYS_CAP_REVOKE` answers 0 only when no call that had passed its check still acts: a change by a name, an open that empties a
+  file, a truncate, a transfer, a send. One that never ends keeps its own revoke pending and no other
+  ([Documentation/capabilities.md](Documentation/capabilities.md)).
+- A server whose row says `sees_origin` is told which launch a call acts for, also when another server made it for that launch
+  (`MSG_FOR`), and a request can have a number that its answer carries (`MsgDesc` 1.4). Neither gives any right
+  ([Documentation/abi.md](Documentation/abi.md#the-message-descriptor)).
+- A decision record says which launch its subject was, a number no other launch ever has; `why` prints it
+  ([Documentation/effects.md](Documentation/effects.md)).
+- What hangs under a capability its holder closed stays the holder's loan, so an ordered end takes it back too.
+- A chain of capabilities at its limit answers `TooDeep`; it was `TableFull`.
+- The shell keeps the folder `jail` lends a job, and `take %JOB` takes it back while the job runs.
+- `DOMAIN_LABEL` and the per-task page give the launch id: no other program gets it, nor one of a later boot while the device keeps
+  count of its boots. The count now goes up at every boot, also when nothing asks for it.
+
+- An open file is a child of the directory handle it was opened through, a socket of the network capability that made it, and an
+  accepted connection of its listener. A revoke of that capability, or of one above it, closes them, unmaps what was mapped from
+  the files, and `SYS_CAP_REVOKE` answers 0 only once that is done; a close of it takes nothing back. They keep its deadline and
+  its caveats. `OpenFlags::DETACHED`, which needs the right to lend, opens a file that does not fall with the handle. A chain of
+  capabilities is 12 links long by default (Kconfig `WARRANT_DEPTH_MAX`; 8 before)
+  ([Documentation/capabilities.md](Documentation/capabilities.md)).
+
+- A directory handle minted with `NODE_SUBDIR` stands for the folder and not for its path. It follows a rename of the folder or
+  of one above it, and answers `CapStale` once the folder is removed or its volume taken out, also when another folder has the
+  name. A system holds 1024 such folders and a program 64 handles by default (Kconfig `FS_SUBDIR_CAP_SLOTS`,
+  `FS_SUBDIR_CAPS_PER_DOMAIN`; 32 and 8 before), each charged to the program that minted it, and a path may be as long as any
+  ([Documentation/storage.md](Documentation/storage.md#the-capability)).
+
+- A directory capability gives a class for each thing done there: list, read, append, create, change, delete and
+  lend (`cap::DirRights`). `perm` on a directory in `CAPS.TOML` spells them (`lracwdt`; format minor 31), and a file of
+  an older minor that grants a directory is refused: `rw` there becomes `lracwd`, `r` becomes `lr`. `NODE_SUBDIR`, a
+  `Role::Dir` entry of a spawn and `fs::subdir` take the same word. A program lends a directory on, or a file opened
+  through it, only if it was lent with `LEND`: the shell, `std` and relibc lend the working directory so, and `jail` does not; each built-in row has the classes its program uses. A handle opened to
+  append maps nothing writable
+  ([Documentation/storage.md](Documentation/storage.md#directory-capabilities-and-capdir-namespaces)).
+
 - A directory minted with `NODE_SUBDIR` or lent at a spawn is judged by its own rights. A program that
-  needs to change files there has to be given it with `WRITE`; without it the change answers `Denied`,
-  and an open for writing `CapPerms`. A mint may take `WRITE` from another tree of the caller's row,
+  needs to change files there has to be given it with the class for that; without it the change answers `Denied`,
+  and an open for writing `CapPerms`. A mint may take a class from another tree of the caller's row,
   and the shell's `jail -w` works on `/fat` and on its scratch
   ([Documentation/storage.md](Documentation/storage.md#directory-capabilities-and-capdir-namespaces)).
+- The child of a fork holds each grant of its row with the limits its parent's has, at every depth.
 - `Net::resolve` is held to the calling process's `egress` envelope and to containment, as a
   datagram to the name server is; a refusal answers `DENIED`
   ([Documentation/network.md](Documentation/network.md#dns)).
+
+- A GUID on the boot disk and on a copy of it names the boot disk's partition, for volume and swap rows
+  and for capabilities (it named neither). A boot that does not open the package volume of the last confirmed
+  one, or finds fewer there with no removal in the journal, says so on record; a slot on trial is not confirmed
+  without the packages the last confirmed boot ran with
+  ([Documentation/update.md](Documentation/update.md)).
+
+- A package row is of a class its signer may use: `classes = [...]` in `[signer.NAME]`
+  (`CAPS.TOML` 1.35), `best_effort` alone without it, and names no principal but its class's.
+  The kernel sets its `trust_class` and `time_protection`; a `partition_id` in use, a `cpu_weight` above 100
+  and a `kmem_kib` past the signer's frames are refused
+  ([Documentation/design/static-topology.md](Documentation/design/static-topology.md)).
 
 - A capability that comes back after a failed `SYS_IPC_CALL`, `SYS_IPC_REPLY` or `SYS_SPAWN_EX`
   has a new handle, which the kernel writes over its entry in the caller's descriptor or request; one it
@@ -50,6 +107,11 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Added
 
+- The package volume (Kconfig `PKG_VOLUME`, on by default in the desktop and server presets): the built-in
+  topology mounts it at `/pkg` and lets the installer alone write it, and the disk `make build` makes carries
+  its partition, `PKG_VOLUME_MIB` large. Where it is on, the installer's `SOURCE.CFG` is on that volume
+  (`make build PKG_SOURCE=FILE`)
+  ([Documentation/update.md](Documentation/update.md#application-packages)).
 - The CAPS.TOML version under the ABI scheme: `format` is the major of the `topology` surface
   (`CAPS_FORMAT_MAX`), `format_minor` its minor (`CAPS_FORMAT_MINOR`, written by the emitter).
   A later major is refused by name (`ParseError::FormatTooNew`, the major also in the
@@ -278,8 +340,7 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   of a package installed below its floor, with a `Rule::ExecGrant` record. The
   `Packages` interface is at level 2
   ([Documentation/services.md](Documentation/services.md)).
-  Installing a package on a device is not available in this
-  release: it needs a package volume, which the images do not carry.
+  Installing a package needs the package volume (Kconfig `PKG_VOLUME`).
 - The compositor (Kconfig `COMPOSITOR`, `COMPSRV.ELF`, the `Compositor`
   interface): the sole holder of the kernel's `Display` interface. Clients attach
   windows (a memory object with a damage ring in its first page; the attach lends
@@ -341,8 +402,7 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   ([Documentation/services.md](Documentation/services.md)). The installer
   verifies it exactly as a package on the disk. The kernel's own boot-time
   TFTP smoke is gone: the client now runs in `pkgd`, in ring 3.
-  Installing a package on a device is not available in this
-  release: it needs a package volume, which the images do not carry.
+  Installing a package needs the package volume (Kconfig `PKG_VOLUME`).
 - Kernel image randomization on aarch64, riscv64 and x86_64 (Kconfig `KASLR`
   n/probe/require; [Documentation/security.md](Documentation/security.md)),
   with allocator hardening (`SLAB_HARDENED`, `ALLOC_RANDOM`), set-once hooks in

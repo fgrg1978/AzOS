@@ -229,7 +229,7 @@ impl Pal for Sys {
     }
 
     fn getpagesize() -> usize {
-        azos_libsys::PAGE_SIZE
+        azos_libsys::page_size()
     }
 
     fn getpgid(pid: pid_t) -> Result<pid_t> {

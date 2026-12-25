@@ -7,7 +7,9 @@
 //! destroys those keys: no topology, no other account and no holder of the board's root can derive them again.
 //!
 //! * A row that is removed leaves its entry: nobody can log in as it, and the same id with the same name brings it back.
-//! * `erased = true` drops the entry, and with it the keys.
+//!   A missing row never frees an entry, whatever the record lacks: a mistyped id must not destroy a user's keys. New
+//!   accounts that find the record full are refused, all of them, and the boot names the ids no row names.
+//! * `erased = true` drops the entry, and with it the keys. It is the only way an entry is freed.
 //! * An id is one account's for ever. A known id under another name, and an unknown id that is not above the highest one
 //!   given, are refused.
 //!
@@ -23,7 +25,8 @@
 //!  492   4   first 4 bytes of SHA-256(bytes 64..492)
 //! ```
 //!
-//! The tag catches a torn sector, not somebody who can write it.
+//! The tag catches a damaged record, not somebody who can write it. The sector is kept twice ([`crate::paired`]), so a power cut loses
+//! no secret, and erasing one rewrites both copies.
 
 use crate::types::{ErasedLogin, LoginSpec, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS};
 use azos_crypto::ct::secure_zero;
@@ -79,6 +82,24 @@ pub struct Settled {
     pub changed: bool,
     /// Rows refused, by place in the topology.
     pub refused: [Option<Refused>; MAX_LOGINS],
+}
+
+/// What [`Accounts::at_confirm`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirmed {
+    /// Entries destroyed because a row says `erased = true`.
+    pub erased: usize,
+    /// New accounts the boot did not write: the record was full, or the boot's draw or write failed.
+    pub added: usize,
+    /// New accounts still refused because the record is full: none was added.
+    pub full: bool,
+}
+
+impl Confirmed {
+    /// The record changed and must be written.
+    pub fn changed(&self) -> bool {
+        self.erased + self.added > 0
+    }
 }
 
 /// Why a row names no account of this device.
@@ -251,6 +272,47 @@ impl Accounts {
         *self = next;
         out.changed = true;
         out
+    }
+
+    /// Whether the device holds the id of the erased row `row` under another name: that account is not erased.
+    pub fn held_by_other_name(&self, row: &ErasedLogin<'_>) -> bool {
+        self.find(row.id).is_some_and(|i| self.held[i].name != row.padded_name())
+    }
+
+    /// The accounts held that neither a login row nor an erased row names, by id and name: their keys stay derivable, and
+    /// only an erased row with that id and name frees their entries.
+    pub fn unnamed(&self, rows: &[LoginSpec<'_>], erased: &[ErasedLogin<'_>], mut each: impl FnMut(u32, &str)) {
+        for h in &self.held[..self.len] {
+            if !rows.iter().any(|r| r.id == h.id) && !erased.iter().any(|e| e.id == h.id) {
+                let len = h.name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
+                each(h.id, core::str::from_utf8(&h.name[..len]).unwrap_or("?"));
+            }
+        }
+    }
+
+    /// A confirmed boot's accounts: the `erased` rows destroyed, then the new `rows` the boot did not write settled in the
+    /// room that leaves. No other entry is freed: new accounts that still do not fit are all refused.
+    pub fn at_confirm(
+        &mut self,
+        rows: &[LoginSpec<'_>],
+        erased: &[ErasedLogin<'_>],
+        draw: impl FnMut(&mut [u8; SECRET_LEN]) -> bool,
+    ) -> Confirmed {
+        let erased = self.erase(erased);
+        let mut next = self.clone();
+        let settled = next.settle(rows, draw);
+        let full = settled.refused.contains(&Some(Refused::Full));
+        let mut added = 0;
+        if settled.changed {
+            added = next.len - self.len;
+            *self = next;
+        }
+        Confirmed { erased, added, full }
+    }
+
+    /// Whether no entry `rows` name is held, by id and name: read back after an erase that failed, whether its first write landed.
+    pub fn none_held(&self, rows: &[ErasedLogin<'_>]) -> bool {
+        !rows.iter().any(|r| self.holds(r.id, &r.padded_name()))
     }
 
     /// Destroy the entries `rows` name, by id and name. How many there were. The ids stay given.

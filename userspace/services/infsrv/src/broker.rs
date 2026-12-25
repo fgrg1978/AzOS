@@ -40,14 +40,19 @@ impl Limits {
 }
 
 
+/// The journal's records. The owner keeps them in a static: their number is Kconfig's (`DECISION_JOURNAL_ENTRIES`), and the stack an
+/// image asks for is not.
+pub type Records = [ProvenanceRecord; JOURNAL_ENTRIES];
+pub const NO_RECORDS: Records = [ProvenanceRecord::new(0, 0, 0, [0; 3]); JOURNAL_ENTRIES];
+
 pub struct Journal {
-    recs: [ProvenanceRecord; JOURNAL_ENTRIES],
+    recs: &'static mut Records,
     total: u64,
 }
 
 impl Journal {
-    pub const fn new() -> Journal {
-        Journal { recs: [ProvenanceRecord::new(0, 0, 0, [0; 3]); JOURNAL_ENTRIES], total: 0 }
+    pub const fn new(recs: &'static mut Records) -> Journal {
+        Journal { recs, total: 0 }
     }
 
     fn push(&mut self, mut r: ProvenanceRecord) -> u64 {
@@ -257,8 +262,8 @@ fn kib(bytes: u32) -> u64 {
 }
 
 impl Broker {
-    pub const fn new(lim: Limits) -> Broker {
-        Broker { models: [None; MODELS], last: [None; MODELS], ledger: Ledger::new(), journal: Journal::new(), lim }
+    pub const fn new(lim: Limits, records: &'static mut Records) -> Broker {
+        Broker { models: [None; MODELS], last: [None; MODELS], ledger: Ledger::new(), journal: Journal::new(records), lim }
     }
 
     pub fn add(&mut self, m: Model) -> Result<usize, AddError> {

@@ -78,7 +78,8 @@ impl EventRing {
         Self::word(base, CLOSED_OFF).store(1, Ordering::Release);
     }
 
-    /// Whether the server has stopped writing. Once this is true, a drain sees every earlier event.
+    /// Whether the server has stopped writing, whatever the reason (`azos_abi::reserved::CLOSED_LINK_CUT` and its neighbours).
+    /// Once this is true, a drain sees every earlier event, and after it every key and button is up: no release event comes.
     pub fn closed(base: usize) -> bool {
         Self::word(base, CLOSED_OFF).load(Ordering::Acquire) != 0
     }
@@ -88,7 +89,8 @@ impl EventRing {
         w.store(w.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     }
 
-    /// Events dropped for want of room since the grant. Wraps.
+    /// Moves when events for this ring were lost since the grant, here or in the drivers' stream: what is held down may be
+    /// out of step. Wraps.
     pub fn drops(base: usize) -> u32 {
         Self::word(base, DROPS_OFF).load(Ordering::Acquire)
     }
@@ -173,11 +175,14 @@ impl Wire for TrustedLease {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {
-    /// Generation of the live grant, or 0 when nobody holds the focus.
+    /// Generation of the live grant, or 0 when nobody holds the focus. For the trusted surface and the holder's warrant
+    /// only, as are `grants`, `events`, `lost` and `refused`: any other caller reads 0, which says it is not the holder.
+    /// With them it could time the keys and the focus moves of other programs.
     pub holder: u32,
     /// Grants since the server started. The next generation is one more.
     pub grants: u32,
     pub sak: u32,
+    /// Events read from the drivers' stream.
     pub events: u64,
     /// Events the drivers' stream dropped before the server read them, plus events dropped on a full holder ring.
     pub lost: u32,

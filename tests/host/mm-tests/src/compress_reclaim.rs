@@ -409,6 +409,28 @@ fn a_storm_cut_short_by_a_full_pool_goes_on_below_high() {
     assert!(!b.over_high(), "a storm that freed nothing leaves it to the high mark");
 }
 
+/// A Domain that sits over its high mark with nothing a pass took asks the poll for none until its charge, its mark or its
+/// pages' aging moves. Canary `reclaim-dry-ignored-canary`: it asks every poll.
+#[test]
+fn dry_domain_waits_for_change() {
+    let b = budget(20, 5, 16, 17);
+    assert!(b.wants_pass(), "over high and never found dry");
+    b.note_dry();
+    assert!(b.over_high() && !b.wants_pass(), "dry at the same charge, mark and aging");
+    b.note_aged(7);
+    assert!(b.wants_pass(), "aged since: its pages may be cold now");
+    b.note_dry();
+    assert!(b.charge(1));
+    assert!(b.wants_pass(), "charged since");
+    b.note_dry();
+    b.set_watermarks(5, 15);
+    assert!(b.wants_pass(), "a new mark");
+    b.note_dry();
+    b.set_limit(20);
+    b.set_watermarks(5, 15);
+    assert!(b.wants_pass(), "a limit declared again forgets the dry pass");
+}
+
 /// A page whose mapping cannot be removed is passed over; the storm moves to
 /// the next one.
 #[test]

@@ -74,10 +74,12 @@ struct State {
     vsync: Option<Link>,
     /// Frames presented since the claim.
     frames: u64,
+    /// The surface the newest present draws from; 0: none since the claim.
+    front: usize,
 }
 
 static STATE: SpinLock<State> =
-    SpinLock::new(State { claim: display::Claim::new(), surfaces: [Surf::FREE; SURFACES], vsync: None, frames: 0 });
+    SpinLock::new(State { claim: display::Claim::new(), surfaces: [Surf::FREE; SURFACES], vsync: None, frames: 0, front: 0 });
 
 /// The screen behind connector 0; none until the kernel registers one.
 static SCANOUT: SpinLock<Option<&'static dyn Scanout>> = SpinLock::new(None);
@@ -174,12 +176,32 @@ fn teardown(st: &mut State, tid: u32) {
         port_release_bound(l.port, l.epoch, PortSourceKind::Vsync, l.binder);
     }
     st.frames = 0;
+    st.front = 0;
     let _ = st.claim.release(tid);
-    let resumed = scanout().is_some_and(|s| s.resume_console());
+    let resumed = scanout().is_some_and(|s| {
+        let _ = s.service(None);
+        s.resume_console()
+    });
     if resumed {
         // The first output after the handover redraws the whole grid.
         azos_records::kprintln!("[DISPLAY] connector 0 released by tid {}: text console resumed", tid);
     }
+}
+
+fn watch(sc: &dyn Scanout) -> Option<u64> {
+    sc.service(Some(azos_limits::DISPLAY_BEAT_MS as u32))
+}
+
+/// One look at the display while a server holds it, and when the next is due. `None`: nobody holds it, or it needs none.
+pub(crate) fn pump(now_ns: u64) -> Option<u64> {
+    let sc = scanout()?;
+    STATE.lock().claim.holder()?;
+    let ms = watch(sc);
+    if STATE.lock().claim.holder().is_none() {
+        // Let go meanwhile: the look above must not count as somebody watching.
+        return sc.service(None);
+    }
+    ms.map(|ms| now_ns.saturating_add(ms * 1_000_000))
 }
 
 /// If `tid` held the claim, the console returns. The kernel's pins are its own, so the order against capability release does not matter.
@@ -187,6 +209,49 @@ pub fn release_all(tid: u32) {
     let mut st = STATE.lock();
     if st.claim.holder() == Some(tid) {
         teardown(&mut st, tid);
+    }
+}
+
+/// The rows of `r` from `row` to `end` that `band` holds, copied onto the scanout. The row after them.
+fn copy_rows(sc: &dyn Scanout, band: Band, stride: u32, r: Rect, row: u32, end: u32) -> Option<u32> {
+    let take = end.min(band.top + band.rows) - row;
+    let src = azos_mm::addr::phys_to_virt(band.phys) as *const core::sync::atomic::AtomicU8;
+    let len = band.rows as usize * stride as usize;
+    // Rows fit 16 bits: they lie inside the screen the rectangle was checked against.
+    let (y, h) = (u16::try_from(row).ok()?, u16::try_from(take).ok()?);
+    // SAFETY: the kernel pins this contiguous run and the direct map covers it; `rows * stride` bytes are rows by `band_take`. The client writes, so atomics.
+    let src = unsafe { core::slice::from_raw_parts(src, len) };
+    sc.copy_rect(src, stride, band.top, Rect { x: r.x, y, w: r.w, h }).then_some(row + take)
+}
+
+/// Draw `r` again from the surface the newest present drew from: the kernel had its own lines there
+/// (`azos_fb::trusted`). `false` when the display server has shown nothing.
+pub fn repaint(r: Rect) -> bool {
+    let Some(sc) = scanout() else { return false };
+    loop {
+        let front = STATE.lock().front;
+        let (mut row, end) = (r.y as u32, r.y as u32 + r.h as u32);
+        while row < end && !sc.panic_active() {
+            // This is not the holder: it may drop the surface meanwhile, so the band is held for its copy.
+            let band = {
+                let st = STATE.lock();
+                front.checked_sub(1).and_then(|i| st.surfaces.get(i)).filter(|s| s.live).and_then(|s| {
+                    let b = s.band_of(row)?;
+                    memobj_acquire_ref(MEMOBJ_KERNEL_OWNER, b.obj).ok()?;
+                    Some((b, s.stride))
+                })
+            };
+            let Some((band, stride)) = band else { return false };
+            let next = copy_rows(sc, band, stride, r, row, end);
+            unpin(band.obj);
+            let Some(next) = next else { return false };
+            row = next;
+        }
+        sc.flip(r);
+        // A present that began meanwhile may have drawn before this copy, which was of the older surface.
+        if STATE.lock().front == front {
+            return true;
+        }
     }
 }
 
@@ -239,18 +304,24 @@ impl azos_devif::Display for Server {
         if let Err(c) = connector_of(self.0.badge) {
             return Out::err(c);
         }
-        let mut st = STATE.lock();
         let Some(sc) = scanout().filter(|s| s.connector().is_some()) else { return Out::err(outcome::NOT_READY) };
-        match st.claim.claim(self.0.tid) {
-            Ok(true) => {
-                st.frames = 0;
-                sc.retire_console();
-                azos_records::kprintln!("[DISPLAY] connector 0 claimed by tid {}: text console retired", self.0.tid);
-                Out::ok(())
+        {
+            let mut st = STATE.lock();
+            match st.claim.claim(self.0.tid) {
+                Ok(true) => {
+                    st.frames = 0;
+                    sc.retire_console();
+                    azos_records::kprintln!("[DISPLAY] connector 0 claimed by tid {}: text console retired", self.0.tid);
+                }
+                Ok(false) => return Out::ok(()),
+                Err(c) => return Out::err(c),
             }
-            Ok(false) => Out::ok(()),
-            Err(c) => Out::err(c),
         }
+        // Without the pump the display is looked at by the frames alone.
+        if watch(sc).is_some() {
+            let _ = crate::devices::kick_pump();
+        }
+        Out::ok(())
     }
 
     fn release(&mut self) -> Out<()> {
@@ -369,7 +440,7 @@ impl azos_devif::Display for Server {
         let id = request.surface as usize;
         let Some(sc) = scanout() else { return Out::err(outcome::NOT_READY) };
         let stride = {
-            let st = STATE.lock();
+            let mut st = STATE.lock();
             let Some(info) = describe(tid, &st) else { return Out::err(outcome::NOT_READY) };
             if let Err(c) = st.claim.require(tid) {
                 return Out::err(c);
@@ -383,7 +454,9 @@ impl azos_devif::Display for Server {
             if surf.covered < info.height {
                 return Out::err(outcome::NOT_READY);
             }
-            surf.stride
+            let stride = surf.stride;
+            st.front = id;
+            stride
         };
         // A panic owns the screen: nothing else may draw.
         if sc.panic_active() {
@@ -399,19 +472,11 @@ impl azos_devif::Display for Server {
                     st.surfaces.get(id - 1).filter(|s| s.live).and_then(|s| s.band_of(row))
                 };
                 let Some(band) = band else { return Out::err(outcome::FAULT) };
-                let take = end.min(band.top + band.rows) - row;
-                let src = azos_mm::addr::phys_to_virt(band.phys) as *const core::sync::atomic::AtomicU8;
-                let len = band.rows as usize * stride as usize;
-                // Rows fit 16 bits: they lie inside the screen the rectangle was checked against.
-                let (Ok(y), Ok(h)) = (u16::try_from(row), u16::try_from(take)) else { return Out::err(outcome::FAULT) };
-                // SAFETY: the kernel pins this contiguous run and the direct map covers it; `rows * stride` bytes are rows by `band_take`. The client writes, so atomics.
-                let src = unsafe { core::slice::from_raw_parts(src, len) };
-                let copied = sc.copy_rect(src, stride, band.top, Rect { x: r.x, y, w: r.w, h });
-                if !copied {
+                let Some(next) = copy_rows(sc, band, stride, *r, row, end) else {
                     // `check_surface`, `band_take` and `Present::check` made a refusal here the kernel's own bug.
                     return Out::err(outcome::FAULT);
-                }
-                row += take;
+                };
+                row = next;
             }
             // The display is told once per rectangle, not once per band.
             sc.flip(*r);

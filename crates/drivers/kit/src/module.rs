@@ -9,6 +9,7 @@ use crate::I2cDev;
 extern "C" {
     fn azk_i2c_write(dev: u32, data: *const u8, len: usize) -> bool;
     fn azk_i2c_read(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool;
+    fn azk_i2c_row(dev: u32, out: *mut u32) -> bool;
     fn azk_now_us() -> u64;
     fn azk_log(msg: *const u8, len: usize);
     fn azk_abort(code: u32) -> !;
@@ -22,6 +23,13 @@ impl KitI2c {
     /// `Some` when `g` is an I2C grant.
     pub fn of(g: &Grant) -> Option<Self> {
         (g.kind == crate::az::grant::I2C).then_some(KitI2c(g.handle))
+    }
+
+    /// The device's row in the signed topology, as the words of `azos_devif::i2c::Row`. `None` when it has none.
+    pub fn row(&self) -> Option<[u32; 3]> {
+        let mut w = [0u32; 3];
+        // SAFETY: the host writes three words at `w`, a live exclusive array.
+        unsafe { azk_i2c_row(self.0, w.as_mut_ptr()) }.then_some(w)
     }
 }
 

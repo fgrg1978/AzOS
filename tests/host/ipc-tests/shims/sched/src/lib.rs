@@ -37,6 +37,9 @@ struct FakeSched {
     /// `mm_discharge_tid`), and each TID's limit (absent = no limit).
     charged: Vec<(u32, u32)>,
     limits: Vec<(u32, u32)>,
+    /// Pages each Domain borrows, and the most it may (absent = no ceiling).
+    borrowed: Vec<(u32, u32)>,
+    borrow_limits: Vec<(u32, u32)>,
     /// `(region, offset)` of each `futex::wake_key` on a shared word, in order.
     futex_wakes: Vec<(u32, u32)>,
     /// The servers `wake_fast_ipc_server` addressed, in order.
@@ -107,6 +110,17 @@ pub fn shim_pin_domain(key: u32, tid: u32) {
     }
 }
 
+static COPIES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+/// The Domain `child` is a fork's copy of `parent`; `parent == 0`: it is not one.
+pub fn shim_copy_domain(child: u32, parent: u32) {
+    let mut v = COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|&(c, _)| c != child);
+    if parent != 0 {
+        v.push((child, parent));
+    }
+}
+
 /// A task of the Domain `key` that pins its memory ([`shim_pin_domain`]).
 pub fn domain_pinning_task(key: u32) -> Option<u32> {
     PINNING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|&&(k, _)| k == key).map(|&(_, t)| t)
@@ -169,6 +183,21 @@ pub fn shim_set_limit(tid: u32, pages: u32) {
         s.limits.retain(|(t, _)| *t != key);
         s.limits.push((key, pages));
     });
+}
+
+/// The most pages `tid`'s Domain may borrow (0 = no ceiling).
+pub fn shim_set_borrow_limit(tid: u32, pages: u32) {
+    let key = task_domain(tid as usize);
+    with(|s| {
+        s.borrow_limits.retain(|(t, _)| *t != key);
+        s.borrow_limits.push((key, pages));
+    });
+}
+
+/// Pages `tid`'s Domain borrows.
+pub fn shim_borrowed(tid: u32) -> u32 {
+    let key = task_domain(tid as usize);
+    with(|s| s.borrowed.iter().find(|(t, _)| *t == key).map_or(0, |(_, n)| *n))
 }
 
 /// Pages currently charged to `tid`'s Domain.
@@ -463,12 +492,60 @@ pub fn domain_shared(tid: u32) -> bool {
 /// The slice of `azos_sched::domain` the capability store reads.
 pub mod domain {
     pub const NONE: u32 = 0;
+    /// No Domain ends under an order here.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Withdrawal { Open, Ended, LoansLeft }
+
+    pub fn order_withdrawal(_top: u32, _subtree: bool, _meet: &mut dyn FnMut(u32, u32)) {}
+    pub fn withdrawal(_top: u32) -> Option<(Withdrawal, u32)> {
+        None
+    }
+    pub fn close_out(_key: u32) -> bool {
+        false
+    }
+    pub fn order_on(_key: u32) -> Option<u32> {
+        None
+    }
+    pub fn left_loans(_key: u32) {}
     pub fn index(key: u32) -> usize {
         #[cfg(feature = "driver-swap")]
         if super::swap::active() {
             return super::real_domain::index(key);
         }
         (key & 0xFFFF) as usize
+    }
+    /// The account of borrowed memory: all or nothing against a nonzero ceiling.
+    pub fn borrow(key: u32, pages: u32) -> bool {
+        #[cfg(feature = "driver-swap")]
+        if super::swap::active() {
+            return super::real_domain::borrow(key, pages);
+        }
+        super::with(|s| {
+            let limit = s.borrow_limits.iter().find(|(t, _)| *t == key).map_or(0, |(_, l)| *l);
+            if !s.borrowed.iter().any(|(t, _)| *t == key) {
+                s.borrowed.push((key, 0));
+            }
+            let used = s.borrowed.iter_mut().find(|(t, _)| *t == key).map(|(_, n)| n).expect("made above");
+            let fits = limit == 0 || *used + pages <= limit;
+            *used += if fits { pages } else { 0 };
+            fits
+        })
+    }
+    pub fn borrow_end(key: u32, pages: u32) {
+        #[cfg(feature = "driver-swap")]
+        if super::swap::active() {
+            return super::real_domain::borrow_end(key, pages);
+        }
+        super::with(|s| {
+            if let Some((_, n)) = s.borrowed.iter_mut().find(|(t, _)| *t == key) {
+                // A plain subtraction: more given back than was counted is the test's to see.
+                *n -= pages;
+            }
+        })
+    }
+    /// The share of objects `key` counts in ([`shim_copy_domain`](super::shim_copy_domain)).
+    pub fn objects_of(key: u32) -> u64 {
+        super::COPIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|&&(c, _)| c == key).map_or(key, |&(_, p)| p).into()
     }
     /// Members of the domain `key`: 0 once another took its index.
     pub fn live(key: u32) -> u32 {

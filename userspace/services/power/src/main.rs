@@ -15,26 +15,32 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod battery;
 mod degrade;
 mod devices;
+mod orders;
 mod policy;
 
 use azos_libsys as sys;
 use sys::roles::Role;
-use sys::dev::PowerCall;
+use sys::dev::{EnergyPolicyCall, PowerCall};
+use azos_devif::powermon::Record;
 use azos_power::*;
-use devices::{Change, DeviceLink, Spec, Tracked, DEVICES, MAX_DEVICES};
+use devices::{Change, Class, DeviceLink, Grant, Tracked, MAX_DEVICES};
 use policy::{Decision, Levels, Machine, Outcome, Preset, Step};
 
 const SERVE_PERIOD_MS: u64 = 2_000;
 
 struct Kernel {
     c: sys::dev::PowerClient<sys::dev::Ep>,
+    policy: sys::dev::EnergyPolicyClient<sys::dev::Ep>,
 }
 
 impl Kernel {
     fn new() -> Self {
         // Handle 0 never resolves. A missing grant then comes back as `NO_SERVER`.
-        let ep = sys::dev::lookup(sys::dev::key::POWER, 0).unwrap_or(0);
-        Kernel { c: sys::dev::PowerClient::new(sys::dev::Ep(ep)) }
+        let ep = |key| sys::dev::Ep(sys::dev::lookup(key, 0).unwrap_or(0));
+        Kernel {
+            c: sys::dev::PowerClient::new(ep(sys::dev::key::POWER)),
+            policy: sys::dev::EnergyPolicyClient::new(ep(sys::dev::key::ENERGY_POLICY)),
+        }
     }
 }
 
@@ -55,67 +61,85 @@ fn word(r: Result<sys::dev::Out<u64>, sys::dev::IdlError>) -> u64 {
 
 impl PowerPolicy for Kernel {
     fn set_governor(&mut self, gov: u32) -> u32 {
-        verdict(self.c.set_governor(gov))
+        verdict(self.policy.set_governor(gov))
     }
     fn set_opp_range(&mut self, domain: u32, min: u32, max: u32) -> u32 {
-        verdict(self.c.set_opp_range(domain, min, max))
+        verdict(self.policy.set_opp_range(domain, min, max))
     }
     fn set_headroom(&mut self, pct: u32) -> u32 {
-        verdict(self.c.set_headroom(pct))
+        verdict(self.policy.set_headroom(pct))
     }
     fn set_rate_limit(&mut self, us: u32) -> u32 {
-        verdict(self.c.set_rate_limit(us))
+        verdict(self.policy.set_rate_limit(us))
     }
     fn set_idle_depth(&mut self, depth: u32) -> u32 {
-        verdict(self.c.set_idle_depth(depth))
+        verdict(self.policy.set_idle_depth(depth))
     }
     fn set_power_cap(&mut self, domain: u32, mw: u32) -> u32 {
-        verdict(self.c.set_power_cap(domain, mw))
+        verdict(self.policy.set_power_cap(domain, mw))
     }
-    fn set_parked(&mut self, mask: u64) -> u32 {
-        verdict(self.c.set_parked(mask))
+    fn set_parked(&mut self, word: u32, bits: u64) -> u32 {
+        verdict(self.policy.set_parked(word, bits))
     }
-    fn set_qos_domains(&mut self, class: u32, domains: u32) -> u32 {
-        verdict(self.c.set_qos_domains(class, domains))
+    fn set_qos_domains(&mut self, class: u32, word: u32, bits: u64) -> u32 {
+        verdict(self.policy.set_qos_domains(class, word, bits))
     }
     fn report_battery(&mut self, soc_pct: u32, level: u32) -> u32 {
-        verdict(self.c.report_battery(soc_pct, level))
+        verdict(self.policy.report_battery(soc_pct, level))
     }
     fn state(&self, sel: u32) -> u64 {
-        word(self.c.state(sel))
+        word(self.policy.state(sel))
     }
     fn stats(&self, sel: u32) -> u64 {
-        word(self.c.stats(sel))
+        word(self.policy.stats(sel))
     }
 }
 
+#[derive(Clone, Copy)]
 struct Device {
-    c: Option<Client>,
+    ep: sys::dev::Ep,
+    class: Class,
 }
 
 type Client = sys::dev::power::DevicePowerClient<sys::dev::Ep>;
 
 impl Device {
-    fn new(handle: Option<sys::HandleWord>) -> Self {
-        Device { c: handle.map(|h| sys::dev::power::DevicePowerClient::new(sys::dev::Ep(h))) }
+    fn client(&self) -> Client {
+        Client::new(self.ep)
     }
 }
 
-/// Resolve endpoints by stamped key once, at startup. Later polls should not walk the capability pool again.
-fn open_devices() -> [Device; MAX_DEVICES] {
-    devices::resolve(|i| {
+/// The devices the row grants, found once: later polls do not walk the capability pool again.
+fn open_devices() -> [Option<Device>; MAX_DEVICES] {
+    let (held, excess) = devices::resolve(|i| {
         let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
         sys::caps::info(h).ok().map(|info| (h.raw(), info.badge))
-    })
-    .map(Device::new)
+    });
+    if excess != 0 {
+        put(Role::Log, b"power: ");
+        put_num(Role::Log, false, excess as u64);
+        put(Role::Log, b" device(s) past POWER_DEVICES are not managed\n");
+    }
+    held.map(|g| g.map(|Grant { handle, class }| Device { ep: sys::dev::Ep(handle), class }))
+}
+
+/// The name its driver gives, or the class and the slot while no driver answers.
+fn put_device(to: Role, index: usize, dev: &Device) {
+    let (name, n) = dev.stats(sys::dev::power::PM_STAT_NAME).map(sys::dev::power::runtime::device_name).unwrap_or_default();
+    if n != 0 {
+        return put(to, &name[..n]);
+    }
+    put_str(to, dev.class.name());
+    put(to, b" device ");
+    put_num(to, false, index as u64);
 }
 
 impl DeviceLink for Device {
     fn stats(&self, sel: u32) -> Option<u64> {
-        sys::dev::value(sys::dev::power::DevicePowerCall::stats(self.c.as_ref()?, sel)).ok()
+        sys::dev::value(sys::dev::power::DevicePowerCall::stats(&self.client(), sel)).ok()
     }
     fn set_idle_timeout(&mut self, ms: u32) -> bool {
-        self.c.as_mut().is_some_and(|c| sys::dev::succeeded(sys::dev::power::DevicePowerCall::set_idle_timeout(c, ms)))
+        sys::dev::succeeded(sys::dev::power::DevicePowerCall::set_idle_timeout(&mut self.client(), ms))
     }
 }
 
@@ -209,7 +233,7 @@ fn log_decision(d: &Decision) {
             put(Role::Out, b"set_qos_domains class ");
             put_num(Role::Out, false, class as u64);
             put(Role::Out, b" -> domains ");
-            put_num(Role::Out, false, domains as u64);
+            put_num(Role::Out, false, domains);
         }
     }
     match d.verdict {
@@ -235,7 +259,7 @@ fn log_outcome(preset: Preset, level: u8, o: &Outcome) {
         put_num(Role::Out, false, level as u64);
     }
     if o.no_model {
-        put(Role::Out, b": no energy model, nothing to govern\n");
+        put(Role::Out, if o.failed { b": the kernel reads no energy model, nothing to govern\n" as &[u8] } else { b": no energy model, nothing to govern\n" });
         return;
     }
     put(Role::Out, b": applied ");
@@ -247,13 +271,14 @@ fn log_outcome(preset: Preset, level: u8, o: &Outcome) {
     put(Role::Out, if o.failed { b", FAILED\n" } else { b"\n" });
 }
 
-fn preset_from(k: &Kernel, arg: Option<&[u8]>) -> Result<Preset, i32> {
+fn preset_from(k: &Kernel, arg: Option<&[u8]>, serve: bool) -> Result<Preset, i32> {
+    let from_mode: fn(u64) -> Option<Preset> = if serve { policy::serve_preset } else { Preset::from_mode };
     match arg {
         Some(name) => Preset::from_name(name).ok_or_else(|| {
             put(Role::Log, b"power: preset is performance, balanced or endurance\n");
             2
         }),
-        None => Preset::from_mode(k.state(POLICY_STATE_MODE as u32)).ok_or_else(|| {
+        None => from_mode(k.state(POLICY_STATE_MODE as u32)).ok_or_else(|| {
             put(Role::Log, b"power: the kernel reported no energy mode\n");
             1
         }),
@@ -266,24 +291,26 @@ fn apply_plan(k: &mut Kernel, base: Preset, level: u8, levels: &Levels, machine:
     o
 }
 
-fn poll_devices(tracked: &mut [Tracked; MAX_DEVICES], devs: &mut [Device; MAX_DEVICES], preset: Preset, level: u8) {
-    for ((spec, t), dev) in DEVICES.iter().zip(tracked.iter_mut()).zip(devs.iter_mut()) {
-        t.poll(dev, devices::idle_ms_at(preset, spec.class, level), &mut |c| log_change(spec, c));
+fn poll_devices(tracked: &mut [Tracked; MAX_DEVICES], devs: &mut [Option<Device>; MAX_DEVICES], preset: Preset, level: u8) {
+    for (i, (dev, t)) in devs.iter_mut().zip(tracked.iter_mut()).enumerate() {
+        let Some(dev) = dev else { continue };
+        let who = *dev;
+        t.poll(dev, devices::idle_ms_at(preset, who.class, level), &mut |c| log_change(i, &who, c));
     }
 }
 
-const SENSOR_POWER: u32 = 9;
+const SENSOR_POWER: u32 = sys::SENSOR_INSTANCE_POWER as u32;
 
-fn read_sample() -> Option<battery::Sample> {
+/// The monitor's record, if it is one to act on now.
+fn read_sample() -> Option<Record> {
     let ep = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_POWER)?;
-    let mut rec = [0u8; battery::RECORD_BYTES];
-    let s = sys::dev::sensor_read(ep, &mut rec).ok()?;
-    battery::Sample::parse(&rec[..(s.len as usize).min(rec.len())])
+    let s = sys::dev::sensor_read(ep, &mut []).ok()?;
+    Record::current(&s, sys::vdso_now_ns(), battery::MAX_AGE_NS)
 }
 
-fn log_change(spec: &Spec, c: Change) {
+fn log_change(index: usize, dev: &Device, c: Change) {
     put(Role::Out, b"[power] ");
-    put_str(Role::Out, spec.name);
+    put_device(Role::Out, index, dev);
     match c {
         Change::Unreachable => put(Role::Out, b": no DevicePower endpoint answers\n"),
         Change::Restarted => put(Role::Out, b": restarted; its idle timeout is lost\n"),
@@ -330,6 +357,9 @@ fn watch_battery(
         Verdict::Failed(_) => return level,
     }
     if w.level != level {
+        if sample.is_none() {
+            put(Role::Out, b"[power] the battery monitor gives no reading: the pack is taken as empty\n");
+        }
         put(Role::Out, b"[power] battery ");
         put_num(Role::Out, false, soc as u64);
         put(Role::Out, b"%: degrade level ");
@@ -364,7 +394,7 @@ fn apply_cmd(serve: bool) -> i32 {
         return usage();
     }
     let mut k = Kernel::new();
-    let preset = match preset_from(&k, sys::arg(2)) {
+    let preset = match preset_from(&k, sys::arg(2), serve) {
         Ok(p) => p,
         Err(code) => return code,
     };
@@ -373,11 +403,11 @@ fn apply_cmd(serve: bool) -> i32 {
     let levels = levels_of(&k, &rows);
     let mut level = 0u8;
     let mut o = apply_plan(&mut k, preset, level, &levels, machine.as_ref());
-    if o.failed {
-        return 1;
-    }
     if !serve {
-        return 0;
+        return i32::from(o.failed);
+    }
+    if !o.serves() {
+        return 1;
     }
     let mut est = battery::Estimator::new();
     let mut reserve = false;
@@ -387,10 +417,24 @@ fn apply_cmd(serve: bool) -> i32 {
     // Re-apply when another client changes the policy. The period alone does not.
     let signatures = |k: &Kernel| (policy::signature(k), machine.as_ref().map(|m| policy::budget_signature(k, m)));
     let mut sig = signatures(&k);
+    let mut key = k.state(POLICY_STATE_POWER_KEY as u32);
+    let mut denials = policy::Denials::default();
     // Background QoS, so a row that enables timer slack may wake us late.
     let _ = sys::sched::qos(sys::sched::Qos::Background);
     loop {
         sys::sleep(SERVE_PERIOD_MS);
+        let answer = k.policy.state(POLICY_STATE_POWER_KEY as u32);
+        if denials.enough(answer.as_ref().map_or(sys::dev::outcome::NO_SERVER, |o| o.code)) {
+            put(Role::Log, b"power: this row may not use the energypolicy endpoint, stopping\n");
+            return 0;
+        }
+        let presses = word(answer);
+        if policy::key_pressed(key, presses) {
+            put(Role::Out, b"[power] power key: powering off\n");
+            let _ = k.c.shutdown();
+            put(Role::Out, b"[power] the power-off was refused\n");
+        }
+        key = presses;
         // Battery first. The level from this report has to cover the rest of the pass.
         let next = watch_battery(&mut k, &rows, &mut est, level, &mut reserve);
         if next != level {
@@ -445,7 +489,7 @@ fn state_cmd() -> i32 {
     line("headroom_pct", POLICY_STATE_HEADROOM, false);
     line("rate_limit_us", POLICY_STATE_RATE_LIMIT, false);
     line("idle_depth", POLICY_STATE_IDLE_DEPTH, false);
-    line("parked", POLICY_STATE_PARKED, false);
+    line("parked", policy_sel(POLICY_SEL_PARKED, 0, 0) as u64, false);
     let battery_word = k.state(POLICY_STATE_BATTERY as u32);
     if battery_word != WORD_ERR {
         let soc = battery_word & 0xFF;
@@ -485,15 +529,11 @@ fn devices_cmd() -> i32 {
         return usage();
     }
     let mut any = false;
-    for (spec, dev) in DEVICES.iter().zip(open_devices().iter()) {
-        let Some(c) = dev.c.as_ref() else {
-            put_str(Role::Out, spec.name);
-            put(Role::Out, b" unreachable\n");
-            continue;
-        };
+    for (i, dev) in open_devices().iter().enumerate() {
+        let Some(dev) = dev else { continue };
         any = true;
-        let state = sys::dev::value(sys::dev::power::DevicePowerCall::state(c));
-        put_str(Role::Out, spec.name);
+        let state = sys::dev::value(sys::dev::power::DevicePowerCall::state(&dev.client()));
+        put_device(Role::Out, i, dev);
         put(Role::Out, match state {
             Ok(sys::dev::power::PM_ACTIVE) => b" active" as &[u8],
             Ok(_) => b" suspended",
@@ -570,7 +610,16 @@ fn served(r: Result<sys::dev::Out<()>, sys::dev::IdlError>) -> Result<(), u32> {
     }
 }
 
-/// A hotplug refusal's value is the scheduler `HotplugReason`. The kernel has already recorded it.
+fn put_reason(what: &[u8], code: u32, name: &str) {
+    put(Role::Log, b"power: ");
+    put(Role::Log, what);
+    put(Role::Log, b" refused: reason ");
+    put_num(Role::Log, false, code as u64);
+    put(Role::Log, b" (");
+    put_str(Role::Log, name);
+    put(Role::Log, b")\n");
+}
+
 fn cpu_cmd() -> i32 {
     let (Some(n), Some(dir)) = (sys::arg(2).and_then(parse), sys::arg(3)) else { return usage() };
     let on = match dir {
@@ -592,9 +641,7 @@ fn cpu_cmd() -> i32 {
             0
         }
         Ok(o) if o.code == sys::dev::outcome::REFUSED => {
-            put(Role::Log, b"power: cpu change refused: reason ");
-            put_num(Role::Log, false, o.value as u64);
-            put(Role::Log, b"\n");
+            put_reason(b"cpu change", o.value, hotplug_refusal_name(o.value));
             1
         }
         Ok(o) => refused(b"cpu", o.code),
@@ -605,7 +652,15 @@ fn cpu_cmd() -> i32 {
 #[sys::main(panic_exit = 70)]
 /// 0 on success, 1 when a call is refused or fails, 2 on bad usage.
 fn run() -> i32 {
+    // The component manager starts the row with no arguments; a shell passes at least the name.
+    if sys::argc() == 0 {
+        return apply_cmd(true);
+    }
     let op_name = sys::arg(1).unwrap_or(b"");
+    if !orders::taken(azos_limits::CONSOLE_LOCKDOWN, op_name) {
+        put(Role::Log, b"power: this console takes `power shutdown` and `power reboot` only\n");
+        return 2;
+    }
     match op_name {
         b"serve" => return apply_cmd(true),
         b"apply" => return apply_cmd(false),
@@ -633,11 +688,8 @@ fn run() -> i32 {
     match (op_name, hz) {
         (b"suspend", _) => match k.c.suspend() {
             Ok(o) if o.is_ok() => put(Role::Out, b"power: resumed\n"),
-            // A refused suspend's value is `Reason::code`.
             Ok(o) if o.code == sys::dev::outcome::REFUSED => {
-                put(Role::Log, b"power: suspend refused: reason ");
-                put_num(Role::Log, false, o.value as u64);
-                put(Role::Log, b"\n");
+                put_reason(b"suspend", o.value, suspend_refusal_name(o.value));
                 return 1;
             }
             Ok(o) => return refused(op_name, o.code),

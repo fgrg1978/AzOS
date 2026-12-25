@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The core tier (CI_TIER=core, tools/gate/core_rows.py): the rows that boot what people use, for each ISA.
+# Columns, tab separated: topic, ISA, row key, note. One line for each topic and ISA: a topic with no row has `-` and the
+# reason as its note, so a row that leaves is replaced or leaves its reason here. One row may serve several topics.
+# At most 15 different rows for an ISA. No row of the Linux personality.
+console	aarch64	sh: power-off keeps a written file (arm)	a person types at the shell and reads the answer
+console	riscv64	sh: power-off keeps a written file (rv)	a person types at the shell and reads the answer
+console	x86_64	sh: power-off keeps a written file (x86)	a person types at the shell and reads the answer
+abitest	aarch64	aarch64 abitest	-
+abitest	riscv64	userspace: ABI conformance	-
+abitest	x86_64	x86_64 abitest	-
+ntest	aarch64	ntest: native system from ring 3 (arm)	-
+ntest	riscv64	ntest: native system from ring 3 (rv)	-
+ntest	x86_64	ntest: native system from ring 3 (x86)	-
+package	aarch64	aarch64: pkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
+package	riscv64	riscv64: pkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
+package	x86_64	x86_64: pkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
+file	aarch64	sh: power-off keeps a written file (arm)	the file is read back by a second boot
+file	riscv64	sh: power-off keeps a written file (rv)	the file is read back by a second boot
+file	x86_64	sh: power-off keeps a written file (x86)	the file is read back by a second boot
+network	aarch64	net: first lease at boot (aarch64)	-
+network	riscv64	net: first lease at boot (riscv64)	-
+network	x86_64	net: first lease at boot (x86_64)	-
+stop	aarch64	rc: silence, stalled wheels, kill switch (arm)	-
+stop	riscv64	riscv64: signed operator key releases the stop	-
+stop	x86_64	x86_64: signed operator key releases the stop	-
+link	aarch64	rc: silence, stalled wheels, kill switch (arm)	riscv64 and x86_64 share the kernel of the stop row
+link	riscv64	riscv64: a silent station latches the stop	riscv64 and x86_64 share the kernel of the stop row
+link	x86_64	x86_64: a silent station latches the stop	riscv64 and x86_64 share the kernel of the stop row
+update	aarch64	aarch64: OTA update, B confirmed	on x86_64 the update is received and installed, and slot B is the one that fails
+update	riscv64	riscv64: OTA update, B confirmed	on x86_64 the update is received and installed, and slot B is the one that fails
+update	x86_64	x86_64: OTA bad update rolls back	on x86_64 the update is received and installed, and slot B is the one that fails
+rollback	aarch64	aarch64: OTA bad update rolls back	-
+rollback	riscv64	riscv64: OTA bad update rolls back	-
+rollback	x86_64	x86_64: OTA bad update rolls back	-
+memory	aarch64	reclaim: aarch64 past RAM, swap, purge, pressure	-
+memory	riscv64	reclaim: riscv64 past RAM, swap, purge, pressure	-
+memory	x86_64	reclaim: x86_64 past RAM, swap, purge, pressure	-
+races	aarch64	stress: aarch64 races on four CPUs	-
+races	riscv64	stress: riscv64 races on four CPUs	-
+races	x86_64	stress: x86_64 races on four CPUs	-
+sata	aarch64	disks: NVMe and SATA carry the volume (aarch64)	ich9-ahci
+sata	riscv64	disks: NVMe and SATA carry the volume (riscv64)	ich9-ahci
+sata	x86_64	disks: NVMe and SATA carry the volume (x86_64)	ich9-ahci
+nvme	aarch64	disks: NVMe and SATA carry the volume (aarch64)	-
+nvme	riscv64	disks: NVMe and SATA carry the volume (riscv64)	-
+nvme	x86_64	disks: NVMe and SATA carry the volume (x86_64)	-

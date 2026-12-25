@@ -18,7 +18,11 @@ fn the_daemon_row_writes_clock_and_reads_the_clock_view() {
         return;
     };
     let caps = t.caps_of(row);
-    let nicq = azos_limits::PTPD_NIC_QUEUE;
+    let nic = match (azos_limits::PTPD_NIC_PATH, azos_limits::PTPD_NIC_QUEUE) {
+        ("", 0) => None,
+        ("", n) => Some(format!("eth{n}")),
+        (path, _) => Some(format!("pci@{path}")),
+    };
     assert_eq!(caps.len(), 4);
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::Endpoint, CapPerms::WRITE, false));
     assert_eq!(caps[0].target.as_bytes(), b"clock.ptp");
@@ -26,11 +30,12 @@ fn the_daemon_row_writes_clock_and_reads_the_clock_view() {
     assert_eq!(caps[1].target.as_bytes(), b"clock.ptp.pinned", "the label of a master the [clock] row pins");
     assert_eq!((caps[2].kind, caps[2].perms), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP)), "the [clock] view");
     assert_eq!(caps[2].target.as_bytes(), b"inspect.clock");
-    if nicq == 0 {
+    if nic.is_none() {
         assert_eq!((caps[3].kind, caps[3].target.as_bytes()), (CapKind::Net, &b"dgram:319-320>224.0.1.129:319-320"[..]), "UDP, without a NIC queue");
-    } else {
+    }
+    if let Some(nic) = nic {
         assert_eq!((caps[3].kind, caps[3].perms, caps[3].transfer), (CapKind::Device, CapPerms::RW, false));
-        assert_eq!(caps[3].target.as_bytes(), format!("nicq.eth{nicq}.0").as_bytes(), "queue 0 of the configured interface");
+        assert_eq!(caps[3].target.as_bytes(), format!("nicq.{nic}.0").as_bytes(), "queue 0 of the configured NIC");
     }
     assert!(row.start, "the kernel starts it with the row");
     assert_eq!(t.clock().ptp_domain, Some(azos_limits::PTPD_DOMAIN as u8), "the domain it serves is the [clock] row's");

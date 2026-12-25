@@ -1,0 +1,10 @@
+[package]
+name = "azos_fdt_write"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "Writes a flattened device tree into a caller's buffer: the tree a guest gets (vmmd) and the one a UEFI application makes of ACPI tables (arch/uefi)."
+
+[lints]
+workspace = true

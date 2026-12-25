@@ -22,7 +22,7 @@ fn file_io_uses_kernel_copy() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rw = grant::<File>(s.tid, CapPerms::RW, 3) as u32;
+    let rw = grant::<File>(s.tid, CapPerms::RW, 3);
     let data = unsafe { &mut (*ring).data_buf };
     for (i, b) in data.iter_mut().enumerate() {
         *b = i as u8;
@@ -60,13 +60,13 @@ fn big_fixed_buffer_moves_whole() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rw = grant::<File>(s.tid, CapPerms::RW, 3) as u32;
+    let rw = grant::<File>(s.tid, CapPerms::RW, 3);
     let shm = crate::ipc_handlers::sys_shm_create_typed(3, 1, 0);
     assert!(shm > 0, "shm create returned {shm}");
     let map = crate::ipc_handlers::sys_shm_map_typed(shm as u64, 0);
     assert!(map > 0, "map returned {map}");
     let map = map as usize;
-    let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm as u32, 0, 3 * 4096, 0)) };
+    let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm as u64, 0, 3 * 4096, 0)) };
     assert_eq!(done(c), (0, 0));
     let base = azos_mm::vmm::translate_user(pt, map, true).expect("the owner's mapping") as *mut u8;
     let pattern: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();

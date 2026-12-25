@@ -12,8 +12,8 @@ pub mod request;
 
 use crate::policy::Preset;
 use azos_devif::power::runtime::{Event, PmDevice, PmServer, Quota, RuntimePm, CLASS_ALL, RECORDS};
-use azos_devif::power::{DevicePower, PM_STAT_RECORDED};
-use devices::{idle_ms, Change, Class, DeviceLink, Spec, Tracked, DEVICES};
+use azos_devif::power::{DevicePower, PM_STAT_NAME, PM_STAT_RECORDED};
+use devices::{idle_ms, Change, Class, DeviceLink, Grant, Tracked, MAX_DEVICES};
 use std::cell::RefCell;
 
 /// A call reaches the interface of the endpoint its caller holds, whatever header it wrote.
@@ -93,18 +93,10 @@ impl DeviceLink for Sim {
     }
 }
 
-fn look(t: &mut Tracked, spec: &Spec, sim: &mut Sim, p: Preset) -> Vec<Change> {
+fn look(t: &mut Tracked, class: Class, sim: &mut Sim, p: Preset) -> Vec<Change> {
     let mut v = Vec::new();
-    t.poll(sim, idle_ms(p, spec.class), &mut |c| v.push(c));
+    t.poll(sim, idle_ms(p, class), &mut |c| v.push(c));
     v
-}
-
-fn io() -> Spec {
-    *DEVICES.iter().find(|d| d.class == Class::Io).unwrap()
-}
-
-fn monitor() -> Spec {
-    *DEVICES.iter().find(|d| d.class == Class::Monitor).unwrap()
 }
 
 /// Performance disables autosuspend. Balanced and endurance allow it for I/O.
@@ -120,7 +112,6 @@ fn the_idle_timeout_follows_the_preset() {
     assert_eq!(idle_ms(Preset::Endurance, Class::Io), 1_000);
     assert_eq!(idle_ms(Preset::Endurance, Class::Monitor), 15_000);
     assert!(idle_ms(Preset::Endurance, Class::Io) <= idle_ms(Preset::Balanced, Class::Io));
-    assert_eq!(DEVICES.len(), 2);
 }
 
 /// Apply each timeout once, then again on a preset change.
@@ -129,11 +120,11 @@ fn the_idle_timeout_follows_the_preset() {
 fn the_timeout_is_applied_once_and_follows_the_preset() {
     let mut sim = Sim::new();
     let mut t = Tracked::new();
-    assert_eq!(look(&mut t, &io(), &mut sim, Preset::Balanced), vec![Change::Applied(5_000)]);
+    assert_eq!(look(&mut t, Class::Io, &mut sim, Preset::Balanced), vec![Change::Applied(5_000)]);
     assert_eq!(sim.pm.borrow().idle_timeout_ms(), 5_000);
-    assert_eq!(look(&mut t, &io(), &mut sim, Preset::Balanced), vec![]);
-    assert_eq!(look(&mut t, &io(), &mut sim, Preset::Endurance), vec![Change::Applied(1_000)]);
-    assert_eq!(look(&mut t, &io(), &mut sim, Preset::Performance), vec![Change::Applied(0)]);
+    assert_eq!(look(&mut t, Class::Io, &mut sim, Preset::Balanced), vec![]);
+    assert_eq!(look(&mut t, Class::Io, &mut sim, Preset::Endurance), vec![Change::Applied(1_000)]);
+    assert_eq!(look(&mut t, Class::Io, &mut sim, Preset::Performance), vec![Change::Applied(0)]);
     assert_eq!(sim.pm.borrow().idle_timeout_ms(), 0);
 }
 
@@ -143,15 +134,15 @@ fn the_timeout_is_applied_once_and_follows_the_preset() {
 fn the_service_sees_a_device_autosuspend() {
     let mut sim = Sim::new();
     let mut t = Tracked::new();
-    look(&mut t, &io(), &mut sim, Preset::Endurance);
+    look(&mut t, Class::Io, &mut sim, Preset::Endurance);
     sim.advance(999);
-    assert_eq!(look(&mut t, &io(), &mut sim, Preset::Endurance), vec![]);
+    assert_eq!(look(&mut t, Class::Io, &mut sim, Preset::Endurance), vec![]);
     sim.advance(1_000);
     assert!(sim.pm.borrow().is_suspended());
     assert_eq!(sim.chip.borrow().suspends, 1);
-    let seen = look(&mut t, &io(), &mut sim, Preset::Endurance);
+    let seen = look(&mut t, Class::Io, &mut sim, Preset::Endurance);
     assert_eq!(seen, vec![Change::Record { t_ms: 1_000, event: Event::AutoSuspend, arg: 0 }]);
-    assert_eq!(look(&mut t, &io(), &mut sim, Preset::Endurance), vec![], "each record once");
+    assert_eq!(look(&mut t, Class::Io, &mut sim, Preset::Endurance), vec![], "each record once");
 }
 
 /// Wakelock records remain in event order, including refusals and lapses.
@@ -161,7 +152,7 @@ fn records_come_oldest_first_and_once() {
     let mut sim = Sim::new();
     *sim.pm.borrow_mut() = RuntimePm::new(Quota::new(1, 60_000), 0);
     let mut t = Tracked::new();
-    look(&mut t, &io(), &mut sim, Preset::Performance);
+    look(&mut t, Class::Io, &mut sim, Preset::Performance);
     let (a, refused) = {
         let mut pm = sim.pm.borrow_mut();
         let a = pm.hold(ms(10), 100).unwrap();
@@ -170,7 +161,7 @@ fn records_come_oldest_first_and_once() {
     };
     assert!(refused);
     sim.advance(200);
-    let seen = look(&mut t, &io(), &mut sim, Preset::Performance);
+    let seen = look(&mut t, Class::Io, &mut sim, Preset::Performance);
     assert_eq!(
         seen,
         vec![
@@ -187,14 +178,14 @@ fn records_come_oldest_first_and_once() {
 fn overwritten_records_are_counted() {
     let mut sim = Sim::new();
     let mut t = Tracked::new();
-    look(&mut t, &io(), &mut sim, Preset::Performance);
+    look(&mut t, Class::Io, &mut sim, Preset::Performance);
     for i in 0..(RECORDS as u32 + 4) {
         let mut pm = sim.pm.borrow_mut();
         let id = pm.hold(ms(i as u64), 10).unwrap();
         let _ = pm.release(ms(i as u64), id);
     }
     let recorded = sim.stats(PM_STAT_RECORDED).unwrap() as usize;
-    let seen = look(&mut t, &io(), &mut sim, Preset::Performance);
+    let seen = look(&mut t, Class::Io, &mut sim, Preset::Performance);
     assert_eq!(seen[0], Change::Lost((recorded - RECORDS) as u32));
     assert_eq!(seen.len(), 1 + RECORDS);
     assert!(matches!(seen[RECORDS], Change::Record { event: Event::Release, .. }), "the newest last");
@@ -207,10 +198,10 @@ fn an_unreachable_device_is_reported_once() {
     let mut sim = Sim::new();
     sim.up = false;
     let mut t = Tracked::new();
-    assert_eq!(look(&mut t, &monitor(), &mut sim, Preset::Endurance), vec![Change::Unreachable]);
-    assert_eq!(look(&mut t, &monitor(), &mut sim, Preset::Endurance), vec![]);
+    assert_eq!(look(&mut t, Class::Monitor, &mut sim, Preset::Endurance), vec![Change::Unreachable]);
+    assert_eq!(look(&mut t, Class::Monitor, &mut sim, Preset::Endurance), vec![]);
     sim.up = true;
-    assert_eq!(look(&mut t, &monitor(), &mut sim, Preset::Endurance), vec![Change::Applied(15_000)]);
+    assert_eq!(look(&mut t, Class::Monitor, &mut sim, Preset::Endurance), vec![Change::Applied(15_000)]);
 }
 
 /// A backwards record counter reveals that the driver restarted and its timeout must be applied again.
@@ -219,12 +210,12 @@ fn an_unreachable_device_is_reported_once() {
 fn a_restarted_driver_gets_its_timeout_again() {
     let mut sim = Sim::new();
     let mut t = Tracked::new();
-    look(&mut t, &io(), &mut sim, Preset::Balanced);
+    look(&mut t, Class::Io, &mut sim, Preset::Balanced);
     sim.pm.borrow_mut().hold(ms(1), 10).unwrap();
-    look(&mut t, &io(), &mut sim, Preset::Balanced);
+    look(&mut t, Class::Io, &mut sim, Preset::Balanced);
     sim.restart();
     assert_eq!(sim.pm.borrow().idle_timeout_ms(), 0);
-    let seen = look(&mut t, &io(), &mut sim, Preset::Balanced);
+    let seen = look(&mut t, Class::Io, &mut sim, Preset::Balanced);
     assert_eq!(seen, vec![Change::Restarted, Change::Applied(5_000)]);
     assert_eq!(sim.pm.borrow().idle_timeout_ms(), 5_000);
 }
@@ -279,7 +270,7 @@ mod once_only {
         assert!(c.reboot().is_err());
         assert_eq!(sent.get(), 2, "reboot");
         sent.set(0);
-        assert!(c.state(0).is_err());
+        assert!(c.sched_hz().is_err());
         assert_eq!(sent.get(), 3, "an idempotent reader is resent");
     }
 }
@@ -387,55 +378,73 @@ fn stamped(name: &str, perms: u8) -> u32 {
     rt::grant_badge(&format!("{}{name}", rt::ENDPOINT_PREFIX), perms).unwrap()
 }
 
-/// Each device has a distinct key based on its position in the family table.
-#[test]
-fn every_tracked_device_has_its_own_key() {
-    let keys: Vec<_> = DEVICES.iter().map(|d| rt::device_key(d.name).expect("a device of the family")).collect();
-    let mut sorted = keys.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(sorted.len(), DEVICES.len());
-    assert_eq!(DEVICES.len(), rt::DEVICES.len(), "the family and the service track the same devices");
-    assert!(keys.iter().all(|k| *k != 0), "0 is no device");
+fn held(pool: &[(usize, u32)]) -> ([Option<Grant<usize>>; MAX_DEVICES], usize) {
+    devices::resolve(|i| pool.get(i as usize).copied())
 }
 
-/// Resolve by grant key regardless of pool order. Reject unrelated interfaces and keys without a class.
-/// Canary: position-based lookup swaps the two device handles.
+/// Two devices of one class and a third the service has no name for: each is found, in pool order.
+/// Canary: `pw-devices-canary` keeps one device a class, as a fixed list does.
 #[test]
-fn the_endpoints_are_found_by_key_whatever_their_pool_order() {
-    let gpio = stamped("gpio", CLASS_EXEC);
-    let ina = stamped("ina", CLASS_EXEC);
-    let pool = |i: u32| match i {
-        0 => Some((10, 9)),
-        1 => Some((11, ina)),
-        2 => Some((12, 0)),
-        3 => Some((13, gpio)),
-        5 => Some((15, rt::device_key("gpio").unwrap() << rt::KEY_SHIFT)),
-        _ => None,
+fn every_granted_device_is_found() {
+    let pool = [
+        (10, 9),
+        (11, stamped("monitor-ina", CLASS_EXEC)),
+        (12, 0),
+        (13, stamped("io-gpio", CLASS_EXEC)),
+        (15, stamped("io-gpio", CLASS_EXEC) & !u32::from(CLASS_READ)),
+        (16, stamped("io-rng", CLASS_EXEC)),
+    ];
+    let (found, excess) = held(&pool);
+    let want = [(11, Class::Monitor), (13, Class::Io), (16, Class::Io)].map(|(handle, class)| Grant { handle, class });
+    assert_eq!(found.iter().flatten().copied().collect::<Vec<_>>(), want);
+    assert_eq!(excess, 0);
+    assert_eq!(held(&[]), ([None; MAX_DEVICES], 0));
+}
+
+/// The grants past `POWER_DEVICES` are counted, not dropped in silence.
+#[test]
+fn excess_devices_are_counted() {
+    let pool: Vec<_> = (0..MAX_DEVICES + 2).map(|h| (h, stamped("monitor-x", CLASS_EXEC))).collect();
+    let (found, excess) = held(&pool);
+    assert!(found.iter().all(Option::is_some));
+    assert_eq!(excess, 2);
+}
+
+/// The class is a fact of the endpoint's name; a badge of another interface is no device.
+#[test]
+fn a_badge_carries_the_class() {
+    assert_eq!(rt::badge_class(stamped("io-rng", CLASS_EXEC)), Some(Class::Io));
+    assert_eq!(rt::badge_class(stamped("monitor-ina", CLASS_WRITE)), Some(Class::Monitor));
+    assert_eq!(rt::endpoint_device("endpoint.pm-io-usb-hub"), Some((Class::Io, "usb-hub")));
+    assert_eq!(rt::device_named("pm-io-rng"), Some((Class::Io, "rng")));
+    assert_eq!(rt::kernel_badge(Class::Io, CLASS_EXEC), stamped("io-rng", CLASS_EXEC), "the kernel's own call reads as a grant");
+    for target in ["endpoint.pm-rng", "endpoint.pm-io-", "endpoint.pm-disk-a", "endpoint.powermon"] {
+        assert_eq!(rt::grant_badge(target, CLASS_EXEC), None, "{target}");
+    }
+    for badge in [0, 0x101, 0x201, 9, u32::MAX] {
+        assert_eq!(rt::badge_class(badge), None, "{badge:#x}");
+    }
+}
+
+/// The name is for a person: cut at eight bytes and at the first that does not print.
+#[test]
+fn a_device_says_its_name() {
+    let name = |n: &str| {
+        let pm = RuntimePm::new(Quota::new(1, 1), 0).named(n);
+        let (b, len) = rt::device_name(pm.stat(PM_STAT_NAME, 0).unwrap());
+        String::from_utf8(b[..len].to_vec()).unwrap()
     };
-    let found = devices::resolve(pool);
-    let at = |name| DEVICES.iter().position(|d| d.name == name).unwrap();
-    assert_eq!(found[at("gpio")], Some(13));
-    assert_eq!(found[at("ina")], Some(11));
-    assert!(found[DEVICES.len()..].iter().all(|h| h.is_none()));
-}
-
-/// An ungranted device must not be mistaken for another device.
-#[test]
-fn a_device_without_a_grant_is_absent() {
-    let gpio = stamped("gpio", CLASS_EXEC);
-    let found = devices::resolve(|i| (i == 4).then_some((14, gpio)));
-    let at = |name| DEVICES.iter().position(|d| d.name == name).unwrap();
-    assert_eq!(found[at("gpio")], Some(14));
-    assert_eq!(found[at("ina")], None);
-    assert_eq!(devices::resolve(|_| None), [None; devices::MAX_DEVICES]);
+    assert_eq!(name("rng"), "rng");
+    assert_eq!(name("longer-than-eight"), "longer-t");
+    assert_eq!(name("a\x1b[2J"), "a");
+    assert_eq!(name(""), "");
 }
 
 /// The power service observes via `stats` and controls `set_idle_timeout`. A caller wakelock needs act rights.
 /// Canary: stamping `CLASS_ALL` regardless of rights wrongly allows `hold`.
 #[test]
 fn the_stamped_classes_allow_observing_and_controlling_but_not_holding() {
-    let badge = stamped("gpio", CLASS_EXEC);
+    let badge = stamped("io-gpio", CLASS_EXEC);
     assert_eq!(badge as u8, CLASS_READ | CLASS_EXEC);
     let mut pm = RuntimePm::new(Quota::new(4, 60_000), 0);
     let mut chip = Chip::default();
@@ -444,7 +453,7 @@ fn the_stamped_classes_allow_observing_and_controlling_but_not_holding() {
     assert!(srv.set_idle_timeout(1_000).is_ok());
     let held = srv.hold(1_000);
     assert!(!held.is_ok(), "a wakelock is acting for a caller: the class is not carried");
-    let w = stamped("gpio", CLASS_EXEC | CLASS_WRITE);
+    let w = stamped("io-gpio", CLASS_EXEC | CLASS_WRITE);
     let mut srv = PmServer { pm: &mut pm, dev: &mut chip, now_ns: 0, classes: w as u8 };
     assert!(srv.hold(1_000).is_ok());
 }

@@ -62,6 +62,25 @@ accessors! {
     u64, read64, write64, "ldr {v:x}, [{a}]",  "str {v:x}, [{a}]";
 }
 
+/// Every access before it, to memory of any type or to a device, before every one after it, for all CPUs.
+/// `fence(SeqCst)` is less: on riscv64 it leaves out what the hart sees as I/O (`fence rw, rw`).
+#[inline(always)]
+pub fn mb() {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: a barrier; it touches no memory or register the caller sees.
+    unsafe {
+        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
+    }
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: a barrier; it touches no memory or register the caller sees.
+    unsafe {
+        core::arch::asm!("fence iorw, iorw", options(nostack, preserves_flags));
+    }
+    // x86_64: `mfence` or a locked instruction. Either empties the write-combining buffers too.
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+}
+
 #[inline(always)]
 pub fn wmb() {
     azos_common::order_insn!("fence w, o", "dmb oshst", core::sync::atomic::compiler_fence(Ordering::SeqCst));

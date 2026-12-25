@@ -3,13 +3,16 @@
 //! Kernel `Sensor` host, one instance per badge. `READ` is the authority. The badge names a granted sensor.
 //! A reading is the newest sample, with the stamp it was acquired. A record that does not fit a reply (a LiDAR scan, a camera frame) is `UNSUPPORTED`.
 
-use azos_abi::cap::CapPerms;
-use azos_devif::sensor::{Sample, TYPES};
+use azos_abi::cap::{ty, CapHandle, CapPerms, HandleWord, CAP_NULL};
+use azos_abi::vdso::VTP_SENSOR_SLOTS;
+use azos_caps::{cap::{sweep_epoch, swept_epoch, CapTable}, cap_store};
+use azos_common::hook::AtomicFn;
+use azos_devif::sensor::{Channel, Sample};
 use azos_devif::{outcome, Out};
-use azos_drv_base::sensors::{self, ReadError};
-
-use azos_abi::error::Status;
-use azos_abi::sensor_sample::instance::{ENCODER, ODOM};
+use azos_drv_base::instances::Lease;
+use azos_drv_base::sensors::{self, ReadError, Sensor, Stream};
+use azos_mm::vdso::{SlotUpdate, VDSO_SENSOR_DATA_MAX};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::caller::Caller;
 
@@ -20,13 +23,22 @@ pub(crate) fn ring_served(badge: u32) -> bool {
 
 pub struct SensorServer(pub Caller);
 
+impl SensorServer {
+    /// The sensor the badge names, or what a call on it answers.
+    fn sensor(&self) -> Result<Lease<'static, Sensor>, u32> {
+        let past = self.0.badge as usize >= sensors::INSTANCES;
+        sensors::get(self.0.badge).ok_or(if past { outcome::BAD_ARGUMENT } else { outcome::NOT_READY })
+    }
+}
+
 impl azos_devif::Sensor for SensorServer {
     fn read(&self) -> Out<Sample> {
         if let Err(o) = self.0.gate::<Sample>(CapPerms::READ) {
             return o;
         }
-        let Some(sensor) = sensors::get(self.0.badge) else {
-            return Out::err(if (self.0.badge as usize) < sensors::INSTANCES { outcome::NOT_READY } else { outcome::BAD_ARGUMENT });
+        let sensor = match self.sensor() {
+            Ok(s) => s,
+            Err(code) => return Out::err(code),
         };
         match sensor.read() {
             Ok(s) => Out::ok(s),
@@ -35,40 +47,96 @@ impl azos_devif::Sensor for SensorServer {
         }
     }
 
+    fn describe(&self, index: u32) -> Out<Channel> {
+        if let Err(o) = self.0.gate::<Channel>(CapPerms::READ) {
+            return o;
+        }
+        match self.sensor() {
+            Ok(s) => s.channels().get(index as usize).map_or(Out::err(outcome::UNSUPPORTED), |c| Out::ok(c.describe())),
+            Err(code) => Out::err(code),
+        }
+    }
+
     fn bind_vdso(&mut self) -> Out<bool> {
         if let Err(o) = self.0.gate::<bool>(CapPerms::READ) {
             return o;
         }
-        if self.0.badge >= TYPES {
+        let Some(slot) = STREAMS.get(self.0.badge as usize) else {
             return Out::err(outcome::BAD_ARGUMENT);
-        }
+        };
+        let sensor = sensors::get(self.0.badge);
         // CANARY, never in a real build: the bind skips the image's answer.
-        // A producer this image does not build leaves the slot vacant, and a bind would have the timer publish a slot nothing feeds.
-        if !cfg!(feature = "vdso-bind-canary") && sensors::get(self.0.badge).is_none() {
+        // A producer this image does not build leaves the number vacant, and a bind would promise a slot nothing feeds.
+        if !cfg!(feature = "vdso-bind-canary") && sensor.is_none() {
             return Out::err(outcome::NOT_READY);
         }
-        match bind_sensor(self.0.tid, self.0.badge) {
-            Ok(published) => Out::ok(published),
-            Err(_) => Out::err(outcome::NOT_READY),
+        let Some(stream) = sensor.and_then(|s| s.stream()) else {
+            return Out::ok(false);
+        };
+        if word_reads(self.0.tid, self.0.ep) != Some(true) {
+            return Out::ok(false);
         }
+        slot.set(Some(stream));
+        let bound = azos_sched::scheduler::current_task_vdso_facts()
+            .is_some_and(|f| azos_mm::vdso::task_page_bind_sensor(f.idx, self.0.tid, self.0.badge, self.0.ep));
+        if bound { Out::ok(true) } else { Out::err(outcome::NOT_READY) }
     }
 }
 
-/// Types the timer interrupt can sample: encoder and odometry, both lock-free.
-pub(crate) fn isr_sampled(t: u32) -> bool {
-    matches!(t, ENCODER | ODOM)
+/// The stream behind each slot of the per-task page, set at a bind: the timer interrupt copies from it and cannot take the
+/// registry's lock.
+static STREAMS: [AtomicFn<&'static Stream>; VTP_SENSOR_SLOTS] = [const { AtomicFn::new() }; VTP_SENSOR_SLOTS];
+
+/// Per task slot, the revocations its page waits to see swept before a slot word is believed again. 0: it waits for none.
+static AWAITED: [AtomicU64; azos_limits::MAX_TASKS] = [const { AtomicU64::new(0) }; azos_limits::MAX_TASKS];
+
+/// Whether this tick may believe the slot words of the task in slot `idx`. Asked once a tick, before a word is loaded.
+pub fn settled(idx: usize) -> bool {
+    // `swept` first: a revocation counted between the two loads reads as one in flight.
+    let swept = swept_epoch();
+    AWAITED.get(idx).is_some_and(|a| settle(a, swept, sweep_epoch()))
 }
 
-/// Publish sensor type `t` into the caller's vDSO page. `Ok(true)` when the
-/// timer samples it, `Ok(false)` when it has no interrupt-safe source.
-fn bind_sensor(tid: u32, t: u32) -> Result<bool, Status> {
-    let Some(f) = azos_sched::scheduler::current_task_vdso_facts() else {
-        return Err(Status::Invalid);
-    };
-    if !azos_mm::vdso::task_page_bind_sensor(f.idx, tid, t) {
-        return Err(Status::NotFound);
+/// While a revocation is swept, a slot below the revoked one still has a live word. A tick waits for the sweep of what it
+/// saw made, never for one made later: a program that revokes in a loop delays another's slots by a sweep at a time and
+/// cannot stop them. A revocation made during such a wait takes effect one tick after its own sweep.
+pub(crate) fn settle(awaited: &AtomicU64, swept: u64, cleared: u64) -> bool {
+    let waits = awaited.load(Ordering::Relaxed);
+    if swept == cleared {
+        if waits != 0 {
+            awaited.store(0, Ordering::Relaxed);
+        }
+        return true;
     }
-    Ok(isr_sampled(t))
+    if waits != 0 && swept < waits {
+        return false;
+    }
+    awaited.store(cleared, Ordering::Relaxed);
+    waits != 0
+}
+
+/// Whether the endpoint capability `cap` of `tid` lets it read, by its slot word alone, so an interrupt can ask. `None`
+/// when no table can be read without its lock. A capability with a deadline or a caveat is a no: its warrant is what says,
+/// and `read` asks it.
+fn word_reads(tid: u32, cap: HandleWord) -> Option<bool> {
+    let h = CapHandle::from_word(cap).unwrap_or(CAP_NULL);
+    let w = cap_store::slot_word(cap_store::table_of(tid)?, h);
+    Some(CapTable::word_names(w, h, ty::ENDPOINT, CapPerms::READ).is_some())
+}
+
+/// The timer interrupt's copy of sensor `n` for `tid`, bound with `cap`: the stream's newest sample, with its flags and
+/// stamp. `settled` is [`settled`]'s answer for this tick.
+pub fn timer_sample(settled: bool, tid: u32, n: u32, cap: HandleWord, buf: &mut [u8; VDSO_SENSOR_DATA_MAX]) -> SlotUpdate {
+    match word_reads(tid, cap) {
+        Some(true) if settled => {}
+        // A dead word is dead whatever is being swept.
+        Some(false) => return SlotUpdate::Revoked,
+        _ => return SlotUpdate::Unchanged,
+    }
+    match STREAMS.get(n as usize).and_then(AtomicFn::get).map(|s| s.latest()) {
+        Some((seq, s)) if seq != 0 => SlotUpdate::Sample { len: s.copy_to(buf), flags: s.flags, acq_ns: s.acq_ns },
+        _ => SlotUpdate::Unchanged,
+    }
 }
 
 pub const ROW: crate::row::Hosted =

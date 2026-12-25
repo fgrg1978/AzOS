@@ -13,10 +13,10 @@ fn frame_is_counted(phys: usize) -> bool {
 }
 
 /// Give up a cleared leaf's count of `phys`, and free the frame if it was the last. After the shootdown: another holder that goes meanwhile must not be the last one while a CPU still translates here.
-fn drop_leaf_count(phys: usize) -> bool {
+fn drop_leaf_count(books: pmm::Books, phys: usize) -> bool {
     let last = crate::cow::page_decref(phys);
     if last {
-        pmm::free_page(PhysAddr::new(phys));
+        pmm::free_page_of(PhysAddr::new(phys), books);
     }
     last
 }
@@ -31,7 +31,7 @@ pub fn unmap_user_and_free(pt_phys: usize, vaddr: usize) -> bool {
         Some((counted, _)) => {
             // Shoot down before the free: another hart must not read a frame already reissued.
             user_shootdown(pt_phys, vaddr & !(PAGE_SIZE - 1), PAGE_SIZE);
-            counted != 0 && drop_leaf_count(counted)
+            counted != 0 && drop_leaf_count(pmm::Books::Kernel, counted)
         }
     }
 }
@@ -41,7 +41,7 @@ pub const UNMAP_BATCH_PAGES: usize = 32;
 pub const UNMAP_GATHER_PAGES: usize = PAGE_SIZE / core::mem::size_of::<usize>();
 
 pub fn unmap_user_range_and_free(pt_phys: usize, start: usize, end: usize) -> u32 {
-    unmap_user_range(pt_phys, start, end, true, &mut [])
+    unmap_user_range(pt_phys, start, end, Some(pmm::Books::Kernel), &mut [])
 }
 
 /// A span of an unmapped range whose written pages the sweep reports: bit `i` of `bits` is its `i`-th part, of `memobj::written_part` pages: a page each up to 64.
@@ -64,21 +64,21 @@ impl WrittenSpan {
     }
 }
 
-/// [`unmap_user_range_and_free`], and the pages of each `spans` entry the cleared leaves had written.
-pub fn unmap_user_range_and_free_tracking(pt_phys: usize, start: usize, end: usize, spans: &mut [WrittenSpan]) -> u32 {
-    unmap_user_range(pt_phys, start, end, true, spans)
+/// [`unmap_user_range_and_free`] for the program of `books`, and the pages of each `spans` entry the cleared leaves had written.
+pub fn unmap_user_range_and_free_tracking(pt_phys: usize, start: usize, end: usize, spans: &mut [WrittenSpan], books: pmm::Books) -> u32 {
+    unmap_user_range(pt_phys, start, end, Some(books), spans)
 }
 
 /// No frame is freed. A level-1 leaf in the range goes too.
 pub fn unmap_user_range_keep(pt_phys: usize, start: usize, end: usize) {
-    unmap_user_range(pt_phys, start, end, false, &mut []);
+    unmap_user_range(pt_phys, start, end, None, &mut []);
 }
 
 /// [`unmap_user_range_keep`], and which of the pages were written, as [`WrittenSpan`] tells it.
 pub fn unmap_user_range_written(pt_phys: usize, va: usize, pages: usize) -> u64 {
     let end = va.saturating_add(pages.saturating_mul(PAGE_SIZE));
     let mut span = [WrittenSpan { start: va & !(PAGE_SIZE - 1), end, bits: 0 }];
-    unmap_user_range(pt_phys, va, end, false, &mut span);
+    unmap_user_range(pt_phys, va, end, None, &mut span);
     span[0].bits
 }
 
@@ -112,11 +112,12 @@ pub fn shootdown_user_range(root: usize, va: usize, len: usize) {
     let _ = user_shootdown(root, va, len);
 }
 
-fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool, spans: &mut [WrittenSpan]) -> u32 {
+/// `free`: whose books the frames are in; none are freed without.
+fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: Option<pmm::Books>, spans: &mut [WrittenSpan]) -> u32 {
     // A locked row's region is cleared whole, and never freed.
     let mut freed: u32 = 0;
-    if free {
-        freed = release_megas(pt_phys, start, end);
+    if let Some(books) = free {
+        freed = release_megas(books, pt_phys, start, end);
     } else {
         clear_user_megas(pt_phys, start, end);
     }
@@ -141,7 +142,7 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool, spans:
         let mut cleared = false;
         let mut i = 0;
         while i < frames.len() && va < end {
-            if let Some((counted, written)) = take_user_leaf(pt_phys, va, free) {
+            if let Some((counted, written)) = take_user_leaf(pt_phys, va, free.is_some()) {
                 cleared = true;
                 if written {
                     spans.iter_mut().for_each(|s| s.note(va));
@@ -159,7 +160,7 @@ fn unmap_user_range(pt_phys: usize, start: usize, end: usize, free: bool, spans:
             }
         }
         for &f in &frames[..n] {
-            freed = freed.saturating_add(u32::from(drop_leaf_count(f)));
+            freed = freed.saturating_add(u32::from(free.is_some_and(|books| drop_leaf_count(books, f))));
         }
     }
     freed
@@ -472,11 +473,11 @@ impl ExecFreeze {
         changed
     }
 
-    /// The freeze proved the frames are the caller's own.
-    pub fn abort(self) {
+    /// The freeze proved the frames are the caller's own, so `books` are the caller's too.
+    pub fn abort(self, books: pmm::Books) {
         let (pt, start, end) = (self.pt, self.start, self.end);
         drop(self);
-        unmap_user_range_and_free(pt, start, end);
+        unmap_user_range_and_free_tracking(pt, start, end, &mut [], books);
     }
 }
 
@@ -573,8 +574,14 @@ fn take_leaf0(pt_phys: usize, vaddr: usize, free: bool, defer: bool) -> Took {
     Took::Cleared { counted: if counted { ARCH.pte_phys(old) } else { 0 }, split, written: leaf_written(old) }
 }
 
-/// Refused whole while any hart still translates through it: a reissued frame faults in kernel text.
+/// [`destroy_user_pagetable_of`] for tables no program ran on: a refused free is the kernel's.
 pub fn destroy_user_pagetable(pt_phys: usize) -> CpuMask {
+    destroy_user_pagetable_of(pt_phys, pmm::Books::Kernel)
+}
+
+/// `books`: whose frames the leaves name; the tables are the kernel's.
+/// Refused whole while any hart still translates through it: a reissued frame faults in kernel text.
+pub fn destroy_user_pagetable_of(pt_phys: usize, books: pmm::Books) -> CpuMask {
     if pt_phys == 0 { return CpuMask::EMPTY; }
     // Out of the roster before the first frame is freed. A refused teardown leaks the root.
     meta_set_merged(pt_phys, false);
@@ -623,7 +630,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> CpuMask {
                     if crate::resv::ENABLED && ARCH.pte_perms(l1).user
                         && !locked_region_frame(ARCH.pte_phys(l1))
                     {
-                        let _ = free_mega_frames(ARCH.pte_phys(l1));
+                        let _ = free_mega_frames(books, ARCH.pte_phys(l1));
                     }
                     continue;
                 }
@@ -651,7 +658,7 @@ pub fn destroy_user_pagetable(pt_phys: usize) -> CpuMask {
                     };
                     // No CPU is on this root: `root_holders` above.
                     if user_leaf_is_counted(l0, tramp_phys) {
-                        let _ = drop_leaf_count(ARCH.pte_phys(l0));
+                        let _ = drop_leaf_count(books, ARCH.pte_phys(l0));
                     }
                 }
                 pmm::free_page(PhysAddr::new(u_l0));
@@ -1059,26 +1066,26 @@ pub fn demote_all_user_megas(pt_phys: usize) -> bool {
     ok
 }
 
-fn free_mega_frames(base: usize) -> u32 {
+fn free_mega_frames(books: pmm::Books, base: usize) -> u32 {
     let mut n = 0u32;
     for i in 0..entries_per_table() {
         let pa = base + i * PAGE_SIZE;
-        n += u32::from(frame_is_counted(pa) && drop_leaf_count(pa));
+        n += u32::from(frame_is_counted(pa) && drop_leaf_count(books, pa));
     }
     n
 }
 
-fn free_user_mega(pt_phys: usize, block_va: usize) -> u32 {
+fn free_user_mega(books: pmm::Books, pt_phys: usize, block_va: usize) -> u32 {
     let Some((slot, w)) = promoted_leaf(pt_phys, block_va) else { return 0 };
     if crate::pt::pt_cas(slot, w, ARCH.pte_empty()).is_err() {
         return 0;
     }
     user_shootdown(pt_phys, block_va, MEGA_SIZE);
-    free_mega_frames(ARCH.pte_phys(w))
+    free_mega_frames(books, ARCH.pte_phys(w))
 }
 
 /// A block that cannot be split stays mapped.
-fn release_megas(pt_phys: usize, start: usize, end: usize) -> u32 {
+fn release_megas(books: pmm::Books, pt_phys: usize, start: usize, end: usize) -> u32 {
     if !crate::resv::ENABLED {
         return 0;
     }
@@ -1087,7 +1094,7 @@ fn release_megas(pt_phys: usize, start: usize, end: usize) -> u32 {
     while b < end {
         if promoted_leaf(pt_phys, b).is_some() {
             if b >= start && b + MEGA_SIZE <= end {
-                freed = freed.saturating_add(free_user_mega(pt_phys, b));
+                freed = freed.saturating_add(free_user_mega(books, pt_phys, b));
             } else {
                 let _ = split_user_mega(pt_phys, b);
             }

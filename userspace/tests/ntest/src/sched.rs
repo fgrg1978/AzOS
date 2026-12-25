@@ -20,7 +20,7 @@ use crate::{now_ns, report_steps, run_child, steps_code, until, Deadline, Tap};
 /// `SYS_SCHEDCTL`'s ranges, which `azos_abi` does not export: a fair priority is `12..31` (12 the most favoured), a band
 /// level is below 12 (11 the lowest).
 const FAIR_TOP: u32 = 12;
-const FAIR_LAST: u32 = 30;
+pub(crate) const FAIR_LAST: u32 = 30;
 const BAND_LEVEL: u32 = 11;
 
 const STACK: usize = 8 * 1024;
@@ -41,7 +41,8 @@ fn start(i: usize, entry: sys::ThreadEntry, arg: u64) -> Result<(), ThreadError>
     let Some(ctid) = CTID.get(i) else { return Err(ThreadError::Invalid) };
     ctid.store(u32::MAX, O::Release);
     let top = core::ptr::addr_of_mut!(STACKS) as usize + (i + 1) * STACK;
-    match sys::thread::create(entry, top, arg, ctid.as_ptr()) {
+    // SAFETY: a slot is started again only after `join` saw its word cleared; the word is a static.
+    match unsafe { sys::thread::create_with_tls(entry, top, arg, ctid.as_ptr(), 0) } {
         Ok(_handle) => Ok(()),
         Err(e) => {
             ctid.store(0, O::Release);
@@ -93,6 +94,12 @@ fn fair_last() -> Result<(), SchedError> {
 pub fn run(t: &mut Tap) {
     yields(t);
     rt_gaps(t);
+    let code = run_child(b"sched", b"rtfill", RT_CHILD_MS);
+    t.check(b"rt threads fill every cpu at the first call", code == 0, code);
+    let code = run_child(b"sched", b"overrun", RT_CHILD_MS);
+    t.check(b"an rt thread that never sleeps loses the band past its budget, also moved to another cpu", code == 0, code);
+    let code = run_child(b"sched", b"dlspin", RT_CHILD_MS);
+    t.check(b"a deadline thread that never sleeps is off the cpu once its budget is gone", code == 0, code);
     no_warrant(t);
     for order in &ORDERS {
         exit_order(t, order);
@@ -103,6 +110,9 @@ pub fn run(t: &mut Tap) {
 pub fn child(mode: &[u8]) {
     match mode {
         b"rt" => sys::exit(rt_child()),
+        b"rtfill" => sys::exit(rt_fill()),
+        b"overrun" => sys::exit(overrun_child()),
+        b"dlspin" => sys::exit(dlspin_child()),
         b"norights" => sys::exit(norights()),
         b"leadexit" => lead(true),
         b"leadlast" => lead(false),
@@ -150,6 +160,7 @@ fn fresh(page: &sys::TaskPage) -> Option<sys::VdsoTaskCounters> {
 /// A yield that returns without switching while a peer is ready counts no voluntary switch: the voluntary count of this
 /// thread over a window of nothing but yields must rise. A kernel built without `SCHED_SWITCH_COUNTERS` counts none, so
 /// that check is not made there.
+// covers: SYS_YIELD good race
 fn yields(t: &mut Tap) {
     let page = match sys::vdso_task_map() {
         Ok(p) => p,
@@ -195,11 +206,7 @@ const PERIOD_NS: u64 = 100_000_000;
 /// A job straddling the budget's grid is charged into two periods: two spins and a tick of charge stay in the budget.
 const SPIN_NS: u64 = 20_000_000;
 const ROUNDS: usize = 6;
-/// Admission books a thread on the CPU it runs on or not at all, and ring 3 cannot name a CPU. So a refused spinner asks
-/// again on a grid of `PERIOD_NS`: the admitted ones spin from `HOLD_NS` before each point to `HOLD_NS` after it, and the
-/// refused one, which wakes at the point, is placed on a CPU none of them booked.
-const TRIES: usize = 20;
-const HOLD_NS: u64 = 8_000_000;
+const GATE_LOOK_NS: u64 = 5_000_000;
 /// The leader, the stamper and the spinners within the smallest `GROUP_THREADS_MAX`.
 const RT_MAX: usize = 14;
 const STAMPER: usize = RT_MAX;
@@ -212,8 +219,6 @@ const STAMPS: usize = 4096;
 /// 0 unknown, 1 admitted and read back as real time, 2 admitted but a fair change was taken, else the refusal word.
 static RT_SAID: [AtomicU64; RT_MAX] = [const { AtomicU64::new(0) }; RT_MAX];
 static RT_GATE: AtomicU32 = AtomicU32::new(0);
-/// Where the admission grid starts.
-static RT_GRID: AtomicU64 = AtomicU64::new(0);
 static RT_T0: AtomicU64 = AtomicU64::new(0);
 static RT_WARRANT: AtomicU64 = AtomicU64::new(0);
 static WIN_S: [AtomicU64; RT_MAX * ROUNDS] = [const { AtomicU64::new(0) }; RT_MAX * ROUNDS];
@@ -225,47 +230,38 @@ static NSTAMP: AtomicU32 = AtomicU32::new(0);
 const SAID_RT: u64 = 1;
 const SAID_FAIR: u64 = 2;
 
-/// The first point of the admission grid at least `ahead` away.
-fn grid_point(ahead: u64) -> u64 {
-    let base = RT_GRID.load(O::Acquire);
-    let past = now_ns().saturating_add(ahead).saturating_sub(base) / PERIOD_NS;
-    base.saturating_add((past + 1) * PERIOD_NS)
-}
-
 fn spin_until(ns: u64) {
     while now_ns() < ns {
         core::hint::spin_loop();
     }
 }
 
-/// Ask for the band until a CPU has room, `TRIES` times at most: what `RT_SAID` holds.
-fn declare(warrant: CapRef<'_, Endpoint>) -> u64 {
-    for _ in 0..TRIES {
-        match rt(BAND_LEVEL, BUDGET_NS, PERIOD_NS, warrant) {
-            Ok(()) => return if fair_last() == Err(SchedError::Busy) { SAID_RT } else { SAID_FAIR },
-            Err(SchedError::Busy) => {
-                let _ = sys::time::sleep_until(grid_point(0));
-            }
-            Err(e) => return e.word() as u64,
-        }
+/// Ask for the band once, with `budget_ns` in each period: what `RT_SAID` holds. A caller whose CPU is full is taken to one with room.
+fn declare(budget_ns: u64) -> u64 {
+    let Some(warrant) = CapRef::<Endpoint>::from_raw(RT_WARRANT.load(O::Acquire) as sys::HandleWord) else { return sys::E_INVAL as u64 };
+    match rt(BAND_LEVEL, budget_ns, PERIOD_NS, warrant) {
+        Ok(()) if fair_last() == Err(SchedError::Busy) => SAID_RT,
+        Ok(()) => SAID_FAIR,
+        Err(e) => e.word() as u64,
     }
-    SchedError::Busy.word() as u64
 }
 
-extern "C" fn spinner(_: u64, _: u64, i: u64) -> ! {
-    let i = (i as usize).min(RT_MAX - 1);
-    let warrant = CapRef::<Endpoint>::from_raw(RT_WARRANT.load(O::Acquire) as sys::HandleWord);
-    let said = warrant.map_or(sys::E_INVAL as u64, declare);
+/// Thread `i` of the check says how its declaration went and sleeps until the gate opens.
+fn admitted(i: usize, budget_ns: u64) {
+    let said = declare(budget_ns);
     RT_SAID[i].store(said, O::Release);
     if said != SAID_RT {
         sys::thread_exit(0);
     }
     let d = Deadline::in_ms(WAIT_MS);
     while RT_GATE.load(O::Acquire) == 0 && !d.expired() {
-        let point = grid_point(HOLD_NS);
-        let _ = sys::time::sleep_until(point - HOLD_NS);
-        spin_until(point + HOLD_NS);
+        let _ = sys::time::sleep_for(GATE_LOOK_NS);
     }
+}
+
+extern "C" fn spinner(_: u64, _: u64, i: u64) -> ! {
+    let i = (i as usize).min(RT_MAX - 1);
+    admitted(i, BUDGET_NS);
     let t0 = RT_T0.load(O::Acquire);
     if t0 == 0 {
         sys::thread_exit(0);
@@ -338,6 +334,8 @@ const RT_STEPS: [&[u8]; 5] = [
 /// Its whole run: the spinners' admission, `ROUNDS` periods and every join.
 const RT_CHILD_MS: u64 = 3 * WAIT_MS;
 
+// covers: SYS_SCHEDCTL good
+// covers: SCHEDCTL_CLASS_RT good
 fn rt_gaps(t: &mut Tap) {
     let code = run_child(b"sched", b"rt", RT_CHILD_MS);
     report_steps(t, b"the rt child reported", code, &RT_STEPS);
@@ -350,7 +348,6 @@ fn rt_child() -> i32 {
     let cpus = online();
     let n = cpus.min(RT_MAX);
     RT_WARRANT.store(warrant.raw() as u64, O::Release);
-    RT_GRID.store(now_ns(), O::Release);
     let started = (0..n).take_while(|&i| start(i, spinner, i as u64).is_ok()).count();
     let said = until(WAIT_MS, || RT_SAID[..started].iter().all(|s| s.load(O::Acquire) != 0));
     let admitted = RT_SAID[..started].iter().filter(|s| s.load(O::Acquire) == SAID_RT).count();
@@ -387,8 +384,148 @@ fn rt_child() -> i32 {
     ])
 }
 
+// Real-time threads until every CPU is full.
+
+/// Three fit on a CPU, four never do.
+const FILL_PER_CPU: usize = 3;
+const FILL_NS: u64 = 27_000_000;
+
+extern "C" fn filler(_: u64, _: u64, i: u64) -> ! {
+    admitted((i as usize).min(RT_MAX - 1), FILL_NS);
+    sys::thread_exit(0)
+}
+
+// covers: SYS_SCHEDCTL err:Busy
+/// Threads that fill the machine exactly, one after the other: each is admitted at its first call, wherever it ran when it asked, and one
+/// more is `Busy` and still fair. Kernel fault: a thread is asked for on its own CPU alone and refused with others free (canary
+/// `rt-admit-own-cpu-canary`). 0, or `0x60` and the thread refused, or what else failed.
+fn rt_fill() -> i32 {
+    let Some(warrant) = time_warrant() else { return 0x51 };
+    RT_WARRANT.store(warrant.raw() as u64, O::Release);
+    let (room, mut code) = (online() * FILL_PER_CPU, 0);
+    for i in 0..room.min(RT_MAX) {
+        if start(i, filler, i as u64).is_err() || !until(WAIT_MS, || RT_SAID[i].load(O::Acquire) != 0) {
+            return 0x52;
+        }
+        if RT_SAID[i].load(O::Acquire) != SAID_RT {
+            code = 0x60 + i as i32;
+            break;
+        }
+    }
+    if code == 0 && room <= RT_MAX && !(declare(BUDGET_NS) == SchedError::Busy.word() as u64 && fair_last().is_ok()) {
+        code = 0x53;
+    }
+    RT_GATE.store(1, O::Release);
+    code
+}
+
+// A real-time thread that never sleeps, on the one CPU left with room.
+
+/// More than a whole period, so more than `BUDGET_NS` of one wherever it starts.
+const OVERRUN_NS: u64 = 2 * PERIOD_NS;
+/// What each overrunner said: 0 nothing yet, admitted, demoted (or held off, for a deadline thread), never stopped, else the
+/// refusal word.
+static OVER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const OVER_IN: u64 = 1;
+const OVER_DEMOTED: u64 = 2;
+const OVER_KEPT: u64 = 3;
+
+/// Books a CPU and sleeps on it, so the CPU has no room and is idle.
+extern "C" fn holder(_: u64, _: u64, i: u64) -> ! {
+    RT_SAID[(i as usize).min(RT_MAX - 1)].store(declare(BUDGET_NS), O::Release);
+    while RT_GATE.load(O::Acquire) == 0 {
+        let _ = sys::time::sleep_until(now_ns().saturating_add(PERIOD_NS));
+    }
+    sys::thread_exit(0)
+}
+
+/// Asks once, then spins with no call that sleeps. The second waits awake while the first holds the free CPU, so it runs on
+/// a booked one and its admission moves it.
+extern "C" fn overrunner(_: u64, _: u64, i: u64) -> ! {
+    let i = (i as usize).min(1);
+    let d = Deadline::in_ms(WAIT_MS);
+    while i == 1 && OVER[0].load(O::Acquire) <= OVER_IN && !d.expired() {
+        core::hint::spin_loop();
+    }
+    let warrant = CapRef::<Endpoint>::from_raw(RT_WARRANT.load(O::Acquire) as sys::HandleWord);
+    let asked = warrant.map_or(sys::E_INVAL as u64, |w| rt(BAND_LEVEL, BUDGET_NS, PERIOD_NS, w).map_or_else(|e| e.word() as u64, |()| OVER_IN));
+    OVER[i].store(asked, O::Release);
+    if asked == OVER_IN {
+        spin_until(now_ns().saturating_add(OVERRUN_NS));
+        OVER[i].store(if fair_last().is_ok() { OVER_DEMOTED } else { OVER_KEPT }, O::Release);
+    }
+    sys::thread_exit(0)
+}
+
+/// 0 when both overrunners were admitted at their first call and demoted; else which part failed.
+fn overrun_child() -> i32 {
+    let Some(warrant) = time_warrant() else { return 0x51 };
+    let holders = online().min(RT_MAX) - 1;
+    RT_WARRANT.store(warrant.raw() as u64, O::Release);
+    let started = (0..holders).take_while(|&i| start(i, holder, i as u64).is_ok()).count();
+    let booked = || RT_SAID[..holders].iter().all(|s| s.load(O::Acquire) == SAID_RT);
+    if started != holders || !until(WAIT_MS, booked) {
+        return 0x52;
+    }
+    for i in 0..OVER.len() {
+        if start(holders + i, overrunner, i as u64).is_err() || !until(WAIT_MS, || OVER[0].load(O::Acquire) != 0) {
+            return 0x53;
+        }
+    }
+    let ended = (0..OVER.len()).fold(true, |ok, i| join(holders + i, WAIT_MS) && ok);
+    RT_GATE.store(1, O::Release);
+    let ended = (0..holders).fold(ended, |ok, i| join(i, WAIT_MS) && ok);
+    let lost = |i: usize| OVER[i].load(O::Acquire) == OVER_DEMOTED;
+    match (lost(0), lost(1), ended) {
+        (true, true, true) => 0,
+        (false, _, _) => 0x54,
+        (_, false, _) => 0x55,
+        _ => 0x56,
+    }
+}
+
+// A deadline thread that never sleeps, admitted on the CPU it runs on.
+
+/// Spins after its admission with no call that sleeps. The widest step of the clock it saw is the time it was off the CPU.
+extern "C" fn dl_spinner(_: u64, _: u64, _: u64) -> ! {
+    let asked = match CapRef::<Endpoint>::from_raw(RT_WARRANT.load(O::Acquire) as sys::HandleWord) {
+        Some(warrant) => sys::sched::schedule(Class::Deadline { prio: BAND_LEVEL, runtime_ns: BUDGET_NS, period_ns: PERIOD_NS, warrant })
+            .map_or_else(|e| e.word() as u64, |()| OVER_IN),
+        None => sys::E_INVAL as u64,
+    };
+    let mut said = asked;
+    if asked == OVER_IN {
+        let mut prev = now_ns();
+        let end = prev.saturating_add(OVERRUN_NS);
+        let mut widest = 0;
+        while prev < end {
+            let x = now_ns();
+            widest = x.saturating_sub(prev).max(widest);
+            prev = x;
+        }
+        said = if widest >= (PERIOD_NS - BUDGET_NS) / 2 { OVER_DEMOTED } else { OVER_KEPT };
+    }
+    OVER[0].store(said, O::Release);
+    sys::thread_exit(0)
+}
+
+/// 0 when the thread was admitted and held off for the rest of its period; else which part failed.
+fn dlspin_child() -> i32 {
+    let Some(warrant) = time_warrant() else { return 0x61 };
+    RT_WARRANT.store(warrant.raw() as u64, O::Release);
+    if start(0, dl_spinner, 0).is_err() || !join(0, WAIT_MS) {
+        return 0x62;
+    }
+    match OVER[0].load(O::Acquire) {
+        OVER_DEMOTED => 0,
+        OVER_KEPT => 0x63,
+        _ => 0x64,
+    }
+}
+
 // A class change without the warrant.
 
+// covers: SYS_SCHEDCTL right
 fn no_warrant(t: &mut Tap) {
     let code = run_child(b"sched", b"norights", WAIT_MS);
     t.check(b"a promotion without the time warrant is refused, the class unchanged", code == 0, code);
@@ -448,6 +585,7 @@ extern "C" fn member(_: u64, _: u64, i: u64) -> ! {
 
 /// End three threads in `order`: after each end the count drops by one, the others still run, and it is back at the
 /// end.
+// covers: SYS_THREAD_EXIT good race
 fn exit_order(t: &mut Tap, order: &[usize; 3]) {
     let m0 = members();
     for i in 0..3 {
@@ -519,6 +657,7 @@ fn lead(by_exit: bool) -> ! {
 }
 
 /// The leader's end waits for its threads: they run on after it, and the process ends with the last of them.
+// covers: SYS_EXIT good race
 fn leader_first(t: &mut Tap) {
     let code = run_child(b"sched", b"leadexit", WAIT_MS);
     t.check(b"threads run on after their leader ends (SYS_EXIT of the last)", code == isize::from(LAST_CODE), code);

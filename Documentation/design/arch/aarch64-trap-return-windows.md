@@ -129,17 +129,3 @@ Source: `kernel/src/entry/aarch64/asm/trap_entry.S`,
 
 Source: `kernel/src/entry/aarch64/asm/context_switch.S`,
 `kernel/src/entry/aarch64/boot_hooks.rs`, `kernel/src/entry/aarch64/trap.rs`.
-
-## 6. Regression probe
-
-The opt-in kernel feature `irq-in-syscall-probe` adds a reserved syscall number
-that the entry intercepts before dispatch. Its own `enable_all` starts the
-clock, and it spins reading the generic timer across several timer ticks with
-interrupts enabled. A return tail without the mask would wedge, or corrupt
-another task's kernel stack, on a nested interrupt in the window; a clean return
-after many ticks is evidence that the window is closed, not proof from one
-non-crash. The feature is shared with riscv64 and is not part of any default
-build.
-
-Source: `kernel/Cargo.toml` (`irq-in-syscall-probe`),
-`kernel/src/entry/aarch64/trap.rs`, `kernel/src/entry/riscv64/trap.rs`.

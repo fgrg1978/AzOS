@@ -224,7 +224,7 @@ pub fn install(model: EnergyModel, mode: EnergyMode, seams: Seams) -> bool {
 }
 
 /// The live policy: what user space may change at run time within the
-/// kernel's limits (`azos_energy::policy`, set through the `power` endpoint).
+/// kernel's limits (`azos_energy::policy`, set through the `energypolicy` endpoint).
 /// Boots as the seams chose; the governor and idle governor read it.
 static POLICY: Policy = Policy::new(azos_energy::Governor::Fixed);
 
@@ -645,7 +645,7 @@ pub fn domain_admitted_ppm(di: usize) -> u32 {
 //
 // User space owns the policy, the kernel enforces limits: each setter checks
 // its argument against `azos_energy::policy`'s hard floors, refuses and
-// records what is outside them. Reached from the `power` endpoint.
+// records what is outside them. Reached from the `energypolicy` endpoint.
 
 /// Choose the governor (`POLICY_GOV_*`).
 pub fn policy_set_governor(gov: u32) -> Result<(), Refusal> {
@@ -679,18 +679,18 @@ pub fn policy_set_power_cap(domain: u32, mw: u32) -> Result<(), Refusal> {
     POLICY.set_power_cap(model(), domain, mw, domain_admitted_ppm(domain as usize))
 }
 
-/// Park the CPUs of `mask` and unpark the others.
-pub fn policy_set_parked(mask: u64) -> Result<(), Refusal> {
+/// Park the CPUs of `bits` in word `word` and unpark the others of that word.
+pub fn policy_set_parked(word: u32, bits: u64) -> Result<(), Refusal> {
     let mut ppm = [0u32; 64];
     for (c, p) in ppm.iter_mut().enumerate().take(super::ncpu().min(64)) {
         *p = super::rt::ADMITTED_PPM[c].load(Ordering::Relaxed);
     }
-    POLICY.set_parked(model(), mask, &ppm)
+    POLICY.set_parked(model(), word, bits, &ppm)
 }
 
-/// Map QoS class `class` to the domains of `domains`.
-pub fn policy_set_qos_domains(class: u32, domains: u32) -> Result<(), Refusal> {
-    POLICY.set_qos_domains(model(), class, domains)
+/// Map QoS class `class` to the domains of `bits` in word `word`.
+pub fn policy_set_qos_domains(class: u32, word: u32, bits: u64) -> Result<(), Refusal> {
+    POLICY.set_qos_domains(model(), class, word, bits)
 }
 
 /// Hand over the signed topology's `[degrade.NAME]` rows (level, enter
@@ -724,8 +724,8 @@ pub fn policy_report_battery(soc_pct: u32, level: u32) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// The policy state word `sel` (`POLICY_STATE_*`), `None` for an unknown one.
-pub fn policy_state(sel: u64) -> Option<u64> {
+/// The policy state word `sel` (`POLICY_STATE_*`, or a `policy_sel`), `None` for an unknown one.
+pub fn policy_state(sel: u32) -> Option<u64> {
     POLICY.state_word(model(), mode(), domain_opp, sel)
 }
 

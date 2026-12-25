@@ -47,9 +47,6 @@ SKIP_DIRS = {"target", "third_party", ".git", "node_modules"}
 # Files that read an lx fact the row holds, and why they stay wired to lx.
 LX_WIRED = {
     driver_envs.ROWS: "the row itself",
-    "userspace/services/compmgr/src/tree.rs": "the class servers' argument block (LX_MODULES_PER_SERVER)",
-    "userspace/services/compmgr/src/main.rs": "the class servers' argument block (LX_MODULES_PER_SERVER)",
-    "tests/host/compmgr-tests/src/lib.rs": "the class servers' argument block (LX_MODULES_PER_SERVER)",
     "tests/host/syscall-tests/src/module_window_tests.rs": "asserts the row's window is Kconfig's",
     "crates/core/syscall/src/module_window.rs": "the native .az module host's window (no foreign row)",
     "userspace/drivers/ina_drv/src/az.rs": "a native .az module host places in that window",

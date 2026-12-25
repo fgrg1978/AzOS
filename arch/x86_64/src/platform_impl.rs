@@ -24,7 +24,20 @@ impl ArchPlatform for X86_64 {
     }
     const KERNEL_HALF_IN_USER_ROOT: bool = false;
     const KERNEL_ROOT_SEPARATE: bool = false;
+    /// The lower half of a 48-bit address.
+    const DEVICE_REACH: usize = 1 << 47;
     const ELF_MACHINE: u16 = 0x3e;
+
+    // mov dword [at], 0; mov dword [0], 0
+    fn store_then_fault(at: u32) -> [u32; 6] {
+        [0x0025_04c7 | at << 24, at >> 8, 0xc700_0000, 0x0000_2504, 0, 0]
+    }
+
+    fn user_elf_flags(&self) -> u32 { 0 }
+    /// Below the page `sysret` may not return from (`mmu::user_top`).
+    fn user_half_end(&self) -> usize {
+        crate::mmu::user_top(crate::mmu::levels()) - azos_arch_api::PAGE_SIZE
+    }
     /// `syscall` leaves RIP (RCX) past itself.
     #[inline(always)]
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 {
@@ -271,6 +284,16 @@ impl ArchPlatform for X86_64 {
         }, "x86_64: user_tp_forget_selectors: FS/GS selectors")
     }
 
+    #[inline]
+    unsafe fn user_copy(&self, dst: *mut u8, src: *const u8, n: usize) -> bool {
+        // SAFETY: the caller's contract.
+        unsafe { crate::user_copy::copy(dst, src, n) }
+    }
+
+    fn user_copy_recovery(&self, pc: usize) -> Option<usize> {
+        crate::user_copy::recovery(pc)
+    }
+
     type UserAccess = UserAccess;
 
     #[inline]
@@ -280,6 +303,11 @@ impl ArchPlatform for X86_64 {
             mmu::cpu::stac();
         }
         UserAccess
+    }
+
+    #[inline]
+    fn user_access_open(&self) -> bool {
+        on_x86!(mmu::smap_on() && cpu::rflags() & cpu::features::RFLAGS_AC != 0, "x86_64: user_access_open: RFLAGS.AC")
     }
 }
 

@@ -22,8 +22,30 @@ mod mmu;
 #[path = "../../../../arch/riscv/src/ext/pmp.rs"]
 mod pmp;
 
+#[expect(dead_code, reason = "the tests read the decode and the area size, not the allocation alignment")]
+#[path = "../../../../arch/riscv/src/fp/vinsn.rs"]
+mod vinsn;
+
+/// A page nobody may touch, or only write, is not a leaf: the hart would walk it as a page table, or fault on the reserved word.
+#[test]
+fn leaf_needs_read_or_execute() {
+    use mmu::{is_leaf_shape, Pte, PteFlags};
+    let (r, w, x) = (PteFlags::READ, PteFlags::WRITE, PteFlags::EXEC);
+    for ok in [r, r | w, r | x, r | w | x, x] {
+        assert!(is_leaf_shape(ok | PteFlags::USER) && Pte::new(0x8000_0000, ok | PteFlags::VALID).is_leaf(), "{ok:?}");
+    }
+    for bad in [PteFlags::empty(), w, w | x] {
+        assert!(!is_leaf_shape(bad | PteFlags::USER | PteFlags::ACCESSED), "{bad:?}");
+    }
+    assert!(!Pte::new(0x8000_0000, PteFlags::VALID | PteFlags::USER).is_leaf(), "this is what a page with no permission would be");
+}
+
 #[cfg(test)]
 mod rv;
+#[cfg(test)]
+mod satp_mode;
+#[cfg(test)]
+mod vinsn_decode;
 #[cfg(test)]
 use rv::trap as rv_trap;
 
@@ -52,8 +74,7 @@ fn riscv_spawn_registers() {
 #[cfg(test)]
 mod rv_frame {
     use super::rv_trap::{TrapFrame, INTERRUPT_BIT};
-    use azos_abi::exit_note::code as es;
-    use azos_arch_api::{Frame, TrapClass};
+    use azos_arch_api::{FaultKind, Frame, TrapClass};
 
     fn frame(scause: usize, sstatus: u64) -> TrapFrame {
         TrapFrame { regs: [0; 32], sepc: 0, sstatus, scause: scause as u64, stval: 0 }
@@ -89,15 +110,46 @@ mod rv_frame {
         }
     }
 
+    /// Cause 19 alone is the hardware's; the privilege it came from decides who pays.
+    #[test]
+    fn cause_19_is_hardware() {
+        use azos_arch_api::ras::{Action, BadAddr};
+        for cause in 0..32usize {
+            assert_eq!(frame(cause, 0).hw_error().is_some(), cause == 19, "scause {cause}");
+        }
+        assert_eq!(frame(19, 0).hw_error().map(|e| (e.action(), e.addr)), Some((Action::EndTask, BadAddr::Unknown)));
+        assert_eq!(frame(19, 1 << 8).hw_error().map(|e| e.action()), Some(Action::Halt));
+        let mut s_mode = frame(19, 1 << 8);
+        s_mode.stval = 0x9000;
+        assert_eq!(s_mode.hw_error().map(|e| e.addr), Some(BadAddr::Kernel(0x9000)));
+    }
+
     #[test]
     fn user_fault_note_has_cause() {
         for (cause, note) in [
-            (0, es::FAULT_ALIGNMENT), (4, es::FAULT_ALIGNMENT), (6, es::FAULT_ALIGNMENT),
-            (1, es::FAULT_ACCESS), (5, es::FAULT_ACCESS), (7, es::FAULT_ACCESS),
-            (3, es::FAULT_DEBUG),
-            (2, es::FAULT_INSTRUCTION), (10, es::FAULT_INSTRUCTION),
+            (0, FaultKind::Alignment), (4, FaultKind::Alignment), (6, FaultKind::Alignment),
+            (1, FaultKind::Access), (5, FaultKind::Access), (7, FaultKind::Access),
+            (3, FaultKind::Debug),
+            (2, FaultKind::Instruction), (10, FaultKind::Instruction),
         ] {
             assert_eq!(frame(cause, 0).user_kill_status(), Some(note), "scause {cause}");
+        }
+    }
+
+    /// Privileged spec 20241101: cause 18 is a software check (`stval` 2 landing pad, 3
+    /// shadow stack), cause 19 a hardware error. Canary `rv-cause-ill-default`.
+    #[test]
+    fn software_check_and_hardware_error_have_their_own_kinds() {
+        for (cause, stval, note) in [
+            (18, 2, FaultKind::LandingPad),
+            (18, 3, FaultKind::ShadowStack),
+            (18, 0, FaultKind::Instruction),
+            (18, 7, FaultKind::Instruction),
+            (19, 0, FaultKind::HardwareError),
+            (19, 0xdead, FaultKind::HardwareError),
+        ] {
+            let f = TrapFrame { stval, ..frame(cause, 0) };
+            assert_eq!(f.user_kill_status(), Some(note), "scause {cause} stval {stval:#x}");
         }
     }
 }
@@ -133,7 +185,10 @@ mod clock_scale;
 // rollback (`sysregs::el1_alignment_fault`).
 #[cfg(test)]
 mod esr_align;
-// aarch64: EL0 abort and SError triage (`sysregs::el0_abort`, `serror_verdict`).
+// aarch64: EL0 abort and SError triage (`sysregs::el0_abort`, `serror_verdict`) and the kind a task ends with (`trap.rs`).
+#[cfg(test)]
+#[path = "../../../../arch/aarch64/src/trap.rs"]
+mod a64_trap;
 #[cfg(test)]
 mod esr_el0;
 
@@ -221,6 +276,67 @@ mod plic_map_tests {
 #[expect(dead_code, reason = "the host tests exercise shootdown selection without issuing fences")]
 #[path = "../../../../arch/riscv/src/tlb.rs"]
 mod tlb;
+
+#[expect(dead_code, reason = "the host has no interrupt file: the tests use the mailbox and the identity rule")]
+#[path = "../../../../arch/riscv/src/ext/ipi.rs"]
+mod ipi;
+
+#[cfg(test)]
+mod ipi_mailbox {
+    use super::ipi::{identity, take_wake, Remote, Request};
+    use azos_percpu::{AtomicCpuSet, CpuSet};
+
+    type Wide = CpuSet<3, 192>;
+
+    fn set(ids: &[usize]) -> Wide {
+        let mut m = Wide::EMPTY;
+        for &c in ids {
+            m.set(c);
+        }
+        m
+    }
+
+    /// Each target reads what was posted and is owed until it has done it; a CPU the request does not name does nothing.
+    #[test]
+    fn fence_done_before_answer() {
+        let (pending, req) = (AtomicCpuSet::<3, 192>::new(), Request::new());
+        for r in [
+            Remote::Space { root: 0x8123_4000, va: 0x7000, len: usize::MAX, asid: 0xffff },
+            Remote::Space { root: 0x8123_4000, va: 0, len: 0x3000, asid: 0 },
+            Remote::KernelPage(usize::MAX & !0xfff),
+            Remote::Fetch,
+        ] {
+            req.post(&pending, &set(&[1, 130]), r);
+            assert!(!req.serve(&pending, 64, |_| panic!("not named")));
+            for cpu in [130, 1] {
+                assert!(req.serve(&pending, cpu, |got| {
+                    assert_eq!(got, r);
+                    assert!(pending.test(cpu), "answered before the fence");
+                }));
+                assert!(!pending.test(cpu));
+                assert!(!req.serve(&pending, cpu, |_| panic!("answered once")));
+            }
+            assert!(pending.is_empty());
+        }
+    }
+
+    /// The identity alone is no wake: a device that reaches the file raises it with nothing in the mailbox.
+    #[test]
+    fn empty_mailbox_wakes_nobody() {
+        let wake = AtomicCpuSet::<3, 192>::new();
+        assert!(!take_wake(&wake, 5));
+        wake.set(5);
+        assert!(!take_wake(&wake, 6));
+        assert!(take_wake(&wake, 5));
+        assert!(!take_wake(&wake, 5), "one wake, once");
+    }
+
+    /// QEMU virt: 96 sources, 255 identities: 97 is the IPI's. Files the sources fill have none to give.
+    #[test]
+    fn identity_follows_the_sources() {
+        assert_eq!([identity(97, 256), identity(255, 256), identity(256, 256)], [97, 255, 0]);
+    }
+}
 
 /// The shootdown's scan bound: one past the highest hart ever noted, never
 /// lowered, blind to ids it cannot index. Canary: `--features
@@ -531,10 +647,10 @@ mod aarch64_monitor_words {
 
     fn all_perms() -> Vec<PagePerms> {
         let mut v = Vec::new();
-        for bits in 0..32u32 {
+        for bits in 0..64u32 {
             for mem in [MemType::WB, MemType::WC, MemType::NC, MemType::Device] {
                 let (write, exec, user) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-                v.push(PagePerms { read: true, write, exec, user, mem, accessed: bits & 8 != 0, dirty: bits & 16 != 0 });
+                v.push(PagePerms { read: true, write, exec, user, mem, accessed: bits & 8 != 0, dirty: bits & 16 != 0, guarded: bits & 32 != 0 });
             }
         }
         v
@@ -564,7 +680,7 @@ mod aarch64_monitor_words {
 
     #[test]
     fn a_contiguous_run_member_is_refused() {
-        let p = PagePerms { read: true, write: true, exec: false, user: false, mem: MemType::WB, accessed: true, dirty: false };
+        let p = PagePerms { read: true, write: true, exec: false, user: false, mem: MemType::WB, accessed: true, dirty: false, guarded: false };
         if CONT_PAGES > 1 {
             for k in 0..CONT_PAGES {
                 assert_eq!(verdict(make_contig_leaf(CONT_SIZE * 4, k, p).unwrap(), 0), Some("leaf with the contiguous hint"));
@@ -579,7 +695,8 @@ mod aarch64_monitor_words {
 #[cfg(test)]
 mod aarch64_boot_window {
     use super::aarch64_mmu::{
-        boot_device_block, boot_device_window, boot_tail_blocks, BootBlock, GRANULE_16K, GRANULE_4K, GRANULE_64K,
+        boot_device_block, boot_device_window, boot_alias_extension_tables, boot_window_holes, BootBlock, Granule, GRANULE_16K, GRANULE_16K_WIDE, GRANULE_4K,
+        GRANULE_4K_WIDE, GRANULE_64K,
     };
 
     const GIB: u64 = 1 << 30;
@@ -598,23 +715,39 @@ mod aarch64_boot_window {
         }
     }
 
+    /// `(first, count)` of the blocks that are not RAM, checked to be one run.
+    fn holes(g: Granule, base: u64, ram: &[(u64, u64)]) -> (usize, usize) {
+        let v: Vec<_> = boot_window_holes(g, base, |s, e| ram.iter().any(|r| r.0 < e && s < r.1)).collect();
+        assert!(v.windows(2).all(|w| w[1].0 == w[0].0 + 1), "{v:?}");
+        (v.first().map_or(0, |h| h.0), v.len())
+    }
+
     #[test]
     fn the_tail_past_ram_is_whole_blocks_above_the_end() {
         // QEMU raspi3b: /memory = 0..0x3C00_0000, 2 MiB blocks at 4 KiB.
-        assert_eq!(boot_tail_blocks(GRANULE_4K, 0, 0x3C00_0000), (480, 32));
+        assert_eq!(holes(GRANULE_4K, 0, &[(0, 0x3C00_0000)]), (480, 32));
         // QEMU virt, 128 MiB at 1 GiB: block indices are within the gigabyte's L2.
-        assert_eq!(boot_tail_blocks(GRANULE_4K, GIB, GIB + 128 * MIB), (64, 448));
+        assert_eq!(holes(GRANULE_4K, GIB, &[(GIB, GIB + 128 * MIB)]), (64, 448));
         // A block that holds the end of RAM stays RAM.
-        assert_eq!(boot_tail_blocks(GRANULE_4K, 0, 0x3C00_0001), (481, 31));
-        // RAM fills the window, or the end is outside it: nothing.
-        assert_eq!(boot_tail_blocks(GRANULE_4K, 0, GIB).1, 0);
-        assert_eq!(boot_tail_blocks(GRANULE_4K, GIB, GIB).1, 0);
+        assert_eq!(holes(GRANULE_4K, 0, &[(0, 0x3C00_0001)]), (481, 31));
+        // RAM fills the window: nothing.
+        assert_eq!(holes(GRANULE_4K, 0, &[(0, GIB)]).1, 0);
         // Never the first block (the image's, under the level-3 table).
-        assert_eq!(boot_tail_blocks(GRANULE_4K, 0, 4096), (1, 511));
+        assert_eq!(holes(GRANULE_4K, 0, &[(0, 4096)]), (1, 511));
         // 16 KiB: 32 MiB blocks, in root slot 0 with the device gigabyte.
-        assert_eq!(boot_tail_blocks(GRANULE_16K, 0, 0x3C00_0000), (30, 2));
+        assert_eq!(holes(GRANULE_16K, 0, &[(0, 0x3C00_0000)]), (30, 2));
         // 64 KiB: a 512 MiB block holds the end of RAM, nothing is left over.
-        assert_eq!(boot_tail_blocks(GRANULE_64K, 0, 0x3C00_0000).1, 0);
+        assert_eq!(holes(GRANULE_64K, 0, &[(0, 0x3C00_0000)]).1, 0);
+    }
+
+    #[test]
+    fn hole_between_banks_leaves_window() {
+        // Raspberry Pi 5: 4 MiB between the banks, at the top of the first gigabyte.
+        assert_eq!(holes(GRANULE_4K, 0, &[(0, 0x3FC0_0000), (GIB, 8 * GIB)]), (510, 2));
+        // RAM on both sides of it.
+        assert_eq!(holes(GRANULE_4K, 0, &[(0, 256 * MIB), (512 * MIB, GIB)]), (128, 128));
+        let at: Vec<_> = boot_window_holes(GRANULE_4K, GIB, |s, _| s != GIB + 4 * MIB).collect();
+        assert_eq!(at, [(2, GIB + 4 * MIB)], "index and address name the same block");
     }
 
     /// A Raspberry Pi 5's debug PL011 (`uart10`, the CPU's 0x10_7d00_1000 per
@@ -647,6 +780,39 @@ mod aarch64_boot_window {
         assert_eq!(boot_device_block(GRANULE_4K, 0, 1 << 39), BootBlock::OutOfRange);
         assert_eq!(boot_device_block(GRANULE_16K, 0, 1 << 39), BootBlock::OutOfRange);
         assert!(matches!(boot_device_block(GRANULE_64K, 0, 1 << 39), BootBlock::Shared { .. }));
+    }
+
+    /// The input range picks the levels and the split of an address over them (Arm ARM D8.2: 9, 11 and 13 bits a level).
+    #[test]
+    fn wide_range_adds_a_level() {
+        for (g, levels, root, tsz) in [
+            (GRANULE_4K, 3, 512, 25), (GRANULE_16K, 3, 8, 25), (GRANULE_64K, 3, 64, 16),
+            (GRANULE_4K_WIDE, 4, 512, 16), (GRANULE_16K_WIDE, 3, 2048, 17),
+        ] {
+            assert_eq!((g.levels(), g.root_entries(), g.tsz()), (levels, root, tsz), "{g:?}");
+            let top = (1usize << g.va_bits) - g.page_size();
+            assert_eq!(g.vpn(top, levels - 1), root - 1, "{g:?}: the last page is under the last root entry");
+            assert_eq!(g.vpn(top | g.kernel_va_offset() as usize, levels - 1), root - 1, "{g:?}: and so is its upper alias");
+            assert_eq!(g.kernel_va_offset(), (!0u64) << g.va_bits, "{g:?}");
+        }
+        // RAM and the image window of a four-level build lie under two root entries.
+        let g = GRANULE_4K_WIDE;
+        assert_eq!((g.vpn(0x4008_0000, 3), g.vpn(1 << 47, 3)), (0, 256));
+        assert_eq!((Granule::for_page_shift(12, false), Granule::for_page_shift(12, true)), (GRANULE_4K, g));
+        assert_eq!(Granule::for_page_shift(16, true), Granule::for_page_shift(16, false));
+    }
+
+    /// The boot tables are three levels in every build. Mutation: take the whole input range for their reach, and RAM past
+    /// 512 GiB overwrites the entries of the first gigabytes.
+    #[test]
+    fn boot_tables_stop_three_levels() {
+        const TIB: u64 = 1 << 40;
+        assert_eq!([GRANULE_4K, GRANULE_4K_WIDE, GRANULE_16K, GRANULE_16K_WIDE, GRANULE_64K].map(|g| g.boot_reach().trailing_zeros()),
+            [39, 39, 39, 47, 48]);
+        assert_eq!(boot_alias_extension_tables(GRANULE_4K_WIDE, GIB, GIB, 4 * TIB), 510, "root entries 2 to 511 of the third level");
+        assert_eq!(boot_alias_extension_tables(GRANULE_4K_WIDE, GIB, GIB, 9 * GIB), boot_alias_extension_tables(GRANULE_4K, GIB, GIB, 9 * GIB));
+        assert_eq!(boot_device_block(GRANULE_4K_WIDE, 0, TIB), BootBlock::OutOfRange);
+        assert!(matches!(boot_device_block(GRANULE_16K_WIDE, 0, TIB), BootBlock::Own { .. }));
     }
 }
 
@@ -755,12 +921,30 @@ mod svadu {
     fn hardware_a_is_off_until_selected_and_a_is_bit_6() {
         assert_eq!(PteFlags::ACCESSED.bits(), 1 << 6);
         assert!(!svadu_on());
-        assert!(!svadu_select(true, false), "the DT lacks it");
-        assert!(!svadu_select(false, true), "Kconfig says never");
-        assert!(!svadu_on());
-        assert!(svadu_select(true, true));
+        let never = || -> isize { panic!("the firmware was asked with nothing to ask") };
+        const OK: isize = 0;
+        const NOT_SUPPORTED: isize = -2;
+        const DENIED: isize = -4;
+        // The four cases of the `svade` binding.
+        assert!(!svadu_select(true, false, false, never), "neither: software serves both");
+        assert!(!svadu_select(true, false, true, never), "svade alone");
+        assert!(svadu_select(true, true, false, never), "svadu alone is on from reset");
         assert!(svadu_on());
-        svadu_select(false, false);
+        assert!(svadu_hart_init(never), "each hart has it from reset");
+        assert!(!svadu_select(false, true, true, never), "Kconfig says never");
+        for refused in [NOT_SUPPORTED, DENIED] {
+            assert!(!svadu_select(true, true, true, || refused), "both, and the firmware refuses");
+            assert!(!svadu_on());
+            assert!(svadu_hart_init(never), "no later hart turns it on alone");
+        }
+        assert!(svadu_select(true, true, true, || OK));
+        let mut asked = 0;
+        assert!(svadu_hart_init(|| { asked += 1; OK }));
+        assert_eq!(asked, 1, "the setting is per hart: a secondary asks for its own");
+        assert!(svadu_on());
+        assert!(!svadu_hart_init(|| DENIED));
+        assert!(!svadu_on(), "one hart without it moves every hart to software");
+        svadu_select(false, false, false, never);
     }
 }
 
@@ -1082,4 +1266,21 @@ mod x86_64_tls_tests {
         assert!(!is_user_tls_base(0xFFFF_8000_0000_0000));
         assert!(!is_user_tls_base(u64::MAX));
     }
+}
+
+#[cfg(test)]
+#[path = "../../../../arch/riscv/src/cpu/errata.rs"]
+mod rv_errata;
+
+/// Mutation: ask for the vendor alone, and every later T-Head core loses its vector unit; drop the table, and a C910 runs vectors.
+#[cfg(test)]
+#[test]
+fn ghostwrite_keeps_vectors_off() {
+    use rv_errata::{ghostwrite, vector_allowed, CoreId};
+    let id = |vendor, arch, imp| Some(CoreId { vendor, arch, imp });
+    assert!(!vector_allowed(id(0x5b7, 0, 0)) && ghostwrite(id(0x5b7, 0, 0)).open().is_none(), "C9xx: closed, by a vector unit that is off");
+    for other in [id(0x5b7, 0x8000_0000_0000_0001, 0), id(0x5b7, 0, 1), id(0x489, 0, 0), id(0, 0, 0)] {
+        assert!(vector_allowed(other), "{other:?}");
+    }
+    assert!(!vector_allowed(None) && ghostwrite(None).open().is_some(), "a core without a name is not a safe one");
 }

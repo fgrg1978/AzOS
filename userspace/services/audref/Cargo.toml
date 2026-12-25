@@ -39,5 +39,5 @@ panic = "abort"
 # row in crates/core/topology/src/builder.rs). A prompt on every board: the
 # contract may run without its reference auditor.
 depends = "AUDIT"
-default = "PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE"
-start = "AUDIT && (PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE)"
+default = "PRESET_SERVER || USE_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE"
+start = "AUDIT && (PRESET_SERVER || USE_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE)"

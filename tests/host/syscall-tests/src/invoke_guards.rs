@@ -125,8 +125,8 @@ fn killed(f: impl FnOnce() -> i64) -> Option<i32> {
     }
 }
 
-/// **A flag the call does not know is `Invalid`, and a handle word past the
-/// layout is `CapStale`** as in every call, before anything is resolved. The same call without the stray
+/// **A flag the call does not know is `Invalid`, and a handle word with a stray
+/// bit is `CapStale`** as in every call, before anything is resolved. The same call without the stray
 /// bit is the control: it reads the subreaper mark.
 ///
 /// **Canary.** Drop the `opw & !(INVOKE_OP_MASK | INVOKE_FLAGS_KNOWN) != 0`
@@ -140,7 +140,7 @@ fn stray_op_handle_bit_refused() {
     assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "the control call");
     assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 17), SUBREAPER_GET, 0, 0, 0), einval, "bit 17 of the op word");
     assert_eq!(invoke(SELF, SUBREAPER_REGS | (1 << 40), SUBREAPER_GET, 0, 0, 0), einval, "bit 40 of the op word");
-    assert_eq!(invoke(SELF | (1 << 32), SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Status::CapStale.to_syscall_ret(), "a handle past 32 bits");
+    assert_eq!(invoke(SELF ^ (1 << 40), SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Status::CapStale.to_syscall_ret(), "a bit no handle has");
 }
 
 /// A word the op does not name refuses the op, in both forms. Canary `unused-words-ignored-canary`: it runs.
@@ -253,7 +253,7 @@ fn a_descriptor_must_be_readable_well_formed_and_carry_no_capability() {
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "the reserved half-word");
     put_desc(page, &with(Header::new(MSG_MAJOR, MSG_MINOR + 1, MSG_MIN_SIZE + 8)));
     // SAFETY: the 8 bytes past the descriptor, in the host's own page frame.
-    unsafe { core::ptr::write_bytes(page.add(MSG_MIN_SIZE), 0, 8) };
+    unsafe { core::ptr::write_bytes(page.add(MSG_MIN_SIZE), 0, 16) };
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "a newer minor is read");
     put_desc(page, &desc(255, 0));
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "more words than the ABI has");
@@ -312,7 +312,7 @@ fn accept_refuses_fields_it_ignores() {
         ("badge", MsgDesc { badge: 1, ..blank }), ("deadline", MsgDesc { deadline: 1, ..blank }),
         ("clock", MsgDesc { clock_id: 1, ..blank }), ("label", MsgDesc { label: 1, ..blank }),
         ("origin", MsgDesc { origin: 1, ..blank }), ("label_wide", MsgDesc { label_wide: 1, ..blank }),
-        ("endpoint", MsgDesc { endpoint: 1, ..blank }), ("a word", word), ("a capability", cap),
+        ("endpoint", MsgDesc { endpoint: 1, ..blank }), ("request", MsgDesc { request: 1, ..blank }), ("a word", word), ("a capability", cap),
     ] {
         assert_eq!(read(d), einval, "{what}");
     }
@@ -425,7 +425,7 @@ fn an_op_of_another_kind_is_einval_and_does_not_reach_the_profile() {
 fn a_domain_op_on_a_handle_that_is_not_self_is_ecapkind() {
     let _g = serial();
     host();
-    let forged = CapHandle::pack_checked(CapType::new(CapKind::Domain, 1), 1, 3).expect("handle fields fit").to_wire();
+    let forged = CapHandle::pack_checked(CapType::new(CapKind::Domain, 1), 1, 3).expect("handle fields fit").user_word(azos_sched::current_task_tid());
     assert_ne!(forged, SELF);
     assert_eq!(invoke(SELF, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), 0, "the control call");
     assert_eq!(invoke(forged, SUBREAPER_REGS, SUBREAPER_GET, 0, 0, 0), Status::CapKind.to_syscall_ret());
@@ -524,7 +524,10 @@ fn query_names_endpoint_to_server() {
     let (tid, _) = ring3();
     let query = |h: u64| {
         let mut out = SyscallOut::new();
-        assert!(crate::caps::sys_cap_info(h, azos_abi::syscall_nr::CAP_INFO_QUERY, 0, 0, &mut out) > 0);
+        let word = crate::caps::sys_cap_info(h, azos_abi::syscall_nr::CAP_INFO_QUERY, 0, 0, &mut out);
+        assert!(word > 0);
+        let place = word >> azos_abi::reserved::CAP_INFO_PLACE_SHIFT & ((1 << azos_abi::reserved::CAP_INFO_PLACE_BITS) - 1);
+        assert_eq!(place, i64::from(azos_abi::reserved::PLACE_UNTOLD), "where the server lives is not told");
         out.regs[2]
     };
     let served = endpoint_with(tid, CapPerms::READ);
@@ -956,7 +959,7 @@ fn the_port_op_answers_enodev_without_a_port_space() {
     let _g = serial();
     ring3();
     assert_eq!(azos_arch_api::ioport::PORTS, 0, "this suite's build has no port space");
-    let forged = CapHandle::pack_checked(azos_abi::cap::ty::IOPORT, 3, 7).expect("handle fields fit").to_wire();
+    let forged = CapHandle::pack_checked(azos_abi::cap::ty::IOPORT, 3, 7).expect("handle fields fit").user_word(azos_sched::current_task_tid());
     assert_eq!(invoke(forged, INVOKE_REGS | DEVICE_IOPORT_ENABLE as u64, 0, 0, 0, 0),
                Status::NoDevice.to_syscall_ret());
     let unknown = op(CapKind::Device, CLASS_DRIVER, 250) as u64;
@@ -1238,9 +1241,9 @@ fn a_mobility_class_other_than_pinned_is_refused_everywhere() {
     }
 }
 
-/// **A descriptor's minor-1 tail is zero**: `origin` and `label_wide` mean
-/// nothing yet, so a descriptor that sets one is `Invalid` in the descriptor
-/// form of `SYS_INVOKE` and on an IPC send (`sent_desc_kernel_words_clear`).
+/// **A descriptor's minor-1 tail is zero**: `label_wide` means nothing yet,
+/// and `origin` only beside `MSG_FOR`, so a descriptor that sets one is `Invalid`
+/// in the descriptor form of `SYS_INVOKE` and on an IPC send (`sent_desc_kernel_words_clear`).
 ///
 /// **Canary.** `msg-tail-ignored-canary`: a set tail passes.
 #[test]
@@ -1252,6 +1255,10 @@ fn a_descriptor_tail_is_refused_until_it_has_a_meaning() {
     put_desc(page, &desc(1, 0));
     assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), 0, "the control call");
     assert!(crate::ipc_handlers::sent_desc_kernel_words_clear(&desc(1, 0)));
+    let mut d = desc(1, 0);
+    d.request = 1;
+    put_desc(page, &d);
+    assert_eq!(invoke(SELF, DOMAIN_SUBREAPER as u64, a2, 0, 0, 0), einval, "an op has no request");
     let set: [(&str, fn(&mut MsgDesc)); 2] = [("origin", |d| d.origin = 1), ("label_wide", |d| d.label_wide = 1)];
     for (what, f) in set {
         let mut d = desc(1, 0);
@@ -1334,6 +1341,19 @@ fn handover_send_flag_is_refused() {
     assert!(sent(MSG_KEEP), "the control");
     assert!(!sent(MSG_HANDOVER));
     assert!(!sent(MSG_KEEP | MSG_HANDOVER));
+}
+
+/// **A send that states an outcome is refused** until a kernel serves it.
+///
+/// Mutant: `msg-outcome-sent`.
+#[test]
+fn kept_send_flags_are_refused() {
+    use azos_abi::reserved::{MSG_OUTCOME_SHIFT, OUTCOME_AUTHORISED, OUTCOME_CONFIRMED, OUTCOME_SENT};
+    let sent = |flags| crate::ipc_handlers::sent_desc_kernel_words_clear(&MsgDesc { flags, ..desc(1, 0) });
+    assert!(sent(0), "the control");
+    for o in [OUTCOME_AUTHORISED, OUTCOME_SENT, OUTCOME_CONFIRMED] {
+        assert!(!sent(o << MSG_OUTCOME_SHIFT), "outcome {o}");
+    }
 }
 
 /// **A creation word with the reserved retain attribute is `Invalid`** and

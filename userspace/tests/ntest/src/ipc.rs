@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Calls and replies from ring 3, the other side a child of this image: the server that dies in service, the caller
-//! stopped in a call, a deadline the server holds past and one that ends the call still queued, and a reply warrant
-//! handed to a second thread.
+//! stopped in a call, a deadline the server holds past and one that ends the call still queued, a reply warrant
+//! handed to a second thread, and a region whose creator dies while this process reads it.
 //!
 //! A child reaches its parent through `endpoint.ntest`, which the parent serves: each child is lent a badged call
 //! right at the start. A server child creates its own endpoint and moves a call right to it in its first call, its
@@ -15,9 +15,10 @@ use azos_abi::cap::{CapHandle, CAP_NULL};
 use azos_abi::exit_note::ExitNote;
 use azos_abi::ipc_msg::{CapDesc, MsgDesc, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, MSG_VERSION};
 use azos_libsys as sys;
-use sys::targets::{Domain, Endpoint};
+use sys::targets::{Domain, Endpoint, Shm};
 use sys::{Cap, CapPerms, CapRef, HandleWord, Move, Role};
 
+use crate::memory::{fill, holds, pages_used};
 use crate::{now_ns, reap, spawn, st, Tap};
 
 const HELLO: u64 = 0x6e74_0001;
@@ -25,6 +26,10 @@ const CALL: u64 = 0x6e74_0002;
 const REPORT: u64 = 0x6e74_0003;
 const ANSWER: u64 = 0x6e74_0004;
 const WRONG: u64 = 0x6e74_0bad;
+/// What the region of a creator that dies is filled with.
+const RING_TAG: u64 = 0x6e74_0005;
+/// The number the caller gives its request.
+const REQUEST: u64 = 0x6e74_5157;
 
 /// The exit codes of a server child.
 const EXIT_TOOK_CALL: i32 = 0x11;
@@ -84,7 +89,6 @@ fn start_child(mode: &[u8], meet: CapRef<'_, Endpoint>) -> Result<(Cap<Domain>, 
     let b = badge();
     let call = right(meet, b)?;
     let task = spawn(b"ipc", mode, 0, &[Move::endpoint(Role::Grant(0), call.raw() as u64, false)])?;
-    let _moved = call.into_raw();
     Ok((task, b))
 }
 
@@ -160,10 +164,12 @@ pub fn run(t: &mut Tap) {
     deadline_held(t, meet);
     deadline_queued(t, meet);
     delegated(t, meet);
+    creator_dies(t, meet);
 }
 
 /// Kernel faults: a server's death that leaves its caller blocked or answers it with something else than `PeerDied`;
 /// a capability the call moved that the death hands back while the server's table had it.
+// covers: SYS_IPC_CALL death
 fn server_dies(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
     let s = match start_server(b"die", meet, || 0) {
         Ok(s) => s,
@@ -192,6 +198,7 @@ fn server_dies(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
 }
 
 /// Kernel faults: a reply delivered to a caller that was stopped in its call, or one that blocks the server.
+// covers: SYS_IPC_REPLY death
 fn caller_dies(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
     let (task, b) = match start_child(b"caller", meet) {
         Ok(x) => x,
@@ -248,6 +255,14 @@ fn deadline_held(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
         w[1] as isize,
     );
     t.check(b"a late reply that moves a capability leaves the server a handle to it", w[1] & 2 != 0, w[1] as isize);
+    let mut m = desc([REPORT, 0, 0, 0]);
+    m.request = REQUEST;
+    let r = sys::ipc::call_msg(s.ep.as_ref(), &mut m);
+    t.check(b"an answer has the number of its request", r.is_ok() && m.request == REQUEST, word(&r));
+    let mut m = desc([REPORT, 0, 0, 0]);
+    (m.flags, m.origin) = (azos_abi::ipc_msg::MSG_FOR, 1);
+    let r = sys::ipc::call_msg(s.ep.as_ref(), &mut m);
+    t.check(b"a call made for one not in service is refused NotHolder", r == Err(IpcError::NotHolder), word(&r));
     crate::end(s.task);
 }
 
@@ -298,6 +313,7 @@ fn deadline_queued(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
 
 /// Kernel faults: a delegated warrant the delegate cannot answer with, an answer that never reaches the caller, or
 /// a thread that gave the warrant away still able to answer.
+// covers: SYS_IPC_REPLY_DELEGATE good
 fn delegated(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
     let s = match start_server(b"delegate", meet, || 0) {
         Ok(s) => s,
@@ -321,8 +337,60 @@ fn delegated(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
     crate::end(s.task);
 }
 
+/// A region a child made, wrote and shared, mapped here at the address given; the child has ended.
+fn region_of_the_dead(meet: CapRef<'_, Endpoint>) -> Result<(Cap<Shm>, usize), isize> {
+    let (task, b) = start_child(b"creator", meet)?;
+    let mut m = MsgDesc::default();
+    let Some(h) = accept_from(b, CALL, &mut m) else {
+        crate::end(task);
+        return Err(st(sys::Status::TimedOut));
+    };
+    let shm = (m.n_caps == 1).then(|| m.caps[0].handle as HandleWord).and_then(Cap::<Shm>::from_raw).ok_or(sys::E_INVAL);
+    let mapped = shm.and_then(|s| sys::mem::map(&s).map(|p| (s, p.as_ptr() as usize)).map_err(|e| e.word()));
+    let _ = sys::ipc::reply_msg(h, &mut desc([ANSWER, 0, 0, 0]));
+    let died = reap(&task, WAIT_MS).is_some();
+    crate::end(task);
+    if died { mapped } else { Err(st(sys::Status::TimedOut)) }
+}
+
+/// Bytes of other processes' memory this one uses, or -1 when it cannot be read.
+fn borrowed() -> isize {
+    let told = sys::domain::memory().ok().and_then(|m| m.get(azos_abi::invoke::MEMORY_BORROWED));
+    told.map_or(-1, |u| u.used as isize)
+}
+
+/// A child makes a region, writes it, shares it and dies while this process has it mapped. Kernel faults: a page that goes
+/// with its creator, or one counted in this process's own memory. Then ten do. Kernel fault: a death that leaves this process
+/// unable to make an endpoint or map a page. Mutant `memobj-payer-end-unsettled`.
+fn creator_dies(t: &mut Tap, meet: CapRef<'_, Endpoint>) {
+    let (own, lent) = (pages_used(), borrowed());
+    let (shm, at) = match region_of_the_dead(meet) {
+        Ok(x) => x,
+        Err(e) => return t.check(b"a region whose creator dies: mapped", false, e),
+    };
+    t.check(b"a region reads the same once its creator died", holds(at, 1, RING_TAG), at as isize);
+    let took = borrowed() - lent;
+    // One page, its header, and at most two tables for the mapping, which are this process's own.
+    let grew = pages_used() - own;
+    t.check(b"it counts as borrowed and not as this process's own", took >= sys::page_size() as isize && grew <= 2, took);
+    let freed = sys::mem::release(shm).is_ok();
+    t.check(b"until it releases the region", freed && borrowed() == lent, borrowed() - lent);
+
+    let held: [Option<Cap<Shm>>; 10] = core::array::from_fn(|_| region_of_the_dead(meet).ok().map(|(shm, _)| shm));
+    let all = held.iter().flatten().count();
+    let page = sys::mem::map_anon(sys::page_size(), sys::Prot::READ_WRITE);
+    let works = sys::ipc::create_endpoint().is_ok() && page.is_ok();
+    if let Ok(p) = page {
+        // SAFETY: the page mapped just above; nothing else names it.
+        let _ = unsafe { sys::mem::unmap_anon(p, sys::page_size()) };
+    }
+    let back = held.into_iter().flatten().fold(true, |ok, shm| sys::mem::release(shm).is_ok() && ok);
+    t.check(b"ten creators die and this process goes on", all == 10 && works && back && borrowed() == lent, all as isize);
+}
+
 pub fn child(mode: &[u8]) {
     match mode {
+        b"creator" => create_and_die(),
         b"die" => serve_die(),
         b"hold" => serve_hold(),
         b"late" => serve_late(),
@@ -382,7 +450,11 @@ fn serve_hold() -> ! {
     let left = badge != 0 && live_with(rep.caps[0].handle as HandleWord, badge);
     let words = [late as u64, u64::from(badge != 0) | u64::from(left) << 1, u64::from(badge), deadline];
     answer(r, words);
-    sys::exit(0)
+    // The numbered request; then the parent makes one that must not come, and ends this child.
+    let r = take(&mut m, 0);
+    answer(r, words);
+    let _ = take(&mut m, 0);
+    sys::exit(EXIT_CALL_RETURNED)
 }
 
 /// Accepts only once the caller's deadline is `LATE_MS` behind it: the first call it takes then must be the report.
@@ -427,7 +499,8 @@ fn serve_delegate() -> ! {
     let mut m = MsgDesc::default();
     let h = take(&mut m, 0);
     let top = core::ptr::addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
-    let Ok(thread) = sys::thread::create(delegate, top, h, core::ptr::null_mut()) else { sys::exit(EXIT_NO_CALL) };
+    // SAFETY: the one thread of this process that runs on STACK, whose top is 16-byte aligned.
+    let Ok(thread) = (unsafe { sys::thread::create_with_tls(delegate, top, h, core::ptr::null_mut(), 0) }) else { sys::exit(EXIT_NO_CALL) };
     let handed = word(&sys::ipc::reply_delegate(h, thread.as_ref()));
     let mine = answer(h, [WRONG, 0, 0, 0]);
     GO.store(1, Ordering::Release);
@@ -439,6 +512,14 @@ fn serve_delegate() -> ! {
     let r = take(&mut m, 0);
     answer(r, [handed as u64, mine as u64, DELEGATE_RC.load(Ordering::Relaxed), 0]);
     sys::exit(0)
+}
+
+/// Shares a written region with the parent and exits once the parent has it mapped.
+fn create_and_die() -> ! {
+    let Ok((shm, at)) = sys::mem::create_mapped(1, sys::SHM_RW) else { sys::exit(EXIT_NO_CALL) };
+    fill(at.as_ptr() as usize, 1, RING_TAG);
+    let r = sys::ipc::call_sharing(meeting_point(), [CALL, 0, 0, 0], shm.as_ref());
+    sys::exit(if r.is_ok() { 0 } else { EXIT_NO_CALL })
 }
 
 /// Calls the parent and waits: the parent stops it in the call.

@@ -97,8 +97,8 @@ fn lx_server_reads_is_the_registry() {
     let read = ["entropy", "sensor", "clock", "time"];
     assert_eq!(LX_SERVER_READS, read);
     assert!(read.iter().all(|n| azos_devif::by_name(n).is_some()), "a read-only interface left the registry");
-    let last = format!("{}", azos_devif::sensor::TYPES - 1);
-    let past = format!("{}", azos_devif::sensor::TYPES);
+    let last = format!("{}", azos_devif::sensor::INSTANCES_MAX - 1);
+    let past = format!("{}", azos_devif::sensor::INSTANCES_MAX);
     let rests = ["", "0", "1", last.as_str(), past.as_str(), "0x1", "0xa", "0x", "x", "-1", "+1", "1.0", ".", "4294967296"];
     let mut names: Vec<&str> = azos_devif::IFACES.iter().map(|i| i.name).collect();
     names.extend(["endpoint", "sensors", "Clock", ""]);
@@ -121,7 +121,7 @@ fn lx_server_reads_is_the_registry() {
 #[cfg(feature = "foreign-drivers-lx")]
 #[test]
 fn an_lx_class_row_holds_no_effect_capability() {
-    let row = |cap: &str| format!("format = 1\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n[task.N.ELF]\n");
+    let row = |cap: &str| format!("format = \"1.31\"\n[task.LXFS.ELF]\nlx_class = \"fs\"\ncaps = [ {cap} ]\n[task.N.ELF]\n");
     let refused = [
         "{ kind = \"endpoint\", target = \"gpio.3\", perm = \"r\" }",
         "{ kind = \"endpoint\", target = \"pwm.5\", perm = \"w\" }",

@@ -153,6 +153,46 @@ fn fork_inherits_private_charges() {
     clean();
 }
 
+/// **A program that maps more than half its share still forks.** A window is one object however many spaces map it: the child's
+/// share is the parent's, which paid already. It pays until the last of the two lets go.
+/// Mutant `file-window-charged-per-space`.
+#[test]
+fn fork_past_half_the_share() {
+    use azos_ipc::memobj::MAX_MEMOBJS_PER_DOMAIN;
+    let _g = serial();
+    clean();
+    let stride = WINDOW * PAGE_SIZE;
+    let windows = MAX_MEMOBJS_PER_DOMAIN / 2 + 1;
+    fill_file(0, windows * stride);
+    let (parent, child) = (task(7314, 51), task(7315, 52));
+    let key = |t: &Task| azos_caps::cap_store::domain_key_of(t.tid);
+    ipc_sched_shim::domain::shim_copy_domain(key(&child), key(&parent));
+    let fa = open_as(&parent, b'A', READ);
+    let maps: Vec<_> = (0..windows).map(|w| mmap_ok(&parent, fa, PAGE_SIZE, w * stride, RO, PRIVATE)).collect();
+    let forked = try_fork_to(&parent, &child);
+    assert!(forked, "the inherited windows were charged a second time");
+    assert_eq!(charged_windows(&parent), windows);
+    let room = |t: &Task| {
+        enter(t);
+        let made: Vec<_> = core::iter::from_fn(|| Some(crate::ipc_handlers::sys_shm_create_typed(1, 1, 0)).filter(|&h| h > 0)).collect();
+        for &h in &made {
+            assert_eq!(crate::ipc_handlers::sys_shm_release_typed(h as u64), 0);
+        }
+        made.len()
+    };
+    assert_eq!(room(&parent), MAX_MEMOBJS_PER_DOMAIN - windows);
+    for va in maps {
+        assert_eq!(munmap_as(&parent, va, PAGE_SIZE), 0);
+    }
+    assert_eq!(room(&parent), MAX_MEMOBJS_PER_DOMAIN - windows, "the child maps them still");
+    enter(&child);
+    crate::file_map::exit_writeback(child.tid);
+    assert_eq!(room(&parent), MAX_MEMOBJS_PER_DOMAIN);
+    ipc_sched_shim::domain::shim_copy_domain(key(&child), 0);
+    drop((parent, child));
+    clean();
+}
+
 /// One Domain at its worst: the system holds a third of the table, the Domain maps windows, creates regions until
 /// it is refused, and fills what is left with idle cache windows. Another Domain still gets a region.
 #[test]

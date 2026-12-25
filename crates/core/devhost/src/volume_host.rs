@@ -9,7 +9,7 @@ use azos_devif::{outcome, Out};
 use crate::caller::Caller;
 
 azos_common::ro_hook! {
-    /// Check volume `n` (0 the boot volume, `p` the row on partition `p`). `scrub` also reads the data against its checksums. The report, or the outcome code to answer.
+    /// Check volume `n` (0 the boot volume, `n` the topology's `n`-th volume row). `scrub` also reads the data against its checksums. The report, or the outcome code to answer.
     static CHECK_HOOK: fn(u32, bool) -> Result<Report, u32>;
 }
 

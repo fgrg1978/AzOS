@@ -700,10 +700,10 @@ pub(crate) fn retire_edge(rec: usize, _donee: u32) {
 
 pub use crate::ep_queue::Delegated;
 
-/// [`queue_call`] through an endpoint capability badged `badge` (v2).
+/// [`queue_call`] through an endpoint capability badged `badge` (v2), its message stamped.
 #[inline]
 #[allow(clippy::too_many_arguments, reason = "one parameter per field of the IPC record")]
-pub fn call_v2(
+fn call_v2(
     caller_idx: usize, caller_tid: u32, dest: Dest, words: [u64; WORDS], moved_cap: azos_abi::cap::HandleWord, donate: bool, badge: u32,
 ) -> Result<u64, NoCall> {
     ep_queue::stamp_badge(caller_idx, badge);
@@ -801,6 +801,11 @@ pub fn accept_msg(handle: u64, holder: u32) -> Option<Payload> {
 /// `(caller, is v2)` of the unanswered call whose warrant `holder` holds.
 pub fn warrant_peer(handle: u64, holder: u32) -> Option<(u32, bool)> {
     ep_queue::warrant_peer(handle, holder)
+}
+
+/// The unanswered call `handle` names, when `holder` holds its reply warrant, and what it says of itself.
+pub fn served(handle: u64, holder: u32) -> Option<ep_queue::Served> {
+    ep_queue::served(handle, holder)
 }
 
 /// Stage the v2 answer; [`reply_warrant`] publishes it.

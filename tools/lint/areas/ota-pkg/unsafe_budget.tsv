@@ -13,5 +13,5 @@
 crates/core/ota	0	0	0	2	0	5
 crates/core/pkg	0	0	0	0	1	0
 userspace/lib/packages	1	0	0	0	0	-
-userspace/services/pkg	1	0	0	1	0	-
+userspace/services/azpkg	1	0	0	1	0	-
 userspace/services/pkgd	5	0	0	0	0	-

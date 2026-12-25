@@ -5,7 +5,7 @@
 #[path = "../../../../crates/domains/robot/robot/src/motor_cmd.rs"]
 mod motor_cmd;
 
-use motor_cmd::{age, read_command, resolve, resolve_arming, zero_floor};
+use motor_cmd::{age, rc_after_release, read_command, resolve, resolve_arming, zero_floor, RC_NEUTRAL_PCT};
 
 const STOP: (i32, i32) = (0, 0);
 const GO: (i32, i32) = (60, -60);
@@ -93,4 +93,17 @@ fn loop_reads_every_stop() {
     assert_eq!(go(0, 7, 7, [101, 0]), (0, GO.1), "left wheel stopped");
     assert_eq!(go(0, 7, 7, [0, 100]), (GO.0, 0), "right wheel stopped");
     assert_eq!(read_command(GO, 102, 0, 7, 7, [101, 101]), GO, "a command after every stop stands");
+}
+
+/// Canary `rc-stop-ignored-canary`: sticks held off centre through a stop and its release drive at once.
+#[test]
+fn sticks_wait_for_neutral() {
+    let (cmd, held) = rc_after_release((60, 60), true);
+    assert_eq!((cmd, held), ((0, 0), true), "the sticks drove at the release");
+    let (cmd, held) = rc_after_release((0, 60), held);
+    assert_eq!((cmd, held), ((0, 0), true), "one neutral stick freed both wheels");
+    let (cmd, held) = rc_after_release((RC_NEUTRAL_PCT, -RC_NEUTRAL_PCT), held);
+    assert_eq!((cmd, held), ((RC_NEUTRAL_PCT, -RC_NEUTRAL_PCT), false), "two neutral sticks did not hand the wheels back");
+    assert_eq!(rc_after_release((60, 60), held), ((60, 60), false), "the hold took itself again");
+    assert_eq!(rc_after_release((60, -60), false), ((60, -60), false), "no stop, no hold");
 }

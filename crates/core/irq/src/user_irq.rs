@@ -186,6 +186,35 @@ fn limit() -> u32 {
     crate::CHIP.line_limit().min(LINES as u32)
 }
 
+/// Numbers a derived line may have: a binding needs a descriptor too.
+const DERIVABLE: u32 = (if LINES < crate::lines::WIRED_LINES { LINES } else { crate::lines::WIRED_LINES }) as u32;
+
+/// The line [`derive_line`] made. 0 is none.
+static DERIVED: AtomicU32 = AtomicU32::new(0);
+
+/// A line no controller has, for the kernel to raise on behalf of a source it demultiplexes itself (`irq_dispatch`). `wired` says which numbers are taken: the lines the
+/// controllers have, and the vectors messages use where they share the numbers.
+/// One for the machine: the second call answers the first's. `None` when every line of the table is wired. It may be past what the
+/// controller has ([`limit`]), which no other line of ring 3 is.
+pub fn derive_line(wired: impl Fn(u32) -> bool) -> Option<u32> {
+    let made = DERIVED.load(Ordering::Acquire);
+    if made != 0 {
+        return Some(made);
+    }
+    let line = (1..DERIVABLE).rev().find(|&l| !wired(l) && TABLE.bindable(l, DERIVABLE) && !owned(l))?;
+    DERIVED.store(line, Ordering::Release);
+    Some(line)
+}
+
+pub fn derived(irq: u32) -> bool {
+    irq != 0 && irq == DERIVED.load(Ordering::Acquire)
+}
+
+/// What bounds `irq`: the controller's count, or the table's for the derived line.
+fn bound_of(irq: u32) -> u32 {
+    if derived(irq) { DERIVABLE } else { limit() }
+}
+
 /// Device-tree trigger for `irq`, recorded at boot.
 pub fn note_dtb_trigger(irq: u32, edge: bool) {
     TABLE.note_dtb_trigger(irq, edge);
@@ -208,7 +237,7 @@ pub fn unmark_kernel(irq: u32) {
 
 /// Nonzero, under the controller's count, and not kept by the kernel.
 pub fn bindable(irq: u32) -> bool {
-    TABLE.bindable(irq, limit())
+    TABLE.bindable(irq, bound_of(irq))
 }
 
 #[inline]
@@ -218,7 +247,7 @@ pub fn owned(irq: u32) -> bool {
 
 /// Ring-3 ownership without touching the controller. Host tests only.
 pub fn mark(irq: u32) -> bool {
-    TABLE.mark(irq, limit())
+    TABLE.mark(irq, bound_of(irq))
 }
 
 /// Drop ring-3 ownership without touching the controller. `false` if it was free. Host tests only.
@@ -290,11 +319,12 @@ pub fn boot_hart() -> u32 {
 
 /// Take `irq` for ring 3 and give it to `hart`: `route` programs the controller, given the hart the line went to before.
 /// A rebind opens a line left masked. A refusal leaves the recorded route as it was and drops the ownership.
+/// The derived line has no controller to program.
 pub fn bind(irq: u32, hart: u32, route: impl FnOnce(Option<u32>) -> bool) -> bool {
     if !mark(irq) {
         return false;
     }
-    if !route(routed_hart(irq)) {
+    if !derived(irq) && !route(routed_hart(irq)) {
         let _ = unmark(irq);
         return false;
     }

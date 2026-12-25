@@ -35,7 +35,12 @@ impl Health {
     }
 }
 
-fn sample(now: &mut impl FnMut() -> u64, mem: &mut [u64; 64], deadline: Option<u64>) -> (u64, bool) {
+/// The core's cycles over the window go above the clock's ticks and the steps: a clock slower than the core sees
+/// the same count of ticks every time.
+fn sample(now: &mut impl FnMut() -> u64, cycles: &mut impl FnMut() -> u64, mem: &mut [u64; 64], deadline: Option<u64>)
+    -> (u64, bool)
+{
+    let from = cycles();
     let start = now();
     let mut tick = start;
     let mut index = 0;
@@ -48,23 +53,26 @@ fn sample(now: &mut impl FnMut() -> u64, mem: &mut [u64; 64], deadline: Option<u
         tick = now();
     }
     let elapsed = tick.wrapping_sub(start);
-    ((elapsed << 20) | steps, elapsed >= WINDOW_TICKS && deadline.is_none_or(|end| tick < end))
+    let spent = cycles().wrapping_sub(from);
+    ((spent << 40) ^ (elapsed << 20) ^ steps, elapsed >= WINDOW_TICKS && deadline.is_none_or(|end| tick < end))
 }
 
 /// Hash the raw samples. Credit one byte per 64 passing samples when the
 /// board assessment permits credit. A timeout or repetition failure voids
 /// the whole batch, including samples that passed before the failure.
 pub fn batch(now: impl FnMut() -> u64, allow_credit: bool) -> ([u8; 32], usize) {
-    batch_until(now, allow_credit, None)
+    batch_until(now, || 0, allow_credit, None)
 }
 
-/// A batch interrupted by the boot clock's deadline earns no credit.
-pub fn batch_until(mut now: impl FnMut() -> u64, allow_credit: bool, deadline: Option<u64>) -> ([u8; 32], usize) {
+/// A batch interrupted by the boot clock's deadline earns no credit. `cycles` is the core's own counter, a constant where it has none.
+pub fn batch_until(mut now: impl FnMut() -> u64, mut cycles: impl FnMut() -> u64, allow_credit: bool, deadline: Option<u64>)
+    -> ([u8; 32], usize)
+{
     let mut mem = [0; 64];
     let mut health = Health::default();
     let mut hash = Sha256::new();
     for index in 0..BATCH {
-        let (raw, complete) = sample(&mut now, &mut mem, deadline);
+        let (raw, complete) = sample(&mut now, &mut cycles, &mut mem, deadline);
         hash.update(&raw.to_le_bytes());
         if !complete {
             return (hash.finalize(), 0);

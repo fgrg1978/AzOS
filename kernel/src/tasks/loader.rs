@@ -238,7 +238,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // `$AZOS_OUT/build/image_hashes.rs`). That slice is the one `exec_user`
     // loads from this staging buffer. No profile (replaced, rebuilt after the
     // kernel, never profiled) means no exec and no capability, under any name.
-    let digest = azos_caps::seccomp::image_digest(&buf[..n]);
+    let digest = azos_syscall::image_by_name::bound_digest(path_slice, azos_caps::seccomp::image_digest(&buf[..n]));
     let Some(profile) = azos_caps::seccomp::image_for_digest(&digest) else {
         let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
         azos_records::kwarn!("[AUTORUN] REFUSED: {} ({} bytes, sha256 {:08x}{:08x}...) matches no seccomp image profile",
@@ -409,7 +409,8 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         if mem.locked { " LOCKED" } else { "" });
 
     kprintln!("[AUTORUN] Read {} bytes, exec'ing...", n);
-    let Some(prepared) = azos_sched::process::exec_prepare_mem(&buf[..n], Some(mem)) else {
+    let realtime = azos_syscall::topo_sched::image_is_realtime(profile.image, Some("autorun"));
+    let Some(prepared) = azos_sched::process::exec_prepare_mem(&buf[..n], Some(mem), realtime) else {
         azos_records::kerr!("[AUTORUN] exec_user failed");
         return;
     };

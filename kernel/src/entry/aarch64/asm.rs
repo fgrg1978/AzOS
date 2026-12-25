@@ -25,7 +25,7 @@ global_asm!(
     // The split monitor holds TCR2_EL1. The hypervisor stub leaves it alone.
     hyp_mon = const cfg!(feature = "hyp-monitor") as u8,
     hv = const cfg!(feature = "hv") as u8,
-    early_uart = const azos_drv_base::platform::hw::UART_BASE,
+    early_uart = const if azos_drv_base::ON_QEMU { azos_drv_base::platform::hw::UART_BASE } else { 0 },
     // The early trap's permanent canary: a `brk` inside its window.
     early_trap_canary = const cfg!(feature = "a64-early-trap-canary") as u8,
 );

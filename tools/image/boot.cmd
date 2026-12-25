@@ -27,6 +27,17 @@ fi
 # after the import, so a `bootargs` line in the file is never part of it.
 setenv base_bootargs "${bootargs}"
 
+# The partition all of this is read from (`azos.part=`): the kernel takes the disk
+# that has it and mounts it, instead of searching. An MBR disk has no GUID to give,
+# and a U-Boot without `part uuid` says nothing: the kernel then searches.
+if part uuid mmc 0:1 boot_part; then
+    setenv base_bootargs "${base_bootargs} azos.part=${boot_part}"
+    # The disk's own GUID tells it from another disk with a copy of the partition.
+    if gpt guid mmc 0 boot_disk; then
+        setenv base_bootargs "${base_bootargs} azos.disk=${boot_disk}"
+    fi
+fi
+
 # Try the active slot first.
 if test "${active_slot}" = "b"; then
     echo "[ROTA] Booting slot B (KERN_B.BIN)"

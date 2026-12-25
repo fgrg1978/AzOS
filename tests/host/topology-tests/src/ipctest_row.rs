@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The QEMU gate's `IPCTEST.ELF` row (feature `ipc-endpoint-canary`). The probe forks about ten live
-//! children, and a fork child counts against its row, so the row declares them.
+//! The QEMU gate's `IPCTEST.ELF` row (feature `ipc-endpoint-canary`). The probe starts about ten live copies of itself,
+//! each an instance of its row, so the row declares them.
 
 #[cfg(feature = "ipc-endpoint-canary")]
 use crate::row_gate;
+use azos_abi::cap::CapPerms;
 use azos_topology::{default_minimal, MaybeStr};
 #[cfg(feature = "ipc-endpoint-canary")]
 use azos_topology::TaskSpec;
@@ -20,9 +21,12 @@ const PROBE_EXEC_PAGES: u64 = 21;
 #[cfg(feature = "ipc-endpoint-canary")]
 const IMAGE_MIN_FRAMES: u64 = 8;
 
-/// **The row runs as `autorun` does, holds nothing, and declares its children.**
+/// **The row holds nothing, receives the parent's call right alone, sits below the `autorun` row that serves it, and
+/// declares its children; that row may start the image and may not lend it on.**
+///
+/// Mutant: `ipctest-row-receives-nothing`.
 #[test]
-fn ipctest_row_declares_fork_children() {
+fn ipctest_row_declares_its_children() {
     let topo = default_minimal();
     let row = topo.find_task(&MaybeStr::from_bytes(IPCTEST));
     if !ON {
@@ -31,8 +35,13 @@ fn ipctest_row_declares_fork_children() {
     }
     let row = row.expect("ipc-endpoint-canary: no IPCTEST.ELF row");
     let autorun = topo.find_task(&MaybeStr::from_bytes(b"autorun")).unwrap();
-    assert_eq!((row.class_name, row.priority), (autorun.class_name, autorun.priority));
-    assert!(topo.caps_of(row).is_empty(), "IPCTEST.ELF's caps come from the autorun row");
+    assert!(row.class_name == autorun.class_name && row.priority > autorun.priority, "the server sits above its clients");
+    assert!(topo.caps_of(row).is_empty(), "a child holds what it is lent alone");
+    let receives: Vec<&str> = topo.receives_of(row).iter().map(|n| n.as_str()).collect();
+    assert_eq!(receives, ["ntest"]);
+    let launch: Vec<bool> = topo.caps_of(autorun).iter()
+        .filter(|c| c.perms == CapPerms::EXEC && c.target.as_str() == "IPCTEST.ELF").map(|c| c.transfer).collect();
+    assert_eq!(launch, [false]);
     assert!(row.instance_count() > LIVE_CHILDREN, "{} instances", row.instance_count());
     assert!(!row.start);
 }
@@ -83,14 +92,14 @@ fn qemu_topology_with_ipctest_admitted() {
         .expect("the QEMU topology is refused with the IPCTEST.ELF row");
     let row = topo.find_task(&MaybeStr::from_bytes(IPCTEST)).unwrap();
     let ipctest = row.instance_count() as u64 * row.mem_pages as u64;
-    assert!(r.cow_pages >= ipctest, "IPCTEST.ELF's instances are counted as forking");
+    assert!(!forks(row), "IPCTEST.ELF is counted as forking");
     assert!(r.ceiling_pages >= ipctest);
 }
 
-/// The parent and its fork children share the instance limit of the resolved autorun image.
+/// The parent and its children share the instance limit of the resolved autorun image.
 #[cfg(feature = "ipc-endpoint-canary")]
 #[test]
-fn fork_gate_admits_ipctest_children() {
+fn row_admits_ipctest_children() {
     if !ON {
         return;
     }
@@ -101,14 +110,14 @@ fn fork_gate_admits_ipctest_children() {
     let gate_row = mem.index + 1;
     assert!(row_gate::row_claim(gate_row, cap), "the parent's own instance");
     assert_eq!(row_gate::row_cap(gate_row), cap);
-    let mut forked = 0u16;
-    while row_gate::row_claim_for_fork(gate_row) {
-        forked += 1;
-        assert!(forked < cap, "the gate took more children than the row declares");
+    let mut started = 0u16;
+    while row_gate::row_claim(gate_row, cap) {
+        started += 1;
+        assert!(started < cap, "the gate took more children than the row declares");
     }
-    assert!(forked >= LIVE_CHILDREN, "only {forked} fork children fit");
-    assert_eq!(forked, cap - 1, "the gate refused before the row's count");
-    for _ in 0..=forked {
+    assert!(started >= LIVE_CHILDREN, "only {started} children fit");
+    assert_eq!(started, cap - 1, "the gate refused before the row's count");
+    for _ in 0..=started {
         row_gate::row_release(gate_row);
     }
     assert_eq!(row_gate::row_live(gate_row), 0);

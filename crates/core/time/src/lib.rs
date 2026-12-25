@@ -10,7 +10,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 3;
+pub const API_LEVEL: u16 = 4;
 
 use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Interrupts};
@@ -134,6 +134,21 @@ pub fn sched_hz_set(hz: u64) {
 #[inline(always)]
 pub fn sched_hz_get() -> u64 {
     SCHED_HZ.load(Ordering::Relaxed) as u64
+}
+
+/// Runtime canary `tick-rate-fixed`: the tick keeps the rate it booted with (ktest `tick_follows_the_rate_that_is_set`).
+static CANARY_FIXED_TICK: AtomicBool = AtomicBool::new(false);
+
+/// See [`CANARY_FIXED_TICK`].
+pub fn canary_fixed_tick() {
+    CANARY_FIXED_TICK.store(true, Ordering::Relaxed);
+}
+
+/// One scheduler tick in clock ticks. Read at every re-arm, so [`sched_hz_set`] takes effect at the next tick.
+#[inline]
+pub fn tick_period() -> u64 {
+    let fixed = azos_limits::CANARY_RUNTIME && CANARY_FIXED_TICK.load(Ordering::Relaxed);
+    TIMER_FREQ / if fixed { 100 } else { sched_hz_get() }
 }
 
 // The record stays at or above the comparator it describes. If it sat lower,
@@ -310,7 +325,7 @@ pub fn tick_restart() {
     // wake can move this task between those steps.
     let prev = ARCH.disable_all();
     if tick_stopped() {
-        let period_end = now().saturating_add(TIMER_FREQ / sched_hz_get());
+        let period_end = now().saturating_add(tick_period());
         let held = programmed();
         program(if held != timer_arm::NOT_ARMED && held < period_end { held } else { period_end }, false);
     }
@@ -319,7 +334,7 @@ pub fn tick_restart() {
 
 /// Arm the next periodic tick at [`sched_hz_get`] (default 100 Hz).
 pub fn set_next_tick(_hart: u32) {
-    program(now() + TIMER_FREQ / sched_hz_get(), false);
+    program(now() + tick_period(), false);
 }
 
 /// Earlier of `nearest_deadline` (`azos_sched::nearest_timer_deadline()`,
@@ -329,12 +344,12 @@ pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
     if stop_wanted() {
         program(timer_arm::next_event(
             now(), nearest_deadline, timer_arm::Cap::IdleKeepalive,
-            TIMER_FREQ / sched_hz_get(), stop_bound(), 0,
+            tick_period(), stop_bound(), 0,
         ), true);
     } else {
         program(timer_arm::next_event(
             now(), nearest_deadline, timer_arm::Cap::Busy,
-            TIMER_FREQ / sched_hz_get(), 0, 0,
+            tick_period(), 0, 0,
         ), false);
     }
 }
@@ -443,7 +458,7 @@ pub fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idl
     };
     let next = timer_arm::next_event(
         now(), nearest_deadline, cap,
-        TIMER_FREQ / sched_hz_get(),
+        tick_period(),
         bound.unwrap_or(u64::MAX),
         TIMER_FREQ.saturating_mul(IDLE_HART_CEILING_US) / 1_000_000,
     );

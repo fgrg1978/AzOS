@@ -345,7 +345,7 @@ fn bootmeta_carries_the_epochs_and_fits_a_record() {
     m.min_sec_epoch = 3;
     let rec = BootMetaRecord { meta: m, seq: 9 };
     let mut buf = [0u8; 512];
-    let n = serialize_boot_meta_record(&rec, &mut buf);
+    let n = serialize_boot_meta_record(&rec, b"", &mut buf);
     assert!(n < 512 - 64, "the record must keep headroom in its 512 bytes, took {n}");
     let back = parse_boot_meta_record(&buf[..n]).expect("crc");
     assert_eq!(back.meta, m);

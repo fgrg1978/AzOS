@@ -484,6 +484,12 @@ impl Refusal {
     }
 }
 
+/// Whether a task that asked for itself (`itself`) is charged from now on as the one running on `me`: it runs on the hart that
+/// booked it, and no switch will charge it, for it is already on the CPU.
+pub const fn starts_here(itself: bool, booked_on: usize, me: usize) -> bool {
+    itself && booked_on == me
+}
+
 /// Where CPUs differ in core class, the CPUs a reservation names are one class. `explicit` means the request, a pin, or the CPU it runs on. The default of every CPU does not qualify.
 #[inline(never)]
 pub fn single_class(explicit: bool, mask: u64, class_of: impl Fn(usize) -> u8) -> Result<(), Refusal> {

@@ -45,6 +45,32 @@ host_job mutant_row "usb-hid: modifier order canary" usb-hid-modifier-order
 host_job mutant_row "usb-hid: hub tier canary" usb-hid-tier
 host_job mutant_row "usb-hid: composite canary" usb-hid-composite
 host_job mutant_row "usb-hid: no record canary" usb-hid-no-record
+host_job mutant_row "usb-hid: late keyboard types canary" usb-hid-confirm-skipped
+host_job mutant_row "usb-hid: late keyboard counts as boot canary" usb-hid-confirm-late-is-boot
+host_job mutant_row "usb-hid: any code confirms canary" usb-hid-confirm-any-code
+host_job mutant_row "usb-hid: no lock after wrong codes canary" usb-hid-confirm-no-lock
+host_job mutant_row "usb-hid: replug resets attempts canary" usb-hid-confirm-replug-resets
+host_job mutant_row "usb-hid: every boot keyboard trusted canary" usb-hid-confirm-boot-twice
+host_job mutant_row "usb-hid: no screen lets keyboard in canary" usb-hid-confirm-no-screen-lets-in
+host_job mutant_row "usb-hid: code never runs out canary" usb-hid-confirm-no-timeout
+host_job mutant_row "usb-hid: code's Enter repeats canary" usb-hid-confirm-key-repeats
+host_job mutant_row "usb-hid: plain digits let a device in canary" usb-hid-confirm-vouch-plain
+host_job mutant_row "usb-hid: interface without a device canary" usb-hid-confirm-forged-interface
+host_job mutant_row "usb-hid: device swapped after a reset canary" usb-hid-confirm-swapped-in-reset
+host_job mutant_row "usb-hid: device swapped before a reset canary" usb-hid-confirm-moved-in-reset
+host_job mutant_row "usb-hid: any row skips the code canary" usb-hid-confirm-row-by-class
+host_job mutant_row "usb-hid: code on the wrong device canary" usb-hid-confirm-stray-ignored
+host_job mutant_row "usb-hid: one lock for every port canary" usb-hid-confirm-one-lock
+host_job mutant_row "usb-hid: another device spends the asked one's tries canary" usb-hid-confirm-stray-charged-to-asked
+host_job mutant_row "usb-hid: device plugged again jumps the queue canary" usb-hid-confirm-table-order
+host_job mutant_row "usb-hid: device plugged again jumps its hub canary" usb-hid-confirm-port-cuts-in
+host_job mutant_row "usb-hid: many ports clear a lock canary" usb-hid-confirm-lock-forgotten
+host_job mutant_row "usb-hid: prompt without the port canary" usb-hid-confirm-port-unnamed
+host_job mutant_row "usb-hid: code a program saw stays canary" usb-hid-confirm-leak-kept
+host_job mutant_row "input: chorded digit released to a program canary" input-vouch-stuck-release
+host_job mutant_row "input: digits kept with no code canary" input-vouch-always-on
+host_job mutant_row "input: PS/2 digit reaches the console canary" input-ps2-digit-leaks
+host_job mutant_row "input: virtio digit reaches the console canary" input-virtio-digit-leaks
 } # gate rows
 
 # gate-slot: opt_s_canary_row 680

@@ -33,6 +33,23 @@ config INSTANCE_UNBIND_WAIT_US
       expander's transfer room. Only a controller that unbinds asks it:
       today the soft expander (GPIO_SOFT_EXPANDER).
 
+config GPIO_PL061
+    # cargo-feature: gpio-pl061
+    bool "GPIO: ARM PrimeCell PL061 controllers (QEMU aarch64 virt)"
+    depends on GPIO_CONTROLLERS >= 2
+    default y if ARCH_AARCH64 && BOARD_QEMU
+    help
+      Kernel feature `gpio-pl061` (crates/drivers/gpio/src/pl061.rs):
+      every device-tree node `arm,pl061` the hardware bus finds becomes the
+      next GPIO controller, eight lines, once its PrimeCell id registers
+      name a PL061. Its edges are masked at bind; lines keep the direction
+      and level the firmware left. QEMU's aarch64 `virt` machine has one
+      (its power key is line 3); riscv64 `virt` and x86_64 q35 have no GPIO
+      block, and GPIO_SOFT_EXPANDER gives development kernels a second
+      controller there. A bound PL061 is the kernel's: ring 3 cannot map
+      its window. n: a controller with no power key (GPIO_POWER_KEY) stays
+      unbound. Cost: one arena place per controller.
+
 config GPIO_SOFT_EXPANDER
     # cargo-feature: gpio-soft-expander
     bool "GPIO: a soft 16-line expander as a second controller (test)"
@@ -49,3 +66,19 @@ config GPIO_SOFT_EXPANDER
       on by default in development builds for QEMU, and only there (the
       boards have no place it is added). Needs GPIO_CONTROLLERS of 2 or
       more. n: no such device.
+
+config GPIO_POWER_KEY
+    # cargo-feature: gpio-power-key
+    bool "GPIO: the machine's power key"
+    depends on ARCH_AARCH64 && !BOARD_RPI5
+    default y if USERSPACE_POWER
+    help
+      Kernel feature `gpio-power-key` (crates/drivers/gpio/src/pl061.rs): the
+      key with code KEY_POWER of a `gpio-keys` node of the device tree, on an
+      Arm PL061 (QEMU `virt`). The kernel takes the controller and counts the
+      presses. The power service reads the count (`POLICY_STATE_POWER_KEY`)
+      and powers the machine off in order; it starts at boot with
+      POWER_SERVICE_START, and without it a press does nothing. The other
+      ISAs: x86_64 has X86_POWER_KEY, the ACPI button; no riscv64 machine the
+      kernel runs on has one the kernel can read, and the count answers
+      UNSUPPORTED there. n: a press does nothing.

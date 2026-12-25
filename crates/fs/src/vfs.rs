@@ -26,6 +26,8 @@ pub const O_RDONLY: u32 = 0x0;
 pub const O_WRONLY: u32 = 0x1;
 pub const O_RDWR:   u32 = 0x2;
 pub const O_CREAT:  u32 = 0x40;
+/// With `O_CREAT`: a name that is taken is [`FsErr::Exists`].
+pub const O_EXCL:   u32 = 0x80;
 pub const O_TRUNC:  u32 = 0x200;
 pub const O_APPEND: u32 = 0x400;
 
@@ -37,7 +39,7 @@ pub fn native_open_word(f: azos_abi::fs::OpenFlags) -> u32 {
         _ => O_RDONLY,
     };
     let bit = |b: F, v: u32| if f.contains(b) { v } else { 0 };
-    access | bit(F::CREATE, O_CREAT) | bit(F::TRUNCATE, O_TRUNC) | bit(F::APPEND, O_APPEND)
+    access | bit(F::CREATE, O_CREAT) | bit(F::TRUNCATE, O_TRUNC) | bit(F::APPEND, O_APPEND) | bit(F::NEW, O_EXCL)
 }
 
 pub const SEEK_SET: i32 = 0;
@@ -298,6 +300,10 @@ pub trait FileSystem: Sync {
     /// Bytes copied: fewer than asked only at the end of the file, 0 at or past it. A read the medium or a server fails is `Err`, however much moved before.
     fn read_at(&self, key: &InodeKey, offset: u64, dst: &mut [u8]) -> Result<usize, FsErr>;
 
+    /// After [`read_at`](Self::read_at) failed on `dst` with `Io`: the bytes before the first that does not read, `Err` when `offset` is that one.
+    /// The default knows no better than the whole.
+    fn read_before_error(&self, _key: &InodeKey, _offset: u64, _dst: &mut [u8]) -> Result<usize, FsErr> { Err(FsErr::Io) }
+
     /// Never makes a file: a name that is gone is `NotFound`. [`create`](Self::create) makes one.
     fn write_at(&self, key: &InodeKey, offset: u64, src: &[u8]) -> Result<usize, FsErr>;
 
@@ -353,12 +359,18 @@ pub trait FileSystem: Sync {
     /// Create an empty file if none exists. An existing file is left alone. Ask `key_for` again for the new file's key.
     fn create(&self, _key: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Unsupported) }
 
+    /// [`create`](Self::create) for a name that has to be free: `Exists` when it is not, in the same step that makes the file.
+    fn create_new(&self, _key: &InodeKey) -> Result<(), FsErr> { Err(FsErr::Unsupported) }
+
     /// Key an open descriptor keeps. Own identity follows a rename and answers [`FsErr::Stale`] once the file is gone. The default keeps the path, and the VFS
     /// gives the descriptor the new path at a rename and [`GONE_KEY`] at an unlink or a replace, which has the same two answers.
     fn handle_key(&self, key: &InodeKey) -> Result<InodeKey, FsErr> { Ok(*key) }
 
     /// `true` when a key names the file, not its path (tmpfs): unlink and rename leave its cached pages. `false` (the default) forgets them when the name changes hands.
     fn keys_follow_file(&self) -> bool { false }
+
+    /// Names that differ in case are one name, and so are one with and without a last dot.
+    fn names_fold(&self) -> bool { false }
 
     fn opened(&self, _key: &InodeKey) {}
 
@@ -500,6 +512,27 @@ pub const SCRATCH_FDS: usize = 8;
 /// A kernel-internal table, dropped on return. It lives on the kernel stack, so it is not `MAX_FDS` wide. 256 slots are about 5 KiB, and two fill a 16 KiB stack.
 pub type ScratchFds = FdTableN<SCRATCH_FDS>;
 
+/// [`FileSystem::read_before_error`] by halves: `read(at, dst)` again on smaller pieces, down to the `granule` that does not read.
+/// `Err` when `offset` lies in it.
+pub fn read_by_halves(
+    offset: u64, dst: &mut [u8], granule: usize, mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, FsErr>,
+) -> Result<usize, FsErr> {
+    let granule = granule.max(1);
+    let (mut done, mut step) = (0, dst.len().div_ceil(2));
+    while done < dst.len() {
+        let at = offset.saturating_add(done as u64);
+        let in_granule = granule - (at % granule as u64) as usize;
+        let n = step.min(dst.len() - done);
+        match read(at, &mut dst[done..done + n]) {
+            Ok(0) => break,
+            Ok(got) => done += got,
+            Err(FsErr::Io) if n > in_granule => step = (n / 2).max(in_granule),
+            Err(e) => return if done == 0 { Err(e) } else { Ok(done) },
+        }
+    }
+    Ok(done)
+}
+
 pub use azos_common::envelope::DeleteOp;
 
 /// Asked before a device-backed delete, in the caller's context. `volume` is the mount index, or the first eight uuid bytes. `false`: the `delete` envelope holds the Domain, the refusal is recorded, and nothing changes.
@@ -623,14 +656,15 @@ fn backend_for_type(fs_type: u32) -> Option<&'static dyn FileSystem> {
 
 struct FsGlobal {
     inodes:      [Inode; MAX_FILES],
-    next_ino:    u64,
+    /// Number of the newest open; 0 is no open, so the table starts all zero and the image does not carry it.
+    last_ino:    u64,
     mounts:      [MountPoint; MAX_MOUNTS],
     mount_count: usize,
 }
 
 const ZEROED_FS: FsGlobal = FsGlobal {
     inodes:      [ZEROED_INODE; MAX_FILES],
-    next_ino:    1,
+    last_ino:    0,
     mounts:      [ZEROED_MOUNT; MAX_MOUNTS],
     mount_count: 0,
 };

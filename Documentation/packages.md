@@ -2,11 +2,11 @@
 <!-- SPDX-FileCopyrightText: 2026 Fernando Rodriguez -->
 # Package format reservations
 
-This page is the format. Installing a package on a device is not available in this
-release ([update.md](update.md#application-packages)).
+This page is the format. What a device needs to install a package is in
+[update.md](update.md#application-packages).
 
 S27 is a report surface. Package metadata reserves a canonical version
-`format = "1.5"` (a string: a TOML reader reads an unquoted 1.10 as 1.1), with the bare integer
+`format = "1.5"`, or `"1.3"` for a package with a `[driver]` section (a string: a TOML reader reads an unquoted 1.10 as 1.1), with the bare integer
 `format = 1` readable; the unquoted `1.0` is refused (`MetaError::FormatWriteAsString`). Canonical
 writers use schema order, image and object declaration order, LF lines,
 plain unsigned decimal integers, lowercase hexadecimal digests and quoted
@@ -24,15 +24,15 @@ remain the signature inputs.
 | `abi` | Numeric ABI version the package requires. |
 | `[object.NAME]` | A package object; name is a nonempty identifier, never a path. |
 | `kind` | Required object kind, `driver`, `firmware` or `module`. |
-| `[driver]` | Driver manifest. |
+| `[driver]` | Driver manifest: where the driver runs and the devices it is for (format 1.3). |
 | `place` | `kernel`, `ring3`, `lx` or `lxvm`. |
-| `match` | Driver match declaration. |
+| `match` | The devices the driver is for, as selectors. |
 | `sec_epoch` | Unsigned 32-bit security epoch. |
 | `update_set` | Update-set type for TPM approval. |
 
 ## Placement names
 
-`kernel` and `ring3` are the `place` values of a topology driver row; any other name, `lx` and `lxvm` included, is refused as an unknown value (`ParseError::UnknownEnumValue`; `topology-tests` `place_names_are_closed`). In package metadata a `[driver]` section is refused as reserved whatever it names, so no place name passes there either (`pkg-tests` `driver_manifest_is_reserved`).
+`kernel` and `ring3` are the `place` values of a topology driver row; any other name, `lx` and `lxvm` included, is refused as an unknown value (`ParseError::UnknownEnumValue`; `topology-tests` `place_names_are_closed`). In package metadata `ring3` is the one `place` with a consumer; `kernel`, `lx` and `lxvm` are refused as reserved and any other word as a bad value (`pkg-tests` `driver_section_is_closed`). A `[driver]` section in a file of an older format is refused as reserved (`driver_manifest_is_reserved`).
 
 | `place` | Meaning once the manifest has a consumer |
 |---|---|
@@ -44,7 +44,21 @@ The guest distribution `lxvm-user` is a guest row of the topology, not a package
 
 The object section replaces separate `[firmware.NAME]` and `[module.NAME]`
 sections. The metadata parser validates object names and kinds, and refuses
-reserved object and driver manifests until their consumers are implemented.
+reserved object manifests until their consumers are implemented.
+
+## Driver match
+
+`[driver]` is the last section, after the images. `match` is one or more
+selectors in the spelling of a topology device row (`pci:`, `pciclass:`, `dt:`,
+`virtio:`); `usb:` and `usbclass:` are reserved. A selector names what a device
+is, never its place on the bus: `#N` is refused.
+
+At admission each `device` grant of the package's rows, except a NIC queue
+(`nicq.`), must be an `mmio.` or `irq.` grant whose selector the match covers:
+every device the grant could name is one the driver is for. A grant by line
+number, and any device grant of a package without `[driver]`, is refused
+(`driver match`, step 30). The match only narrows: the row still needs the grant
+and its signer the `device:` warrant.
 
 A package only gives calls up. Every program of a package runs under one ceiling
 (`azos_abi::package`: the calls of an ordinary native service). `syscalls` and
@@ -63,13 +77,15 @@ to drive the matched device. Linux's modalias and module signing mechanisms
 serve discovery and authenticity; AzOS admission additionally requires the
 capability authority for that package.
 
-User ELF producers reserve 64 KiB `p_align` for loadable segments. The loader
-must refuse a loadable segment whose `p_align` is below the target's page
-granule, including on AArch64 kernels using 64 KiB pages.
+An AArch64 user ELF is linked for 64 KiB pages, so one package serves kernels of
+4, 16 and 64 KiB pages. The loader refuses a loadable segment whose `p_align` is
+below the kernel's page, and an image that needs two permission sets in one
+page. The page size a program computes with is the running kernel's
+([page-size.md](design/page-size.md)).
 
-TPM approvals reserve the update-set type and TPOL v2. The signer signs the
-loader's Authenticode digest; the device derives and checks the corresponding
-TPM policy. A PCR 4 value is not the signed image identity. Epochs are `u32`.
+TPM approvals reserve the update-set type and TPOL v2. The signer
+(`tools/sign/tpm_approval.py`) signs the loader's Authenticode digest; the
+device derives and checks the corresponding TPM policy. A PCR 4 value is not the signed image identity. Epochs are `u32`.
 
 A package refusal at step 16 comes from admission of the merged topology. Its
 low byte identifies the `AdmissionError`. For example, `0x10000020` prints

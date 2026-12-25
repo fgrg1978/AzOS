@@ -110,6 +110,26 @@ fn a_package_built_and_signed_by_the_tool_installs() {
     assert_eq!(kid, hex(&v.pkg.key_id()));
 }
 
+/// A driver package: the tool writes format 1.3 and this crate reads the devices it names.
+#[test]
+fn tool_writes_the_driver_section() {
+    let Some((d, kid, _)) = built("driver") else { eprintln!("skipped: python3 + cryptography not available"); return };
+    let toml = PACKAGE_TOML.replace("[api]", "[driver]\nplace = \"ring3\"\nmatch = [\"virtio:4\", \"dt:sifive,test1\"]\n\n[api]");
+    std::fs::write(d.join("package.toml"), toml).unwrap();
+    for args in [&["build", "package.toml", "-o", "v.azpkg"][..], &["sign", "v.azpkg", "--key", "author.priv"]] {
+        let (ok, out) = run(&d, args).unwrap();
+        assert!(ok, "{out}");
+    }
+    let bytes = std::fs::read(d.join("v.azpkg")).unwrap();
+    let dev0 = device_for(&kid);
+    let topo = dev0.topology();
+    let v = verify(&bytes, &topo).expect("the tool's package verifies");
+    let named: Vec<_> = v.meta.driver().expect("a driver").matches().collect();
+    assert_eq!(format!("{named:?}"), "[Virtio(4), Dt(\"sifive,test1\")]");
+    let (ok, out) = run(&d, &["verify", "v.azpkg", "--signer", &kid]).unwrap();
+    assert!(ok, "{out}");
+}
+
 /// The unsigned package `build` writes is refused by both sides.
 ///
 /// **Canary** `pkg-verify-skip-canary` / `pkg-signer-canary`: the device side

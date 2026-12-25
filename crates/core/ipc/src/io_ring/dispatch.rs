@@ -399,17 +399,17 @@ pub(super) fn dispatch_sqe(
                 return Err(IO_ERR_INVALID_PARAM);
             }
             let pin = (ops.buf_pin)(owner_tid, cap, p1, p2)?;
-            bufs.e[slot] = RegBuf { r: pin.r, len: p2, kva: pin.kva };
+            bufs.e[slot] = RegBuf { r: pin.r, holder: pin.holder, len: p2, kva: pin.kva };
             Ok(IO_OK)
         }
 
         OP_BUF_UNREGISTER => {
             let slot = reg_slot(sqe.reg)?;
-            let b = core::mem::replace(&mut bufs.e[slot], RegBuf { r: 0, len: 0, kva: 0 });
+            let b = core::mem::replace(&mut bufs.e[slot], RegBuf::FREE);
             if b.r == 0 {
                 return Err(IO_ERR_INVALID_PARAM);
             }
-            (ops.buf_unpin)(b.r);
+            (ops.buf_unpin)(b.r, b.holder);
             Ok(IO_OK)
         }
 

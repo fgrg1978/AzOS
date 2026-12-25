@@ -69,15 +69,8 @@ impl PinHold {
         }
     }
 
-    /// After a read-modify-write of a word several pins share. Fence, then write every held pin back through `put`, lowest pin first.
-    pub fn reassert_all(&self, mut put: impl FnMut(u32, u32)) {
-        device_mb();
-        let mut pend = self.held.load(Ordering::SeqCst);
-        let level = self.level.load(Ordering::SeqCst);
-        while pend != 0 {
-            let pin = pend.trailing_zeros();
-            pend &= pend - 1;
-            put(pin, ((level >> pin) & 1) as u32);
-        }
+    /// The held pins, and the levels.
+    pub fn masks(&self) -> (u64, u64) {
+        (self.held.load(Ordering::SeqCst), self.level.load(Ordering::SeqCst))
     }
 }

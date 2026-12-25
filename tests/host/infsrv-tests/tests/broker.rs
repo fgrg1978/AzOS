@@ -19,7 +19,7 @@ fn model_of(file: &[u8], k: [u8; 32]) -> Model {
 fn broker(lim: Limits) -> (Broker, u64) {
     let (file, k) = three();
     let m = model_of(&file, k);
-    let mut b = Broker::new(lim);
+    let mut b = Broker::new(lim, records());
     b.add(m).unwrap();
     (b, m.model_ref)
 }
@@ -77,7 +77,7 @@ fn the_low_energy_hint_takes_the_cheapest_variant_that_fits() {
     assert_eq!(ok(b.admit(&low(Some(1000)))).slot.v.id, 3);
     assert_eq!(refused(b.admit(&low(Some(100)))).reason, reason::DEADLINE);
     let (file, k) = bundle("tie", &[gguf(5, 500, 50, 1024), gguf(6, 300, 50, 1024)], None);
-    let mut b = Broker::new(limits());
+    let mut b = Broker::new(limits(), records());
     let model = model_of(&file, k);
     b.add(model).unwrap();
     let r = Request { low_energy: true, ..req(model.model_ref, 1, None) };
@@ -100,7 +100,7 @@ fn a_model_with_no_runnable_variant_is_unsupported() {
     let spirv = Var { backend: "spirv", id: 7, blob: vec![1; 64], wcet_us: 100, energy_uj: 10, mem_bytes: 1024 };
     let (file, k) = bundle("gpu-only", &[spirv], None);
     let model = model_of(&file, k);
-    let mut b = Broker::new(limits());
+    let mut b = Broker::new(limits(), records());
     b.add(model).unwrap();
     for budget in [None, Some(1_000_000)] {
         let f = refused(b.admit(&req(model.model_ref, 1, budget)));

@@ -22,16 +22,23 @@ fn in_range_word_is_handle() {
     }
 }
 
+/// **A word opens only when what is no field of a handle is 0 under the mask**: one flipped bit of the check, of the top of the slot or
+/// bit 63 names nothing, and is never cut down to the handle in the rest.
+///
+/// **Canary (mutant `handle-check-unread`).** The word names the handle its other bits spell.
 #[test]
-fn wide_word_opens_nothing() {
-    for m in masks() {
-        assert_eq!(CapHandle::open((1u64 << azos_abi::cap::registry::word32::WIDTH) | 5, m), None);
+fn flipped_check_opens_nothing() {
+    for m in masks().chain([HandleMask::NONE]) {
+        for h in handles() {
+            for bit in (16..24).chain(40..57).chain([63]) {
+                assert_eq!(CapHandle::open(h.seal(m) ^ 1u64 << bit, m), None, "bit {bit}");
+            }
+        }
     }
 }
 
 #[test]
-fn wide_word_is_no_handle() {
-    assert_eq!(CapHandle::from_wire((1u64 << azos_abi::cap::registry::word32::WIDTH) | 5), None);
+fn bit_63_is_no_handle() {
     assert_eq!(CapHandle::from_wire(1u64 << 63), None);
     assert_eq!(CapHandle::from_wire(u64::MAX), None);
 }
@@ -114,7 +121,7 @@ fn handle_word_is_register_wide() {
     assert_eq!(size_of::<HandleMask>(), size_of::<HandleWord>());
     assert_eq!(size_of::<Option<Cap<File>>>(), size_of::<HandleWord>());
     assert_eq!(size_of::<Option<CapRef<'static, File>>>(), size_of::<HandleWord>());
-    assert_eq!(CapHandle::from_wire(1 << 40), None);
+    assert_eq!(size_of::<HandleWord>(), 8, "the host has the 64-bit layout");
 }
 
 #[test]

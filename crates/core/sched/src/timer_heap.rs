@@ -264,17 +264,17 @@ pub trait DueSleepers<const N: usize> {
     fn landed(&self, _slot: usize) {}
 }
 
-/// Empty one heap into another, entry by entry, so neither lock is held under the other. `pop` takes `(instant, slot, rank)` from the
-/// first, `claim` says whether the slot still sleeps on that entry and is the second heap's now, `arm` puts it there. How many moved.
+/// Empty one heap into another, entry by entry, so neither lock is held under the other. `pop` takes `(slot, rank)` from the first,
+/// `claim` says whether the entry was still the slot's and makes it the second heap's, `arm` puts it there for the instant the slot
+/// sleeps on by then, or says it sleeps no more. How many moved.
 pub fn move_sleepers(
-    mut pop: impl FnMut() -> Option<(u64, usize, u8)>,
+    mut pop: impl FnMut() -> Option<(usize, u8)>,
     mut claim: impl FnMut(usize) -> bool,
-    mut arm: impl FnMut(usize, u64, u8),
+    mut arm: impl FnMut(usize, u8) -> bool,
 ) -> usize {
     let mut moved = 0;
-    while let Some((fire, slot, rank)) = pop() {
-        if claim(slot) {
-            arm(slot, fire, rank);
+    while let Some((slot, rank)) = pop() {
+        if claim(slot) && arm(slot, rank) {
             moved += 1;
         }
     }
@@ -894,17 +894,17 @@ mod tests {
         from.arm_ranked(3, 200, 1);
         from.arm_ranked(4, 300, 0);
         to.arm_ranked(5, 150, 1);
-        let gone = 3;
+        // Slot 3 sleeps elsewhere by now; slot 4 woke after its entry was claimed, slot 1 woke and sleeps on for later.
+        let now = |slot: usize| [None, Some(400), Some(100), Some(200), None][slot];
         let moved = move_sleepers(
-            || from.pop().map(|(fire, slot)| (fire, slot, from.rank_of(slot))),
-            |slot| slot != gone,
-            |slot, fire, rank| to.arm_ranked(slot, fire, rank),
+            || from.pop().map(|(_, slot)| (slot, from.rank_of(slot))),
+            |slot| slot != 3,
+            |slot, rank| now(slot).map(|fire| to.arm_ranked(slot, fire, rank)).is_some(),
         );
         check_invariants(&to);
-        assert_eq!((moved, from.is_empty(), to.len()), (3, true, 4));
-        assert_eq!([1, 2, 4].map(|s| to.rank_of(s)), [2, 1, 0]);
+        assert_eq!((moved, from.is_empty(), to.len()), (2, true, 3));
+        assert_eq!([1, 2].map(|s| to.rank_of(s)), [2, 1]);
         let woken: Vec<(u64, usize)> = core::iter::from_fn(|| to.pop()).collect();
-        assert_eq!(woken.iter().map(|w| w.0).collect::<Vec<_>>(), [100, 150, 300, 300]);
-        assert_eq!(woken[..2], [(100, 2), (150, 5)]);
+        assert_eq!(woken, [(100, 2), (150, 5), (400, 1)]);
     }
 }

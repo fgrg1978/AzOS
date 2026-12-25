@@ -47,8 +47,10 @@ pub const MSG_MINOR_ORIGIN: u16 = 1;
 pub const MSG_MINOR_HANDLE64: u16 = 2;
 /// Minor 3 of the descriptor: `endpoint`, before the arrays.
 pub const MSG_MINOR_ENDPOINT: u16 = 3;
+/// Minor 4 of the descriptor: `request`, after the arrays, and `origin` served ([`MSG_FOR`]).
+pub const MSG_MINOR_REQUEST: u16 = 4;
 /// The descriptor's minor.
-pub const MSG_MINOR: u16 = MSG_MINOR_ENDPOINT;
+pub const MSG_MINOR: u16 = MSG_MINOR_REQUEST;
 /// The oldest minor a reader of this ABI takes: a writer of an earlier layout
 /// is refused, never read as this one.
 pub const MSG_MIN_MINOR: u16 = 3;
@@ -86,9 +88,13 @@ pub const MSG_KEEP: u32 = 1 << 0;
 pub const MSG_HANDOVER: u32 = 1 << 1;
 /// The inline word that names the schema of a [`MSG_HANDOVER`] message.
 pub const HANDOVER_SCHEMA_WORD: usize = 0;
+/// Message flag, on a call: it is made for another. [`MsgDesc::origin`] is then the handle of a call the sender has in service, and the
+/// server is told that call's origin and request instead of the sender's. The label of that call goes along. It gives no right: the
+/// call is still the sender's, through the sender's capability. In a reply it is `Invalid`.
+pub const MSG_FOR: u32 = 1 << 2;
 /// The flags a task may set on a send; the others are the kernel's or
-/// reserved. Canary `msg-handover-known-canary`: [`MSG_HANDOVER`] is one.
-pub const MSG_SEND_FLAGS: u32 = MSG_KEEP | if cfg!(feature = "msg-handover-known-canary") { MSG_HANDOVER } else { 0 };
+/// reserved (here and in [`crate::reserved`]). Canary `msg-handover-known-canary`: [`MSG_HANDOVER`] is one.
+pub const MSG_SEND_FLAGS: u32 = MSG_KEEP | MSG_FOR | if cfg!(feature = "msg-handover-known-canary") { MSG_HANDOVER } else { 0 };
 /// Message flag (kernel-set on receive): [`MsgDesc::badge`] is meaningful
 /// (the call came through ABI v2; a v1 call carries no badge).
 pub const MSG_BADGED: u32 = 1 << 31;
@@ -302,11 +308,12 @@ pub struct MsgDesc {
     /// entries past it mean nothing in any version and never travel.
     pub n_caps: u8,
     /// In a call: the most capabilities the caller takes with the reply, up to
-    /// [`MSG_CAPS_MAX`]. A reply that moves more is refused. Zero in a reply.
+    /// [`MSG_CAPS_MAX`]. A reply that moves more is refused. The caller pays
+    /// for the memory objects among them from the reply on. Zero in a reply.
     pub reply_caps: u8,
     /// Zero: a descriptor that sets it is refused.
     pub _pad: u8,
-    /// [`MSG_KEEP`] on send; [`MSG_BADGED`], [`MSG_MORE`] and [`MSG_LATE`] on receive.
+    /// [`MSG_KEEP`] and [`MSG_FOR`] on send; [`MSG_BADGED`], [`MSG_MORE`] and [`MSG_LATE`] on receive.
     /// A send is refused for any other bit, so a new bit is the one way a sender's
     /// input grows.
     pub flags: u32,
@@ -325,9 +332,11 @@ pub struct MsgDesc {
     /// principal. The receiver reads the union, and so does the caller in the
     /// answer.
     pub label: u32,
-    /// Reserved for the kernel to identify the principal the message acts for.
-    /// Request-medium provenance (voice, network, user) belongs to the record;
-    /// the request warrant carries the authority ceiling. Zero until served.
+    /// The number of the launch the message acts for (`DOMAIN_LABEL`): 64 opaque
+    /// bits the kernel writes on an accept, compared for equality only. It says
+    /// whose work this is and grants nothing. 0 is "not told": the server's row has
+    /// no `sees_origin`, or the caller is the kernel. 0 on a send, or with
+    /// [`MSG_FOR`] the handle of the call the message is made for.
     pub origin: u64,
     /// Wide label: integrity/channel in [`LABEL_WIDE_INTEGRITY_MASK`], secrecy
     /// in [`LABEL_WIDE_SECRECY_MASK`]. Both ranges must be zero until individual
@@ -341,6 +350,11 @@ pub struct MsgDesc {
     pub words: [u64; MSG_WORDS_MAX],
     /// Capabilities.
     pub caps: [CapDesc; MSG_CAPS_MAX],
+    /// The caller's number for all that is done for one request, 0 none: the
+    /// server reads it, a call made with [`MSG_FOR`] carries it on, and the answer
+    /// has it. It is of its origin: two launches may use one number. In a reply 0
+    /// or the call's own.
+    pub request: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<CapDesc>() == 24);
@@ -358,7 +372,8 @@ const _: () = assert!(core::mem::offset_of!(MsgDesc, label_wide) == 48);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, endpoint) == 56);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, words) == 64);
 const _: () = assert!(core::mem::offset_of!(MsgDesc, caps) == 64 + 8 * MSG_WORDS_MAX);
-const _: () = assert!(core::mem::size_of::<MsgDesc>() == 320);
+const _: () = assert!(core::mem::offset_of!(MsgDesc, request) == MSG_MIN_SIZE);
+const _: () = assert!(core::mem::size_of::<MsgDesc>() == 328);
 const _: () = assert!(core::mem::align_of::<MsgDesc>() == 8);
 
 impl MsgDesc {
@@ -389,15 +404,22 @@ impl MsgDesc {
         true
     }
 
-    /// The two words past the label are zero: [`origin`](Self::origin) and
-    /// both ranges of [`label_wide`](Self::label_wide) are unserved. Canary
+    /// The two words past the label are zero: [`origin`](Self::origin), and
+    /// both ranges of [`label_wide`](Self::label_wide), which are unserved. Canary
     /// `msg-tail-ignored-canary`: any value passes.
     #[inline(always)]
     pub const fn tail_zero(&self) -> bool {
-        (self.origin == 0
-            && self.label_wide & LABEL_WIDE_INTEGRITY_MASK == 0
-            && self.label_wide & LABEL_WIDE_SECRECY_MASK == 0)
-            || cfg!(feature = "msg-tail-ignored-canary")
+        self.origin == 0 && self.wide_zero() || cfg!(feature = "msg-tail-ignored-canary")
+    }
+
+    const fn wide_zero(&self) -> bool {
+        self.label_wide & LABEL_WIDE_INTEGRITY_MASK == 0 && self.label_wide & LABEL_WIDE_SECRECY_MASK == 0
+    }
+
+    /// [`tail_zero`](Self::tail_zero) for a send: `origin` names a call with [`MSG_FOR`] and is zero without it.
+    #[inline(always)]
+    pub const fn sent_tail(&self) -> bool {
+        if self.flags & MSG_FOR == 0 { self.tail_zero() } else { self.origin != 0 && self.wide_zero() }
     }
 
     /// The bytes the kernel reads of a descriptor whose header is `declared`:

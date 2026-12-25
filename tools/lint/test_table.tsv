@@ -1,0 +1,1893 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Cells of the test table with no check (tools/lint/test_table.py): list, item, cases.
+# Cases only leave this file: `test_table.py --write` deletes the covered ones and adds none.
+kernel	CONFIG_A64_AES_NEVER	test red
+kernel	CONFIG_A64_AES_PROBE	test red
+kernel	CONFIG_A64_AES_REQUIRE	test red
+kernel	CONFIG_A64_BTI_ENFORCE	test red
+kernel	CONFIG_A64_BTI_NEVER	red
+kernel	CONFIG_A64_BTI_PROBE	test red
+kernel	CONFIG_A64_BTI_REQUIRE	test red
+kernel	CONFIG_A64_CONTIG_HINT	test red
+kernel	CONFIG_A64_CRC32_NEVER	test red
+kernel	CONFIG_A64_CRC32_PROBE	test red
+kernel	CONFIG_A64_CRC32_REQUIRE	test red
+kernel	CONFIG_A64_DIRTY_FAULT	test red
+kernel	CONFIG_A64_E0PD_NEVER	test red
+kernel	CONFIG_A64_E0PD_PROBE	test red
+kernel	CONFIG_A64_E0PD_REQUIRE	test red
+kernel	CONFIG_A64_GCS_NEVER	test red
+kernel	CONFIG_A64_GCS_PROBE	test red
+kernel	CONFIG_A64_GCS_REQUIRE	test red
+kernel	CONFIG_A64_HAFDBS_NEVER	test red
+kernel	CONFIG_A64_HAFDBS_PROBE	test red
+kernel	CONFIG_A64_HAFDBS_REQUIRE	test red
+kernel	CONFIG_A64_HW_DIRTY	test red
+kernel	CONFIG_A64_LSE_NEVER	test red
+kernel	CONFIG_A64_LSE_PROBE	test red
+kernel	CONFIG_A64_LSE_REQUIRE	test red
+kernel	CONFIG_A64_MIT_BHB_NEVER	red
+kernel	CONFIG_A64_MIT_BHB_PROBE	test red
+kernel	CONFIG_A64_MIT_BHB_REQUIRE	test red
+kernel	CONFIG_A64_MIT_SPECTRE_V2_NEVER	test red
+kernel	CONFIG_A64_MIT_SPECTRE_V2_PROBE	test red
+kernel	CONFIG_A64_MIT_SPECTRE_V2_REQUIRE	test red
+kernel	CONFIG_A64_MIT_SSB_NEVER	test red
+kernel	CONFIG_A64_MIT_SSB_PROBE	red
+kernel	CONFIG_A64_MIT_SSB_REQUIRE	red
+kernel	CONFIG_A64_MPAM_NEVER	red
+kernel	CONFIG_A64_MPAM_PROBE	test red
+kernel	CONFIG_A64_MPAM_REQUIRE	test red
+kernel	CONFIG_A64_MTE_NEVER	test red
+kernel	CONFIG_A64_MTE_PROBE	test red
+kernel	CONFIG_A64_MTE_REQUIRE	test red
+kernel	CONFIG_A64_PAN_NEVER	test red
+kernel	CONFIG_A64_PAN_PROBE	test red
+kernel	CONFIG_A64_PAN_REQUIRE	test red
+kernel	CONFIG_A64_PAUTH_NEVER	red
+kernel	CONFIG_A64_PAUTH_PROBE	test red
+kernel	CONFIG_A64_PAUTH_PROC_KEYS	test red
+kernel	CONFIG_A64_PAUTH_REQUIRE	test red
+kernel	CONFIG_A64_PMULL_NEVER	test red
+kernel	CONFIG_A64_PMULL_PROBE	test red
+kernel	CONFIG_A64_PMULL_REQUIRE	test red
+kernel	CONFIG_A64_PMU_NEVER	test red
+kernel	CONFIG_A64_PMU_PROBE	test red
+kernel	CONFIG_A64_PMU_REQUIRE	test red
+kernel	CONFIG_A64_POE_NEVER	test red
+kernel	CONFIG_A64_POE_PROBE	test red
+kernel	CONFIG_A64_POE_REQUIRE	test red
+kernel	CONFIG_A64_RNG_NEVER	test red
+kernel	CONFIG_A64_RNG_PROBE	test red
+kernel	CONFIG_A64_RNG_REQUIRE	test red
+kernel	CONFIG_A64_S1PIE_NEVER	test red
+kernel	CONFIG_A64_S1PIE_PROBE	test red
+kernel	CONFIG_A64_S1PIE_REQUIRE	test red
+kernel	CONFIG_A64_SHA2_NEVER	test red
+kernel	CONFIG_A64_SHA2_PROBE	test red
+kernel	CONFIG_A64_SHA2_REQUIRE	test red
+kernel	CONFIG_A64_SPECRES_NEVER	red
+kernel	CONFIG_A64_SPECRES_PROBE	test red
+kernel	CONFIG_A64_SPECRES_REQUIRE	test red
+kernel	CONFIG_A64_SVE_NEVER	test red
+kernel	CONFIG_A64_SVE_PROBE	test red
+kernel	CONFIG_A64_SVE_REQUIRE	test red
+kernel	CONFIG_A64_TLBIRANGE_NEVER	test red
+kernel	CONFIG_A64_TLBIRANGE_PROBE	test red
+kernel	CONFIG_A64_TLBIRANGE_REQUIRE	test red
+kernel	CONFIG_A64_WFXT_NEVER	test red
+kernel	CONFIG_A64_WFXT_PROBE	test red
+kernel	CONFIG_A64_WFXT_REQUIRE	test red
+kernel	CONFIG_AARCH64_LEVEL_8_0	test red
+kernel	CONFIG_AARCH64_LEVEL_8_1	test red
+kernel	CONFIG_AARCH64_LEVEL_8_2	test red
+kernel	CONFIG_AARCH64_LEVEL_8_3	test red
+kernel	CONFIG_AARCH64_LEVEL_8_4	test red
+kernel	CONFIG_AARCH64_LEVEL_8_5	red
+kernel	CONFIG_AARCH64_PAGE_4K	test red
+kernel	CONFIG_AARCH64_PAGE_64K	test red
+kernel	CONFIG_ACCEL_BACKEND_SOFT	test red
+kernel	CONFIG_ACCEL_EXAMPLE	test red
+kernel	CONFIG_ADS1115_PIPELINE	test red
+kernel	CONFIG_ALLOC_RANDOM	test red
+kernel	CONFIG_ARCH_AARCH64	test red
+kernel	CONFIG_ARCH_RISCV64	red
+kernel	CONFIG_ARCH_X86_64	red
+kernel	CONFIG_AUDIO_CAPTURE	test red
+kernel	CONFIG_AZ_MODULES	red
+kernel	CONFIG_AZ_MODULES_KERNEL	red
+kernel	CONFIG_AZ_MODULE_FLOOR_STRICT	test red
+kernel	CONFIG_BENCH_MINIMAL	test red
+kernel	CONFIG_BLK_DISCARD_BATCHED	test red
+kernel	CONFIG_BLK_DISCARD_OFF	test red
+kernel	CONFIG_BLK_DISCARD_ONLINE	test red
+kernel	CONFIG_BLK_FUA	red
+kernel	CONFIG_BLK_IOSCHED_MQ_DEADLINE	test red
+kernel	CONFIG_BLK_IOSCHED_NONE	test red
+kernel	CONFIG_BLK_IOSCHED_RT_DEADLINE	test red
+kernel	CONFIG_BOARD_GENERIC	test red
+kernel	CONFIG_BOARD_IMAGE	test red
+kernel	CONFIG_BOARD_K1	test red
+kernel	CONFIG_BOARD_RPI5	red
+kernel	CONFIG_BOARD_VF2	red
+kernel	CONFIG_BOOT_SELFTESTS	red
+kernel	CONFIG_BUILD_TYPE_CERTIFIABLE	test red
+kernel	CONFIG_BUILD_TYPE_DEV	red
+kernel	CONFIG_BUILD_TYPE_RELEASE	red
+kernel	CONFIG_BUILTIN_EFFECTS_FULL	test red
+kernel	CONFIG_CAMERA_PIPELINE	test red
+kernel	CONFIG_CANARY_RUNTIME	red
+kernel	CONFIG_CAN_MCP2515	red
+kernel	CONFIG_CAP_HANDLE_MASK	red
+kernel	CONFIG_CAP_REVOKE_CHAIN_CANARY	test
+kernel	CONFIG_COMPMGR_POLL_CANARY	test red
+kernel	CONFIG_COMPMGR_SETTLED_LIE_CANARY	test red
+kernel	CONFIG_CONSOLE_FIRST_USER	test red
+kernel	CONFIG_CONSOLE_LOCKDOWN	red
+kernel	CONFIG_CONSOLE_LOGIN	red
+kernel	CONFIG_CONSOLE_PROGRAM_HELLO	test red
+kernel	CONFIG_CONSOLE_PROGRAM_NONE	test red
+kernel	CONFIG_CONSOLE_PROGRAM_SH	test red
+kernel	CONFIG_CONSOLE_RT_APPEND_ONLY	test red
+kernel	CONFIG_CONTROL_TXN_TICKS	test red
+kernel	CONFIG_CPU_HOTPLUG	test red
+kernel	CONFIG_CPU_IDLE_POWERDOWN	test red measure limit
+kernel	CONFIG_CRASHDUMP	red
+kernel	CONFIG_CRASHDUMP_CORE_KTEST	test red
+kernel	CONFIG_CRASHDUMP_CORE_N	test red
+kernel	CONFIG_CRASHDUMP_CORE_Y	test red
+kernel	CONFIG_DECISD_SEAL_MARK	test
+kernel	CONFIG_DECISION_OWN_IDS	test red
+kernel	CONFIG_DECISION_RECORDS_CONSOLE	test red
+kernel	CONFIG_DECISION_REFUSALS_DURABLE	red
+kernel	CONFIG_DECISION_SLACK	test red measure limit
+kernel	CONFIG_DEVICE_FAIL_CLOSED	test red
+kernel	CONFIG_DEV_RELAXED_ACCESS	test red
+kernel	CONFIG_DMA_DOMAIN_IDENTITY	test red
+kernel	CONFIG_DMA_DOMAIN_SOFT	test red
+kernel	CONFIG_DMA_NONCOHERENT	red
+kernel	CONFIG_DMA_RING3_WITHOUT_IOMMU	test red
+kernel	CONFIG_DOMAIN_DEATH_NOTICE	red
+kernel	CONFIG_DOMAIN_ENTRY_COUNTERS	test red
+kernel	CONFIG_DRIVER_RESTART_PER_BOOT	test red
+kernel	CONFIG_DRV_AHCI	red
+kernel	CONFIG_DRV_BUZZER_PLACEMENT_RING3	test red
+kernel	CONFIG_DRV_DISPLAY_HDMI	red
+kernel	CONFIG_DRV_DISPLAY_RAMFB	red
+kernel	CONFIG_DRV_IGC	red
+kernel	CONFIG_DRV_INA219_PLACEMENT_KERNEL	red
+kernel	CONFIG_DRV_INA219_PLACEMENT_KMODULE	test red
+kernel	CONFIG_DRV_INA219_PLACEMENT_MODULE	test red
+kernel	CONFIG_DRV_INA219_PLACEMENT_RING3	test red
+kernel	CONFIG_DRV_NVME	red
+kernel	CONFIG_DRV_PS2	test red
+kernel	CONFIG_DRV_RING3_DEFAULT	test red
+kernel	CONFIG_DRV_RTC	test red
+kernel	CONFIG_DRV_RTC_PCF8563	red
+kernel	CONFIG_DRV_RTC_PLACEMENT_KERNEL	test red
+kernel	CONFIG_DRV_USB_HID_PLACEMENT_KERNEL	test red
+kernel	CONFIG_DRV_USB_HID_PLACEMENT_RING3	test red
+kernel	CONFIG_DRV_VIRTIO_INPUT	red
+kernel	CONFIG_DRV_VIRTIO_RNG_PLACEMENT_KERNEL	test red
+kernel	CONFIG_DRV_VIRTIO_RNG_PLACEMENT_RING3	test red
+kernel	CONFIG_E1000E_EXT_DESC	test red
+kernel	CONFIG_EFFECT_LEASES	red
+kernel	CONFIG_EFFECT_SPECULATION	test red
+kernel	CONFIG_EFFECT_WRITE_AHEAD	red
+kernel	CONFIG_ELF_REFUSE_EXEC_HEADERS	test red
+kernel	CONFIG_ENERGY	measure limit
+kernel	CONFIG_ENERGY_UTIL_PELT	test red measure limit
+kernel	CONFIG_ENERGY_UTIL_WINDOW	test red measure limit
+kernel	CONFIG_ENTROPY_CPU_SOURCE_CREDIT	test red
+kernel	CONFIG_ENTROPY_CPU_SOURCE_MIX	test red
+kernel	CONFIG_ENTROPY_CPU_SOURCE_OFF	test red
+kernel	CONFIG_ENTROPY_DT_SEED_CREDIT	test red
+kernel	CONFIG_ENTROPY_DT_SEED_MIX	test red
+kernel	CONFIG_ENTROPY_DT_SEED_OFF	test red
+kernel	CONFIG_ENTROPY_EFI_SEED_CREDIT	test red
+kernel	CONFIG_ENTROPY_EFI_SEED_MIX	test red
+kernel	CONFIG_ENTROPY_EFI_SEED_OFF	test red
+kernel	CONFIG_ENTROPY_JITTER_ASSESSED	test red
+kernel	CONFIG_ENTROPY_JITTER_SOURCE_CREDIT	test red
+kernel	CONFIG_ENTROPY_JITTER_SOURCE_MIX	test red
+kernel	CONFIG_ENTROPY_JITTER_SOURCE_OFF	test red
+kernel	CONFIG_ENTROPY_RING3_FEED_CREDIT	test red
+kernel	CONFIG_ENTROPY_RING3_FEED_MIX	test red
+kernel	CONFIG_ENTROPY_SEED_SOURCE_CREDIT	test red
+kernel	CONFIG_ENTROPY_SEED_SOURCE_MIX	test red
+kernel	CONFIG_ENTROPY_SEED_SOURCE_OFF	test red
+kernel	CONFIG_ENTROPY_TPM_SOURCE_CREDIT	test red
+kernel	CONFIG_ENTROPY_TPM_SOURCE_MIX	test red
+kernel	CONFIG_ENTROPY_TPM_SOURCE_OFF	test red
+kernel	CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED	test red
+kernel	CONFIG_ESTOP_DEADMAN_CONTAIN	test red
+kernel	CONFIG_ESTOP_DEADMAN_LATCH	test red
+kernel	CONFIG_ESTOP_DEADMAN_OFF	test red
+kernel	CONFIG_ESTOP_DEV_RELEASE	test red
+kernel	CONFIG_ESTOP_INGRESS_ETH	test red
+kernel	CONFIG_ESTOP_INGRESS_UART	test red
+kernel	CONFIG_ESTOP_INGRESS_UDP	red
+kernel	CONFIG_ESTOP_LEGACY_UART	test red
+kernel	CONFIG_ESTOP_STALL_FLIGHT_CUT	test red
+kernel	CONFIG_EXEC_REMOVABLE_REHASH	test red
+kernel	CONFIG_FB_CONSOLE	test
+kernel	CONFIG_FB_GENERIC	red
+kernel	CONFIG_FB_PANIC_SCREEN	red
+kernel	CONFIG_FIREWALL_INBOUND_DROP	test red
+kernel	CONFIG_FLIGHT_CONTROL_UNPROVEN	test red
+kernel	CONFIG_FLIGHT_TOOL_DRIVETRAIN	red
+kernel	CONFIG_FP_HARDFLOAT_D	test red
+kernel	CONFIG_FP_NEON	test red
+kernel	CONFIG_FP_RVV	test red
+kernel	CONFIG_FP_SVE	test red
+kernel	CONFIG_FRAME_POOL_BACKPRESSURE	test red
+kernel	CONFIG_FRAME_POOL_OVERWRITE_OLDEST	test red
+kernel	CONFIG_FS_CHECK_FAILED_READ_ONLY	test red
+kernel	CONFIG_FS_CHECK_FAILED_REFUSE	test red
+kernel	CONFIG_FS_DEFERRED_FREE	test red
+kernel	CONFIG_FS_PKG_DIR_RESERVED	red
+kernel	CONFIG_FS_SUBDIR_CAPS	test red
+kernel	CONFIG_FS_WRITEBACK	test red
+kernel	CONFIG_FUTEX_REQUEUE	red
+kernel	CONFIG_FUTEX_SHARED	test red
+kernel	CONFIG_FW_MEM_VET	test red
+kernel	CONFIG_GEOFENCE_BREACH_LAND	test red
+kernel	CONFIG_GEOFENCE_BREACH_LATCH	test red
+kernel	CONFIG_HUNG_ACTION_NONE	test red
+kernel	CONFIG_HUNG_ACTION_RESTART	test red
+kernel	CONFIG_HUNG_ACTION_SAFE_STOP	test red
+kernel	CONFIG_HUNG_DETECT	test red
+kernel	CONFIG_HV_EXAMPLE_GUEST	test red
+kernel	CONFIG_HV_REQUIRE	test red
+kernel	CONFIG_HWBUS_AUTOBIND_AUTO	test red
+kernel	CONFIG_HWBUS_AUTOBIND_TOPOLOGY	test red
+kernel	CONFIG_HWCLASS_DESKTOP	test red
+kernel	CONFIG_HWCLASS_EMBEDDED	red
+kernel	CONFIG_HWCLASS_SBC	test red
+kernel	CONFIG_HWCLASS_SERVER	test red
+kernel	CONFIG_HYP_ACCEPT_DMA_HOLE	test red
+kernel	CONFIG_HYP_ALLOW_DEGRADED	test red
+kernel	CONFIG_I2C_DESIGNWARE	red
+kernel	CONFIG_I2C_K1_FAST_MODE	test red
+kernel	CONFIG_IDL_UNSTABLE_OPS	red
+kernel	CONFIG_IMAGE_TRUST_LOADER	test red
+kernel	CONFIG_IMU_SAMPLE_POLLED	test red
+kernel	CONFIG_IMU_SAMPLE_QUEUED	test red
+kernel	CONFIG_IOMMU_AMDVI	red
+kernel	CONFIG_IOMMU_BYPASS	red
+kernel	CONFIG_IOMMU_LAZY_INVALIDATION	red
+kernel	CONFIG_IOMMU_STORAGE_TRANSLATE	red
+kernel	CONFIG_IOMMU_VTD	red
+kernel	CONFIG_IORING_ASYNC	red
+kernel	CONFIG_IORING_BLOCK_OWN_DEADLINE	test red
+kernel	CONFIG_IORING_WORKER	red
+kernel	CONFIG_IPC_CALL_BUDGET_ENFORCE	test red
+kernel	CONFIG_IPC_DEADLINE_CHAIN	test red
+kernel	CONFIG_IPC_FASTPATH_RESUME	red
+kernel	CONFIG_IPC_LABELS	test red
+kernel	CONFIG_IPC_PORT_NOTICES	test red
+kernel	CONFIG_IRQ_INLINE_REFUSES_RT	test red
+kernel	CONFIG_IRQ_MODERATION	test measure limit
+kernel	CONFIG_IRQ_THREADED	test red
+kernel	CONFIG_IRQ_TIME_CHARGE	test red
+kernel	CONFIG_KASLR_NEVER	test red
+kernel	CONFIG_KASLR_PRINT_SLIDE	test red
+kernel	CONFIG_KASLR_PROBE	test red
+kernel	CONFIG_KASLR_REQUIRE	test red
+kernel	CONFIG_KERNEL_CMDLINE_INIT	test red
+kernel	CONFIG_KERNEL_LTO_FAT	test red
+kernel	CONFIG_KERNEL_LTO_OFF	test red
+kernel	CONFIG_KERNEL_LTO_THIN	test red
+kernel	CONFIG_KEYSTORE_TPM_CHAIN	test red
+kernel	CONFIG_KEYSTORE_TPM_NV	test red
+kernel	CONFIG_KEYSTORE_TPM_NV_AUTHORIZE	test red
+kernel	CONFIG_KEYSTORE_TPM_NV_VACUOUS_REFUSE	test red
+kernel	CONFIG_KHEAP_GUARD_KTEST	test red
+kernel	CONFIG_KHEAP_GUARD_N	test red
+kernel	CONFIG_KHEAP_GUARD_Y	test red
+kernel	CONFIG_KHEAP_MTE_ASYNC	test red
+kernel	CONFIG_KHEAP_MTE_OFF	test red
+kernel	CONFIG_KHEAP_MTE_SYNC	test red
+kernel	CONFIG_KHEAP_SLAB_DEBUG	test red
+kernel	CONFIG_KLOG	test red
+kernel	CONFIG_KMUTEX_STEAL_RULE	red
+kernel	CONFIG_KTEST_SEMIHOSTING_EXIT	test red
+kernel	CONFIG_KTRACE	test red
+kernel	CONFIG_KTRACE_CLASS_FAULT	test red
+kernel	CONFIG_KTRACE_CLASS_IPC	test red
+kernel	CONFIG_KTRACE_CLASS_IRQ	test red
+kernel	CONFIG_KTRACE_CLASS_LAT	test red
+kernel	CONFIG_KTRACE_CLASS_PROC	test red
+kernel	CONFIG_KTRACE_CLASS_SCHED	test red
+kernel	CONFIG_KTRACE_CLASS_SYSCALL	test red
+kernel	CONFIG_KTRACE_POLICY_DROP	test red
+kernel	CONFIG_KTRACE_POLICY_OVERWRITE	test red
+kernel	CONFIG_KTRACE_STATIC_KEYS	test red
+kernel	CONFIG_KTRACE_TS_CYCLES	test red
+kernel	CONFIG_KTRACE_TS_TIMEBASE	test red
+kernel	CONFIG_LAT_TRACE	red
+kernel	CONFIG_LINK_PROVISIONING_ENFORCED	red
+kernel	CONFIG_LIVEPATCH	red
+kernel	CONFIG_LIVEPATCH_FP	test red
+kernel	CONFIG_LOCKDEP_HOLD_ENFORCE	test red
+kernel	CONFIG_LOCKDEP_IRQ_INFERENCE	test red
+kernel	CONFIG_LOCKDEP_KTEST	test red
+kernel	CONFIG_LOCKDEP_N	test red
+kernel	CONFIG_LOCKDEP_RT_CROSS_CPU	test red
+kernel	CONFIG_LOCKDEP_SCOPE_CHECKS	test red
+kernel	CONFIG_LOCKDEP_Y	test red
+kernel	CONFIG_LOCKED_HUGE_LEAVES	test red
+kernel	CONFIG_LOGD_DECISIONS_ALL	test red
+kernel	CONFIG_LOG_LEVEL_DEBUG	test red
+kernel	CONFIG_LOG_LEVEL_ERR	test red
+kernel	CONFIG_LOG_LEVEL_INFO	test red
+kernel	CONFIG_LOG_LEVEL_WARN	test red
+kernel	CONFIG_MANAGER_LOST_RESET	test red
+kernel	CONFIG_MANAGER_LOST_SAFE_MODE	test
+kernel	CONFIG_MCP_BRIDGE	red
+kernel	CONFIG_MCP_OPERATOR_WARRANT_CONSOLE	test red
+kernel	CONFIG_MITIGATION_SPECTRE_V1_INDEX	test red
+kernel	CONFIG_MM_COMPRESS_ALGO_WKDM	test red
+kernel	CONFIG_MM_DEMAND_PAGING	test red
+kernel	CONFIG_MM_HW_DIRTY	test
+kernel	CONFIG_MM_PRECOMMIT_RT	test red
+kernel	CONFIG_MM_RECLAIM_COMPRESS	red
+kernel	CONFIG_MM_RECLAIM_OFF	test red
+kernel	CONFIG_MM_SWAP_BACKEND_EXTENTS	test red
+kernel	CONFIG_MM_SWAP_BACKEND_FILE	test red
+kernel	CONFIG_MM_SWAP_BACKEND_OFF	test red
+kernel	CONFIG_MM_SWAP_BACKEND_PARTITION	test red
+kernel	CONFIG_MM_THP_RESV	test red
+kernel	CONFIG_MOTOR_COMMANDER_EXIT_STOP	test red
+kernel	CONFIG_NET_CAP_REQUIRED	test red
+kernel	CONFIG_NET_IP_FORWARD	test red
+kernel	CONFIG_NET_NAT	test red
+kernel	CONFIG_NET_NIC_QUEUES	test red
+kernel	CONFIG_NET_RX_IRQ	test red
+kernel	CONFIG_NET_TX_BATCH_SELFCHECK	test red
+kernel	CONFIG_NET_UDP_ZERO_CSUM_V4	test red
+kernel	CONFIG_NET_VIRTIO_EVENT_IDX	test red
+kernel	CONFIG_NOHZ_FULL	test red
+kernel	CONFIG_NTP_CLIENT	test red
+kernel	CONFIG_OTA_BLANK_BOOT_RECORD	test red
+kernel	CONFIG_OTA_FLOOR_BOOTMETA	test red
+kernel	CONFIG_OTA_FLOOR_TPM_NV	test red
+kernel	CONFIG_OTA_LOADER_ATTESTS_SLOT	test red
+kernel	CONFIG_OTA_SIG_MANDATORY	test red
+kernel	CONFIG_PANIC_POLICY_CONTAIN	test red
+kernel	CONFIG_PANIC_POLICY_RESET	test red
+kernel	CONFIG_PANIC_QUIESCE	test red
+kernel	CONFIG_PCI_ACS_OVERRIDE	test red
+kernel	CONFIG_PCI_SOC_HOST	red
+kernel	CONFIG_PKG_BOOT_APPLY	test red
+kernel	CONFIG_PKG_FETCH_TFTP	test red
+kernel	CONFIG_PKG_TLS13_ONLY	test red
+kernel	CONFIG_PMM_BAD_FREE_HALT	red
+kernel	CONFIG_PMM_BAD_FREE_RECORD_OFFSET	test red
+kernel	CONFIG_PMM_TYPE_ZONES	test red
+kernel	CONFIG_PMU_USER	test red
+kernel	CONFIG_PREDICTOR_BARRIER_ALL	test red
+kernel	CONFIG_PREDICTOR_BARRIER_NEVER	test red
+kernel	CONFIG_PREDICTOR_BARRIER_OPT_IN	test red
+kernel	CONFIG_PREDICTOR_BARRIER_TRUST	test red
+kernel	CONFIG_PRESET_AUTOMOTIVE	test red
+kernel	CONFIG_PRESET_DESKTOP	test red
+kernel	CONFIG_PRESET_FIRMWARE	test red
+kernel	CONFIG_PRESET_GATEWAY	test red
+kernel	CONFIG_PRESET_GENERIC	test red
+kernel	CONFIG_PRESET_IA	test red
+kernel	CONFIG_PRESET_INDUSTRIAL	test red
+kernel	CONFIG_PRESET_IOT_HMI	test red
+kernel	CONFIG_PRESET_MICROVM	test red
+kernel	CONFIG_PRESET_ROBOT	test red
+kernel	CONFIG_PRESET_SERVER	test red
+kernel	CONFIG_PRESET_WEARABLE	test red
+kernel	CONFIG_PROFILER	test red
+kernel	CONFIG_PROFILER_PMU	test red
+kernel	CONFIG_PTPD	red
+kernel	CONFIG_QEMU_DEMO_GRANTS	test red
+kernel	CONFIG_QEMU_DEV_KEYS	test red
+kernel	CONFIG_QEMU_DEV_SCENARIOS	test red
+kernel	CONFIG_QOS_PARTITION_REFUSE	test red
+kernel	CONFIG_QOS_TIMER_TOLERANCE	test red measure limit
+kernel	CONFIG_QOS_TIMER_TOLERANCE_ROWS_ONLY	test red measure limit
+kernel	CONFIG_RCU_NOCBS_FROM_CLUSTER	test red
+kernel	CONFIG_RCU_QSBR	test red
+kernel	CONFIG_RC_INPUT	red
+kernel	CONFIG_RECOVERY_CONSOLE	red
+kernel	CONFIG_RISCV64_LEVEL_RV64GC	test red
+kernel	CONFIG_RISCV64_LEVEL_RV64GCV	test red
+kernel	CONFIG_RISCV64_LEVEL_RV64IMAC	test red
+kernel	CONFIG_ROBOT_ACKERMANN	test red
+kernel	CONFIG_ROBOT_DRONE	red
+kernel	CONFIG_ROBOT_HUMANOID	test red
+kernel	CONFIG_ROBOT_NONE	test red
+kernel	CONFIG_ROBOT_WHEELED	test red
+kernel	CONFIG_RPC_COOKIE	test
+kernel	CONFIG_RPC_HELLO_MAC1	test
+kernel	CONFIG_RPC_QUIC	test red
+kernel	CONFIG_RPI_FIRMWARE	red
+kernel	CONFIG_RT_CONSOLE_WIRE_CHECK	test red
+kernel	CONFIG_RT_HARD	test red
+kernel	CONFIG_RT_MIXED	test red
+kernel	CONFIG_RT_SOFT	test red
+kernel	CONFIG_RV_AIA_NEVER	test red
+kernel	CONFIG_RV_AIA_PROBE	test red
+kernel	CONFIG_RV_AIA_REQUIRE	test red
+kernel	CONFIG_RV_CBQRI_NEVER	test red
+kernel	CONFIG_RV_CBQRI_PROBE	test red
+kernel	CONFIG_RV_CBQRI_REQUIRE	test red
+kernel	CONFIG_RV_DIRTY_FAULT	test red
+kernel	CONFIG_RV_H_NEVER	test red
+kernel	CONFIG_RV_H_PROBE	test red
+kernel	CONFIG_RV_H_REQUIRE	test red
+kernel	CONFIG_RV_KERNEL_GLOBAL	test red
+kernel	CONFIG_RV_NO_BITMANIP	test red
+kernel	CONFIG_RV_PMU_NEVER	test red
+kernel	CONFIG_RV_PMU_PROBE	test red
+kernel	CONFIG_RV_PMU_REQUIRE	test red
+kernel	CONFIG_RV_SENVCFG_NEVER	test red
+kernel	CONFIG_RV_SENVCFG_PROBE	test red
+kernel	CONFIG_RV_SENVCFG_REQUIRE	test red
+kernel	CONFIG_RV_SSCOFPMF_NEVER	test red
+kernel	CONFIG_RV_SSCOFPMF_PROBE	test red
+kernel	CONFIG_RV_SSCOFPMF_REQUIRE	test red
+kernel	CONFIG_RV_SSQOSID_NEVER	test red
+kernel	CONFIG_RV_SSQOSID_PROBE	test red
+kernel	CONFIG_RV_SSQOSID_REQUIRE	test red
+kernel	CONFIG_RV_SSTC_NEVER	test red
+kernel	CONFIG_RV_SSTC_PROBE	test red
+kernel	CONFIG_RV_SSTC_REQUIRE	test red
+kernel	CONFIG_RV_SVADU_NEVER	test red
+kernel	CONFIG_RV_SVADU_PROBE	test red
+kernel	CONFIG_RV_SVADU_REQUIRE	test red
+kernel	CONFIG_RV_SVINVAL_NEVER	test red
+kernel	CONFIG_RV_SVINVAL_PROBE	test red
+kernel	CONFIG_RV_SVINVAL_REQUIRE	test red
+kernel	CONFIG_RV_SVNAPOT_NEVER	test red
+kernel	CONFIG_RV_SVNAPOT_PROBE	test red
+kernel	CONFIG_RV_SVNAPOT_REQUIRE	test red
+kernel	CONFIG_RV_SVPBMT_NEVER	test red
+kernel	CONFIG_RV_SVPBMT_PROBE	test red
+kernel	CONFIG_RV_SVPBMT_REQUIRE	test red
+kernel	CONFIG_RV_V_NEVER	test red
+kernel	CONFIG_RV_V_REQUIRE	test red
+kernel	CONFIG_RV_ZACAS_NEVER	test red
+kernel	CONFIG_RV_ZACAS_PROBE	test red
+kernel	CONFIG_RV_ZACAS_REQUIRE	test red
+kernel	CONFIG_RV_ZAWRS_NEVER	test red
+kernel	CONFIG_RV_ZAWRS_PROBE	test red
+kernel	CONFIG_RV_ZAWRS_REQUIRE	test red
+kernel	CONFIG_RV_ZBA_NEVER	test red
+kernel	CONFIG_RV_ZBA_PROBE	test red
+kernel	CONFIG_RV_ZBA_REQUIRE	test red
+kernel	CONFIG_RV_ZBB_NEVER	test red
+kernel	CONFIG_RV_ZBB_PROBE	test red
+kernel	CONFIG_RV_ZBB_REQUIRE	test red
+kernel	CONFIG_RV_ZBS_NEVER	test red
+kernel	CONFIG_RV_ZBS_PROBE	test red
+kernel	CONFIG_RV_ZBS_REQUIRE	test red
+kernel	CONFIG_RV_ZICBOM_NEVER	test red
+kernel	CONFIG_RV_ZICBOM_PROBE	test red
+kernel	CONFIG_RV_ZICBOM_REQUIRE	test red
+kernel	CONFIG_RV_ZICBOZ_NEVER	test red
+kernel	CONFIG_RV_ZICBOZ_PROBE	test red
+kernel	CONFIG_RV_ZICBOZ_REQUIRE	test red
+kernel	CONFIG_RV_ZICFILP_NEVER	test red
+kernel	CONFIG_RV_ZICFILP_PROBE	red
+kernel	CONFIG_RV_ZICFILP_REQUIRE	red
+kernel	CONFIG_RV_ZICFISS_NEVER	test red
+kernel	CONFIG_RV_ZICFISS_PROBE	red
+kernel	CONFIG_RV_ZICFISS_REQUIRE	red
+kernel	CONFIG_RV_ZIHINTPAUSE_NEVER	test red
+kernel	CONFIG_RV_ZIHINTPAUSE_PROBE	test red
+kernel	CONFIG_RV_ZIHINTPAUSE_REQUIRE	test red
+kernel	CONFIG_RV_ZKR_NEVER	test red
+kernel	CONFIG_RV_ZKR_PROBE	test red
+kernel	CONFIG_RV_ZKR_REQUIRE	test red
+kernel	CONFIG_SAFE_MODE_SET_NONE	test red
+kernel	CONFIG_SAFE_MODE_SET_SIGNED_MINIMAL	test red
+kernel	CONFIG_SCHED_ASYM_CPUS	test red
+kernel	CONFIG_SCHED_BALANCE	test red
+kernel	CONFIG_SCHED_CLASS_DL	test red
+kernel	CONFIG_SCHED_CLASS_RT	test red
+kernel	CONFIG_SCHED_CORE	test red
+kernel	CONFIG_SCHED_DEFAULT_FAIR	test red
+kernel	CONFIG_SCHED_DEFAULT_LEGACY	test red
+kernel	CONFIG_SCHED_DEFAULT_RT	test red
+kernel	CONFIG_SCHED_DOMAIN_SHARE	test red
+kernel	CONFIG_SCHED_EAS	test red
+kernel	CONFIG_SCHED_FAIR_SLICE_TIMER	test red
+kernel	CONFIG_SCHED_FAIR_WAKE_PREEMPT	test red
+kernel	CONFIG_SCHED_IDLE_MONITOR_WAIT	test red measure limit
+kernel	CONFIG_SCHED_IPC_AFFINITY	test red
+kernel	CONFIG_SCHED_O1_PLACEMENT	test red
+kernel	CONFIG_SCHED_PSI	test red
+kernel	CONFIG_SCHED_REAP_EVENT	test red
+kernel	CONFIG_SCHED_REMOTE_WAKE_DEFER	test red
+kernel	CONFIG_SCHED_SWITCH_COUNTERS	test red
+kernel	CONFIG_SCHED_TIMER_HEAP_PER_CPU	test red
+kernel	CONFIG_SCHED_WAKE_PREEMPT_CANARY	test red
+kernel	CONFIG_SDK_TEST_PROGRAMS	test red
+kernel	CONFIG_SECURITY_CONFIDENTIAL	test red
+kernel	CONFIG_SECURITY_GENERAL	red
+kernel	CONFIG_SECURITY_HARDENED	red
+kernel	CONFIG_SECURITY_SEPARATION_STATIC	red
+kernel	CONFIG_SEC_LOG	red
+kernel	CONFIG_SEC_LOG_IMAGE	test red
+kernel	CONFIG_SEC_LOG_SEAL_FORWARD	test red
+kernel	CONFIG_SEC_LOG_SEAL_TPM_NV	test red
+kernel	CONFIG_SHARED_SYSIMAGE	test red
+kernel	CONFIG_SHARED_TMP	red
+kernel	CONFIG_SOC_FRAMEWORKS	red
+kernel	CONFIG_SOC_JH7110	test red
+kernel	CONFIG_SOC_K1	red
+kernel	CONFIG_SOC_SPACEMIT	red
+kernel	CONFIG_SOC_STARFIVE	red
+kernel	CONFIG_SPINLOCK_IMPL_MCS	test red
+kernel	CONFIG_SPINLOCK_IMPL_TTAS	test red
+kernel	CONFIG_SPINLOCK_MCS_PENDING	test red
+kernel	CONFIG_SPI_DESIGNWARE	red
+kernel	CONFIG_SPI_PL022	red
+kernel	CONFIG_SSHD_COREUTIL_EXEC	red
+kernel	CONFIG_SSHD_LOG_RETRY	test
+kernel	CONFIG_SSHD_REQUIRE_STRICT_KEX	test red
+kernel	CONFIG_SSHD_SEALED_REFUSALS	test
+kernel	CONFIG_SSHD_USER_SESSION	test red
+kernel	CONFIG_STRESS_RUN	test red
+kernel	CONFIG_STRUCTURE_HYBRID	test red
+kernel	CONFIG_STRUCTURE_RING3_DRIVERS	test red
+kernel	CONFIG_SUSPEND_FREEZER	test red measure limit
+kernel	CONFIG_SUSPEND_TO_IDLE	test red measure limit
+kernel	CONFIG_SWITCH_CENSUS	test red
+kernel	CONFIG_SYSCALL_LEAN_ENTRY	test red
+kernel	CONFIG_SYSCALL_VDSO_ONLY	test red
+kernel	CONFIG_SYSIMAGE_CRYPTO	test red
+kernel	CONFIG_SYSIMAGE_LX_CORE	test red
+kernel	CONFIG_SYSTEM_SUSPEND	red measure limit
+kernel	CONFIG_TCP_DELACK_PASS_FLUSH	test red
+kernel	CONFIG_TCP_ECN	test red
+kernel	CONFIG_TCP_SIZING	test red
+kernel	CONFIG_TCP_SYNCOOKIES	test red
+kernel	CONFIG_TCP_TIMESTAMPS	test red
+kernel	CONFIG_THERMAL	measure limit
+kernel	CONFIG_TIMER_SBI_ONLY	test red
+kernel	CONFIG_TIME_PROTECTION	red
+kernel	CONFIG_TLB_ASID_SCOPED	test red
+kernel	CONFIG_TLB_LOCAL_ONLY	test
+kernel	CONFIG_TLB_RETAIN	test red
+kernel	CONFIG_TLB_SPACE_MASK	red
+kernel	CONFIG_TOPOLOGY_DEFERRED_ROWS	test red
+kernel	CONFIG_TOPOLOGY_DEVICE_ALLOW	test
+kernel	CONFIG_TOPOLOGY_DRIVETRAIN	test red
+kernel	CONFIG_TOPOLOGY_EARLY_FLOOR	test
+kernel	CONFIG_TOPOLOGY_FIRMWARE_DTB	test red
+kernel	CONFIG_TOPOLOGY_FLOOR_REFUSE_UNREADABLE	red
+kernel	CONFIG_TOPOLOGY_INVALID_FALLBACK	test red
+kernel	CONFIG_TOPOLOGY_INVALID_HALT	test red
+kernel	CONFIG_TOPOLOGY_MISSING_IMAGE_SAFE_MODE	test red
+kernel	CONFIG_TOPOLOGY_SOURCE_BUILTIN	test red
+kernel	CONFIG_TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN	test red
+kernel	CONFIG_USB_ADMIT_WITHOUT_ROWS	test red
+kernel	CONFIG_USB_CDC	test
+kernel	CONFIG_USB_CDC_CONSOLE	test red
+kernel	CONFIG_USB_FAULT_BAN	test red
+kernel	CONFIG_USB_HID_ADMIT	test red
+kernel	CONFIG_USB_HID_REFUSE_COMPOSITE	test red
+kernel	CONFIG_USB_MSC_MEDIUM_CHANGE	test
+kernel	CONFIG_USB_SMSC95XX	test red
+kernel	CONFIG_USB_STORAGE	red
+kernel	CONFIG_USB_VOLUME_REPAIR	test red
+kernel	CONFIG_USERLAND_BOTH	test red
+kernel	CONFIG_USERLAND_NATIVE	test red
+kernel	CONFIG_USERSPACE_ABICHILD	test red
+kernel	CONFIG_USERSPACE_ABITEST	test red
+kernel	CONFIG_USERSPACE_ACCEL	test red
+kernel	CONFIG_USERSPACE_AUDIOD	test red
+kernel	CONFIG_USERSPACE_AUDREF	test red
+kernel	CONFIG_USERSPACE_BEHAVIOR	test red
+kernel	CONFIG_USERSPACE_BUZZDRV	test red
+kernel	CONFIG_USERSPACE_CAPTEST	test red
+kernel	CONFIG_USERSPACE_COMPCLI	test red
+kernel	CONFIG_USERSPACE_COMPMGR	test red
+kernel	CONFIG_USERSPACE_COMPSRV	red
+kernel	CONFIG_USERSPACE_CONFIG	test red
+kernel	CONFIG_USERSPACE_COREUTIL	test red
+kernel	CONFIG_USERSPACE_DECISD	red
+kernel	CONFIG_USERSPACE_EPSRV	test red
+kernel	CONFIG_USERSPACE_EXT4D	test red
+kernel	CONFIG_USERSPACE_FD	test red
+kernel	CONFIG_USERSPACE_FLIGHT	test red
+kernel	CONFIG_USERSPACE_GPIODRV	test red
+kernel	CONFIG_USERSPACE_HELLO	test red
+kernel	CONFIG_USERSPACE_HIDDRV	test red
+kernel	CONFIG_USERSPACE_INADRV	test red
+kernel	CONFIG_USERSPACE_INPUTD	red
+kernel	CONFIG_USERSPACE_IPCTEST	test red
+kernel	CONFIG_USERSPACE_LATBENCH	test red
+kernel	CONFIG_USERSPACE_LOGD	test red
+kernel	CONFIG_USERSPACE_LOGIND	test red
+kernel	CONFIG_USERSPACE_LXHELLO	test red
+kernel	CONFIG_USERSPACE_LXSRV	test red
+kernel	CONFIG_USERSPACE_LXTHR	test red
+kernel	CONFIG_USERSPACE_MALLOCBE	test red
+kernel	CONFIG_USERSPACE_MCPD	test red
+kernel	CONFIG_USERSPACE_MEMPRESS	test red
+kernel	CONFIG_USERSPACE_MLSRV	test red
+kernel	CONFIG_USERSPACE_NAMESD	test red
+kernel	CONFIG_USERSPACE_NTEST	test red
+kernel	CONFIG_USERSPACE_NTPD	test red
+kernel	CONFIG_USERSPACE_OTA	test red
+kernel	CONFIG_USERSPACE_PKGD	test red
+kernel	CONFIG_USERSPACE_POWER	test red
+kernel	CONFIG_USERSPACE_PRESSD	test red
+kernel	CONFIG_USERSPACE_PTPD	test red
+kernel	CONFIG_USERSPACE_REFLEX	red
+kernel	CONFIG_USERSPACE_RG	red
+kernel	CONFIG_USERSPACE_RNGDRV	test red
+kernel	CONFIG_USERSPACE_RPCQUIC	test
+kernel	CONFIG_USERSPACE_RPCSRV	test red
+kernel	CONFIG_USERSPACE_RTCDRV	test red
+kernel	CONFIG_USERSPACE_SDKTEST	test red
+kernel	CONFIG_USERSPACE_SH	test red
+kernel	CONFIG_USERSPACE_SSHD	test red
+kernel	CONFIG_USERSPACE_STRESS	test red
+kernel	CONFIG_USERSPACE_SYSTEST	test red
+kernel	CONFIG_USERSPACE_TERMD	test
+kernel	CONFIG_USERSPACE_TOOLBOX	test red
+kernel	CONFIG_USERSPACE_TRACECTL	test red
+kernel	CONFIG_USERSPACE_UHELLO	test red
+kernel	CONFIG_USERSPACE_VMMD	test red
+kernel	CONFIG_USERSPACE_VSBENCH	test red
+kernel	CONFIG_USERSPACE_VSSRV	test red
+kernel	CONFIG_USERSPACE_WHY	test red
+kernel	CONFIG_USERSPACE_ZENOHD	test red
+kernel	CONFIG_USER_ALLOC_POISON_FREED	test red
+kernel	CONFIG_USER_ALLOC_RANDOMIZE	test red
+kernel	CONFIG_USER_ALLOC_SEED_REQUIRED	test red
+kernel	CONFIG_USER_ASLR_2MIB	test red
+kernel	CONFIG_USER_ASLR_NEVER	test red
+kernel	CONFIG_USER_ASLR_PAGE	test red
+kernel	CONFIG_USER_LTO_DRIVERS_HOT_OFF	test red
+kernel	CONFIG_USER_LTO_DRIVERS_HOT_THIN	test red
+kernel	CONFIG_USER_LTO_HMI_OFF	test red
+kernel	CONFIG_USER_LTO_HMI_THIN	test red
+kernel	CONFIG_USER_LTO_NET_STACK_OFF	test red
+kernel	CONFIG_USER_LTO_NET_STACK_THIN	test red
+kernel	CONFIG_USER_LTO_OTHER_OFF	test red
+kernel	CONFIG_USER_LTO_OTHER_THIN	test red
+kernel	CONFIG_VDSO_FORCE_SYSCALL	red
+kernel	CONFIG_VIRT_HOSTED	test red
+kernel	CONFIG_VIRT_NONE	test red
+kernel	CONFIG_VIRT_SPLIT	test red
+kernel	CONFIG_VIRT_STATIC	test red
+kernel	CONFIG_WDT_BCM2835_PM	red
+kernel	CONFIG_WDT_BCM2835_PM_ARM	test red
+kernel	CONFIG_WDT_SBSA	red
+kernel	CONFIG_WDT_SP5100_TCO	red
+kernel	CONFIG_X86_64_LEVEL_V1	red
+kernel	CONFIG_X86_64_LEVEL_V2	test red
+kernel	CONFIG_X86_64_LEVEL_V3	test red
+kernel	CONFIG_X86_64_LEVEL_V4	test red
+kernel	CONFIG_X86_ADX_NEVER	test red
+kernel	CONFIG_X86_ADX_PROBE	test red
+kernel	CONFIG_X86_ADX_REQUIRE	test red
+kernel	CONFIG_X86_AES_NEVER	test red
+kernel	CONFIG_X86_AES_PROBE	test red
+kernel	CONFIG_X86_AES_REQUIRE	test red
+kernel	CONFIG_X86_AVX2_NEVER	test red
+kernel	CONFIG_X86_AVX2_PROBE	test red
+kernel	CONFIG_X86_AVX2_REQUIRE	test red
+kernel	CONFIG_X86_AVX512BW_NEVER	test red
+kernel	CONFIG_X86_AVX512BW_PROBE	test red
+kernel	CONFIG_X86_AVX512BW_REQUIRE	test red
+kernel	CONFIG_X86_AVX512CD_NEVER	test red
+kernel	CONFIG_X86_AVX512CD_PROBE	test red
+kernel	CONFIG_X86_AVX512CD_REQUIRE	test red
+kernel	CONFIG_X86_AVX512DQ_NEVER	test red
+kernel	CONFIG_X86_AVX512DQ_PROBE	test red
+kernel	CONFIG_X86_AVX512DQ_REQUIRE	test red
+kernel	CONFIG_X86_AVX512F_NEVER	test red
+kernel	CONFIG_X86_AVX512F_PROBE	test red
+kernel	CONFIG_X86_AVX512F_REQUIRE	test red
+kernel	CONFIG_X86_AVX512VL_NEVER	test red
+kernel	CONFIG_X86_AVX512VL_PROBE	test red
+kernel	CONFIG_X86_AVX512VL_REQUIRE	test red
+kernel	CONFIG_X86_AVX_NEVER	test red
+kernel	CONFIG_X86_AVX_PROBE	test red
+kernel	CONFIG_X86_AVX_REQUIRE	test red
+kernel	CONFIG_X86_BMI1_NEVER	test red
+kernel	CONFIG_X86_BMI1_PROBE	test red
+kernel	CONFIG_X86_BMI1_REQUIRE	test red
+kernel	CONFIG_X86_BMI2_NEVER	test red
+kernel	CONFIG_X86_BMI2_PROBE	test red
+kernel	CONFIG_X86_BMI2_REQUIRE	test red
+kernel	CONFIG_X86_BOOT_EFI	red
+kernel	CONFIG_X86_BOOT_LIMINE	red
+kernel	CONFIG_X86_BOOT_PVH	test red
+kernel	CONFIG_X86_CET_IBT_NEVER	red
+kernel	CONFIG_X86_CET_IBT_PROBE	test red
+kernel	CONFIG_X86_CET_IBT_REQUIRE	red
+kernel	CONFIG_X86_CET_SHSTK_NEVER	test red
+kernel	CONFIG_X86_CET_SHSTK_PROBE	test red
+kernel	CONFIG_X86_CET_SHSTK_REQUIRE	red
+kernel	CONFIG_X86_CPPC_CAPACITY	test red
+kernel	CONFIG_X86_EFI_CORRUPT_MAP_CANARY	test red
+kernel	CONFIG_X86_FMA_NEVER	test red
+kernel	CONFIG_X86_FMA_PROBE	test red
+kernel	CONFIG_X86_FMA_REQUIRE	test red
+kernel	CONFIG_X86_FSGSBASE_NEVER	test red
+kernel	CONFIG_X86_FSGSBASE_PROBE	test red
+kernel	CONFIG_X86_FSGSBASE_REQUIRE	test red
+kernel	CONFIG_X86_GBPAGES_NEVER	test red
+kernel	CONFIG_X86_GBPAGES_PROBE	test red
+kernel	CONFIG_X86_GBPAGES_REQUIRE	test red
+kernel	CONFIG_X86_HPET	test red
+kernel	CONFIG_X86_IBPB_NEVER	test red
+kernel	CONFIG_X86_IBPB_PROBE	test red
+kernel	CONFIG_X86_IBPB_REQUIRE	test red
+kernel	CONFIG_X86_INTR_REMAP_NEVER	test red
+kernel	CONFIG_X86_INTR_REMAP_PROBE	test red
+kernel	CONFIG_X86_INTR_REMAP_REQUIRE	test red
+kernel	CONFIG_X86_INVARIANT_TSC_NEVER	test red
+kernel	CONFIG_X86_INVARIANT_TSC_PROBE	test red
+kernel	CONFIG_X86_INVARIANT_TSC_REQUIRE	test red
+kernel	CONFIG_X86_INVLPGB_NEVER	test red
+kernel	CONFIG_X86_INVLPGB_PROBE	test red
+kernel	CONFIG_X86_INVLPGB_REQUIRE	test red
+kernel	CONFIG_X86_INVPCID_NEVER	test red
+kernel	CONFIG_X86_INVPCID_PROBE	test red
+kernel	CONFIG_X86_INVPCID_REQUIRE	test red
+kernel	CONFIG_X86_IOMMU_REQUIRED	test red
+kernel	CONFIG_X86_KERNEL_GLOBAL_PAGES	test red
+kernel	CONFIG_X86_L1D_FLUSH_NEVER	test red
+kernel	CONFIG_X86_L1D_FLUSH_PROBE	test red
+kernel	CONFIG_X86_L1D_FLUSH_REQUIRE	test red
+kernel	CONFIG_X86_LA57_NEVER	test red
+kernel	CONFIG_X86_LA57_PROBE	test red
+kernel	CONFIG_X86_LA57_REQUIRE	test red
+kernel	CONFIG_X86_MIT_BHI_NEVER	test red
+kernel	CONFIG_X86_MIT_BHI_PROBE	test red
+kernel	CONFIG_X86_MIT_BHI_REQUIRE	test red
+kernel	CONFIG_X86_MIT_GDS_NEVER	test red
+kernel	CONFIG_X86_MIT_GDS_PROBE	test red
+kernel	CONFIG_X86_MIT_GDS_REQUIRE	test red
+kernel	CONFIG_X86_MIT_L1TF_NEVER	test red
+kernel	CONFIG_X86_MIT_L1TF_PROBE	test red
+kernel	CONFIG_X86_MIT_L1TF_REQUIRE	test red
+kernel	CONFIG_X86_MIT_MDS_TAA_NEVER	test red
+kernel	CONFIG_X86_MIT_MDS_TAA_PROBE	test red
+kernel	CONFIG_X86_MIT_MDS_TAA_REQUIRE	test red
+kernel	CONFIG_X86_MIT_MELTDOWN_NEVER	test red
+kernel	CONFIG_X86_MIT_MELTDOWN_PROBE	test red
+kernel	CONFIG_X86_MIT_MELTDOWN_REQUIRE	test red
+kernel	CONFIG_X86_MIT_RETBLEED_NEVER	test red
+kernel	CONFIG_X86_MIT_RETBLEED_PROBE	test red
+kernel	CONFIG_X86_MIT_RETBLEED_REQUIRE	test red
+kernel	CONFIG_X86_MIT_RFDS_NEVER	test red
+kernel	CONFIG_X86_MIT_RFDS_PROBE	test red
+kernel	CONFIG_X86_MIT_RFDS_REQUIRE	test red
+kernel	CONFIG_X86_MIT_SPECTRE_V2_NEVER	test red
+kernel	CONFIG_X86_MIT_SPECTRE_V2_PROBE	test red
+kernel	CONFIG_X86_MIT_SPECTRE_V2_REQUIRE	test red
+kernel	CONFIG_X86_MIT_SRSO_NEVER	test red
+kernel	CONFIG_X86_MIT_SRSO_PROBE	test red
+kernel	CONFIG_X86_MIT_SRSO_REQUIRE	test red
+kernel	CONFIG_X86_MIT_ZENBLEED_NEVER	test red
+kernel	CONFIG_X86_MIT_ZENBLEED_PROBE	test red
+kernel	CONFIG_X86_MIT_ZENBLEED_REQUIRE	test red
+kernel	CONFIG_X86_MOVBE_NEVER	test red
+kernel	CONFIG_X86_MOVBE_PROBE	test red
+kernel	CONFIG_X86_MOVBE_REQUIRE	test red
+kernel	CONFIG_X86_PCID_NEVER	test red
+kernel	CONFIG_X86_PCID_PROBE	test red
+kernel	CONFIG_X86_PCID_REQUIRE	test red
+kernel	CONFIG_X86_PCLMULQDQ_NEVER	test red
+kernel	CONFIG_X86_PCLMULQDQ_PROBE	test red
+kernel	CONFIG_X86_PCLMULQDQ_REQUIRE	test red
+kernel	CONFIG_X86_PKS_NEVER	test red
+kernel	CONFIG_X86_PKS_PROBE	test red
+kernel	CONFIG_X86_PKS_REQUIRE	test red
+kernel	CONFIG_X86_PKU_NEVER	test red
+kernel	CONFIG_X86_PKU_PROBE	test red
+kernel	CONFIG_X86_PKU_REQUIRE	test red
+kernel	CONFIG_X86_PMTIMER	test red
+kernel	CONFIG_X86_PMU_NEVER	test red
+kernel	CONFIG_X86_PMU_PROBE	test red
+kernel	CONFIG_X86_PMU_REQUIRE	test red
+kernel	CONFIG_X86_POPCNT_NEVER	test red
+kernel	CONFIG_X86_POPCNT_PROBE	test red
+kernel	CONFIG_X86_POPCNT_REQUIRE	test red
+kernel	CONFIG_X86_QEMU_DEBUG_EXIT	test red
+kernel	CONFIG_X86_RDRAND_NEVER	test red
+kernel	CONFIG_X86_RDRAND_PROBE	test red
+kernel	CONFIG_X86_RDRAND_REQUIRE	test red
+kernel	CONFIG_X86_RDSEED_NEVER	test red
+kernel	CONFIG_X86_RDSEED_PROBE	test red
+kernel	CONFIG_X86_RDSEED_REQUIRE	test red
+kernel	CONFIG_X86_RDT_NEVER	test red
+kernel	CONFIG_X86_RDT_PROBE	test red
+kernel	CONFIG_X86_RDT_REQUIRE	test red
+kernel	CONFIG_X86_SHA_NI_NEVER	test red
+kernel	CONFIG_X86_SHA_NI_PROBE	test red
+kernel	CONFIG_X86_SHA_NI_REQUIRE	test red
+kernel	CONFIG_X86_SMAP_NEVER	test red
+kernel	CONFIG_X86_SMAP_PROBE	test red
+kernel	CONFIG_X86_SMAP_REQUIRE	test red
+kernel	CONFIG_X86_SMEP_NEVER	test red
+kernel	CONFIG_X86_SMEP_PROBE	test red
+kernel	CONFIG_X86_SMEP_REQUIRE	test red
+kernel	CONFIG_X86_SPLIT_LOCK_KERNEL_PANIC	test red
+kernel	CONFIG_X86_SPLIT_LOCK_NEVER	test red
+kernel	CONFIG_X86_SPLIT_LOCK_PROBE	test red
+kernel	CONFIG_X86_SPLIT_LOCK_REQUIRE	test red
+kernel	CONFIG_X86_SSE4_2_NEVER	test red
+kernel	CONFIG_X86_SSE4_2_PROBE	test red
+kernel	CONFIG_X86_SSE4_2_REQUIRE	test red
+kernel	CONFIG_X86_SVM_NEVER	test red
+kernel	CONFIG_X86_SVM_PROBE	test red
+kernel	CONFIG_X86_SVM_REQUIRE	test red
+kernel	CONFIG_X86_SYSRET	test red
+kernel	CONFIG_X86_TSC_CLOCK_ALWAYS	test red
+kernel	CONFIG_X86_TSC_CLOCK_INVARIANT	test red
+kernel	CONFIG_X86_TSC_DEADLINE_NEVER	test red
+kernel	CONFIG_X86_TSC_DEADLINE_PROBE	test red
+kernel	CONFIG_X86_TSC_DEADLINE_REQUIRE	test red
+kernel	CONFIG_X86_TSC_FREQ_CPUID	test red
+kernel	CONFIG_X86_TSC_WATCHDOG	test red
+kernel	CONFIG_X86_UCODE_LOAD	test red
+kernel	CONFIG_X86_UMIP_NEVER	test red
+kernel	CONFIG_X86_UMIP_PROBE	test red
+kernel	CONFIG_X86_UMIP_REQUIRE	test red
+kernel	CONFIG_X86_UMWAIT_C02	test red
+kernel	CONFIG_X86_VMX_NEVER	test red
+kernel	CONFIG_X86_VMX_PROBE	test red
+kernel	CONFIG_X86_VMX_REQUIRE	test red
+kernel	CONFIG_X86_WAITPKG_NEVER	test red
+kernel	CONFIG_X86_WAITPKG_PROBE	test red
+kernel	CONFIG_X86_WAITPKG_REQUIRE	test red
+kernel	CONFIG_X86_X2APIC_NEVER	test red
+kernel	CONFIG_X86_X2APIC_PROBE	test red
+kernel	CONFIG_X86_X2APIC_REQUIRE	test red
+kernel	CONFIG_X86_XSAVEOPT_NEVER	test red
+kernel	CONFIG_X86_XSAVEOPT_PROBE	test red
+kernel	CONFIG_X86_XSAVEOPT_REQUIRE	test red
+kernel	CONFIG_X86_XSAVES_NEVER	test red
+kernel	CONFIG_X86_XSAVES_PROBE	test red
+kernel	CONFIG_X86_XSAVES_REQUIRE	test red
+kernel	CONFIG_X86_XSAVE_NEVER	red
+kernel	CONFIG_X86_XSAVE_PROBE	test red
+kernel	CONFIG_X86_XSAVE_REQUIRE	test red
+kernel	CONFIG_ZENOH_GW	red
+kernel	INV-12	red
+kernel	INV-13	red
+kernel	INV-14	red
+kernel	INV-15	red
+kernel	INV-16	red
+kernel	INV-17	red
+kernel	INV-18	red
+kernel	INV-19	red
+kernel	INV-2	red
+kernel	INV-3	red
+kernel	INV-4	red
+kernel	INV-5	red
+kernel	INV-6	red
+kernel	INV-8	red
+kernel	SC-BOOT-001	boot red
+kernel	SC-ESTOP-001	boot red
+kernel	SC-ESTOP-002	boot
+kernel	SC-ESTOP-003	boot red
+kernel	SC-ESTOP-004	boot
+kernel	SC-ESTOP-005	boot red
+kernel	SC-ESTOP-006	boot
+kernel	SC-ESTOP-007	boot
+kernel	SC-ESTOP-008	boot
+kernel	SC-ESTOP-009	boot
+kernel	SC-GATE-001	boot
+kernel	SC-GATE-002	boot
+kernel	SC-GATE-003	boot
+kernel	SC-GATE-004	boot
+kernel	SC-GATE-005	boot
+kernel	SC-GATE-006	boot red
+kernel	SC-GATE-007	boot red
+kernel	SC-REC-001	boot red
+kernel	SC-REC-002	boot red
+kernel	SC-REC-003	boot
+kernel	SC-REC-004	boot
+kernel	SC-SAFE-001	boot
+kernel	SC-SAFE-002	boot red
+kernel	neverallow:actuation-grant-not-transferable	red
+kernel	neverallow:actuation-outside-actuation-row	red
+kernel	neverallow:desktop-grants-no-motor	red
+kernel	neverallow:names-import-and-service-export	red
+kernel	neverallow:proxy-endpoint-not-realtime	red
+kernel	neverallow:proxy-endpoint-served-by-rpcsrv-only	red
+native	Adc.rate	good@rv good@arm good@x86 refused red
+native	Adc.read	good@rv good@arm good@x86 refused red
+native	Adc.set_rate	good@rv good@arm good@x86 refused red
+native	Adc.start_batch	good@rv good@arm good@x86 refused red
+native	Adc.stop_batch	good@rv good@arm good@x86 refused red
+native	Authority.frame	good@rv good@arm good@x86 refused red
+native	Authority.put	good@rv good@arm good@x86 refused red
+native	Behavior.disable	good@rv good@arm good@x86 refused red
+native	Behavior.enable	good@rv good@arm good@x86 refused red
+native	Behavior.status	good@rv good@arm good@x86 refused red
+native	Block.sectors	refused red
+native	Buzzer.alert	good@rv good@arm good@x86 refused red
+native	Buzzer.beep	good@rv good@arm good@x86 refused red
+native	Buzzer.off	good@rv good@arm good@x86 refused red
+native	Buzzer.on	good@rv good@arm good@x86 refused red
+native	Buzzer.startup	good@rv good@arm good@x86 refused red
+native	Buzzer.tone	good@rv good@arm good@x86 refused red
+native	CAP_INFO_ENDPOINT	red
+native	CAP_INFO_LAUNCH	red
+native	CAP_INFO_LOOKUP	red
+native	CAP_INFO_SWAP	good red
+native	CAP_INFO_VICTIM	good red
+native	Can.add_filter	good@rv good@arm good@x86 refused red measure limit
+native	Can.clear_filters	good@rv good@arm good@x86 refused red measure limit
+native	Can.recover	good@rv good@arm good@x86 refused red measure limit
+native	Can.recv	good@rv good@arm good@x86 refused red measure limit
+native	Can.send	good@rv good@arm good@x86 refused red measure limit
+native	Can.set_bitrate	good@rv good@arm good@x86 refused red measure limit
+native	Can.state	good@rv good@arm good@x86 refused red measure limit
+native	CapPerms::DUP	missing
+native	CapPerms::EXEC	held missing
+native	CapPerms::MAP	held missing
+native	CapPerms::READ	missing
+native	CapPerms::TRANSFER	held missing
+native	CapPerms::WRITE	missing
+native	Clock.operator_step	good@rv good@arm good@x86 refused red
+native	Clock.rtc_read	good@rv good@arm good@x86 refused red
+native	Clock.rtc_set	good@rv good@arm good@x86 refused red
+native	Clock.sample	good@rv good@arm good@x86 refused red
+native	Clock.status	good@rv good@arm good@x86 refused red
+native	Compositor.attach	good@rv good@arm good@x86 refused red
+native	Compositor.detach	good@rv good@arm good@x86 refused red
+native	Compositor.status	good@rv good@arm good@x86 refused red
+native	Config.get	good@rv good@arm good@x86 refused red
+native	Config.set	good@rv good@arm good@x86 refused red
+native	DEVICE_DMA_MAP	good@rv good@arm good@x86 err:Busy err:Invalid err:Io err:NoDevice right exhaust red measure limit
+native	DEVICE_DMA_UNMAP	good@rv good@arm good@x86 err:Io err:NotFound right race red measure limit
+native	DEVICE_IOPORT_ENABLE	good@rv good@arm good@x86 err:Invalid exhaust red
+native	DEVICE_IRQ_ACK	red measure limit
+native	DEVICE_MMIO_MAP	err:Unsupported exhaust red
+native	DOMAIN_CHILD_CAP	good@rv good@arm good@x86 err:Invalid err:NoTask right exhaust red
+native	DOMAIN_CREATE_ENDPOINT	exhaust right red
+native	DOMAIN_CREATE_PORT	err:Invalid right red
+native	DOMAIN_HANDOVER	good@rv good@arm good@x86 err:Unsupported right red
+native	DOMAIN_INFO	right red
+native	DOMAIN_LABEL	right red
+native	DOMAIN_MODULE_MAP_X	good@rv good@arm good@x86 right red
+native	DOMAIN_MODULE_STARTED	good@rv good@arm good@x86 err:Invalid err:Refused right red
+native	DOMAIN_MODULE_VERIFY	good@rv good@arm good@x86 right red
+native	DOMAIN_MPROTECT	err:Invalid right exhaust red
+native	DOMAIN_NARROW	good@rv good@arm good@x86 err:Invalid right red
+native	DOMAIN_NET_GETIP	good@rv good@arm good@x86 right red
+native	DOMAIN_PLEDGE	err:Invalid right red
+native	DOMAIN_SET_CLEAR_TID	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
+native	DOMAIN_SET_FILTER	right red
+native	DOMAIN_SET_THREAD_POINTER	right red
+native	DOMAIN_SOCKET	good@rv good@arm good@x86 err:Invalid err:Unsupported right red
+native	DOMAIN_SUP_GIVE_UP	good@rv good@arm good@x86 err:NotFound right red
+native	DOMAIN_TASKINFO	err:Invalid right
+native	DOMAIN_TRIM	good@rv good@arm good@x86 err:Invalid err:NotFound right red
+native	DOMAIN_UPTIME	right red
+native	DOMAIN_VDSO_MAP	right red
+native	DOMAIN_WAIT	err:Interrupted err:Invalid err:NotChild err:TimedOut right death red limit
+native	Decisions.get	good@rv good@arm good@x86 refused red
+native	Decisions.query	good@rv good@arm good@x86 refused red
+native	Decisions.resolve	good@rv good@arm good@x86 refused red
+native	Decisions.sealed	good@rv good@arm good@x86 refused red
+native	DevicePower.hold	good@rv good@arm good@x86 refused red
+native	DevicePower.idle	good@rv good@arm good@x86 refused red
+native	DevicePower.release	good@rv good@arm good@x86 refused red
+native	DevicePower.resume	good@rv good@arm good@x86 refused red
+native	DevicePower.set_idle_timeout	good@rv good@arm good@x86 refused red
+native	DevicePower.state	good@rv good@arm good@x86 refused red
+native	DevicePower.stats	good@rv good@arm good@x86 refused red
+native	DevicePower.suspend	good@rv good@arm good@x86 refused red
+native	Display.band	good@rv good@arm good@x86 refused red
+native	Display.claim	good@rv good@arm good@x86 refused red
+native	Display.connector	good@rv good@arm good@x86 refused red
+native	Display.destroy_surface	good@rv good@arm good@x86 refused red
+native	Display.mode	good@rv good@arm good@x86 refused red
+native	Display.present	good@rv good@arm good@x86 refused red
+native	Display.release	good@rv good@arm good@x86 refused red
+native	Display.surface	good@rv good@arm good@x86 refused red
+native	Display.vsync	good@rv good@arm good@x86 refused red
+native	ENDPOINT_DERIVE	good@rv good@arm good@x86 err:Invalid right red
+native	ENDPOINT_JOIN	good@rv good@arm good@x86 err:Busy err:Exists err:Refused right exhaust red
+native	ENDPOINT_LEAVE	good@rv good@arm good@x86 err:Busy err:NotFound err:Refused right race red
+native	Entropy.draw	refused red
+native	Entropy.feed	good@rv good@arm good@x86 refused red
+native	FUTEX_OP_PI_LOCK	good red
+native	FUTEX_OP_PI_NAME	good red
+native	FUTEX_OP_PI_TRYLOCK	red
+native	FUTEX_OP_PI_WAIT_REQUEUE	good red
+native	FUTEX_OP_REQUEUE	red
+native	Flight.arm	good@rv good@arm good@x86 refused red measure limit
+native	Flight.disarm	good@rv good@arm good@x86 refused red measure limit
+native	Frame.buffer_bytes	good@rv good@arm good@x86 refused red measure limit
+native	Frame.close	refused red measure limit
+native	Frame.next	red measure limit
+native	Gpio.read	red
+native	Gpio.set_dir	red
+native	Gpio.write	red
+native	I2c.detect	refused red
+native	I2c.read	refused red
+native	I2c.write	good@rv good@arm good@x86 red
+native	Infer.infer	good@rv good@arm good@x86 refused red
+native	InferLog.log	good@rv good@arm good@x86 refused red
+native	Input.release	good@rv good@arm good@x86 refused red
+native	Input.status	good@rv good@arm good@x86 refused red
+native	Input.take_focus	good@rv good@arm good@x86 refused red
+native	Input.trusted	good@rv good@arm good@x86 refused red
+native	Keys.derive	good@rv good@arm good@x86 refused red
+native	Keys.destroy	good@rv good@arm good@x86 refused red
+native	Keys.first_user	good@rv good@arm good@x86 refused red
+native	Keys.generate	good@rv good@arm good@x86 refused red
+native	Keys.import	good@rv good@arm good@x86 refused red
+native	Keys.kex_cookie	good@rv good@arm good@x86 refused red
+native	Keys.login	good@rv good@arm good@x86 refused red
+native	Keys.login_drop	good@rv good@arm good@x86 refused red
+native	Keys.login_grant	good@rv good@arm good@x86 refused red
+native	Keys.login_prove	good@rv good@arm good@x86 refused red
+native	Keys.login_report	good@rv good@arm good@x86 refused red
+native	Keys.public	good@rv good@arm good@x86 refused red
+native	Keys.seal	good@rv good@arm good@x86 refused red
+native	Keys.sign	good@rv good@arm good@x86 refused red
+native	Keys.sign_kex	good@rv good@arm good@x86 refused red
+native	Keys.unseal	good@rv good@arm good@x86 refused red
+native	Keys.unwrap	good@rv good@arm good@x86 refused red
+native	Keys.wrap	good@rv good@arm good@x86 refused red
+native	LOG_CONSOLE_WAIT	good@rv good@arm good@x86 err:Busy err:Interrupted right race death red measure limit
+native	LOG_CONSOLE_WRITE	right red limit
+native	LOG_TRACE_GET_MASK	good@rv good@arm good@x86 right red
+native	LOG_TRACE_INFO	good@rv good@arm good@x86 err:Unsupported right red
+native	LOG_TRACE_MAP	good@rv good@arm good@x86 err:Busy right red
+native	LOG_TRACE_REGION_BYTES	good@rv good@arm good@x86 right red
+native	LOG_TRACE_SET_MASK	good@rv good@arm good@x86 right red
+native	LinkKey.companion_pk	good@rv good@arm good@x86 refused red
+native	LinkKey.link_dh	good@rv good@arm good@x86 refused red
+native	LinkKey.node_dh	good@rv good@arm good@x86 refused red
+native	LinkKey.peer_pk	good@rv good@arm good@x86 refused red
+native	Login.end	good@rv good@arm good@x86 refused red
+native	Login.first	good@rv good@arm good@x86 refused red
+native	Login.login	good@rv good@arm good@x86 refused red
+native	Login.state	good@rv good@arm good@x86 refused red
+native	MEMOBJ_ACQUIRE	good@rv good@arm good@x86 right red
+native	MEMOBJ_END_DROP	good@rv good@arm good@x86 err:Invalid right red
+native	MEMOBJ_RESTORE	err:Busy exhaust right red
+native	MemCtl.set_nonvolatile	good@rv good@arm good@x86 refused red
+native	MemCtl.set_volatile	good@rv good@arm good@x86 refused red
+native	Motor.angle	good@rv good@arm good@x86 refused red measure limit
+native	Motor.command	good@rv good@arm good@x86 refused death red measure limit
+native	Motor.direction	good@rv good@arm good@x86 refused death red measure limit
+native	Motor.drive	good@rv good@arm good@x86 refused death red measure limit
+native	Motor.dry_drive	good@rv good@arm good@x86 refused red measure limit
+native	Motor.estop	refused red measure limit
+native	Motor.hold_drive	good@rv good@arm good@x86 refused death red measure limit
+native	Motor.pid_enable	death red measure limit
+native	Motor.pid_enabled	red measure limit
+native	Motor.pid_gains	death red measure limit
+native	Motor.pid_reset	death red measure limit
+native	Motor.pid_target	death red measure limit
+native	Motor.pid_tick	death red measure limit
+native	Motor.spec_end	good@rv good@arm good@x86 refused death red measure limit
+native	Motor.speed	death red limit
+native	NET_ACCEPT	err:Again red
+native	NET_CONNECT	good@rv good@arm good@x86 err:Refused err:TimedOut right red
+native	NET_DGRAM	right red
+native	NET_GETIP	right red
+native	NET_LISTEN	err:Refused right red
+native	NET_MCAST_JOIN	red
+native	NET_MCAST_LEAVE	right race red
+native	NET_RECV	err:Eof red limit
+native	NET_RECVFROM	red limit
+native	NET_SEND	red limit
+native	NET_SENDTO	red limit
+native	NODE_ACCEPT	good@rv good@arm good@x86 err:Again err:Contained exhaust right red
+native	NODE_BIND	good@rv good@arm good@x86 right red
+native	NODE_CONNECT	good@rv good@arm good@x86 err:Deadline err:TimedOut right red
+native	NODE_FSYNC	right red
+native	NODE_LINKAT	good@rv good@arm good@x86 err:Unsupported right red
+native	NODE_LISTEN	good@rv good@arm good@x86 err:Contained right red
+native	NODE_MCAST_JOIN	good@rv good@arm good@x86 right red
+native	NODE_MCAST_LEAVE	good@rv good@arm good@x86 right race red
+native	NODE_MKDIRAT	red
+native	NODE_MMAP	err:Again err:Busy err:Invalid err:NoDevice exhaust right red
+native	NODE_OPENAT	err:IsDir err:NameTooLong err:NotFound err:ReadOnly exhaust red
+native	NODE_READ	err:Fault red limit
+native	NODE_READDIR	good@rv good@arm good@x86 err:Invalid right red
+native	NODE_READLINKAT	good@rv good@arm good@x86 err:Unsupported right red
+native	NODE_RECV	good@rv good@arm good@x86 err:Eof right red measure limit
+native	NODE_RECVFROM	good@rv good@arm good@x86 right red measure limit
+native	NODE_RENAMEAT	good@rv good@arm good@x86 err:CrossDevice err:Exists err:Unsupported race red
+native	NODE_SEEK	good@rv good@arm good@x86 err:Invalid right red
+native	NODE_SEND	good@rv good@arm good@x86 right red measure limit
+native	NODE_SENDTO	good@rv good@arm good@x86 right red measure limit
+native	NODE_SETTIMESAT	good@rv good@arm good@x86 right red
+native	NODE_STAT	good@rv good@arm good@x86 right red
+native	NODE_STATAT	err:NotFound right red
+native	NODE_STATFS	right red
+native	NODE_SUBDIR	good@rv good@arm good@x86 err:Invalid err:NameTooLong err:NotDir err:NotFound err:Unsupported right exhaust red
+native	NODE_SWAP_OFF	good@rv good@arm good@x86 err:Again err:Invalid right race red
+native	NODE_SWAP_ON	good@rv good@arm good@x86 err:Busy err:NotFound err:Refused err:Unsupported right red
+native	NODE_SYMLINKAT	good@rv good@arm good@x86 err:Unsupported right red
+native	NODE_TRUNCATE	good@rv good@arm good@x86 err:Invalid right race red
+native	NODE_TRUNCATEAT	good@rv good@arm good@x86 right race red
+native	NODE_UNLINKAT	err:Invalid race red
+native	NODE_WRITE	err:Contained err:Invalid red limit
+native	Names.lookup	good@rv good@arm good@x86 refused red
+native	Names.who_serves	good@rv good@arm good@x86 refused red
+native	Net.ntp_status	good@rv good@arm good@x86 refused red
+native	Net.resolve	good@rv good@arm good@x86 refused red
+native	Ota.rollback	good@rv good@arm good@x86 refused red
+native	Ota.status	good@rv good@arm good@x86 refused red
+native	Ota.switch	good@rv good@arm good@x86 refused red
+native	PORT_BIND	err:Busy err:Invalid err:NotFound err:Refused err:Unsupported exhaust
+native	PORT_DESTROY	right race red
+native	PORT_POLL	right measure limit
+native	PORT_SRC_CALLS	good red
+native	PORT_SRC_CAPS	good red
+native	PORT_SRC_DOMAIN	good red
+native	PORT_SRC_DOORBELL	good red
+native	PORT_SRC_ENDPOINT	good red
+native	PORT_SRC_LAZY	good red
+native	PORT_SRC_OBJECT	good red
+native	PORT_SRC_PRESSURE	good red
+native	PORT_SRC_RING	red
+native	PORT_SRC_STOP	good red
+native	PORT_SRC_TIMER	red
+native	Packages.admit	good@rv good@arm good@x86 refused red
+native	Packages.fetch	good@rv good@arm good@x86 refused red
+native	Packages.fetch_update	good@rv good@arm good@x86 refused red
+native	Packages.install	good@rv good@arm good@x86 refused red
+native	Packages.installed	good@rv good@arm good@x86 refused red
+native	Packages.outdated	good@rv good@arm good@x86 refused red
+native	Packages.refresh	good@rv good@arm good@x86 refused red
+native	Packages.remove	good@rv good@arm good@x86 refused red
+native	Packages.update	good@rv good@arm good@x86 refused red
+native	Packages.upgrade	good@rv good@arm good@x86 refused red
+native	Power.cpu_online	good@rv good@arm good@x86 refused red
+native	Power.reboot	good@rv good@arm good@x86 refused red
+native	Power.sched_hz	good@rv good@arm good@x86 refused red
+native	Power.set_sched_hz	good@rv good@arm good@x86 refused red
+native	Power.shutdown	good@rv good@arm good@x86 refused red
+native	Power.suspend	good@rv good@arm good@x86 refused red
+native	Power.sync	good@rv good@arm good@x86 refused red
+native	Power.wake_all	good@rv good@arm good@x86 refused red
+native	PowerAssert.hold	good@rv good@arm good@x86 refused red
+native	PowerAssert.release	good@rv good@arm good@x86 refused red
+native	PowerAssert.stats	good@rv good@arm good@x86 refused red
+native	PowerMon.read	good@rv good@arm good@x86 refused red
+native	PowerMon.stats	good@rv good@arm good@x86 refused red
+native	Pwm.disable	refused red measure limit
+native	Pwm.enable	red measure limit
+native	Pwm.set_duty	good@rv good@arm good@x86 refused red measure limit
+native	Pwm.set_duty_pct	red measure limit
+native	Pwm.set_period	refused red measure limit
+native	QUEUE_NICQ_ATTACH	good@rv good@arm good@x86 err:Busy err:Invalid err:NoDevice err:Refused err:Unsupported right red
+native	QUEUE_NICQ_DETACH	good@rv good@arm good@x86 err:NotFound right race red
+native	QUEUE_NICQ_KICK	good@rv good@arm good@x86 err:Busy err:NotFound right red limit
+native	QUEUE_RING_RESTRICT	err:Busy err:Fault err:Invalid err:Refused right red
+native	RtcChip.read	good@rv good@arm good@x86 refused red
+native	RtcChip.set	good@rv good@arm good@x86 refused red
+native	SCHEDCTL_AFFINITY	good red
+native	SCHEDCTL_CLASS_DL	good red
+native	SCHEDCTL_CLASS_FAIR	good red
+native	SCHEDCTL_HINT_QOS	good red
+native	SHM_ATTR_NO_KERNEL_MAP	good red
+native	SHM_ATTR_RETAIN	good red
+native	SHM_ATTR_SECRET	good red
+native	SHM_ATTR_SWAPPABLE	good red
+native	SHM_ATTR_VOLATILE	good red
+native	SHM_CREATE_CLONE	red
+native	SHM_MAP_LOAN	good red
+native	SHM_MAP_OP_PROTECT	good red
+native	SHM_MAP_TAGGED	good red
+native	SYS_CAP_CLOSE	race red
+native	SYS_CAP_DERIVE	good@rv good@arm good@x86 err:Invalid red
+native	SYS_CAP_INFO	err:Invalid right red
+native	SYS_CAP_REVOKE	right
+native	SYS_EXIT	red
+native	SYS_FUTEX_WAIT	good@rv good@arm good@x86 err:Deadlock err:Fault err:Interrupted err:Unsupported right red limit
+native	SYS_FUTEX_WAKE	err:NotOwner err:Unsupported death limit
+native	SYS_INVOKE	red limit
+native	SYS_IPC_ACCEPT	err:Again err:Fault err:Invalid err:MsgForm race red limit
+native	SYS_IPC_CALL	err:Admission err:Deadlock err:Fault err:Invalid err:MsgForm err:Revoked err:RtProxy right limit
+native	SYS_IPC_REPLY	err:Fault err:Invalid err:MsgForm race red limit
+native	SYS_IPC_REPLY_ACCEPT	good@rv good@arm good@x86 err:NotOwner race death red limit
+native	SYS_IPC_REPLY_DELEGATE	err:Over err:PeerDied race death measure limit
+native	SYS_MO_CREATE	err:Busy err:Contained err:Purged right red
+native	SYS_MO_MAP	err:Contained err:Exists err:Purged err:Refused exhaust limit
+native	SYS_MO_UNMAP	right limit
+native	SYS_PORT_WAIT	err:Busy err:Fault err:Invalid right exhaust race red limit
+native	SYS_RING_ENTER	err:Busy err:Invalid right limit
+native	SYS_RING_SETUP	err:Fault err:Invalid exhaust right death red
+native	SYS_SCHEDCTL	err:Contained err:Invalid err:Refused err:Unsupported
+native	SYS_SLEEP_UNTIL	err:Invalid race red limit
+native	SYS_SPAWN_EX	err:Fault err:Interrupted err:NameTooLong exhaust red
+native	SYS_STOP	err:Interrupted err:NoTask red
+native	SYS_THREAD_CREATE	exhaust right red
+native	SYS_THREAD_EXIT	red
+native	SYS_YIELD	red limit
+native	Sensor.bind_vdso	good@rv good@arm good@x86 refused red limit
+native	Sensor.read	refused red limit
+native	Sound.close	good@rv good@arm good@x86 refused red measure limit
+native	Sound.drain	good@rv good@arm good@x86 refused red measure limit
+native	Sound.info	good@rv good@arm good@x86 refused red measure limit
+native	Sound.open	good@rv good@arm good@x86 refused red measure limit
+native	Sound.start	good@rv good@arm good@x86 refused red measure limit
+native	Sound.status	good@rv good@arm good@x86 refused red measure limit
+native	Sound.stop	good@rv good@arm good@x86 refused red measure limit
+native	Spi.hold_cs	good@rv good@arm good@x86 refused red
+native	Spi.read	good@rv good@arm good@x86 refused red
+native	Spi.set_mode	good@rv good@arm good@x86 refused red
+native	Spi.set_speed	good@rv good@arm good@x86 refused red
+native	Spi.transfer	good@rv good@arm good@x86 refused red
+native	Spi.write	good@rv good@arm good@x86 refused red
+native	Terminal.begin_line	good@rv good@arm good@x86 refused red
+native	Terminal.hangup	good@rv good@arm good@x86 refused red
+native	Terminal.history	good@rv good@arm good@x86 refused red
+native	Terminal.lend_job	good@rv good@arm good@x86 refused red
+native	Terminal.line_chunk	good@rv good@arm good@x86 refused red
+native	Terminal.read_event	good@rv good@arm good@x86 refused red
+native	Terminal.redraw	good@rv good@arm good@x86 refused red
+native	Terminal.set_echo	good@rv good@arm good@x86 refused red
+native	Terminal.set_foreground	good@rv good@arm good@x86 refused red
+native	Terminal.set_mode	good@rv good@arm good@x86 refused red
+native	Terminal.set_prompt	good@rv good@arm good@x86 refused red
+native	Terminal.set_size	good@rv good@arm good@x86 refused red
+native	Terminal.size	good@rv good@arm good@x86 refused red
+native	Uart.attach	good@rv good@arm good@x86 refused red
+native	Uart.configure	good@rv good@arm good@x86 refused red
+native	Uart.detach	good@rv good@arm good@x86 refused red
+native	Uart.status	good@rv good@arm good@x86 refused red
+native	UsbClass.attach	good@rv good@arm good@x86 refused red
+native	UsbClass.detach	good@rv good@arm good@x86 refused red
+native	UsbDevice.endpoint	good@rv good@arm good@x86 refused red
+native	UsbDevice.info	good@rv good@arm good@x86 refused red
+native	UsbDevice.misbehaved	good@rv good@arm good@x86 refused red
+native	UsbDevice.pipe_close	good@rv good@arm good@x86 refused red
+native	UsbDevice.pipe_open	good@rv good@arm good@x86 refused red
+native	Vcpu.inject	good@rv good@arm good@x86 refused red
+native	Vcpu.inject_msi	good@rv good@arm good@x86 refused red
+native	Vcpu.kick	good@rv good@arm good@x86 refused red
+native	Vcpu.pause	good@rv good@arm good@x86 refused red
+native	Vcpu.pending	good@rv good@arm good@x86 refused red
+native	Vcpu.resume	good@rv good@arm good@x86 refused red
+native	Vcpu.set_affinity	good@rv good@arm good@x86 refused red
+native	Vcpu.start	good@rv good@arm good@x86 refused red
+native	Vcpu.state	good@rv good@arm good@x86 refused red
+native	Vcpu.stop	good@rv good@arm good@x86 refused red
+native	Vm.config	good@rv good@arm good@x86 refused red
+native	Vm.create	good@rv good@arm good@x86 refused red
+native	Vm.destroy	good@rv good@arm good@x86 refused red
+native	Vm.net	good@rv good@arm good@x86 refused red
+native	Vm.ram	good@rv good@arm good@x86 refused red
+native	Vm.state	good@rv good@arm good@x86 refused red
+native	Vm.traps	good@rv good@arm good@x86 refused red
+native	Vm.window	good@rv good@arm good@x86 refused red
+native	VmCtl.console	good@rv good@arm good@x86 refused red
+native	VmCtl.create	good@rv good@arm good@x86 refused red
+native	VmCtl.list	good@rv good@arm good@x86 refused red
+native	VmCtl.pause	good@rv good@arm good@x86 refused red
+native	VmCtl.resume	good@rv good@arm good@x86 refused red
+native	VmCtl.start	good@rv good@arm good@x86 refused red
+native	VmCtl.stop	good@rv good@arm good@x86 refused red
+native	Volume.check	good@rv good@arm good@x86 refused red
+user	CONFIG_A64_AES_PROBE	boot red
+user	CONFIG_A64_BTI_NEVER	boot red
+user	CONFIG_A64_BTI_PROBE	boot red
+user	CONFIG_A64_CONTIG_HINT	boot red
+user	CONFIG_A64_CRC32_PROBE	boot red
+user	CONFIG_A64_CRC32_REQUIRE	boot red
+user	CONFIG_A64_E0PD_PROBE	boot red
+user	CONFIG_A64_GCS_NEVER	boot red
+user	CONFIG_A64_HAFDBS_PROBE	boot red
+user	CONFIG_A64_LSE_PROBE	boot red
+user	CONFIG_A64_LSE_REQUIRE	boot red
+user	CONFIG_A64_MIT_BHB_PROBE	boot red
+user	CONFIG_A64_MIT_SPECTRE_V2_PROBE	boot red
+user	CONFIG_A64_MIT_SSB_PROBE	boot red
+user	CONFIG_A64_MPAM_PROBE	boot red
+user	CONFIG_A64_MTE_NEVER	boot red
+user	CONFIG_A64_MTE_PROBE	boot red
+user	CONFIG_A64_PAN_PROBE	boot red
+user	CONFIG_A64_PAN_REQUIRE	boot red
+user	CONFIG_A64_PAUTH_NEVER	boot red
+user	CONFIG_A64_PAUTH_PROBE	boot red
+user	CONFIG_A64_PAUTH_PROC_KEYS	boot red
+user	CONFIG_A64_PMULL_PROBE	boot red
+user	CONFIG_A64_PMU_PROBE	boot red
+user	CONFIG_A64_POE_NEVER	boot red
+user	CONFIG_A64_POE_PROBE	boot red
+user	CONFIG_A64_RNG_PROBE	boot red
+user	CONFIG_A64_S1PIE_NEVER	boot red
+user	CONFIG_A64_SHA2_PROBE	boot red
+user	CONFIG_A64_SPECRES_PROBE	boot red
+user	CONFIG_A64_SVE_NEVER	boot red
+user	CONFIG_A64_SVE_PROBE	boot red
+user	CONFIG_A64_TLBIRANGE_PROBE	boot red
+user	CONFIG_A64_WFXT_PROBE	boot red
+user	CONFIG_AARCH64_LEVEL_8_0	boot red
+user	CONFIG_AARCH64_LEVEL_8_2	boot red
+user	CONFIG_AARCH64_PAGE_4K	boot red
+user	CONFIG_ACCEL_BACKEND_SOFT	boot red
+user	CONFIG_ACCEL_EXAMPLE	boot red
+user	CONFIG_ADS1115_PIPELINE	boot red
+user	CONFIG_ALLOC_RANDOM	boot red
+user	CONFIG_ARCH_AARCH64	boot red
+user	CONFIG_ARCH_RISCV64	boot red
+user	CONFIG_ARCH_X86_64	boot red
+user	CONFIG_AUDIOD	red
+user	CONFIG_AUDIO_CAPTURE	boot red
+user	CONFIG_AUTORUN	boot red
+user	CONFIG_BLK_DISCARD_BATCHED	boot red
+user	CONFIG_BLK_DISCARD_OFF	boot red
+user	CONFIG_BLK_FUA	boot red
+user	CONFIG_BLK_IOSCHED_RT_DEADLINE	boot red
+user	CONFIG_BOARD_GENERIC	boot red
+user	CONFIG_BOARD_IO	boot red
+user	CONFIG_BOARD_K1	boot red
+user	CONFIG_BOARD_RPI5	boot red
+user	CONFIG_BOARD_VF2	boot red
+user	CONFIG_BOOT_SLOTS	boot red
+user	CONFIG_BUILD_TYPE_DEV	boot red
+user	CONFIG_BUILD_TYPE_RELEASE	boot red
+user	CONFIG_BUILTIN_EFFECTS_FULL	boot red
+user	CONFIG_CAMERA_PIPELINE	boot red
+user	CONFIG_CANARY_RUNTIME	boot red
+user	CONFIG_CAN_LOOPBACK	boot red
+user	CONFIG_CAN_MCP2515	boot red
+user	CONFIG_CAP_HANDLE_MASK	boot red
+user	CONFIG_CONSOLE_FIRST_USER	boot red
+user	CONFIG_CONSOLE_LOCKDOWN	red
+user	CONFIG_CONSOLE_LOGIN	red
+user	CONFIG_CONSOLE_PROGRAM_NONE	boot red
+user	CONFIG_CONSOLE_PROGRAM_SH	boot red
+user	CONFIG_CONSOLE_RT_APPEND_ONLY	boot red
+user	CONFIG_CONTROL_TXN_TICKS	boot red
+user	CONFIG_CPU_HOTPLUG	boot red
+user	CONFIG_CPU_IDLE_POWERDOWN	boot red
+user	CONFIG_CRASHDUMP	boot red
+user	CONFIG_CRASHDUMP_CORE_KTEST	boot red
+user	CONFIG_CRASHDUMP_CORE_N	boot red
+user	CONFIG_DECISD_SEAL_MARK	boot red
+user	CONFIG_DECISION_OWN_IDS	boot red
+user	CONFIG_DECISION_RECORDS_CONSOLE	boot red
+user	CONFIG_DECISION_RECORDS_DEV	boot red
+user	CONFIG_DECISION_REFUSALS_DURABLE	boot red
+user	CONFIG_DEVICE_FAIL_CLOSED	boot red
+user	CONFIG_DEV_RELAXED_ACCESS	boot red
+user	CONFIG_DMA_DOMAIN_SOFT	boot red
+user	CONFIG_DMA_NONCOHERENT	boot red
+user	CONFIG_DOMAIN_CAP	boot red
+user	CONFIG_DOMAIN_DEATH_NOTICE	boot red
+user	CONFIG_DOMAIN_ENTRY_COUNTERS	boot red
+user	CONFIG_DRIVER_RESTART_PER_BOOT	boot red
+user	CONFIG_DRV_AHCI	red
+user	CONFIG_DRV_BUZZER_PLACEMENT_RING3	boot red
+user	CONFIG_DRV_DISPLAY_RAMFB	red
+user	CONFIG_DRV_IGC	boot red
+user	CONFIG_DRV_INA219_PLACEMENT_RING3	boot red
+user	CONFIG_DRV_NVME	red
+user	CONFIG_DRV_PS2	boot red
+user	CONFIG_DRV_RTC	boot red
+user	CONFIG_DRV_RTC_PLACEMENT_KERNEL	boot red
+user	CONFIG_DRV_USB_HID_PLACEMENT_KERNEL	boot red
+user	CONFIG_DRV_VIRTIO_INPUT	boot red
+user	CONFIG_DRV_VIRTIO_RNG_PLACEMENT_KERNEL	boot red
+user	CONFIG_DRV_VIRTIO_SND	boot red
+user	CONFIG_E1000E_EXT_DESC	boot red
+user	CONFIG_EFFECT_IRREVERSIBLE_DURABLE	boot red
+user	CONFIG_EFFECT_SPECULATION	boot red
+user	CONFIG_EFFECT_WRITE_AHEAD	boot red
+user	CONFIG_ELF_REFUSE_EXEC_HEADERS	boot red
+user	CONFIG_ENERGY_UTIL_WINDOW	boot red
+user	CONFIG_ENTROPY_CPU_SOURCE_CREDIT	boot red
+user	CONFIG_ENTROPY_DT_SEED_CREDIT	boot red
+user	CONFIG_ENTROPY_EFI_SEED_CREDIT	boot red
+user	CONFIG_ENTROPY_JITTER_SOURCE_MIX	boot red
+user	CONFIG_ENTROPY_RING3_FEED_MIX	boot red
+user	CONFIG_ENTROPY_SEED_SOURCE_CREDIT	boot red
+user	CONFIG_ENTROPY_TPM_SOURCE_CREDIT	boot red
+user	CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED	boot red
+user	CONFIG_ESTOP_DEV_RELEASE	boot red
+user	CONFIG_ESTOP_LEGACY_UART	boot red
+user	CONFIG_ESTOP_STALL_FLIGHT_CUT	boot red
+user	CONFIG_EXEC_REMOVABLE_REHASH	boot red
+user	CONFIG_FB_CONSOLE	boot red
+user	CONFIG_FB_GENERIC	boot red
+user	CONFIG_FB_PANIC_SCREEN	boot red
+user	CONFIG_FP_HARDFLOAT_D	boot red
+user	CONFIG_FP_NEON	boot red
+user	CONFIG_FRAME_POOL_OVERWRITE_OLDEST	boot red
+user	CONFIG_FS_CHECK_FAILED_READ_ONLY	boot red
+user	CONFIG_FS_DEFERRED_FREE	boot red
+user	CONFIG_FS_PKG_DIR_RESERVED	boot red
+user	CONFIG_FS_SUBDIR_CAPS	boot red
+user	CONFIG_FS_WRITEBACK	boot red
+user	CONFIG_FUTEX_PI	red
+user	CONFIG_FUTEX_REQUEUE	boot red
+user	CONFIG_FUTEX_SHARED	boot red
+user	CONFIG_FW_MEM_VET	boot red
+user	CONFIG_GEOFENCE_BREACH_LATCH	boot red
+user	CONFIG_GPIO_SOFT_EXPANDER	boot red
+user	CONFIG_HUNG_ACTION_NONE	boot red
+user	CONFIG_HUNG_ACTION_SAFE_STOP	boot red
+user	CONFIG_HUNG_DETECT	boot red
+user	CONFIG_HV_EXAMPLE_GUEST	boot red
+user	CONFIG_HWBUS_AUTOBIND_AUTO	boot red
+user	CONFIG_HWBUS_AUTOBIND_TOPOLOGY	boot red
+user	CONFIG_HWCLASS_DESKTOP	boot red
+user	CONFIG_HWCLASS_EMBEDDED	boot red
+user	CONFIG_HWCLASS_SBC	boot red
+user	CONFIG_HWCLASS_SERVER	boot red
+user	CONFIG_I2C_DESIGNWARE	boot red
+user	CONFIG_I2C_K1_FAST_MODE	boot red
+user	CONFIG_IMAGE_TRUST_LOADER	boot red
+user	CONFIG_IMU_SAMPLE_QUEUED	boot red
+user	CONFIG_INPUTD	boot red
+user	CONFIG_IOMMU_AMDVI	boot red
+user	CONFIG_IOMMU_STORAGE_TRANSLATE	boot red
+user	CONFIG_IOMMU_VTD	boot red
+user	CONFIG_IORING_ASYNC	boot red
+user	CONFIG_IORING_WORKER	boot red
+user	CONFIG_IPC_CALL_BUDGET_ENFORCE	boot red
+user	CONFIG_IPC_DEADLINE_CHAIN	boot red
+user	CONFIG_IPC_FASTPATH	boot red
+user	CONFIG_IPC_FASTPATH_RESUME	boot red
+user	CONFIG_IPC_LABELS	boot red
+user	CONFIG_IPC_PORT_NOTICES	boot red
+user	CONFIG_IPC_RESOLVE_CACHE	boot red
+user	CONFIG_IRQ_INLINE_REFUSES_RT	boot red
+user	CONFIG_IRQ_INTX_SHARE	boot red
+user	CONFIG_IRQ_MODERATION	boot red
+user	CONFIG_IRQ_THREADED	boot red
+user	CONFIG_IRQ_TIME_CHARGE	boot red
+user	CONFIG_KASLR_PRINT_SLIDE	boot red
+user	CONFIG_KASLR_PROBE	boot red
+user	CONFIG_KASLR_REQUIRE	boot red
+user	CONFIG_KERNEL_CMDLINE_INIT	boot red
+user	CONFIG_KERNEL_LTO_OFF	boot red
+user	CONFIG_KERNEL_LTO_THIN	boot red
+user	CONFIG_KEYSTORE_TPM_NV	boot red
+user	CONFIG_KEYSTORE_TPM_NV_AUTHORIZE	boot red
+user	CONFIG_KEYSTORE_TPM_NV_VACUOUS_REFUSE	boot red
+user	CONFIG_KEY_ROTATION	red
+user	CONFIG_KHEAP_GUARD_KTEST	boot red
+user	CONFIG_KHEAP_GUARD_N	boot red
+user	CONFIG_KHEAP_LEAKS	boot red
+user	CONFIG_KHEAP_MTE_ASYNC	boot red
+user	CONFIG_KHEAP_MTE_OFF	boot red
+user	CONFIG_KHEAP_MTE_SYNC	boot red
+user	CONFIG_KHEAP_SLAB_DEBUG	boot red
+user	CONFIG_KLOG	boot red
+user	CONFIG_KMUTEX_STEAL_RULE	boot red
+user	CONFIG_KTEST_SEMIHOSTING_EXIT	boot red
+user	CONFIG_KTRACE	boot red
+user	CONFIG_KTRACE_CLASS_FAULT	boot red
+user	CONFIG_KTRACE_CLASS_IPC	boot red
+user	CONFIG_KTRACE_CLASS_IRQ	boot red
+user	CONFIG_KTRACE_CLASS_PROC	boot red
+user	CONFIG_KTRACE_CLASS_SCHED	boot red
+user	CONFIG_KTRACE_CLASS_SYSCALL	boot red
+user	CONFIG_KTRACE_POLICY_DROP	boot red
+user	CONFIG_KTRACE_STATIC_KEYS	boot red
+user	CONFIG_KTRACE_TS_TIMEBASE	boot red
+user	CONFIG_LINK_PROVISIONING_ENFORCED	red
+user	CONFIG_LOCKDEP_HOLD_ENFORCE	boot red
+user	CONFIG_LOCKDEP_IRQ_INFERENCE	boot red
+user	CONFIG_LOCKDEP_KTEST	boot red
+user	CONFIG_LOCKDEP_N	boot red
+user	CONFIG_LOCKDEP_RT_CROSS_CPU	boot red
+user	CONFIG_LOCKDEP_SCOPE_CHECKS	boot red
+user	CONFIG_LOG_LEVEL_DEBUG	boot red
+user	CONFIG_LOG_LEVEL_WARN	boot red
+user	CONFIG_MANAGER_LOST_RESET	boot red
+user	CONFIG_MANAGER_LOST_SAFE_MODE	boot
+user	CONFIG_MICRO	boot
+user	CONFIG_MITIGATION_SPECTRE_V1_INDEX	boot red
+user	CONFIG_MM_COMPRESS_ALGO_WKDM	boot red
+user	CONFIG_MM_DEMAND_PAGING	boot red
+user	CONFIG_MM_HW_DIRTY	boot red
+user	CONFIG_MM_PRECOMMIT_RT	boot red
+user	CONFIG_MM_RECLAIM_COMPRESS	boot red
+user	CONFIG_MM_RECLAIM_OFF	boot red
+user	CONFIG_MM_SWAP_BACKEND_EXTENTS	boot red
+user	CONFIG_MM_SWAP_BACKEND_FILE	boot red
+user	CONFIG_MM_SWAP_BACKEND_PARTITION	boot red
+user	CONFIG_MM_THP_RESV	boot red
+user	CONFIG_MOTOR_COMMANDER_EXIT_STOP	boot red
+user	CONFIG_NET_CAP_REQUIRED	boot red
+user	CONFIG_NET_NIC_QUEUES	boot red
+user	CONFIG_NET_RX_IRQ	boot red
+user	CONFIG_NET_TX_BATCH_SELFCHECK	boot red
+user	CONFIG_NET_UDP_ZERO_CSUM_V4	boot red
+user	CONFIG_NET_VIRTIO_EVENT_IDX	boot red
+user	CONFIG_NOHZ_FULL	boot red
+user	CONFIG_NTP_CLIENT	boot red
+user	CONFIG_OTA_BLANK_BOOT_RECORD	boot red
+user	CONFIG_OTA_FLOOR_BOOTMETA	boot red
+user	CONFIG_OTA_FLOOR_TPM_NV	boot red
+user	CONFIG_OTA_SIG_MANDATORY	boot red
+user	CONFIG_PANIC_POLICY_RESET	boot red
+user	CONFIG_PANIC_QUIESCE	boot red
+user	CONFIG_PCI_SOC_HOST	boot red
+user	CONFIG_PKG_BOOT_APPLY	boot red
+user	CONFIG_PKG_FETCH_TFTP	boot red
+user	CONFIG_PKG_SEC_FLOOR_ENFORCE	boot red
+user	CONFIG_PKG_TLS13_ONLY	boot red
+user	CONFIG_PMM_BAD_FREE_HALT	boot red
+user	CONFIG_PMM_PAGE_OWNER	boot red
+user	CONFIG_PMM_TYPE_ZONES	boot red
+user	CONFIG_PMU_USER	boot red
+user	CONFIG_PREDICTOR_BARRIER_OPT_IN	boot red
+user	CONFIG_PRESET_DESKTOP	boot red
+user	CONFIG_PRESET_GENERIC	boot red
+user	CONFIG_PRESET_MICROVM	boot red
+user	CONFIG_PRESET_ROBOT	boot red
+user	CONFIG_PRESET_SERVER	boot red
+user	CONFIG_QEMU_DEMO_GRANTS	boot red
+user	CONFIG_QEMU_DEV_KEYS	boot red
+user	CONFIG_QEMU_DEV_SCENARIOS	boot red
+user	CONFIG_QOS_PARTITION_REFUSE	boot red
+user	CONFIG_QOS_TIMER_TOLERANCE	boot red
+user	CONFIG_QOS_TIMER_TOLERANCE_ROWS_ONLY	boot red
+user	CONFIG_RCU_NOCBS_FROM_CLUSTER	boot red
+user	CONFIG_RCU_QSBR	boot red
+user	CONFIG_RC_INPUT	boot red
+user	CONFIG_RECEIPT_PROVENANCE	boot red
+user	CONFIG_RECOVERY_CONSOLE	red
+user	CONFIG_RISCV64_LEVEL_RV64GC	boot red
+user	CONFIG_RISCV64_LEVEL_RV64GCV	boot red
+user	CONFIG_RISCV64_LEVEL_RV64IMAC	boot red
+user	CONFIG_ROBOT_NONE	boot red
+user	CONFIG_RPC_COOKIE	boot red
+user	CONFIG_RPC_HELLO_MAC1	boot red
+user	CONFIG_RPI_FIRMWARE	boot red
+user	CONFIG_RT_CONSOLE_WIRE_CHECK	boot red
+user	CONFIG_RT_HARD	boot red
+user	CONFIG_RT_SOFT	boot red
+user	CONFIG_RV_AIA_PROBE	boot red
+user	CONFIG_RV_CBQRI_PROBE	boot red
+user	CONFIG_RV_H_NEVER	boot red
+user	CONFIG_RV_H_PROBE	boot red
+user	CONFIG_RV_KERNEL_GLOBAL	boot red
+user	CONFIG_RV_NO_BITMANIP	boot red
+user	CONFIG_RV_PMU_PROBE	boot red
+user	CONFIG_RV_SENVCFG_PROBE	boot red
+user	CONFIG_RV_SSCOFPMF_PROBE	boot red
+user	CONFIG_RV_SSQOSID_PROBE	boot red
+user	CONFIG_RV_SSTC_PROBE	boot red
+user	CONFIG_RV_SVADU_PROBE	boot red
+user	CONFIG_RV_SVINVAL_PROBE	boot red
+user	CONFIG_RV_SVNAPOT_PROBE	boot red
+user	CONFIG_RV_SVPBMT_PROBE	boot red
+user	CONFIG_RV_V_NEVER	boot red
+user	CONFIG_RV_V_REQUIRE	boot red
+user	CONFIG_RV_ZACAS_NEVER	boot red
+user	CONFIG_RV_ZACAS_PROBE	boot red
+user	CONFIG_RV_ZAWRS_NEVER	boot red
+user	CONFIG_RV_ZAWRS_PROBE	boot red
+user	CONFIG_RV_ZBA_PROBE	boot red
+user	CONFIG_RV_ZBA_REQUIRE	boot red
+user	CONFIG_RV_ZBB_PROBE	boot red
+user	CONFIG_RV_ZBB_REQUIRE	boot red
+user	CONFIG_RV_ZBS_PROBE	boot red
+user	CONFIG_RV_ZBS_REQUIRE	boot red
+user	CONFIG_RV_ZICBOM_PROBE	boot red
+user	CONFIG_RV_ZICBOZ_PROBE	boot red
+user	CONFIG_RV_ZICFILP_PROBE	boot red
+user	CONFIG_RV_ZICFISS_PROBE	boot red
+user	CONFIG_RV_ZIHINTPAUSE_NEVER	boot red
+user	CONFIG_RV_ZIHINTPAUSE_PROBE	boot red
+user	CONFIG_RV_ZIHINTPAUSE_REQUIRE	boot red
+user	CONFIG_RV_ZKR_PROBE	boot red
+user	CONFIG_SAFE_MODE_SET_NONE	boot red
+user	CONFIG_SAFE_MODE_SET_SIGNED_MINIMAL	boot red
+user	CONFIG_SCHED_ASYM_CPUS	boot red
+user	CONFIG_SCHED_BALANCE	boot red
+user	CONFIG_SCHED_CLASS_DL	boot red
+user	CONFIG_SCHED_CLASS_RT	boot red
+user	CONFIG_SCHED_CORE	boot red
+user	CONFIG_SCHED_DEFAULT_LEGACY	boot red
+user	CONFIG_SCHED_DOMAIN_SHARE	boot red
+user	CONFIG_SCHED_EAS	boot red
+user	CONFIG_SCHED_FAIR_SLICE_TIMER	boot red
+user	CONFIG_SCHED_FAIR_WAKE_PREEMPT	boot red
+user	CONFIG_SCHED_IDLE_MONITOR_WAIT	boot red
+user	CONFIG_SCHED_IPC_AFFINITY	boot red
+user	CONFIG_SCHED_O1_PLACEMENT	boot red
+user	CONFIG_SCHED_PSI	boot red
+user	CONFIG_SCHED_REMOTE_WAKE_DEFER	boot red
+user	CONFIG_SCHED_SWITCH_COUNTERS	boot red
+user	CONFIG_SCHED_TIMER_HEAP_PER_CPU	boot red
+user	CONFIG_SDK_TEST_PROGRAMS	boot red
+user	CONFIG_SECURE_BOOT_ENFORCED	boot red
+user	CONFIG_SECURITY_GENERAL	boot red
+user	CONFIG_SECURITY_HARDENED	red
+user	CONFIG_SEC_LOG	boot red
+user	CONFIG_SEC_LOG_IMAGE	boot red
+user	CONFIG_SEC_LOG_SEAL_FORWARD	boot red
+user	CONFIG_SEC_LOG_SEAL_TPM_NV	boot red
+user	CONFIG_SHARED_SYSIMAGE	boot red
+user	CONFIG_SHARED_TMP	red
+user	CONFIG_SOC_FRAMEWORKS	boot red
+user	CONFIG_SOC_JH7110	boot red
+user	CONFIG_SOC_K1	boot red
+user	CONFIG_SOC_SPACEMIT	boot red
+user	CONFIG_SOC_STARFIVE	boot red
+user	CONFIG_SPINLOCK_IMPL_MCS	boot red
+user	CONFIG_SPINLOCK_MCS_PENDING	boot red
+user	CONFIG_SPI_BUS_WAIT	boot red
+user	CONFIG_SPI_CLOCK_FLOOR	boot red
+user	CONFIG_SPI_DESIGNWARE	boot red
+user	CONFIG_SPI_PL022	boot red
+user	CONFIG_STRESS_RUN	boot red
+user	CONFIG_STRUCTURE_HYBRID	boot red
+user	CONFIG_SUSPEND_FREEZER	boot red
+user	CONFIG_SUSPEND_TO_IDLE	boot red
+user	CONFIG_SYSCALL_LEAN_ENTRY	boot red
+user	CONFIG_SYSCALL_VDSO_ONLY	boot red
+user	CONFIG_SYSIMAGE_CRYPTO	boot red
+user	CONFIG_SYSTEM_SUSPEND	red
+user	CONFIG_TCP_DELACK_PASS_FLUSH	boot red
+user	CONFIG_TCP_ECN	boot red
+user	CONFIG_TCP_SIZING	boot red
+user	CONFIG_TCP_SYNCOOKIES	boot red
+user	CONFIG_TCP_TIMESTAMPS	boot red
+user	CONFIG_TLB_ASID_SCOPED	boot red
+user	CONFIG_TLB_RETAIN	boot red
+user	CONFIG_TLB_SPACE_MASK	boot red
+user	CONFIG_TOPOLOGY_DEFERRED_ROWS	boot red
+user	CONFIG_TOPOLOGY_DEVICE_ALLOW	boot red
+user	CONFIG_TOPOLOGY_DRIVETRAIN	boot red
+user	CONFIG_TOPOLOGY_EARLY_FLOOR	boot red
+user	CONFIG_TOPOLOGY_FIRMWARE_DTB	boot red
+user	CONFIG_TOPOLOGY_FLOOR_REFUSE_UNREADABLE	red
+user	CONFIG_TOPOLOGY_INVALID_FALLBACK	boot red
+user	CONFIG_TOPOLOGY_MISSING_IMAGE_SAFE_MODE	boot red
+user	CONFIG_TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN	boot red
+user	CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED	boot red
+user	CONFIG_USB_ADMIT_WITHOUT_ROWS	boot red
+user	CONFIG_USB_CDC	boot red
+user	CONFIG_USB_DWC2	boot red
+user	CONFIG_USB_FAULT_BAN	boot red
+user	CONFIG_USB_HID	red
+user	CONFIG_USB_HID_ADMIT	boot red
+user	CONFIG_USB_HID_REFUSE_COMPOSITE	boot red
+user	CONFIG_USB_HOST	boot red
+user	CONFIG_USB_MSC_MEDIUM_CHANGE	boot red
+user	CONFIG_USB_SMSC95XX	boot red
+user	CONFIG_USB_STORAGE	boot red
+user	CONFIG_USB_UVC	boot red
+user	CONFIG_USERLAND_BOTH	boot red
+user	CONFIG_USERLAND_NATIVE	boot red
+user	CONFIG_USERSPACE_ACCEL	boot red
+user	CONFIG_USERSPACE_AUDIOD	boot red
+user	CONFIG_USERSPACE_AUDREF	boot red
+user	CONFIG_USERSPACE_BEHAVIOR	boot red
+user	CONFIG_USERSPACE_BUZZDRV	boot red
+user	CONFIG_USERSPACE_COMPCLI	boot red
+user	CONFIG_USERSPACE_COMPMGR	boot red
+user	CONFIG_USERSPACE_COMPSRV	boot red
+user	CONFIG_USERSPACE_CONFIG	boot red
+user	CONFIG_USERSPACE_COREUTIL	boot red
+user	CONFIG_USERSPACE_DECISD	boot red
+user	CONFIG_USERSPACE_EXT4D	boot red
+user	CONFIG_USERSPACE_FD	boot red
+user	CONFIG_USERSPACE_FLIGHT	boot red
+user	CONFIG_USERSPACE_GPIODRV	boot red
+user	CONFIG_USERSPACE_INADRV	boot red
+user	CONFIG_USERSPACE_INPUTD	boot red
+user	CONFIG_USERSPACE_LOGD	boot red
+user	CONFIG_USERSPACE_LOGIND	boot red
+user	CONFIG_USERSPACE_MEMPRESS	boot red
+user	CONFIG_USERSPACE_MLSRV	boot red
+user	CONFIG_USERSPACE_NAMESD	boot red
+user	CONFIG_USERSPACE_OTA	boot red
+user	CONFIG_USERSPACE_PKGD	boot red
+user	CONFIG_USERSPACE_POWER	boot red
+user	CONFIG_USERSPACE_REFLEX	red
+user	CONFIG_USERSPACE_RG	boot red
+user	CONFIG_USERSPACE_RPCSRV	boot red
+user	CONFIG_USERSPACE_SH	boot red
+user	CONFIG_USERSPACE_STRESS	boot red
+user	CONFIG_USERSPACE_TERMD	boot red
+user	CONFIG_USERSPACE_TOOLBOX	boot red
+user	CONFIG_USERSPACE_TRACECTL	boot red
+user	CONFIG_USERSPACE_VMMD	boot red
+user	CONFIG_USERSPACE_WHY	boot red
+user	CONFIG_USER_ALLOC_POISON_FREED	boot red
+user	CONFIG_USER_ALLOC_RANDOMIZE	boot red
+user	CONFIG_USER_ALLOC_SEED_REQUIRED	boot red
+user	CONFIG_USER_ASLR_PAGE	boot red
+user	CONFIG_USER_LTO_DRIVERS_HOT_OFF	boot red
+user	CONFIG_USER_LTO_DRIVERS_HOT_THIN	boot red
+user	CONFIG_USER_LTO_HMI_OFF	boot red
+user	CONFIG_USER_LTO_NET_STACK_OFF	boot red
+user	CONFIG_USER_LTO_NET_STACK_THIN	boot red
+user	CONFIG_USER_LTO_OTHER_OFF	boot red
+user	CONFIG_VIRT_HOSTED	boot red
+user	CONFIG_VIRT_NONE	boot red
+user	CONFIG_WDT_BCM2835_PM	boot red
+user	CONFIG_WDT_BCM2835_PM_ARM	boot red
+user	CONFIG_WDT_SBSA	boot red
+user	CONFIG_WDT_SP5100_TCO	boot red
+user	CONFIG_X86_64_LEVEL_V2	boot red
+user	CONFIG_X86_ADX_PROBE	boot red
+user	CONFIG_X86_AES_PROBE	boot red
+user	CONFIG_X86_AVX2_PROBE	boot red
+user	CONFIG_X86_AVX512BW_PROBE	boot red
+user	CONFIG_X86_AVX512CD_PROBE	boot red
+user	CONFIG_X86_AVX512DQ_PROBE	boot red
+user	CONFIG_X86_AVX512F_PROBE	boot red
+user	CONFIG_X86_AVX512VL_PROBE	boot red
+user	CONFIG_X86_AVX_PROBE	boot red
+user	CONFIG_X86_BMI1_PROBE	boot red
+user	CONFIG_X86_BMI2_PROBE	boot red
+user	CONFIG_X86_BOOT_LIMINE	boot red
+user	CONFIG_X86_BOOT_PVH	boot red
+user	CONFIG_X86_CET_IBT_PROBE	boot red
+user	CONFIG_X86_CET_SHSTK_PROBE	boot red
+user	CONFIG_X86_FMA_PROBE	boot red
+user	CONFIG_X86_FSGSBASE_PROBE	boot red
+user	CONFIG_X86_GBPAGES_PROBE	boot red
+user	CONFIG_X86_HPET	boot red
+user	CONFIG_X86_IBPB_PROBE	boot red
+user	CONFIG_X86_INTR_REMAP_PROBE	boot red
+user	CONFIG_X86_INTR_REMAP_REQUIRE	boot red
+user	CONFIG_X86_INVARIANT_TSC_PROBE	boot red
+user	CONFIG_X86_INVLPGB_PROBE	boot red
+user	CONFIG_X86_INVPCID_PROBE	boot red
+user	CONFIG_X86_KERNEL_GLOBAL_PAGES	boot red
+user	CONFIG_X86_L1D_FLUSH_PROBE	boot red
+user	CONFIG_X86_LA57_NEVER	boot red
+user	CONFIG_X86_MIT_BHI_PROBE	boot red
+user	CONFIG_X86_MIT_GDS_PROBE	boot red
+user	CONFIG_X86_MIT_L1TF_PROBE	boot red
+user	CONFIG_X86_MIT_MDS_TAA_PROBE	boot red
+user	CONFIG_X86_MIT_MELTDOWN_PROBE	boot red
+user	CONFIG_X86_MIT_RETBLEED_PROBE	boot red
+user	CONFIG_X86_MIT_RFDS_PROBE	boot red
+user	CONFIG_X86_MIT_SPECTRE_V2_PROBE	boot red
+user	CONFIG_X86_MIT_SRSO_PROBE	boot red
+user	CONFIG_X86_MIT_ZENBLEED_PROBE	boot red
+user	CONFIG_X86_MOVBE_PROBE	boot red
+user	CONFIG_X86_PCID_PROBE	boot red
+user	CONFIG_X86_PCLMULQDQ_PROBE	boot red
+user	CONFIG_X86_PKS_NEVER	boot red
+user	CONFIG_X86_PKS_PROBE	boot red
+user	CONFIG_X86_PKU_PROBE	boot red
+user	CONFIG_X86_PMTIMER	boot red
+user	CONFIG_X86_PMU_PROBE	boot red
+user	CONFIG_X86_POPCNT_REQUIRE	boot red
+user	CONFIG_X86_QEMU_DEBUG_EXIT	boot red
+user	CONFIG_X86_RDRAND_PROBE	boot red
+user	CONFIG_X86_RDSEED_PROBE	boot red
+user	CONFIG_X86_RDT_PROBE	boot red
+user	CONFIG_X86_SHA_NI_PROBE	boot red
+user	CONFIG_X86_SMAP_PROBE	boot red
+user	CONFIG_X86_SMAP_REQUIRE	boot red
+user	CONFIG_X86_SMEP_REQUIRE	boot red
+user	CONFIG_X86_SPLIT_LOCK_PROBE	boot red
+user	CONFIG_X86_SSE4_2_REQUIRE	boot red
+user	CONFIG_X86_SVM_PROBE	boot red
+user	CONFIG_X86_SYSRET	boot red
+user	CONFIG_X86_TSC_CLOCK_INVARIANT	boot red
+user	CONFIG_X86_TSC_DEADLINE_PROBE	boot red
+user	CONFIG_X86_TSC_FREQ_CPUID	boot red
+user	CONFIG_X86_TSC_WATCHDOG	boot red
+user	CONFIG_X86_UCODE_LOAD	boot red
+user	CONFIG_X86_UMIP_PROBE	boot red
+user	CONFIG_X86_UMIP_REQUIRE	boot red
+user	CONFIG_X86_UMWAIT_C02	boot red
+user	CONFIG_X86_VMX_PROBE	boot red
+user	CONFIG_X86_WAITPKG_PROBE	boot red
+user	CONFIG_X86_X2APIC_PROBE	boot red
+user	CONFIG_X86_XSAVEOPT_PROBE	boot red
+user	CONFIG_X86_XSAVES_PROBE	boot red
+user	CONFIG_X86_XSAVE_PROBE	boot red
+user	cmd:args	good@x86 bad
+user	cmd:basename	red
+user	cmd:beep	good@x86
+user	cmd:behavior	good@x86 red
+user	cmd:cat	bad
+user	cmd:clock	good@rv good@arm good@x86 red
+user	cmd:config	good@x86 bad red
+user	cmd:cp	good@x86
+user	cmd:cut	red
+user	cmd:date	red
+user	cmd:df	red
+user	cmd:dirname	red
+user	cmd:du	red
+user	cmd:echo	bad
+user	cmd:exit	good@x86 bad red
+user	cmd:false	bad red
+user	cmd:flight	good@x86 red
+user	cmd:fsck	red
+user	cmd:grep	red
+user	cmd:head	good@x86
+user	cmd:help	bad red
+user	cmd:history	bad red
+user	cmd:host	good@rv good@arm good@x86 red
+user	cmd:input	red
+user	cmd:inspect	good@rv good@arm good@x86 bad red
+user	cmd:jobs	bad red
+user	cmd:kill	bad
+user	cmd:log	red
+user	cmd:ls	good@x86 bad
+user	cmd:ntp	red
+user	cmd:ota	good@x86 red
+user	cmd:power	good@x86 red
+user	cmd:printf	red
+user	cmd:ps	good@x86
+user	cmd:pwd	bad red
+user	cmd:rm	good@x86 red
+user	cmd:sleep	red
+user	cmd:spin	good@x86 bad
+user	cmd:swapoff	good@rv good@arm good@x86 red
+user	cmd:swapon	good@rv good@arm good@x86 red
+user	cmd:tail	red
+user	cmd:tracectl	good@x86
+user	cmd:true	bad red
+user	cmd:type	bad red
+user	cmd:uniq	red
+user	cmd:uptime	bad red
+user	cmd:vm	good@rv good@arm good@x86 bad red
+user	cmd:wait	bad red
+user	cmd:wc	bad
+user	cmd:why	good@rv good@arm good@x86 bad red
+user	cmd:yes	bad
+user	recovery:bench	good@rv good@arm good@x86 red
+user	recovery:cat	good@rv good@arm good@x86 red
+user	recovery:config	good@rv good@arm good@x86 red
+user	recovery:crash	good@rv good@arm good@x86 red
+user	recovery:dhcp	good@rv good@arm good@x86 red
+user	recovery:estop	good@rv good@arm good@x86 red
+user	recovery:help	good@x86 red
+user	recovery:ifconfig	good@rv good@arm good@x86 red
+user	recovery:ls	good@rv good@arm good@x86 red
+user	recovery:mem	good@rv good@arm good@x86 red
+user	recovery:ota	good@rv good@arm good@x86 red
+user	recovery:reboot	good@rv good@arm good@x86 red
+user	recovery:security	good@rv good@arm good@x86 red
+user	recovery:shutdown	good@rv good@arm good@x86 red
+user	recovery:swap	good@rv good@arm good@x86 red
+user	recovery:uptime	good@rv good@arm good@x86 red
+user	recovery:wcet	good@rv good@arm good@x86 red
+user	recovery:why	good@rv good@arm good@x86 red
+user	svc:audiod	good@x86 death red
+user	svc:audref	death red
+user	svc:buzz_drv	good@rv good@arm good@x86 death red
+user	svc:companion_client	death red
+user	svc:compositor	death
+user	svc:decisd	good@rv good@arm good@x86 death red
+user	svc:ext4d	good@x86 death red
+user	svc:gpio_drv	good@rv good@arm good@x86 death red
+user	svc:hid_drv	good@rv good@arm good@x86 death red
+user	svc:ina_drv	good@x86 red
+user	svc:infsrv	good@x86 death
+user	svc:inputd	good@x86 death red
+user	svc:logd	death red
+user	svc:logind	good@x86 death red
+user	svc:mcpd	good@arm good@x86 death red
+user	svc:namesd	good@x86 death red
+user	svc:ntpd	good@rv good@arm good@x86 death red
+user	svc:pkgd	death red
+user	svc:pressd	good@rv good@arm good@x86 death red
+user	svc:ptpd	death red
+user	svc:reflex	good@arm good@x86 death red
+user	svc:rng_drv	red
+user	svc:rpcquic	good@rv good@arm good@x86 death red
+user	svc:rpcsrv	good@x86 death
+user	svc:rtc_drv	good@x86 death red
+user	svc:sshd	good@x86 death
+user	svc:termd	good@x86 death
+user	svc:vmmd	good@rv good@x86 death red
+user	svc:zenohd	good@arm good@x86 death red

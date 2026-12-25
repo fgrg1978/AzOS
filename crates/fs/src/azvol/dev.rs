@@ -48,12 +48,20 @@ pub trait Blocks: BlockDev {
         Ok(azos_drv_api::block::write_durable(self, azos_drv_api::block::FsOp::MetaCommit, sector, buf)?)
     }
 
-    /// Sector where `block` starts on a plain window onto the medium. A transforming wrapper (the verity tree) returns `None`. Only swap uses it.
+    /// Sector of the boot disk where `block` starts on a plain window onto it. A transforming wrapper (the verity tree) returns `None`, and so does a volume on another disk. Only the swap file uses it.
     fn raw_sector(&self, block: u64) -> Option<u64> {
         if block >= self.block_count() {
             return None;
         }
         Some(self.medium_start()? + block * SECTORS)
+    }
+
+    /// [`Blocks::raw_sector`] on whichever disk, with the disk's number.
+    fn disk_sector(&self, block: u64) -> Option<(u32, u64)> {
+        if block >= self.block_count() {
+            return None;
+        }
+        self.disk_start().map(|(disk, at)| (disk, at + block * SECTORS))
     }
 
     /// TRIM `runs` (`(first block, blocks)`), a hint (Kconfig `BLK_DISCARD`) whose answer is ignored. Only blocks no tree names, after the superblock that stopped naming them is durable and before reuse.

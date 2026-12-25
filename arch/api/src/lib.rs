@@ -43,7 +43,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 9;
+pub const API_LEVEL: u16 = 19;
 
 pub use azos_percpu::CpuMask;
 
@@ -376,6 +376,9 @@ pub const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") {
     12
 };
 
+/// aarch64 Kconfig `A64_VA_48`: the kernel and its device windows walk 48 bits (47 at 16 KiB), not 39.
+pub const WIDE_VA: bool = cfg!(feature = "va-48");
+
 /// Page size in bytes: the translation granule this build was configured
 /// for (see [`PAGE_SHIFT`]). Kept as a free constant, not a per-ISA trait
 /// item, because code that only needs a page size (e.g. `crates/core/mm`'s
@@ -472,7 +475,7 @@ pub trait Mmu: Send + Sync {
     /// associated const would.
     fn levels(&self) -> usize;
 
-    /// Entries per table. `512` on both ISAs at 4 KiB granule (9 VPN
+    /// Entries per table. `512` on every ISA at 4 KiB granule (9 VPN
     /// bits per level); `PAGE_SIZE / 8` in general (2048 at 16 KiB, 8192 at
     /// 64 KiB on aarch64). See [`Self::levels`] for why this is a method.
     fn entries_per_table(&self) -> usize;
@@ -528,6 +531,9 @@ pub trait Mmu: Send + Sync {
     /// word itself on an ISA without guarded pages. Only for a CPU with the
     /// extension: the bit is reserved without it.
     fn pte_guarded(&self, word: u64) -> u64 { word }
+
+    /// Does this CPU check the landing pads of a user page mapped [`PagePerms::guarded`], by the policy of the build?
+    fn guards_user_text(&self) -> bool { false }
 
     /// A level-0 leaf for `pa` as a kernel guarded-control-stack page: EL1
     /// reads it, a plain store faults, EL0 has no access, and only the GCS
@@ -892,12 +898,15 @@ pub struct PagePerms {
     /// Memory type: how the CPU caches and orders accesses. See [`MemType`]
     /// for the per-ISA encoding.
     pub mem: MemType,
-    /// Pre-set the Accessed bit at creation time (both ISAs support
-    /// software-managed A/D; this is a per-mapping request, not an ISA
-    /// fact — see the [`Mmu`] trait doc).
+    /// Pre-set the Accessed bit at creation time: a riscv64 or aarch64 core may
+    /// fault on a clear one instead of setting it. A per-mapping request, not an
+    /// ISA fact (see the [`Mmu`] trait doc).
     pub accessed: bool,
     /// Pre-set the Dirty bit at creation time. Same nature as `accessed`.
     pub dirty: bool,
+    /// Indirect branches into this executable page land only on landing pads, on a model that checks it per page
+    /// ([`Mmu::guards_user_text`]); no other sets it.
+    pub guarded: bool,
 }
 
 impl PagePerms {
@@ -905,23 +914,23 @@ impl PagePerms {
     /// `PteFlags::KERNEL_RW`'s existing software-managed-A/D convention).
     pub const KERNEL_RW: Self = Self {
         read: true, write: true, exec: false, user: false, mem: MemType::WB,
-        accessed: true, dirty: true,
+        accessed: true, dirty: true, guarded: false,
     };
     /// Kernel code; R+X. A preset, no D (never written).
     pub const KERNEL_RX: Self = Self {
         read: true, write: false, exec: true, user: false, mem: MemType::WB,
-        accessed: true, dirty: false,
+        accessed: true, dirty: false, guarded: false,
     };
     /// Kernel R/O data (e.g. `.rodata`). A preset, no D.
     pub const KERNEL_RO: Self = Self {
         read: true, write: false, exec: false, user: false, mem: MemType::WB,
-        accessed: true, dirty: false,
+        accessed: true, dirty: false, guarded: false,
     };
     /// Kernel R/W/X — the coarse identity-map permission `vmm::init` uses
     /// before W^X is enforced section-by-section. A+D preset.
     pub const KERNEL_RWX: Self = Self {
         read: true, write: true, exec: true, user: false, mem: MemType::WB,
-        accessed: true, dirty: true,
+        accessed: true, dirty: true, guarded: false,
     };
     /// User R/W data; no exec. Perm bits only — callers that need A/D
     /// preset (every leaf-creating call site in this tree does) set
@@ -929,17 +938,17 @@ impl PagePerms {
     /// `PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW }`.
     pub const USER_RW: Self = Self {
         read: true, write: true, exec: false, user: true, mem: MemType::WB,
-        accessed: false, dirty: false,
+        accessed: false, dirty: false, guarded: false,
     };
     /// User code; R+X.
     pub const USER_RX: Self = Self {
         read: true, write: false, exec: true, user: true, mem: MemType::WB,
-        accessed: false, dirty: false,
+        accessed: false, dirty: false, guarded: false,
     };
     /// User R/O data.
     pub const USER_RO: Self = Self {
         read: true, write: false, exec: false, user: true, mem: MemType::WB,
-        accessed: false, dirty: false,
+        accessed: false, dirty: false, guarded: false,
     };
     /// A device window mapped into a USER driver (`DEVICE_MMIO_MAP`): R/W,
     /// uncached, never exec, A+D preset. The first mapper used `USER_RW`,
@@ -948,17 +957,17 @@ impl PagePerms {
     /// riscv64 ignores the bit (PMAs decide), which is why nothing failed.
     pub const USER_MMIO_RW: Self = Self {
         read: true, write: true, exec: false, user: true, mem: MemType::Device,
-        accessed: true, dirty: true,
+        accessed: true, dirty: true, guarded: false,
     };
     /// Read-only user device window. Same reasoning as [`Self::USER_MMIO_RW`].
     pub const USER_MMIO_RO: Self = Self {
         read: true, write: false, exec: false, user: true, mem: MemType::Device,
-        accessed: true, dirty: true,
+        accessed: true, dirty: true, guarded: false,
     };
     /// MMIO region; uncached.
     pub const MMIO: Self = Self {
         read: true, write: true, exec: false, user: false, mem: MemType::Device,
-        accessed: true, dirty: true,
+        accessed: true, dirty: true, guarded: false,
     };
 }
 
@@ -985,6 +994,10 @@ pub trait Boot: Send + Sync {
 
     /// Reboot the whole machine. Does not return.
     fn reboot(&self) -> !;
+
+    /// The CPUs below `cpus` are about to be started one by one with [`Boot::hart_start`]: do here, once for all of them, what each start would
+    /// otherwise wait for. The boot CPU is not among them. Nothing where the firmware starts a CPU by itself (SBI HSM, PSCI).
+    fn prepare_starts(&self, _cpus: usize) {}
 
     /// Start `hart_id` executing at `start_pc` with `opaque`
     /// passed in the first argument register. On RISC-V this maps
@@ -1512,6 +1525,8 @@ pub mod aging;
 
 pub mod tlb_gen;
 
+pub mod tlb_req;
+
 pub mod entropy;
 
 /// The performance counters (cycles, instructions, one event) behind `Pmu`.
@@ -1526,7 +1541,7 @@ pub use ioport::{IoPorts, PortGrant};
 
 /// The IOMMU interrupt-remapping seam of the interrupt controller.
 pub mod intr_remap;
-pub use intr_remap::{IntrRemap, RemapMsg, RemapRoute, RemapUnroute};
+pub use intr_remap::{IntrRemap, RemapFormat, RemapMsg, RemapRoute, RemapUnroute};
 
 /// The wired lines of the interrupt controller.
 pub mod lines;
@@ -1542,8 +1557,11 @@ pub mod power_refused;
 pub mod syscall_frame;
 pub use syscall_frame::SyscallFrame;
 pub mod frame;
+pub mod vuln;
+pub mod ras;
+mod user_copy;
 pub mod kstack_slots;
-pub use frame::{Frame, TrapClass};
+pub use frame::{FaultKind, Frame, TrapClass};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Arch contract: ArchPlatform (ISA crates) and ArchEntry (kernel boot hooks)
@@ -1551,6 +1569,6 @@ pub use frame::{Frame, TrapClass};
 
 mod contract;
 pub mod lazy_fp;
-pub use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer, MSI_RID_NONE};
+pub use contract::{ArchEntry, ArchPlatform, BootPartition, FirmwareMemory, MemorySource, MsiHooks, ThreadPointer, MSI_RID_NONE};
 pub use contract::VdsoSyscallEntry;
 pub use lazy_fp::{FpFirstUse, LazyFp, UserFp};

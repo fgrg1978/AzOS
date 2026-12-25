@@ -8,7 +8,7 @@ use azos_abi::cap::{Cap, CapRef};
 use azos_abi::invoke::{DOMAIN_CREATE_PORT, DOMAIN_SELF, PORT_BIND, PORT_DESTROY, PORT_POLL};
 use azos_abi::syscall_nr::{
     port_event_decode, PortEventInfo, PORT_BIND_F_REMOVE, PORT_WAIT_EVENT_BYTES, PORT_EVENT_OVERFLOW, PORT_EVENT_PRESSURE, PORT_EVENT_TRIM, PORT_SRC_CALLS, PORT_SRC_DOMAIN,
-    PORT_EVENT_LAZY, PORT_SRC_DOORBELL, PORT_SRC_LAZY, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, PORT_TIMER_CLOCK_SHIFT,
+    PORT_EVENT_LAZY, PORT_SRC_DOORBELL, PORT_SRC_LAZY, PORT_SRC_OBJECT, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, PORT_TIMER_CLOCK_SHIFT,
     PORT_TIMER_F_CANCEL_ON_STEP, SYS_PORT_WAIT,
 };
 use azos_abi::time::ClockId;
@@ -27,6 +27,8 @@ pub enum Source<'a> {
     TimerOn { deadline_ns: u64, interval_ns: u64, clock: ClockId, cancel_on_step: bool },
     /// `PORT_EVENT_DOORBELL` for each futex wake of the word at byte `offset`.
     Doorbell { region: CapRef<'a, Shm>, offset: u32 },
+    /// `PORT_EVENT_OBJECT` when a hardware error takes a page of the memory object.
+    Object(CapRef<'a, Shm>),
     /// One `PORT_EVENT_SOURCE_GONE` when the child Domain's last member ends: `PeerDied`, exit code as the source.
     Domain(CapRef<'a, Domain>),
     /// `PORT_EVENT_PRESSURE` when this Domain's frame budget changes level ([`pressure_level`]). A second binding replaces the first.
@@ -79,6 +81,7 @@ pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), 
             [PORT_SRC_TIMER | kind | cancel, deadline_ns, key, interval_ns]
         }
         Source::Doorbell { region, offset } => [PORT_SRC_DOORBELL, region.raw() as u64, key, offset as u64],
+        Source::Object(o) => [PORT_SRC_OBJECT, o.raw() as u64, key, 0],
         Source::Domain(d) => [PORT_SRC_DOMAIN, d.raw() as u64, key, 0],
         Source::Pressure => [PORT_SRC_PRESSURE, DOMAIN_SELF.to_wire(), key, 0],
         Source::Observe(d) => [PORT_SRC_PRESSURE, d.raw() as u64, key, 0],

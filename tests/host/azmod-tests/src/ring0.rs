@@ -334,12 +334,16 @@ fn ring0_needs_landing_pads() {
         let p = payload(&module(name));
         let (b, obj) = azos_azmod::bound(&p).unwrap();
         let mut obj = obj.to_vec();
-        let (pad, nop): (&[u8], &[u8]) =
-            if isa == Isa::X86_64 { (&[0xf3, 0x0f, 0x1e, 0xfa], &[0x0f, 0x1f, 0x40, 0x00]) } else { (&[0x5f, 0x24, 0x03, 0xd5], &[0x1f, 0x20, 0x03, 0xd5]) };
+        // `bti c`, or `paciasp` where the module signs its returns: both are pads.
+        let (pads, nop): (&[[u8; 4]], &[u8]) = if isa == Isa::X86_64 {
+            (&[[0xf3, 0x0f, 0x1e, 0xfa]], &[0x0f, 0x1f, 0x40, 0x00])
+        } else {
+            (&[[0x5f, 0x24, 0x03, 0xd5], [0x3f, 0x23, 0x03, 0xd5]], &[0x1f, 0x20, 0x03, 0xd5])
+        };
         let m = azos_relobj::Module::parse(&obj, Some(isa)).unwrap();
         let i = (0..m.section_count()).find(|&i| m.section_name(i).unwrap() == b".text.azmod_entry").expect("the entry's section");
         let at = m.section(i).unwrap().offset as usize;
-        assert_eq!(&obj[at..at + 4], pad, "{name}: the entry starts with its landing pad");
+        assert!(pads.iter().any(|p| obj[at..at + 4] == *p), "{name}: the entry starts with its landing pad, not {:x?}", &obj[at..at + 4]);
         obj[at..at + 4].copy_from_slice(nop);
         let mut slots = [Slot::EMPTY; SLOTS];
         for (i, s) in slots.iter_mut().enumerate() {

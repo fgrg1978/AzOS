@@ -40,7 +40,9 @@ mod drv_supervisor;
 mod buzzer;
 // The task that makes a kernel component's calls to a ring-3 server (the power
 // monitor's, an ext4 volume's, the RTC's).
-#[cfg(any(feature = "board-io", feature = "fs-ext4-ring3", feature = "rtc-ring3"))]
+#[cfg(any(feature = "board-io", feature = "fs-ext4-ring3", feature = "rtc-ring3", feature = "ktest"))]
+// With `ktest` alone only the refused edge (smokes/kcall.rs) is exercised.
+#[cfg_attr(not(any(feature = "board-io", feature = "fs-ext4-ring3", feature = "rtc-ring3")), allow(dead_code))]
 mod call_task;
 // Where the INA219 power monitor runs, read from its topology row.
 #[cfg(feature = "board-io")]
@@ -280,13 +282,6 @@ unsafe extern "C" {
     static _stack_end: u8;
 }
 
-/// Fallback RAM size when DTB doesn't provide memory info. Shared by both
-/// ISAs' `kernel_main`: QEMU `virt` defaults to 128 MiB of guest RAM on
-/// riscv64 and on aarch64 alike (this task's own brief measured the
-/// aarch64 case), so one constant serves both rather than two copies of
-/// the same number.
-const FALLBACK_MEM_SIZE: usize = 128 * 1024 * 1024;
-
 use azos_limits::KERNEL_HEAP_SIZE_BYTES as HEAP_SIZE;
 
 
@@ -430,6 +425,9 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
 
     // Phase 5: the topology and what it declares, the console and log regions, then the scheduler.
     boot::init_scheduler(num_cpus, dtb_ptr);
+
+    // The sensors the topology's rows declare.
+    boot::sensors::bring_up();
 
     // The per-CPU idle tasks, aarch64's scheduler self-tests and watchdog, the recovery console.
     tasks::create_first_tasks(num_cpus);
@@ -615,7 +613,7 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     }
     azos_drv_virtio::virtio::net::print_msi_counts("at scheduler start");
     #[cfg(target_arch = "riscv64")]
-    if azos_irq::irqchip::is_aia() {
+    if azos_irq::irqchip::is_aia() && azos_console::uart::console_irq() != 0 {
         kprintln!("[IRQ] AIA identity {} (uart) delivered {} time(s)",
             azos_console::uart::console_irq(),
             azos_irq::irqchip::delivered(azos_console::uart::console_irq()));

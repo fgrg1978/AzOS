@@ -56,6 +56,10 @@ nic-queue-blind-canary = []
 # advertisement forms it, with no Duplicate Address Detection probe or wait.
 # Never in a real build.
 slaac-no-dad-canary = []
+# Gate canary (host suite `net-tests`): a DISCOVER or Router Solicitation the NIC refused is not sent again.
+link-refused-forgotten-canary = []
+# Gate canary (host suite `net-tests`): a DHCP exchange nobody answered is not tried again.
+dhcp-no-retry-canary = []
 # Gate canary (host suite `net-tests`): a second TCP listener on a port another
 # one holds is taken, as it was: the `NODE_LISTEN` that must say `AddrInUse`
 # (std's `TcpListener::bind` of a taken port) succeeds. Never in a real build.
@@ -149,6 +153,12 @@ socket-guest-closes-canary = []
 # Canary (host suites `net-tests`, `syscall-tests`): only the socket owner's egress
 # envelope is asked, not the caller's. Never in a real build.
 egress-guest-unasked-canary = []
+# Canary (host suites `net-tests`, `syscall-tests`): the thread that runs a call is not
+# asked, only its process and the socket owner. Never in a real build.
+egress-thread-unasked-canary = []
+# Canary (host suites `net-tests`, `syscall-tests`): a multicast join and leave ask no
+# egress envelope. Never in a real build.
+mcast-ungated-canary = []
 # Canary (host suite `net-tests`): a socket keeps the clearance of one holder beside its
 # owner. Never in a real build.
 egress-one-guest-canary = []
@@ -228,6 +238,12 @@ estop-udp-unfiltered-canary = []
 estop-udp-bind-canary = []
 # Gate canary (host suite `net-tests`): a frame whose source cannot be a peer is accepted. Never in a real build.
 martian-source-canary = []
+# Canary (host suite `net-tests`): a frame to another host's address reaches ARP and IP.
+# Never in a real build.
+l2-foreign-unicast-canary = []
+# Canary (host suite `net-tests`): the NICs are not asked for the all-hosts group.
+# Never in a real build.
+rx-filter-no-all-hosts-canary = []
 # Gate canary (host suite `net-tests`): our own addresses and the link broadcast pass as a source. Never in a real build.
 martian-link-terms-canary = []
 # Gate canary (host suite `net-tests`): a frame not unicast to our MAC is routed. Never in a real build.

@@ -34,7 +34,8 @@ fn with_fresh(f: impl FnOnce(&mut [u8]) -> bool) -> Option<bool> {
     let mem = sys::mem::map_anon(LEN, sys::Prot::READ_WRITE).ok()?;
     // SAFETY: a fresh mapping of LEN bytes, readable and writable, that only `f` names, until the unmap below.
     let ok = f(unsafe { core::slice::from_raw_parts_mut(mem.as_ptr(), LEN) });
-    Some(sys::mem::unmap_anon(mem, LEN).is_ok() && ok)
+    // SAFETY: the temporary buffer borrow ended when f returned.
+    Some(unsafe { sys::mem::unmap_anon(mem, LEN) }.is_ok() && ok)
 }
 
 /// The file grows from memory with a third of its pages missing, then comes back into memory with none there.

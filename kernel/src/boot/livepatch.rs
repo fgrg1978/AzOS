@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Signed livepatch (`LIVEPATCH`): pool bodies stay RX and only grow; each entry becomes one branch.
-//! A failed redirect unwinds. A QSBR miss is recorded, not undone; no CPU stops and nothing reverts.
+//! A failed redirect unwinds; an entry the unwind cannot put back keeps the patch's claim and bodies (`UndoStuck`). A QSBR miss is recorded, not undone; no CPU stops and nothing reverts.
 
 use super::isa;
 use azos_decision::{Rule, Verdict};
@@ -222,10 +222,16 @@ fn apply_blob(blob: &mut [u8], floor: u32, seen: &mut Seen) -> Result<Reason, Re
         let s = &rec[i];
         let cur = if elen == 5 { Redirect::Bytes5([s.bytes[0], s.bytes[1], s.bytes[2], s.bytes[3], s.bytes[4]]) } else { Redirect::Word(0) };
         if let Err(e) = swap_entry(s.va, cur, jumps[i]) {
-            for j in (0..i).rev() {
-                let _ = restore_entry(&rec[j]);
+            // The pool bytes stay either way: `used` is not rewound once a body is written.
+            let stuck = patch::unwind(&rec[..i], restore_entry);
+            {
+                let mut st = STATE.lock_irqsave();
+                st.slots[slot] = st.slots[slot].after_unwind(stuck);
             }
-            free(true);
+            if stuck != 0 {
+                azos_records::kerr!("[LIVEPATCH] {} entries still jump to the patch: its code stays in the pool and its entries stay claimed", stuck);
+                return Err(Reason::UndoStuck);
+            }
             return Err(e);
         }
     }

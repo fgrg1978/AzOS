@@ -100,16 +100,17 @@ config FS_EXT4_RING3
     default y if USE_DESKTOP || USE_SERVER
     default n
     help
-      An ext4 volume on a partition of the boot medium is mounted read-only
+      An ext4 volume on a partition is mounted read-only
       at FS_EXT4_RING3_MOUNT: the built-in topology declares it as a
       `[volume.ext4]` row with `format = "ext4"` and starts EXT4D.ELF
       (userspace/services/ext4d), whose row holds READ on that partition
-      (`block.part.<n>`), its endpoint and the region it shares with the
+      (`block.gpt.<GUID>`), its endpoint and the region it shares with the
       kernel (`MemObj fs.share`), and nothing else. The server parses the
       image (userspace/lib/ext4: extents and the block map, htree
       directories read as linear, symlinks, 64bit, metadata_csum checked;
-      inline_data, encrypt, casefold, meta_bg, MMP, bigalloc and a journal
-      that needs recovery refused at mount) and answers the file protocol
+      inline_data, encrypt, casefold, meta_bg, MMP and bigalloc refused at
+      mount; a volume that was not unmounted read through its journal,
+      replayed in memory) and answers the file protocol
       (azos_devif::fs); the kernel's VFS forwards to it
       (azos_fs::endpoint::EndpointFs), so a program reading the mount
       cannot tell. The parser reads untrusted data, so it never runs in the
@@ -121,16 +122,17 @@ config FS_EXT4_RING3
       (crates/fs/src/endpoint.rs). n: no row, no image, no backend.
 
 config FS_EXT4_RING3_PARTITION
-    int "Partition of the boot medium the ext4 volume is on (1-based)"
-    range 2 16
-    default 2
+    string "GPT GUID of the partition the ext4 volume is on"
+    default "20dea7a0-c65c-537e-bd98-035a9b51b9ce"
     help
-      The `partition` of the built-in topology's `[volume.ext4]` row; the
-      server's row is granted READ on that partition alone
-      (`block.part.<partition - 1>`). Never 1: partition 1 is the boot
-      volume, which the parser has no reason to read. A signed topology file replaces both
-      rows. A board whose medium has no such partition starts the server,
-      which finds nothing to serve and exits; the mount answers nothing.
+      The `partition` of the built-in topology's `[volume.ext4]` row, on
+      whichever disk it is; the server's row is granted READ on that
+      partition alone (`block.gpt.<GUID>`). The default is the GUID
+      `tools/image/make_parted_disk.py --gpt --id ext4 --vol` gives the
+      volume of the ext4 medium. Text that is no GUID does not build. A
+      signed topology file replaces both rows. A machine with no such
+      partition, or with two, starts the server, which finds nothing to
+      serve and exits; nothing is mounted.
 
 config FS_EXT4_RING3_MOUNT
     string "Mount point of the ext4 volume"
@@ -158,6 +160,19 @@ config FS_EXT4_RING3_MEM_PAGES
       Allowance for the metadata cache, io_ring and shared-region mappings.
       The topology budgets the linked image and initial stack separately.
 
+config FS_EXT4_RING3_REPLAY_SLOTS
+    int "ext4 in ring 3: blocks a journal may have changed"
+    range 1024 262144
+    default 16384
+    help
+      Room to replay the journal of an ext4 volume that was not unmounted
+      (userspace/lib/ext4/src/journal.rs): one 16-byte slot per block its
+      committed transactions changed, one in eight kept free. The slots are
+      static memory of EXT4D.ELF (16384: 256 KiB); its log blocks are read in
+      place. A volume whose journal needs more is refused at mount, with this
+      option's name in the message. A journal never changes more blocks than
+      its own length (`dumpe2fs -h`, "Total journal blocks").
+
 config FS_SUBDIR_CAPS
     bool "A task mints a Cap<Dir> for a subdirectory it holds and lends it to a child"
     default y if USERSPACE_SH || PERSONALITY_LINUX
@@ -168,8 +183,8 @@ config FS_SUBDIR_CAPS
       that handle to a child at spawn as `Role::Dir`, so the child works
       beneath that directory and nowhere else. The new handle is a child of
       the old one in the warrant tree (its caveats, deadline and revocation
-      are the parent's), carries neither DUP nor TRANSFER (it is lent at
-      spawn only, never sent in a message), and a WRITE handle is never
+      are the parent's), is lent at spawn only, never sent in a message, and
+      only if it was minted to be lent, and one that changes files is never
       minted at or beneath /fat/PKG (FS_PKG_DIR_RESERVED). A directory a
       topology row granted cannot itself be lent: the spawner narrows it
       first. n: `NODE_SUBDIR` answers Unsupported, no minted tree exists, and
@@ -189,34 +204,45 @@ config FS_SUBDIR_CAPS
       NODE_SUBDIR. The hosted Linux personality needs it too: an execve from a
       working directory other than / mints that directory for the new image.
 
-      Cost: kernel RAM per FS_SUBDIR_CAP_SLOTS slot for the table of minted
-      trees and their counts; one stat and one derive per mint; a type and
-      range test on every slot write and clear, and for a minted tree's slot
-      one count under the table of trees' lock (O(1)); at a task's exit, one
-      pass over that task's own table.
+      The handle stands for the folder and not for its name: it goes along
+      when the folder or one above it is renamed, and ends when the folder is
+      removed or its volume taken out. A call beneath such a handle and a
+      rename or removal of the folder wait for each other.
+
+      Cost: kernel RAM for each folder held, charged to the Domain that
+      minted it (about 72 bytes and the path); one stat and one derive per
+      mint; a type and range test on every slot write and clear, and for a
+      minted tree's slot one count under the pool's lock; the same lock twice
+      for each call that names something beneath such a handle; at a rename
+      of anything or a removal of a directory, one look at every folder
+      held. No priority is lent to the other side of that wait: a real-time
+      task opens its files before its loop, and names nothing in it.
 
 config FS_SUBDIR_CAP_SLOTS
-    int "Distinct directories tasks can mint a Cap<Dir> for, across the system"
+    int "Folders tasks can hold a minted Cap<Dir> on, across the system"
     depends on FS_SUBDIR_CAPS
-    range 1 48
-    default 32
+    range 1 4096
+    default 64 if HWCLASS_EMBEDDED
+    default 4096 if HWCLASS_SERVER
+    default 1024
     help
-      The size of the table of minted trees, kept apart from the 16 the
-      topology grants so that minting can never starve a row's seeding. A
-      directory minted twice (by anyone) is one entry, and an entry whose
-      last handle went is reused; a mint that finds every slot in use
-      answers TableFull.
+      The most entries of the pool of minted folders, kept apart from the 16
+      trees the topology grants so that minting can never starve a row's
+      seeding. Every mint takes one, freed when its last handle goes; a mint
+      that finds every one in use answers TableFull. The pool grows by 32
+      as they are asked for.
 
-      Cost: RAM per slot.
+      Cost: 24 bytes for every 32, and the entries in use.
 
 config FS_SUBDIR_CAPS_PER_DOMAIN
-    int "Distinct minted directories one Domain can hold at once"
+    int "Minted directory handles one Domain can hold at once"
     depends on FS_SUBDIR_CAPS
-    range 1 48
-    default 8
+    range 1 4096
+    default 16 if HWCLASS_EMBEDDED
+    default 64
     help
-      The share of FS_SUBDIR_CAP_SLOTS one Domain's capability table may
-      name, so one program cannot take every slot from the others. Counted
+      The minted handles one Domain's capability table may hold, so one
+      program cannot take every one of FS_SUBDIR_CAP_SLOTS from the others. Counted
       in the table that mints, so closing a handle or exiting gives the
       share back; a directory lent to a child counts for the child. A mint
       past it answers TableFull. At FS_SUBDIR_CAP_SLOTS or above there is

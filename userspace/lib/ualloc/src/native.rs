@@ -18,6 +18,7 @@ pub struct NativeSys {
 }
 
 const MAP_ATTEMPTS: usize = 4;
+const NAP_NS: u64 = 1_000_000;
 
 fn mmap(len: usize, prot: sys::mem::Prot) -> Option<usize> {
     sys::mem::map_anon(len, prot).ok().map(|p| p.as_ptr() as usize)
@@ -25,20 +26,24 @@ fn mmap(len: usize, prot: sys::mem::Prot) -> Option<usize> {
 
 fn munmap(base: usize, len: usize) {
     if let Some(at) = core::ptr::NonNull::new(base as *mut u8) {
-        let _ = sys::mem::unmap_anon(at, len);
+        // SAFETY: the heap returns an unused or newly mapped range.
+        let _ = unsafe { sys::mem::unmap_anon(at, len) };
     }
 }
 
 impl Sys for NativeSys {
-    const PAGE: usize = sys::PAGE_SIZE;
+    fn page(&self) -> usize {
+        sys::page_size()
+    }
 
     fn map(&mut self, len: usize) -> Option<usize> {
+        let page = self.page();
         for _ in 0..MAP_ATTEMPTS {
-            let before = mmap(Self::PAGE, sys::mem::Prot::NONE);
+            let before = mmap(page, sys::mem::Prot::NONE);
             let body = mmap(len, sys::mem::Prot::READ_WRITE);
-            let after = mmap(Self::PAGE, sys::mem::Prot::NONE);
+            let after = mmap(page, sys::mem::Prot::NONE);
             match (before, body, after) {
-                (Some(g0), Some(b), Some(g1)) if b == g0 + Self::PAGE && g1 == b + len => return Some(b),
+                (Some(g0), Some(b), Some(g1)) if b == g0 + page && g1 == b + len => return Some(b),
                 (_, Some(b), _) => {
                     munmap(b, len);
                 }
@@ -65,6 +70,11 @@ impl Sys for NativeSys {
             Err(sys::rand::Error::Busy) => SeedStatus::Busy,
             Err(_) => SeedStatus::None,
         }
+    }
+
+    fn nap(&mut self) {
+        // A futex nobody wakes: the lock's own call, so a program needs no other one for this.
+        let _ = sys::futex::wait(&AtomicU32::new(0), 0, NAP_NS);
     }
 
     fn note(&mut self, msg: &[u8]) {
@@ -123,7 +133,7 @@ struct Futex;
 
 impl Park for Futex {
     fn wait(word: &AtomicU32, expected: u32) {
-        let _ = sys::futex::wait(word, expected, 0);
+        let _ = sys::futex::wait(word, expected, sys::futex::WAIT_FOREVER);
     }
 
     fn wake(word: &AtomicU32) {
@@ -150,7 +160,7 @@ impl UserAlloc {
         f(unsafe { &mut *self.heap.get() })
     }
 
-    /// Null when the seed draw is busy or the heap cannot satisfy the allocation.
+    /// Null when the heap cannot satisfy the allocation.
     pub fn malloc(&self, size: usize, align: usize) -> *mut u8 {
         self.with(|h| h.alloc(size, align))
     }

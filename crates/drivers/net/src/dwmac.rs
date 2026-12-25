@@ -331,8 +331,6 @@ impl DmaOps for azos_drv_virtio::virtio::Dma {
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     pub phy_addr: u8,
-    /// Used when the firmware left no valid station address in the MAC.
-    pub fallback_mac: [u8; 6],
     /// AXI data width in bytes, for `DSL`.
     pub axi_bus_bytes: usize,
     /// `MAC_MDIO_ADDRESS.CR`. 7 divides by 324, so MDC stays under 2.5 MHz up to an 800 MHz CSR clock.
@@ -343,15 +341,12 @@ pub struct Config {
     pub rxpbl: u32,
     pub axi_wr_osr: u32,
     pub axi_rd_osr: u32,
-    /// How long `init` waits for the first link-up, in microseconds.
-    pub link_wait_us: u64,
 }
 
 impl Config {
-    /// JH7110 `gmac0`. The fallback MAC is locally administered and shared by every board.
+    /// JH7110 `gmac0`.
     pub const JH7110_GMAC0: Config = Config {
         phy_addr: 0,
-        fallback_mac: [0x02, 0x41, 0x7A, 0x4F, 0x53, 0x01],
         axi_bus_bytes: 8,
         mdio_cr: 7,
         rx_fifo: 2048,
@@ -360,7 +355,6 @@ impl Config {
         rxpbl: 16,
         axi_wr_osr: 15,
         axi_rd_osr: 15,
-        link_wait_us: 2_500_000,
     };
 }
 
@@ -382,6 +376,8 @@ pub enum Error {
     DmaMap,
     /// The stride/bus-width pair cannot be expressed in `DSL`.
     BadStride,
+    /// The firmware left no station address and the caller has none to give.
+    NoMac,
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -453,6 +449,8 @@ unsafe impl<M: Mmio + Send, T: Ticks + Send, D: DmaOps + Send> Send for Dwmac<M,
 
 /// The canary lets a completion on an unannounced frame through (host row only).
 const ANNOUNCED_CANARY: bool = cfg!(all(test, feature = "dwmac-tx-announced-canary"));
+/// The canary waits up to 2.5 s for the link at bring-up (host row only).
+const LINK_WAIT_CANARY: bool = cfg!(all(test, feature = "dwmac-link-wait-canary"));
 
 /// MDC is idle between frames; give a transaction this long.
 const MDIO_TIMEOUT_US: u64 = 10_000;
@@ -463,7 +461,8 @@ pub const LINK_POLL_US: u64 = 500_000;
 
 impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
     /// Bring the MAC, DMA channel and PHY up. `mem` must stay valid and unaliased for the driver's life.
-    pub fn init(hw: M, clock: T, dma: D, cfg: Config, mem: *mut DmaMem) -> Result<Self, Error> {
+    /// `station` gives the address when the firmware left none.
+    pub fn init(hw: M, clock: T, dma: D, cfg: Config, mem: *mut DmaMem, station: impl FnOnce() -> Option<[u8; 6]>) -> Result<Self, Error> {
         let version = hw.read32(reg::MAC_VERSION);
         if version & mac::VERSION_SNPS_MASK < mac::VERSION_MIN {
             return Err(Error::UnsupportedCore(version));
@@ -472,7 +471,7 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
 
         // Firmware station address, before the reset clears it.
         let fw_mac = Self::read_mac(&hw);
-        let mac = if fw_mac != [0; 6] && fw_mac[0] & 1 == 0 { fw_mac } else { cfg.fallback_mac };
+        let mac = if fw_mac != [0; 6] && fw_mac[0] & 1 == 0 { fw_mac } else { station().ok_or(Error::NoMac)? };
 
         // SAFETY: `mem` is valid (caller contract); only addresses are taken.
         let (rx_desc, tx_desc, rx_buf, tx_buf) = unsafe {
@@ -521,7 +520,15 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         d.post_all_rx();
         d.phy_start()?;
         d.start_dma();
-        d.wait_link(cfg.link_wait_us);
+        // Negotiation takes seconds and is not waited for: [`Dwmac::link_look`] finds the link.
+        d.link_update();
+        if LINK_WAIT_CANARY {
+            let t0 = d.clock.now_us();
+            while !d.link.up && d.clock.now_us().wrapping_sub(t0) < 2_500_000 {
+                d.link_update();
+            }
+        }
+        d.last_link_us = d.clock.now_us();
         Ok(d)
     }
 
@@ -908,17 +915,6 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         }
     }
 
-    fn wait_link(&mut self, budget_us: u64) {
-        let t0 = self.clock.now_us();
-        loop {
-            self.link_update();
-            if self.link.up || self.clock.now_us().wrapping_sub(t0) >= budget_us {
-                break;
-            }
-        }
-        self.last_link_us = self.clock.now_us();
-    }
-
     /// When the ring is empty: poll the PHY at most every [`LINK_POLL_US`]. The link, if it changed.
     pub fn link_poll(&mut self) -> Option<Link> {
         let now = self.clock.now_us();
@@ -927,6 +923,14 @@ impl<M: Mmio, T: Ticks, D: DmaOps> Dwmac<M, T, D> {
         }
         self.last_link_us = now;
         self.link_update()
+    }
+
+    /// With the link down, poll the PHY. How long until the next look, in microseconds; `None` with the link up.
+    pub fn link_look(&mut self) -> Option<u64> {
+        if !self.link.up {
+            self.link_poll();
+        }
+        (!self.link.up).then_some(LINK_POLL_US)
     }
 
     pub fn link(&self) -> Link {
@@ -978,13 +982,14 @@ pub mod board {
     static FATAL: AtomicBool = AtomicBool::new(false);
 
     /// Bring up the MAC at `base` (mapped for at least `reg::WINDOW`). Clocks and resets must already run; a non-dwmac window is refused.
-    pub fn init(base: usize, cfg: Config) -> Result<(), Error> {
+    /// `station` as for [`Dwmac::init`].
+    pub fn init(base: usize, cfg: Config, station: impl FnOnce() -> Option<[u8; 6]>) -> Result<(), Error> {
         let mut st = STATE.lock();
         if st.is_some() {
             return Ok(());
         }
         BASE.store(base, Ordering::Relaxed);
-        let dev = Dwmac::init(registers(), Clock, Dma::mmio(base), cfg, MEM.0.get())?;
+        let dev = Dwmac::init(registers(), Clock, Dma::mmio(base), cfg, MEM.0.get(), station)?;
         let (mac, link) = (dev.mac(), dev.link());
         *st = Some(dev);
         READY.store(true, Ordering::Release);
@@ -1086,6 +1091,17 @@ pub mod board {
         #[inline]
         fn is_ready(&self) -> bool {
             READY.load(Ordering::Acquire)
+        }
+
+        /// The PHY raises no interrupt, so with the link down the poller has to look again.
+        fn reap_tx(&self) -> Option<u64> {
+            let mut st = STATE.lock();
+            let d = st.as_mut().filter(|d| !d.link().up)?;
+            let again = d.link_look();
+            if again.is_none() {
+                report(d.link(), d.stats());
+            }
+            again.map(|us| azos_time::now() + us * azos_time::TIMER_FREQ / 1_000_000)
         }
 
         /// One lock to harvest, none while `f` runs, one to release. One consumer: overlapping drains would release out of order.

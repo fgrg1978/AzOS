@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::budget::used_at_least;
-use super::swap::{slots_for, swap_in, swap_out_storm, Locked, Policy, Stop, Swap, SwapDev, SwapError, SwapRecord, SECTOR};
-use super::zpool::{Backing, Codec, Packed, Pool};
+use super::swap::{slots_for, swap_in, swap_out_storm, swap_read, Locked, Policy, Stop, Swap, SwapDev, SwapError, SwapRecord, SECTOR};
+use super::zpool::{Backing, Codec, Lookup, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -216,6 +216,15 @@ impl Rig {
         let sw = self.pool.v.borrow().swapped(obj, pg).expect("the page is swapped");
         swap_in(&*self.pool, &*self.swap, &Heap, &sw)
     }
+
+    /// `Ok(true)`: the page was read out of its segment. `Ok(false)`: the segment is another's now.
+    fn read_alone(&self, obj: u64, pg: u64) -> Result<bool, SwapError> {
+        let sw = self.pool.v.borrow().swapped(obj, pg).expect("the page is swapped");
+        let mut out = vec![0u8; PAGE_SIZE];
+        let found = swap_read(&*self.pool, &*self.swap, &sw, |p: &P, img: &[u8]| p.fetch_parked(&sw, img, obj, pg, None, &mut out))?;
+        assert!(matches!(found, None | Some(Lookup::Page(..))));
+        Ok(found.is_some())
+    }
 }
 
 /// Owner rule F1: no lock, the pool's or the swap state's, is held while the
@@ -318,6 +327,43 @@ fn a_slot_sealed_again_during_a_read_is_not_tamper() {
     let pg = fresh.borrow()[0];
     rig.bring_in(9, pg).unwrap();
     assert!(rig.pool.v.borrow().fetch(9, pg, &mut vec![0u8; PAGE_SIZE]).is_some());
+}
+
+/// One page read out of its segment: no lock across the device wait, one read at a time, a slot sealed again meanwhile is not
+/// tamper, a changed block is, and an area that keeps no buffer says so and stays usable.
+/// Mutants `swap-read-second-not-busy`, `swap-read-stale-segment`.
+#[test]
+fn page_alone_keeps_the_rules() {
+    let disk = disk();
+    let rig = Rig::new(disk);
+    let a = rig.fill_one_segment(1, 7, 0);
+    let b = rig.fill_one_segment(1, 8, 0);
+    assert_eq!(rig.storm(2).unwrap().segments, 2);
+    assert_eq!(rig.read_alone(7, a[0]), Err(SwapError::NoMemory), "no buffer was kept");
+    let _ = rig.swap.v.borrow_mut().set_reader(Some(super::zpool_rows::segment(SEG)));
+    let (inner, b0) = (rig.clone(), b[0]);
+    let second = Rc::new(Cell::new(None));
+    let s2 = second.clone();
+    *disk.on_read.borrow_mut() = Some(Box::new(move || s2.set(Some(inner.read_alone(8, b0)))));
+    let rung = rig.swap.steps.get();
+    assert_eq!(rig.read_alone(7, a[0]), Ok(true));
+    assert_eq!((second.get(), rig.swap.steps.get()), (Some(Err(SwapError::Busy)), rung + 1), "the second waits for the first's end");
+    assert_eq!(rig.read_alone(8, b0), Ok(true), "and then it has the buffer");
+    // The slot of the first is freed and sealed again while it is read.
+    let (inner, n) = (rig.clone(), a.len());
+    *disk.on_read.borrow_mut() = Some(Box::new(move || {
+        assert_eq!(inner.pool.v.borrow_mut().remove_obj(7), n);
+        inner.fill_one_segment(1, 9, 0);
+        assert_eq!(inner.storm(1).unwrap().segments, 1);
+    }));
+    let before = tampered().len();
+    assert_eq!(rig.read_alone(7, a[0]), Ok(false), "what was read is another segment's");
+    assert_eq!(tampered().len(), before);
+    let slot = rig.pool.v.borrow().swapped(8, b0).unwrap().slot;
+    disk.bytes.borrow_mut()[slot * SEG + 5] ^= 1;
+    assert_eq!(rig.read_alone(8, b0), Err(SwapError::Tamper));
+    assert!(!SwapError::Tamper.page_is_there());
+    assert_eq!(tampered().len(), before + 1);
 }
 
 /// A block that really changed on the medium, with the segment still the

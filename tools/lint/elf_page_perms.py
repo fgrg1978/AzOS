@@ -3,8 +3,10 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """No user ELF maps read-only data executable.
 
-Four checks per image, at the page size the kernel maps (`--page`, the
-aarch64 granule of a 16/64 KiB build; 4096 by default):
+Five checks per image, at the page size the kernel maps (`--page`; 4096 by
+default). One aarch64 image runs on every granule, so it is checked at 64 KiB
+whatever `--page` says, but for a client of the system image, which only the
+kernel that maps that image runs:
 
   * no page is touched by two PT_LOAD segments mapped differently. The
     kernel loader maps each page with the permissions of its own segment and
@@ -22,6 +24,8 @@ aarch64 granule of a 16/64 KiB build; 4096 by default):
     section headers (a streamed exec has only the program headers), so this
     check lives here, on every built image.
 
+  * no PT_LOAD is aligned (`p_align`) below that page: the loader refuses it
+    (`elf_bounds::check_align`).
   * the PT_GNU_RELRO of a native image (one with the AZOS ABI note) ends on the
     page: the kernel seals only whole pages of it (`elf_bounds::relro_range`),
     so a range that stops short of the page leaves its tail writable. A
@@ -32,12 +36,21 @@ is named here instead of as an exec refused at boot (or not refused at all).
 
   elf_page_perms.py [--page N] ELF...  exit 1 and name each finding
   elf_page_perms.py --mixed-only ELF...  check kernel PT_LOAD page permissions
+  elf_page_perms.py --covered ELF...  a kernel image: every byte of
+      [_text_start, _rodata_end) lies in a file-backed section
   elf_page_perms.py --self-test        each check finds its crafted image
 """
+import os
 import struct
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../image"))
+import sysimage_pack  # noqa: E402
+
 PAGE = 4096
+EM_AARCH64 = 0xB7
+# The largest aarch64 granule: what sdk/targets/aarch64-unknown-azos.json links for.
+AARCH64_PAGE = 65536
 
 
 def perms(flags):
@@ -148,14 +161,88 @@ def relro_gaps(data, page=PAGE):
     return out
 
 
+def section_headers(data):
+    """[(name offset, type, flags, addr, offset, size, link)] of each section."""
+    shoff, = struct.unpack_from("<Q", data, 40)
+    shentsize, shnum = struct.unpack_from("<HH", data, 58)
+    return [struct.unpack_from("<IIQQQQI", data, shoff + i * shentsize)
+            for i in range(shnum)] if shoff else []
+
+
+def symbols(data, wanted):
+    """{name: value} of the defined symbols named in `wanted`."""
+    out, heads = {}, section_headers(data)
+    for _n, kind, _f, _a, off, size, link in heads:
+        if kind != 2 or link >= len(heads):  # SHT_SYMTAB
+            continue
+        stroff = heads[link][4]
+        for at in range(off, off + size, 24):
+            name, _info, _other, shndx, value, _size = struct.unpack_from("<IBBHQQ", data, at)
+            text = data[stroff + name:data.index(b"\0", stroff + name)].decode("ascii", "replace")
+            if shndx and text in wanted:
+                out[text] = value
+    return out
+
+
+def uncovered(data, lo, hi):
+    """[(start, end)] of the ranges of [lo, hi) no allocated section with bytes
+    in the file holds: padding there is the loader's, not the image's."""
+    held = sorted((a, a + n) for _n, kind, flags, a, _o, n, _l in section_headers(data)
+                  if flags & 2 and kind != 8 and n)  # SHF_ALLOC, not SHT_NOBITS
+    out, at = [], lo
+    for start, end in held:
+        if start >= hi:
+            break
+        if start > at:
+            out.append((at, start))
+        at = max(at, end)
+    if at < hi:
+        out.append((at, hi))
+    return out
+
+
+def coverage_findings(data):
+    """The gaps of [_text_start, _rodata_end) as lines."""
+    if loads(data) is None:
+        return ["expected a 64-bit little-endian ELF"]
+    at = symbols(data, ("_text_start", "_rodata_end"))
+    if len(at) != 2 or at["_text_start"] >= at["_rodata_end"]:
+        return ["_text_start and _rodata_end do not bound a range"]
+    return [f"{a:#x}..{b:#x} is in no file-backed section"
+            for a, b in uncovered(data, at["_text_start"], at["_rodata_end"])]
+
+
+def under_aligned(data, page):
+    """[(vaddr, p_align)] of each non-empty PT_LOAD aligned below `page`."""
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    phs = (struct.unpack_from("<IIQQQQQQ", data, phoff + i * phentsize) for i in range(phnum))
+    return [(p[3], p[7]) for p in phs if p[0] == 1 and p[6] and p[7] < page]
+
+
+def sysimage_client(data):
+    """Does a note of the image name the system image it runs on (tools/image/sysimage_pack.py)?"""
+    head = sysimage_pack.note_bytes(bytes(32), 0, 0)[:12 + len(sysimage_pack.NOTE_NAME)]
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    for i in range(phnum):
+        p_type, _f, off, _va, _pa, filesz = struct.unpack_from("<IIQQQQ", data, phoff + i * phentsize)
+        if p_type == 4 and head in data[off:off + filesz]:
+            return True
+    return False
+
+
 def findings(data, page=PAGE, *, mixed_only=False):
     """Each check's findings as lines; None when not a 64-bit LE ELF."""
-    mixed = mixed_pages(data, page)
-    if mixed is None:
+    if loads(data) is None:
         return None
+    if not mixed_only and struct.unpack_from("<H", data, 18)[0] == EM_AARCH64 and not sysimage_client(data):
+        page = AARCH64_PAGE
+    mixed = mixed_pages(data, page)
     out = [f"page {p:#x} mapped {'+'.join(w)}" for p, w in mixed]
     if mixed_only:
         return out
+    out += [f"segment at {va:#x} is aligned to {al:#x}, below the {page:#x} page" for va, al in under_aligned(data, page)]
     out += [f"executable segment at {va:#x} maps the ELF headers" for va in exec_headers(data)]
     out += [f"{nm} at {a:#x} lies in an executable segment" for nm, a in exec_data_sections(data)]
     out += [f"RELRO ends at {e:#x}, short of the page: its tail stays writable" for e in relro_gaps(data, page)]
@@ -227,6 +314,34 @@ def self_test():
         print(f"self-test: .rodata in the text segment read {exec_data_sections(ro_in_text)}, "
               f"apart read {exec_data_sections(ro_apart)}")
         return 1
+    holed = uncovered(ro_apart, 0x10000, 0x11890)
+    if holed != [(0x10850, 0x11850)] or uncovered(ro_apart, 0x10000, 0x10850) != []:
+        print(f"self-test: the hole between two sections read {holed}")
+        return 1
+    if not coverage_findings(ro_apart):
+        print("self-test: an image without the two bounds passed as covered")
+        return 1
+    # Linked for 4 KiB: enough for a 4 KiB kernel, not for an aarch64 image, which every granule runs.
+    apart = bytearray(crafted(0x10850, 0x21850))
+    if findings(bytes(apart)) != [] or len(findings(bytes(apart), 16384)) != 2:
+        print(f"self-test: alignment read {findings(bytes(apart))} at 4 KiB, {findings(bytes(apart), 16384)} at 16 KiB")
+        return 1
+    struct.pack_into("<H", apart, 18, EM_AARCH64)
+    if len(findings(bytes(apart))) != 2:
+        print(f"self-test: an aarch64 image linked for 4 KiB read {findings(bytes(apart))}")
+        return 1
+    for ph in (64, 120):
+        struct.pack_into("<Q", apart, ph + 48, AARCH64_PAGE)
+    if findings(bytes(apart)) != []:
+        print(f"self-test: an aarch64 image linked for 64 KiB read {findings(bytes(apart))}")
+        return 1
+    # The second header as the note of a system-image client: held to its own kernel's page.
+    note = sysimage_pack.note_bytes(bytes(32), 0x10000, 0x1000)
+    struct.pack_into("<IIQQQQQQ", apart, 120, 4, 4, len(apart), 0, 0, len(note), len(note), 4)
+    struct.pack_into("<Q", apart, 64 + 48, PAGE)
+    if findings(bytes(apart) + note) != []:
+        print(f"self-test: a system-image client read {findings(bytes(apart) + note)}")
+        return 1
     if relro_gaps(with_relro(0x21000)) != [] or relro_gaps(with_relro(0x20800)) != [0x20800]:
         print(f"self-test: RELRO end read {relro_gaps(with_relro(0x21000))} and {relro_gaps(with_relro(0x20800))}")
         return 1
@@ -239,6 +354,9 @@ def self_test():
 def main(argv):
     if argv == ["--self-test"]:
         return self_test()
+    covered = argv[:1] == ["--covered"]
+    if covered:
+        argv = argv[1:]
     mixed_only = argv[:1] == ["--mixed-only"]
     if mixed_only:
         argv = argv[1:]
@@ -249,7 +367,8 @@ def main(argv):
     bad = 0
     for path in argv:
         with open(path, "rb") as f:
-            found = findings(f.read(), page, mixed_only=mixed_only)
+            data = f.read()
+        found = coverage_findings(data) if covered else findings(data, page, mixed_only=mixed_only)
         if found is None and mixed_only:
             found = ["expected a 64-bit little-endian ELF"]
         if found:

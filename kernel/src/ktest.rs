@@ -14,6 +14,7 @@ const _: () = assert!(
 use azos_records::kprintln;
 
 mod mm_late;
+mod ras_late;
 
 fn isa() -> &'static str {
     if cfg!(target_arch = "riscv64") { "riscv64" } else if cfg!(target_arch = "aarch64") { "aarch64" } else { "x86_64" }
@@ -242,6 +243,11 @@ pub(crate) fn until_for(bound_ms: u64, mut ready: impl FnMut() -> bool) -> bool 
         azos_syscall::sleep::sleep_ms(STEP_MS);
     }
     ready()
+}
+
+/// The `n`th online CPU, as a task's pin.
+pub(crate) fn online_cpu(n: usize) -> Option<i8> {
+    (0..azos_percpu::nr_cpu_ids()).filter(|&c| azos_percpu::cpu_online(c)).nth(n).map(|c| c as i8)
 }
 
 /// [`until`], or `Err(why)` when the wait gives up.

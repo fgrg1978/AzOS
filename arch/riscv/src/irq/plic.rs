@@ -11,7 +11,7 @@ use crate::api_impl::RISCV64 as ARCH;
 use crate::Interrupts;
 use azos_arch_api::SpinWait as _;
 
-/// QEMU `virt`'s PLIC window (the JH7110's too), until [`configure`].
+/// QEMU `virt`'s PLIC window. A boot with a device tree, or not on QEMU, always calls [`configure`].
 const DEFAULT_BASE: usize = 0x0C00_0000;
 
 static BASE: AtomicUsize = AtomicUsize::new(DEFAULT_BASE);

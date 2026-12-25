@@ -104,3 +104,29 @@ azos_ktest::ktest_late! {
         Ok(())
     }
 }
+
+// The boot probed satp and every online hart takes the mode the kernel runs, which stays within the cap and the
+// layout. The live `satp` and a freshly built word both name it.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn rv_satp_mode_is_probed_and_taken() {
+        use azos_arch::mmu::satp;
+        let active = satp::active();
+        let Some(all) = satp::supported() else {
+            return Err("no hart ran the satp mode probe");
+        };
+        if all < active {
+            return Err("a hart that does not take the active satp mode joined");
+        }
+        if active > satp::CAP || active > satp::LAYOUT_MAX {
+            return Err("the active satp mode is past the cap or the layout");
+        }
+        if azos_arch::cpu::read_satp() >> 60 != active.bits() {
+            return Err("the live satp names another mode");
+        }
+        if azos_arch::mmu::make_satp(azos_mm::vmm::kernel_pagetable(), 0) >> 60 != active.bits() {
+            return Err("a built satp word names another mode");
+        }
+        Ok(())
+    }
+}

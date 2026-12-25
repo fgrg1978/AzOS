@@ -23,5 +23,6 @@ pub fn selected_on_this_hart() -> u64 {
         (ext::senvcfg::available(), ext::senvcfg::trap_probe),
         (ext::hv::probe::available(), ext::hv::probe::trap_probe),
         (seed::available(), || !matches!(seed::read(), azos_arch_api::entropy::Draw::Dead)),
+        (true, || crate::mmu::satp::probe_this_hart(false).is_some_and(|m| m >= crate::mmu::satp::active())),
     ])
 }

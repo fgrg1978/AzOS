@@ -37,6 +37,18 @@ pub enum FaultKind {
     Alignment = 4,
     /// The kernel failed while serving the task and contained it there.
     Kernel = 5,
+    /// An integer division or a floating-point operation the hardware traps.
+    Arithmetic = FAULT_KIND_ARITHMETIC,
+    /// An indirect branch landed on no landing pad.
+    LandingPad = FAULT_KIND_LANDING_PAD,
+    /// A return address and the shadow stack disagree.
+    ShadowStack = FAULT_KIND_SHADOW_STACK,
+    /// A signed pointer did not authenticate, on a CPU that traps it at once.
+    PointerAuth = FAULT_KIND_POINTER_AUTH,
+    /// An access whose pointer tag is not the memory's.
+    TagCheck = FAULT_KIND_TAG_CHECK,
+    /// The hardware reported an error in what the task was using: not the task's doing.
+    HardwareError = FAULT_KIND_HARDWARE_ERROR,
 }
 
 /// Class of the raw fault detail, including kinds this ABI does not name yet.
@@ -63,8 +75,6 @@ pub const fn fault_class(detail: u8) -> FaultClass {
     }
 }
 
-// Reserved details, not yet FaultKind variants. Typed fault emission cannot
-// name them until the corresponding fault paths are implemented.
 /// Arithmetic exception.
 pub const FAULT_KIND_ARITHMETIC: u8 = 6;
 /// Indirect branch to a non-landing-pad.
@@ -197,6 +207,12 @@ impl ExitNote {
                 3 => Some(Self::Faulted(FaultKind::Debug)),
                 4 => Some(Self::Faulted(FaultKind::Alignment)),
                 5 => Some(Self::Faulted(FaultKind::Kernel)),
+                6 => Some(Self::Faulted(FaultKind::Arithmetic)),
+                64 => Some(Self::Faulted(FaultKind::LandingPad)),
+                65 => Some(Self::Faulted(FaultKind::ShadowStack)),
+                66 => Some(Self::Faulted(FaultKind::PointerAuth)),
+                67 => Some(Self::Faulted(FaultKind::TagCheck)),
+                128 => Some(Self::Faulted(FaultKind::HardwareError)),
                 _ => None,
             },
             3 if !forced => {

@@ -20,12 +20,14 @@ pub enum IrqLineClass {
     Input = 3,
     /// Audio.
     Sound = 4,
+    /// Display devices.
+    Display = 5,
 }
 
 impl IrqLineClass {
     /// Every class, in the order of its number.
-    pub const ALL: [IrqLineClass; 5] =
-        [IrqLineClass::Console, IrqLineClass::Disk, IrqLineClass::Net, IrqLineClass::Input, IrqLineClass::Sound];
+    pub const ALL: [IrqLineClass; 6] =
+        [IrqLineClass::Console, IrqLineClass::Disk, IrqLineClass::Net, IrqLineClass::Input, IrqLineClass::Sound, IrqLineClass::Display];
 
     /// The word of `[irq_thread.CLASS]`.
     pub const fn as_str(self) -> &'static str {
@@ -35,6 +37,7 @@ impl IrqLineClass {
             IrqLineClass::Net => "net",
             IrqLineClass::Input => "input",
             IrqLineClass::Sound => "sound",
+            IrqLineClass::Display => "display",
         }
     }
 

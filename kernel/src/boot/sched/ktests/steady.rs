@@ -29,6 +29,60 @@ impl Stalls {
     }
 }
 
+/// The first of `slices` two of which fit in `tick`: with it, a trade at the end of a slice is told from one at the tick.
+pub fn two_in_a_tick(tick: u64, slices: [u64; 2]) -> Option<usize> {
+    slices.iter().position(|&s| s != 0 && 2 * s < tick)
+}
+
+/// How long a CPU ran another task past the instant a sleeper of its own was due. The other task reads the counter with interrupts off.
+pub struct Overtime {
+    due: AtomicU64,
+    last: AtomicU64,
+    ran: AtomicU64,
+}
+
+/// What one wake says of the scheduler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wake {
+    OnTime,
+    /// The CPU ran the other task instead.
+    Late,
+    /// Late by the clock, and the CPU did not run the other task for that long.
+    Unknown,
+}
+
+impl Overtime {
+    pub const fn new() -> Self {
+        Self { due: AtomicU64::new(0), last: AtomicU64::new(0), ran: AtomicU64::new(0) }
+    }
+
+    /// The sleeper is due at `at`.
+    pub fn due(&self, at: u64) {
+        self.due.store(at, Relaxed);
+        self.ran.store(0, Relaxed);
+    }
+
+    /// The other task runs at `now`. Reads more than `gap` ticks apart are a stop. `owed`: the timer event has passed and its interrupt
+    /// has not come, which is the machine's delay.
+    pub fn look(&self, now: u64, gap: u64, owed: bool) {
+        let last = self.last.swap(now, Relaxed);
+        if !owed && now.saturating_sub(last) <= gap {
+            self.ran.fetch_add(now.saturating_sub(last.max(self.due.load(Relaxed))), Relaxed);
+        }
+    }
+
+    /// The sleeper woke `after` ticks from the instant it was due.
+    pub fn wake(&self, after: u64, bound: u64) -> Wake {
+        if after <= bound {
+            Wake::OnTime
+        } else if self.ran.load(Relaxed) > bound {
+            Wake::Late
+        } else {
+            Wake::Unknown
+        }
+    }
+}
+
 /// The turns tasks of one CPU take, timed by the reads all of them make. A turn the CPU was stopped in is not counted, nor the one after it:
 /// a stop at the switch comes after the next tick was set, so it leaves the next turn short. All reads come from that CPU with interrupts off, so they do not interleave.
 pub struct Turns {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Verdict of a module against the build-time digest table, and which task holds which one-shot token. No lock and no kernel call. The token table is sized by Kconfig `MODULE_TOKENS`. `module_ops` keeps the tokens under its own spin lock.
+//! Verdict of a module against the build-time digest table, and who holds which one-shot token. No kernel call. The token table is sized by Kconfig `MODULE_TOKENS`. `module_ops` keeps the tokens under its own spin lock.
 
 /// What the digest table (`MODULE_SHA256`, generated into the kernel image
 /// by `tools/build/module_hashes.py`) says about a module the server hands in.
@@ -36,77 +36,126 @@ pub fn row_of(table: &[(&str, [u8; 32])], name: &[u8]) -> Option<usize> {
     table.iter().position(|(n, _)| n.as_bytes() == name)
 }
 
-/// One live token: the task it is bound to, its nonce, how many pages it
-/// allows to become executable, and the digest-table row of the module it
-/// verified (what `DOMAIN_MODULE_MAP_X` compares the relocated text with).
+/// Whom a token is bound to: the Domain whose authority the op spends, in the address space the module goes to. A Domain has a second
+/// space during a driver swap, and what the old server verified is not its successor's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Slot {
-    pub live: bool,
-    pub tid: u32,
-    pub nonce: u32,
-    pub max_pages: usize,
-    pub row: usize,
+pub struct Holder {
+    /// The process, by its first thread. It ends what the process holds
+    /// ([`Tokens::release`]) and gives no right: an exec changes the space and
+    /// a swap the Domain, and neither changes this.
+    pub process: u32,
+    /// The Domain's key, its generation included; never 0.
+    pub domain: u32,
+    /// The address space's key, its generation included.
+    pub space: usize,
 }
 
-pub const EMPTY: Slot = Slot { live: false, tid: 0, nonce: 0, max_pages: 0, row: 0 };
+/// The holder a task is. `None` for one in no Domain or with no address space of its own: it holds no token.
+/// Canary `module-receipt-by-tid-canary`: the task itself, so another thread of the same host cannot finish a load.
+pub fn holder(tid: u32, process: u32, domain: u32, space: Option<usize>) -> Option<Holder> {
+    if cfg!(feature = "module-receipt-by-tid-canary") {
+        return Some(Holder { process, domain: tid, space: 0 });
+    }
+    space.filter(|_| domain != 0).map(|space| Holder { process, domain, space })
+}
+
+/// Run `act` on `table` as the caller `who` names. `who` is asked under the
+/// table's lock: a driver swap moves the caller to another Domain and then
+/// takes the same lock to clear what the old one held, so nothing is stored for
+/// a Domain already left. `None` when `who` names no holder.
+/// Canary `module-holder-early-canary`: `who` is asked before the lock.
+pub fn as_caller<T, R>(table: &azos_sync::SpinLock<T>, who: impl FnOnce() -> Option<Holder>, act: impl FnOnce(&mut T, Holder) -> R) -> Option<R> {
+    if cfg!(feature = "module-holder-early-canary") {
+        let who = who()?;
+        return Some(act(&mut table.lock(), who));
+    }
+    let mut table = table.lock();
+    let who = who()?;
+    Some(act(&mut table, who))
+}
+
+/// One live token: who holds it, its nonce, how many pages it allows to become
+/// executable, the digest-table row of the module it verified (what
+/// `DOMAIN_MODULE_MAP_X` compares the relocated text with), and for a native
+/// module its signed record `B`, kept here so the two never part.
+#[derive(Clone, Copy)]
+struct Slot<B: Copy> {
+    who: Holder,
+    nonce: u32,
+    max_pages: usize,
+    row: usize,
+    bound: Option<B>,
+}
+
+impl<B: Copy> Slot<B> {
+    fn held_by(&self, who: Holder) -> bool {
+        (self.who.domain == who.domain || cfg!(feature = "module-receipt-cross-domain-canary"))
+            && (self.who.space == who.space || cfg!(feature = "module-receipt-any-space-canary"))
+    }
+}
 
 /// `N` token slots.
-pub struct Tokens<const N: usize> {
-    slots: [Slot; N],
+pub struct Tokens<B: Copy, const N: usize> {
+    slots: [Option<Slot<B>>; N],
 }
 
-impl<const N: usize> Tokens<N> {
+impl<B: Copy, const N: usize> Tokens<B, N> {
     pub const fn new() -> Self {
-        Self { slots: [EMPTY; N] }
+        Self { slots: [None; N] }
     }
 
-    /// Grant `tid` a token. A task's previous unused token is replaced, not
-    /// stacked; else the first free slot; else one is evicted, chosen by the
-    /// nonce (its owner just gets `Refused` at MAP_X and verifies again).
-    /// Returns the slot index (0-based).
-    pub fn grant(&mut self, tid: u32, nonce: u32, max_pages: usize, row: usize) -> usize {
-        let i = self.slots.iter().position(|s| s.live && s.tid == tid)
-            .or_else(|| self.slots.iter().position(|s| !s.live))
-            // Rotates through the slots as the nonce advances.
-            .unwrap_or((nonce >> 1) as usize % N);
-        self.slots[i] = Slot { live: true, tid, nonce, max_pages, row };
-        i
+    /// Grant `who` a token, in the slot of its process's previous one or in a free
+    /// slot. `None` when every slot is another holder's: a live token is never
+    /// taken from it. Returns the slot index (0-based).
+    /// Canary `module-receipt-evict-canary`: one is evicted, chosen by the nonce.
+    pub fn grant(&mut self, who: Holder, nonce: u32, max_pages: usize, row: usize, bound: Option<B>) -> Option<usize> {
+        let evict = cfg!(feature = "module-receipt-evict-canary").then_some((nonce >> 1) as usize % N);
+        let i = self.slots.iter().position(|s| s.is_some_and(|s| s.who.process == who.process))
+            .or_else(|| self.slots.iter().position(Option::is_none))
+            .or(evict)?;
+        self.slots[i] = Some(Slot { who, nonce, max_pages, row, bound });
+        Some(i)
     }
 
-    /// Consume the token in 1-based `slot` if it is live and bound to `tid`
-    /// with `nonce`: one attempt per verification, whatever the caller does
-    /// next. Returns the pages it allows and the module's table row.
-    pub fn take(&mut self, slot: usize, tid: u32, nonce: u32) -> Option<(usize, usize)> {
-        if slot == 0 || slot > N {
-            return None;
+    /// Consume the token in 1-based `slot` if it is `who`'s and its nonce is
+    /// `nonce`: one attempt per verification, whatever the caller does next.
+    /// Returns the pages it allows, the module's table row and its record.
+    pub fn take(&mut self, slot: usize, who: Holder, nonce: u32) -> Option<(usize, usize, Option<B>)> {
+        let at = self.slots.get_mut(slot.checked_sub(1)?)?;
+        let s = at.filter(|s| s.held_by(who) && s.nonce == nonce)?;
+        *at = None;
+        Some((s.max_pages, s.row, s.bound))
+    }
+
+    /// `process` is running another image: what the old one verified is not
+    /// this one's, and its slot is free.
+    pub fn execed(&mut self, process: u32) -> usize {
+        if cfg!(feature = "module-token-exec-canary") {
+            return 0;
         }
-        let s = &mut self.slots[slot - 1];
-        if !s.live || s.tid != tid || s.nonce != nonce {
-            return None;
-        }
-        s.live = false;
-        Some((s.max_pages, s.row))
+        self.drop_of(process)
     }
 
-    /// Task `tid` has exited: drop every token bound to it, so a dead task
-    /// does not hold a slot until some later grant evicts it, and a reused
-    /// TID never inherits a token. Returns how many were dropped.
-    pub fn release_all(&mut self, tid: u32) -> usize {
+    /// `process` is ending, or left its Domain: an unused token goes with it.
+    /// Returns how many were dropped.
+    pub fn release(&mut self, process: u32) -> usize {
         if cfg!(feature = "module-token-leak-canary") {
             return 0;
         }
+        self.drop_of(process)
+    }
+
+    fn drop_of(&mut self, process: u32) -> usize {
         let mut n = 0;
-        for s in self.slots.iter_mut() {
-            if s.live && s.tid == tid {
-                *s = EMPTY;
-                n += 1;
-            }
+        for s in self.slots.iter_mut().filter(|s| s.is_some_and(|s| s.who.process == process)) {
+            *s = None;
+            n += 1;
         }
         n
     }
 
-    /// Live tokens bound to `tid`.
-    pub fn live_of(&self, tid: u32) -> usize {
-        self.slots.iter().filter(|s| s.live && s.tid == tid).count()
+    /// Does `who` hold a live token?
+    pub fn holds(&self, who: Holder) -> bool {
+        self.slots.iter().flatten().any(|s| s.held_by(who))
     }
 }

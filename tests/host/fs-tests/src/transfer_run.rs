@@ -160,12 +160,16 @@ fn refused_step_rewinds_offset() {
     }
 }
 
-/// A read that meets an unreadable sector after its first step answers the bytes it
-/// delivered. The call that starts there answers the error each time, never 0, and
-/// leaves the position where the good bytes end.
+/// A read that meets an unreadable sector after its first step answers every byte before it, whether a step starts there or holds it.
+/// The call that starts there answers the error each time, never 0, and leaves the position where the good bytes end.
 #[test]
 fn failed_step_ends_run() {
     let _g = serial();
+    for into in [0, 3] { bad_sector_in_second_step(into); }
+    setup();
+}
+
+fn bad_sector_in_second_step(into: usize) {
     setup();
     let data = pattern(3 * STEP);
     make(Kind::Fat, &data);
@@ -174,24 +178,24 @@ fn failed_step_ends_run() {
     let g = super::image::Geom { fat_sz32: 32, total_sectors: 4096, ..Default::default() };
     for s in 0..4096 { super::fat32::fat32_cache_invalidate(s); }
     let fat = fs_test_drivers::disk_peek(g.rsvd as u64).expect("the first FAT sector");
-    let bad = (0..STEP / 512 + 3).fold(first as usize, |c, _| {
+    let bad = (0..STEP / 512 + into).fold(first as usize, |c, _| {
         u32::from_le_bytes(fat[4 * c..4 * c + 4].try_into().unwrap()) as usize & 0x0FFF_FFFF
     });
     let bad = super::image::cluster_sector(&g, bad as u32);
     fs_test_drivers::disk_bad_sector(bad as u64);
+    let good = STEP + into * 512;
 
     let table = Mutex::new(ScratchFds::new());
     let fd = open_rw(Kind::Fat, &table);
     let r = read_run(&table, fd, 3 * STEP, |_, b| b.len(), || true);
-    assert_eq!((r.ret, r.sizes.len()), (STEP as i64, 1), "the bytes before the bad sector");
-    assert!(r.got == data[..STEP], "and only bytes that were read");
+    assert_eq!((r.ret, r.sizes.len()), (good as i64, good.div_ceil(STEP)), "the bytes before the bad sector");
+    assert!(r.got == data[..good], "and only bytes that were read");
     for _ in 0..2 {
-        assert_eq!(table.lock().unwrap().off(fd), STEP as u64, "just past the bytes delivered");
+        assert_eq!(table.lock().unwrap().off(fd), good as u64, "just past the bytes delivered");
         let bad = read_run(&table, fd, 2 * STEP, |_, b| b.len(), || true);
         assert_eq!((bad.ret, bad.sizes.len()), (azos_abi::error::Status::Io.to_syscall_ret(), 0), "the device error, not the end of the file");
     }
     close(&table, &[fd]);
-    setup();
 }
 
 #[test]
@@ -511,4 +515,37 @@ fn append_handles_only_add() {
         assert!(file[100..100 + STEP].iter().all(|&b| b == b'E') && file[100 + STEP..].iter().all(|&b| b == b'F'), "{k:?}");
         forget(k);
     }
+}
+
+/// **A file that is taken back ends with the step under way.** No reference names it from then on, the run it interrupts goes no
+/// further, and its slot is nobody's until the step came back and it was closed.
+///
+/// **Canary (mutant `withdrawn-step-uncounted`).** The descriptor is closed with a read still at the device.
+#[test]
+fn withdrawn_file_ends_its_step() {
+    let _g = serial();
+    setup();
+    make(Kind::Fat, &pattern(3 * STEP));
+    let table = Mutex::new(ScratchFds::new());
+    let fd = open_rw(Kind::Fat, &table);
+    let file = vfs::fd_ref(&table.lock().unwrap(), fd);
+    let taken = std::cell::Cell::new(None);
+    let at_device = || {
+        let mut t = table.lock().unwrap();
+        assert_eq!(taken.replace(vfs::fd_withdraw(&mut *t, file)), None, "a second step");
+        assert!(vfs::fd_step_under_way(&t, fd));
+        assert_eq!((vfs::fd_live(&t, file), vfs::fd_owner(&t, fd)), (None, Some(vfs::FD_NO_OWNER)));
+        let next = vfs::vfs_open(&mut t, path(Kind::Fat), O_RDWR);
+        assert!(next >= 0 && next != fd, "its number is not given again");
+        assert_eq!(vfs::vfs_close(&mut t, next), 0);
+    };
+    let with = |f: &mut dyn FnMut(&mut ScratchFds)| f(&mut table.lock().unwrap());
+    let mut bounce = vec![0u8; STEP];
+    let n = vfs::fd_transfer_run(
+        table.lock().unwrap(), &with, at_device, fd, Place::At(0), false, 3 * STEP, None, &mut bounce, &mut || true, &mut |b: &mut [u8]| b.len(),
+    );
+    assert_eq!((n, taken.get()), (STEP as i64, Some(fd)));
+    assert!(!vfs::fd_step_under_way(&table.lock().unwrap(), fd));
+    assert!(vfs::fd_withdraw(&mut table.lock().unwrap(), file).is_none(), "once");
+    close(&table, &[fd]);
 }

@@ -243,6 +243,18 @@ fn flip_hook(r: azos_fb::Rect) {
     FLIPS.lock().unwrap().push(r);
 }
 
+/// What the source was asked by whoever watches it.
+static LOOKS: Mutex<Vec<Option<u32>>> = Mutex::new(Vec::new());
+
+fn service_hook(beat_ms: Option<u32>) -> Option<u64> {
+    LOOKS.lock().unwrap().push(beat_ms);
+    beat_ms.map(|_| 10)
+}
+
+fn looks() -> Vec<Option<u32>> {
+    std::mem::take(&mut *LOOKS.lock().unwrap())
+}
+
 fn flips() -> Vec<azos_fb::Rect> {
     std::mem::take(&mut *FLIPS.lock().unwrap())
 }
@@ -293,6 +305,7 @@ fn first_use_of_the_scanout() {
     let info = FbInfo { phys: 0x9000_0000, width: W, height: H, stride: STRIDE, format: PixelFormat::XRGB8888 };
     assert!(azos_fb::register(info, mem.as_mut_ptr() as usize));
     assert!(azos_fb::set_flip(flip_hook));
+    assert!(azos_fb::set_service(service_hook));
     assert!(set_scanout(&SCANOUT), "the kernel registers it once the framebuffer is");
     assert!(!set_scanout(&SCANOUT), "once");
 }
@@ -363,7 +376,13 @@ fn a_display_server_from_claim_to_exit() {
 
     // ── the claim ──
     assert_eq!(da.present(Present::new(1, &[Rect::new(0, 0, 4, 4)]).unwrap()).code, outcome::NOT_READY, "claim first");
+    let beat = Some(azos_limits::DISPLAY_BEAT_MS as u32);
+    assert_eq!(crate::display::pump(5), None, "nobody holds the screen: nobody looks");
+    assert!(looks().is_empty());
     assert_eq!(da.claim(), Out::ok(()));
+    assert_eq!(looks(), [beat], "watched from the claim on");
+    assert_eq!(crate::display::pump(5), Some(10_000_005), "and looked at when it says");
+    assert_eq!(looks(), [beat]);
     assert_eq!(da.claim(), Out::ok(()), "again");
     assert!(azos_fb::console_retired(), "the claim retired the text console");
     assert_eq!(da.connector().value.flags & (CONN_CLAIMED | CONN_YOURS), CONN_CLAIMED | CONN_YOURS);
@@ -433,6 +452,19 @@ fn a_display_server_from_claim_to_exit() {
     }
     assert_eq!(screen_px(W - 1, H - 1), px_pattern(W - 1, H - 1), "the last pixel, the last band");
     assert_eq!(event(&a, port_cap).map(|e| e.source_id), Some(2), "frame 2");
+
+    // ── what the kernel drew over it comes back ──
+    let under = Rect::new(100, 80, 40, 150);
+    for y in 80..230 {
+        for x in 100..140u32 {
+            // SAFETY: inside the leaked `STRIDE * H` byte buffer.
+            unsafe { ((FB_BASE.load(SeqCst) + (y * STRIDE + x * 4) as usize) as *mut u32).write_unaligned(0) };
+        }
+    }
+    assert!(crate::display::repaint(under), "from the surface presented last, across three bands");
+    assert!((80..230).all(|y| (100..140).all(|x| screen_px(x, y) == px_pattern(x, y))));
+    assert_eq!(flips(), vec![azos_fb::Rect { x: 100, y: 80, w: 40, h: 150 }]);
+    assert!(event(&a, port_cap).is_none(), "it is no frame of the server's");
     let six: Vec<_> = (0..6).map(|i| Rect::new(i * 3, i * 70, 3, 5)).collect();
     assert_eq!(da.present(Present::new(1, &six).unwrap()), Out::ok(3));
     assert_eq!(flips().len(), 6);
@@ -500,7 +532,10 @@ fn a_display_server_from_claim_to_exit() {
 
     // ── release ──
     assert_eq!(db.release().code, outcome::BUSY);
+    let _ = looks();
     assert_eq!(da.release(), Out::ok(()));
+    assert_eq!(looks(), [None], "nobody watches now");
+    assert_eq!(crate::display::pump(5), None);
     assert!(!azos_fb::console_retired(), "the text console is back");
     assert_eq!(da.release(), Out::ok(()), "nothing to give back");
     assert_eq!(da.connector().value.flags & (CONN_CLAIMED | CONN_YOURS), 0);
@@ -521,4 +556,5 @@ fn a_display_server_from_claim_to_exit() {
     assert_eq!(db.claim(), Out::ok(()), "and the bands went with a: b starts clean");
     assert_eq!(db.surface(STRIDE, FORMAT_XRGB8888), Out::ok(1), "slot 1 is free again");
     assert_eq!(db.present(Present::new(1, &[Rect::new(0, 0, 1, 1)]).unwrap()).code, outcome::NOT_READY, "with no bands");
+    crate::devices::forget_pump_task();
 }

@@ -178,9 +178,13 @@ fn reference_ticks() -> u64 {
 }
 
 /// An uncalibrated TSC (rate 0) is taken at TIMER_FREQ.
-pub fn tsc_after_us(us: u64) -> u64 {
+pub fn us_to_tsc(us: u64) -> u64 {
     let hz = match tsc_hz() { 0 => TICK_HZ, hz => hz };
-    cpu::rdtsc().saturating_add((us as u128 * hz as u128 / 1_000_000) as u64)
+    (us as u128 * hz as u128 / 1_000_000) as u64
+}
+
+pub fn tsc_after_us(us: u64) -> u64 {
+    cpu::rdtsc().saturating_add(us_to_tsc(us))
 }
 
 pub fn udelay(us: u64) {

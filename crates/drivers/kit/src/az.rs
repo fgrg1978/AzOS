@@ -6,7 +6,7 @@
 /// Kit ABI major. A module built for a different major is refused.
 pub const ABI_MAJOR: u16 = 0;
 /// A later minor is refused. An earlier one is still served.
-pub const ABI_MINOR: u16 = 1;
+pub const ABI_MINOR: u16 = 2;
 
 /// The host matches these bits to its topology row before any module code runs.
 pub mod grant {
@@ -33,7 +33,7 @@ const fn sym(name: &'static str, since: u16, needs: u32) -> Symbol {
 }
 
 /// `azk_i2c_write(dev: u32, data: *const u8, len: usize) -> bool`, `azk_i2c_read(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool`,
-/// `azk_now_us() -> u64`, `azk_log(msg: *const u8, len: usize)`, `azk_abort(code: u32) -> !`, plus C `memcpy`, `memmove`, `memset`, `memcmp`. `dev` is the [`Grant`] handle.
+/// `azk_now_us() -> u64`, `azk_log(msg: *const u8, len: usize)`, `azk_abort(code: u32) -> !`, `azk_i2c_row(dev: u32, out: *mut u32) -> bool` (three words, `azos_devif::i2c::Row`), plus C `memcpy`, `memmove`, `memset`, `memcmp`. `dev` is the [`Grant`] handle.
 pub const SYMBOLS: &[Symbol] = &[
     sym("azk_i2c_write", 1, grant::I2C),
     sym("azk_i2c_read", 1, grant::I2C),
@@ -44,6 +44,7 @@ pub const SYMBOLS: &[Symbol] = &[
     sym("memmove", 1, 0),
     sym("memset", 1, 0),
     sym("memcmp", 1, 0),
+    sym("azk_i2c_row", 2, grant::I2C),
 ];
 
 pub fn lookup(name: &[u8]) -> Option<&'static Symbol> {

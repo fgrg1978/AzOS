@@ -9,9 +9,7 @@ description = "The AzOS relay of the QUIC link (ring 3, a std program): carries 
 [dependencies]
 azos_quic = { path = "../../lib/quic" }
 azos_limits = { path = "../../../crates/core/limits" }
-# rand_core 0.6 (the TLS provider's keys) draws through getrandom 0.2, which has no backend for target_os = "azos": the `custom` hook is how the std port's random source (the kernel pool) reaches it (src/main.rs). getrandom 0.4 (rand 0.10, quinn-proto) takes the `custom` backend tools/build/sdk_cargo.py --vendored selects.
-getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
-getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
+azos_random_hook = { path = "../../lib/random-hook", features = ["v04"] }
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the
 # algorithm identifiers from rustls-pki-types instead (third_party/patches/rustls-rustcrypto).
@@ -22,8 +20,6 @@ rustls-rustcrypto = { path = "../../../third_party/patches/rustls-rustcrypto" }
 opt-level = "s"
 lto = true
 panic = "abort"
-# `std` brings thousands of symbols; the symbol table is not part of the image.
-strip = "symbols"
 
 # Prevents Cargo from merging this crate into the workspace above (see
 # userspace/services/reflex/Cargo.toml).

@@ -28,7 +28,7 @@ impl Rig {
         let (w, h) = (COLS * CELL_W, ROWS * CELL_H);
         let stride = w * fmt.bytes();
         let mut mem = vec![0u8; stride * h];
-        let surf = Surface { base: mem.as_mut_ptr(), width: w, height: h, stride, fmt };
+        let surf = Surface { base: mem.as_mut_ptr(), width: w, height: h, stride, fmt, hole: None };
         let mut scr = vec![0u32; L.bytes().div_ceil(4)];
         let base = scr.as_mut_ptr() as *mut u8;
         let mut grid = Grid::<COLS, ROWS>::new();
@@ -66,7 +66,7 @@ impl Rig {
 fn glyph(ch: u8, inverse: bool) -> Vec<u32> {
     let fmt = PixelFormat::XRGB8888;
     let mut mem = vec![0u8; CELL_W * CELL_H * 4];
-    let s = Surface { base: mem.as_mut_ptr(), width: CELL_W, height: CELL_H, stride: CELL_W * 4, fmt };
+    let s = Surface { base: mem.as_mut_ptr(), width: CELL_W, height: CELL_H, stride: CELL_W * 4, fmt, hole: None };
     let (f, b) = if inverse { (BG, FG) } else { (FG, BG) };
     s.draw_glyph(0, 0, ch, f, b);
     mem.chunks(4).map(|p| u32::from_le_bytes([p[0], p[1], p[2], p[3]])).collect()
@@ -201,7 +201,7 @@ fn a_view_scrolled_back_shows_the_scrollback_and_returns() {
 fn a_grid_without_a_screen_draws_as_it_did() {
     let fmt = PixelFormat::XRGB8888;
     let mut mem = vec![0u8; COLS * CELL_W * 4 * ROWS * CELL_H];
-    let surf = Surface { base: mem.as_mut_ptr(), width: COLS * CELL_W, height: ROWS * CELL_H, stride: COLS * CELL_W * 4, fmt };
+    let surf = Surface { base: mem.as_mut_ptr(), width: COLS * CELL_W, height: ROWS * CELL_H, stride: COLS * CELL_W * 4, fmt, hole: None };
     let mut grid = Grid::<COLS, ROWS>::new();
     assert!(grid.resize(COLS * CELL_W, ROWS * CELL_H));
     grid.flush(&surf, FG, BG);

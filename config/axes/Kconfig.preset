@@ -41,7 +41,9 @@ choice
 
       The presets do not set BUILD_TYPE: a QEMU image is a development
       build and a board image a release build whatever the preset is.
-      `make check-presets` expands every preset on every ISA.
+      `make check-presets` expands every preset on every ISA. A release is
+      tested with the Desktop and Server presets on x86_64 and aarch64; the
+      others are available and are not part of those tests.
 
     config PRESET_GENERIC
         bool "General: Generic (QEMU, development, evaluation)"
@@ -54,7 +56,9 @@ choice
         depends on CAP_SLOT_EXT
         imply ENTROPY_UNSEEDED_FAIL_CLOSED
         help
-          USE robot (the robot crates and tasks are linked), RT hard. The
+          USE robot (the robot crates and tasks are linked), RT hard,
+          SECURITY hardened in a release or certifiable build and general in
+          a development one (the QEMU cells). The
           durable refusal receipt (DECISION_REFUSALS_DURABLE) is on in
           every preset. Write-ahead receipts for ring-3 motor ops
           (EFFECT_WRITE_AHEAD) are on in this preset, because USE is robot;
@@ -98,10 +102,23 @@ choice
           USE gateway (the larger network tables), RT soft, hardened.
 
     config PRESET_DESKTOP
-        bool "Computers: Desktop (workstation, laptop, mini-PC)"
+        bool "Computers: Desktop (workstation, mini-PC)"
         help
           USE desktop on HWCLASS desktop, RT soft, hardened, demand paging;
           USERLAND native; VIRT hosted on x86_64 and aarch64.
+
+    config PRESET_LAPTOP
+        bool "Computers: Laptop (the desktop on a battery)"
+        help
+          The desktop preset (USE desktop, HWCLASS desktop, RT soft,
+          hardened, USERLAND native, VIRT hosted on x86_64 and aarch64) with
+          what a battery asks for: the energy model and its balanced mode,
+          the power service with the battery reserve, system suspend to idle
+          with the freezer, the thermal framework, the ACPI service on
+          x86_64 (batteries and lids are AML) and a silent USB keyboard
+          suspended after USB_AUTOSUSPEND_MS. tools/lint/check_presets.py
+          compares it with the desktop on every ISA and names every
+          difference (LAPTOP_ALLOWED). Not on HWCLASS_EMBEDDED.
 
     config PRESET_SERVER
         bool "Computers: Server (rack server, cloud node, NAS)"

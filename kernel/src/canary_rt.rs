@@ -30,6 +30,10 @@ pub(crate) const NAMES: &[&str] = &[
     "dma-ring3-refusal",
     // A writable window on a device that masters the bus is granted to ring 3 whatever the policy (the `ring-3 virtio-rng, refused` rows' canary).
     "dma-ring3-window-anyway",
+    // A kernel task suspends the machine once RNGDRV.ELF serves its power interface (the `ring-3 virtio-rng, system suspend` rows).
+    "suspend-notice-run",
+    // The suspend sequence asks no ring-3 driver (those rows' canary).
+    "suspend-notice-skip",
     // `iommu_settle`: a function whose driver gave up stays as the boot placed it; `fail_closed` reads DEVICE_FAIL_CLOSED as off (gate rows `... fail open canary`).
     "iommu-fail-open",
     "dma-unmap-frees",
@@ -46,6 +50,9 @@ pub(crate) const NAMES: &[&str] = &[
     "x86-tsc-skew",
     // The last CPU reports no SMAP, so a `require`d SMAP is refused on it (gate row `x86_64: Hardened refuses a CPU without SMAP`, x86_64 only).
     "x86-ap-smap-absent",
+    // The last CPU reads back another SMEP than the boot CPU (gate rows `x86_64: required protection offlines an AP` and `x86_64: optional protection keeps an AP`), or cannot lock the page-table pool (`x86_64: an AP without the pool lock is offline`).
+    "ap-protection-mismatch-last",
+    "ap-ptlock-fail-last",
     // Not breakage: the boot CPU passes for a Gracemont on old microcode (gate row `x86_64: PCID off for the INVLPG erratum`).
     "x86-pcid-erratum",
     // `pmm_floor`: the boot alias keeps to its first gigabyte of RAM, so `vmm::init` writes a page-table page above it and the boot faults (gate row `ktest above 4 GiB canary (arm)`, aarch64 only).
@@ -73,6 +80,8 @@ pub(crate) const NAMES: &[&str] = &[
     "x86-hybrid-synth",
     "asym-weak-other-bit",
     "asym-cpu-mismatch-last",
+    // The last CPU lacks one selected feature, the highest of its word.
+    "asym-cpu-feature-last",
     "asym-cpu-refusal-off",
     "rv-last-hart-lacks-ext",
     "asym-capacity-flat",
@@ -82,6 +91,8 @@ pub(crate) const NAMES: &[&str] = &[
     "asym-row-any-class",
     "asym-late-check-rows",
     "asym-hwcap-boot-only",
+    // riscv64: the hwcap word is built as if V were not usable yet (ktest `hwcap_hides_what_ring3_cannot_use`).
+    "rv-hwcap-v-early",
     "asym-misfit-off",
     "asym-rt-place-flat",
     "asym-admit-skip",
@@ -91,6 +102,7 @@ pub(crate) const NAMES: &[&str] = &[
     // `decide`: every image counts as granted (ktest `exec_without_a_grant_is_refused_with_a_record`).
     "exec-grant-skip",
     "timer-record-16",
+    "tick-rate-fixed",
     "tlb-request-preemptible",
     "ttbr0-holders-self",
     "tlb-request-wait-masked",
@@ -102,10 +114,14 @@ pub(crate) const NAMES: &[&str] = &[
     "stack-restart-deep",
     // `slot_free` does not look at the remote-wake bit (ktest `slot_free_sees_wake_list`).
     "slot-free-on-wake-list",
+    // The socket table is not told which tasks ended (ktest `ended_task_gets_no_socket`).
+    "socket-owner-probe-unset",
     // The virtio-net driver rings a doorbell per frame and per RX re-post. Batches and NO_NOTIFY are ignored (QEMU trace `virtio_queue_notify` count == frames; gate rows `network: TX batch canary`).
     "net-kick-per-frame",
     // The end of a TX batch rings no doorbell, so frames wait for the bound or the next pass (gate row `net queue: lane gate canary`: the vsbench TCP bulk lanes move).
     "net-no-end-ring",
+    // The Intel NICs' interrupt causes stay masked, so no MSI is raised (gate rows `nic: ... no MSI canary`).
+    "nic-msi-off",
     "rt-console-own",
     "rt-console-own-user",
     "net-rx-two-consumers",
@@ -144,9 +160,17 @@ pub(crate) const NAMES: &[&str] = &[
     "lockdep-hold",
     "lockdep-rt-pi",
     "irqsave-out-of-order",
+    // A task yields inside a user-access window (ktest `lockdep_no_switch_in_a_user_window`).
+    "uaccess-window-switch",
     "preempt-isr-leak",
     "spin-ext-claim",
     "entropy-cpu-skip",
+    // The device tree probe passes over a `tcg,tpm-tis-mmio` node, so the TPM is not found (gate rows `... TPM over TIS MMIO canary`).
+    "tpm-tis-mmio-skip",
+    // `tpm::credit`: a TPM on a board bus is credited as if TPM_BUS_TRUSTED were set (gate rows `... TPM on a bus not credited canary`).
+    "tpm-credit-any-bus",
+    // After the root is read, a plain NV_Write of the root index crosses the bus (gate row `... TPM bus tap canary`).
+    "tpm-root-plain-write",
     "spin-patch-skip",
     "hyp-fake-spin-table",
     "hyp-fake-no-conduit",
@@ -182,6 +206,10 @@ pub(crate) const NAMES: &[&str] = &[
     "hotplug-wake-list-skip",
     "hotplug-stale-wake-stays",
     "hotplug-timers-stay",
+    // The counter floor of CONFIG.SIG reads as 0, so an older signed file is loaded (gate rows `config: replay, floor skipped (canary)`).
+    "cfg-floor-skip",
+    // `watchdog::feed_from_timer_tick`: hart 1, back online, takes its ticks and looks at nothing (rows `ktest hotplug second stop watcher canary`).
+    "stop-peer-blind",
     // The stall bounds of the image are taken back (row `rc: silence, stalled wheels, landing bound canary (arm)`).
     "stall-bounds-unset",
     // Not a canary: the `sup-smoke` task spends the component manager's restarts instead of its driver's.
@@ -226,6 +254,14 @@ pub(crate) const NAMES: &[&str] = &[
     "entry-root-as-handed",
     "as-stale-root",
     "arena-zero-early",
+    // Every image's zeroed pages are taken at launch (rows `memory: programs at rest canary`, ktest `untouched_buffer_takes_few_frames`).
+    "image-zeros-eager",
+    // A locked image's zeroed pages wait for their first touch (ktest `locked_image_is_taken_whole`).
+    "image-zeros-lazy",
+    // The pages an image was promised are not charged to its row (ktest `untouched_buffer_is_charged`).
+    "image-zeros-uncharged",
+    // Not a canary: a kernel task prints the frames the images of PKGD.ELF and COMPSRV.ELF hold at rest (rows `memory: programs at rest`).
+    "image-rest-run",
     "ipc-no-senders-wipe",
     "port-no-vanish",
     "port-calls-none",
@@ -287,6 +323,12 @@ pub(crate) const NAMES: &[&str] = &[
     // `mm_readback_failed`: a failed page-table read-back does not stop the boot (gate row `mm: failed read-back halts`; the ktest canary rows set it so their tests can read the broken mapping).
     "mm-fail-continue",
     "ro-seal-skip",
+    // A frame with a hardware error goes and no port that watches its object is told (ktest `ras_report_retires_and_tells`, in the ktest canary rows).
+    "ras-holder-untold",
+    // `ext::mca::check`: a task goes on with the bad data it was about to use (ktest `mca_consumed_error_ends_its_task`, x86_64 only).
+    "mca-consumed-ignored",
+    // `ext::mca::started`: every check starts on the same stack, and nobody sees two on it (ktest `mca_nested_check_spares_the_first`, x86_64 only).
+    "mca-stack-not-switched",
     "pt-lock-skip",
     "bti-guard-skip",
     "s1pie-skip",
@@ -295,10 +337,21 @@ pub(crate) const NAMES: &[&str] = &[
     "pt-soft-leak",
     // The boot leaves no record of a trust policy weaker than its level (gate rows `ktest weaker than its level canary`).
     "weaker-record-skip",
+    // The kernel heap's tag checks stay suspended after a trap, or stay on in a user-copy window (ktest `a64_mte_checks_on_and_off_in_user_windows`).
+    "mte-entry-tco-kept",
+    "mte-user-window-checked",
+    // The device tree is read as naming the other GIC version (gate rows `aarch64: GIC named wrong canary`).
+    "gic-named-wrong",
     "zicboz-skip",
+    "svadu-token-trust",
+    // Only the boot hart takes misaligned accesses of ring 3 from the firmware (gate row `ktest misaligned kill canary (rv)`).
+    "misaligned-boot-only",
+    "rv-level-ignore",
     "copyout-raw-kernel-ctx",
     "commander-exit-late",
     "fdt-reserve-skip",
+    // `dt_ram`: the boot neither reserves nor unmaps what the tree keeps (ktest `mm_fdt_ram_map`).
+    "fdt-ram-map-skip",
     "x86-tlb-join-skip",
     "storm-record-locked",
     // `sync_all`: an orderly power-off leaves the logger's ring as it is (gate row `power-off: the log ring is drained`, canary).
@@ -319,6 +372,16 @@ pub(crate) const NAMES: &[&str] = &[
     "pmm-expect-halt",
     "tcp-table-alloc-fail",
     "compmgr-wake-sample",
+    // The boot hart skips the satp mode probe and answers Sv39 (gate row `satp: mode probe canary (rv)`).
+    "satp-mode-fixed",
+    // riscv64 `imsic_files`: every hart's file at base + hart id * stride, the groups ignored (gate row `ktest IMSIC flat stride canary (rv)`).
+    "imsic-flat-stride",
+    // riscv64: the IMSIC takes no IPI, the firmware does (gate row `ktest IPI by firmware canary (rv)`).
+    "ipi-firmware-forced",
+    // riscv64 `keep_user_state`: the caller's F/D and V registers do not come back (gate row `ktest suspend registers canary (rv)`).
+    "suspend-fp-dropped",
+    // The store does not keep a native module's rollback floor, as a full or unwritable BOOTMETA (gate rows `aarch64: .az strict floor stops the module` and `aarch64: .az lenient floor runs on`).
+    "az-floor-unkept",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 

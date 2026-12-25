@@ -79,7 +79,11 @@
 //! warrant reference to it, so what can recur is a domain's private name for
 //! something it holds, never a reference between domains.
 
-use crate::registry::word32;
+/// The layout of a handle on this machine: 64 bits, or 32 where a register has no more.
+#[cfg(target_pointer_width = "64")]
+use crate::registry::word64 as word;
+#[cfg(not(target_pointer_width = "64"))]
+use crate::registry::micro32 as word;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 
@@ -89,15 +93,6 @@ pub use crate::registry::caveat;
 /// The word a handle travels in. Every parameter, field or local that carries a
 /// handle is declared with this alias, so a change of width is one edit here.
 pub type HandleWord = usize;
-
-/// The word of a kernel handle in a 32-bit cell. A layout wider than the cell stops the build here, never a caller
-/// at run time.
-#[inline(always)]
-pub const fn handle_cell(w: HandleWord) -> u32 {
-    const { assert!(word32::WIDTH <= u32::BITS) };
-    debug_assert!(w as u64 >> word32::WIDTH == 0);
-    w as u32
-}
 
 /// Capability handle in a native register word in the kernel table.
 ///
@@ -117,14 +112,15 @@ impl CapHandle {
         self.0 == 0
     }
 
-    /// The handle a register word names, or `None` when the word has a bit past
-    /// the layout's width (or bit 63), which no handle has.
+    /// The handle a register word carries, sealed or not, or `None` when the word has the bit that is always 0
+    /// or one past it, which no handle has. Of a sealed word only the kind says something: the kernel opens the rest
+    /// ([`open`](Self::open)).
     #[inline]
     pub const fn from_wire(w: u64) -> Option<Self> {
         if cfg!(feature = "cap-open-truncates-canary") {
-            return Some(Self((w & ((1u64 << word32::WIDTH) - 1)) as HandleWord));
+            return Some(Self((w & ((1u64 << word::ZERO_SHIFT) - 1)) as HandleWord));
         }
-        if w >> word32::WIDTH != 0 {
+        if w >> word::ZERO_SHIFT != 0 {
             return None;
         }
         Some(Self(w as HandleWord))
@@ -160,7 +156,7 @@ impl CapHandle {
         (w & i64::MAX as u64) as i64
     }
 
-    /// The word ring 3 holds for this handle under `m`: generation and slot
+    /// The word ring 3 holds for this handle under `m`: everything below the kind
     /// masked, the kind in the clear, null still 0.
     #[inline]
     pub const fn seal(self, m: HandleMask) -> u64 {
@@ -170,15 +166,16 @@ impl CapHandle {
         (self.0 ^ m.0) as u64
     }
 
-    /// The handle a held word names under `m`. `None` for 0, for a word past the
-    /// handle's width and for a word that opens to null.
+    /// The handle a held word names under `m`. `None` for 0, for a word no handle
+    /// has, for one whose check does not vanish under `m` and for one that opens to null.
     #[inline]
     pub const fn open(w: u64, m: HandleMask) -> Option<Self> {
         if w == 0 {
             return None;
         }
-        match Self::from_wire(w) {
-            Some(h) if h.0 != m.0 => Some(Self(h.0 ^ m.0)),
+        let plain = w ^ m.bits();
+        match Self::from_wire(if cfg!(feature = "cap-open-truncates-canary") { plain & Self::FIELDS } else { plain }) {
+            Some(h) if h.0 != 0 && h.0 as u64 & !Self::FIELDS == 0 => Some(h),
             _ => None,
         }
     }
@@ -189,9 +186,9 @@ impl CapHandle {
         if generation > Self::GEN_MASK || slot > Self::SLOT_MASK {
             return None;
         }
-        let v = ((ty.raw() as u32) & Self::KIND_MASK) << Self::KIND_SHIFT
-            | generation << Self::GEN_SHIFT
-            | slot;
+        let v = (ty.raw() as u64 & Self::KIND_MASK as u64) << Self::KIND_SHIFT
+            | (generation as u64) << Self::GEN_SHIFT
+            | slot as u64;
         Some(Self(v as HandleWord))
     }
 
@@ -213,17 +210,20 @@ impl CapHandle {
     // masks are derived from those so the layout can only be changed in
     // one place. See the module doc for why these particular widths.
 
-    const KIND_BITS: u32 = word32::TYPE_BITS;
-    const GEN_BITS: u32 = word32::GEN_BITS;
+    const KIND_BITS: u32 = word::TYPE_BITS;
+    const GEN_BITS: u32 = word::GEN_BITS;
+    /// The bits an opened handle can have. The rest, the check and what the slot field keeps for later, are 0.
+    const FIELDS: u64 = (Self::KIND_MASK as u64) << Self::KIND_SHIFT | (Self::GEN_MASK as u64) << Self::GEN_SHIFT | Self::SLOT_MASK as u64;
     /// Public so `crates/core/ipc` can assert its own `MAX_CAPS_PER_TASK` fits.
     /// That crate cannot be imported here (this one is dependency-free by
     /// design), so the binding has to be made from the other side, and it
     /// cannot be made against a private constant.
-    pub const SLOT_BITS: u32 = word32::SLOT_BITS;
+    /// The field is wider on 64 bits; a warrant reference keeps 16 bits of slot, so no table goes past them.
+    pub const SLOT_BITS: u32 = if word::SLOT_BITS > 16 { 16 } else { word::SLOT_BITS };
 
-    const KIND_SHIFT: u32 = word32::TYPE_SHIFT;
+    const KIND_SHIFT: u32 = word::TYPE_SHIFT;
     const KIND_MASK: u32 = (1 << Self::KIND_BITS) - 1;
-    const GEN_SHIFT: u32 = word32::GEN_SHIFT;
+    const GEN_SHIFT: u32 = word::GEN_SHIFT;
     const GEN_MASK: u32 = (1 << Self::GEN_BITS) - 1;
     const SLOT_MASK: u32 = Self::MAX_CAPS_PER_TASK_MIRROR - 1;
 
@@ -245,14 +245,14 @@ impl CapHandle {
 
 }
 
-/// The per-Domain key a handle's generation and slot are masked with before ring
+/// The per-Domain key what lies below a handle's kind is masked with before ring
 /// 3 holds it. `NONE` leaves the word as it is.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct HandleMask(HandleWord);
 
 impl HandleMask {
-    /// The bits of a handle a mask reaches: generation and slot.
-    pub const SEAL_REGION: u64 = ((CapHandle::GEN_MASK as u64) << CapHandle::GEN_SHIFT) | CapHandle::SLOT_MASK as u64;
+    /// The bits of a handle a mask reaches: all below the kind.
+    pub const SEAL_REGION: u64 = (1 << word::TYPE_SHIFT) - 1;
     /// The mask that changes nothing.
     pub const NONE: Self = Self(0);
 
@@ -269,7 +269,7 @@ impl HandleMask {
     }
 }
 
-const _: () = assert!(HandleWord::BITS >= word32::WIDTH, "the handle word must hold the registry's layout");
+const _: () = assert!(HandleWord::BITS >= word::WIDTH, "the handle word must hold the registry's layout");
 
 // A handle's generation is the whole of the slot word's: a wider one could not
 // be checked in the one load a resolve makes.
@@ -339,6 +339,12 @@ pub const SHM_KLOG_SEC: u32 = 0x5354_0011;
 /// The key reserved for the security telemetry region (`MemObj klog.tel`):
 /// no region answers it yet.
 pub const SHM_KLOG_TEL: u32 = 0x5354_0013;
+/// What the kernel asks the firmware through the ACPI service, and the answers (`MemObj acpi.answers`, Kconfig
+/// `X86_ACPI_SERVICE`), granted `READ|WRITE|MAP` (`azos_devif::acpi_answers`).
+pub const SHM_ACPI_ANSWERS: u32 = 0x5354_001D;
+/// The machine's AML tables and what else the ACPI service needs to find (`MemObj acpi.tables`, Kconfig
+/// `X86_ACPI_SERVICE`), granted `READ|MAP`: a copy the kernel makes once (`azos_devif::acpi_tables`).
+pub const SHM_ACPI_TABLES: u32 = 0x5354_0019;
 
 /// The sticky badge of a gateway's export-only right on `endpoint.decisions`:
 /// answered from the records of Domains whose rows export them, and no other.
@@ -362,6 +368,15 @@ pub const SHM_INSPECT_CLOCK: u32 = 0x5354_000C;
 /// the topology counter floor and the boot count.
 pub const SHM_INSPECT_DEVICE: u32 = 0x5354_0010;
 
+/// Does `key` name an introspection region: one the kernel writes as aligned 64-bit words alone (`crates/core/inspect`)?
+pub const fn is_inspect_key(key: u32) -> bool {
+    matches!(
+        key,
+        SHM_INSPECT_PUBLIC | SHM_INSPECT_ADMIN | SHM_INSPECT_NAMES | SHM_INSPECT_RPC | SHM_INSPECT_MCP | SHM_INSPECT_COMPONENTS
+            | SHM_INSPECT_LOGINS | SHM_INSPECT_CLOCK | SHM_INSPECT_DEVICE
+    )
+}
+
 // Every kernel-owned region key names one region: a key two regions share
 // makes `SYS_CAP_INFO` answer for whichever the kernel translates first (the
 // focus word once shared 0x5354_0007 with the name server's view, and the
@@ -371,6 +386,7 @@ const _: () = {
         SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING,
         SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_SEC, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
         SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_CLASS, SHM_KLOG_TEL,
+        SHM_ACPI_TABLES, SHM_ACPI_ANSWERS,
     ];
     let mut i = 0;
     while i < keys.len() {
@@ -678,7 +694,7 @@ pub mod ty {
     /// it from the kernel's stack and run it from ring 3 over a pair of rings
     /// (the `QUEUE_NICQ_*` ops, [`crate::nic_queue`]). The resource is
     /// [`crate::nic_queue::resource`]; the topology grants it by interface
-    /// name and queue (`nicq.eth1.0`).
+    /// name and queue (`nicq.pci@02.0.0`).
     pub const NIC_QUEUE: CapType = CapType::new(CapKind::Queue, 1);
     /// The kernel tracer (the `LOG_TRACE_*` ops): `READ` maps the
     /// per-CPU rings and reads the class mask, `WRITE` changes it.
@@ -827,6 +843,154 @@ impl core::fmt::Debug for CapPerms {
         Ok(())
     }
 }
+
+/// What a directory capability allows, one class for each thing done to a
+/// directory. A word of its own beside [`CapPerms`]: three classes are the
+/// rights every kind has, four exist on a directory alone and sit above bit 8.
+///
+/// A name is no class: whoever holds any of them may use a name they know.
+/// [`LIST`](Self::LIST) is what tells the names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct DirRights(u16);
+
+impl DirRights {
+    /// Open a file to read it, map it, and ask what a known name is.
+    pub const READ: Self = Self(CapPerms::READ.0 as u16);
+    /// Change bytes that are there, set a size or a time. It covers [`APPEND`](Self::APPEND): whoever writes anywhere writes at the end.
+    pub const MODIFY: Self = Self(CapPerms::WRITE.0 as u16);
+    /// Hand on what is reached here: a narrower directory at a spawn, a file opened through it.
+    pub const LEND: Self = Self(CapPerms::TRANSFER.0 as u16);
+    /// Read the names, what each is, and the free space.
+    pub const LIST: Self = Self(1 << 10);
+    /// Open a file to add at its end, and nowhere else.
+    pub const APPEND: Self = Self(1 << 11);
+    /// Make a file or a directory, and write the file just made through the handle that made it.
+    pub const CREATE: Self = Self(1 << 12);
+    /// Take a name away: remove, the old name of a rename, a file a rename replaces.
+    pub const DELETE: Self = Self(1 << 13);
+
+    /// No class.
+    pub const NONE: Self = Self(0);
+    /// The classes that change the tree or a file in it.
+    pub const CHANGES: Self = Self(Self::MODIFY.0 | Self::APPEND.0 | Self::CREATE.0 | Self::DELETE.0);
+    /// Look and read: what a program that changes nothing works with.
+    pub const VIEW: Self = Self(Self::LIST.0 | Self::READ.0);
+    /// Everything but handing it on: what a program that changes files works with.
+    pub const WORK: Self = Self(Self::VIEW.0 | Self::CHANGES.0);
+    /// Every class.
+    pub const ALL: Self = Self(Self::READ.0 | Self::LIST.0 | Self::LEND.0 | Self::CHANGES.0);
+    /// The classes a [`CapPerms`] has no bit for.
+    pub const ABOVE_PERMS: Self = Self(Self::LIST.0 | Self::APPEND.0 | Self::CREATE.0 | Self::DELETE.0);
+
+    /// The word, `None` for a bit that names no class.
+    #[inline]
+    pub const fn from_bits(w: u64) -> Option<Self> {
+        if w & !(Self::ALL.0 as u64) == 0 { Some(Self(w as u16)) } else { None }
+    }
+
+    /// The classes a slot stores in two places: `perms` in its hot word, `above` (bits 8 and up) in its extension word. Anything
+    /// that is no class is dropped.
+    #[inline]
+    pub const fn from_parts(perms: CapPerms, above: u8) -> Self {
+        Self((perms.0 as u16 | (above as u16) << 8) & Self::ALL.0)
+    }
+
+    /// The word.
+    #[inline]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// The part a [`CapPerms`] holds.
+    #[inline]
+    pub const fn perms(self) -> CapPerms {
+        CapPerms::from_bits_truncate(self.0 as u8)
+    }
+
+    /// The part above it, as the byte the extension word keeps.
+    #[inline]
+    pub const fn above(self) -> u8 {
+        (self.0 >> 8) as u8
+    }
+
+    /// The classes of both.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The classes in both.
+    #[inline]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// The classes of `self` that are not in `other`.
+    #[inline]
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Does a holder of `self` have every class of `need`? What a use and a derive ask.
+    #[inline]
+    pub const fn allows(self, need: Self) -> bool {
+        let held = if self.0 & Self::MODIFY.0 != 0 { self.0 | Self::APPEND.0 } else { self.0 };
+        need.0 & !held == 0
+    }
+
+    /// Is one class of `any` held?
+    #[inline]
+    pub const fn meets(self, any: Self) -> bool {
+        self.0 & any.0 != 0
+    }
+
+    /// Does it change anything?
+    #[inline]
+    pub const fn changes(self) -> bool {
+        self.meets(Self::CHANGES)
+    }
+}
+
+impl core::ops::BitOr for DirRights {
+    type Output = Self;
+    #[inline]
+    fn bitor(self, o: Self) -> Self {
+        self.union(o)
+    }
+}
+
+impl core::fmt::Debug for DirRights {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use core::fmt::Write;
+        if self.0 == 0 {
+            return f.write_str("-");
+        }
+        DIR_LETTERS.iter().filter(|(_, r)| self.meets(*r)).try_for_each(|&(l, _)| f.write_char(l as char))
+    }
+}
+
+/// The letter of each class, as a topology row spells it.
+pub const DIR_LETTERS: [(u8, DirRights); 7] = [
+    (b'l', DirRights::LIST),
+    (b'r', DirRights::READ),
+    (b'a', DirRights::APPEND),
+    (b'c', DirRights::CREATE),
+    (b'w', DirRights::MODIFY),
+    (b'd', DirRights::DELETE),
+    (b't', DirRights::LEND),
+];
+
+const _: () = {
+    let (mut all, mut i) = (0, 0);
+    while i < DIR_LETTERS.len() {
+        assert!(all & DIR_LETTERS[i].1.0 == 0, "two letters for one class");
+        all |= DIR_LETTERS[i].1.0;
+        i += 1;
+    }
+    assert!(all == DirRights::ALL.0, "a class without a letter");
+    assert!(DirRights::ABOVE_PERMS.0 as u8 == 0 && DirRights::ALL.0 & !DirRights::ABOVE_PERMS.0 <= CapPerms::ALL.0 as u16);
+};
 
 /// The hot word of a capability slot: what a task's table stores for one
 /// grant, in 64 bits (the first half of the 128-bit slot; the second is the
@@ -1244,6 +1408,9 @@ pub enum CapError {
     /// page budget for it. As on `NoSpace` the sender still holds the capability;
     /// a free slot in the receiver's table would not help.
     OverQuota,
+    /// The capability is as many links from its root as a chain may have, so
+    /// nothing hangs under it. Freeing a slot would not help.
+    TooDeep,
 }
 
 impl CapError {
@@ -1281,6 +1448,7 @@ impl CapError {
             CapError::Spent => 7,
             // Not recorded: the receiver's limit, as `NoSpace` is.
             CapError::OverQuota => 8,
+            CapError::TooDeep => 9,
         }
     }
 
@@ -1289,9 +1457,9 @@ impl CapError {
     /// `Contained` is the second: degraded mode refusing a write from a task
     /// that holds the capability. Recording it as a denial would bury every
     /// real one under a containment episode. See `SAFETY_CAP_DENIED_TYPED`.
-    /// `Spent` has its own `caveat` record, and `OverQuota` is the receiver's limit.
+    /// `Spent` has its own `caveat` record, and `OverQuota` and `TooDeep` are limits.
     pub const fn is_denial(self) -> bool {
-        !matches!(self, CapError::Contained | CapError::Spent | CapError::OverQuota)
+        !matches!(self, CapError::Contained | CapError::Spent | CapError::OverQuota | CapError::TooDeep)
     }
 }
 

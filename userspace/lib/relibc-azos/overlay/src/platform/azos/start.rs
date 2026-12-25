@@ -160,7 +160,7 @@ unsafe fn build_stack() -> &'static crate::start::Stack<'static> {
         (AT_PHDR, ptr::from_mut(phdr) as usize),
         (AT_PHENT, core::mem::size_of::<Phdr>()),
         (AT_PHNUM, 1),
-        (AT_PAGESZ, azos_libsys::PAGE_SIZE),
+        (AT_PAGESZ, azos_libsys::page_size()),
         (AT_NULL, 0),
     ] {
         put(k);

@@ -6,6 +6,7 @@ pub(crate) mod crash;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign;
 pub mod kernel;
+pub(crate) mod ras;
 
 pub(crate) use kernel::ArchFrame;
 pub use kernel::{Kernel, RESCHED};

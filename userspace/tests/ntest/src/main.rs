@@ -17,6 +17,7 @@ use azos_libsys as sys;
 use sys::targets::Domain;
 
 mod caps;
+mod dirs;
 mod exhaust;
 mod ipc;
 mod memory;
@@ -224,9 +225,10 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
     let mut t = Tap { area: b"", ok: 0, fail: 0 };
     Line::new().end_with(b"[NTEST] start");
     type Run = fn(&mut Tap);
-    let areas: [(&'static [u8], Run); 5] = [
+    let areas: [(&'static [u8], Run); 6] = [
         (&b"ipc"[..], ipc::run as Run),
         (&b"caps"[..], caps::run as Run),
+        (&b"dirs"[..], dirs::run as Run),
         (&b"memory"[..], memory::run as Run),
         (&b"exhaust"[..], exhaust::run as Run),
         (&b"sched"[..], sched::run as Run),

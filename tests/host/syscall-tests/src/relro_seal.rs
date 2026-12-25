@@ -203,7 +203,7 @@ fn relro_child_holds_the_seal() {
     let (child, hold) = azos_mm::vmm::fork_cow_shared_held(r, false).expect("fork");
     azos_sched::shim_forget_space(child);
     let cr = azos_sched::shim_space(child);
-    pager::fork_clone(r, cr).expect("the clone");
+    pager::fork_clone(&azos_sched::group::mm_lock(), r, cr).expect("the clone");
     drop(hold);
     let mut got = [(0, 0); 4];
     assert_eq!(pager::sealed_ranges(cr, &mut got), 1, "the child holds the parent's seal");

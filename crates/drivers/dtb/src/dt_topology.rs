@@ -101,14 +101,14 @@ pub unsafe fn dtb_cpu_topology(ptr: *const u8) -> Option<DtTopology> {
     let mut st = [TopoNode::EMPTY; TOPO_SCAN_DEPTH];
     let mut depth = 0usize;
     loop {
-        match unsafe { c.next() } {
+        match c.next() {
             Some(Tok::Begin) => {
                 if depth + 1 >= TOPO_SCAN_DEPTH {
                     break;
                 }
                 let parent = st[depth];
                 depth += 1;
-                let name = unsafe { c.node_name() };
+                let name = c.node_name();
                 let mut n = TopoNode::EMPTY;
                 n.kind = if depth == 2 && name == b"cpus" {
                     TopoKind::Cpus
@@ -180,33 +180,31 @@ pub unsafe fn dtb_cpu_topology(ptr: *const u8) -> Option<DtTopology> {
                     continue;
                 }
                 let n = &mut st[depth];
-                unsafe {
-                    if c.name_is(name, b"device_type") {
-                        n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
-                    } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
-                        n.phandle = c.be32(off, 0);
-                    } else if c.name_is(name, b"reg") && (len == 4 || len == 8) {
-                        n.reg = if len == 8 {
-                            ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
-                        } else {
-                            c.be32(off, 0) as u64
-                        };
-                    } else if len == 4 && c.name_is(name, b"capacity-dmips-mhz") {
-                        n.cap = c.be32(off, 0);
-                    } else if len == 4
-                        && c.name_is(name, b"cpu")
-                        && matches!(n.kind, TopoKind::Cluster | TopoKind::Core | TopoKind::Thread)
-                    {
-                        if n.core == DT_TOPO_NONE {
-                            n.core = n_core;
-                            n_core += 1;
-                        }
-                        if n_leaves < DT_TOPO_CPUS {
-                            leaves[n_leaves] = (c.be32(off, 0), n.socket, n.cluster, n.core);
-                            n_leaves += 1;
-                        } else {
-                            out.truncated = true;
-                        }
+                if c.name_is(name, b"device_type") {
+                    n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
+                } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
+                    n.phandle = c.be32(off, 0);
+                } else if c.name_is(name, b"reg") && (len == 4 || len == 8) {
+                    n.reg = if len == 8 {
+                        ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
+                    } else {
+                        c.be32(off, 0) as u64
+                    };
+                } else if len == 4 && c.name_is(name, b"capacity-dmips-mhz") {
+                    n.cap = c.be32(off, 0);
+                } else if len == 4
+                    && c.name_is(name, b"cpu")
+                    && matches!(n.kind, TopoKind::Cluster | TopoKind::Core | TopoKind::Thread)
+                {
+                    if n.core == DT_TOPO_NONE {
+                        n.core = n_core;
+                        n_core += 1;
+                    }
+                    if n_leaves < DT_TOPO_CPUS {
+                        leaves[n_leaves] = (c.be32(off, 0), n.socket, n.cluster, n.core);
+                        n_leaves += 1;
+                    } else {
+                        out.truncated = true;
                     }
                 }
             }

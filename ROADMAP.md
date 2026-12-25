@@ -57,6 +57,8 @@ Each item names the code that implements it; the reference documentation is in
   one architecture API. Presets for robot, industrial, automotive, firmware,
   IoT/HMI, wearable, gateway, desktop, server, IA (intent environment) and
   microVM, plus a separate MMU-less kernel (`micro/`) for microcontrollers.
+  A release is tested with the Desktop and Server presets on x86_64 and
+  aarch64; the others are available and are not part of those tests.
 - **Interfaces.** A native Rust `std` target, C through a relibc port,
   optional Linux binaries in a capability box, and endpoints exported to peer
   nodes under per-session warrants.

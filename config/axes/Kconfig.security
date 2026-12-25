@@ -17,7 +17,8 @@ choice
     prompt "Security posture (SECURITY)"
     default SECURITY_SEPARATION_STATIC if PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     default SECURITY_HARDENED if PRESET_IOT_HMI || PRESET_GATEWAY || PRESET_DESKTOP || \
-                                 PRESET_IA || PRESET_SERVER || PRESET_FIRMWARE || PRESET_WEARABLE || PRESET_MICROVM
+                                 PRESET_LAPTOP || PRESET_IA || PRESET_SERVER || PRESET_FIRMWARE || PRESET_WEARABLE || PRESET_MICROVM
+    default SECURITY_HARDENED if PRESET_ROBOT && !BUILD_TYPE_DEV
     default SECURITY_GENERAL
     help
       How much the image trusts what runs on it, and so who it defends
@@ -113,6 +114,12 @@ config SECURITY_WEAKER_A64_E0PD_NEVER
 config SECURITY_WEAKER_A64_MIT_BHB_NEVER
     def_bool ARCH_AARCH64 && A64_MIT_BHB_NEVER && !SECURITY_GENERAL
 
+config SECURITY_WEAKER_A64_MIT_MELTDOWN_NEVER
+    def_bool ARCH_AARCH64 && A64_MIT_MELTDOWN_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_A64_MIT_MELTDOWN_REQUIRE
+    def_bool ARCH_AARCH64 && !A64_MIT_MELTDOWN_REQUIRE && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
 config SECURITY_WEAKER_A64_MIT_SPECTRE_V2_NEVER
     def_bool ARCH_AARCH64 && A64_MIT_SPECTRE_V2_NEVER && !SECURITY_GENERAL
 
@@ -139,6 +146,15 @@ config SECURITY_WEAKER_AUDIT
 
 config SECURITY_WEAKER_AZ_MODULE_FLOOR_STRICT
     def_bool !AZ_MODULE_FLOOR_STRICT && AZ_MODULES && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_BLK_INSTALL_USED_NEVER
+    def_bool !BLK_INSTALL_USED_NEVER && BLK_INSTALL_USED_SEPARATE && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_BLK_INSTALL_USED_ONE_YES
+    def_bool BLK_INSTALL_USED_ONE_YES
+
+config SECURITY_WEAKER_BOOT_RAM_FALLBACK
+    def_bool (ARCH_AARCH64 || ARCH_RISCV64) && BOOT_RAM_FALLBACK && !SECURITY_GENERAL
 
 config SECURITY_WEAKER_BOOT_SLOTS
     def_bool !BOOT_SLOTS && !SECURITY_GENERAL && !PRESET_MICROVM
@@ -167,6 +183,12 @@ config SECURITY_WEAKER_DEVICE_FAIL_CLOSED
 config SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT
     def_bool !DRIVER_RESTART_PER_BOOT && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
+config SECURITY_WEAKER_DTB_FROM_IMAGE
+    def_bool (ARCH_AARCH64 || ARCH_RISCV64) && !DTB_FROM_IMAGE && DTB_IMAGE_FILE != "" && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_ELF_REFUSE_BAD_PROPERTIES
+    def_bool !ELF_REFUSE_BAD_PROPERTIES && !SECURITY_GENERAL
+
 config SECURITY_WEAKER_ENTROPY_UNSEEDED_FAIL_CLOSED
     def_bool !ENTROPY_UNSEEDED_FAIL_CLOSED && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
@@ -185,6 +207,9 @@ config SECURITY_WEAKER_FW_MEM_VET
 config SECURITY_WEAKER_HWBUS_AUTOBIND_TOPOLOGY
     def_bool !HWBUS_AUTOBIND_TOPOLOGY && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
+config SECURITY_WEAKER_IOMMU_IOVA_ALLOC
+    def_bool !IOMMU_IOVA_ALLOC && (IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI) && !SECURITY_GENERAL
+
 config SECURITY_WEAKER_IORING_BLOCK_OWN_DEADLINE
     def_bool IORING_BLOCK_OWN_DEADLINE && IORING_ASYNC && IPC_DEADLINE_CHAIN && (SECURITY_GENERAL || SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
 
@@ -199,6 +224,9 @@ config SECURITY_WEAKER_KASLR_REQUIRE
 
 config SECURITY_WEAKER_KERNEL_CMDLINE_INIT
     def_bool KERNEL_CMDLINE_INIT && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_KEYSTORE_TPM_BOOT_CODE
+    def_bool !KEYSTORE_TPM_BOOT_CODE && KEYSTORE_TPM_NV_AUTHORIZE && KEYSTORE_TPM_CHAIN && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
 
 config SECURITY_WEAKER_KEYSTORE_TPM_NV
     def_bool !KEYSTORE_TPM_NV && !SECURITY_GENERAL && TPM
@@ -227,6 +255,12 @@ config SECURITY_WEAKER_LX_SERVER_PER_DEVICE
 config SECURITY_WEAKER_MITIGATION_SPECTRE_V1_INDEX
     def_bool !MITIGATION_SPECTRE_V1_INDEX && !SECURITY_GENERAL
 
+config SECURITY_WEAKER_MM_BORROW_MIN_KIB
+    def_bool MM_BORROW_MIN_KIB > 0 && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_NET_NICQ_ETH_NAMES
+    def_bool NET_NICQ_ETH_NAMES && !SECURITY_GENERAL
+
 config SECURITY_WEAKER_NTPD_MIN_SOURCES
     def_bool NTPD_MIN_SOURCES < 2 && NTPD && !SECURITY_GENERAL
 
@@ -248,6 +282,9 @@ config SECURITY_WEAKER_PKG_SEC_FLOOR_ENFORCE
 config SECURITY_WEAKER_PKG_TLS13_ONLY
     def_bool !PKG_TLS13_ONLY && USERSPACE_PKGD && !SECURITY_GENERAL
 
+config SECURITY_WEAKER_PMM_BAD_FREE_END_DOMAIN
+    def_bool !PMM_BAD_FREE_END_DOMAIN && !SECURITY_GENERAL
+
 config SECURITY_WEAKER_PMM_BAD_FREE_HALT
     def_bool !PMM_BAD_FREE_HALT && !SECURITY_GENERAL
 
@@ -268,6 +305,12 @@ config SECURITY_WEAKER_QOS_PARTITION_REFUSE
 
 config SECURITY_WEAKER_RECEIPT_PROVENANCE
     def_bool !RECEIPT_PROVENANCE && DECISION_REFUSALS_DURABLE && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_RV_DBCN_NEVER
+    def_bool ARCH_RISCV64 && !RV_DBCN_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_RV_MISALIGNED_KILL
+    def_bool ARCH_RISCV64 && !RV_MISALIGNED_KILL && !PERSONALITY_LINUX && !SECURITY_GENERAL
 
 config SECURITY_WEAKER_RV_ZICFILP_NEVER
     def_bool ARCH_RISCV64 && RV_ZICFILP_NEVER && !SECURITY_GENERAL
@@ -315,7 +358,7 @@ config SECURITY_WEAKER_TOPOLOGY_MISSING_IMAGE_SAFE_MODE
     def_bool !TOPOLOGY_MISSING_IMAGE_SAFE_MODE && !SECURITY_GENERAL
 
 config SECURITY_WEAKER_TOPOLOGY_SOURCE_SIGNED_REQUIRED
-    def_bool !TOPOLOGY_SOURCE_SIGNED_REQUIRED && !SECURITY_GENERAL && !BOARD_QEMU
+    def_bool !TOPOLOGY_SOURCE_SIGNED_REQUIRED && (!SECURITY_GENERAL && (!BOARD_QEMU || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL))
 
 config SECURITY_WEAKER_TPM
     def_bool !TPM && !SECURITY_GENERAL && !HWCLASS_EMBEDDED && !PRESET_MICROVM
@@ -349,6 +392,12 @@ config SECURITY_WEAKER_USER_ASLR_2MIB
 
 config SECURITY_WEAKER_USER_ASLR_NEVER
     def_bool USER_ASLR_NEVER && !BUILD_TYPE_CERTIFIABLE && (SECURITY_GENERAL || SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_X86_ACPI_PCI_CONFIG
+    def_bool ARCH_X86_64 && X86_ACPI_PCI_CONFIG && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_AP_PROTECTION_REQUIRED
+    def_bool ARCH_X86_64 && !X86_AP_PROTECTION_REQUIRED && !SECURITY_GENERAL
 
 config SECURITY_WEAKER_X86_CET_IBT_NEVER
     def_bool ARCH_X86_64 && X86_CET_IBT_NEVER && !SECURITY_GENERAL
@@ -475,9 +524,12 @@ config CONSOLE_LOCKDOWN
       the image has no console).
 
       The user shell's built-in row is reduced: it may start the
-      unprivileged tool image (TOOLBOX.ELF) and write /tmp, nothing
-      else. It holds no launch right on POWER.ELF (power suspend,
-      reboot, shutdown, sched_hz) nor on FLIGHT.ELF, BEHAVIOR.ELF,
+      unprivileged tool images (TOOLBOX.ELF, COREUTIL.ELF), the installer
+      of an installation medium (USERSPACE_INSTALL: it only asks, a person
+      answers on the trusted screen) and write /tmp. A name can be looked up
+      (`host`), and nothing else of the network is reached. Behind a login (CONSOLE_LOGIN)
+      a person may also run `power shutdown` and `power reboot`; every other order of
+      POWER.ELF is refused from this console. It holds no launch right on FLIGHT.ELF, BEHAVIOR.ELF,
       CONFIG.ELF and OTA.ELF: they are refused at SYS_SPAWN_EX and
       recorded. It cannot change /fat. A privileged service shell
       exists only if the signed topology gives an image's row those
@@ -529,6 +581,21 @@ config ELF_REFUSE_EXEC_HEADERS
       unmodified Linux binary linked that way; relinking it with
       `-z separate-code` or lld's default layout is the better fix.
       Cost: one comparison per PT_LOAD at exec; no RAM.
+
+config ELF_REFUSE_BAD_PROPERTIES
+    bool "ELF loader: refuse an image whose GNU properties do not read"
+    default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default n
+    help
+      PT_GNU_PROPERTY is where the linker says that a program was built
+      throughout with landing pads (aarch64 BTI, x86_64 IBT, riscv64
+      Zicfilp); the loader maps the text of such a program guarded where
+      the CPU checks it. A note cut short, repeated or outside the file
+      claims nothing. n: the image runs unguarded, as one without the
+      note, and a warning names it. y: it is refused, so a damaged or
+      forged image cannot shed the check that way (one with no note at all
+      still runs unguarded). Starts at y on the Hardened posture and above.
+      Cost: none; the note is read either way.
 
 if ARCH_X86_64
 
@@ -805,15 +872,16 @@ choice
       indirect branches (CVE-2017-5715). ID_AA64PFR0_EL1.CSV2 >= 1 says it
       cannot; an in-order Cortex-A35/A53/A55/A510 is not exposed, and
       neither is a core whose firmware answers SMCCC_ARCH_WORKAROUND_1 with
-      "not affected". Any other core needs the firmware call
-      SMCCC_ARCH_WORKAROUND_1 on every entry from EL0 (Cortex-A57/A72/A73/
-      A75): that call is NOT in the tree yet, so on such a core probe prints
-      `spectre_v2=vulnerable` (the line says whether the firmware offers the
-      call) and require refuses to boot, on a secondary by powering off.
-      The Raspberry Pi 3's Cortex-A53 is not exposed.
-      Cost when the call lands: one firmware call (SMC/HVC, some hundred
-      cycles) per entry from EL0. Now: nothing, and one firmware query per
-      CPU at boot on a core that needs the answer.
+      "not affected". Any other core (Cortex-A57/A72/A73/A75) calls the
+      firmware's SMCCC_ARCH_WORKAROUND_1 on every entry from EL0, and on
+      every guest exit with HV; where Spectre-BHB already calls
+      SMCCC_ARCH_WORKAROUND_3 there, that one call serves both. Without the
+      call in the firmware probe prints `spectre_v2=vulnerable` and require
+      refuses to boot, on a secondary by powering off.
+      The Raspberry Pi 3's Cortex-A53 is not exposed and the Raspberry Pi 5's
+      Cortex-A76 has CSV2: neither pays.
+      Cost: one firmware call (SMC/HVC, some hundred cycles) per entry from
+      EL0 on a core that needs it, and one firmware query per CPU at boot.
       n: not looked at.
 
     config A64_MIT_SPECTRE_V2_NEVER
@@ -890,6 +958,34 @@ choice
         bool "probe: mitigate an affected core; the firmware call, else the largest loop count, for a core on no list"
     config A64_MIT_BHB_REQUIRE
         bool "require: refuse a core left vulnerable or on a guessed loop count"
+endchoice
+
+choice
+    prompt "Meltdown (rogue data cache load): CSV3"
+    default A64_MIT_MELTDOWN_REQUIRE if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default A64_MIT_MELTDOWN_PROBE
+    help
+      A load from EL0 that the privilege check refuses still feeds later
+      loads under speculation, so ring 3 reads kernel memory through the
+      cache (CVE-2017-5754). Among Arm's own cores only the Cortex-A75 is
+      affected. ID_AA64PFR0_EL1.CSV3 >= 1 says a core is not; without it a
+      core on Linux's safe list (Cortex-A35/A53/A55/A57/A72/A73, Brahma-B53,
+      Vulcan, ThunderX2, TSV110, Carmel, Kryo 2XX/3XX/4XX) is not either.
+      Any other core is `unknown`. Nothing in the tree unmaps the kernel
+      from EL0, so an affected core stays open: probe prints
+      `meltdown=vulnerable` (or `unknown`) and boots on.
+      require: such a CPU, the boot CPU or a secondary, stops the machine
+      (the default of the Separation and Confidential postures).
+      The Raspberry Pi 3's Cortex-A53 and the Raspberry Pi 5's Cortex-A76
+      (CSV3) are not affected.
+      n: not looked at. Cost: none.
+
+    config A64_MIT_MELTDOWN_NEVER
+        bool "n: do not look at it, do nothing"
+    config A64_MIT_MELTDOWN_PROBE
+        bool "probe: say so when the core is affected or unknown"
+    config A64_MIT_MELTDOWN_REQUIRE
+        bool "require: refuse to boot on a core affected or unknown"
 endchoice
 
 config A64_MIT_BHB_SAFE_MIDR

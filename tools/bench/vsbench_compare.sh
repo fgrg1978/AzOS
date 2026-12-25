@@ -252,7 +252,10 @@ QEMU="${QEMU:-qemu-system-riscv64}"
 # worked when the mode was on and would have killed every default run.
 VSBENCH_ICOUNT="${VSBENCH_ICOUNT:-0}"
 ICOUNT_ARGS=""
-if [ "$VSBENCH_ICOUNT" = "1" ]; then ICOUNT_ARGS="-icount shift=0,sleep=off"; fi
+# `-seed`: the guest's random bytes (KASLR, ASLR, the pool) are the same in every counted boot.
+if [ "$VSBENCH_ICOUNT" = "1" ]; then ICOUNT_ARGS="-icount shift=0,sleep=off -seed 1"; fi
+# The gate's riscv64 hart (Zkr): on the stock one nothing seeds the pool and the entropy lanes are refused.
+qemu_rv() { QEMU="$QEMU" exec python3 "$REPO_ROOT/tools/gate/qemu_rv.py" "$@"; }
 
 # ── VSBENCH_SMP: hart count, and why 1 is the only DETERMINISTIC setting ─────
 #
@@ -365,6 +368,7 @@ VSBENCH_LAT="${VSBENCH_LAT:-1}"
 # Assertions 1-3 hold for the pass: both sides reach `done`, no `FAIL rc=`,
 # and each AzOS TCP lane has a Linux number. `VSBENCH_TCP=0` skips the pass;
 # a `VSBENCH_LANES` without `tcp` skips it as well.
+. "$REPO_ROOT/tools/bench/vsbench_nicq.sh"
 VSBENCH_TCP="${VSBENCH_TCP:-1}"
 VSBENCH_TCP_SMP="${VSBENCH_TCP_SMP:-1}"
 TCP_ICOUNT_ARGS="-icount shift=0,sleep=off"
@@ -383,9 +387,10 @@ VSBENCH_SECCOMP="${VSBENCH_SECCOMP:-0}"
 #
 # A comma list of section keys (see `Lanes` in
 # userspace/bench/vsbench/src/bench_core.rs): ipc, mem, proc, thread, vdso,
-# ioring, shell, timer, net, tcp, switch, disk, uaccess, scale, chain, sched, cyclic, domain, idle.
+# ioring, shell, timer, net, tcp, switch, disk, uaccess, scale, chain, sched, cyclic, domain, nicq, idle.
 # `sched` (wake latency under load, hackbench) is part of an unfiltered run;
-# `cyclic` (real-time threads under load) runs only when named. `tcp` selects
+# `cyclic` (real-time threads under load) runs only when named, and so does `nicq`,
+# in a pass of its own (tools/bench/vsbench_nicq.sh). `tcp` selects
 # only the TCP pass (VSBENCH_TCP below); `scale` (futex calls on several harts
 # at once, front memobj-multihart) and `domain` (domain-share, domain-cap: AzOS Domains against cgroup v2 `cpu.weight` and `cpu.max`) run ONLY when named; `scale` means something
 # only at VSBENCH_SMP=4, the default here (see `scale_lanes` in main.rs for
@@ -433,12 +438,13 @@ blk_trace_summary() { # blk_trace_summary <label> <log>
 }
 if [ "$VSBENCH_GATE_ONLY" = "1" ]; then
     [ "$VSBENCH_SECCOMP" = "1" ] && { echo "vsbench: VSBENCH_GATE_ONLY and VSBENCH_SECCOMP=1 do not mix" >&2; exit 1; }
+    nicq_wanted && { echo "vsbench: VSBENCH_GATE_ONLY has no nicq pass" >&2; exit 1; }
     printf ',%s,' "$VSBENCH_LANES" | grep -q ',tcp,' && { echo "vsbench: VSBENCH_GATE_ONLY has no TCP pass (the product kernel runs it)" >&2; exit 1; }
     VSBENCH_TCP=0
 fi
 if [ -n "$VSBENCH_LANES" ]; then
-    printf '%s' "$VSBENCH_LANES" | grep -qE '^(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain|sched|cyclic|domain|idle)(,(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain|sched|cyclic|domain|idle))*$' \
-        || { echo "vsbench: VSBENCH_LANES=$VSBENCH_LANES: want a comma list of ipc,mem,proc,thread,vdso,ioring,shell,timer,net,tcp,switch,disk,uaccess,scale,chain,sched,cyclic,domain,idle" >&2; exit 1; }
+    printf '%s' "$VSBENCH_LANES" | grep -qE '^(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain|sched|cyclic|domain|nicq|idle)(,(ipc|mem|proc|thread|vdso|ioring|shell|timer|net|tcp|switch|disk|uaccess|scale|chain|sched|cyclic|domain|nicq|idle))*$' \
+        || { echo "vsbench: VSBENCH_LANES=$VSBENCH_LANES: want a comma list of ipc,mem,proc,thread,vdso,ioring,shell,timer,net,tcp,switch,disk,uaccess,scale,chain,sched,cyclic,domain,nicq,idle" >&2; exit 1; }
     [ "$VSBENCH_SECCOMP" = "1" ] && { echo "vsbench: VSBENCH_LANES and VSBENCH_SECCOMP=1 do not mix" >&2; exit 1; }
     echo "vsbench: lanes filtered to: $VSBENCH_LANES" >&2
 fi
@@ -477,6 +483,8 @@ KP_LOG="$WORK/azos-product.log"
 # Printed once by `task_create_affinity` (crates/core/sched/src/scheduler.rs) when it
 # parks the first task of a `bench-minimal` boot. Matched as a fixed string.
 BENCH_MINIMAL_BANNER='[BENCH] bench-minimal: only idle+autorun run; all other tasks parked'
+# vdso.rs `sensor_lanes`, on a kernel with no odometry task.
+NO_ENCODER_LINE='[VSBENCH] sensor-read: nothing acquires the encoder on this kernel, no number'
 L_LOG="$WORK/linux.log"
 S_LOG="$WORK/linux-seccomp.log"
 
@@ -649,7 +657,8 @@ stop_qemu() { # stop_qemu <pid>
 # Per-boot overrides, set as a prefix of the call (the TCP pass): BOOT_LANES
 # (the filter; `VSBENCH_LANES` otherwise), BOOT_SMP, BOOT_ICOUNT (replaces
 # `$ICOUNT_ARGS`, so `-icount` is never given twice), BOOT_TCP_PORT (the host
-# peer: /fat/VSBTCP.TXT on AzOS, `VSBENCH_TCP_PORT=` on Linux), BOOT_EXTRA
+# peer: /fat/VSBTCP.TXT on AzOS, `VSBENCH_TCP_PORT=` on Linux), BOOT_MACHINE
+# (`-machine`; `virt` otherwise), BOOT_EXTRA
 # (more QEMU arguments), BOOT_APPEND (more Linux command-line words) and
 # BOOT_CONFIG_SET (`key=value`: that key's line of the disk copy's CONFIG.INI
 # replaced, and CONFIG.SIG re-signed with the TEST key for the copy's own
@@ -676,7 +685,7 @@ boot_azos() { # boot_azos <kernel> <log> <disk copy>
             || die "could not set $BOOT_CONFIG_SET in $3's CONFIG.INI"
     fi
     local tr=(); while IFS= read -r a; do tr[${#tr[@]}]="$a"; done < <(blk_trace_args "$2")
-    "$QEMU" -machine virt -nographic -bios default -smp "${BOOT_SMP:-$VSBENCH_SMP}" ${BOOT_ICOUNT-$ICOUNT_ARGS} ${BOOT_EXTRA:-} \
+    qemu_rv -machine "${BOOT_MACHINE:-virt}" -nographic -bios default -smp "${BOOT_SMP:-$VSBENCH_SMP}" ${BOOT_ICOUNT-$ICOUNT_ARGS} ${BOOT_EXTRA:-} \
         ${tr[@]+"${tr[@]}"} \
         -kernel "$1" ${BOOT_AZOS_APPEND:+-append "$BOOT_AZOS_APPEND"} \
         -global virtio-mmio.force-legacy=false \
@@ -720,7 +729,7 @@ boot_linux() { # boot_linux <initramfs> <log> [extra cmdline]
     local lanes="${BOOT_LANES-$VSBENCH_LANES}"
     cp "$AZOS_OUT/build/disk-vsbench.img" "$2.disk.img"
     local tr=(); while IFS= read -r a; do tr[${#tr[@]}]="$a"; done < <(blk_trace_args "$2")
-    "$QEMU" -machine virt -nographic -bios default -smp "${BOOT_SMP:-$VSBENCH_SMP}" ${BOOT_ICOUNT-$ICOUNT_ARGS} ${BOOT_EXTRA:-} \
+    qemu_rv -machine "${BOOT_MACHINE:-virt}" -nographic -bios default -smp "${BOOT_SMP:-$VSBENCH_SMP}" ${BOOT_ICOUNT-$ICOUNT_ARGS} ${BOOT_EXTRA:-} \
         ${tr[@]+"${tr[@]}"} \
         -kernel "$LINUX_IMAGE" -initrd "$1" \
         -global virtio-mmio.force-legacy=false \
@@ -835,7 +844,7 @@ tcp_peer_stop() {
     TCP_PEER_PID=""
 }
 # `die` exits from inside the pass too: the peer must not outlive the script.
-trap tcp_peer_stop EXIT
+trap 'tcp_peer_stop; nicq_source_stop' EXIT
 # QEMU arguments of one TCP boot: the NIC on user networking, and its pcap.
 tcp_net_args() { # tcp_net_args <pcap>
     printf '%s' "-netdev user,id=tn0 -device virtio-net-device,netdev=tn0 -object filter-dump,id=tf0,netdev=tn0,file=$1,maxlen=128"
@@ -860,6 +869,33 @@ if [ "$VSBENCH_TCP" = "1" ] && { [ -z "$VSBENCH_LANES" ] || printf ',%s,' "$VSBE
         tcp_peer_stop
     fi
     TCP_RAN=1
+fi
+
+# ── The NIC queue pass (tools/bench/vsbench_nicq.sh) ─────────────────────
+# With the machine's MSI controller, so the e1000e of both kernels interrupts instead of being polled.
+NQ_LOG="$WORK/azos-product-nicq.log"
+NQL_LOG=""
+if nicq_wanted; then
+    NQ_CONFIG="$BENCH_TARGET/azos-nicq.config"
+    nicq_config "$AZ_CONFIG" "$NQ_CONFIG" || die "could not derive the nicq kernel configuration ($NQ_CONFIG)"
+    ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --select "$NICQ_FEATURES" --out "$NQ_CONFIG.sel" "$NQ_CONFIG")" \
+        && KCONFIG_CONFIG="$NQ_CONFIG.sel" CARGO_TARGET_DIR="$BENCH_TARGET/azos-nicq" \
+        $CARGO build --release -p azos_kernel $args >"$WORK/build-nicq.log" 2>&1 ) \
+        || die "could not build the AzOS kernel (selection $NICQ_FEATURES) — see $WORK/build-nicq.log"
+    NQ_KERNEL="$BENCH_TARGET/azos-nicq${KP_KERNEL#"$BENCH_TARGET/azos-product"}"
+    [ -f "$NQ_KERNEL" ] || die "no kernel at $NQ_KERNEL"
+    nicq_source_start azos
+    BOOT_LANES=nicq BOOT_SMP="$VSBENCH_TCP_SMP" BOOT_ICOUNT="$TCP_ICOUNT_ARGS" BOOT_MACHINE=virt,aia=aplic-imsic \
+        BOOT_EXTRA="$(nicq_net_args)" BOOT_AZOS_APPEND="${VSBENCH_TCP_AZOS_APPEND:-}" BOOT_WAIT="${WAIT_SECS_TCP:-$((WAIT_SECS * 4))}" \
+        boot_azos "$NQ_KERNEL" "$NQ_LOG" "$WORK/k-nicq.img"
+    nicq_source_stop
+    if [ -n "$L_LOG" ]; then
+        NQL_LOG="$WORK/linux-nicq.log"
+        nicq_source_start linux
+        BOOT_LANES=nicq BOOT_SMP="$VSBENCH_TCP_SMP" BOOT_ICOUNT="$TCP_ICOUNT_ARGS" BOOT_MACHINE=virt,aia=aplic-imsic \
+            BOOT_EXTRA="$(nicq_net_args)" BOOT_WAIT="${WAIT_SECS_TCP:-$((WAIT_SECS * 4))}" boot_linux "$WORK/initramfs.cpio" "$NQL_LOG"
+        nicq_source_stop
+    fi
 fi
 
 # ── The Linux lat/tail pass (see VSBENCH_LAT) ────────────────────────────
@@ -1136,10 +1172,16 @@ format moved and this script did not ($KM_LOG)" >&2
         done
         rc=1
     fi
-    stale="$(comm -23 "$WORK/justified.lanes" "$WORK/km.lanes")"
+    # The gate kernel parks the task that acquires the encoder and says so: there the product column is the one that
+    # must have measured the sensor lanes.
+    cp "$WORK/km.lanes" "$WORK/measured.lanes"
+    if grep -qF "$NO_ENCODER_LINE" "$KM_LOG"; then
+        grep '^sensor-read-' "$WORK/kp.lanes" | sort -u - "$WORK/km.lanes" >"$WORK/measured.lanes"
+    fi
+    stale="$(comm -23 "$WORK/justified.lanes" "$WORK/measured.lanes")"
     if [ -n "$stale" ]; then
-        echo "vsbench: STALE justification: the azos-min (gate) column did not measure these" >&2
-        echo "         lanes, so their rows justify nothing (renamed, removed, or failed):" >&2
+        echo "vsbench: STALE justification: neither the azos-min (gate) column nor, for the sensor lanes, the" >&2
+        echo "         product one measured these, so their rows justify nothing (renamed, removed, or failed):" >&2
         echo "$stale" | sed 's/^/           /' >&2
         rc=1
     fi
@@ -1367,6 +1409,8 @@ if [ "$TCP_RAN" = "1" ]; then
     sed 's/^/vsbench-tcp: /' "$WORK/tcp-azos.rows" "$WORK/tcp-linux.rows"
     echo ""
 fi
+
+if nicq_wanted; then nicq_report "$NQ_LOG" "$NQL_LOG" || rc=1; echo ""; fi
 
 # ── Linux lat/tail pass: printed, not counted ─────────────────────────────
 if [ -n "$LAT_OUT" ]; then

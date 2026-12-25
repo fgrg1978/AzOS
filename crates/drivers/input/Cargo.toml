@@ -13,3 +13,7 @@ azos_rings    = { workspace = true }
 azos_console = { workspace = true }
 azos_limits  = { package = "azos_limits_drivers_sys", path = "../../core/limits/drivers-sys" }
 azos_input_wire = { workspace = true }
+
+[features]
+# Host canary only: a code typed without Ctrl and Alt answers yes.
+question-open-digits-canary = []

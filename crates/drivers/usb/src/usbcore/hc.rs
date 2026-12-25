@@ -151,6 +151,23 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
         }
     }
 
+    /// [`Xhci::irq_off`]. A DWC2 is polled.
+    pub fn irq_off(&mut self) {
+        match self.kind {
+            Kind::Xhci => self.xhci_mut().irq_off(),
+            #[cfg(feature = "dwc2")]
+            Kind::Dwc2 => {}
+        }
+    }
+    /// [`Xhci::events_read`]. A DWC2 has no event ring.
+    pub fn events_read(&self) -> u32 {
+        match self.kind {
+            Kind::Xhci => self.xhci_ref().events_read(),
+            #[cfg(feature = "dwc2")]
+            Kind::Dwc2 => 0,
+        }
+    }
+
     pub fn ports(&self) -> u8 {
         each!(self, c => c.ports())
     }
@@ -171,6 +188,10 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
             Kind::Dwc2 => false,
         }
     }
+    /// A reset is under way ([`Xhci::resetting`]).
+    pub fn resetting(&self) -> bool {
+        self.as_xhci().is_some_and(|x| x.resetting())
+    }
     /// Devices of the reset controller have been removed ([`Xhci::ack_reset`]).
     pub fn ack_reset(&mut self) {
         match self.kind {
@@ -178,6 +199,13 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
             #[cfg(feature = "dwc2")]
             Kind::Dwc2 => {}
         }
+    }
+    /// Port `port` held a device and had seen no change when the last reset began ([`Xhci::steady_before_reset`]).
+    pub fn steady_before_reset(&self, port: u8) -> bool {
+        self.as_xhci().is_some_and(|x| x.steady_before_reset(port))
+    }
+    pub fn reset_began_us(&self) -> u64 {
+        self.as_xhci().map_or(0, |x| x.reset_began_us())
     }
     pub fn dma_mask(&self) -> u64 {
         each!(self, c => c.dma_mask())
@@ -215,8 +243,28 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
     pub fn enable_slot(&mut self) -> Result<u8, Error> {
         each_mut!(self, c => c.enable_slot())
     }
-    pub fn address_device(&mut self, slot: u8, params: SlotParams, ep0_mps: u16) -> Result<(), Error> {
-        each_mut!(self, c => c.address_device(slot, params, ep0_mps))
+    /// Give the device its address. [`Hc::address_poll`] has the answer.
+    pub fn address_begin(&mut self, slot: u8, params: SlotParams, ep0_mps: u16) -> Result<(), Error> {
+        match self.kind {
+            Kind::Xhci => self.xhci_mut().address_begin(slot, params, ep0_mps),
+            // Its SET_ADDRESS is a transfer the driver waits out.
+            #[cfg(feature = "dwc2")]
+            Kind::Dwc2 => self.dwc2_mut().address_device(slot, params, ep0_mps),
+        }
+    }
+    pub fn address_poll(&mut self) -> Option<Result<(), Error>> {
+        match self.kind {
+            Kind::Xhci => self.xhci_mut().address_poll(),
+            #[cfg(feature = "dwc2")]
+            Kind::Dwc2 => Some(Ok(())),
+        }
+    }
+    pub fn address_cancel(&mut self) {
+        match self.kind {
+            Kind::Xhci => self.xhci_mut().address_cancel(),
+            #[cfg(feature = "dwc2")]
+            Kind::Dwc2 => {}
+        }
     }
     pub fn update_slot(&mut self, slot: u8, params: SlotParams) -> Result<(), Error> {
         each_mut!(self, c => c.update_slot(slot, params))
@@ -238,6 +286,34 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
     }
     pub fn queue_td(&mut self, ep: u16, spec: TdSpec) -> Result<(), Error> {
         each_mut!(self, c => c.queue_td(ep, spec))
+    }
+    /// [`Xhci::port_link`], [`Xhci::pause_slot`] and [`Xhci::resume_slot`]. A DWC2 suspends nothing.
+    pub fn port_link(&mut self, port: u8, pls: u32) {
+        if self.kind == Kind::Xhci {
+            self.xhci_mut().port_link(port, pls);
+        }
+    }
+    pub fn pause_slot(&mut self, slot: u8) {
+        if self.kind == Kind::Xhci {
+            self.xhci_mut().pause_slot(slot);
+        }
+    }
+    pub fn resume_slot(&mut self, slot: u8) {
+        if self.kind == Kind::Xhci {
+            self.xhci_mut().resume_slot(slot);
+        }
+    }
+    /// [`Xhci::max_streams`]. A DWC2 is USB 2 and has none.
+    pub fn max_streams(&self) -> u8 {
+        self.as_xhci().map_or(0, |x| x.max_streams())
+    }
+    /// [`Xhci::cancel_stream`].
+    pub fn cancel_stream(&mut self, ep: u16, stream: u16) -> Result<(), Error> {
+        match self.kind {
+            Kind::Xhci => self.xhci_mut().cancel_stream(ep, stream),
+            #[cfg(feature = "dwc2")]
+            Kind::Dwc2 => Err(Error::Invalid),
+        }
     }
     pub fn recover_halted(&mut self) -> usize {
         each_mut!(self, c => c.recover_halted())

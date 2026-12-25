@@ -8,30 +8,33 @@
 
 use azos_abi::version::Version;
 use super::elf_bounds::{
-    AbiRefusal, check_native_layout, check_relocs, entry_align, fill_runs, page_copy, parse_header, read_loaded, relative_type,
-    ImageParams, PageCopy, RelocReject, SegLimits, SegReject, SegWalk, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN,
-    ET_EXEC,    PT_DYNAMIC, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE,
+    AbiRefusal, check_native_layout, check_relocs, entry_align, landing_pads, pads_verdict, PadsVerdict, fill_runs, page_copy, parse_header, read_loaded, relative_type,
+    ImageParams, IsaRefusal, PageCopy, RelocReject, SegLimits, SegReject, SegWalk, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN,
+    ET_EXEC,    PT_DYNAMIC, PT_GNU_PROPERTY, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE,
 };
 
 const MACHINES: [u16; 3] = [EM_RISCV, EM_AARCH64, EM_X86_64];
 const R: u32 = 4;
 const RX: u32 = 5;
 const RW: u32 = 6;
+/// `EF_RISCV_RVC`.
+const RV_IMAC: u32 = 1;
 const ABI_TYPE: u32 = 0x4157;
 const ABI_TYPE_PRE_V1: u32 = 0x4156;
-const ABI: Version = Version::new(1, 2);
+const ABI: Version = Version::new(1, 3);
 const SYSIMAGE_TYPE: u32 = 0x4158;
 
 pub(super) fn params(machine: u16, refuse_exec_headers: bool) -> ImageParams {
     ImageParams {
         machine,
+        isa_flags: if machine == EM_RISCV { RV_IMAC } else { 0 },
         limits: SegLimits { guard_limit: 0x1_0000, low_max: 0x0200_0000, page_size: 4096 },
         refuse_exec_headers,
         abi_note_type: ABI_TYPE,
         abi_note_type_pre_v1: ABI_TYPE_PRE_V1,
         abi: ABI,
         sysimage_note_type: SYSIMAGE_TYPE,
-        sysimage: None,
+        sysimages: [None; 2],
         foreign_dyn: None,
         aslr_delta: 0,
     }
@@ -60,6 +63,7 @@ pub(super) fn image(machine: u16, entry: u64, phs: &[Ph], len: usize) -> Vec<u8>
         b[o + 16..o + 24].copy_from_slice(&va.to_le_bytes());
         b[o + 32..o + 40].copy_from_slice(&fsz.to_le_bytes());
         b[o + 40..o + 48].copy_from_slice(&msz.to_le_bytes());
+        b[o + 48..o + 56].copy_from_slice(&0x1_0000u64.to_le_bytes());
     }
     b
 }
@@ -83,6 +87,31 @@ fn a_foreign_machine_is_refused() {
         for expect in MACHINES {
             assert_eq!(parse_header(&img, expect).is_some(), m == expect, "image {m:#x} read as {expect:#x}");
         }
+    }
+}
+
+/// Soft-float code runs anywhere; double needs F and D; the rest has no machine.
+#[test]
+fn isa_flags_admission() {
+    const RV_GC: u32 = 5;
+    for (e_flags, imac, gc) in [
+        (0u32, None, None), (1, None, None), (5, Some(4), None), (4, Some(4), None), (2, Some(2), Some(2)), (3, Some(2), Some(2)),
+        (6, Some(6), Some(2)), (8, Some(8), Some(8)), (0x11, Some(0x10), Some(0x10)), (0x8000_0001, Some(0x8000_0000), Some(0x8000_0000)),
+    ] {
+        let mut img = text(EM_RISCV, 0x20_0000);
+        img[48..52].copy_from_slice(&e_flags.to_le_bytes());
+        let hdr = parse_header(&img, EM_RISCV).expect("the header parses");
+        for (allowed, more) in [(RV_IMAC, imac), (RV_GC, gc)] {
+            let mut w = SegWalk::new(&img, img.len(), hdr, ImageParams { isa_flags: allowed, ..params(EM_RISCV, true) });
+            let first = w.next().expect("a segment or a refusal");
+            let want = more.map(|bits| WalkReject::Isa(IsaRefusal(bits)));
+            assert_eq!(first.err(), want, "e_flags {e_flags:#x} where {allowed:#x} runs");
+        }
+    }
+    for m in [EM_AARCH64, EM_X86_64] {
+        let mut img = text(m, 0x20_0000);
+        img[48] = 1;
+        assert_eq!(walk(&img, m, true).0, [Err(WalkReject::Isa(IsaRefusal(1)))]);
     }
 }
 
@@ -167,7 +196,7 @@ fn the_abi_note_and_the_stack_request_are_read_from_the_headers() {
     assert!(older.0.iter().all(|s| s.is_ok()) && older.1.native, "an older minor is served");
     let refused = |ty: u32, w: u32| walk(&note(ty, w), m, true).0.last().copied();
     let v = |a, b| Version::new(a, b);
-    assert_eq!(refused(ABI_TYPE, v(1, 3).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Newer(v(1, 3))))));
+    assert_eq!(refused(ABI_TYPE, v(1, ABI.minor + 1).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Newer(v(1, ABI.minor + 1))))));
     assert_eq!(refused(ABI_TYPE, v(2, 0).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Major(v(2, 0))))));
     assert_eq!(refused(ABI_TYPE, v(0, 2).to_word()), Some(Err(WalkReject::Abi(AbiRefusal::Major(v(0, 2))))));
     // No note is no refusal, and not native.
@@ -201,6 +230,25 @@ fn an_executable_segment_over_the_headers_is_refused_only_when_asked() {
         let img = image(m, 0x20_0000, &[(PT_LOAD, RX, 0, 0x20_0000, 0x1000, 0x1000)], 0x2000);
         assert_eq!(walk(&img, m, true).0, vec![Err(WalkReject::Segment(SegReject::ExecMapsHeaders))]);
         assert!(walk(&img, m, false).0.iter().all(|s| s.is_ok()));
+    }
+}
+
+/// Canary: `elf-under-aligned-canary` accepts an image linked for a smaller page than the kernel's.
+#[test]
+fn smaller_page_link_refused() {
+    for m in MACHINES {
+        for page in [0x1000usize, 0x4000, 0x1_0000] {
+            for align in [0u64, 1, 0x800, 0x1000, 0x4000, 0x1_0000, 0x20_0000] {
+                let mut img = text(m, 0x20_0000);
+                img[64 + 48..64 + 56].copy_from_slice(&align.to_le_bytes());
+                let mut p = params(m, true);
+                p.limits.page_size = page;
+                let hdr = parse_header(&img, m).expect("the header parses");
+                let got = SegWalk::new(&img, img.len(), hdr, p).next().expect("one segment").map(|_| ());
+                let want = if align >= page as u64 { Ok(()) } else { Err(WalkReject::Segment(SegReject::UnderAligned)) };
+                assert_eq!(got, want, "p_align {align:#x} on a page of {page:#x}");
+            }
+        }
     }
 }
 
@@ -492,5 +540,70 @@ fn foreign_relocs_are_unread() {
         assert_eq!(check_relocs(&img, hdr, m, false, &mut |_, _| { reads += 1; false }), Ok(0));
         assert_eq!(reads, 0);
         assert!(relocatable(&img, m).is_err());
+    }
+}
+
+/// An image whose GNU property note holds `props`, `(type, data)` each padded to 8 bytes.
+fn with_properties(machine: u16, props: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut desc = Vec::new();
+    for (ty, data) in props {
+        desc.extend(ty.to_le_bytes());
+        desc.extend((data.len() as u32).to_le_bytes());
+        desc.extend(*data);
+        desc.resize(desc.len().next_multiple_of(8), 0);
+    }
+    let mut note = [4, desc.len() as u32, 5].map(u32::to_le_bytes).concat();
+    note.extend(b"GNU\0");
+    note.extend(desc);
+    let len = note.len() as u64;
+    let mut img = image(machine, 0x20_0010, &[(PT_LOAD, RX, 0x1000, 0x20_0000, 0x100, 0x100), (PT_GNU_PROPERTY, R, 0x800, 0, len, len)], 0x2000);
+    img[0x800..0x800 + note.len()].copy_from_slice(&note);
+    img
+}
+
+fn pads(img: &[u8], machine: u16) -> Option<bool> {
+    landing_pads(img, parse_header(img, machine).expect("the header parses"))
+}
+
+/// The property type is the machine's, the bit is the first one, and other properties are passed over.
+#[test]
+fn landing_pads_from_property() {
+    for (m, ty) in [(EM_AARCH64, 0xc000_0000u32), (EM_RISCV, 0xc000_0000), (EM_X86_64, 0xc000_0002)] {
+        assert_eq!(pads(&text(m, 0x20_0000), m), Some(false), "no note");
+        for (bits, want) in [(0u32, false), (1, true), (2, false), (7, true)] {
+            assert_eq!(pads(&with_properties(m, &[(ty, &bits.to_le_bytes())]), m), Some(want), "machine {m:#x} bits {bits}");
+        }
+        let other: (u32, &[u8]) = (0xc000_8002, &[1, 0, 0, 0]);
+        assert_eq!(pads(&with_properties(m, &[other]), m), Some(false));
+        assert_eq!(pads(&with_properties(m, &[(1, &[9; 5]), other, (ty, &[1, 0, 0, 0])]), m), Some(true));
+    }
+}
+
+/// A note that is there and does not read says nothing the loader may act on.
+#[test]
+fn damaged_properties_refused() {
+    let m = EM_AARCH64;
+    let good = with_properties(m, &[(0xc000_0000, &[1, 0, 0, 0])]);
+    assert_eq!(pads(&good, m), Some(true));
+    let broken = |at: usize, v: u32| {
+        let mut b = good.clone();
+        b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        pads(&b, m)
+    };
+    for (at, v, what) in [
+        (0x800, 5, "name length"), (0x804, 64, "descriptor past the segment"), (0x804, 10, "property cut short"), (0x808, 1, "note type"),
+        (0x80c, 0, "name"), (0x814, 8, "property size"), (0x814, u32::MAX, "size past the end"),
+        (64 + 56 + 8, 0x1ff0, "note past the file"), (64 + 56 + 32, 8, "segment shorter than a note"),
+    ] {
+        assert_eq!(broken(at, v), None, "{what}");
+    }
+    let mut twice = good.clone();
+    twice[64..64 + 56].copy_from_slice(&good[64 + 56..64 + 112]);
+    assert_eq!(pads(&twice, m), None, "two notes");
+    let verdict = |img: &[u8], refuse| pads_verdict(img, parse_header(img, m).unwrap(), refuse);
+    assert_eq!((verdict(&twice, false), verdict(&twice, true)), (PadsVerdict::PlainUnread, PadsVerdict::Refuse));
+    for refuse in [false, true] {
+        assert_eq!(verdict(&good, refuse), PadsVerdict::Guard);
+        assert_eq!(verdict(&text(m, 0x20_0000), refuse), PadsVerdict::Plain, "no note claims nothing and is never refused");
     }
 }

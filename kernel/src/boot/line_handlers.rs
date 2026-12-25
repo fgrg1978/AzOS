@@ -38,12 +38,19 @@ pub(crate) fn bind(line: u32, func: HandlerFn, flags: u32) -> bool {
 
 /// [`bind`] for a message-signalled vector: a vector cannot be masked, so a refusal is only recorded.
 pub(crate) fn bind_vector(token: u32, func: HandlerFn) {
+    let _ = serve_vector(token, func);
+}
+
+/// [`bind_vector`] for a caller that looks at its device itself when the answer is `false`: nobody serves the vector.
+pub(crate) fn serve_vector(token: u32, func: HandlerFn) -> bool {
     if !SERVED {
-        return;
+        return true;
     }
-    if let Err((why, _)) = register(vector_hwirq(token), token, func, 0) {
+    let done = register(vector_hwirq(token), token, func, 0);
+    if let Err((why, _)) = done {
         azos_records::kerr!("[IRQ] vector {} has no handler ({})", token, why);
     }
+    done.is_ok()
 }
 
 /// The refusal, and whether it leaves the line with no handler at all.
@@ -122,7 +129,7 @@ fn net_vector(token: u32) -> Option<bool> {
 }
 
 fn net_pci_vector(token: u32) -> Option<bool> {
-    azos_drv_net::net_queue::pci_msi_irq(token).then(crate::net_msi_wake)
+    azos_drv_net::net_queue::pci_msi_irq(token).map(crate::net_queue_wake)
 }
 
 /// The kill switch's GPIO edge: acknowledged and masked at the controller, its task woken to sample, latch and stop. Never run on the IRQ thread: it would add a wake to the stop's latency.
@@ -144,6 +151,13 @@ pub(crate) fn register_vectors() {
     #[cfg(feature = "ahci")]
     if let Some(t) = azos_drv_block::ahci::msi_token() {
         bind_vector(t, azos_drv_block::ahci::msi_irq);
+    }
+    if let Some(t) = azos_drv_virtio::virtio::blk::msi_token() {
+        bind_vector(t, azos_drv_virtio::virtio::blk::msi_irq);
+    }
+    #[cfg(feature = "fb-generic")]
+    if let Some(t) = azos_drv_virtio::virtio::gpu::msi_token() {
+        bind_vector(t, super::gpu_irq::msi);
     }
     #[cfg(feature = "virtio-snd")]
     if let Some(t) = azos_drv_virtio::virtio::snd::msi_token() {

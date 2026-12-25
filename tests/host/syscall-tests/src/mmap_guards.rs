@@ -852,6 +852,53 @@ fn teardown_skips_unowned_frames() {
     assert_eq!(pmm::frame_state(reserved), Some(F_FREE));
 }
 
+static ENDED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// One page of a space whose frame no free takes: what `end` does to the space ends these Domains, and whether the machine halts.
+fn refused_free(end: impl FnOnce(usize)) -> (Vec<u32>, bool) {
+    use azos_mm::pmm;
+    let pt = fresh_user_pt();
+    let rw = PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW };
+    let page = a_page();
+    azos_mm::vmm::map(pt, 0x2_0000, page, rw).unwrap();
+    pmm::shim_spoil(page);
+    pmm::set_end_program_hook(|key| ENDED.lock().unwrap().push(key));
+    ENDED.lock().unwrap().clear();
+    let bad = pmm::bad_frees().0;
+    let halted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| end(pt))).is_err();
+    assert_eq!(pmm::bad_frees(), (bad + 1, page), "the free was not refused");
+    (core::mem::take(&mut *ENDED.lock().unwrap()), halted)
+}
+
+/// **A refused free in a space that is not the running one ends the Domain it was the space of, or halts.** The old space of an exec
+/// and one that exits name their Domain; the undo of an image that never ran is the kernel's. Nothing goes unanswered.
+/// Mutants `teardown-names-nobody`, `munmap-names-nobody`, `abort-names-nobody`, with `PMM_BAD_FREE_HALT` on.
+#[test]
+fn refused_teardown_names_its_owner() {
+    use azos_mm::{pmm::Books, vmm};
+    let _g = serial();
+    let halts = azos_limits::PMM_BAD_FREE_HALT;
+    let ends = halts || azos_limits::PMM_BAD_FREE_END_DOMAIN;
+    let told = |key: u32| (if ends { vec![key] } else { vec![] }, false);
+    let gone = |pt| { let _ = vmm::destroy_user_pagetable_of(pt, Books::Domain(7)); };
+    assert_eq!(refused_free(gone), told(7), "an exec or an exit");
+    let undone = |pt| { let _ = vmm::destroy_user_pagetable(pt); };
+    assert_eq!(refused_free(undone), (vec![], halts), "an undo");
+    let unmapped = |pt| { vmm::unmap_user_range_and_free_tracking(pt, 0x2_0000, 0x2_0000 + PAGE_SIZE, &mut [], Books::Domain(9)); };
+    assert_eq!(refused_free(unmapped), told(9), "a munmap");
+    let aborted = |pt| vmm::freeze_user_range(pt, 0x2_0000, 0x2_0000 + PAGE_SIZE).expect("frozen").abort(Books::Domain(5));
+    assert_eq!(refused_free(aborted), told(5), "a module that is refused");
+}
+
+/// The pages of a refused module are the caller's, so no refusal frees them in the kernel's books.
+/// Mutant `module-refusal-kernels`.
+#[test]
+fn module_refusals_name_the_caller() {
+    const OPS: &str = include_str!("../../../../crates/core/syscall/src/module_ops.rs");
+    assert_eq!(OPS.matches("own_books()").count(), 4);
+    assert!(!OPS.contains("unmap_user_range_and_free("));
+}
+
 /// `translate` reports None both before and after, which is why removing the `unmap` gate fired no canary.
 #[test]
 fn munmap_cannot_write_over_an_empty_slot_of_a_shared_kernel_table() {
@@ -1162,6 +1209,56 @@ fn device_windows_replay_device_mapping() {
     azos_arch::mmu::svpbmt_select(false, false);
     assert_eq!(kernel, Some(MemType::Device), "the kernel's leaf of the UART window");
     assert_eq!(replayed, Some(MemType::Device), "the task table's replayed leaf");
+}
+
+/// Canary `mmio-any-leaf-canary`: `vmm::window_page_fits` answers `true`, and the middle page keeps the RAM frame.
+#[test]
+fn a_device_window_over_another_frame_is_refused_whole() {
+    use azos_common::error::KernelError;
+    let _g = serial();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    let kpt = azos_mm::vmm::kernel_pagetable();
+    let ram = a_page();
+    azos_mm::vmm::map(kpt, UART + PAGE_SIZE, ram, PagePerms::KERNEL_RW).unwrap();
+    assert_eq!(azos_mm::vmm::map_mmio_region(UART, 3 * PAGE_SIZE), Err(KernelError::AlreadyMapped));
+    for va in [UART, UART + 2 * PAGE_SIZE] {
+        assert_eq!(azos_mm::vmm::translate(kpt, va), None, "a refused window maps nothing");
+    }
+    assert_eq!(azos_mm::vmm::translate(kpt, UART + PAGE_SIZE), Some(ram));
+    let upt = azos_mm::pmm::alloc_page().unwrap().as_usize();
+    assert_eq!(azos_mm::vmm::map_recorded_mmio_into(upt), 0, "a refused window leaves no record");
+    azos_mm::vmm::map_mmio_region(UART, PAGE_SIZE).unwrap();
+    azos_mm::vmm::map_mmio_region(UART, 2 * PAGE_SIZE).unwrap_err();
+    azos_mm::vmm::map_mmio_region(CLINT, PAGE_SIZE).unwrap();
+    azos_mm::vmm::map_mmio_region(CLINT, 2 * PAGE_SIZE).expect("the first page is this window already");
+}
+
+/// Canary as above. The frame is right and the type is not: RAM's own identity leaf.
+#[test]
+fn a_device_window_over_a_cacheable_leaf_is_refused() {
+    use azos_common::error::KernelError;
+    let _g = serial();
+    azos_arch::mmu::svpbmt_select(true, true);
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    azos_mm::vmm::map(azos_mm::vmm::kernel_pagetable(), UART, UART, PagePerms::KERNEL_RW).unwrap();
+    let r = azos_mm::vmm::map_mmio_region(UART, PAGE_SIZE);
+    azos_arch::mmu::svpbmt_select(false, false);
+    assert_eq!(r, Err(KernelError::AlreadyMapped));
+}
+
+/// The page tables mask the root index: past the reach a window would wrap onto a low address.
+#[test]
+fn a_device_window_past_the_reach_is_refused() {
+    use azos_common::error::KernelError;
+    const REACH: usize = <azos_arch::ArchImpl as azos_arch::ArchPlatform>::DEVICE_REACH;
+    let _g = serial();
+    azos_mm::vmm::init(azos_mm::shim_arena_base(), PAGE_SIZE).unwrap();
+    let kpt = azos_mm::vmm::kernel_pagetable();
+    azos_mm::vmm::map_mmio_region(REACH - PAGE_SIZE, PAGE_SIZE).unwrap();
+    for (base, len) in [(REACH - PAGE_SIZE, 2 * PAGE_SIZE), (REACH, PAGE_SIZE), (2 * REACH + UART, PAGE_SIZE), (usize::MAX - 10, PAGE_SIZE)] {
+        assert_eq!(azos_mm::vmm::map_mmio_region(base, len), Err(KernelError::InvalidArg), "{base:#x}");
+    }
+    assert_eq!(azos_mm::vmm::translate(kpt, UART), None, "no wrapped leaf");
 }
 
 /// The level-0 slot of `va`, as an address of the host arena.

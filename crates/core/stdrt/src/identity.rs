@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static LABEL: AtomicU64 = AtomicU64::new(0);
 
-/// The label of this process's Domain: one number for all its threads, never given to another process before a reboot.
+/// The label of this process's Domain: one number for all its threads, never given to another process.
 /// It is for a log or a file name; no call takes it. 0 when the page that holds it could not be mapped.
 pub fn process_label() -> u64 {
     let known = LABEL.load(Ordering::Relaxed);

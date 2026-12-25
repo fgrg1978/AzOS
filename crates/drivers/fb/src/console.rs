@@ -3,6 +3,7 @@
 //! UART console mirror (Kconfig `FB_CONSOLE`). [`mirror`] can run in an interrupt, so it try-locks and drops the line when the grid is busy (counted by [`dropped`]).
 
 use crate::grid::Grid;
+use crate::trusted;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -20,6 +21,44 @@ static DROPPED: AtomicU32 = AtomicU32::new(0);
 
 fn try_lock() -> bool {
     LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+}
+
+/// Draw the dirty cells around the trusted plane. The rectangle to commit, if any. LOCK held.
+fn flush(grid: &mut Grid<COLS, ROWS>) -> Option<crate::Rect> {
+    let surf = crate::surface()?;
+    let (fg, bg) = crate::colours(&surf.fmt);
+    let mut drawn = grid.dirty_pixels();
+    while let Some(r) = drawn {
+        let cut = trusted::cut();
+        grid.flush(&crate::pixel::Surface { hole: cut.hole, ..surf }, fg, bg);
+        if !trusted::moved(cut) {
+            break;
+        }
+        trusted::restamp(r);
+        grid.dirty.all = true;
+        drawn = grid.dirty_pixels();
+    }
+    drawn
+}
+
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+/// The whole grid is drawn again, what the trusted plane covered included.
+pub(crate) fn repaint() {
+    crate::owe_redraw();
+    // Busy: whoever prints the next line draws it.
+    if try_lock() {
+        // SAFETY: LOCK held.
+        let grid = unsafe { &mut *GRID.0.get() };
+        grid.dirty.all |= crate::take_redraw();
+        let drawn = flush(grid);
+        LOCK.store(false, Ordering::Release);
+        if let Some(r) = drawn {
+            crate::flip(r);
+        }
+    }
 }
 
 /// Size the grid for the framebuffer and start mirroring. `None` without a framebuffer.
@@ -57,9 +96,8 @@ pub fn attach_screen(p: azos_input_wire::screen::Publisher) -> bool {
     let grid = unsafe { &mut *GRID.0.get() };
     grid.attach_screen(p);
     // Leave a display server's picture alone. The grid is drawn when that server lets go (`resume_console`).
-    if let Some(surf) = crate::surface().filter(|_| !crate::console_retired()) {
-        let (fg, bg) = crate::colours(&surf.fmt);
-        grid.flush(&surf, fg, bg);
+    if !crate::console_retired() {
+        let _ = flush(grid);
     }
     LOCK.store(false, Ordering::Release);
     true
@@ -75,7 +113,7 @@ pub fn mirror(bytes: &[u8], draw: bool) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    if let Some(surf) = crate::surface() {
+    if crate::surface().is_some() {
         // SAFETY: LOCK held.
         let grid = unsafe { &mut *GRID.0.get() };
         grid.put_bytes(bytes);
@@ -85,9 +123,7 @@ pub fn mirror(bytes: &[u8], draw: bool) {
             grid.dirty.all = true;
         }
         if draw {
-            let (fg, bg) = crate::colours(&surf.fmt);
-            let drawn = grid.dirty_pixels();
-            grid.flush(&surf, fg, bg);
+            let drawn = flush(grid);
             LOCK.store(false, Ordering::Release);
             // Unlock first. The flip hook may print, and that print should take the mirror instead of being counted in `dropped`.
             if let Some(r) = drawn {

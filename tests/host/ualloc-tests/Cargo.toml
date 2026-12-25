@@ -21,6 +21,7 @@ ualloc-tcache-exit-canary = ["azos_ualloc/tcache-exit-canary"]
 azos_rt_core = { path = "../../../crates/core/rt-core" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_crng = { path = "../../../crates/core/crypto/crng" }
+# tests/native_seed.rs compiles `crates/core/libsys/src/pure.rs`.
 azos_ualloc = { path = "../../../userspace/lib/ualloc" }
 
 [profile.release]

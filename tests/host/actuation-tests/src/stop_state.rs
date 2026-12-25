@@ -109,8 +109,9 @@ fn newest() -> Option<(u32, StopState)> {
     with(|m| newest_state(decode(&m.copies[0]), decode(&m.copies[1])))
 }
 
-fn pin(b: u8) -> [u8; OPERATOR_KEY_FP_BYTES] {
-    [b; OPERATOR_KEY_FP_BYTES]
+/// The sequence uses all of its 24 bits.
+fn pin(b: u8) -> OperatorPin {
+    OperatorPin { fp: [b; OPERATOR_KEY_FP_BYTES], sequence: u32::from(b) << 16 | 0x0102 }
 }
 
 const STOP: u8 = crate::estop::ESTOP_ACTION_LOOP_STALL;

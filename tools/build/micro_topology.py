@@ -12,7 +12,9 @@ signature over it (tools/sign/gen_config_sig.py), made with the TEST key unless
 (`include_bytes!`) and verifies them at boot, as the main kernel verifies
 the files on its volume.
 
-Usage: tools/build/micro_topology.py <out dir> [--priv KEY]
+Usage: tools/build/micro_topology.py <out dir> [--priv KEY | --unsigned]
+
+--unsigned writes the two topology files alone and reads no key: for a check of the rules, which parses them.
 """
 
 import argparse
@@ -32,6 +34,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("out")
     ap.add_argument("--priv", default=os.path.join(ROOT, "tools/keys/test_priv.bin"))
+    ap.add_argument("--unsigned", action="store_true")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     sched = open(os.path.join(SRC, "SCHED.TOM"), "rb").read()
@@ -41,6 +44,8 @@ def main() -> int:
     caps_path = os.path.join(args.out, "CAPS.TOM")
     open(caps_path, "wb").write(caps)
     open(os.path.join(args.out, "SCHED.TOM"), "wb").write(sched)
+    if args.unsigned:
+        return 0
     subprocess.run(
         [sys.executable, os.path.join(ROOT, "tools/sign/gen_config_sig.py"), caps_path,
          "--priv", args.priv, "--out", os.path.join(args.out, "CAPS.SIG")],

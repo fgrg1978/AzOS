@@ -447,17 +447,23 @@ fn weak_seed_policy() {
     assert!(h.sys().notes[0].contains("weak process seed"));
 }
 
+/// **A busy generator is waited for.** Another thread holds it: the first allocation sleeps until it is free, and never answers that
+/// memory ran out. One that is never free is a fault with its name.
+/// Mutant `ualloc-busy-not-waited`.
 #[test]
-fn busy_seed_retries() {
+fn busy_seed_is_waited_for() {
     for seed_required in [false, true] {
         let mut h = heap(Config { seed_required, ..hardened() }, Some(5));
-        h.sys().seed_status = SeedStatus::Busy;
-        assert!(h.alloc(48, 8).is_null());
-        assert!(h.sys().mapped.is_empty());
-        assert!(h.sys().notes.is_empty());
-        h.sys().seed_status = SeedStatus::Strong;
-        assert!(!h.alloc(48, 8).is_null());
+        h.sys().busy_naps = 3;
+        assert!(!h.alloc(48, 8).is_null(), "told the program that memory ran out");
+        assert_eq!(h.sys().naps, 3);
         assert!(h.stats().seeded);
+        assert!(h.sys().notes.is_empty());
+
+        let mut h = heap(Config { seed_required, ..hardened() }, Some(5));
+        h.sys().busy_naps = u32::MAX;
+        assert!(is(fault_of(|| h.alloc(48, 8)), Fault::SeedMissing));
+        assert!(h.sys().mapped.is_empty());
     }
 }
 
@@ -505,6 +511,25 @@ fn blocks_have_guards_and_the_class_table_is_checked() {
     let &(base, len) = h.sys().mapped.last().unwrap();
     assert!(h.sys().guard_pages.contains(&(base - PAGE)) && len == 16 * 1024 && p as usize >= base && (p as usize) < base + len);
     assert!(h.sys().guard_pages.contains(&(base + len)));
+}
+
+/// The engine asks the system for the page size: every map is a multiple of it, the table's included, and a class block
+/// smaller than a page takes a whole one.
+#[test]
+fn maps_follow_the_kernels_page() {
+    for page in [4096, 16 * 1024, 64 * 1024] {
+        let mut model = Model::new(Some(1));
+        model.page = page;
+        let mut h = H::new(model, plain());
+        let small = h.alloc(8, 8);
+        assert_eq!(h.sys().mapped.last().unwrap().1, page.max(16 * 1024), "page {page}");
+        let large = h.alloc(LARGE_SIZE, page);
+        assert!(!large.is_null() && large as usize % page == 0, "page {page}");
+        assert!(h.alloc(8, 2 * page).is_null(), "page {page}: no alignment past a page");
+        assert!(h.sys().mapped.iter().all(|&(base, len)| base % page == 0 && len % page == 0), "page {page}");
+        h.free(small, None);
+        h.free(large, None);
+    }
 }
 
 #[test]

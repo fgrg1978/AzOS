@@ -93,51 +93,6 @@ impl RcInput {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub enum FlightMode {
-    Disarmed,
-    /// Sticks go to the mixer. Rate loop only.
-    Manual,
-    /// Sticks are target angles. Angle loop over the rate loop.
-    Stabilize,
-    /// Not wired. The flight task never calls `FlightPid::update_alt`, so this mode flies like Stabilize.
-    AltHold,
-    /// Not wired. The flight task never calls `position::PositionController`, so the last roll, pitch, and throttle on `CH_FLIGHT_TARGET` is what flies.
-    PosHold,
-    Auto,
-    RTL,
-    Land,
-}
-
-impl FlightMode {
-    pub fn name(&self) -> &'static str {
-        match self {
-            FlightMode::Disarmed  => "Disarmed",
-            FlightMode::Manual    => "Manual",
-            FlightMode::Stabilize => "Stabilize",
-            FlightMode::AltHold   => "AltHold",
-            FlightMode::PosHold   => "PosHold",
-            FlightMode::Auto      => "Auto",
-            FlightMode::RTL       => "RTL",
-            FlightMode::Land      => "Land",
-        }
-    }
-
-    pub fn from_str(s: &[u8]) -> Option<FlightMode> {
-        match s {
-            b"disarmed"  | b"off"  => Some(FlightMode::Disarmed),
-            b"manual"              => Some(FlightMode::Manual),
-            b"stabilize" | b"stab" => Some(FlightMode::Stabilize),
-            b"althold"   | b"alt"  => Some(FlightMode::AltHold),
-            b"poshold"   | b"pos"  => Some(FlightMode::PosHold),
-            b"auto"                => Some(FlightMode::Auto),
-            b"rtl"                 => Some(FlightMode::RTL),
-            b"land"                => Some(FlightMode::Land),
-            _ => None,
-        }
-    }
-}
-
 static STATE: arm_state::ArmState = arm_state::ArmState::new();
 static FLIGHT_MODE: AtomicU8 = AtomicU8::new(0);
 
@@ -258,7 +213,7 @@ pub fn mixer_floor() -> u16 {
 }
 
 pub mod failsafe;
-pub use failsafe::{check_failsafe, companion_throttle, gate_refuses, flight_failsafe, handoff_action, leaves_ground, refusal_is_failure, stick_lean, sticks_ask_disarm, stopped_under, StickDisarm, throttle_all, ticks_to_us, ATTITUDE_STALE_US, rc_frame_is_fresh_input, arm_allowed, rc_link_usable, ARM_THROTTLE_MAX_US, rc_publish_stamp, rc_publish_step, FailsafeAction, ARM_LINK_US, LAND_THROTTLE, RC_LOST_US, RTL_THROTTLE, STEER_THROTTLE};
+pub use failsafe::{check_failsafe, handback_mode, FlightMode, companion_throttle, gate_refuses, flight_failsafe, handoff_action, leaves_ground, refusal_is_failure, stick_lean, sticks_ask_disarm, stopped_under, StickDisarm, throttle_all, ticks_to_us, ATTITUDE_STALE_US, rc_frame_is_fresh_input, arm_allowed, sticks_match, rc_link_usable, ARM_THROTTLE_MAX_US, rc_publish_stamp, rc_publish_step, FailsafeAction, ARM_LINK_US, LAND_THROTTLE, RC_LOST_US, RTL_THROTTLE, STEER_THROTTLE};
 
 /// Stick order on a mode-2 receiver. Roll, pitch, throttle, yaw, then mode and an aux channel.
 pub const RC_CH_ROLL:     usize = 0;

@@ -6,23 +6,35 @@ use azos_dtb::{dtb_devices, DtDevice};
 
 // The blob builder of the framebuffer tests lives in `tests`; the nodes
 // here are built by hand with the same layout.
-fn be32(v: u32) -> Vec<u8> { v.to_be_bytes().to_vec() }
-fn be64(v: u64) -> Vec<u8> { v.to_be_bytes().to_vec() }
-fn cstr(s: &str) -> Vec<u8> { let mut v = s.as_bytes().to_vec(); v.push(0); v }
+pub(crate) fn be32(v: u32) -> Vec<u8> { v.to_be_bytes().to_vec() }
+pub(crate) fn be64(v: u64) -> Vec<u8> { v.to_be_bytes().to_vec() }
+pub(crate) fn cstr(s: &str) -> Vec<u8> { let mut v = s.as_bytes().to_vec(); v.push(0); v }
 
-struct B { structs: Vec<u8>, strings: Vec<u8> }
+pub(crate) struct B {
+    structs: Vec<u8>,
+    strings: Vec<u8>,
+    /// The memory reservation block's entries.
+    pub(crate) reserve: Vec<(u64, u64)>,
+}
+/// The entries and the zero one that ends the block.
+fn reservation_block(entries: &[(u64, u64)]) -> Vec<u8> {
+    entries.iter().chain([&(0, 0)]).flat_map(|&(a, s)| [be64(a), be64(s)].concat()).collect()
+}
+
 impl B {
-    fn new() -> Self { B { structs: vec![], strings: vec![] } }
+    /// Bytes of the structure block so far.
+    pub(crate) fn len(&self) -> usize { self.structs.len() }
+    pub(crate) fn new() -> Self { B { structs: vec![], strings: vec![], reserve: vec![] } }
     fn pad(v: &mut Vec<u8>) { while v.len() % 4 != 0 { v.push(0); } }
-    fn begin(&mut self, n: &str) -> &mut Self {
+    pub(crate) fn begin(&mut self, n: &str) -> &mut Self {
         self.structs.extend_from_slice(&1u32.to_be_bytes());
         self.structs.extend_from_slice(n.as_bytes());
         self.structs.push(0);
         Self::pad(&mut self.structs);
         self
     }
-    fn end(&mut self) -> &mut Self { self.structs.extend_from_slice(&2u32.to_be_bytes()); self }
-    fn prop(&mut self, n: &str, v: &[u8]) -> &mut Self {
+    pub(crate) fn end(&mut self) -> &mut Self { self.structs.extend_from_slice(&2u32.to_be_bytes()); self }
+    pub(crate) fn prop(&mut self, n: &str, v: &[u8]) -> &mut Self {
         let off = self.strings.len() as u32;
         self.strings.extend_from_slice(n.as_bytes());
         self.strings.push(0);
@@ -33,9 +45,10 @@ impl B {
         Self::pad(&mut self.structs);
         self
     }
-    fn blob(&mut self) -> Vec<u8> {
+    pub(crate) fn blob(&mut self) -> Vec<u8> {
         self.structs.extend_from_slice(&9u32.to_be_bytes());
-        let off_struct = 40u32;
+        let rsvmap = reservation_block(&self.reserve);
+        let off_struct = 40 + rsvmap.len() as u32;
         let off_strings = off_struct + self.structs.len() as u32;
         let total = off_strings + self.strings.len() as u32;
         let mut h = vec![0u8; 40];
@@ -43,10 +56,12 @@ impl B {
         h[4..8].copy_from_slice(&total.to_be_bytes());
         h[8..12].copy_from_slice(&off_struct.to_be_bytes());
         h[12..16].copy_from_slice(&off_strings.to_be_bytes());
+        h[16..20].copy_from_slice(&40u32.to_be_bytes());
         h[20..24].copy_from_slice(&17u32.to_be_bytes());
         h[24..28].copy_from_slice(&16u32.to_be_bytes());
         h[32..36].copy_from_slice(&(self.strings.len() as u32).to_be_bytes());
         h[36..40].copy_from_slice(&(self.structs.len() as u32).to_be_bytes());
+        h.extend_from_slice(&rsvmap);
         h.extend_from_slice(&self.structs);
         h.extend_from_slice(&self.strings);
         h
@@ -270,6 +285,30 @@ fn deep_tree_is_not_whole() {
     assert_eq!(frames(&tree(15)).0, Some(true));
     assert_eq!(frames(&tree(16)).0, Some(false));
     assert_eq!(unsafe { dtb_devices(tree(16).as_ptr(), &mut |_| {}) }, Some(0), "the device walk is as it was");
+}
+
+/// Canary: read every entry at the offset of the second and the third window repeats it.
+#[test]
+fn every_reg_entry_is_read_and_goes_through_ranges() {
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(2)).prop("#size-cells", &be32(2));
+    b.begin("soc").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1))
+        .prop("ranges", &[be32(0), be64(0x10_0000_0000), be32(0x1000_0000)].concat());
+    b.begin("intc@1000").prop("compatible", &cstr("arm,gic-v3"))
+        .prop("reg", &[be32(0x1000), be32(0x100), be32(0x2000), be32(0x200), be32(0x3000), be32(0x300),
+                       be32(0x2000_0000), be32(0x400)].concat())
+        .end();
+    b.end().end();
+    let blob = b.blob();
+    let mut seen = Vec::new();
+    unsafe {
+        azos_dtb::dtb_devices_with_regs(blob.as_ptr(), &mut |d, reg| {
+            assert_eq!((reg(0), reg(1)), (Some((d.base, d.size)), d.reg2));
+            seen = (0..6).map(reg).collect();
+        })
+    }.expect("walks");
+    assert_eq!(seen, [Some((0x10_0000_1000, 0x100)), Some((0x10_0000_2000, 0x200)), Some((0x10_0000_3000, 0x300)),
+                      None, None, None], "outside every range, then past the property");
 }
 
 /// **A master with no IOMMU is a hole, and one that names an IOMMU is not.**
@@ -826,4 +865,43 @@ fn bus_devices_count_by_kind() {
     hole.note(false, false, ["vendor,mystery-dma"].into_iter());
     assert_eq!(hole.total(), 2);
     assert_eq!(hole.present().collect::<Vec<_>>(), [(DmaMaster::VirtioMmio, 1), (DmaMaster::Ethernet, 1)]);
+}
+
+/// The structure block ends where the header says: what follows it is not a node, even when it reads as one.
+/// Canary `dtb-struct-size-ignored`: the reader goes on to the end of the blob.
+#[test]
+fn structure_block_ends_where_stated() {
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(2)).prop("#size-cells", &be32(2));
+    let dev = |b: &mut B, at: u64| {
+        b.begin("dev").prop("compatible", &cstr("v,dev")).prop("reg", &[be64(at), be64(0x100)].concat()).end();
+    };
+    dev(&mut b, 0x1000);
+    let inside = b.len();
+    dev(&mut b, 0x2000);
+    b.end();
+    let mut blob = b.blob();
+    let bases = |blob: &[u8]| {
+        let mut v = vec![];
+        // SAFETY: the blob is as long as its header says.
+        let read = unsafe { dtb_devices(blob.as_ptr(), &mut |d| v.push(d.base)) };
+        (read, v)
+    };
+    assert_eq!(bases(&blob), (Some(2), vec![0x1000, 0x2000]));
+    blob[36..40].copy_from_slice(&(inside as u32).to_be_bytes());
+    assert_eq!(bases(&blob), (None, vec![0x1000]), "the tree is cut: not whole");
+    // Version 16 states no size.
+    blob[36..40].fill(0);
+    assert_eq!(bases(&blob).0, Some(2));
+}
+
+/// A property is matched by its whole name. Canary `dtb-name-prefix-matches`: `reg-names` is taken for `reg`.
+#[test]
+fn reg_names_is_not_reg() {
+    let mut b = B::new();
+    b.begin("").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(1));
+    b.begin("dev").prop("compatible", &cstr("v,dev")).prop("reg", &[be32(0x1000), be32(0x100)].concat())
+        .prop("reg-names", b"registers\0\0\0").end();
+    b.end();
+    assert_eq!(walk(&b.blob()).1.iter().map(|d| (d.base, d.size)).collect::<Vec<_>>(), [(0x1000, 0x100)]);
 }

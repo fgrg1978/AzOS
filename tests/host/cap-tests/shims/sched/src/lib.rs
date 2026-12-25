@@ -34,6 +34,7 @@ pub fn shim_bind(tid: u32, slot: usize) {
         p.live.retain(|(t, _)| *t != tid);
         p.live.push((tid, slot));
     });
+    domain::forget(((tid & 0xFFFF).max(1) << 16) | slot as u32);
 }
 
 pub fn shim_kill(tid: u32) {
@@ -95,9 +96,80 @@ pub mod domain {
     pub fn live(key: u32) -> u32 {
         u32::from(key != NONE && super::task_domain(index(key)) == key && super::tid_at_slot(index(key)) != 0)
     }
+
+    /// How far an order to take back what was lent got, as `azos_sched::domain` says it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Withdrawal { Open, Ended, LoansLeft }
+
+    struct Order {
+        on: u32,
+        /// The Domain it was given on.
+        top: u32,
+        how: Withdrawal,
+    }
+
+    static ORDERS: std::sync::Mutex<Vec<Order>> = std::sync::Mutex::new(Vec::new());
+    /// Child and parent. One without a row has none.
+    static CHILDREN: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    fn orders<R>(f: impl FnOnce(&mut Vec<Order>) -> R) -> R {
+        f(&mut ORDERS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// `child` was started by `parent`.
+    pub fn shim_child(child: u32, parent: u32) {
+        CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).push((child, parent));
+    }
+
+    /// With `subtree` the children of `top` too, and no further. Two orders never meet here.
+    pub fn order_withdrawal(top: u32, subtree: bool, _meet: &mut dyn FnMut(u32, u32)) {
+        let children = CHILDREN.lock().unwrap_or_else(|e| e.into_inner());
+        let below = children.iter().filter(|&&(_, parent)| subtree && parent == top).map(|&(child, _)| child);
+        orders(|o| {
+            for on in core::iter::once(top).chain(below) {
+                if live(on) != 0 && !o.iter().any(|e| e.on == on) {
+                    o.push(Order { on, top, how: Withdrawal::Open });
+                }
+            }
+        });
+    }
+
+    /// A new Domain has the key: what was ordered on the one before is not on it.
+    pub fn forget(key: u32) {
+        CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(child, parent)| child != key && parent != key);
+        orders(|o| o.retain(|e| e.on != key));
+    }
+
+    pub fn close_out(key: u32) -> bool {
+        orders(|o| o.iter_mut().find(|e| e.on == key).map(|e| e.how = Withdrawal::Ended).is_some())
+    }
+
+    pub fn order_on(key: u32) -> Option<u32> {
+        orders(|o| o.iter().find(|e| e.on == key).map(|e| e.top))
+    }
+
+    pub fn left_loans(key: u32) {
+        orders(|o| o.iter_mut().filter(|e| e.on == key).for_each(|e| e.how = Withdrawal::LoansLeft));
+    }
+
+    /// The order on `top` as the last of those it reached has it.
+    pub fn withdrawal(top: u32) -> Option<(Withdrawal, u32)> {
+        orders(|o| {
+            let order = o.iter().find(|e| e.on == top)?.top;
+            let any = |how| o.iter().any(|e| e.top == order && e.how == how);
+            let how = [Withdrawal::Open, Withdrawal::LoansLeft].into_iter().find(|&h| any(h)).unwrap_or(Withdrawal::Ended);
+            Some((how, order))
+        })
+    }
 }
 
-/// No task runs here, so there is no current slot.
+static RUNNING: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+
+/// The task that runs from now on; none does before.
+pub fn shim_run(task: Option<(usize, u32)>) {
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = task;
+}
+
 pub fn current_task_slot() -> Option<(usize, u32)> {
-    None
+    *RUNNING.lock().unwrap_or_else(|e| e.into_inner())
 }

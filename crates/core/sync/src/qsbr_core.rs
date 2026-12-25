@@ -53,6 +53,52 @@ pub fn callback_cpu(n: usize, nocbs: usize, possible: impl Fn(usize) -> bool) ->
     (0..n.min(usize::BITS as usize)).find(|&c| possible(c) && nocbs & (1 << c) == 0)
 }
 
+/// What a boot does when its real-time CPUs name every possible CPU (Kconfig SCHED_ALL_RT_*).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AllRt {
+    Refuse,
+    Watch,
+    Warn,
+}
+
+impl AllRt {
+    pub const fn of_kconfig(refuse: bool, watch: bool) -> Self {
+        if refuse {
+            AllRt::Refuse
+        } else if watch {
+            AllRt::Watch
+        } else {
+            AllRt::Warn
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AllRtPlan {
+    /// The lowest possible CPU outside the real-time set: nothing to decide.
+    Outside(usize),
+    /// `Refuse`: this CPU leaves the real-time set.
+    Kept(usize),
+    /// `Watch`: the thermal task runs on this real-time CPU with a budget.
+    Watch(usize),
+    /// `Warn`, or no possible CPU at all: the kernel tasks that need a CPU outside say so.
+    Warn,
+}
+
+pub fn all_rt_plan(policy: AllRt, n: usize, rt: usize, possible: impl Fn(usize) -> bool) -> AllRtPlan {
+    if let Some(c) = callback_cpu(n, rt, &possible) {
+        return AllRtPlan::Outside(c);
+    }
+    let Some(lowest) = (0..n.min(usize::BITS as usize)).find(|&c| possible(c)) else {
+        return AllRtPlan::Warn;
+    };
+    match policy {
+        AllRt::Refuse => AllRtPlan::Kept(lowest),
+        AllRt::Watch => AllRtPlan::Watch(lowest),
+        AllRt::Warn => AllRtPlan::Warn,
+    }
+}
+
 /// `(cpu, inside_rt)`. No CPU outside `nocbs` yields `(0, true)`, recorded as `Rule::RcuCallbackCpu`.
 pub fn callback_placement(n: usize, nocbs: usize, possible: impl Fn(usize) -> bool) -> (usize, bool) {
     match callback_cpu(n, nocbs, possible) {

@@ -36,7 +36,7 @@ dhcp_boot_row() { # dhcp_boot_row <riscv64|aarch64|x86_64> <pass|canary>
         x86_64) vol=$AZOS_OUT/build/disk-x86_64.img
             x86_kbuild "" "$kimg" ;;
     esac || { bad; echo "      the $isa kernel did not build"; return; }
-    if ! fresh_disk "$vol" || ! cp "$vol" "$disk" || ! dhcp_image "$disk"; then
+    if ! fresh_disk "$vol" || ! row_disk "$vol" "$disk" || ! dhcp_image "$disk"; then
         bad; echo "      could not prepare the volume $disk (dhcp=1)"; return
     fi
     par_ready

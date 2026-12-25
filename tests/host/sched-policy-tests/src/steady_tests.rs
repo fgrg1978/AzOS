@@ -6,7 +6,7 @@
 mod steady;
 
 use super::tid_lookup::{body, strip};
-use steady::{Stalls, Timed, Turns};
+use steady::{two_in_a_tick, Overtime, Stalls, Timed, Turns, Wake};
 
 const TICK: u64 = 10_000;
 const SLICES: u64 = 6_000;
@@ -83,6 +83,24 @@ fn the_bound_is_halfway() {
     assert!(!t(53).beats(TICK, SLICES) && t(54).beats(TICK, SLICES));
 }
 
+/// The boards that tick at 250 Hz time the hinted slice, where the default one says nothing; at both rates the bound follows the turns.
+///
+/// Mutant `slice-test-takes-any-slice`.
+#[test]
+fn slice_fits_twice_in_tick() {
+    let slices = [azos_limits::FAIR_SLICE_US, azos_limits::FAIR_SLICE_LATENCY_US];
+    let tick = |hz: u64| 1_000_000 / hz;
+    assert_eq!(two_in_a_tick(tick(100), [3_000, 1_000]), Some(0));
+    assert_eq!(two_in_a_tick(tick(250), [3_000, 1_000]), Some(1));
+    assert_eq!(two_in_a_tick(tick(500), [3_000, 1_000]), None, "two of them are the tick");
+    assert_eq!(two_in_a_tick(tick(100), [0, 0]), None);
+    assert!([100, 250].iter().any(|&hz| two_in_a_tick(tick(hz), slices).is_some()), "this build times no rate");
+    for (hz, slice) in [(100, 3_000), (250, 1_000)] {
+        assert!(trade(slice, 200, 0).beats(tick(hz), 2 * slice), "{hz} Hz: turns of one slice");
+        assert!(!trade(tick(hz), 200, 0).beats(tick(hz), 2 * slice), "{hz} Hz: turns of a tick");
+    }
+}
+
 #[test]
 fn stopped_time_adds_up() {
     let mut s = Stalls::new(100, GAP);
@@ -90,6 +108,49 @@ fn stopped_time_adds_up() {
     assert_eq!(s.look(5_100), 4_000);
     assert_eq!(s.look(5_200), 4_000);
     assert_eq!(s.look(7_200), 6_000);
+}
+
+const BOUND: u64 = 5_000;
+
+/// A sleeper due at 2 000 beside a task that runs from 0, and wakes at `woke`. The CPU is stopped for `stop` at 3 000; from `owed` on, its
+/// timer interrupt is owed.
+fn beside(woke: u64, stop: u64, owed: u64) -> Wake {
+    let o = Overtime::new();
+    o.due(2_000);
+    for now in (0..3_000).step_by(READ as usize) {
+        o.look(now, GAP, now >= owed);
+    }
+    for now in (3_000 + stop..woke).step_by(READ as usize) {
+        o.look(now, GAP, now >= owed);
+    }
+    o.wake(woke - 2_000, BOUND)
+}
+
+#[test]
+fn other_task_run_is_late() {
+    assert_eq!(beside(2_100, 0, u64::MAX), Wake::OnTime);
+    assert_eq!(beside(2_000 + BOUND, 0, u64::MAX), Wake::OnTime);
+    assert_eq!(beside(12_000, 0, u64::MAX), Wake::Late);
+    assert_eq!(beside(42_000, 30_000, u64::MAX), Wake::Late, "a stop does not excuse the time the other task ran after it");
+}
+
+#[test]
+fn stopped_wake_is_not_late() {
+    assert_eq!(beside(33_100, 30_000, u64::MAX), Wake::Unknown);
+    assert_eq!(beside(12_000, 0, 2_000), Wake::Unknown, "the timer interrupt had not come");
+}
+
+#[test]
+fn time_before_due_not_counted() {
+    assert_eq!(beside(2_000 + BOUND + READ, 0, u64::MAX), Wake::Unknown);
+    let o = Overtime::new();
+    for due in [10_000u64, 20_000] {
+        o.due(due);
+        for now in (due - 9_000..due + 4_000).step_by(READ as usize) {
+            o.look(now, GAP, false);
+        }
+        assert_eq!(o.wake(6_000, BOUND), Wake::Unknown, "sleeper due at {due}");
+    }
 }
 
 /// An interrupt between the start of the run and the booking is taken out of nothing: both sit in one masked step.

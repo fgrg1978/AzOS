@@ -748,3 +748,26 @@ fn pinned_label_needs_a_pin() {
     assert!(crate::clock::__clock_trust_for_tests(SOURCE_PTP_PINNED));
     assert_eq!(sampler(tid, SOURCE_PTP_PINNED).sample(UNIX_2026, 100_000, SOURCE_PTP_PINNED), Out::ok(STEPPED));
 }
+
+/// The receiver is the kernel's: no capability speaks for it, and its step does not reach the chip the next boot starts from.
+/// **Mutant** `gnss-step-kept-in-rtc`: it does, and comes back as the RTC's word.
+#[test]
+fn receiver_time_stays_the_kernels() {
+    use azos_devif::clock::SOURCE_GNSS;
+    use azos_time::clockdisc::Verdict as V;
+    let _g = serial();
+    let tid = setup();
+    let rtc = fake_rtc(Ok(SECS_2026));
+    assert_eq!(sampler(tid, SOURCE_GNSS).sample(0, 100_000, SOURCE_GNSS), Out::err(outcome::DENIED));
+    assert_eq!(sampler(tid, SOURCE_NTP).sample(0, 100_000, SOURCE_GNSS), Out::err(outcome::BAD_ARGUMENT));
+    assert!(crate::clock::seed_wall(SECS_2026));
+    let writes = || rtc.sets.lock().unwrap().len();
+    let before = writes();
+    let now = || azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+    // The page is not initialised on the host: the wall clock reads like the counter.
+    let hear = || crate::clock::gnss_time(now() + 300 * SEC, now(), SEC);
+    let _ = hear();
+    assert!(matches!(hear(), V::Stepped { .. }));
+    assert_eq!(server(tid, CapPerms::READ).status().value.source, SOURCE_GNSS);
+    assert_eq!(writes(), before, "the chip keeps the other source's time");
+}

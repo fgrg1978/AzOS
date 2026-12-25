@@ -6,7 +6,7 @@ use crate::fakes::*;
 use crate::trap::fault::{exception, page_fault};
 use azos_arch_api::Frame;
 use azos_syscall_api::services::{Cow, Disposition};
-use azos_abi::exit_note::code as es;
+use azos_abi::exit_note::{code as es, ExitNote, FaultKind};
 
 fn pf<F: Frame>(f: &mut F) -> Ended {
     ends(|| page_fault::<Fake, F>(f))
@@ -57,7 +57,7 @@ fn a_killing_exception_dumps_with_its_status() {
     assert!(at("crashdump").unwrap() < at("kill ").unwrap());
 
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGNMENT));
+    with(|s| s.arch_exc = Disposition::Kill(ExitNote::Faulted(FaultKind::Alignment)));
     let mut f = X86Frame { vector: 17, cs: 3, ..Default::default() };
     assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGNMENT));
     assert!(saw(&format!("crashdump {}", es::FAULT_ALIGNMENT)) && dumps() == 1, "{:?}", logged());
@@ -90,7 +90,7 @@ fn only_a_killed_user_task_dumps() {
 #[test]
 fn a_kill_from_the_kernels_frame_dumps_nothing() {
     reset();
-    with(|s| s.arch_exc = Disposition::Kill(es::FAULT_ALIGNMENT));
+    with(|s| s.arch_exc = Disposition::Kill(ExitNote::Faulted(FaultKind::Alignment)));
     let mut f = X86Frame { vector: 17, cs: 0, ..Default::default() };
     assert!(matches!(ex(&mut f), Ended::Killed(s) if s == es::FAULT_ALIGNMENT), "the task is still killed");
     assert_eq!(dumps(), 0, "{:?}", logged());

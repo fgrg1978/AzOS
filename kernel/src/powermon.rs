@@ -86,6 +86,10 @@ pub(crate) fn init() -> Option<Host> {
         None if cfg!(any(feature = "ina219-kernel", feature = "ina219-kmodule")) => Host::Kernel,
         None => return None,
     };
+    if host == Host::Kernel && crate::boot::sensors::power_monitor().is_none() {
+        kprintln!("[INA219] no usable [sensor.NAME] row: not started");
+        return None;
+    }
     ina219::init(
         match host {
             Host::Kernel => Placement::Kernel,

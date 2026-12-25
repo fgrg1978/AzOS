@@ -74,6 +74,10 @@ mod receipt;
 mod b4;
 #[cfg(test)]
 mod envelope;
+#[path = "../../../../crates/core/actuation/src/standing.rs"]
+mod standing;
+#[cfg(test)]
+mod ended_task;
 // Class::Irreversible: the record is durable before the op.
 #[cfg(test)]
 mod irreversible;

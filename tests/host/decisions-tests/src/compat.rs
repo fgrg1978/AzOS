@@ -42,14 +42,14 @@ fn slices(v: &[[u8; COMPACT_BYTES]]) -> Vec<&[u8]> {
 fn compat_a_later_minor_of_either_form_decodes_what_it_knows() {
     let p = rec();
     let mut b = p.to_bytes();
-    assert_eq!(b[PROVENANCE_OFF_VERSION], 1, "the full form is 1.0");
-    b[PROVENANCE_OFF_VERSION] = 1 << 4 | 1;
+    assert_eq!(b[PROVENANCE_OFF_VERSION], 1 << 4 | 1, "the full form is 1.1");
+    b[PROVENANCE_OFF_VERSION] = 2 << 4 | 1;
     b[102] = 0x55;
     assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p));
-    let later = later_compact(&p, 1, 5);
+    let later = later_compact(&p, 2, 6);
     let q = ProvenanceRecord::from_compact(&slices(&later)).expect("a later minor's receipt");
     assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.n, q.clock_ns, q.topology_row_id), (p.rule, p.verdict, 9, p.seq, p.n, 5_000, 4));
-    assert_eq!(compact_key(&later[4]), Some(((p.rule, p.verdict, p.seq as u32), 5)));
+    assert_eq!(compact_key(&later[4]), Some(((p.rule, p.verdict, p.seq as u32), 6)));
     let mut w = p.to_words();
     assert_eq!(PROVENANCE_WORDS, w.len());
     w[12] |= 0xBEEF << 48;
@@ -68,7 +68,7 @@ fn compat_the_bytes_past_the_full_form_are_skipped() {
 /// An unknown part marked [`PART_CRITICAL`] refuses the receipt. It would change what the receipt says. **Canary** `canary-decision-critical-skipped`: the part is left out and the receipt reads, red.
 #[test]
 fn compat_an_unknown_critical_part_refuses_the_receipt() {
-    let later = later_compact(&rec(), 1, PART_CRITICAL | 1);
+    let later = later_compact(&rec(), 2, PART_CRITICAL | 1);
     assert_eq!(ProvenanceRecord::from_compact(&slices(&later)), Err(ProvError::Critical(PART_CRITICAL | 1)));
 }
 
@@ -78,18 +78,38 @@ fn compat_a_later_major_is_refused_by_name() {
     let p = rec();
     let mut b = p.to_bytes();
     b[PROVENANCE_OFF_VERSION] = 3;
-    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 0), record: (3, 0) }));
+    assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 1), record: (3, 0) }));
     let mut parts: Vec<[u8; COMPACT_BYTES]> = p.to_compact().as_slice().to_vec();
     for x in &mut parts {
         x[3] = 3 << 4 | (x[3] & 0xF);
     }
     assert_eq!(
         ProvenanceRecord::from_compact(&slices(&parts)),
-        Err(ProvError::Version { form: "decision/compact", reader: (1, 0), record: (3, 0) })
+        Err(ProvError::Version { form: "decision/compact", reader: (1, 1), record: (3, 0) })
     );
     assert_eq!(compact_key(&parts[0]), None);
     let mut both = p.to_bytes().to_vec();
     both.extend_from_slice(&b);
     assert_eq!(BinSource::<crate::Ring>::new().load(&both), 1);
     assert_eq!(both.len(), 2 * PROVENANCE_SIZE);
+}
+
+/// A record of minor 0 is 152 bytes and has no launch, whatever bytes follow it; its receipt has no launch part.
+///
+/// Mutant: `record-minor-0-refused`.
+#[test]
+fn minor_0_has_no_launch() {
+    use azos_decision::{PRESENT_LAUNCH, PROVENANCE_OFF_LAUNCH, PROVENANCE_SIZE_MINOR_0};
+    assert_eq!((PROVENANCE_SIZE_MINOR_0, PROVENANCE_OFF_LAUNCH, PROVENANCE_SIZE), (152, 152, 160));
+    let p = rec();
+    let mut b = p.to_bytes();
+    b[PROVENANCE_OFF_VERSION] = 1;
+    b[PROVENANCE_OFF_LAUNCH..].fill(0x77);
+    for n in [PROVENANCE_SIZE_MINOR_0, PROVENANCE_SIZE] {
+        assert_eq!(ProvenanceRecord::from_bytes(&b[..n]), Ok(p), "{n} bytes");
+    }
+    assert_eq!(ProvenanceRecord::from_bytes(&b[..PROVENANCE_SIZE_MINOR_0 - 1]), Err(ProvError::Short));
+    let earlier = later_compact(&p, 0, 6);
+    let q = ProvenanceRecord::from_compact(&slices(&earlier[..4])).expect("a receipt of minor 0");
+    assert_eq!((q.launch, q.present & PRESENT_LAUNCH), (0, 0));
 }

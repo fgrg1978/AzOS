@@ -238,10 +238,8 @@ pub fn note_demand_resolved() {
 pub enum TableCharge {
     /// `false` refuses the table.
     Take,
-    /// A reserved page's first touch already promised the frame, so the hook must take it and answer `true`.
+    /// A table or slot page the first touch of a reserved page needs: the hook must take it and answer `true`.
     Promised,
-    /// A slot page backing an admitted reservation. The frame is promised, its kernel memory is bounded.
-    Slot,
     /// The table was not allocated after all, or has been freed.
     Return,
 }

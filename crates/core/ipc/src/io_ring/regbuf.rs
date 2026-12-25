@@ -9,11 +9,17 @@ use super::*;
 pub(super) struct RegBuf {
     /// The pinned object's packed reference; 0 for a free slot.
     pub(super) r: u32,
+    /// The Domain the pin counts for.
+    pub(super) holder: u32,
     /// Length of the registered range in bytes.
     pub(super) len: u32,
     /// Kernel address of byte 0 of the range: the pin keeps the frames, and
     /// the run was physically contiguous when it was registered.
     pub(super) kva: usize,
+}
+
+impl RegBuf {
+    pub(super) const FREE: Self = Self { r: 0, holder: 0, len: 0, kva: 0 };
 }
 
 /// The buffers one ring has registered, kernel-side (never on the shared page).
@@ -23,7 +29,7 @@ pub(super) struct RegBufSet {
 }
 
 impl RegBufSet {
-    pub(super) const EMPTY: Self = Self { e: [RegBuf { r: 0, len: 0, kva: 0 }; RING_MAX_REGBUFS] };
+    pub(super) const EMPTY: Self = Self { e: [RegBuf::FREE; RING_MAX_REGBUFS] };
 }
 
 /// Per-slot registered buffers. **Guarded exactly as [`PARKED`] is**: slot `i`

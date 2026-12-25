@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! virtio-blk completions, and the SD/eMMC host (`wire_mmc_irq`) where the board or the QEMU row has one.
-//! riscv64 `virt`: PLIC/APLIC source `VIRTIO_IRQ_BASE + slot`. aarch64 `virt`: SPI INTID `VIRTIO_IRQ_BASE + slot` (level: the device holds it until its interrupt is acknowledged, which the handler does first).
+//! The line is the one the firmware gives the transport: a PLIC/APLIC source on riscv64, an SPI's INTID on aarch64 (level: the device holds it until its interrupt is acknowledged, which the handler does first).
 //! x86_64 microvm: the GSI the boot discovered (already routed to this CPU and masked by `irqchip_init`; unmasked here).
 
 use azos_irq::IrqHost as _;
@@ -119,8 +119,13 @@ pub(crate) fn wire_virtio_blk_irq() {
         azos_drv_virtio::virtio::blk::set_reap_unlocked(true);
         kprintln!("[CANARY] blk-reap-unlocked: reapers check and set a slot's report with no lock");
     }
-    let Some((slot, base)) = azos_drv_virtio::virtio::blk::mmio_slot() else { return; };
-    let Some(line) = line_of(slot, base) else {
+    let Some((slot, base)) = azos_drv_virtio::virtio::blk::mmio_slot() else {
+        if azos_drv_virtio::virtio::blk::set_msi_mode(blk_block_until, blk_wake) {
+            kprintln!("[VIRTIO-BLK] completions by MSI-X");
+        }
+        return;
+    };
+    let Some(line) = virtio_line(slot) else {
         kprintln!("[VIRTIO-BLK] no interrupt line for slot {}: polled", slot);
         return;
     };
@@ -229,15 +234,23 @@ fn wire_mshc_irq() {
     crate::irq_thread::register(line, crate::irq_thread::IrqLineClass::Disk);
 }
 
-/// Same per-ISA mapping as the NIC (`virtio_mmio_line`). `None` on a board without a virtio-mmio window (K1), so the device stays polled.
-#[cfg(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))]
-fn line_of(slot: usize, base: usize) -> Option<u32> {
-    crate::boot_hooks::virtio_mmio_line(slot, base)
+/// The interrupt line of the device whose virtio-mmio registers start at `base`. `None`, said as `who`, when it has none.
+#[cfg(any(feature = "virtio-snd", feature = "fb-generic"))]
+pub(super) fn window_line(who: &str, base: usize) -> Option<u32> {
+    let Some(slot) = azos_drv_virtio::virtio::slots::SLOTS.at(base) else {
+        kprintln!("{} window {:#x} is no virtio-mmio transport: polled", who, base);
+        return None;
+    };
+    let line = virtio_line(slot);
+    if line.is_none() {
+        kprintln!("{} no interrupt line for slot {}: polled", who, slot);
+    }
+    line
 }
 
-#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
-fn line_of(_slot: usize, _base: usize) -> Option<u32> {
-    None
+/// The line the firmware gives virtio-mmio transport `slot`. `None`: none, and the device stays polled.
+pub(crate) fn virtio_line(slot: usize) -> Option<u32> {
+    azos_drv_virtio::virtio::slots::SLOTS.get(slot).map(|w| w.line).filter(|&l| l != 0)
 }
 
 /// Enable a kernel driver's line on this CPU. `false` when the controller will not.

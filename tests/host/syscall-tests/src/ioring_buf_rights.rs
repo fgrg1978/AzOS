@@ -14,10 +14,10 @@ fn read_remap_is_no_sink() {
     let (s, pt) = ring3();
     let _f = file_scene();
     let (cap, _va, ring) = create(pt);
-    let rd = u32::try_from(grant::<File>(s.tid, CapPerms::READ, 3)).expect("handle fits ring field");
+    let rd = grant::<File>(s.tid, CapPerms::READ, 3);
     let shm = crate::ipc_handlers::sys_shm_create_typed(1, 1, 0);
     assert!(shm > 0, "shm create returned {shm}");
-    let shm = u32::try_from(shm).expect("handle fits ring field");
+    let shm = shm as u64;
     let (r, _) = shm_refs(s.tid, shm);
     assert!(crate::ipc_handlers::sys_shm_map_typed(u64::from(shm), 0) > 0);
     let (_, c) = unsafe { submit(cap, ring, buf_entry(OP_BUF_REGISTER, shm, 0, 256, 0)) };

@@ -5,7 +5,8 @@
 
 use azos_power::*;
 
-use super::battery::{Estimator, Sample};
+use super::battery::Estimator;
+use azos_devif::powermon::Record;
 
 pub const MAX_ROWS: usize = POLICY_DEGRADE_ROWS_MAX;
 
@@ -59,7 +60,7 @@ impl Rows {
         let n = ((head >> 24 & 0xFF) as usize).min(MAX_ROWS);
         let mut rows = [Row { level: 0, battery_pct: 0, clear_pct: 0 }; MAX_ROWS];
         for (i, slot) in rows.iter_mut().enumerate().take(n) {
-            match p.state(POLICY_STATE_BATTERY_ROW_BASE as u32 + i as u32) {
+            match p.state(policy_sel(POLICY_SEL_BATTERY_ROW, i as u32, 0)) {
                 WORD_ERR => return None,
                 w => *slot = Row::of(w),
             }
@@ -91,6 +92,18 @@ pub fn select(rows: &Rows, soc_pct: u8, current: u8) -> u8 {
         .unwrap_or(0)
 }
 
+/// What to report with no reading to believe, once the kernel finds the last report too old: the charge it still has (0 if
+/// there never was one) at the strictest row. Said once: the silence after it keeps the kernel's reserve hold.
+fn blind<P: PowerPolicy + ?Sized>(p: &P, rows: &Rows, level: u8) -> Option<(u8, u8)> {
+    let strictest = rows.rows().iter().map(|r| r.level).max()?;
+    let w = p.state(POLICY_STATE_BATTERY as u32);
+    if level == strictest || w == WORD_ERR || (w >> 32) & 1 == 0 {
+        return None;
+    }
+    let last = w as u8;
+    Some((if u32::from(last) == POLICY_SOC_UNKNOWN { 0 } else { last }, strictest))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Watch {
     pub level: u8,
@@ -100,19 +113,26 @@ pub struct Watch {
     pub verdict: Option<Verdict>,
 }
 
-/// `level` stays put when there are no rows, no sample, or the kernel rejects the report.
+/// `level` stays put when there are no rows or the kernel rejects the report. With no sample it waits for the kernel's own
+/// limit on a report's age (Kconfig `ENERGY_BATTERY_REPORT_TIMEOUT_MS`), then goes to the strictest row.
 pub fn watch<P: PowerPolicy + ?Sized>(
     p: &mut P,
     rows: &Rows,
     est: &mut Estimator,
     level: u8,
-    sample: Option<Sample>,
+    sample: Option<Record>,
 ) -> Watch {
-    let (false, Some(sample)) = (rows.rows().is_empty(), sample) else {
+    let decided = match sample {
+        _ if rows.rows().is_empty() => None,
+        Some(s) => {
+            let soc = est.update(s);
+            Some((soc, select(rows, soc, level)))
+        }
+        None => blind(p, rows, level),
+    };
+    let Some((soc, next)) = decided else {
         return Watch { level, soc: None, verdict: None };
     };
-    let soc = est.update(sample);
-    let next = select(rows, soc, level);
     let verdict = Verdict::of(p.report_battery(soc as u32, next as u32));
     let level = if verdict == Verdict::Applied { next } else { level };
     Watch { level, soc: Some(soc), verdict: Some(verdict) }

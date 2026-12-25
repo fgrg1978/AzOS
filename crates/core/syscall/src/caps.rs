@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Calls on the capability itself: info, close, derive, revoke.
 
-use azos_abi::cap::{ty, CapHandle, CapPerms};
+use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{CAP_REVOKE_PENDING, CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_QUERY, CAP_INFO_VICTIM, CAP_INFO_SWAP};
 
@@ -10,12 +10,29 @@ pub(crate) use azos_caps::cap_store::{close_lease, derive_lease, domain_key_of, 
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) use azos_caps::cap_store::copy_lease;
 
+use azos_caps::cap::CapError;
 use crate::dispatch::SyscallOut;
 use crate::invoke::errno_cap;
 
+/// The handle a word `tid` presents names. One that names none is a guess or a word of another Domain, and is recorded like any other
+/// refusal: canary (mutant `guessed-word-unrecorded`).
 #[inline]
 pub fn open_handle(tid: u32, w: u64) -> Result<CapHandle, i64> {
-    azos_caps::cap_store::open_handle(tid, w).ok_or(Status::CapStale.to_syscall_ret())
+    peek_handle(tid, w).ok_or_else(|| no_handle(tid, w))
+}
+
+/// [`open_handle`] for a caller that records the refusal itself, or asks whether a word is a handle at all.
+#[inline]
+pub fn peek_handle(tid: u32, w: u64) -> Option<CapHandle> {
+    azos_caps::cap_store::open_handle(tid, w)
+}
+
+#[cold]
+#[inline(never)]
+fn no_handle(tid: u32, w: u64) -> i64 {
+    let named = wire_kind(w).and_then(CapType::from_raw).unwrap_or(CapType::NULL);
+    crate::handlers::note_typed_denial_for(tid, named, CapError::Stale);
+    Status::CapStale.to_syscall_ret()
 }
 
 /// The visible type tag, with the register width checked before dispatch.
@@ -83,6 +100,7 @@ pub(crate) fn sys_cap_info(h: u64, query: u64, a2: u64, a3: u64, out: &mut Sysca
             let got = azos_caps::cap_store::read_table(tid, |t| {
                 let (ty, perms, r) = t.peek_raw(handle)?;
                 let badge = t.ext_of(handle).map_or(0, |e| e.badge);
+                let above = t.dir_rights(handle).map_or(0, azos_abi::cap::DirRights::above);
                 let expiry = t.warrant_of(handle).map_or(0, |w| w.expiry_ns);
                 // Its server's word for the endpoint: who may only call learns nothing.
                 let endpoint = if ty == azos_abi::cap::ty::ENDPOINT && perms.contains(CapPerms::READ) {
@@ -90,13 +108,13 @@ pub(crate) fn sys_cap_info(h: u64, query: u64, a2: u64, a3: u64, out: &mut Sysca
                 } else {
                     0
                 };
-                Some((ty, perms, badge, expiry, endpoint))
+                Some((ty, perms, above, badge, expiry, endpoint))
             })
             .flatten();
             match got {
-                Some((ty, perms, badge, expiry, endpoint)) => {
+                Some((ty, perms, above, badge, expiry, endpoint)) => {
                     out.set_no_cap([badge as u64, expiry, endpoint, 0, 0]);
-                    (ty.raw() as i64) | ((perms.bits() as i64) << 8)
+                    i64::from(ty.raw()) | i64::from(perms.bits()) << 8 | i64::from(above) << 16
                 }
                 None => Status::CapStale.to_syscall_ret(),
             }
@@ -129,7 +147,7 @@ pub(crate) fn sys_cap_close(h: u64) -> i64 {
 pub(crate) fn close_unnamed(w: u64) {
     if sys_cap_close(w) < 0 {
         let tid = azos_sched::current_task_tid();
-        if let Ok(h) = open_handle(tid, w) {
+        if let Some(h) = peek_handle(tid, w) {
             azos_caps::cap_store::delete_moved(tid, h);
         }
     }

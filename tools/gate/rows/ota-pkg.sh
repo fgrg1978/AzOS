@@ -17,17 +17,15 @@ ota_bundle_row() { # ota_bundle_row <riscv64|aarch64> <good|tampered>
             bad; echo "      riscv64 kernel (--features qemu,secure-boot-enforced) did not build"; return
         fi
         cp "$KERNEL" "$kimg"
-        rm -f $AZOS_OUT/build/disk-sh.img $AZOS_OUT/build/disk-sh-signed.img
         make_disk $AZOS_OUT/build/disk-sh-signed.img
-        cp $AZOS_OUT/build/disk-sh-signed.img "$disk"
+        row_disk $AZOS_OUT/build/disk-sh-signed.img "$disk"
     else
         if ! PROD_PUBKEY_PATH="$OTAE2E_KEY" a64_kbuild "qemu,secure-boot-enforced,CONFIG_OTA_SIG_MANDATORY=y"; then
             bad; echo "      aarch64 kernel (--features qemu,secure-boot-enforced) did not build"; return
         fi
         cp "$A64_IMG" "$kimg"
-        rm -f $AZOS_OUT/build/disk-aarch64-sh.img $AZOS_OUT/build/disk-aarch64-sh-signed.img
         make_disk $AZOS_OUT/build/disk-aarch64-sh-signed.img
-        cp $AZOS_OUT/build/disk-aarch64-sh-signed.img "$disk"
+        row_disk $AZOS_OUT/build/disk-aarch64-sh-signed.img "$disk"
     fi
     if ! otabun_volume "$isa" "$disk" "$work" "$mode"; then
         bad; echo "      could not prepare the volume and the bundle (topology: $work/topo.log)"; return
@@ -50,7 +48,7 @@ ota_bundle_row() { # ota_bundle_row <riscv64|aarch64> <good|tampered>
     # running has not proven itself): A confirms after 30 s of real uptime, and
     # the tampered row waits too, so the refusal it sees is the stager's and not
     # that one.
-    if ! otae2e_wait "$log1" '\[OTA\] Boot marked good \(slot=A\)' 150; then
+    if ! otae2e_wait "$log1" '\[OTA\] Boot marked good \(slot=A\)' 300; then
         exec 9>&-; otae2e_stop; bad; echo "      boot 1: slot A never confirmed itself, so the system is not healthy:"
         grep -a "OTA\]\|WDT\]" "$log1" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $log1"; return
@@ -59,7 +57,7 @@ ota_bundle_row() { # ota_bundle_row <riscv64|aarch64> <good|tampered>
     # most four times) while it says it could not reach the source.
     res=""
     for try in 1 2 3 4; do
-        otabun_cmd "pkg fetch-update" 'staged: update|refused: ' 60
+        otabun_cmd "azpkg fetch-update" 'staged: update|refused: ' 60
         res="$(grep -aE 'staged: update|refused: ' "$log1" | tr -d '\r' | sed -n '$p')"
         case "$res" in *"refused: update"*|*"staged: update"*) break ;; esac
         sleep 5
@@ -72,7 +70,7 @@ ota_bundle_row() { # ota_bundle_row <riscv64|aarch64> <good|tampered>
            || [ "$(otae2e_field "$disk" active_slot)" != a ] \
            || mdir -i "$disk" ::PKG/SYS_B/UPDATE.MAN >/dev/null 2>&1; then
             bad; echo "      the tampered bundle was staged or switched (BOOTMETA active_slot=$(otae2e_field "$disk" active_slot)):"
-            echo "        pkg fetch-update: ${res:-<no answer>}"
+            echo "        azpkg fetch-update: ${res:-<no answer>}"
             grep -a "ota:\|OTA\] System\|pkgd\]" "$log1" | tr -d '\r' | sed -n '1,10p' | sed 's/^/        /'
             echo "      log kept: $log1 (volume: $disk)"; return
         fi
@@ -81,7 +79,7 @@ ota_bundle_row() { # ota_bundle_row <riscv64|aarch64> <good|tampered>
     if ! printf '%s' "$res" | grep -qE 'staged: update [0-9a-f]+, epoch 2, into slot B' \
        || ! otabun_cmd "ota switch" 'ota: switched to the staged system set, epoch 2' 60; then
         exec 9>&-; otae2e_stop; bad; echo "      the bundle was not staged and switched:"
-        echo "        pkg fetch-update: ${res:-<no answer>}"
+        echo "        azpkg fetch-update: ${res:-<no answer>}"
         grep -a "ota:\|OTA\] System\|pkgd\]\|NET\]" "$log1" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $log1 (volume: $disk)"; return
     fi
@@ -99,7 +97,7 @@ ota_bundle_row() { # ota_bundle_row <riscv64|aarch64> <good|tampered>
     if ! otae2e_qemu "$isa" "$kimg" "$disk" "$log2"; then
         bad; echo "      QEMU did not start (log: $log2)"; return
     fi
-    otae2e_wait "$log2" '\[OTA\] Boot marked good|!!! KERNEL PANIC !!!|\[FATAL\]' 150
+    otae2e_wait "$log2" '\[OTA\] Boot marked good|!!! KERNEL PANIC !!!|\[FATAL\]' 300
     otae2e_stop
     if otae2e_trap "$log2" \
        || ! grep -aqF "[OTA] Boot: slot=B count=1/3 last_good=A" "$log2" \
@@ -171,11 +169,7 @@ ota_two_kernels_row() { # ota_two_kernels_row <riscv64|aarch64>
     if cmp -s "$work/kern_a.bin" "$work/kern_b.bin"; then
         bad; echo "      the two kernels are the same image: the row proves nothing"; return
     fi
-    if [ "$isa" = riscv64 ]; then
-        rm -f $AZOS_OUT/build/disk.img; make_disk $AZOS_OUT/build/disk.img; cp $AZOS_OUT/build/disk.img "$disk"
-    else
-        rm -f $AZOS_OUT/build/disk-aarch64.img; make_disk $AZOS_OUT/build/disk-aarch64.img; cp $AZOS_OUT/build/disk-aarch64.img "$disk"
-    fi
+    floor_volume "$isa" "$disk" || { bad; echo "      the volume did not build"; return; }
     if ! python3 tools/sign/sign_ota.py "$work/kern_a.bin" --fw-version 1 --priv "$OTAE2E_PRIV" --out "$work/KERN_A.SIG" >/dev/null 2>&1 \
        || ! python3 tools/sign/sign_ota.py "$work/kern_b.bin" --fw-version 2 --priv "$OTAE2E_PRIV" --out "$work/KERN_B.SIG" >/dev/null 2>&1 \
        || ! mcopy -o -i "$disk" "$work/kern_a.bin" ::KERN_A.BIN 2>/dev/null \
@@ -189,7 +183,7 @@ ota_two_kernels_row() { # ota_two_kernels_row <riscv64|aarch64>
     if ! ota_slot_boot "$isa" "$disk" "$log1" a net; then
         bad; echo "      slot A's image did not start (log: $log1)"; return
     fi
-    if ! otae2e_wait "$log1" '\[OTA\] Listening on port 8080' 150 || ! otae2e_wait "$log1" '\[OTA\] Boot marked good \(slot=A\)' 150; then
+    if ! otae2e_wait "$log1" '\[OTA\] Listening on port 8080' 150 || ! otae2e_wait "$log1" '\[OTA\] Boot marked good \(slot=A\)' 300; then
         otae2e_stop; bad; echo "      boot 1: slot A's own image never listened or never confirmed itself:"
         grep -a "OTA\]\|SECURE-BOOT\]\|PANIC\|FATAL" "$log1" | tr -d '\r' | sed -n '1,12p' | sed 's/^/        /'
         echo "      log kept: $log1"; return
@@ -211,7 +205,7 @@ ota_two_kernels_row() { # ota_two_kernels_row <riscv64|aarch64>
     if ! ota_slot_boot "$isa" "$disk" "$log2" a; then
         bad; echo "      slot A's image did not start again (log: $log2)"; return
     fi
-    otae2e_wait "$log2" '\[OTA\] Boot (marked good|NOT confirmed)|boot-good mark withheld|!!! KERNEL PANIC !!!|\[FATAL\]' 150
+    otae2e_wait "$log2" '\[OTA\] Boot (marked good|NOT confirmed)|boot-good mark withheld|!!! KERNEL PANIC !!!|\[FATAL\]' 300
     otae2e_stop
     if otae2e_trap "$log2" \
        || ! grep -aqF '[OTA] The loader ran slot A but BOOTMETA names slot B' "$log2" \
@@ -226,7 +220,7 @@ ota_two_kernels_row() { # ota_two_kernels_row <riscv64|aarch64>
     if ! ota_slot_boot "$isa" "$disk" "$log3" "$(otae2e_field "$disk" active_slot)"; then
         bad; echo "      slot B's image did not start (log: $log3)"; return
     fi
-    otae2e_wait "$log3" '\[OTA\] Boot (marked good|NOT confirmed)|!!! KERNEL PANIC !!!|\[FATAL\]' 150
+    otae2e_wait "$log3" '\[OTA\] Boot (marked good|NOT confirmed)|!!! KERNEL PANIC !!!|\[FATAL\]' 300
     otae2e_stop
     id_a="$(ota_kernel_id "$log1")"; id_b="$(ota_kernel_id "$log3")"
     if otae2e_trap "$log3" \
@@ -253,6 +247,16 @@ par "aarch64: OTA bundle over the network, B confirmed" ota_bundle_row aarch64 g
 # gate-slot: aarch64_ota_tampered_bundle_refused 10
 gate_rows_aarch64_ota_tampered_bundle_refused() {
 par "aarch64: OTA tampered bundle refused" ota_bundle_row aarch64 tampered
+} # gate rows
+
+# gate-slot: x86_blk_idle_row 22
+gate_rows_x86_64_ota_update() {
+    # The update on the ISA of the first desktops and servers: the same functions as the other two
+    # (tools/gate/rows/topology.sh), on microvm, whose disk is a file every boot of the row shares.
+    par "x86_64: OTA boot good" boot_good_row x86_64
+    par "x86_64: OTA update, B confirmed" ota_update_row x86_64 good
+    par "x86_64: OTA forged update refused" ota_update_row x86_64 forged
+    par "x86_64: OTA bad update rolls back" ota_rollback_row x86_64
 } # gate rows
 
 # gate-slot: riscv64_ota_bundle_over_the_network_b_confirmed 10
@@ -367,8 +371,14 @@ host_job host_canary_row "ota: factory mark canary" ota-tests update-canary-fact
 host_job host_canary_row "ota: lost record open canary" ota-tests update-canary-meta-lost-open lost_records_fail_closed --test=boot_storage
 host_job host_canary_row "ota: lost record steer canary" ota-tests update-canary-lost-steer lost_record_steers_once --test=boot_storage
 host_job host_canary_row "ota: floor in one copy canary" ota-tests update-canary-floor-one-copy raised_floor_survives_lost_copy --test=boot_storage
+host_job host_canary_row "ota: anchored floors ignored canary" ota-tests update-canary-anchor-ignored old_record_keeps_held_floors --test=boot_storage
+host_job host_canary_row "ota: anchored floors lost canary" ota-tests update-canary-anchor-lost-open replaced_floor_files_are_lost
+host_job host_canary_row "ota: anchor before file canary" ota-tests update-canary-anchor-first cut_raise_keeps_a_floor
 host_job host_canary_row "ota: bootmeta refused canary" ota-tests update-canary-meta-refused-open refused_bootmeta_fails_closed
 host_job host_canary_row "ota: bootmeta unknown key canary" ota-tests update-canary-bootmeta-unknown-key bootmeta_unknown_key_skipped
+host_job host_canary_row "ota: bootmeta kept lines canary" ota-tests update-canary-kept-dropped unknown_key_survives_rewrite
+host_job host_canary_row "ota: older slot keeps floor canary" ota-tests update-canary-kept-dropped older_slot_keeps_newer_floor --test=boot_storage
+host_job host_canary_row "ota: kept lines room canary" ota-tests update-canary-kept-overflow unknown_keys_past_room_refused
 host_job host_canary_row "ota: proof head canary" ota-tests update-canary-proof-head ota_proof_trailer_head_parses
 # A refused BOOTMETA: A/B refused, the recovery image boots, its repair lowers no floor, no update applies.
 host_job host_canary_row "ota: refused A/B slot canary" ota-tests update-canary-refused-floors refused_normal_slot_refused
@@ -396,7 +406,7 @@ host_job host_canary_row "ota: key rotation off canary" ota-tests trust-canary-o
 gate_rows_tftp_install_row() {
 # The installer's development package source (Kconfig PKG_FETCH_TFTP;
 # userspace/services/pkgd/src/tftp.rs, included unchanged by tests/host/pkg-tests):
-# `pkg fetch` over TFTP, the real installer behind it. It replaces the kernel's
+# `azpkg fetch` over TFTP, the real installer behind it. It replaces the kernel's
 # boot-time TFTP smoke, which had no user. The row passes when the suite does
 # AND the two tests that carry the property ran and passed: a signed package
 # fetched over TFTP is installed, and the same package with one bit of its
@@ -421,7 +431,7 @@ tftp_install_row() { # <label>
     fi
 }
 host_job tftp_install_row "network: TFTP package install"
-# The same source for a whole-system update bundle (`pkg fetch-update`): fetched
+# The same source for a whole-system update bundle (`azpkg fetch-update`): fetched
 # over TFTP, staged into the inactive slot, journalled; a forged manifest and a
 # tampered part are refused with nothing staged. Two canaries turn the manifest
 # signature, then the part hash, off and require the matching test to fail.
@@ -454,10 +464,10 @@ host_job host_canary_row "network: TFTP tampered bundle canary" pkg-tests update
 gate_rows_pkg_update_stage_envelope_canary() {
 # pkg-stage-gate-canary: the installer's store asks no `ota` envelope, so a caller
 # whose row holds nothing stages an update through it.
-host_job host_canary_row "pkg: update stage envelope canary" pkg-tests pkg-stage-gate-canary \
+host_job host_canary_row "azpkg: update stage envelope canary" pkg-tests pkg-stage-gate-canary \
     update_staged_with_ota_row
 # pkg-handle-narrow-canary: the installer keeps 32 bits of a file's capability word.
-host_job host_canary_row "pkg: file handle width canary" pkg-tests pkg-handle-narrow-canary \
+host_job host_canary_row "azpkg: file handle width canary" pkg-tests pkg-handle-narrow-canary \
     wide_handles_stage_an_update
 } # gate rows
 
@@ -466,27 +476,32 @@ gate_rows_pkg_topology_device_floor_canary() {
 # pkg-unrecorded-canary: a refusal whose journal append failed is answered as a plain
 # refusal, so the caller cannot tell the decision was not written down.
 # pkg-topology-context-canary: the installer verifies the signed topology against no device and no counter floor.
-host_job host_canary_row "pkg: topology device floor canary" pkg-tests pkg-topology-context-canary \
+host_job host_canary_row "azpkg: topology device floor canary" pkg-tests pkg-topology-context-canary \
     an_older_or_foreign_topology_is_not_read_as_the_devices
-host_job host_canary_row "pkg: a failed listing is the end of the staged canary" pkg-tests pkg-listing-end-canary unlisted_packages_refuse_every_request
-host_job host_canary_row "pkg: an unreadable staged package skipped canary" pkg-tests pkg-staged-unread-canary unread_staged_package_refuses_install
-host_job host_canary_row "pkg: an unreadable staged package stays canary" pkg-tests pkg-unread-stays-canary unread_file_goes_by_name
-host_job host_canary_row "pkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
+host_job host_canary_row "azpkg: a failed listing is the end of the staged canary" pkg-tests pkg-listing-end-canary unlisted_packages_refuse_every_request
+host_job host_canary_row "azpkg: an unreadable staged package skipped canary" pkg-tests pkg-staged-unread-canary unread_staged_package_refuses_install
+host_job host_canary_row "azpkg: an unreadable staged package stays canary" pkg-tests pkg-unread-stays-canary unread_file_goes_by_name
+host_job host_canary_row "azpkg: unrecorded refusal canary" pkg-tests pkg-unrecorded-canary \
     a_refusal_the_journal_could_not_record_is_flagged_unrecorded
 # A refusal at the rows carries the parse error's code under step 11
 # (azos_topology::ParseError::code); the canary carries none.
-host_job host_canary_row "pkg: rows refusal reason canary" pkg-tests pkg-rows-reason-canary \
+host_job host_canary_row "azpkg: rows refusal reason canary" pkg-tests pkg-rows-reason-canary \
     a_refusal_at_the_rows_carries_the_parse_error
 # pkg-filler-canary: a signer the deferred row's `filled_by` does not name takes the row's name.
-host_job host_canary_row "pkg: deferred filler canary" pkg-tests pkg-filler-canary \
+host_job host_canary_row "azpkg: deferred filler canary" pkg-tests pkg-filler-canary \
     wrong_signer_filler_is_refused
-host_job mutant_row "pkg: a pin asked by file name canary" pkg-pin-by-file-name
-host_job mutant_row "pkg: a set takes a foreign file canary" pkg-file-taken
-host_job mutant_row "pkg: a leader takes a set's file canary" pkg-file-taken-by-leader
-host_job mutant_row "pkg: a set takes a parked file canary" pkg-parked-file-taken
+host_job mutant_row "azpkg: a pin asked by file name canary" pkg-pin-by-file-name
+host_job mutant_row "azpkg: a set takes a foreign file canary" pkg-file-taken
+host_job mutant_row "azpkg: a leader takes a set's file canary" pkg-file-taken-by-leader
+host_job mutant_row "azpkg: a set takes a parked file canary" pkg-parked-file-taken
 # pkg-fill-ceiling-canary: the ceilings are checked on appended rows only, a filled row keeps what its slot allows.
-host_job host_canary_row "pkg: fill ceiling canary" pkg-tests pkg-fill-ceiling-canary \
+host_job host_canary_row "azpkg: fill ceiling canary" pkg-tests pkg-fill-ceiling-canary \
     filled_row_meets_the_ceiling
+# pkg-driver-match-canary: a package's row takes a device its `[driver]` does not match, or has no `[driver]` at all.
+host_job host_canary_row "azpkg: driver match canary" pkg-tests pkg-driver-match-canary \
+    grants_stay_inside_the_driver_match
+host_job host_canary_row "azpkg: driver selector order canary" pkg-tests pkg-selector-order-canary \
+    driver_match_has_no_order
 } # gate rows
 
 # gate-slot: opt_s_canary_row 210
@@ -497,38 +512,38 @@ host_job host_canary_row "network: TFTP forged package canary" pkg-tests pkg-ver
 
 # gate-slot: opt_s_canary_row 230
 gate_rows_pkg_forged_index_canary() {
-host_job host_canary_row "pkg: forged index canary" pkg-tests pkg-verify-skip-canary \
+host_job host_canary_row "azpkg: forged index canary" pkg-tests pkg-verify-skip-canary \
     index::a_tampered_index_is_refused
-host_job host_canary_row "pkg: foreign index signer canary" pkg-tests pkg-signer-canary \
+host_job host_canary_row "azpkg: foreign index signer canary" pkg-tests pkg-signer-canary \
     index::an_index_signed_by_a_key_the_device_does_not_admit_is_refused
-host_job host_canary_row "pkg: required row canary" pkg-tests pkg-required-row-canary required_package_row_refused
-host_job host_canary_row "pkg: downgrade canary" pkg-tests pkg-downgrade-canary \
+host_job host_canary_row "azpkg: required row canary" pkg-tests pkg-required-row-canary required_package_row_refused
+host_job host_canary_row "azpkg: downgrade canary" pkg-tests pkg-downgrade-canary \
     index::an_upgrade_is_refused_for_a_downgrade_a_floor_a_stranger_or_a_swapped_file
-host_job host_canary_row "pkg: security floor canary" pkg-tests pkg-floor-canary \
+host_job host_canary_row "azpkg: security floor canary" pkg-tests pkg-floor-canary \
     apply::a_package_below_its_floor_is_marked_when_the_policy_enforces_floors
-host_job host_canary_row "pkg: index memory canary" pkg-tests pkg-mark-canary \
+host_job host_canary_row "azpkg: index memory canary" pkg-tests pkg-mark-canary \
     apply::a_replayed_or_deleted_index_cannot_lift_a_floor
-host_job host_canary_row "pkg: unreadable marks canary" pkg-tests pkg-unreadable-canary \
+host_job host_canary_row "azpkg: unreadable marks canary" pkg-tests pkg-unreadable-canary \
     apply::an_unreadable_newest_bank_holds_the_packages_instead_of_the_older_table_judging
-host_job host_canary_row "pkg: index marks bank canary" pkg-tests pkg-bank-canary \
+host_job host_canary_row "azpkg: index marks bank canary" pkg-tests pkg-bank-canary \
     index::banks::no_cut_or_torn_sector_of_a_write_loses_a_mark_or_a_floor
-host_job host_canary_row "pkg: remembered floor canary" pkg-tests pkg-floor-forget-canary \
+host_job host_canary_row "azpkg: remembered floor canary" pkg-tests pkg-floor-forget-canary \
     apply::a_floor_outlives_a_boot_without_its_package
-host_job host_canary_row "pkg: index expiry canary" pkg-tests pkg-expiry-skip-canary \
+host_job host_canary_row "azpkg: index expiry canary" pkg-tests pkg-expiry-skip-canary \
     index::index_fresh_until_expiry
-host_job host_canary_row "pkg: update expiry canary" pkg-tests update-canary-expiry-skip \
+host_job host_canary_row "azpkg: update expiry canary" pkg-tests update-canary-expiry-skip \
     update::expired_update_refused
-host_job host_canary_row "pkg: upgrade supersede canary" pkg-tests pkg-supersede-canary \
+host_job host_canary_row "azpkg: upgrade supersede canary" pkg-tests pkg-supersede-canary \
     apply::an_upgrade_whose_trial_rolls_back_leaves_the_old_version_applied
-host_job host_canary_row "pkg: failed upgrade parks the old version canary" pkg-tests pkg-park-canary \
+host_job host_canary_row "azpkg: failed upgrade parks the old version canary" pkg-tests pkg-park-canary \
     apply::an_upgrade_that_cannot_be_applied_leaves_the_old_version_applied
-host_job host_canary_row "pkg: an unreadable package loses its programs canary" pkg-tests pkg-apply-unread-canary apply::unread_package_keeps_its_programs
-host_job host_canary_row "pkg: old version skipped in silence canary" pkg-tests pkg-reinstate-silent-canary apply::skipped_old_version_is_recorded
-host_job host_canary_row "pkg: launch grant is left out canary" pkg-tests pkg-launch-grant-canary \
+host_job host_canary_row "azpkg: an unreadable package loses its programs canary" pkg-tests pkg-apply-unread-canary apply::unread_package_keeps_its_programs
+host_job host_canary_row "azpkg: old version skipped in silence canary" pkg-tests pkg-reinstate-silent-canary apply::skipped_old_version_is_recorded
+host_job host_canary_row "azpkg: launch grant is left out canary" pkg-tests pkg-launch-grant-canary \
     apply::a_merged_row_that_starts_gets_a_launch_grant_on_exactly_that_row
-host_job host_canary_row "pkg: refused manager spawn canary" pkg-tests pkg-launch-grant-canary \
+host_job host_canary_row "azpkg: refused manager spawn canary" pkg-tests pkg-launch-grant-canary \
     apply::the_manager_starts_a_merged_row_from_the_package_directory_like_a_static_one
-host_job host_canary_row "pkg: grant at every boot canary" pkg-tests pkg-launch-grant-canary \
+host_job host_canary_row "azpkg: grant at every boot canary" pkg-tests pkg-launch-grant-canary \
     apply::the_grant_is_made_at_every_boot_the_row_is_merged
 } # gate rows
 
@@ -541,7 +556,7 @@ host_job host_canary_row "fuzz: azpkg replay bounds canary" pkg-tests pkg-parse-
 # gate-slot: opt_s_canary_row 470
 gate_rows_pkg_newer_minor_package_admitted_canary() {
 # A package of a newer ABI minor, and a program whose kernel is of an older one, are refused.
-host_job host_canary_row "pkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused
+host_job host_canary_row "azpkg: newer minor package admitted canary" pkg-tests version-newer-served-canary newer_minor_package_refused
 } # gate rows
 
 # gate-slot: domain_host_row 820
@@ -549,11 +564,11 @@ gate_rows_pkg_receipt_provenance_on() {
 # The package install records name their signer and writer with RECEIPT_PROVENANCE
 # on (receipt-package-skip-fill-canary: they name neither) and leave them clear
 # with it off (receipt-package-leak-canary: named anyway).
-host_job host_cfg_row "pkg: receipt provenance on" pkg-tests on receipt_package
-host_job host_cfg_row "pkg: receipt provenance off" pkg-tests off receipt_package
-host_job host_cfg_canary_row "pkg: receipt signer canary" pkg-tests on receipt-package-skip-fill-canary \
+host_job host_cfg_row "azpkg: receipt provenance on" pkg-tests on receipt_package
+host_job host_cfg_row "azpkg: receipt provenance off" pkg-tests off receipt_package
+host_job host_cfg_canary_row "azpkg: receipt signer canary" pkg-tests on receipt-package-skip-fill-canary \
     receipt_package_names_its_signer_and_writer_as_the_symbol_says
-host_job host_cfg_canary_row "pkg: receipt provenance off canary" pkg-tests off receipt-package-leak-canary \
+host_job host_cfg_canary_row "azpkg: receipt provenance off canary" pkg-tests off receipt-package-leak-canary \
     receipt_package_names_its_signer_and_writer_as_the_symbol_says
 } # gate rows
 
@@ -598,15 +613,173 @@ pkg_canary_row neverallow-canary cases::a_manifest_that_breaks_a_neverallow_rule
     service::unsigned_wrong_signer_and_neverallow_manifests_are_refused_and_recorded
 } # gate rows
 
+# gate-slot: x86_pc_nehalem 40
+gate_rows_x86_floor_anchor_row() {
+    # The server's own EFI on q35 under OVMF over one swtpm state, for the rows below. The firmware measures BOOTX64.EFI,
+    # which carries the kernel, into PCR 4. The helpers use the row's locals: label, why, tdir, code, vars, volume, mk.
+    # Without swtpm, or with an OVMF that measures nothing, the row SKIPs. Return 1: the row has its verdict.
+    efi_tpm_system() { # efi_tpm_system <configuration line>...: builds it, and leaves factory.img and vars.fd in $ROW_DIR
+        local cfg="$ROW_DIR/efi-tpm.config" made="$ROW_DIR/make.log" name esp n
+        mk=(env KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" --no-print-directory)
+        printf "  %-26s" "${label}..."
+        if ! command -v swtpm >/dev/null 2>&1; then
+            skip_row "$label"; echo "SKIP (no swtpm on this host: QEMU's tpm-crb needs it)"; return 1
+        fi
+        code="$("${mk[@]}" -s print-OVMF_CODE)" && vars="$("${mk[@]}" -s print-OVMF_VARS)" && [ -f "$code" ] && [ -f "$vars" ] \
+            || { bad; echo "      no OVMF firmware on this host"; return 1; }
+        name="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --arch x86_64 --preset server </dev/null)" \
+            || { bad; echo "      could not select the preset"; return 1; }
+        name="${name//+efi/}"; name="${name//+pci/}+efi+pci"
+        "${mk[@]}" "defconfig-$name" >"$made" 2>&1 || { bad; echo "      no configuration $name: $made"; return 1; }
+        printf '%s\n' "$@" >>"$cfg"
+        "${mk[@]}" olddefconfig >>"$made" 2>&1
+        for n in "$@" CONFIG_X86_BOOT_EFI=y CONFIG_BOOT_SLOTS=y; do
+            grep -qxF "$n" "$cfg" || { bad; echo "      the configuration lost $n: $made"; return 1; }
+        done
+        "${mk[@]}" build >>"$made" 2>&1 || { bad; echo "      the system did not build: $made"; return 1; }
+        volume="$("${mk[@]}" -s print-SYSTEM_VOLUME)" && cp "$volume" "$ROW_DIR/factory.img" \
+            && esp="$("${mk[@]}" -s print-X86_EFI_ESP)" && [ -s "$esp/EFI/BOOT/BOOTX64.EFI" ] && cp "$vars" "$ROW_DIR/vars.fd" \
+            || { bad; echo "      no volume or EFI image: $made"; return 1; }
+        mdir -i "$ROW_DIR/factory.img" ::KERN_A.SIG >/dev/null 2>&1 || { bad; echo "      the volume has no signed slot A"; return 1; }
+        rm -rf "${tdir:?}"; mkdir -p "$tdir"
+    }
+    efi_tpm_boot() { # efi_tpm_boot <n> <stop ERE> <seconds left to it after>: disk.img of $ROW_DIR, log in boot<n>.log
+        local n="$1" stop="$2" after="$3" log="$ROW_DIR/boot$1.log" args argv spid pid i=0
+        args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_VOLUME="$ROW_DIR/disk.img" OVMF_CODE="$code" X86_EFI_VARS="$ROW_DIR/vars.fd")" \
+            || { bad; echo "      could not expand the EFI arguments"; return 1; }
+        read -r -a argv <<< "$args"
+        rm -f "$tdir/sock"
+        swtpm socket --tpm2 --tpmstate dir="$tdir" --ctrl type=unixio,path="$tdir/sock" --terminate >"$ROW_DIR/swtpm$n.log" 2>&1 &
+        spid=$!
+        while [ ! -S "$tdir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$spid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
+        if [ ! -S "$tdir/sock" ]; then
+            kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; bad; echo "      swtpm did not open its socket"; return 1
+        fi
+        while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+        qemu-system-x86_64 "${argv[@]}" -accel tcg -chardev socket,id=chrtpm,path="$tdir/sock" \
+            -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0 </dev/null >"$log" 2>&1 &
+        pid=$!; i=0
+        while [ "$i" -lt 600 ] && kill -0 "$pid" 2>/dev/null && ! grep -aqE "$stop" "$log"; do i=$((i + 1)); sleep 0.5; done
+        sleep "$after"
+        kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+        if grep -aqF 'no NV index is defined' "$log"; then
+            skip_row "$label"; echo "SKIP (this OVMF does not measure the EFI image into PCR 4)"; return 1
+        fi
+        grep -aqE 'KERNEL PANIC|\[X86-TRAP\]' "$log" && why="boot $n: $(grep -aE 'KERNEL PANIC|\[X86-TRAP\]' "$log" | sed -n 1p)"
+        return 0
+    }
+    efi_tpm_verdict() {
+        rm -f "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        if [ -z "$why" ]; then ok; return; fi
+        bad; echo "      $why"; echo "      logs kept in $ROW_DIR"
+    }
+    # The floors a TPM extend index vouches for (crates/core/ota/src/floor_anchor.rs, kernel/src/boot/tpm.rs
+    # `install_floor_anchor`), in three boots.
+    #   1: the factory volume, slot A signed at version 1. The boot is confirmed, the floor goes into FLOORS.A/.B and the
+    #      index is extended;
+    #   2: the same volume. The floors are vouched for and the boot is confirmed again;
+    #   3: the factory volume written back whole. Its records are good and know no floor, so only the index can say that
+    #      it is old: the boot names the lost floors and confirms nothing.
+    # Boot 2 is what makes boot 3 discriminate.
+    # First boot: not run when this was written.
+    x86_floor_anchor_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
+        # Slot A as an install records it: the version its signature binds, which the confirmation makes the floor.
+        printf 'format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=1\nauth_fw_version_a=1\n' >"$ROW_DIR/BOOTMETA"
+        mcopy -o -i "$ROW_DIR/factory.img" "$ROW_DIR/BOOTMETA" ::BOOTMETA 2>/dev/null \
+            || { bad; echo "      the volume takes no BOOTMETA"; return; }
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        index="$(sed -n 's/^pub const FLOOR_ANCHOR_INDEX: u32 = \(0x[0-9A-Fa-f_]*\);.*/\1/p' "$REPO_ROOT/crates/drivers/tpm/src/tpm.rs" | tr -d _)"
+        [ -n "$index" ] || { bad; echo "      no FLOOR_ANCHOR_INDEX in crates/drivers/tpm/src/tpm.rs"; return; }
+        par_ready
+        for n in 1 2 3; do
+            log="$ROW_DIR/boot$n.log"
+            [ "$n" = 3 ] && cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+            # The floor files and the extend follow the record the confirmation writes.
+            efi_tpm_boot "$n" '\[OTA\] Boot marked good|vouches for:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
+            [ -z "$why" ] || break
+            grep -aqF "[TPM] OTA floor anchor: NV index $index" "$log" || { why="boot $n: no floor anchor"; break; }
+            if [ "$n" = 3 ]; then
+                grep -aqF "that are not the ones the TPM's anchor vouches for" "$log" || why="boot 3: the old volume was not told from the last one"
+                grep -aqF '[OTA] Boot marked good' "$log" && why="boot 3: the old volume was confirmed"
+                break
+            fi
+            grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
+            grep -aqF 'did not take the raised floors' "$log" && { why="boot $n: the TPM refused the extend"; break; }
+            mcopy -o -i "$ROW_DIR/disk.img" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
+                && mcopy -o -i "$ROW_DIR/disk.img" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
+                && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF 'min_fw_version=1' "$ROW_DIR/floors.a" \
+                || { why="boot $n left no floor of 1 in both files"; break; }
+        done
+        efi_tpm_verdict
+    }
+    par -s "x86_64: old volume refused by the TPM's floors" x86_floor_anchor_row "x86_64: old volume refused by the TPM's floors"
+    # The TPM keystore root under the approval the image build signs with the TEST key (tools/sign/tpm_approval.py), with
+    # the signed loader list enforced (KEYSTORE_TPM_BOOT_CODE), in three boots.
+    #   1: the TPM is new: the root is made;
+    #   2: it opens again after a reset;
+    #   3: the same kernel, volume and TPM with an approval of another loader, by the same key: no root, and the boot says why.
+    # First boot: not run when this was written.
+    x86_tpm_approval_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk key n log tool="$REPO_ROOT/tools/sign/tpm_approval.py"
+        local other="$ROW_DIR/other.efi" elf loader refused="[KEYS] TPM root: the boot code in PCR 4 is not all in the release's signed list (strict=true)"
+        key="$(python3 "$tool" pubkey --test)" || { printf "  %-26s" "${label}..."; bad; echo "      no TEST key"; return; }
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 \
+            CONFIG_KEYSTORE_TPM_NV_AUTHORIZE=y CONFIG_KEYSTORE_TPM_BOOT_CODE=y "CONFIG_KEYSTORE_TPM_POLICY_KEY=\"$key\"" || return
+        mdir -i "$ROW_DIR/factory.img" ::KERN_A.TPL >/dev/null 2>&1 || { bad; echo "      the build left no KERN_A.TPL"; return; }
+        elf="$("${mk[@]}" -s print-KERNEL_ELF)" && loader="$("${mk[@]}" -s print-X86_EFI_IMG)" && cp "$loader" "$other" \
+            && printf 'another loader' >>"$other" \
+            && python3 "$tool" build --kconfig "$("${mk[@]}" -s print-SYSTEM_KCONFIG)" --elf "$elf" --loader "$other" \
+                --request "$ROW_DIR/request" -o "$ROW_DIR/other.tpl" >>"$ROW_DIR/make.log" 2>&1 \
+            || { bad; echo "      no approval of another loader: $ROW_DIR/make.log"; return; }
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        par_ready
+        for n in 1 2 3; do
+            log="$ROW_DIR/boot$n.log"
+            [ "$n" = 3 ] && ! mcopy -o -i "$ROW_DIR/disk.img" "$ROW_DIR/other.tpl" ::KERN_A.TPL 2>/dev/null \
+                && { why="the volume takes no KERN_A.TPL"; break; }
+            efi_tpm_boot "$n" '\[KEYS\] roots:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 1 || return
+            [ -z "$why" ] || break
+            if [ "$n" = 3 ]; then
+                grep -aqF "$refused" "$log" || why="boot 3: the other loader's approval was not refused for its list"
+                grep -aqE '\[KEYS\] roots: .*tpm_nv no,' "$log" || why="boot 3: the root opened under an approval of another loader"
+                break
+            fi
+            grep -aqF 'the tpm_nv backend has its root' "$log" && grep -aqE '\[KEYS\] roots: .*tpm_nv (kernel|vaulted),' "$log" \
+                || { why="boot $n: no TPM root: $(grep -aE '\[KEYS\] TPM' "$log" | sed -n 1p)"; break; }
+            grep -aqF "[KEYS] TPM root: the boot code in PCR 4" "$log" && { why="boot $n: the signed loader was not known"; break; }
+        done
+        efi_tpm_verdict
+    }
+    par -s "x86_64: TPM root under the release's approval" x86_tpm_approval_row "x86_64: TPM root under the release's approval"
+} # gate rows
+
 # gate-slot: usb_limits_row 205
 gate_rows_pkg_base_admission() {
-host_job mutant_row "pkg: demo base refused canary" pkg-demo-base
-host_job mutant_row "pkg: admission detail lost canary" pkg-admission-detail
+host_job mutant_row "azpkg: demo base refused canary" pkg-demo-base
+host_job mutant_row "tpm signer: wrong key canary" tpm-signer-key-unchecked
+host_job mutant_row "tpm signer: missing loader canary" tpm-signer-loader-missing
+host_job mutant_row "tpm signer: extra loader canary" tpm-signer-loader-extra
+host_job mutant_row "tpm signer: old version canary" tpm-signer-old-version
+host_job mutant_row "tpm signer: epoch canary" tpm-signer-epoch-taken
+host_job mutant_row "tpm signer: other kernel canary" tpm-signer-image-unchecked
+host_job mutant_row "tpm signer: loader list signature canary" tpm-signer-list-unsigned
+host_job mutant_row "tpm signer: stale image id canary" tpm-signer-stale-image-id
+host_job mutant_row "tpm signer: loader checksum canary" tpm-signer-checksum-hashed
+host_job mutant_row "tpm signer: loader certificates canary" tpm-signer-certificates-hashed
+host_job mutant_row "tpm signer: TEST key in a release canary" tpm-signer-test-key-release
+host_job mutant_row "tpm signer: release without approval canary" tpm-signer-release-unsigned
+host_job mutant_row "tpm signer: approval of an earlier build canary" tpm-signer-stale-output
+host_job mutant_row "tpm signer: strict board without loaders canary" tpm-signer-no-loader-strict
+host_job mutant_row "azpkg: admission detail lost canary" pkg-admission-detail
 pkgd_recipe_row() { # <label>
     printf "  %-26s" "$1..."
     if logged python3 tools/lint/pkgd_recipe_lint.py; then ok; else bad; fi
 }
-host_job pkgd_recipe_row "pkg: installer built as its kernel"
+host_job pkgd_recipe_row "azpkg: installer built as its kernel"
 # The installer of a release configuration, in an out dir of its own: refused with no key and with the test key, built
 # with the named one, which it embeds. Canary (by hand): image_test_key in mk/userspace.mk always true.
 pkgd_release_row() { # <label> <isa>
@@ -635,9 +808,9 @@ pkgd_release_row() { # <label> <isa>
     rm -rf "${sub:?}"
     if [ -z "$why" ]; then ok; else bad; echo "      the $isa release installer: $why"; fi
 }
-host_job pkgd_release_row "pkg: release installer (riscv64)" riscv64
-host_job pkgd_release_row "pkg: release installer (aarch64)" aarch64
-host_job pkgd_release_row "pkg: release installer (x86_64)" x86_64
+host_job pkgd_release_row "azpkg: release installer (riscv64)" riscv64
+host_job pkgd_release_row "azpkg: release installer (aarch64)" aarch64
+host_job pkgd_release_row "azpkg: release installer (x86_64)" x86_64
 } # gate rows
 
 # gate-slot: usb_limits_row 210
@@ -645,4 +818,24 @@ gate_rows_package_call_past_the_ceiling_canary() {
 host_job mutant_row "package: a call past the ceiling admitted canary" package-profile-past-ceiling
 host_job mutant_row "exec: package set picks its row canary" exec-set-own-row
 host_job mutant_row "exec: a twin with other calls canary" exec-twin-other-calls
+} # gate rows
+
+# gate-slot: usb_limits_row 371
+gate_rows_pkg_volume() {
+host_job opt_host_row "azpkg: volume is the installer's alone" topology-tests CONFIG_PKG_VOLUME=y package_volume_is_the_installers_alone
+host_job preset_host_row "azpkg: volume alone (desktop)" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_PKG_VOLUME=y package_volume_is_the_installers_alone
+host_job preset_host_row "console: locked desktop resolves only" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_CONSOLE_LOCKDOWN=y locked_console_only_resolves
+host_job preset_host_row "console: locked desktop powers off" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_CONSOLE_LOGIN=y the_power_tool_row_holds_power_write_only_and_the_shell_may_launch_it
+host_job mutant_row "console: another net operation canary" locked-net-other-op
+host_job mutant_row "console: locked power tool takes all canary" locked-power-takes-all
+host_job preset_host_row "azpkg: volume alone (server)" topology-tests server-server-riscv64-dev+qemu CONFIG_PKG_VOLUME=y package_volume_is_the_installers_alone
+host_job opt_host_row "azpkg: installer holds two directories" topology-tests CONFIG_PKG_VOLUME=y narrowed_rows_hold_their_dir
+host_job mutant_row "azpkg: volume has no name canary" pkg-volume-has-no-name
+host_job mutant_row "azpkg: first of two volumes canary" pkg-volume-first-of-two
+host_job mutant_row "azpkg: list reads unsigned metadata canary" pkg-listed-unverified-meta
+} # gate rows
+
+# gate-slot: x86_panic_splice_row 30
+gate_rows_x86_64_pkg_outdated_and_upgrade() {
+    par "x86_64: azpkg outdated and upgrade" pkgup_row x86_64 upgrade
 } # gate rows

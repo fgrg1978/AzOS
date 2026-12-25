@@ -25,10 +25,10 @@ impl Results {
     pub fn exit_status(&self) -> i32 { i32::from(self.failures() != 0) }
 }
 
-pub fn phase_p(spawn_server: impl FnOnce() -> isize, report: impl FnOnce(&[u8], bool, isize), events: impl FnOnce()) {
-    let pid = spawn_server();
-    if pid < 0 {
-        report(b"P/fork-server", false, pid);
+pub fn phase_p(start: impl FnOnce() -> isize, report: impl FnOnce(&[u8], bool, isize), events: impl FnOnce()) {
+    let rc = start();
+    if rc < 0 {
+        report(b"P/start the client", false, rc);
         return;
     }
     events();

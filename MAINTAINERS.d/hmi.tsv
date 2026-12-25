@@ -5,7 +5,7 @@ crates/drivers/console/**	hmi
 crates/drivers/fb/**	hmi
 crates/drivers/display/**	hmi
 crates/drivers/input/**	hmi
-kernel/src/boot/fb.rs	hmi
+kernel/src/boot/{fb,trusted_screen}.rs	hmi
 tests/host/fb-tests/**	hmi
 tests/host/input-tests/**	hmi
 tests/host/inputd-tests/**	hmi

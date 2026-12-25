@@ -19,6 +19,7 @@ extern crate alloc;
 mod api;
 mod auditor;
 mod required;
+mod row_keys;
 mod step_registry;
 #[macro_use]
 #[path = "../../fs-tests/src/blk_units.rs"]

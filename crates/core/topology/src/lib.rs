@@ -58,9 +58,10 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 38;
+pub const API_LEVEL: u16 = 43;
 
 pub mod accounts;
+pub mod adopted;
 pub mod apply;
 pub mod boot_admission;
 pub mod builder;
@@ -74,17 +75,21 @@ pub mod loader_admit;
 pub mod memory;
 pub mod minors;
 pub mod neverallow;
+pub mod operator_record;
 pub mod parser;
+pub mod paired;
 pub mod paths;
 pub mod placement;
 pub mod signed;
 pub mod state;
 mod swap_grants;
+pub mod test_signer;
 pub mod types;
 pub mod verify;
 
 pub use apply::{ring3_priority, RowSched, ServiceEdge};
 pub use memory::{frames_for, units_for, MemReport, MemoryRefusal, RowMem, AUTORUN_ROW, RING3_DEFAULT_PAGES, TOPOLOGY_PAGE};
+pub use azos_abi::guid::from_text as guid_from_text;
 #[cfg(feature = "builtin-images")]
 pub use builder::{default_minimal, fill_default_minimal};
 pub use parser::{parse_binding, parse_caps, parse_caps_filling, parse_sched, Binding, ParseError};
@@ -92,12 +97,12 @@ pub use state::{early_read, get, init, init_with, installed, is_ready, peek, try
 pub use types::{
     CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold,
     PipelineSpec, PeriodicSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS,
-    SIGNER_WARRANTS_TOTAL,
+    DEFAULT_CLASS, PackageKey, PACKAGE_CPU_WEIGHT_MAX, SIGNER_WARRANTS_TOTAL,
     MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec,
-    EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, ClockIdentity, CLOCK_IDENTITIES, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, ErasedLogin, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, PARTITION_MAX, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES,
+    EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, ErasedLogin, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES, ClockIdentity, CLOCK_IDENTITIES,
 };
 pub use types::{
-    dev_name_ok, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok,
+    dev_name_ok, usb_controller_ok, USB_CONTROLLER_MAX, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok,
     FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, DeviceAllowSpec, DEVICE_ALLOW_REASON_MAX, DEVICE_ALLOW_ROUTE_MAX, IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS, PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX, NicSpec, NumaSpec,
     GEOFENCE_SOURCE_NAMES,
     RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH,
@@ -105,10 +110,11 @@ pub use types::{
     MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS,
     NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX,
 };
+pub use types::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, MAX_SENSORS, SHUNT_DROP_UV};
 pub use types::{ClosureSpec, WakeKind, WakeSet, WakeSpec, MAX_WAKE_SOURCES, WAKE_CLOSURE_MAX, WAKE_SET_WORDS};
 pub use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD};
 pub use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH};
-pub use verify::{verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
+pub use verify::{config_sig_device, verify_config_sig, verify_signature, ConfigSigError, VerifyError, CONFIG_SIG_LEN, SIDECAR_MAX, TRUSTED_PUBKEY};
 
 /// Top-level errors a boot loader is expected to discriminate.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -388,6 +394,9 @@ pub enum RowKind {
     /// A wake source (`thaws`, `wakes`) or a `wake_closure`: rows that exist,
     /// at most `SUSPEND_WAKE_SOURCES`, a closure holding its root.
     Wake,
+    /// A `[sensor.NAME]` row: name, part and place unique, a place of the part's kind, a usable address, and a power
+    /// monitor's shunt in range.
+    Sensor,
 }
 
 impl From<VerifyError> for TopologyError {

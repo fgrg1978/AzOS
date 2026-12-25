@@ -7,7 +7,7 @@ publish = false
 description = "Host-side tests for the pure parts of the x86_64 platform (arch/x86_64: firmware/{acpi,bootinfo,limine}.rs, irq/encode.rs): ACPI table walking on synthetic tables, the microcode loader's choice on synthetic Intel and AMD containers (cpu/ucode.rs), the PVH memory map and command line, APIC/IOAPIC register words, clock scaling. Excluded from workspace."
 
 [features]
-x86-efi-overlap-canary = []
+x86-efi-overlap-canary = ["azos_uefi/overlap-canary"]
 # cpu/ucode.rs does not compute an Intel update's checksum:
 # `ucode_tests::a_corrupted_update_is_refused` must fail.
 x86-ucode-canary = []
@@ -24,5 +24,6 @@ x86-srat-x2apic-canary = []
 
 [dependencies]
 azos_arch_api = { path = "../../../arch/api" }
+azos_uefi = { path = "../../../arch/uefi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }

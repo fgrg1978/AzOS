@@ -60,7 +60,14 @@ mod x86_guards;
 mod errata;
 mod cpu {
     pub(crate) use super::x86_features as features;
+    pub(crate) const COM1: u16 = 0x3F8;
+    pub(crate) const RFLAGS_TF: u64 = 1 << 8;
+    pub(crate) const RFLAGS_RF: u64 = 1 << 16;
+    pub(crate) use super::x86_debug as debug;
 }
+#[allow(dead_code, reason = "The host plans breakpoints without loading them")]
+#[path = "../../../../arch/x86_64/src/cpu/debug.rs"]
+mod x86_debug;
 // The machine-check record and the CPUID gates (`ext/mce.rs`).
 #[expect(dead_code, reason = "The host decodes machine-check records without installing a fault handler")]
 #[path = "../../../../arch/x86_64/src/ext/mce.rs"]
@@ -71,6 +78,12 @@ mod mce_tests;
 
 #[cfg(test)]
 mod entry_exit_tests;
+
+#[cfg(test)]
+mod debug_tests;
+
+#[cfg(test)]
+mod ap_start_tests;
 
 #[cfg(test)]
 mod limine_tests;
@@ -464,6 +477,32 @@ mod tests {
     }
 
     #[test]
+    fn madt_entries_past_cap_counted() {
+        let mut entries: Vec<Vec<u8>> = (0..acpi::MAX_IOAPICS as u32 + 1).map(|i| ioapic(i as u8, 0xFEC0_0000 + i * 0x1000, i * 24)).collect();
+        entries.extend((0..acpi::MAX_ISOS as u32 + 2).map(|i| iso(i as u8, i, 0)));
+        entries.extend((0..acpi::MAX_LAPIC_NMIS + 3).map(|i| lapic_nmi(i as u8, 0, 1)));
+        let mut m = Box::new(Madt::EMPTY);
+        acpi::parse_madt(&sdt(b"APIC", &madt_body(0xFEE0_0000, 0, &entries)), &mut m);
+        assert_eq!((m.ioapics().len(), m.isos().len(), m.nmis().len()), (acpi::MAX_IOAPICS, acpi::MAX_ISOS, acpi::MAX_LAPIC_NMIS));
+        assert_eq!((m.ioapics_skipped, m.isos_skipped, m.nmis_skipped), (1, 2, 3));
+        assert_eq!(m.ioapic_lost, Some(acpi::MAX_IOAPICS as u32 * 24));
+        acpi::parse_madt(&sdt(b"APIC", &madt_body(0xFEE0_0000, 0, &[ioapic(0, 0xFEC0_0000, 0)])), &mut m);
+        assert_eq!((m.ioapics_skipped, m.isos_skipped, m.nmis_skipped, m.ioapic_lost), (0, 0, 0, None), "a second parse starts over");
+    }
+
+    #[test]
+    fn x2apic_nmi_uid_255_alone() {
+        let mut one = vec![0xA, 12, 0, 0];
+        one.extend_from_slice(&255u32.to_le_bytes());
+        one.extend_from_slice(&[1, 0, 0, 0]);
+        let mut m = Box::new(Madt::EMPTY);
+        acpi::parse_madt(&sdt(b"APIC", &madt_body(0xFEE0_0000, 0, &[one, lapic_nmi(0xFF, 0, 0)])), &mut m);
+        let [x2, all] = m.nmis() else { panic!("two entries") };
+        assert!(x2.applies_to(Some(255)) && !x2.applies_to(Some(3)) && !x2.applies_to(None));
+        assert!(all.applies_to(Some(3)) && all.applies_to(None), "the 8-bit 0xFF is every CPU");
+    }
+
+    #[test]
     fn disabled_cpus_are_left_out_and_x2apic_duplicates_merge() {
         let body = madt_body(0xFEE0_0000, 0, &[
             lapic(0, 0, 1),
@@ -515,6 +554,15 @@ mod tests {
         ]
     }
 
+    /// Canary `kept-region-in-ram`: a device given memory that is partly the kernel's reads or writes it.
+    #[test]
+    fn region_partly_ram_seen() {
+        let map = [e(0x1000, 0x2000, 1), e(0x3000, 0x1000, 2)];
+        let hit = |pa, len| bootinfo::touches_ram(&map, pa, len);
+        assert!(hit(0, 0x1001) && hit(0x2FFF, 0x2000) && hit(0x1800, 1) && hit(0, u64::MAX));
+        assert!(!hit(0, 0x1000) && !hit(0x3000, 0x1000) && !hit(0x4000, u64::MAX));
+    }
+
     #[test]
     fn ram_span_ends_at_the_top_of_ram() {
         assert_eq!(bootinfo::ram_span(&microvm_map(), u64::MAX), Some((0, 0x800_0000)));
@@ -536,6 +584,27 @@ mod tests {
         let mut holes = Vec::new();
         bootinfo::for_each_hole(&map, 0x60_0000, |s, l| holes.push((s, l)));
         assert_eq!(holes, [(0xC_0000, 0x14_0000), (0x30_0000, 0x30_0000)]);
+    }
+
+    fn nvs(map: &[MemEntry], keep: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut got = Vec::new();
+        bootinfo::for_each_nvs(map, keep, |s, l| got.push((s, l)));
+        got
+    }
+
+    #[test]
+    fn nvs_is_whole_pages() {
+        let map = [e(0x7F00_0000, 0x4000, 4), e(0x7F10_0800, 0x2000, 4), e(0x7F20_0800, 0x400, 4), e(0x7F30_0000, 0x4000, 3)];
+        assert_eq!(nvs(&map, &[]), [(0x7F00_0000, 0x4000), (0x7F10_1000, 0x1000)], "a part page shows its neighbour, and only type 4 is NVS");
+        assert_eq!(nvs(&map, &[(0x7F00_1010, 8), (0x7F10_0000, 0x10_0000)]), [(0x7F00_0000, 0x1000), (0x7F00_2000, 0x2000)]);
+        assert_eq!(nvs(&[e(u64::MAX - 0x100, 0x1000, 4)], &[]), []);
+    }
+
+    /// A firmware map that calls RAM both things does not lend the kernel's memory.
+    #[test]
+    fn nvs_is_never_ram() {
+        let map = [e(0, 0x7F00_0000, 1), e(0x7EFF_F000, 0x5000, 4), e(0x7F00_2800, 0x800, 1)];
+        assert_eq!(nvs(&map, &[]), [(0x7F00_0000, 0x2000), (0x7F00_3000, 0x1000)]);
     }
 
     #[test]
@@ -571,6 +640,15 @@ mod tests {
         let mut one = [VirtioMmio::default(); 1];
         let two = b"virtio_mmio.device=512@0x1000:5 virtio_mmio.device=512@0x2000:6";
         assert_eq!(bootinfo::parse_virtio_mmio(two, &mut one), (1, 0));
+    }
+
+    /// A PC booted without a loader (QEMU `-M q35 -kernel`) has no fixed virtio window: reading there could touch a PCI device.
+    #[test]
+    fn pc_has_no_virtio_window() {
+        assert!(!acpi::may_be_microvm(false, Some(0)), "q35 or pc, by its FADT");
+        assert!(acpi::may_be_microvm(false, Some(acpi::FADT_HW_REDUCED)), "microvm");
+        assert!(acpi::may_be_microvm(false, None), "microvm with ACPI off");
+        assert!(!acpi::may_be_microvm(true, Some(acpi::FADT_HW_REDUCED)), "a loader ran");
     }
 
     #[test]
@@ -763,6 +841,18 @@ mod tests {
         assert_eq!(encode::pci_port_address(0, 33, 9, 0), 0x8000_0900); // masked to 5 and 3 bits
     }
 
+    /// Every port the remap writes, and the trigger registers a ring-3 row could otherwise ask for.
+    #[test]
+    fn pic_ports_are_the_kernels() {
+        let kept = azos_arch_api::ioport::PortSet::<64>::new();
+        encode::PIC_PORTS.iter().for_each(|&(first, last)| kept.insert(first, last));
+        for (port, _) in encode::pic_remap(0x20) {
+            assert_eq!(kept.first_in(port, port), Some(port));
+        }
+        assert_eq!((kept.first_in(0x4D0, 0x4D0), kept.first_in(0x4D1, 0x4FF)), (Some(0x4D0), Some(0x4D1)));
+        assert_eq!((kept.first_in(0x22, 0x9F), kept.first_in(0xA2, 0x4CF), kept.first_in(0x4D2, 0x7FF)), (None, None, None));
+    }
+
     #[test]
     fn pic_remap_sequence() {
         let s = encode::pic_remap(0x20);
@@ -904,7 +994,7 @@ mod errata_tests {
 #[cfg(test)]
 mod guard_tests {
     use super::x86_features::{decode, CpuidLeaves};
-    use super::x86_guards::{required_present, user_guards};
+    use super::x86_guards::{join, prot, required_present, user_guards, Join};
     use azos_arch_api::isa::{first_missing, write_refusal, ExtPolicy::{self, *}};
 
     const SMEP: u32 = 1 << 7;
@@ -942,6 +1032,25 @@ mod guard_tests {
     fn probe_guard_commits_nothing() {
         assert_eq!(required_present(&guards(SMEP | SMAP, UMIP, [Probe; 3])), 0);
         assert_eq!(required_present(&guards(0, 0, [Require; 3])), 0);
+    }
+
+    #[test]
+    fn ap_protection_difference() {
+        let boot = prot::NXE | prot::WP | prot::PGE | prot::PCIDE | prot::SMEP | prot::SMAP | prot::UMIP;
+        assert_eq!((join(boot, boot, true), join(boot, boot, false)), (Join::Same, Join::Same));
+        for bit in [prot::WP, prot::PGE, prot::SMEP, prot::UMIP, prot::IBT, prot::SPLIT_LOCK, prot::PKS] {
+            assert_eq!(join(boot ^ bit, boot, true), Join::Refused, "{bit:#x}");
+            assert_eq!(join(boot ^ bit, boot, false), Join::Differs, "{bit:#x}");
+        }
+    }
+
+    #[test]
+    fn ap_lacking_shared_bit_refused() {
+        let boot = prot::NXE | prot::PCIDE | prot::SMAP;
+        for bit in [prot::NXE, prot::PCIDE, prot::SMAP] {
+            assert_eq!(join(boot ^ bit, boot, false), Join::Refused, "{bit:#x} missing here");
+            assert_eq!(join(boot, boot ^ bit, false), Join::Refused, "{bit:#x} missing on the boot CPU");
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Yield-while-held lock. `const`-constructible, so a static can hold it.
+#[repr(C)]
 pub struct Lock<T> {
     held: AtomicBool,
     data: UnsafeCell<T>,

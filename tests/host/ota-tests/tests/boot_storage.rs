@@ -4,7 +4,7 @@
 //! a streamed write, a proxy close, or a flush independently.
 
 use azos_fs_tests::tmpfs::TmpFs;
-use azos_ota_tests::{floor, pure, update};
+use azos_ota_tests::{floor, floor_anchor, pure, update};
 use pure::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, Once};
@@ -75,6 +75,7 @@ const OTA_META_PATH_A: &[u8] = b"/fat/BOOTMETA.A";
 const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
 const OTA_META_PATH: &[u8] = b"/fat/BOOTMETA";
 const OTA_META_RECORD_MAX_BYTES: usize = META_RECORD_MAX_BYTES;
+const OTA_FLOOR_PATHS: [&[u8]; 2] = [b"/fat/FLOORS.A", b"/fat/FLOORS.B"];
 const OTA_RECV_BUF_SIZE: usize = 4096;
 const OTA_MAX_IMAGE_SIZE: usize = 8 << 20;
 
@@ -94,14 +95,20 @@ fn read<T>(path: &[u8], parse: impl FnOnce(&[u8]) -> T) -> Option<T> {
 static UNREADABLE: AtomicU8 = AtomicU8::new(0);
 const META_FILES: [&[u8]; 3] = [OTA_META_PATH_A, OTA_META_PATH_B, OTA_META_PATH];
 
+fn read_boot_file(path: &[u8], out: &mut [u8]) -> FileRead {
+    let place = META_FILES.iter().position(|f| *f == path);
+    if place.is_some_and(|i| UNREADABLE.load(SeqCst) & 1 << i != 0) {
+        return FileRead::Unreadable;
+    }
+    read(path, <[u8]>::to_vec).map_or(FileRead::Absent, |b| {
+        out[..b.len()].copy_from_slice(&b);
+        FileRead::Read(b.len())
+    })
+}
 fn read_meta<T>(i: usize, parse: impl FnOnce(FileRead, &[u8]) -> T) -> T {
-    if UNREADABLE.load(SeqCst) & 1 << i != 0 {
-        return parse(FileRead::Unreadable, &[]);
-    }
-    match read(META_FILES[i], <[u8]>::to_vec) {
-        Some(b) => parse(FileRead::Read(b.len()), &b),
-        None => parse(FileRead::Absent, &[]),
-    }
+    let mut buf = [0; META_RECORD_MAX_BYTES];
+    let got = read_boot_file(META_FILES[i], &mut buf);
+    parse(got, &buf)
 }
 fn ota_read_boot_meta_records() -> (MetaFile, MetaFile) {
     (read_meta(0, boot_meta_file), read_meta(1, boot_meta_file))
@@ -109,6 +116,11 @@ fn ota_read_boot_meta_records() -> (MetaFile, MetaFile) {
 fn read_plain_boot_meta() -> Option<BootMeta> {
     read(OTA_META_PATH, parse_boot_meta)
 }
+fn refused_boot_meta(why: MetaLoss) -> BootMeta {
+    LOSS.store(why as u8, SeqCst);
+    BootMeta::refused()
+}
+static LOSS: AtomicU8 = AtomicU8::new(0);
 fn read_boot_meta_stored() -> BootMeta {
     let (a, b) = ota_read_boot_meta_records();
     let new_volume = || read_meta(2, |r, b| ota_new_volume_pure(r, b, silent_loader_trusted()));
@@ -139,6 +151,23 @@ fn raise(to: u32) -> Option<u32> {
     Some(HELD.fetch_max(to, SeqCst).max(to))
 }
 static BACKEND: floor::Backend = floor::Backend { raise };
+
+/// The extend index, `None` for a machine with none.
+static NV: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+static ANCHOR: floor_anchor::Backend = floor_anchor::Backend {
+    read: || *NV.lock().unwrap(),
+    extend: |data| {
+        let mut nv = NV.lock().unwrap();
+        *nv = nv.map(|old| floor_anchor::extended(&old, data));
+        nv.is_some()
+    },
+};
+
+/// From here on the machine has a TPM whose anchor was never extended.
+fn with_anchor() {
+    *NV.lock().unwrap() = Some([0; 32]);
+    slots::ota_load_held_floors();
+}
 
 static FILES: TmpFs = TmpFs::new(false);
 struct Volume;
@@ -208,12 +237,15 @@ fn reset() -> MutexGuard<'static, ()> {
         vfs::init();
         vfs_mount_fs(b"/fat", &Volume).unwrap();
         floor::install(&BACKEND, HELD.load(SeqCst));
+        floor_anchor::install(&ANCHOR);
     });
     FAULT.store(Fault::None as u8, SeqCst);
     UNREADABLE.store(0, SeqCst);
-    for path in META_FILES {
+    for path in META_FILES.into_iter().chain(OTA_FLOOR_PATHS) {
         let _ = vfs_unlink(path);
     }
+    *NV.lock().unwrap() = None;
+    slots::ota_load_held_floors();
     DEV_BUILD.store(true, SeqCst);
     slots::ota_set_boot_entry(slots::BootEntry::Loader);
     slots::ota_set_loader_slot(Some(SLOT_A));
@@ -319,6 +351,38 @@ fn only_recorded_boot_good_advances() {
     assert_eq!(slots::ota_read_boot_meta().good, baseline + 1);
     assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!(slots::ota_read_boot_meta().good, baseline + 1);
+}
+
+/// The record keeps how many packages the last confirmed boot ran with. A boot that could not ask keeps the count, one that ran with none clears it.
+/// Mutant `packages-last-removed-log-lost`.
+#[test]
+fn packages_are_counted_at_confirmation() {
+    let _guard = reset();
+    let whole = |count| pure::PackagesRun::Whole { count, log: 7 };
+    let boot = |ran: Option<u32>| {
+        assert!(slots::ota_boot_validate().recorded);
+        if let Some(n) = ran {
+            slots::ota_note_packages(whole(n));
+        }
+        let before = slots::ota_read_boot_meta().packages;
+        assert_eq!(slots::ota_mark_boot_good(Some(NOT_UP)), slots::BootMark::Held);
+        assert_eq!(slots::ota_read_boot_meta().packages, before, "a boot nobody confirmed says nothing");
+        assert!(slots::ota_mark_boot_good(None).confirmed());
+        slots::ota_read_boot_meta().packages
+    };
+    assert_eq!(boot(None), 0);
+    assert_eq!(boot(Some(3)), 3);
+    assert_eq!(boot(None), 3, "the volume did not open: they are still missed at the next boot");
+    assert!(slots::ota_boot_validate().recorded);
+    slots::ota_note_packages(whole(9));
+    assert_eq!(boot(None), 3, "nor what a boot that was never confirmed ran with");
+    assert_eq!(boot(Some(1)), 1);
+    assert!(slots::ota_boot_validate().recorded);
+    slots::ota_note_packages(pure::PackagesRun::Lacking { any: false });
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    let meta = slots::ota_read_boot_meta();
+    assert_eq!((meta.packages, meta.pkg_log, meta.pkg_out), (1, 7, true), "the record says the last confirmed boot went without");
+    assert_eq!(boot(Some(0)), 0);
 }
 
 const NOT_UP: BootHold<'static> = BootHold { component: "COMPMGR.ELF", why: "did not start" };
@@ -593,6 +657,37 @@ fn unraised_record_is_written_once() {
     assert_eq!((0..2).filter(|&i| seqs()[i] != after[i]).count(), 2);
 }
 
+/// `text` as a record file, its CRC good.
+fn sealed(text: &str) -> Vec<u8> {
+    format!("{text}crc=0x{:08x}\n", crc32(text.as_bytes())).into_bytes()
+}
+
+/// A newer slot adds a floor and fails; the older one counts, confirms and raises its own floors: the added one stays in
+/// both records and the plain file. **Canary:** `update-canary-kept-dropped`.
+#[test]
+fn older_slot_keeps_newer_floor() {
+    for newer in [0, 1] {
+        let _guard = reset();
+        slots::fs_replace_file(META_FILES[newer], &sealed("format=1\nseq=50\nactive_slot=a\nlast_good=a\nmin_wall=99\n")).unwrap();
+        confirmed_with_floors();
+        assert!(slots::ota_raise_mod_floor(b"ADC", 9));
+        for file in META_FILES {
+            let text = read(file, |b| String::from_utf8(b.to_vec()).unwrap()).unwrap();
+            assert_eq!(text.matches("\nmin_wall=99\n").count(), 1, "{text}");
+        }
+    }
+}
+
+#[test]
+fn full_record_is_not_rewritten() {
+    let _guard = reset();
+    let text = sealed(&format!("format=1\nseq=50\nactive_slot=a\nk={}\n", "7".repeat(META_KEPT_MAX)));
+    slots::fs_replace_file(OTA_META_PATH_B, &text).unwrap();
+    assert!(slots::ota_read_boot_meta().refused);
+    assert!(!slots::ota_boot_validate().recorded);
+    assert_eq!(read(OTA_META_PATH_B, <[u8]>::to_vec), Some(text));
+}
+
 /// Every way both records can be lost, the plain file left as the last write made it.
 fn lose_records(how: usize) {
     match how {
@@ -853,4 +948,107 @@ fn boot_meta_lifts_hardware_floor() {
         Err(BootFloorRefusal::EpochBelowFloor { epoch: below, floor: hardware })
     );
     assert_eq!(ota_boot_floor_pure(SLOT_B, 1, hardware, 0, validation.meta.min_sec_epoch), Ok(()));
+}
+
+/// Slot A confirmed at the version its signature binds, with a module floor and an issue date, the anchor installed.
+fn anchored(fw: u32) -> BootMeta {
+    let mut meta = slots::ota_read_boot_meta();
+    meta.authenticated_fw_version_a = fw;
+    slots::ota_write_boot_meta(&meta).unwrap();
+    assert!(slots::ota_boot_validate().recorded);
+    slots::retain_verified_fw(SLOT_A, fw);
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert!(slots::ota_raise_mod_floor(b"ADC", fw));
+    slots::ota_read_boot_meta()
+}
+
+fn volume() -> Vec<(&'static [u8], Option<Vec<u8>>)> {
+    META_FILES.into_iter().chain(OTA_FLOOR_PATHS).map(|f| (f, read(f, <[u8]>::to_vec))).collect()
+}
+
+fn put_back(files: &[(&'static [u8], Option<Vec<u8>>)]) {
+    for (path, bytes) in files {
+        match bytes {
+            Some(b) => slots::fs_replace_file(path, b).unwrap(),
+            None => { let _ = vfs_unlink(path); }
+        }
+    }
+}
+
+/// An older BOOTMETA with a good CRC brings no floor down. **Canary:** `update-canary-anchor-ignored`.
+#[test]
+fn old_record_keeps_held_floors() {
+    let _guard = reset();
+    with_anchor();
+    anchored(3);
+    let old = volume();
+    let now = anchored(8);
+    assert_eq!((now.min_fw_version, now.mod_floor(b"ADC")), (8, Some(8)));
+    put_back(&old[..3]);
+    slots::ota_load_held_floors();
+    assert_eq!(read_boot_meta_stored().min_fw_version, 3, "the volume says the old floor");
+    let read = slots::ota_read_boot_meta();
+    assert_eq!((read.min_fw_version, read.mod_floor(b"ADC")), (8, Some(8)));
+}
+
+/// The whole older volume, or one without the floor files, is refused until the signed recovery image repairs it.
+#[cfg(not(feature = "key-rotation"))]
+#[test]
+fn lost_floor_files_refuse_boot() {
+    for whole in [true, false] {
+        let _guard = reset();
+        with_anchor();
+        anchored(3);
+        let old = volume();
+        anchored(8);
+        if whole {
+            put_back(&old);
+        } else {
+            OTA_FLOOR_PATHS.iter().for_each(|f| assert!(vfs_unlink(f).is_ok()));
+        }
+        slots::ota_load_held_floors();
+        assert!(slots::ota_read_boot_meta().refused);
+        assert_eq!(LOSS.load(SeqCst), MetaLoss::Floors as u8);
+        assert!(!slots::ota_boot_validate().recorded);
+        assert!(!slots::ota_raise_mod_floor(b"ADC", 9));
+        slots::ota_set_loader_slot(Some(SLOT_R));
+        slots::ota_boot_validate();
+        let floor = if whole { 3 } else { 8 };
+        let repaired = slots::ota_repair_boot_meta().unwrap();
+        assert_eq!((repaired.min_fw_version, repaired.mod_floor(b"ADC")), (floor, Some(floor)), "what the record still says is kept");
+        slots::ota_load_held_floors();
+        assert!(!slots::ota_read_boot_meta().refused, "the anchor vouches for the repaired floors");
+    }
+}
+
+/// The anchor takes what this boot verified, never BOOTMETA's word: a forged floor goes away with the forged file.
+#[test]
+fn forged_floors_stay_unanchored() {
+    let _guard = reset();
+    with_anchor();
+    anchored(3);
+    let honest = volume();
+    let mut forged = slots::ota_read_boot_meta();
+    forged.authenticated_fw_version_a = 900;
+    forged.min_issued = 900;
+    slots::ota_write_boot_meta(&forged).unwrap();
+    assert!(slots::ota_boot_validate().recorded);
+    slots::retain_verified_fw(SLOT_A, 4);
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert_eq!(slots::ota_read_boot_meta().min_fw_version, 900);
+    put_back(&honest[..3]);
+    slots::ota_load_held_floors();
+    let read = slots::ota_read_boot_meta();
+    assert_eq!((read.min_fw_version, read.min_issued), (4, 0));
+}
+
+/// A machine whose anchor is gone or cannot be read goes by BOOTMETA, and writes no floor file.
+#[test]
+fn no_anchor_keeps_record() {
+    let _guard = reset();
+    let now = anchored(5);
+    assert_eq!(now.min_fw_version, 5);
+    assert!(OTA_FLOOR_PATHS.iter().all(|f| read(f, |_| ()).is_none()));
+    slots::ota_load_held_floors();
+    assert_eq!(slots::ota_read_boot_meta(), now);
 }

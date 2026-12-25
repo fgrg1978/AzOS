@@ -2,9 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Per-hart request queues in front of a [`HwQueue`]: merge, plug, and schedule.
 //! A task that holds tickets never sleeps for a slot, and a started request is never recalled.
+//! A command that failed in a way the device says may pass goes back on the queue, alone.
 
 use azos_devif::block::{BlockRequest, FLAG_FUA, FLAG_PREFLUSH, REQ_DISCARD, REQ_READ, REQ_WRITE};
 use azos_devif::outcome;
+use azos_drv_api::block::sectors_per_block;
+use crate::sub_block::{split, BlockBuf, BlockClaims};
 use azos_sync::kmutex::Mutex;
 use azos_sync::waitstat::Site;
 use azos_sync::SpinLock;
@@ -18,12 +21,15 @@ const HARTS: usize = azos_limits::NR_CPUS;
 const DEPTH: usize = azos_limits::BLK_QUEUE_DEPTH as usize;
 /// Requests merged into one command (Kconfig `BLK_MERGE_MAX`).
 const MERGE_MAX: usize = azos_limits::BLK_MERGE_MAX as usize;
+/// Times a failed request is started again (Kconfig `BLK_RETRIES`), and for how long: what that many commands may take. A device that always says "again" does not hold its caller.
+const RETRIES: u32 = azos_limits::BLK_RETRIES as u32;
+const RETRY_FOR_MS: u64 = (RETRIES as u64 + 1) * (azos_limits::BLK_CMD_BUDGET_MS as u64 + azos_limits::BLK_FLUSH_BUDGET_MS as u64);
 /// Reaper sleep (`WAIT_SLICE_US`): a slice, never a deadline. An idle CPU under
 /// `-icount sleep=off` jumps to the next timer and would call a live device dead.
 const SLICE_NS: u64 = azos_sync::waitstat::SLICE_NS;
 /// How long a submitter sleeps for a free slot. Ticket holders may not be
 /// waiting, so a wake is only the fast path and this bounds the sleep.
-const SPACE_SLICE_NS: u64 = 10 * SLICE_NS;
+pub(crate) const SPACE_SLICE_NS: u64 = 10 * SLICE_NS;
 /// Registered sleepers on one list. A task that finds it full still sleeps its slice, but is not woken early.
 const SLEEPERS: usize = 16;
 
@@ -32,6 +38,15 @@ const RT_RESERVE: usize = 1;
 
 const _: () = assert!(DEPTH >= 2 && DEPTH <= 64 && MERGE_MAX >= 1 && MERGE_MAX <= 16 && HARTS >= 1);
 const _: () = assert!(DEPTH > RT_RESERVE);
+
+/// Tasks that start commands at once on one device: one per hardware queue, up to this many.
+const LANES: usize = if cfg!(feature = "blk-single-dispatch-lock-canary") || HARTS == 1 {
+    1
+} else if HARTS < 8 {
+    HARTS
+} else {
+    8
+};
 
 /// How the request layer picks the next request (Kconfig `BLK_IOSCHED`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,19 +113,19 @@ pub fn set_timeout_sink(f: fn(TimeoutAction, u64, u64)) {
 
 /// TIDs asleep for one queue. A wait has no deadline, so a dropped wake costs a
 /// slice. The sleeper stores its TID, then reads the epoch; the waker does the opposite.
-struct Sleepers {
+pub(crate) struct Sleepers {
     tids: [AtomicU32; SLEEPERS],
     /// Which counter an expiry with no wake is booked to.
     site: Site,
 }
 
 impl Sleepers {
-    const fn new(site: Site) -> Self {
+    pub(crate) const fn new(site: Site) -> Self {
         Sleepers { tids: [const { AtomicU32::new(0) }; SLEEPERS], site }
     }
 
     /// Sleep at most `slice_ns` unless `changed()` already holds. An expiry that is already changed is a lost wake.
-    fn sleep(&self, slice_ns: u64, changed: impl Fn() -> bool) {
+    pub(crate) fn sleep(&self, slice_ns: u64, changed: impl Fn() -> bool) {
         let tid = azos_sync::wait_seam::current();
         let can_block = tid != 0 && azos_sync::wait_seam::installed();
         let slot = if can_block {
@@ -140,7 +155,7 @@ impl Sleepers {
     }
 
     /// Wake every registered sleeper (after the epoch they re-check moved).
-    fn wake_all(&self) {
+    pub(crate) fn wake_all(&self) {
         for s in &self.tids {
             let tid = s.load(Ordering::SeqCst);
             if tid != 0 {
@@ -150,33 +165,47 @@ impl Sleepers {
     }
 }
 
+use azos_drv_api::block::{BlockData, BlockError, BlockOp, BlockReq};
 pub use azos_drv_api::block::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
 
 /// How a request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
-    /// The device failed the request, or died.
+    /// The device failed the request, or died with it.
     Io,
+    /// The device could not read or write the medium.
+    Medium,
+    /// The device's end-to-end check of the data failed.
+    DataCheck,
+    /// The command ran out of the driver's budget. A write may have reached the medium.
+    Timeout,
+    /// The device was already dead when the request's turn came: not started.
+    NoDevice,
     /// Reset abandoned the request. A write may have reached the medium, and it is not retried.
     Reset,
     /// The device does not implement it (see [`HwStatus::Unsupported`]).
     Unsupported,
     /// The request's deadline passed before it was started.
     Deadline,
-    /// The flush ahead of the write failed, and the write was never started.
+    /// The flush ahead of a write failed: the write was not started, and which earlier writes are durable is not known.
     PreFlush,
 }
 
 impl Outcome {
-    /// The interface layer's code for it (`azos_devif::outcome`).
-    pub const fn code(self) -> u32 {
-        match self {
-            Outcome::Ok => outcome::OK,
-            Outcome::Io | Outcome::Reset | Outcome::PreFlush => outcome::FAULT,
-            Outcome::Unsupported => outcome::UNSUPPORTED,
-            Outcome::Deadline => outcome::BUSY,
-        }
+    /// The block device type's answer for it.
+    pub const fn result(self) -> Result<(), BlockError> {
+        Err(match self {
+            Outcome::Ok => return Ok(()),
+            Outcome::Io | Outcome::Reset => BlockError::Io,
+            Outcome::Medium => BlockError::Medium,
+            Outcome::DataCheck => BlockError::DataCheck,
+            Outcome::Timeout => BlockError::Timeout,
+            Outcome::NoDevice => BlockError::NoDevice,
+            Outcome::Unsupported => BlockError::Unsupported,
+            Outcome::Deadline => BlockError::Deadline,
+            Outcome::PreFlush => BlockError::PreFlush,
+        })
     }
 }
 
@@ -187,9 +216,21 @@ pub enum Failure {
     Refused(u32),
     /// Queued, and ended this way.
     Ended(Outcome),
-    /// Not queued: no free slot. Sleeping for one while holding tickets starves
+    /// Not queued: no free slot, or no memory for a block the run cuts. Sleeping for one while holding tickets starves
     /// the other waiters. If holding tickets, collect one before retrying.
     Full,
+}
+
+impl From<Failure> for BlockError {
+    fn from(f: Failure) -> BlockError {
+        match f {
+            Failure::Refused(outcome::UNSUPPORTED) => BlockError::Unsupported,
+            Failure::Refused(outcome::REFUSED) => BlockError::Refused,
+            Failure::Refused(_) => BlockError::Invalid,
+            Failure::Ended(o) => o.result().err().unwrap_or(BlockError::Io),
+            Failure::Full => BlockError::Io,
+        }
+    }
 }
 
 /// A submitted request. [`ReqQueue::wait`] collects it and holds the slot until then.
@@ -231,19 +272,26 @@ struct Entry {
     preflushed: bool,
     /// Real-time class under `rt-deadline`, stamped at submit from the kernel's source.
     rt: bool,
+    /// Times it was started again after a failure.
+    tries: u32,
+    /// Timebase tick of its first start.
+    since: u64,
     out: Outcome,
     req: BlockRequest,
     buf: BufPtr,
 }
 
+/// All zero bytes, so [`ReqQueue::init`] clears the slots instead of copying an image of them. A free slot's `due_ns` is never read.
 const EMPTY_ENTRY: Entry = Entry {
     st: St::Free,
     gen: 0,
     seq: 0,
-    due_ns: u64::MAX,
+    due_ns: 0,
     plug: 0,
     preflushed: false,
     rt: false,
+    tries: 0,
+    since: 0,
     out: Outcome::Ok,
     req: BlockRequest {
         op: 0,
@@ -268,9 +316,38 @@ fn outcome_of(status: HwStatus) -> Outcome {
     match status {
         HwStatus::Ok => Outcome::Ok,
         HwStatus::Unsupported => Outcome::Unsupported,
-        HwStatus::Io | HwStatus::Timeout => Outcome::Io,
+        HwStatus::Io => Outcome::Io,
+        HwStatus::Medium => Outcome::Medium,
+        HwStatus::DataCheck => Outcome::DataCheck,
+        HwStatus::Timeout => Outcome::Timeout,
         HwStatus::Reset => Outcome::Reset,
     }
+}
+
+/// Sectors per logical block for a run that may not be whole ones. The blocks around it are inside the medium only if it is.
+fn larger_blocks(caps: &HwCaps, sector: u64, count: u32, buf_len: usize) -> Result<u32, Failure> {
+    let per = sectors_per_block(caps.block_shift).ok_or(Failure::Refused(outcome::UNSUPPORTED))?;
+    let inside = sector.checked_add(count as u64).is_some_and(|end| end <= caps.sectors);
+    if per > 1 && !(inside && buf_len / SECTOR >= count as usize) {
+        return Err(Failure::Refused(outcome::BAD_ARGUMENT));
+    }
+    Ok(per)
+}
+
+/// `bytes` zeroed bytes, wiped when dropped, or [`Failure::Full`].
+fn block_buf(bytes: usize) -> Result<BlockBuf, Failure> {
+    BlockBuf::new(bytes).ok_or(Failure::Full)
+}
+
+/// The caller is about to wait for a command of `hw`. The task whose turns end them would wait for itself for ever, so it is refused before anything is queued.
+/// Canary `blk-self-wait-canary`: it is let through.
+fn not_its_server<H: HwQueue + ?Sized>(hw: &H) -> Result<(), Failure> {
+    let server = hw.server();
+    if server == 0 || server != azos_sync::wait_seam::current() || cfg!(feature = "blk-self-wait-canary") {
+        return Ok(());
+    }
+    azos_records::kerr!("[BLOCK] task {} serves this disk and asked to wait for it: refused", server);
+    Err(Failure::Refused(outcome::REFUSED))
 }
 
 /// One request's end into its transfer's. A failed pre-flush is told over any other: more than this transfer may be lost with it.
@@ -342,11 +419,14 @@ struct Group {
     lba: u64,
     sectors: u32,
     fua: bool,
+    /// Of the real-time class: the device is told, where it can be.
+    urgent: bool,
     /// Timebase tick at which it was handed to the device.
     started: u64,
 }
 
 const NO_MEMBER: Member = Member { hart: 0, idx: 0, gen: 0 };
+const NO_GROUP: Group = Group { kind: Kind::Read, n: 0, m: [NO_MEMBER; MERGE_MAX], lba: 0, sectors: 0, fua: false, urgent: false, started: 0 };
 
 enum Pick {
     Nothing,
@@ -364,12 +444,16 @@ pub struct ReqQueue {
     gen: AtomicU32,
     /// The commands the device holds, by tag.
     inflight: SpinLock<[Option<Group>; HW_TAGS_MAX]>,
-    /// One task dispatches at a time.
-    dispatch: Mutex<()>,
-    /// Someone queued work since the dispatcher last looked.
-    pending: AtomicBool,
+    /// One task dispatches at a time per lane. Each picks from every hart's queue, so the order is the same whoever starts it.
+    dispatch: [Mutex<()>; LANES],
+    /// Someone queued work, or freed a tag, since the lane's dispatcher last looked.
+    pending: [AtomicBool; LANES],
+    /// Tags given back. It moves after the tag is free.
+    released: AtomicU32,
     /// A flush for `PREFLUSH` requests is in the device: one serves all.
     preflush_busy: AtomicBool,
+    /// Times that flush was started again.
+    preflush_tries: AtomicU32,
     /// The device answered [`Claim::Dead`]: reported once.
     offline: AtomicBool,
     /// A completion named an unknown tag, so the slot map is not trusted and nothing more starts.
@@ -383,6 +467,8 @@ pub struct ReqQueue {
     /// Waiters for `done_epoch` to move, and submitters for `space_epoch`.
     done: Sleepers,
     space: Sleepers,
+    /// Writes in progress on a device of larger logical blocks.
+    claims: BlockClaims,
 }
 
 impl ReqQueue {
@@ -391,9 +477,54 @@ impl ReqQueue {
         self.offline.store(false, Ordering::SeqCst);
     }
 
+    /// Nothing is queued, in the device, or waiting to be collected.
+    pub fn idle(&self) -> bool {
+        self.used.iter().all(|n| n.load(Ordering::Acquire) == 0)
+    }
+
+    /// The device is gone: nothing more is started on it, and what is queued ends `NoDevice` as its owner waits for it.
+    pub(crate) fn close(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+        self.signal_done();
+    }
+
+    /// Another device takes the place of one that is gone. The queue is [`idle`](Self::idle).
+    pub(crate) fn reopen(&self) {
+        self.rearm();
+        self.broken.store(false, Ordering::SeqCst);
+    }
+
     /// A queue under the scheduler Kconfig `BLK_IOSCHED` chose.
     pub const fn new() -> Self {
         Self::with_sched(Sched::CONFIGURED)
+    }
+
+    /// [`ReqQueue::new`] in place, field by field: the slots are cleared, not copied from an image of the whole queue in `.rodata`.
+    pub fn init(slot: &mut core::mem::MaybeUninit<Self>) -> &mut Self {
+        let p = slot.as_mut_ptr();
+        // SAFETY: `p` is valid and aligned for a `Self`, and each field is written once before `&mut *p` exists.
+        unsafe {
+            core::ptr::addr_of_mut!((*p).sched).write(Sched::CONFIGURED);
+            core::ptr::addr_of_mut!((*p).harts).write(const { [const { SpinLock::new([EMPTY_ENTRY; DEPTH]) }; HARTS] });
+            core::ptr::addr_of_mut!((*p).used).write([const { AtomicU32::new(0) }; HARTS]);
+            core::ptr::addr_of_mut!((*p).seq).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).gen).write(AtomicU32::new(1));
+            core::ptr::addr_of_mut!((*p).inflight).write(SpinLock::new([None; HW_TAGS_MAX]));
+            core::ptr::addr_of_mut!((*p).dispatch).write([const { Mutex::new(()) }; LANES]);
+            core::ptr::addr_of_mut!((*p).pending).write([const { AtomicBool::new(false) }; LANES]);
+            core::ptr::addr_of_mut!((*p).released).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).preflush_busy).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*p).preflush_tries).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).offline).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*p).broken).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*p).reaper).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*p).done_epoch).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).space_epoch).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).done).write(Sleepers::new(Site::BlockDone));
+            core::ptr::addr_of_mut!((*p).space).write(Sleepers::new(Site::BlockSpace));
+            core::ptr::addr_of_mut!((*p).claims).write(BlockClaims::new());
+            &mut *p
+        }
     }
 
     /// A queue under `sched`: for a test that drives each of them.
@@ -405,9 +536,11 @@ impl ReqQueue {
             seq: AtomicU32::new(0),
             gen: AtomicU32::new(1),
             inflight: SpinLock::new([None; HW_TAGS_MAX]),
-            dispatch: Mutex::new(()),
-            pending: AtomicBool::new(false),
+            dispatch: [const { Mutex::new(()) }; LANES],
+            pending: [const { AtomicBool::new(false) }; LANES],
+            released: AtomicU32::new(0),
             preflush_busy: AtomicBool::new(false),
+            preflush_tries: AtomicU32::new(0),
             offline: AtomicBool::new(false),
             broken: AtomicBool::new(false),
             reaper: AtomicBool::new(false),
@@ -415,6 +548,7 @@ impl ReqQueue {
             space_epoch: AtomicU32::new(0),
             done: Sleepers::new(Site::BlockDone),
             space: Sleepers::new(Site::BlockSpace),
+            claims: BlockClaims::new(),
         }
     }
 
@@ -432,7 +566,8 @@ impl ReqQueue {
     /// Keep the buffer valid until [`wait`](Self::wait) returns for the ticket.
     /// For a read the queue needs exclusive access. For a write the bytes must remain immutable.
     pub unsafe fn submit<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
-        let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, true)?;
+        not_its_server(hw)?;
+        let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, u64::MAX, true)?;
         self.pump(hw);
         Ok(t)
     }
@@ -444,7 +579,7 @@ impl ReqQueue {
     ///
     /// As [`submit`](Self::submit).
     pub unsafe fn try_submit<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
-        let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, false)?;
+        let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, u64::MAX, false)?;
         self.pump(hw);
         Ok(t)
     }
@@ -452,12 +587,13 @@ impl ReqQueue {
     /// Queue `req` and return without touching a device register. The next
     /// [`pump`](Self::pump) or [`wait`](Self::wait) starts it, for a submitter
     /// that must not do device work and hands the ticket to a task that does.
+    /// It starts before `start_by`, absolute (`u64::MAX`: none), or never.
     ///
     /// # Safety
     ///
     /// As [`submit`](Self::submit).
-    pub unsafe fn enqueue_only<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
-        self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, false)
+    pub unsafe fn enqueue_only<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8, start_by: u64) -> Result<Ticket, Failure> {
+        self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, start_by, false)
     }
 
     /// Hold this task's submissions until the plug drops. Submit through [`Plug::submit`].
@@ -470,8 +606,8 @@ impl ReqQueue {
     }
 
     /// Put `req` on `hart`'s queue. Sleep for a slot when `block` (no ticket held), or return [`Failure::Full`].
-    fn enqueue<H: HwQueue + ?Sized>(&self, hw: &H, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, block: bool) -> Result<Ticket, Failure> {
-        let due_ns = self.admit(&hw.caps(), req, buf)?;
+    fn enqueue<H: HwQueue + ?Sized>(&self, hw: &H, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, start_by: u64, block: bool) -> Result<Ticket, Failure> {
+        let due_ns = self.admit(&hw.caps(), req, buf)?.min(start_by);
         loop {
             match self.place(hart, req, buf, plug, due_ns) {
                 Ok(t) => return Ok(t),
@@ -506,6 +642,11 @@ impl ReqQueue {
         if req.has_data() && (buf.is_null() || req.count > caps.max_sectors) {
             return Err(Failure::Refused(outcome::BAD_ARGUMENT));
         }
+        // A device moves whole logical blocks. `read`, `write` and `discard` cut a run at them; a request is refused.
+        let per = sectors_per_block(caps.block_shift).ok_or(Failure::Refused(outcome::UNSUPPORTED))?;
+        if (req.sector % per as u64 != 0 || req.count % per != 0) && !cfg!(feature = "blk-ignore-logical-size-canary") {
+            return Err(Failure::Refused(outcome::BAD_ARGUMENT));
+        }
         if req.count != 0 && req.sector.checked_add(req.count as u64).map_or(true, |end| end > caps.sectors) {
             return Err(Failure::Refused(outcome::BAD_ARGUMENT));
         }
@@ -538,6 +679,8 @@ impl ReqQueue {
             plug,
             preflushed: false,
             rt,
+            tries: 0,
+            since: 0,
             out: Outcome::Ok,
             req: *req,
             buf: BufPtr(buf),
@@ -615,27 +758,42 @@ impl ReqQueue {
 
     /// Reap finished commands, then start queued work the device can take.
     pub fn pump<H: HwQueue + ?Sized>(&self, hw: &H) {
-        self.pending.store(true, Ordering::SeqCst);
+        let lane = hw.cpu() % hw.queues().clamp(1, LANES);
+        let pending = &self.pending[lane];
         loop {
             self.reap(hw);
-            let Some(guard) = self.dispatch.try_lock() else {
+            // After the reap: a tag it freed is news to a dispatcher that found none.
+            pending.store(true, Ordering::SeqCst);
+            let Some(guard) = self.dispatch[lane].try_lock() else {
                 // The dispatcher re-checks `pending` after it lets go.
                 return;
             };
-            self.pending.store(false, Ordering::SeqCst);
+            pending.store(false, Ordering::SeqCst);
             let died_at = self.dispatch_all(hw);
             drop(guard);
             if let Some(lba) = died_at {
                 report(TimeoutAction::Offline, lba, 0);
             }
-            if !self.pending.load(Ordering::SeqCst) {
+            if !pending.load(Ordering::SeqCst) {
                 return;
             }
         }
     }
 
+    /// Queued work appeared outside a submit: a dispatcher that has scanned already looks again.
+    fn look_again(&self) {
+        for p in &self.pending {
+            p.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn release<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8) {
+        hw.release(tag);
+        self.released.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn reap<H: HwQueue + ?Sized>(&self, hw: &H) {
-        let mut out = [HwDone { tag: 0, status: HwStatus::Ok }; HW_TAGS_MAX];
+        let mut out = [HwDone { tag: 0, status: HwStatus::Ok, again: false }; HW_TAGS_MAX];
         let n = hw.reap(&mut out);
         for d in &out[..n.min(HW_TAGS_MAX)] {
             let Some(g) = self.inflight.lock().get_mut(d.tag as usize).and_then(|s| s.take()) else {
@@ -647,14 +805,17 @@ impl ReqQueue {
                 azos_records::kerr!("[BLOCK] the device completed tag {} that no command holds: no more commands are started on it", d.tag);
                 continue;
             };
-            self.complete(hw, d.tag, g, d.status);
+            self.complete(hw, d.tag, g, d.status, d.again);
         }
         if n > 0 {
             self.signal_done();
         }
     }
 
-    fn complete<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8, g: Group, status: HwStatus) {
+    fn complete<H: HwQueue + ?Sized>(&self, hw: &H, tag: u8, g: Group, status: HwStatus, again: bool) {
+        // A flush a reset cut is not asked again: nothing says the volatile cache outlived the reset, and a second flush would answer for writes it lost.
+        let flush = matches!(g.kind, Kind::Flush | Kind::PreFlush { .. });
+        let again = (again || (status == HwStatus::Reset && !flush)) && !cfg!(feature = "blk-no-retry-canary");
         match g.kind {
             Kind::Read if status == HwStatus::Ok => {
                 let mut off = 0usize;
@@ -664,16 +825,23 @@ impl ReqQueue {
                     hw.copy_out(tag, off, dst);
                     off += len;
                 }
-                hw.release(tag);
+                self.release(hw, tag);
                 self.finish(&g, Outcome::Ok);
             }
             Kind::PreFlush { before } => {
-                hw.release(tag);
-                self.preflush_over(before, status);
+                self.release(hw, tag);
+                if again && self.preflush_tries.fetch_add(1, Ordering::SeqCst) < RETRIES {
+                    // The requests that wait for it are still queued: the next pick starts it again.
+                    self.preflush_busy.store(false, Ordering::SeqCst);
+                    self.look_again();
+                } else {
+                    self.preflush_tries.store(0, Ordering::SeqCst);
+                    self.preflush_over(before, status);
+                }
             }
             _ => {
-                hw.release(tag);
-                self.finish(&g, outcome_of(status));
+                self.release(hw, tag);
+                self.end(&g, outcome_of(status), again);
             }
         }
         if status == HwStatus::Timeout {
@@ -708,10 +876,22 @@ impl ReqQueue {
 
     /// Every member of `g` is over with `out`.
     fn finish(&self, g: &Group, out: Outcome) {
+        self.end(g, out, false);
+    }
+
+    /// Every member of `g` is over with `out`. With `again` one is queued once more instead: at most [`RETRIES`] times, within [`RETRY_FOR_MS`] and before its deadline. Its buffer is still lent, and the device is done with it.
+    fn end(&self, g: &Group, out: Outcome, again: bool) {
+        let (tick, now) = (azos_time::now(), now_ns());
         for m in &g.m[..g.n as usize] {
             let mut q = self.harts[m.hart as usize].lock();
             let e = &mut q[m.idx as usize];
             if e.gen == m.gen && e.st == St::Picked {
+                let waited_ms = tick.saturating_sub(e.since).saturating_mul(1000) / azos_time::TIMER_FREQ.max(1);
+                if again && e.tries < RETRIES && waited_ms < RETRY_FOR_MS && now < e.due_ns {
+                    e.tries += 1;
+                    e.st = St::Queued;
+                    continue;
+                }
                 e.st = St::Done;
                 e.out = out;
                 if g.kind == Kind::Write && out == Outcome::Ok {
@@ -719,6 +899,9 @@ impl ReqQueue {
                     crate::write_observer::account(e.req.owner, e.req.count as u64 * SECTOR as u64);
                 }
             }
+        }
+        if again {
+            self.look_again();
         }
         self.signal_done();
     }
@@ -751,17 +934,20 @@ impl ReqQueue {
         let mut died_at = None;
         loop {
             let Pick::Group(mut g) = self.pick(&caps) else { return died_at };
-            let claim = if self.broken.load(Ordering::SeqCst) { Claim::Dead } else { hw.claim() };
+            let seen = self.released.load(Ordering::SeqCst);
+            let claim = if self.broken.load(Ordering::SeqCst) { Claim::Dead } else if g.urgent { hw.claim_urgent() } else { hw.claim() };
             let tag = match self.tag_of(&g, claim, &mut died_at) {
                 Ok(tag) => tag,
                 Err(true) => continue,
+                // A tag freed since the claim: whoever freed it may have scanned while this lane held the request.
+                Err(false) if self.released.load(Ordering::SeqCst) != seen && !cfg!(feature = "blk-freed-tag-missed-canary") => continue,
                 Err(false) => return died_at,
             };
             g.started = azos_time::now();
             self.inflight.lock()[tag as usize] = Some(g);
             if !self.start(hw, tag, &g) {
                 self.inflight.lock()[tag as usize] = None;
-                hw.release(tag);
+                self.release(hw, tag);
                 // Out of service for a while: the request waits, as for `Busy`.
                 if hw.parked() {
                     self.give_back(&g);
@@ -788,7 +974,7 @@ impl ReqQueue {
                 Err(false)
             }
             Claim::Dead => {
-                self.fail(g, Outcome::Io);
+                self.fail(g, Outcome::NoDevice);
                 if !self.offline.swap(true, Ordering::SeqCst) {
                     *died_at = Some(g.lba);
                 }
@@ -854,12 +1040,10 @@ impl ReqQueue {
         }
     }
 
-    /// The next command: the best queued request, with neighbours merged in.
-    /// What it takes is marked `Picked`. A request past its deadline ends here.
-    fn pick(&self, caps: &HwCaps) -> Pick {
-        let now = now_ns();
+    /// Hart, slot and generation of the queued request that starts next. One past its deadline ends here.
+    fn best(&self, now: u64) -> Option<(usize, usize, u32)> {
         let flush_busy = self.preflush_busy.load(Ordering::SeqCst);
-        let mut head: Option<(Rank, usize, usize)> = None;
+        let mut head: Option<(Rank, usize, usize, u32)> = None;
         let mut expired = false;
         for h in 0..HARTS {
             if self.used[h].load(Ordering::Acquire) == 0 {
@@ -880,45 +1064,61 @@ impl ReqQueue {
                     continue;
                 }
                 let rank = self.rank(e);
-                if head.map_or(true, |(best, _, _)| goes_before(&rank, &best)) {
-                    head = Some((rank, h, i));
+                if head.map_or(true, |(best, ..)| goes_before(&rank, &best)) {
+                    head = Some((rank, h, i, e.gen));
                 }
             }
         }
         if expired {
             self.signal_done();
         }
-        let Some((_, h0, i0)) = head else { return Pick::Nothing };
+        head.map(|(_, h, i, gen)| (h, i, gen))
+    }
 
-        let mut g = Group { kind: Kind::Read, n: 0, m: [NO_MEMBER; MERGE_MAX], lba: 0, sectors: 0, fua: false, started: 0 };
-        let (hreq, hgen, hneeds, hrt) = {
-            let q = self.harts[h0].lock();
-            let e = &q[i0];
-            (e.req, e.gen, e.needs_preflush(), e.rt)
-        };
-        if hneeds {
-            // The flush comes first, for every PREFLUSH request queued so far.
-            self.preflush_busy.store(true, Ordering::SeqCst);
-            g.kind = Kind::PreFlush { before: self.seq.load(Ordering::Relaxed) };
-            return Pick::Group(g);
+    /// Take request `gen` of slot `i` on `hart` for a command, and what it is. `None`: another lane has it. One that needs a flush first stays queued.
+    fn take(&self, h: usize, i: usize, gen: u32) -> Option<(Member, Entry)> {
+        let mut q = self.harts[h].lock();
+        let e = &mut q[i];
+        if e.gen != gen || e.st != St::Queued {
+            return None;
         }
-        let take = |this: &Self, h: usize, i: usize, gen: u32| {
-            let mut q = this.harts[h].lock();
-            q[i].st = St::Picked;
-            Member { hart: h as u8, idx: i as u8, gen }
+        if !e.needs_preflush() {
+            e.st = St::Picked;
+            if e.tries == 0 {
+                e.since = azos_time::now();
+            }
+        }
+        Some((Member { hart: h as u8, idx: i as u8, gen }, *e))
+    }
+
+    /// The next command: the best queued request, with neighbours merged in.
+    /// What it takes is marked `Picked`. A request past its deadline ends here.
+    fn pick(&self, caps: &HwCaps) -> Pick {
+        let now = now_ns();
+        let (mut g, head) = loop {
+            let Some((h, i, gen)) = self.best(now) else { return Pick::Nothing };
+            // Another lane may have taken it since the scan.
+            let Some((m, e)) = self.take(h, i, gen) else { continue };
+            if e.needs_preflush() {
+                // The flush comes first, for every PREFLUSH request queued so far.
+                if self.preflush_busy.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                return Pick::Group(Group { kind: Kind::PreFlush { before: self.seq.load(Ordering::Relaxed) }, urgent: e.rt, ..NO_GROUP });
+            }
+            let kind = match e.req.op {
+                REQ_READ => Kind::Read,
+                REQ_WRITE => Kind::Write,
+                REQ_DISCARD => Kind::Discard,
+                _ => Kind::Flush,
+            };
+            let mut g = Group { kind, n: 1, lba: e.req.sector, sectors: e.req.count, fua: e.req.flags & FLAG_FUA != 0, urgent: e.rt, ..NO_GROUP };
+            g.m[0] = m;
+            break (g, e);
         };
-        g.m[0] = take(self, h0, i0, hgen);
-        g.n = 1;
-        g.lba = hreq.sector;
-        g.sectors = hreq.count;
-        g.fua = hreq.flags & FLAG_FUA != 0;
-        g.kind = match hreq.op {
-            REQ_READ => Kind::Read,
-            REQ_WRITE => Kind::Write,
-            REQ_DISCARD => Kind::Discard,
-            _ => Kind::Flush,
-        };
-        if !matches!(g.kind, Kind::Read | Kind::Write) {
+        let (hreq, hrt) = (head.req, head.rt);
+        // One that failed goes alone, so a bad sector fails only the request that names it.
+        if head.tries != 0 || !matches!(g.kind, Kind::Read | Kind::Write) {
             return Pick::Group(g);
         }
         // Merge same-owner neighbours of the same operation onto either end, within the device's largest command.
@@ -930,7 +1130,7 @@ impl ReqQueue {
                 }
                 let q = self.harts[h].lock();
                 for (i, e) in q.iter().enumerate() {
-                    if e.st != St::Queued || e.plug != 0 || e.needs_preflush() {
+                    if e.st != St::Queued || e.plug != 0 || e.needs_preflush() || e.tries != 0 {
                         continue;
                     }
                     if e.due_ns != u64::MAX && now >= e.due_ns {
@@ -952,7 +1152,7 @@ impl ReqQueue {
                 }
             }
             let Some((h, i, gen, r)) = found else { break };
-            let m = take(self, h, i, gen);
+            let Some((m, _)) = self.take(h, i, gen) else { continue };
             if r.sector < g.lba {
                 let n = g.n as usize;
                 g.m.copy_within(0..n, 1);
@@ -967,13 +1167,62 @@ impl ReqQueue {
         Pick::Group(g)
     }
 
-    /// Read `count` sectors at `sector` into `buf` and wait.
+    /// Read `count` sectors at `sector` into `buf` and wait. A block the run cuts is read whole.
     pub fn read<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), Failure> {
+        let per = larger_blocks(&hw.caps(), sector, count, buf.len())?;
+        if per == 1 {
+            return self.read_blocks(hw, owner, sector, buf, count);
+        }
+        let run = split(per, sector, count);
+        let mut block = block_buf(if run.head.is_some() || run.tail.is_some() { per as usize * SECTOR } else { 0 })?;
+        let (head, rest) = buf[..count as usize * SECTOR].split_at_mut(run.head.map_or(0, |e| e.n as usize * SECTOR));
+        let (body, tail) = rest.split_at_mut(run.body.1 as usize * SECTOR);
+        for (edge, out) in [(run.head, head), (run.tail, tail)] {
+            let Some(e) = edge else { continue };
+            self.read_blocks(hw, owner, e.block, &mut block, per)?;
+            out.copy_from_slice(&block[e.from as usize * SECTOR..][..out.len()]);
+        }
+        self.read_blocks(hw, owner, run.body.0, body, run.body.1)
+    }
+
+    /// Write `count` sectors from `buf` at `sector` and wait. `FUA` applies to each request, and one flush goes ahead of a `PREFLUSH` run.
+    /// A block the run cuts is read, changed and written whole, with no other write of the run's blocks in between. A failed read leaves the medium as it was.
+    pub fn write<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
+        let per = larger_blocks(&hw.caps(), sector, count, buf.len())?;
+        if per == 1 || count == 0 {
+            return self.write_blocks(hw, owner, sector, buf, count, flags);
+        }
+        let run = split(per, sector, count);
+        let size = per as usize * SECTOR;
+        // Before the claim: an allocation may wait for memory.
+        let mut cut = block_buf(size * (run.head.is_some() as usize + run.tail.is_some() as usize))?;
+        let (head, rest) = buf[..count as usize * SECTOR].split_at(run.head.map_or(0, |e| e.n as usize * SECTOR));
+        let (body, tail) = rest.split_at(run.body.1 as usize * SECTOR);
+
+        let (first, end) = (sector / per as u64 * per as u64, (sector + count as u64).next_multiple_of(per as u64));
+        let _claim = self.claims.claim(first, end);
+        let edges = [(run.head, head), (run.tail, tail)].into_iter().filter_map(|(e, data)| Some((e?, data)));
+        for (block, (e, data)) in cut.chunks_exact_mut(size).zip(edges) {
+            self.read_blocks(hw, owner, e.block, block, per)?;
+            block[e.from as usize * SECTOR..][..data.len()].copy_from_slice(data);
+        }
+        let (head, tail) = cut.split_at(if run.head.is_some() { size } else { 0 });
+        let mut flags = flags;
+        for (at, data) in [(run.head.map_or(0, |e| e.block), head), (run.body.0, body), (run.tail.map_or(0, |e| e.block), tail)] {
+            if !data.is_empty() {
+                self.write_blocks(hw, owner, at, data, (data.len() / SECTOR) as u32, flags)?;
+                // Each piece starts after the one before it, so the first one's flush is ahead of all.
+                flags &= !FLAG_PREFLUSH;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_blocks<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, buf: &mut [u8], count: u32) -> Result<(), Failure> {
         self.transfer(hw, owner, false, sector, count, 0, buf.as_mut_ptr(), buf.len())
     }
 
-    /// Write `count` sectors from `buf` at `sector` and wait. `flags` apply to each request.
-    pub fn write<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
+    fn write_blocks<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, sector: u64, buf: &[u8], count: u32, flags: u32) -> Result<(), Failure> {
         // The queue only reads a write's buffer, so the `*mut u8` a request carries is never stored through.
         self.transfer(hw, owner, true, sector, count, flags, buf.as_ptr() as *mut u8, buf.len())
     }
@@ -995,6 +1244,7 @@ impl ReqQueue {
         if buf_len < total {
             return Err(Failure::Refused(outcome::BAD_ARGUMENT));
         }
+        not_its_server(hw)?;
         let max = hw.caps().max_sectors.max(1);
         let chunks = (count as usize).div_ceil(max as usize);
         let mut ring: [Option<Ticket>; DEPTH] = [None; DEPTH];
@@ -1036,13 +1286,14 @@ impl ReqQueue {
         // by collecting while tickets are held. With none held, sleeping is safe.
         while result.is_ok() && waited < chunks {
             while result.is_ok() && next < chunks && next - waited < DEPTH {
-                let r = if next == waited {
-                    // SAFETY: as the plugged submit above: `ptr(next)` is in
-                    // `buf`, and this ticket is waited for before returning.
-                    unsafe { self.submit(hw, &request(next), ptr(next)) }
-                } else {
-                    // SAFETY: as the plugged submit above.
-                    unsafe { self.try_submit(hw, &request(next), ptr(next)) }
+                // SAFETY: as the plugged submit above: `ptr(next)` is in
+                // `buf`, and this ticket is waited for before returning.
+                let r = unsafe {
+                    if next == waited {
+                        self.submit(hw, &request(next), ptr(next))
+                    } else {
+                        self.try_submit(hw, &request(next), ptr(next))
+                    }
                 };
                 match r {
                     Ok(t) => {
@@ -1070,6 +1321,18 @@ impl ReqQueue {
         result
     }
 
+    /// One request of a [`azos_drv_api::block::BlockDev`], finished on return.
+    pub fn request<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, req: BlockReq<'_>) -> Result<(), BlockError> {
+        match (req.op, req.data) {
+            (BlockOp::Read, BlockData::Read(buf)) => self.read(hw, owner, req.sector, req.count, buf),
+            (BlockOp::Write, BlockData::Write(buf)) => self.write(hw, owner, req.sector, req.count, req.flags, buf),
+            (BlockOp::Flush, _) => self.flush(hw, owner),
+            (BlockOp::Discard, BlockData::Runs(runs)) => self.discard(hw, owner, req.sector, runs, azos_limits::BLK_DISCARD_BATCHED),
+            _ => return Err(BlockError::Invalid),
+        }
+        .map_err(BlockError::from)
+    }
+
     /// Make every write that completed so far durable.
     pub fn flush<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32) -> Result<(), Failure> {
         // SAFETY: a flush has no buffer.
@@ -1081,12 +1344,23 @@ impl ReqQueue {
     }
 
     /// Deallocate `ranges` off `base` (a hint: not ordered, and not a list of wanted sectors).
-    /// `together` batches a queue depth; every request is waited for.
+    /// `together` batches a queue depth; every request is waited for. A block a range only cuts is kept.
     pub fn discard<H: HwQueue + ?Sized>(&self, hw: &H, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
-        let max = hw.caps().max_discard_sectors;
+        let caps = hw.caps();
+        let per = sectors_per_block(caps.block_shift).ok_or(Failure::Refused(outcome::UNSUPPORTED))?;
+        let max = caps.max_discard_sectors / per * per;
         if max == 0 {
             return Err(Failure::Refused(outcome::UNSUPPORTED));
         }
+        let per = per as u64;
+        // `(first, count)` of range `i`'s whole blocks, on the medium.
+        let range = |i: usize| {
+            let &(first, count) = ranges.get(i)?;
+            let first = base.saturating_add(first);
+            let end = first.saturating_add(count as u64) / per * per;
+            let first = first.div_ceil(per).saturating_mul(per);
+            Some((first, end.saturating_sub(first) as u32))
+        };
         let depth = if together { DEPTH } else { 1 };
         let mut ring: [Option<Ticket>; DEPTH] = [None; DEPTH];
         let mut result: Result<(), Failure> = Ok(());
@@ -1094,13 +1368,13 @@ impl ReqQueue {
         let (mut next, mut waited) = (0usize, 0usize);
         loop {
             while result.is_ok() && next - waited < depth {
-                while ri < ranges.len() && roff >= ranges[ri].1 {
+                while range(ri).is_some_and(|(_, count)| roff >= count) {
                     ri += 1;
                     roff = 0;
                 }
-                let Some(&(first, count)) = ranges.get(ri) else { break };
+                let Some((first, count)) = range(ri) else { break };
                 let n = (count - roff).min(max);
-                let req = BlockRequest { op: REQ_DISCARD, ..BlockRequest::rw(false, base + first + roff as u64, n, owner) };
+                let req = BlockRequest { op: REQ_DISCARD, ..BlockRequest::rw(false, first + roff as u64, n, owner) };
                 // A full queue is collected, never slept on while tickets are held.
                 // SAFETY: a discard has no buffer.
                 let r = unsafe {
@@ -1156,7 +1430,7 @@ impl<H: HwQueue + ?Sized> Plug<'_, H> {
     ///
     /// As [`ReqQueue::submit`]: the buffer outlives the ticket's `wait`.
     pub unsafe fn submit(&self, req: &BlockRequest, buf: *mut u8) -> Result<Ticket, Failure> {
-        self.q.enqueue(self.hw, self.hart, req, buf, self.token, false)
+        self.q.enqueue(self.hw, self.hart, req, buf, self.token, u64::MAX, false)
     }
 }
 
@@ -1169,27 +1443,43 @@ impl<H: HwQueue + ?Sized> Drop for Plug<'_, H> {
 
 static GLOBAL: ReqQueue = ReqQueue::new();
 /// The one boot disk, bound at bring-up: the first PCI controller, else virtio-blk.
-/// A closed set, so `blkdev` calls statically. A later device has its own queue.
+/// A closed set, so `blkdev` calls statically. Any other disk has its own queue ([`crate::data_disks`]).
 #[derive(Clone, Copy)]
 pub enum Bound {
     VirtioBlk,
     #[cfg(feature = "nvme")]
-    Nvme,
+    Nvme(&'static crate::nvme::Nvme),
     #[cfg(feature = "ahci")]
     Ahci(&'static crate::ahci::Ahci<azos_drvkit::Window>),
+    /// A USB disk. Never the boot disk: it can be pulled out.
+    Usb(&'static dyn HwQueue),
     /// A host test's fake device.
     #[cfg(not(target_os = "none"))]
     Host(&'static dyn HwQueue),
 }
 
 impl Bound {
-    fn same(self, other: Bound) -> bool {
+    pub(crate) fn device(self) -> &'static dyn HwQueue {
+        match self {
+            Bound::VirtioBlk => &azos_drv_virtio::virtio::blk::VIRTIO_BLK,
+            #[cfg(feature = "nvme")]
+            Bound::Nvme(c) => c,
+            #[cfg(feature = "ahci")]
+            Bound::Ahci(c) => c,
+            Bound::Usb(d) => d,
+            #[cfg(not(target_os = "none"))]
+            Bound::Host(d) => d,
+        }
+    }
+
+    pub(crate) fn same(self, other: Bound) -> bool {
         match (self, other) {
             (Bound::VirtioBlk, Bound::VirtioBlk) => true,
             #[cfg(feature = "nvme")]
-            (Bound::Nvme, Bound::Nvme) => true,
+            (Bound::Nvme(a), Bound::Nvme(b)) => core::ptr::eq(a, b),
             #[cfg(feature = "ahci")]
             (Bound::Ahci(a), Bound::Ahci(b)) => core::ptr::eq(a, b),
+            (Bound::Usb(a), Bound::Usb(b)) => core::ptr::addr_eq(a, b),
             #[cfg(not(target_os = "none"))]
             (Bound::Host(a), Bound::Host(b)) => core::ptr::addr_eq(a, b),
             #[allow(unreachable_patterns, reason = "unreachable once every Bound variant is compiled in")]
@@ -1220,6 +1510,18 @@ pub fn bind(dev: Bound) -> Result<(), AlreadyBound> {
     bind_in(&BOUND, dev)
 }
 
+/// No device is the block device any more. At bring-up only: nothing is queued.
+pub(crate) fn unbind() {
+    *BOUND.lock() = None;
+}
+
+/// The next device starts clean: a disk asked for its table before the boot disk was chosen may have died. Everything queued was waited for.
+#[cfg(any(feature = "nvme", feature = "ahci", not(any(feature = "starfive", feature = "spacemit"))))]
+pub(crate) fn forget_faults() {
+    GLOBAL.offline.store(false, Ordering::SeqCst);
+    GLOBAL.broken.store(false, Ordering::SeqCst);
+}
+
 /// `dev` was bound again after an unbind: its next death is reported again.
 pub fn rebound(dev: Bound) {
     if BOUND.lock().is_some_and(|b| b.same(dev)) {
@@ -1240,20 +1542,15 @@ pub fn read<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, bu
     GLOBAL.read(hw, owner, sector, count, buf)
 }
 
-/// [`ReqQueue::transfer`] on the bound queue: a write. `flags` apply, and `buf` is only read.
-#[inline]
-pub fn write<H: HwQueue + ?Sized>(hw: &H, owner: u32, sector: u64, count: u32, flags: u32, buf: &[u8]) -> Result<(), Failure> {
-    GLOBAL.write(hw, owner, sector, count, flags, buf)
-}
-
 /// Queue a read or write of `count` sectors at `sector` and do not start it.
-/// Keep `buf` lent until [`wait`] returns for the ticket.
+/// Keep `buf` lent until [`wait`] returns for the ticket. `start_by_ns` is monotonic, 0 for none: one already behind still queues, and ends [`Outcome::Deadline`].
 ///
 /// # Safety
 ///
 /// As [`ReqQueue::submit`].
-pub unsafe fn enqueue<H: HwQueue + ?Sized>(hw: &H, owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: *mut u8) -> Result<Ticket, Failure> {
-    GLOBAL.enqueue_only(hw, &BlockRequest { deadline_ns: within_ns, ..BlockRequest::rw(write, sector, count, owner) }, buf)
+pub unsafe fn enqueue<H: HwQueue + ?Sized>(hw: &H, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by_ns: u64) -> Result<Ticket, Failure> {
+    let start_by = if start_by_ns == 0 { u64::MAX } else { start_by_ns };
+    GLOBAL.enqueue_only(hw, &BlockRequest::rw(write, sector, count, owner), buf, start_by)
 }
 
 /// [`ReqQueue::wait`] on the bound device's queue.
@@ -1262,16 +1559,10 @@ pub fn wait<H: HwQueue + ?Sized>(hw: &H, t: Ticket) -> Outcome {
     GLOBAL.wait(hw, t)
 }
 
-/// [`ReqQueue::flush`] on the bound device's queue.
+/// [`ReqQueue::request`] on the bound device's queue.
 #[inline]
-pub fn flush<H: HwQueue + ?Sized>(hw: &H, owner: u32) -> Result<(), Failure> {
-    GLOBAL.flush(hw, owner)
-}
-
-/// [`ReqQueue::discard`] on the bound device's queue.
-#[inline]
-pub fn discard<H: HwQueue + ?Sized>(hw: &H, owner: u32, base: u64, ranges: &[(u64, u32)], together: bool) -> Result<(), Failure> {
-    GLOBAL.discard(hw, owner, base, ranges, together)
+pub fn request<H: HwQueue + ?Sized>(hw: &H, owner: u32, req: BlockReq<'_>) -> Result<(), BlockError> {
+    GLOBAL.request(hw, owner, req)
 }
 
 /// Tell the kernel's sink, if it registered one ([`set_timeout_sink`]).
@@ -1282,7 +1573,7 @@ fn report(action: TimeoutAction, sector: u64, waited_ms: u64) {
 }
 
 /// Monotonic nanoseconds.
-fn now_ns() -> u64 {
+pub(crate) fn now_ns() -> u64 {
     let t = azos_time::now();
     let f = azos_time::TIMER_FREQ;
     (t / f).saturating_mul(1_000_000_000).saturating_add((t % f) * 1_000_000_000 / f)

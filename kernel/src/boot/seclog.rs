@@ -138,6 +138,7 @@ const CONFIG: Config = Config {
     hz: azos_time::TIMER_FREQ,
     seal_s: azos_limits::SEC_LOG_SEAL_S as u64,
     urgent_s: azos_limits::SEC_LOG_SEAL_URGENT_S as u64,
+    waiting_s: azos_limits::SEC_LOG_SEAL_WAITING_S as u64,
     urgent_per_day: azos_limits::SEC_LOG_URGENT_PER_DAY as u32,
     declaration_per_day: azos_limits::SEC_LOG_DECLARATION_SEALS_PER_DAY as u32,
 };

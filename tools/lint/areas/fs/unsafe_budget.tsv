@@ -13,4 +13,4 @@
 crates/fs	30	3	5	0	0	54
 userspace/lib/logstore	0	0	0	0	1	-
 userspace/lib/term	0	0	0	0	1	-
-userspace/services/termd	5	0	1	0	0	-
+userspace/services/termd	0	0	0	0	1	-

@@ -65,7 +65,7 @@ use core::arch::global_asm;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use super::world::off;
-use crate::ext::mitigations::{GUEST_EXIT_CLRBHB, GUEST_EXIT_LOOP_MASK, GUEST_EXIT_SMC_WA3, SMCCC_ARCH_WORKAROUND_3};
+use crate::ext::mitigations::{GUEST_EXIT_CLRBHB, GUEST_EXIT_LOOP_MASK, GUEST_EXIT_SMC_WA1, GUEST_EXIT_SMC_WA3, SMCCC_ARCH_WORKAROUND_1, SMCCC_ARCH_WORKAROUND_3};
 use super::{Availability, Reason, ABI_VERSION, HVC_ENTER, HVC_FLUSH, HVC_INFO, HVC_PROBE, PROBE_MAGIC};
 
 /// The largest Cache Writeback Granule the architecture allows (`CTR_EL0.CWG`).
@@ -654,6 +654,12 @@ azos_hv_gexit:                      // x0 = ESR_EL2, or -1 for a physical interr
     msr     SPSR_EL2, x4
     // Spectre-BHB: the guest's branch history must not steer the host's indirect branches.
     ldr     x9, [x2, #{bhb}]
+    // Spectre v2 first, where the core needs the firmware for it. SMCCC 1.1 keeps x4-x17.
+    tbz     x9, #{v2_smc}, .Lazos_v2_done
+    movz    w0, #{wa1_lo}
+    movk    w0, #{wa1_hi}, lsl #16
+    smc     #0
+.Lazos_v2_done:
     tbnz    x9, #{bhb_smc}, .Lazos_bhb_smc
     tbnz    x9, #{bhb_insn}, .Lazos_bhb_insn
     ands    x9, x9, #{bhb_loop}
@@ -767,6 +773,9 @@ azos_hv_state:
     bhb_smc = const GUEST_EXIT_SMC_WA3.trailing_zeros(),
     bhb_insn = const GUEST_EXIT_CLRBHB.trailing_zeros(),
     bhb_loop = const GUEST_EXIT_LOOP_MASK,
+    v2_smc = const GUEST_EXIT_SMC_WA1.trailing_zeros(),
+    wa1_hi = const (SMCCC_ARCH_WORKAROUND_1 >> 16) as u16,
+    wa1_lo = const (SMCCC_ARCH_WORKAROUND_1 & 0xFFFF) as u16,
     wa3_hi = const (SMCCC_ARCH_WORKAROUND_3 >> 16) as u16,
     wa3_lo = const (SMCCC_ARCH_WORKAROUND_3 & 0xFFFF) as u16,
 );

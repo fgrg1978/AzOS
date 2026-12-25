@@ -20,8 +20,13 @@ azos_input_wire = { path = "../../../crates/drivers/input/wire" }
 # `on`: the ring that holds the records the authorization tests read back.
 azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
 
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
+
 [features]
 canary-admit-all = ["azos_usb/canary-admit-all"]
+# The pulled-in vouch.rs, drivers-tests' row.
+question-open-digits-canary = []
 canary-ring3-no-admission = ["azos_usb_hid/canary-ring3-no-admission"]
 canary-ring3-event-dev = ["azos_usb_hid/canary-ring3-event-dev"]
 canary-ep0-close-no-abort = ["azos_usb/canary-ep0-close-no-abort"]

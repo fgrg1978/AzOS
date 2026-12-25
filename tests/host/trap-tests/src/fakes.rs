@@ -4,10 +4,10 @@
 
 use std::cell::RefCell;
 
-use azos_arch_api::{Frame, SyscallFrame, TrapClass};
+use azos_arch_api::ras::{BadAddr, Context, HwError, Severity};
+use azos_arch_api::{FaultKind, Frame, SyscallFrame, TrapClass};
 use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, SyscallServices};
 use azos_abi::error::Status;
-use azos_abi::exit_note::code as es;
 
 /// What the fake personality of a word-0 task answers a refused call with:
 /// not the native word, so a flow that ignored the personality shows.
@@ -30,7 +30,6 @@ pub struct St {
     #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
     pub work: bool,
     pub trace: bool,
-    pub probe: Option<u64>,
     /// Kconfig SYSCALL_VDSO_ONLY, per test.
     pub vdso_only: bool,
     /// A system suspend is freezing: the freeze point logs.
@@ -42,7 +41,7 @@ pub struct St {
     pub user_pt: usize,
     pub cow: Vec<Cow>,
     pub demand_ok: bool,
-    pub demand_quota: bool,
+    pub demand_oom: bool,
     pub accessed_ok: bool,
     pub dirty_ok: bool,
     pub report: bool,
@@ -72,7 +71,6 @@ impl St {
             #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
             work: false,
             trace: false,
-            probe: None,
             vdso_only: false,
             freezing: false,
             word: crate::work_word::WorkWord::new(),
@@ -80,7 +78,7 @@ impl St {
             user_pt: 0x8000,
             cow: Vec::new(),
             demand_ok: false,
-            demand_quota: false,
+            demand_oom: false,
             accessed_ok: false,
             dirty_ok: false,
             report: true,
@@ -133,6 +131,10 @@ pub fn saw(needle: &str) -> bool {
 pub fn at(needle: &str) -> Option<usize> {
     with(|st| st.log.iter().position(|l| l.contains(needle)))
 }
+
+/// The load of the kernel's copy out of a user's frame, and where the copy goes on when it is given up.
+pub const USER_COPY_LOAD: u64 = 0x8000_1000;
+pub const USER_COPY_LOST: u64 = 0x8000_1040;
 
 /// What `kill` and `fatal_halt` (`-> !`) unwind with, so a test can catch them.
 #[derive(Debug, PartialEq, Eq)]
@@ -201,9 +203,6 @@ impl<F: Frame> SyscallServices<F> for Fake {
     type Entry = EntryKind;
     type Exec = u64;
 
-    fn probe(_num: u64) -> Option<u64> {
-        with(|s| s.probe)
-    }
     fn interrupts_on() {
         log("interrupts_on");
     }
@@ -315,7 +314,7 @@ impl<F: Frame> FaultServices<F> for Fake {
     }
     fn demand(pt: usize, va: u64, _access: azos_mm::access::Access) -> Demand {
         log(format!("demand {pt:#x} {va:#x}"));
-        with(|s| if s.demand_quota { Demand::QuotaRefused } else if s.demand_ok { Demand::Resolved } else { Demand::No })
+        with(|s| if s.demand_oom { Demand::OutOfMemory } else if s.demand_ok { Demand::Resolved } else { Demand::No })
     }
     fn accessed(pt: usize, va: u64) -> bool {
         log(format!("accessed {pt:#x} {va:#x}"));
@@ -328,8 +327,11 @@ impl<F: Frame> FaultServices<F> for Fake {
     fn cow_oom(va: u64) {
         log(format!("cow_oom {va:#x}"));
     }
-    fn mm_quota(va: u64) {
-        log(format!("mm_quota {va:#x}"));
+    fn integrity_fault(kind: FaultKind, pc: u64, cause: u32) {
+        log(format!("integrity_fault {kind:?} pc={pc:#x} cause={cause:#x}"));
+    }
+    fn demand_oom(va: u64) {
+        log(format!("demand_oom {va:#x}"));
     }
     fn in_null_guard(va: u64) -> bool {
         va < 0x1000
@@ -394,6 +396,12 @@ impl<F: Frame> FaultServices<F> for Fake {
     fn arch_page_fault(_frame: &mut F) -> bool {
         log("arch_page_fault");
         with(|s| s.arch_pf)
+    }
+    fn hw_error(cause: u32, e: &HwError) {
+        log(format!("hw_error cause={cause} addr={:x?} {:?}", e.addr, e.action()));
+    }
+    fn user_copy_recovery(pc: u64) -> Option<u64> {
+        (pc == USER_COPY_LOAD).then_some(USER_COPY_LOST)
     }
     fn arch_exception(_frame: &mut F) -> Disposition {
         log("arch_exception");
@@ -500,12 +508,24 @@ impl Frame for RvFrame {
     fn fault_is_fetch(&self) -> bool {
         self.scause == 12
     }
-    fn user_kill_status(&self) -> Option<i32> {
+    fn hw_error(&self) -> Option<HwError> {
+        (self.scause == 19).then(|| HwError {
+            severity: Severity::Recoverable,
+            context: if self.s_mode { Context::Kernel } else { Context::User },
+            addr: match self.stval {
+                0 => BadAddr::Unknown,
+                va if self.s_mode => BadAddr::Kernel(va),
+                va => BadAddr::User(va),
+            },
+            syndrome: 19,
+        })
+    }
+    fn user_kill_status(&self) -> Option<FaultKind> {
         Some(match self.scause {
-            0 | 4 | 6 => es::FAULT_ALIGNMENT,
-            1 | 5 | 7 => es::FAULT_ACCESS,
-            3 => es::FAULT_DEBUG,
-            _ => es::FAULT_INSTRUCTION,
+            0 | 4 | 6 => FaultKind::Alignment,
+            1 | 5 | 7 => FaultKind::Access,
+            3 => FaultKind::Debug,
+            _ => FaultKind::Instruction,
         })
     }
 }
@@ -578,11 +598,20 @@ impl Frame for ArmFrame {
     fn fault_is_fetch(&self) -> bool {
         matches!(self.esr >> 26, 0x20 | 0x21)
     }
-    fn user_kill_status(&self) -> Option<i32> {
+    /// SErrors only: the severity is in `esr`'s low bits here.
+    fn hw_error(&self) -> Option<HwError> {
+        (self.esr >> 26 == 0x2F).then(|| HwError {
+            severity: [Severity::Corrected, Severity::Deferred, Severity::Recoverable, Severity::Fatal][(self.esr & 3) as usize],
+            context: if self.lower_el_sync { Context::User } else { Context::Kernel },
+            addr: BadAddr::Unknown,
+            syndrome: self.esr,
+        })
+    }
+    fn user_kill_status(&self) -> Option<FaultKind> {
         self.lower_el_sync.then(|| match (self.esr >> 26) & 0x3F {
-            0x22 | 0x26 => es::FAULT_ALIGNMENT,
-            0x3C => es::FAULT_DEBUG,
-            _ => es::FAULT_INSTRUCTION,
+            0x22 | 0x26 => FaultKind::Alignment,
+            0x3C => FaultKind::Debug,
+            _ => FaultKind::Instruction,
         })
     }
 }
@@ -664,13 +693,16 @@ impl Frame for X86Frame {
     fn fault_is_fetch(&self) -> bool {
         self.error_code & (1 << 4) != 0
     }
-    fn user_kill_status(&self) -> Option<i32> {
+    fn hw_error(&self) -> Option<HwError> {
+        None
+    }
+    fn user_kill_status(&self) -> Option<FaultKind> {
         match self.vector {
             Self::DF | 18 => None,
-            3 | 1 => Some(es::FAULT_DEBUG),
-            17 => Some(es::FAULT_ALIGNMENT),
-            Self::GP | 12 | 11 => Some(es::FAULT_ACCESS),
-            _ => Some(es::FAULT_INSTRUCTION),
+            3 | 1 => Some(FaultKind::Debug),
+            17 => Some(FaultKind::Alignment),
+            Self::GP | 12 | 11 => Some(FaultKind::Access),
+            _ => Some(FaultKind::Instruction),
         }
     }
 }

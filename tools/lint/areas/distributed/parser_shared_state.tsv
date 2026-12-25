@@ -2,6 +2,3 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Shared statics in parser modules (tools/lint/parser_shared_state_lint.py): path::NAME, TAB, why no principal sees another's bytes.
 # `unreviewed` is debt the owner of the path turns into a reason or removes.
-userspace/services/rpcsrv/src/main.rs::ASM	link thread only; slots keyed by kind, node, session, seq of frames opened under that node's session key; non-last fragments are full, so a reused slot exposes no stale byte
-userspace/services/rpcsrv/src/main.rs::LINK_STACK	memory of the link thread's stack: written only by that thread's own frames, never read as input
-userspace/services/rpcsrv/src/main.rs::SHARED	the engine under one lock: sessions are keyed by authenticated node and session; scratch buffers are read only up to the length the same call wrote

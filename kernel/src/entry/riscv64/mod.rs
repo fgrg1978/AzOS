@@ -10,6 +10,7 @@
 
 mod asm;
 pub(crate) mod board_map;
+pub(crate) mod fp;
 pub(crate) mod ext;
 pub(crate) mod irq;
 pub(crate) mod resume;

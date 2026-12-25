@@ -30,5 +30,10 @@ lint "ok anchor lint" && { printf "  %-26s" "ok anchor lint..."; if out="$(pytho
 # A riscv64 boot leaves the Zkr hart only with `--no-zkr`, and each such place is listed with its reason.
 lint "zkr opt-out lint" && { printf "  %-26s" "zkr opt-out lint..."; if out="$(python3 tools/gate/zkr_optout_lint.py --self-test 2>&1 && python3 tools/gate/zkr_optout_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 460
-# The three ISAs' cells of the gate enable the same programs.
-lint "gate cells agree" && { printf "  %-26s" "gate cells agree..."; if out="$(python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# The core tier: each topic has its row on each ISA or a reason, and so has each feature a preset turns on by default.
+lint "core tier rows" && { printf "  %-26s" "core tier rows..."; if out="$(python3 tools/gate/core_rows.py --self-test 2>&1 && python3 tools/gate/core_rows.py check 2>&1 && python3 -B tests/host/gate-tools-tests/test_core_tier.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# CI_FAST: a fast repeat boots what a full run boots, and nothing takes its green for evidence.
+lint "fast repeat" && { printf "  %-26s" "fast repeat..."; if out="$(python3 -B tests/host/gate-tools-tests/test_fast_repeat.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# A row reaches a volume or a kernel another row also builds only through the helper that owns it, and the three ISAs' cells
+# enable the same programs.
+lint "gate shared outputs" && { printf "  %-26s" "gate shared outputs..."; if out="$(python3 -B tools/lint/gate_shared_lint.py --self-test 2>&1 && python3 -B tools/lint/gate_shared_lint.py 2>&1 && python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }

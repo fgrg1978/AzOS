@@ -8,6 +8,7 @@
 use crate::{FakeBus, FakeFunction};
 use azos_drvkit::fake::FakePci;
 use azos_pci::*;
+use std::cell::{Cell, RefCell};
 
 const CAP: u16 = 0x50;
 
@@ -87,6 +88,52 @@ fn msi_on_turns_intx_off() {
     assert_eq!(bus.read16(bdf, OFF_COMMAND) & CMD_INTX_DISABLE, 0, "refused: INTx untouched");
     assert!(program_msi(&mut bus, bdf, &msi, 0xfee0_1000, 0x41));
     assert_eq!(bus.read16(bdf, OFF_COMMAND), CMD_MEM_SPACE | CMD_BUS_MASTER | CMD_INTX_DISABLE);
+}
+
+/// A space whose Command register another context writes too: the handler of a shared line sets Interrupt Disable of the function, and
+/// a hot-plug stop clears its bus master. One that comes between a read and its write-back is undone by it; `update_command` is
+/// the lock that keeps both out.
+struct Contended {
+    bus: RefCell<FakeBus>,
+    /// What the other writer clears at the first look at the register outside the lock.
+    waiting: Cell<u16>,
+    locked: u32,
+}
+
+impl ConfigSpace for Contended {
+    fn read32(&self, bdf: Bdf, off: u16) -> u32 {
+        let mut bus = self.bus.borrow_mut();
+        let was = bus.read32(bdf, off);
+        if off == OFF_COMMAND {
+            rmw_command(&mut *bus, bdf, 0, self.waiting.take());
+        }
+        was
+    }
+    fn write32(&mut self, bdf: Bdf, off: u16, val: u32) {
+        self.bus.get_mut().write32(bdf, off, val)
+    }
+    fn update_command(&mut self, bdf: Bdf, set: u16, clear: u16) {
+        self.locked += 1;
+        rmw_command(self.bus.get_mut(), bdf, set, clear);
+        // The other writer had to wait for the lock.
+        rmw_command(self.bus.get_mut(), bdf, 0, self.waiting.take());
+    }
+}
+
+/// A message is set up while a stop of the same function runs: the master the stop cleared stays off, through a view and through a
+/// view of a view. **Mutants** `pci-msi-setup-unlocked`, `pci-view-unlocked` and `pci-nested-view-unlocked`.
+#[test]
+fn msi_setup_undoes_no_stop() {
+    for nested in [false, true] {
+        let (mut bus, bdf, msi) = bus_with_msi(0);
+        set_command_bits(&mut bus, bdf, CMD_MEM_SPACE | CMD_BUS_MASTER);
+        let mut cfg = Contended { bus: RefCell::new(bus), waiting: Cell::new(CMD_BUS_MASTER), locked: 0 };
+        let mut view = Function::new(&mut cfg, bdf);
+        let set = if nested { program_msi_on(&mut &mut view, &msi, 0xfee0_1000, 0x41) } else { program_msi_on(&mut view, &msi, 0xfee0_1000, 0x41) };
+        assert!(set);
+        assert_eq!(cfg.locked, 1, "nested {nested}: the Command register was written past the lock");
+        assert_eq!(cfg.bus.get_mut().read16(bdf, OFF_COMMAND), CMD_MEM_SPACE | CMD_INTX_DISABLE, "nested {nested}: the stop was undone");
+    }
 }
 
 /// A message that does not fit is refused and nothing is written: data above

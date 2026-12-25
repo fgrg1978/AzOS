@@ -47,7 +47,7 @@
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use azos_drvkit::Mmio;
 use azos_sync::SpinLock;
-use azos_drv_input::events;
+use azos_drv_input::{events, vouch};
 
 pub use super::input_cfg::{Info, Kind};
 use super::input_cfg::{read_info, CFG_MAX};
@@ -55,17 +55,17 @@ use azos_drv_input::keymap::{pack, route, route_pointer, Keymap, Route, BTN_MOUS
 use azos_dma::Direction;
 use super::{
     Dma, init as virtio_init, mmio_ack_irq, mmio_read, mmio_write, probe, virtq_alloc_desc,
-    virtq_init, virtq_notify_mmio, virtq_poll_with_len, virtq_publish, VirtioDev, Virtq,
-    VIRTIO_DEV_INPUT, VIRTIO_MMIO_BASE, VIRTIO_MMIO_CONFIG, VIRTIO_MMIO_COUNT,
+    virtq_init_sized, virtq_notify_mmio, virtq_poll_with_len, virtq_publish, VirtioDev, Virtq,
+    VIRTIO_DEV_INPUT, slots::SLOTS, VIRTIO_MMIO_CONFIG,
     VIRTIO_MMIO_STATUS,
-    VIRTIO_MMIO_STRIDE, VIRTIO_QUEUE_SIZE, VIRTIO_STATUS_DRIVER_OK,
+    VIRTIO_QUEUE_SIZE, VIRTIO_STATUS_DRIVER_OK,
 };
 use azos_records::kprintln;
 
 /// Devices kept (a keyboard and a mouse are the usual pair).
 pub const MAX_DEVS: usize = 4;
-/// One buffer per event-queue slot.
-const EVQ: usize = VIRTIO_QUEUE_SIZE;
+/// One buffer per event-queue slot: what a device may report between two looks at it.
+const EVQ: usize = if VIRTIO_QUEUE_SIZE < 64 { VIRTIO_QUEUE_SIZE } else { 64 };
 /// Bytes of one `virtio_input_event`.
 const EV_BYTES: u32 = 8;
 /// One event buffer alone in its cache lines: behind a non-coherent device the
@@ -216,12 +216,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
     if st.n >= MAX_DEVS {
         return Err(());
     }
-    let slot = match base.checked_sub(VIRTIO_MMIO_BASE) {
-        Some(off) if off % VIRTIO_MMIO_STRIDE == 0 && off / VIRTIO_MMIO_STRIDE < VIRTIO_MMIO_COUNT => {
-            off / VIRTIO_MMIO_STRIDE
-        }
-        _ => return Err(()),
-    };
+    let slot = SLOTS.at(base).ok_or(())?;
     let mut vdev = VirtioDev::zeroed();
     if unsafe { probe(base, &mut vdev) }.is_err() || vdev.device_id != VIRTIO_DEV_INPUT {
         return Err(());
@@ -245,7 +240,7 @@ pub fn init_at(base: usize) -> Result<(), ()> {
             return Err(());
         }
     }
-    if unsafe { virtq_init(&mut vdev, 0, &mut d.vq, &dma) }.is_err() || dma.enable().is_err() {
+    if unsafe { virtq_init_sized(&mut vdev, 0, &mut d.vq, EVQ, &dma) }.is_err() || dma.enable().is_err() {
         kprintln!("[VIRTIO-INPUT] slot {}: event queue 0 could not be set up", slot);
         return Err(());
     }
@@ -361,7 +356,10 @@ pub fn irq(line: u32) -> Option<bool> {
             if r == Route::Attention {
                 events::attention();
             }
+            // A digit for the code on the trusted screen goes to no program.
+            let eaten = d.info.kind == Kind::Keyboard && vouch::KEYS.key(ty, code, value);
             match r {
+                _ if eaten => {}
                 Route::Byte(b) => {
                     events::observe(pack(ty, code, value), true);
                     if !cfg!(feature = "input-rx-canary") && azos_console::uart::rx_push(b) {
@@ -417,4 +415,17 @@ pub fn irq(line: u32) -> Option<bool> {
         unsafe { virtq_notify_mmio(&d.vdev, 0) };
     }
     Some(wake)
+}
+
+/// Host test: device `i` with the registers at `base` and the queue the test made, wired to `line`. Returns its first event buffer.
+#[cfg(test)]
+pub(crate) fn adopt(i: usize, base: *mut u32, vq: Virtq, kind: Kind, line: u32) -> *mut [u32; 2] {
+    let mut st = INPUT.lock();
+    let d = &mut st.devs[i];
+    d.vdev.base = base;
+    d.vq = vq;
+    d.info.kind = kind;
+    d.ready = true;
+    LINES[i].store(line, Ordering::Release);
+    &raw mut d.bufs[0].0
 }

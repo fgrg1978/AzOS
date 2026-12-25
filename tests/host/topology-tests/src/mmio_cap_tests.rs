@@ -76,6 +76,21 @@ fn a_writable_window_on_an_unclassified_or_known_dt_master_needs_the_policy() {
     crate::mmio_cap::set_writable_master_policy(|_| false);
 }
 
+/// The configuration page of a chipset's bridge: whoever writes it moves the chipset's own registers, so no row gets WRITE.
+///
+/// **Canary.** The mutant `acpi-config-writable`.
+#[test]
+fn config_page_is_only_read() {
+    let _g = crate::harness::serial();
+    machine();
+    let tid = fresh_tid();
+    crate::mmio_cap::set_writable_master_policy(|_| true);
+    let rw = seed_one_cap(tid, CapKind::Device, CapPerms::RW, "mmio.acpi:pci1f0");
+    crate::mmio_cap::set_writable_master_policy(|_| false);
+    assert!(rw.is_none());
+    assert!(seed_one_cap(tid, CapKind::Device, CapPerms::READ, "mmio.acpi:pci1f0").is_some());
+}
+
 /// A window whose first page holds an MSI-X table is no row's, read-only or not, and the refusal is recorded with what it shows.
 ///
 /// **Canary.** Drop the `record` of `mmio_grant_cap`, or hwbus's `window-messages-canary`: the grant is made.
@@ -324,6 +339,6 @@ fn access_word_names_two_modes() {
 #[test]
 fn unmappable_devices_are_not_booked() {
     for bad in [handle("dt:ns16550a"), handle("virtio:2"), handle("dt:vendor,nowindow"), hwbus::MAX_DEVICES as u32, u32::MAX] {
-        assert_eq!(mmio_claim(bad), None, "device {bad:#x}");
+        assert_eq!(mmio_claim(bad, hwbus::Part::FIRST), Err(azos_abi::error::Status::NoDevice), "device {bad:#x}");
     }
 }

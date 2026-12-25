@@ -13,8 +13,13 @@ console = []
 # The lock-free panic screen (FB_PANIC_SCREEN): the panic report drawn
 # straight onto the mapping.
 panic-screen = []
+# The trusted plane (HMI_TRUSTED_PLANE): the kernel's own lines over whoever
+# owns the screen.
+trusted-plane = ["dep:azos_arch_api"]
 
 [dependencies]
+# The barrier of the trusted plane (`trusted.rs`): the framebuffer may be a device's window.
+azos_arch_api = { workspace = true, optional = true }
 azos_limits = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_input_wire = { workspace = true }
 # The `Scanout` trait the kernel's display server draws through (`scanout.rs`).

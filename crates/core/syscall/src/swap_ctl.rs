@@ -59,7 +59,7 @@ pub(crate) fn control(tid: u32, word: u64, op: u16) -> i64 {
         NODE_SWAP_OFF => false,
         _ => return UNKNOWN_OP,
     };
-    let Ok(handle) = crate::caps::open_handle(tid, word) else {
+    let Some(handle) = crate::caps::peek_handle(tid, word) else {
         crate::handlers::note_typed_denial_for(tid, ty::SWAP, CapError::Stale);
         return Status::CapStale.to_syscall_ret();
     };

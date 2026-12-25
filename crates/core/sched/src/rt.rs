@@ -11,9 +11,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 mod admit;
 #[path = "rt/declare.rs"]
 mod declare;
+#[path = "rt/roam.rs"]
+mod roam;
+#[path = "rt/share.rs"]
+mod share;
 
 use admit::{admit_changed, admit_fit, analysis, cpu_left, raced, Cand};
-pub use declare::{declare, declare_and_enter};
+pub use declare::{declare, declare_and_enter, reserve_where_room};
 use declare::{drain_notes, LATCH, LATCH_NOTE};
 
 use crate::rt_core::{self, Cbs, FpDecl, HartLoad, Interf, Refusal};
@@ -173,6 +177,16 @@ impl Held<'_> {
         // SAFETY: the contract above; the area is attached for the life of the kernel.
         unsafe { Held { cpu, o: &mut *c.owner.get(), res: &mut *c.res.get() } }
     }
+
+    /// Task `idx` runs on reservation `k` from `now`: released if it blocked since it last ran, or never ran.
+    fn run_on(&mut self, k: usize, idx: usize, now: u64) {
+        if self.res[k].release_due {
+            wake(&mut self.res[k], now);
+        }
+        self.o.cur = idx;
+        self.o.cur_slot = k;
+        self.o.cur_since = now;
+    }
 }
 
 /// The declared task in slot `k` of `cpu`, through `f`. The owner hart may use all of it. Admission writes it whole under [`ADMIT`]
@@ -250,6 +264,24 @@ struct Owner {
 /// Per-hart admitted load. Admission and release only.
 static ADMIT: azos_sync::SpinLock<[HartLoad; MAX_CPUS]> =
     azos_sync::SpinLock::new([HartLoad { total_ppm: 0, band_ppm: 0 }; MAX_CPUS]);
+
+/// What each Domain has booked. A booking is kept and ended under [`ADMIT`].
+static SHARES: share::Shares<{ crate::domain::DOMAINS_MAX }, MAX_TASKS> = share::Shares::new();
+
+/// The request of task `idx` for `ppm`, added to its Domain's sum ([`share::Shares::claim`]).
+fn claim_share(idx: usize, ppm: u32) -> share::Claim<'static, { crate::domain::DOMAINS_MAX }, MAX_TASKS> {
+    let key = super::task_domain(idx);
+    SHARES.claim(if key == crate::domain::NONE { usize::MAX } else { crate::domain::index(key) }, ppm)
+}
+
+/// Task `idx` is in the Domain `key` now: what it booked goes with it.
+#[cfg(feature = "driver-swap")]
+pub(super) fn domain_changed(idx: usize, key: crate::domain::Key) {
+    if booked_anywhere(idx) {
+        let _held = ADMIT.lock_irqsave();
+        SHARES.follow(idx, crate::domain::index(key));
+    }
+}
 
 /// A lock-free copy of each hart's admitted density
 /// (`ADMIT[cpu].total_ppm`), written under [`ADMIT`] after every change, read
@@ -953,12 +985,7 @@ unsafe fn on_switch_slow(cpu: usize, next_idx: usize, slice_end: u64) {
         h.o.fp_slot = k;
     }
     if let Some(k) = slot {
-        if h.res[k].release_due {
-            wake(&mut h.res[k], now);
-        }
-        h.o.cur = next_idx;
-        h.o.cur_slot = k;
-        h.o.cur_since = now;
+        h.run_on(k, next_idx, now);
     }
     sync_flags(cpu, h.o);
     arm(&h, now, slice_end);
@@ -1451,7 +1478,8 @@ const BUSY_CPU_LEFT: &str = "cpu-offline";
 
 /// Where a request for task `idx` may go: `mask` the harts it may be placed on, `span` the ones it names before the caller's own hart
 /// narrows it, `explicit` whether the request or the task's pin named them, `here` whether the task is the one running on `me`. A
-/// running task that names no hart is pinned where it runs: one class. `SYS_SCHEDCTL` is this request; ring 3 has no pin of its own.
+/// running task that names no hart is booked where it runs: one class. `SYS_SCHEDCTL` takes the task to a hart with room first
+/// ([`roam::admit`]).
 struct Place {
     t: &'static mut crate::task::Task,
     mask: u64,
@@ -1498,6 +1526,23 @@ fn start_running(cpu: usize, k: usize, idx: usize) {
     azos_arch::ARCH.restore(irqs);
 }
 
+/// The caller reserved slot `k` of `cpu` (this hart) for itself: it is charged from here, for no switch will do it while it runs on.
+/// A reservation it ran on for another's call is charged up to here.
+fn start_reserved(cpu: usize, k: usize, idx: usize) {
+    use azos_arch::Interrupts as _;
+    let irqs = azos_arch::ARCH.disable_all();
+    let at = now();
+    // SAFETY: as in `start_running`: `cpu` is this hart, held by a preempt-off section, with interrupts off.
+    let mut h = unsafe { Held::take(cpu) };
+    if h.o.cur < MAX_TASKS {
+        charge_cur(&mut h, at, true);
+    }
+    h.run_on(k, idx, at);
+    sync_flags(cpu, h.o);
+    arm(&h, at, u64::MAX);
+    azos_arch::ARCH.restore(irqs);
+}
+
 /// The priority of declared task `idx` is set: it is charged from here, as the running task if it is the caller (`here`) on this hart.
 /// Until then no switch charges it, so the declaration's own console line and its move cannot count against its budget.
 fn begin_charging(idx: usize, here: bool) {
@@ -1505,7 +1550,7 @@ fn begin_charging(idx: usize, here: bool) {
     let me = crate::smp::current_cpu_id();
     let Some((cpu, k)) = (0..ncpu()).find_map(|c| fp_slot_of(c, idx).map(|k| (c, k))) else { return };
     with_fp(cpu, k, |f| f.armed = true);
-    if here && cpu == me && !cfg!(feature = "rt-self-declare-unowned-canary") {
+    if rt_core::starts_here(here, cpu, me) && !cfg!(feature = "rt-self-declare-unowned-canary") {
         start_running(cpu, k, idx);
     }
 }
@@ -1557,8 +1602,11 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
     // once, before admission takes a lock or masks anything (`held_by_row`).
     // A caller that names no task is not asked: admission refuses it below.
     let tid = tid_of(idx);
-    let held = idx < MAX_TASKS
-        && crate::rt_receipt::held_by_row(tid, r.runtime_us, r.period_us, r.deadline_us);
+    let claim = claim_share(idx, rt_core::density_ppm(r.runtime_us, r.period_us, r.deadline_us).unwrap_or(0));
+    // Read once: a task that has a booking is `Busy` and its row is not asked, also if the booking ends before the admission below.
+    let was_booked = booked_anywhere(idx);
+    let held = !was_booked && idx < MAX_TASKS
+        && crate::rt_receipt::held_by_row(tid, r.runtime_us, r.period_us, r.deadline_us, claim.beside());
     // Admission (the hart read, the mask, the pin) runs with preemption off:
     // the caller is the task that may be admitted, and a tick between
     // reading the hart it runs on and pinning it there would move it, so it
@@ -1576,6 +1624,10 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         if held {
             return Err(Refusal::Envelope);
         }
+        if was_booked {
+            cause = BUSY_BOOKED;
+            return Err(Refusal::Busy);
+        }
         // `SCHED_CLASS_DL=n`: nothing is admitted, so no hart ever sets
         // `F_RESV` and the reservation paths are never entered.
         if !azos_limits::SCHED_CLASS_DL {
@@ -1585,7 +1637,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             return Err(Refusal::Malformed);
         }
         let density = rt_core::density_ppm(r.runtime_us, r.period_us, r.deadline_us)?;
-        let Place { t, mask, span, explicit, .. } = place(idx, me, online, r.cpu_mask);
+        let Place { t, mask, span, explicit, here } = place(idx, me, online, r.cpu_mask);
         asked_mask = mask;
         if crate::topo::ASYM && crate::topo::differs() && !canary_class_skipped() {
             rt_core::single_class(explicit, span, crate::topo::class)?;
@@ -1638,14 +1690,21 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             load[cpu].band_ppm = load[cpu].band_ppm.saturating_add(density);
         }
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
+        claim.keep(idx);
         set_of(cpu)[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_RESV, Ordering::Release);
         admit_changed();
-        Ok((cpu, density, load[cpu], prev_affinity))
+        Ok((cpu, density, load[cpu], prev_affinity, here, k))
     })();
+    // Still on this hart, the admission lock released: the charge may reach the line table.
+    if let Ok((cpu, .., here, k)) = res_ {
+        if rt_core::starts_here(here, cpu, me) {
+            start_reserved(cpu, k, idx);
+        }
+    }
     // Pinned (or refused): the task may move again, to wherever its pin says.
     drop(admission);
-    let res_ = res_.and_then(|(cpu, density, load, prev_affinity)| {
+    let res_ = res_.and_then(|(cpu, density, load, prev_affinity, ..)| {
         move_ready_task(idx, cpu, prev_affinity).inspect_err(|_| cause = BUSY_RUNNING_ELSEWHERE)?;
         Ok((cpu, density, load))
     });
@@ -1723,6 +1782,7 @@ fn unbook_fp(cpu: usize, k: usize, idx: usize) -> Option<Terms> {
         return None;
     }
     rt_cpu(cpu).fp_set[k].store(usize::MAX, Ordering::Release);
+    SHARES.end(idx);
     admit_changed();
     ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
     if rt_cpu(cpu).fp_set.iter().all(|s| s.load(Ordering::Relaxed) == usize::MAX) {
@@ -1796,6 +1856,7 @@ fn unbook(idx: usize, reset_class: bool) {
     for cpu in 0..ncpu() {
         let Some(k) = slot_of(cpu, idx) else { continue };
         set_of(cpu)[k].store(usize::MAX, Ordering::Release);
+        SHARES.end(idx);
         admit_changed();
         if reset_class {
             super::classes::on_released(idx);
@@ -1977,9 +2038,10 @@ pub fn set_base_priority(idx: usize, prio: u32) {
     if idx >= MAX_TASKS {
         return;
     }
-    super::classes::on_base_priority(idx, prio);
     let c = super::TaskDonation::new(idx, 0);
     c.lock();
+    // Class, base and bucket under one hold: a wake or a pick sees the old three or the new three.
+    super::classes::on_base_priority(idx, prio);
     task_ref(idx).base_priority.store(prio, Ordering::Relaxed);
     crate::donation::settle(&c);
     c.unlock();

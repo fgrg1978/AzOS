@@ -20,6 +20,9 @@ pub enum Op {
     PipeOpen = 3,
     PipeClose = 4,
     Misbehaved = 5,
+    Idle = 6,
+    /// 7 is reserved.
+    StreamCancel = 8,
 }
 
 impl Op {
@@ -30,12 +33,14 @@ impl Op {
             3 => Op::PipeOpen,
             4 => Op::PipeClose,
             5 => Op::Misbehaved,
+            6 => Op::Idle,
+            8 => Op::StreamCancel,
             _ => return None,
         })
     }
 }
 
-/// One op on `claim`: `info`'s `what`, `endpoint`'s index, `pipe_open`'s endpoint, or `pipe_close`'s pipe.
+/// One op on `claim`: `info`'s `what`, `endpoint`'s index, `pipe_open`'s endpoint, `pipe_close`'s pipe, `idle`'s `on`, or `stream_cancel`'s `pipe | stream << 16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Request {
     pub seq: u32,
@@ -96,24 +101,33 @@ impl Event {
     }
 }
 
-/// A transfer on the wire: its pipe, and [`Transfer`] with `buf` a window offset.
-pub fn encode_sub(pipe: u8, t: &Transfer) -> [u64; SUB_W] {
+/// The value of a `PipeOpen` that was granted: the pipe, and which open of it this is.
+pub fn encode_open(pipe: u8, generation: u16) -> u64 {
+    pipe as u64 | (generation as u64) << 32
+}
+
+pub fn decode_open(v: u64) -> (u8, u16) {
+    (v as u8, (v >> 32) as u16)
+}
+
+/// A transfer on the wire: its pipe, the open of it that it is for, and [`Transfer`] with `buf` a window offset.
+pub fn encode_sub(pipe: u8, generation: u16, t: &Transfer) -> [u64; SUB_W] {
     let dir = matches!(t.dir, Dir::In) as u64;
-    [pipe as u64 | dir << 8 | (t.len as u64) << 32, t.tag as u64, u64::from_le_bytes(t.setup), t.buf]
+    [pipe as u64 | dir << 8 | (generation as u64) << 16 | (t.len as u64) << 32, t.tag as u64, u64::from_le_bytes(t.setup), t.buf]
 }
 
 /// `None` for a pipe outside the table or a direction that is neither.
-pub fn decode_sub(w: [u64; SUB_W]) -> Option<(u8, Transfer)> {
+pub fn decode_sub(w: [u64; SUB_W]) -> Option<(u8, u16, Transfer)> {
     let pipe = w[0] as u8;
     let dir = match (w[0] >> 8) as u8 {
         0 => Dir::Out,
         1 => Dir::In,
         _ => return None,
     };
-    if pipe as usize >= MAX_PIPES || (w[0] >> 16) & 0xffff != 0 || w[1] > u32::MAX as u64 {
+    if pipe as usize >= MAX_PIPES || w[1] > u32::MAX as u64 {
         return None;
     }
-    Some((pipe, Transfer { tag: w[1] as u32, dir, setup: w[2].to_le_bytes(), buf: w[3], len: (w[0] >> 32) as u32 }))
+    Some((pipe, (w[0] >> 16) as u16, Transfer { tag: w[1] as u32, dir, setup: w[2].to_le_bytes(), buf: w[3], len: (w[0] >> 32) as u32 }))
 }
 
 fn status_code(s: Status) -> (u8, u8) {

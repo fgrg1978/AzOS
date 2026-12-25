@@ -9,7 +9,7 @@ description = "Host-side tests for crates/drivers/fb: font rendering, pixel pack
 # Run with:  cd tests/host/fb-tests && cargo test --release
 
 [dependencies]
-azos_fb = { path = "../../../crates/drivers/fb", features = ["console", "panic-screen"] }
+azos_fb = { path = "../../../crates/drivers/fb", features = ["console", "panic-screen", "trusted-plane"] }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_devif = { path = "../../../crates/core/devif" }
 

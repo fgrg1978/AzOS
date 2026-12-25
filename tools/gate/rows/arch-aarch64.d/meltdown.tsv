@@ -1,0 +1,6 @@
+# Gate rows: key, tier, deps (tools/gate/gate_rows.py --write keeps listed rows, and
+# adds the sources a row demonstrably reads: gate_rows.py required_deps).
+# tier n1: `make check1` may run the row when the diff touches one of its deps.
+# tier n2: only the full gate (`make ci`) runs it. deps: space-separated globs.
+aarch64: Meltdown require refuses a core without CSV3	n1	arch/aarch64/src/ext/mitigations.rs arch/api/src/isa.rs arch/api/src/vuln.rs kernel/src/entry/aarch64/** kernel/src/boot/isa.rs config/axes/Kconfig.security tools/gate/rows/arch-aarch64.d/meltdown.sh
+aarch64: Meltdown probe canary	n1	arch/aarch64/src/ext/mitigations.rs arch/api/src/isa.rs arch/api/src/vuln.rs kernel/src/entry/aarch64/** kernel/src/boot/isa.rs config/axes/Kconfig.security tools/gate/rows/arch-aarch64.d/meltdown.sh

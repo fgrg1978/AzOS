@@ -153,3 +153,20 @@ fn a_right_on_an_endpoint_past_index_15_is_found() {
     assert!(azos_caps::cap::objref::idx(ty::ENDPOINT, r) > 15, "the login endpoint is not past index 15 (index {})", azos_caps::cap::objref::idx(ty::ENDPOINT, r));
     assert_eq!(lookup(GATE, row(b"HOGATE"), b"ho_login", CapPerms::WRITE, CapPerms::READ), Ok(hs[0]));
 }
+
+/// A kernel-hosted interface is found by its name, whichever device the row grants, so a driver holds no address of its own.
+/// **Mutant** `named-cap-interface-unknown`: only named endpoints are found.
+#[test]
+fn device_found_by_interface() {
+    let _g = serial();
+    bind();
+    let sense = row(b"SENSE.ELF");
+    let ask = |need| lookup(GATE, sense, b"i2c", need, CapPerms::NONE);
+    assert_eq!(ask(CapPerms::RW), Err(Status::CapStale), "granted, and not held yet");
+    let badge = azos_devif::i2c::badge(1, 0x40);
+    let h = azos_ipc::endpoint::kernel_endpoint_cap(GATE, CapPerms::RW, azos_devif::key::I2C, badge).expect("the device").raw();
+    assert_eq!(ask(CapPerms::RW), Ok(h));
+    assert_eq!(ask(CapPerms::EXEC), Err(Status::NotFound), "the row grants no EXEC");
+    assert_eq!(lookup(GATE, sense, b"gpio", CapPerms::READ, CapPerms::NONE), Err(Status::NotFound));
+    done(&[h]);
+}

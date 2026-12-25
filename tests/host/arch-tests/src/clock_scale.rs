@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! HVF's host rate, the Pi 3, the Pi 5, and TCG.
 
-use azos_arch_api::clock_scale::Scale;
+use azos_arch_api::clock_scale::{CounterClock, Scale, COUNTER_HZ_RANGE};
 
 const TIMER_FREQ: u64 = 1_000_000_000;
 const RATES: [u64; 4] = [24_000_000, 19_200_000, 54_000_000, 1_000_000_000];
@@ -67,4 +67,70 @@ fn a_rate_that_matches_is_the_identity_both_ways() {
     assert_eq!(Scale::IDENTITY.apply(u64::MAX), u64::MAX);
     assert_eq!(Scale::new(0, TIMER_FREQ), None);
     assert_eq!(Scale::new_up(TIMER_FREQ, 0), None);
+}
+
+/// QEMU virt, JH7110, K1, and a counter that is the clock.
+const RV_RATES: [u64; 4] = [10_000_000, 4_000_000, 24_000_000, 1_000_000_000];
+
+#[test]
+fn riscv_rates_keep_seconds() {
+    for hz in RV_RATES {
+        let c = CounterClock::identity();
+        assert!(!c.runs_at(hz, TIMER_FREQ) || hz == TIMER_FREQ, "{hz} Hz runs before it is calibrated");
+        assert!(c.calibrate(hz, TIMER_FREQ) && c.runs_at(hz, TIMER_FREQ));
+        for s in [1, 3600, YEAR_S] {
+            let (got, want) = (c.ticks(s * hz), s * TIMER_FREQ);
+            assert!(want - got <= 1 + s * hz / (1 << 32), "{hz} Hz: {s} s came out {} ticks short", want - got);
+        }
+    }
+}
+
+#[test]
+fn armed_counter_never_early() {
+    for hz in RV_RATES {
+        let c = CounterClock::identity();
+        assert!(c.calibrate(hz, TIMER_FREQ));
+        for now in [0, 7, hz, YEAR_S * hz + 13] {
+            let t = c.ticks(now);
+            for after in [0, 1, 99, 1_000_000, TIMER_FREQ] {
+                let at = c.counter_at(t + after, || now);
+                assert!(c.ticks(at) >= t + after, "{hz} Hz: armed {at} for {after} ticks after {now}");
+                assert!(at - now <= after * hz / TIMER_FREQ + 2, "{hz} Hz: armed {at} for {after} ticks after {now}");
+            }
+            assert!(c.counter_at(t.saturating_sub(1), || now) <= now, "a past deadline is due now");
+        }
+    }
+}
+
+/// A guest names a counter value; the monitor compares clock ticks.
+#[test]
+fn guest_deadline_rounds_up() {
+    for (hz, tick) in [(10_000_000, TIMER_FREQ), (24_000_000, TIMER_FREQ), (24_000_000, 10_000_000)] {
+        let c = CounterClock::identity();
+        assert!(c.calibrate(hz, tick));
+        for at in [1u64, 1_000_003, hz * 100 + 1] {
+            assert!(c.ticks(at - 1) < c.ticks_ceil(at) && c.ticks(at + 3) >= c.ticks_ceil(at), "{hz} -> {tick} Hz at {at}");
+        }
+        assert_eq!(c.ticks_ceil(u64::MAX), u64::MAX);
+    }
+}
+
+#[test]
+fn unscale_is_one_to_one() {
+    let c = CounterClock::identity();
+    assert!(c.calibrate(10_000_000, TIMER_FREQ));
+    c.unscale();
+    assert_eq!((c.ticks(5), c.counter_at(9, || 5)), (5, 9));
+    assert!(!c.runs_at(10_000_000, TIMER_FREQ));
+}
+
+#[test]
+fn impossible_rates_refused() {
+    assert!(!CounterClock::identity().calibrate(0, TIMER_FREQ));
+    for hz in [0, 999, 10_000_000_001, u64::MAX] {
+        assert!(!COUNTER_HZ_RANGE.contains(&hz));
+    }
+    for hz in RV_RATES.into_iter().chain([32_768]) {
+        assert!(COUNTER_HZ_RANGE.contains(&hz));
+    }
 }

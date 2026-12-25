@@ -109,6 +109,23 @@ impl Caller {
         }
     }
 
+    /// Copy `out.len()` bytes at `off` of buffer `raw` out of it. As [`with_buffer`](Self::with_buffer).
+    pub fn copy_from_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, off: usize, out: &mut [u8]) -> Result<(), u32> {
+        let end = off.checked_add(out.len()).ok_or(azos_devif::outcome::BAD_ARGUMENT)?;
+        self.with_buffer(raw, least.max(end), end, |base| {
+            // SAFETY: `base` addresses `end` bytes of the object, kernel-mapped, held by the region table's lock for this closure.
+            unsafe { core::ptr::copy_nonoverlapping((base + off) as *const u8, out.as_mut_ptr(), out.len()) }
+        })
+    }
+
+    /// Copy `src` over the start of buffer `raw`. As [`with_buffer`](Self::with_buffer).
+    pub fn copy_to_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, src: &[u8]) -> Result<(), u32> {
+        self.with_buffer(raw, least.max(src.len()), src.len(), |base| {
+            // SAFETY: as above, for `src.len()` bytes, the object being read-write.
+            unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), base as *mut u8, src.len()) }
+        })
+    }
+
     /// Hold on the first `bytes` of buffer `raw`, so `Frame::next` can write them outside the region table's lock. Same refusals as [`with_buffer`](Self::with_buffer).
     #[cfg(feature = "camera")]
     #[inline]

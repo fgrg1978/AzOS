@@ -147,16 +147,55 @@ macro_rules! ext_policy {
 pub mod riscv64 {
     use super::ExtPolicy;
 
-    pub const LEVEL: &str = if azos_limits::RISCV64_LEVEL_RV64GCV {
-        "rv64gcv"
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Level {
+        Rv64Imac,
+        Rv64Gc,
+        Rv64Gcv,
+        Rva22S64,
+        Rva23S64,
+    }
+
+    impl Level {
+        pub const fn name(self) -> &'static str {
+            match self {
+                Level::Rv64Imac => "rv64imac",
+                Level::Rv64Gc => "rv64gc",
+                Level::Rv64Gcv => "rv64gcv",
+                Level::Rva22S64 => "rva22s64",
+                Level::Rva23S64 => "rva23s64",
+            }
+        }
+
+        /// Beyond `imac`: the device-tree tokens every hart must declare. Svinval has none (its policy probes it), and H is left to `RV_H`.
+        pub const fn tokens(self) -> &'static [&'static str] {
+            match self {
+                Level::Rv64Imac => &[],
+                Level::Rv64Gc => &["f", "d"],
+                Level::Rv64Gcv => &["f", "d", "v"],
+                Level::Rva22S64 => &["f", "d", "zba", "zbb", "zbs", "zihintpause", "zicbom", "zicboz", "zfhmin", "svpbmt"],
+                Level::Rva23S64 => &["f", "d", "zba", "zbb", "zbs", "zihintpause", "zicbom", "zicboz", "zfhmin", "svpbmt",
+                                     "v", "zawrs", "zicond", "zcb", "zfa", "svnapot", "sstc", "sscofpmf"],
+            }
+        }
+
+        /// The first token of the level `has` denies.
+        pub fn lacks(self, has: impl Fn(&str) -> bool) -> Option<&'static str> {
+            self.tokens().iter().copied().find(|t| !has(t))
+        }
+    }
+
+    pub const LEVEL: Level = if azos_limits::RISCV64_LEVEL_RVA23S64 {
+        Level::Rva23S64
+    } else if azos_limits::RISCV64_LEVEL_RVA22S64 {
+        Level::Rva22S64
+    } else if azos_limits::RISCV64_LEVEL_RV64GCV {
+        Level::Rv64Gcv
     } else if azos_limits::RISCV64_LEVEL_RV64GC {
-        "rv64gc"
+        Level::Rv64Gc
     } else {
-        "rv64imac"
+        Level::Rv64Imac
     };
-    /// Beyond `imac`, checked in cpu@0's `riscv,isa`.
-    pub const LEVEL_NEEDS_FD: bool = azos_limits::RISCV64_LEVEL_RV64GC || azos_limits::RISCV64_LEVEL_RV64GCV;
-    pub const LEVEL_NEEDS_V: bool = azos_limits::RISCV64_LEVEL_RV64GCV;
 
     pub const ZICBOZ: ExtPolicy = ext_policy!(RV_ZICBOZ_NEVER, RV_ZICBOZ_REQUIRE);
     pub const ZICBOM: ExtPolicy = ext_policy!(RV_ZICBOM_NEVER, RV_ZICBOM_REQUIRE);
@@ -172,9 +211,23 @@ pub mod riscv64 {
     pub const ZICFILP: ExtPolicy = ext_policy!(RV_ZICFILP_NEVER, RV_ZICFILP_REQUIRE);
     pub const V: ExtPolicy = ext_policy!(RV_V_NEVER, RV_V_REQUIRE);
     pub const AIA: ExtPolicy = ext_policy!(RV_AIA_NEVER, RV_AIA_REQUIRE);
+    /// IPIs and remote fences through the IMSIC. Needs [`AIA`].
+    pub const IPI_IMSIC: ExtPolicy = ext_policy!(RV_IPI_IMSIC_NEVER, RV_IPI_IMSIC_REQUIRE);
     pub const ZAWRS: ExtPolicy = ext_policy!(RV_ZAWRS_NEVER, RV_ZAWRS_REQUIRE);
     pub const ZACAS: ExtPolicy = ext_policy!(RV_ZACAS_NEVER, RV_ZACAS_REQUIRE);
     pub const ZIHINTPAUSE: ExtPolicy = ext_policy!(RV_ZIHINTPAUSE_NEVER, RV_ZIHINTPAUSE_REQUIRE);
+    /// RAM is mapped above the user half, not at its own address (Kconfig `RV_LINEAR_HIGH`).
+    pub const LINEAR_HIGH: bool = azos_limits::RV_LINEAR_HIGH;
+    /// The deepest `satp.MODE` the boot may select (Kconfig `RV_SATP_MAX`): 8 Sv39, 9 Sv48, 10 Sv57.
+    pub const SATP_MAX: u8 = if azos_limits::RV_SATP_MAX_SV39 {
+        8
+    } else if azos_limits::RV_SATP_MAX_SV48 {
+        9
+    } else if azos_limits::RV_SATP_MAX_SV57 {
+        10
+    } else {
+        8
+    };
     pub const ZKR: ExtPolicy = ext_policy!(RV_ZKR_NEVER, RV_ZKR_REQUIRE);
     pub const H: ExtPolicy = ext_policy!(RV_H_NEVER, RV_H_REQUIRE);
     pub const SSQOSID: ExtPolicy = ext_policy!(RV_SSQOSID_NEVER, RV_SSQOSID_REQUIRE);
@@ -229,6 +282,7 @@ pub mod aarch64 {
     pub const MIT_SPECTRE_V2: ExtPolicy = ext_policy!(A64_MIT_SPECTRE_V2_NEVER, A64_MIT_SPECTRE_V2_REQUIRE);
     pub const MIT_SSB: ExtPolicy = ext_policy!(A64_MIT_SSB_NEVER, A64_MIT_SSB_REQUIRE);
     pub const MIT_BHB: ExtPolicy = ext_policy!(A64_MIT_BHB_NEVER, A64_MIT_BHB_REQUIRE);
+    pub const MIT_MELTDOWN: ExtPolicy = ext_policy!(A64_MIT_MELTDOWN_NEVER, A64_MIT_MELTDOWN_REQUIRE);
 
     /// Generic-counter ticks one WFET step may sleep (Kconfig `A64_WFET_TICKS`).
     pub const WFET_TICKS: u64 = azos_limits::A64_WFET_TICKS as u64;

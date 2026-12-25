@@ -43,7 +43,7 @@ type Client = CompositorClient<Ep>;
 
 /// The call right that answers Compositor `status`.
 fn connect() -> Option<Client> {
-    (0..256u32).find_map(|i| {
+    (0..azos_limits::IPC_ENDPOINTS as u32).find_map(|i| {
         let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
         let info = sys::caps::info(h).ok()?;
         if info.rights & CapPerms::WRITE.bits() == 0 {
@@ -125,8 +125,8 @@ fn show(c: &mut Client) -> i32 {
         i += 1;
     }
     let shape = Shape { x: at.0, y: at.1, width: size.0, height: size.1 };
-    let pages = shape.pages(sys::PAGE_SIZE);
-    if shape.check(pages, sys::PAGE_SIZE).is_err() {
+    let pages = shape.pages(sys::page_size());
+    if shape.check(pages, sys::page_size()).is_err() {
         fail(b"window", b"that window does not fit one memory object (about 250x250 pixels at most)");
         return 2;
     }
@@ -177,18 +177,12 @@ fn show(c: &mut Client) -> i32 {
         }
     }
     let _ = sys::time::sleep_until(sys::vdso_now_ns() + HOLD_MS * 1_000_000);
-    let status = c.status().ok().filter(|o| o.is_ok()).map(|o| o.value);
     // Detach uses the right attach lent. The row's own endpoint cannot take the window down.
     let mut w = CompositorClient::new(Ep(right.raw()));
     let detached = matches!(w.detach(), Ok(o) if o.is_ok());
     text(Role::Out, &[b"window: ", if detached { b"detached" } else { b"not detached" }, b", "]);
     put_num(Role::Out, posted);
     text(Role::Out, &[b" damage posts\n"]);
-    if let Some(s) = status {
-        text(Role::Out, &[b"window: compositor presented "]);
-        put_num(Role::Out, s.presents);
-        text(Role::Out, &[b" frames\n"]);
-    }
     if detached { 0 } else { 1 }
 }
 
@@ -205,10 +199,6 @@ fn status(c: &mut Client) -> i32 {
     put_num(Role::Out, s.windows as u64);
     text(Role::Out, &[b" chords "]);
     put_num(Role::Out, s.chords as u64);
-    text(Role::Out, &[b" presents "]);
-    put_num(Role::Out, s.presents);
-    text(Role::Out, &[b" rects "]);
-    put_num(Role::Out, s.rects);
     text(Role::Out, &[b"\n"]);
     0
 }

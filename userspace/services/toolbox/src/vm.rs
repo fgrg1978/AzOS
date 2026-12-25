@@ -72,7 +72,7 @@ const LOOKS_PER_CHECK: u32 = 50;
 fn connect() -> Result<Client, &'static [u8]> {
     // At start the only endpoint is the call right on the name server.
     // The kernel gives that to a row which has `imports`.
-    let names = (0..16u32)
+    let names = (0..azos_limits::IPC_ENDPOINTS as u32)
         .find_map(|i| {
             sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw())
         })

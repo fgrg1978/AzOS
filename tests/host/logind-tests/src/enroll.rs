@@ -7,5 +7,5 @@ pub fn boot_root(seed: &[u8; 32]) -> Option<[u8; 32]> {
 
 pub fn verifier(seed: &[u8; 32], owner: u32, name: &[u8; 16], user: &[u8], pass: &[u8]) -> Option<[u8; 32]> {
     let root = boot_root(seed)?;
-    azos_crypto::keystore::login_public(&root, owner, name, &azos_login::credential(user, pass))
+    azos_crypto::keystore::login_public(&root, owner.into(), name, &azos_login::credential(user, pass))
 }

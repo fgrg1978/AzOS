@@ -31,7 +31,7 @@
 choice
     prompt "Virtualization role (VIRT)"
     default VIRT_STATIC if PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
-    default VIRT_HOSTED if (PRESET_DESKTOP || PRESET_SERVER || PRESET_IA) && (ARCH_X86_64 || ARCH_AARCH64)
+    default VIRT_HOSTED if (USE_DESKTOP || USE_SERVER) && (ARCH_X86_64 || ARCH_AARCH64)
     default VIRT_NONE
     help
       The hypervisor role of the image. Anything but `none` builds the

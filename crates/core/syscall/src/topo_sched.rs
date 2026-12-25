@@ -189,6 +189,11 @@ pub fn resolve_image(image: &'static str, fallback: Option<&'static str>) -> (To
     }
 }
 
+/// Does the row a program runs under ([`resolve_image`]) give it a real-time class?
+pub fn image_is_realtime(image: &'static str, fallback: Option<&'static str>) -> bool {
+    matches!(resolve_image(image, fallback).0, TopoSched::Apply { class, .. } if class.is_realtime())
+}
+
 /// May a task exec into the row named `row`? Not when the row declares a
 /// real-time reservation: admission (`azos_sched::rt::check`/`reserve`, the
 /// hart it is pinned to) is a spawn's, and an exec gives the reservation to no
@@ -291,6 +296,8 @@ pub fn apply_call_budget(tid: u32, row: &str) {
 /// bit, never a name (`azos_ipc::endpoint::label`). No topology, no row or no
 /// such class: the task has no principal and the table is left as it was.
 ///
+/// The row's `requests_apart` is published beside the principal (`label::request`).
+///
 /// The envelope of a kind is the meet over every class that declares it: the
 /// table only ever tightens, so applying it again for each spawn is harmless.
 pub fn apply_principal(tid: u32, row: &str, spawner: Option<u32>) {
@@ -311,6 +318,7 @@ pub fn apply_principal(tid: u32, row: &str, spawner: Option<u32>) {
     for c in topo.classes() {
         label::set_envelope(c.principal as u8, c.envelope as u8);
     }
+    label::set_apart(tid, topo.row_requests_apart(row.as_bytes()));
     let class = topo.row_class(row.as_bytes());
     let named = topo.named_principal(row.as_bytes()).map(|k| k as u8);
     let inherited = || spawner.and_then(|p| azos_abi::ipc_msg::inherited_principal(label::principal_of(p)));
@@ -396,14 +404,14 @@ pub fn record_refusal(site: u8, tid: u32) {
 pub fn resolve_mem(image: &'static str, fallback: Option<&'static str>) -> (azos_sched::MemSpec, &'static str) {
     let default = azos_topology::RING3_DEFAULT_PAGES;
     let Some(topo) = azos_topology::get() else {
-        return (azos_sched::MemSpec { limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0 }, image);
+        return (azos_sched::MemSpec { limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0, wide_va: false }, image);
     };
     match topo.row_mem(image.as_bytes(), fallback.map(str::as_bytes), default) {
         Some(m) => {
             let row = if m.row == image.as_bytes() { image } else { fallback.unwrap_or(image) };
             (mem_spec(m), row)
         }
-        None => (azos_sched::MemSpec { limit: budget_frames(default), locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0 }, image),
+        None => (azos_sched::MemSpec { limit: budget_frames(default), locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0, wide_va: false }, image),
     }
 }
 
@@ -428,6 +436,7 @@ fn mem_spec(m: azos_topology::RowMem<'_>) -> azos_sched::MemSpec {
         huge_mib: m.huge_mib,
         kmem_kib: m.kmem_kib,
         partition: m.partition_id,
+        wide_va: m.wide_va,
     }
 }
 

@@ -109,9 +109,9 @@ pub fn key_set(k: usize, v: *mut u8) -> bool {
 
 /// Make the calling thread the main thread, from the stack pointer `sp0` it entered with: its stack is the range
 /// below it up to `USER_STACK_MAX_KB`, and where the ISA allows its thread pointer names its cell. Before this no
-/// thread is the main thread.
+/// thread is the main thread. An unrepresentable page boundary leaves the main thread unregistered.
 pub fn adopt_main(sp0: usize) {
-    let hi = mem::page_up(sp0);
+    let Some(hi) = mem::page_up(sp0) else { return };
     REG.set_main(hi.saturating_sub(config::USER_STACK_MAX_KB * 1024), hi);
     Tp::write(REG.tp_of(None));
 }
@@ -155,16 +155,18 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
 
 /// Start `f(arg)` on a new stack of `stack` bytes, rounded up to pages. 0 uses the default.
 pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread, Status> {
-    let len = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack });
+    let Some(len) = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack }) else { return Err(Status::NoMemory) };
     let Some(base) = mem::map(len) else { return Err(Status::NoMemory) };
     let ctl = alloc::malloc_shared(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
     if ctl.is_null() {
-        mem::unmap(base, len);
+        // SAFETY: the new stack has no running thread.
+        unsafe { mem::unmap(base, len) };
         return Err(Status::NoMemory);
     }
     let Some(slot) = REG.claim(base, len) else {
         alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>());
-        mem::unmap(base, len);
+        // SAFETY: the new stack has no running thread.
+        unsafe { mem::unmap(base, len) };
         return Err(Status::Again);
     };
     // SAFETY: fresh memory of the right size and alignment.
@@ -190,7 +192,8 @@ pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread
         Err(e) => {
             REG.release(slot);
             alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>());
-            mem::unmap(base, len);
+            // SAFETY: the new stack has no running thread.
+            unsafe { mem::unmap(base, len) };
             Err(e)
         }
     }
@@ -224,7 +227,8 @@ impl Drop for Thread {
         }
         // SAFETY: the thread is gone; nothing else points at the block.
         let (stack, len) = unsafe { ((*self.ctl).stack, (*self.ctl).stack_len) };
-        mem::unmap(stack, len);
+        // SAFETY: its thread has ended.
+        unsafe { mem::unmap(stack, len) };
         alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>());
     }
 }

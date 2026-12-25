@@ -113,6 +113,7 @@ dependencies = [
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -122,7 +123,6 @@ dependencies = [
 name = "azos_arch_riscv64"
 version = "0.1.0"
 dependencies = [
- "azos_abi",
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
@@ -138,6 +138,7 @@ dependencies = [
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
+ "azos_uefi",
 ]
 
 [[package]]
@@ -153,6 +154,7 @@ dependencies = [
 name = "azos_baro"
 version = "0.1.0"
 dependencies = [
+ "azos_decision",
  "azos_devif",
  "azos_drv_bus",
  "azos_records",
@@ -515,6 +517,7 @@ dependencies = [
  "azos_drvkit",
  "azos_limits_drivers",
  "azos_records",
+ "azos_rings",
  "azos_sync",
  "azos_time",
 ]
@@ -593,6 +596,7 @@ dependencies = [
  "azos_drv_base",
  "azos_drv_input",
  "azos_drvkit",
+ "azos_iommu",
  "azos_irq",
  "azos_limits_io",
  "azos_mm",
@@ -600,6 +604,7 @@ dependencies = [
  "azos_records",
  "azos_sync",
  "azos_time",
+ "azos_virtio_pci",
  "azos_virtio_proto",
 ]
 
@@ -632,6 +637,7 @@ version = "0.1.0"
 dependencies = [
  "azos_abi",
  "azos_dtb",
+ "azos_limits_core",
 ]
 
 [[package]]
@@ -646,10 +652,15 @@ version = "0.1.0"
 name = "azos_fb"
 version = "0.1.0"
 dependencies = [
+ "azos_arch_api",
  "azos_devif",
  "azos_input_wire",
  "azos_limits_drivers",
 ]
+
+[[package]]
+name = "azos_fdt_write"
+version = "0.1.0"
 
 [[package]]
 name = "azos_firmware"
@@ -806,7 +817,6 @@ dependencies = [
  "azos_decision",
  "azos_devif",
  "azos_dma",
- "azos_drv_api",
  "azos_drv_base",
  "azos_drv_block",
  "azos_drv_bus",
@@ -923,7 +933,6 @@ dependencies = [
  "azos_sync",
  "azos_syscall",
  "azos_syscall_api",
- "azos_telemetry",
  "azos_thermal",
  "azos_time",
  "azos_topology",
@@ -966,6 +975,7 @@ dependencies = [
  "azos_devif",
  "azos_drvkit",
  "azos_idl",
+ "azos_input_wire",
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
@@ -1120,6 +1130,7 @@ dependencies = [
  "azos_common",
  "azos_crypto",
  "azos_decision",
+ "azos_dma",
  "azos_limits_core",
  "azos_memory_api",
  "azos_percpu",
@@ -1219,6 +1230,7 @@ dependencies = [
  "azos_crypto",
  "azos_decision",
  "azos_devif",
+ "azos_hwbus_match",
  "azos_limits_sys",
  "azos_topology",
 ]
@@ -1441,6 +1453,7 @@ version = "0.1.0"
 dependencies = [
  "azos_devif",
  "azos_drvkit",
+ "azos_dtb",
 ]
 
 [[package]]
@@ -1511,6 +1524,7 @@ name = "azos_syscall_api"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_arch_api",
 ]
 
 [[package]]
@@ -1589,6 +1603,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_uefi"
+version = "0.1.0"
+dependencies = [
+ "azos_crypto",
+ "azos_fdt_write",
+]
+
+[[package]]
 name = "azos_usb"
 version = "0.1.0"
 dependencies = [
@@ -1627,6 +1649,7 @@ dependencies = [
  "azos_devif",
  "azos_drv_api",
  "azos_drv_block",
+ "azos_limits_drivers_sys",
  "azos_records",
  "azos_sync",
  "azos_time",
@@ -1644,6 +1667,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_virtio_pci"
+version = "0.1.0"
+dependencies = [
+ "azos_dma",
+ "azos_drvkit",
+ "azos_pci",
+ "azos_virtio_proto",
+]
+
+[[package]]
 name = "azos_virtio_proto"
 version = "0.1.0"
 
@@ -1653,6 +1686,7 @@ version = "0.1.0"
 dependencies = [
  "azos_dma",
  "azos_drvkit",
+ "azos_virtio_pci",
  "azos_virtio_proto",
 ]
 

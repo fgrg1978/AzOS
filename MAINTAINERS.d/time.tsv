@@ -5,7 +5,7 @@ crates/core/time/**	time
 crates/drivers/wdt/**	time
 crates/core/wcet/**	time
 crates/drivers/rtc/**	time
-kernel/src/boot/rtc.rs	time
+kernel/src/boot/{rtc,clock_ktests}.rs	time
 kernel/src/boot/rtc/**	time
 userspace/services/ptpd/**	time
 userspace/services/ntpd/**	time

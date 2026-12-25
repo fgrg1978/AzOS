@@ -39,7 +39,7 @@ pub struct Bench {
 impl Bench {
     pub fn new(dev: DevRef) -> Bench {
         let rig = Rig::new();
-        let net = RefCell::new(CdcNet::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
+        let net = RefCell::new(CdcNet::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
         rig.hw.attach_root(1, dev.clone());
         let mut b = Bench { rig, net, dev };
         b.until(|b| !matches!(b.state(), State::Idle | State::Claimed | State::Setup), 3000);
@@ -400,7 +400,7 @@ fn sending_refuses_what_cannot_go_and_says_why() {
 #[test]
 fn nothing_goes_before_the_function_is_ready() {
     let rig = Rig::new();
-    let mut n: Net = CdcNet::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]);
+    let mut n: Net = CdcNet::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]);
     assert_eq!(n.send(&eth(60, 0)), Err(SendError::NotReady));
     assert_eq!(n.recv(&mut [0u8; 100]), 0);
     assert_eq!(n.mac(), [0; 6]);

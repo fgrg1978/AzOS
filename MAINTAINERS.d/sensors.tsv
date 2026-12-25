@@ -8,7 +8,8 @@ crates/drivers/gps/**	sensors
 crates/drivers/ina219/**	sensors
 crates/drivers/camera/**	sensors
 crates/drivers/cam-ring/**	sensors
-kernel/src/tasks/sensors.rs	sensors
+kernel/src/boot/sensors.rs	sensors
+kernel/src/tasks/{gnss,sensors}.rs	sensors
 kernel/src/tasks/ina219_host.rs	sensors
 kernel/src/tasks/ina219_kmod.rs	sensors
 kernel/src/tasks/{cam_capture,cam_pool}.rs	sensors

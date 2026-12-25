@@ -97,7 +97,7 @@ mod smode_timer {
     }
 }
 
-/// Next interrupt at absolute `time` on this hart. `_hart` is unused.
+/// Next interrupt when this hart's `time` CSR reaches `time`. `_hart` is unused.
 ///
 /// Only `timebase`'s recorded writers call this. Another write leaves the
 /// comparator record wrong.

@@ -189,7 +189,10 @@ def git_list(root, *args):
 def source_files(root):
     files = set(git_list(root, "--cached", "--others", "--exclude-standard"))
     for p in git_list(root, "--others", "--ignored", "--exclude-standard", "--directory"):
-        if not p.endswith("/") and not p.endswith(".img"):
+        if p == "tools/keys/":
+            # The directory is ignored whole. A suite verifies with the public halves of the test keys; no private half is copied.
+            files.update(os.path.relpath(k, root) for k in glob.glob(os.path.join(root, p, "test_*pub.bin")))
+        elif not p.endswith("/") and not p.endswith(".img"):
             files.add(p)
     return sorted(p for p in files if not p.startswith(MIRROR_SKIP) and "/target/" not in "/" + p)
 
@@ -1044,7 +1047,9 @@ def self_test():
             'host_job host_canary_row "pipe: wrap canary" pipe-tests wrap-canary guard\n'
             'host_job host_canary_row "pipe: odd canary" pipe-tests odd-canary guard\n')
         put("third_party/big/x.rs", "shared\n")
-        put(".gitignore", "ignored.rs\n")
+        put(".gitignore", "ignored.rs\ntools/keys/\n")
+        for k in ("test_pub.bin", "test_priv.bin", "prod_pub.bin"):
+            put("tools/keys/" + k, "k")
         put("ignored.rs", "generated\n")
         stub = os.path.join(d, "cargo")
         with open(stub, "w") as fh:
@@ -1122,6 +1127,8 @@ def self_test():
                 expect("scratch restored", "MUTATED" not in fh.read())
             expect("third_party is a symlink", os.path.islink(os.path.join(tree, "third_party")))
             expect("an ignored file is mirrored", os.path.isfile(os.path.join(tree, "ignored.rs")))
+            expect("of the keys only the test ones' public halves are mirrored",
+                   os.listdir(os.path.join(tree, "tools/keys")) == ["test_pub.bin"])
             st = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True).stdout
             expect("checkout untouched: %r" % st, st == "")
             # A mutated file left behind by a killed run is repaired by the next sync.

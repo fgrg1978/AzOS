@@ -164,6 +164,40 @@ fn the_sdio_example_of_the_trm_lands_in_the_registers_it_names() {
     assert_eq!(log.writes()[0], (SYS + 0x4c, 0x7f7f_7f00 | 58));
 }
 
+/// While the GPIO driver is bound, `dout` and `doen` are its words: the mux asks it and stores neither. A stop's pin is
+/// refused before anything is written, and with the driver not bound the mux writes the words itself.
+#[test]
+fn shared_pads_go_through_gpio() {
+    use azos_soc::jh7110::PadWords;
+    use std::cell::RefCell;
+    thread_local! {
+        static ASKED: RefCell<Vec<(&'static str, u32, u32)>> = const { RefCell::new(Vec::new()) };
+    }
+    const HELD: u32 = 7;
+    const UNBOUND: u32 = 9;
+    fn answer(bank: &'static str, pin: u32, sel: u32) -> Option<bool> {
+        ASKED.with_borrow_mut(|a| a.push((bank, pin, sel)));
+        (pin != UNBOUND).then_some(pin != HELD)
+    }
+    let gpio = PadWords { dout: |pin, sel| answer("dout", pin, sel), doen: |pin, sel| answer("doen", pin, sel) };
+    let (log, bus) = rig();
+    let mut sys = Jh7110Iomux::sys(win_at(&bus, SYS));
+    sys.share(gpio);
+    sys.set_mux(gpiomux(12, 58, 20, 45)).unwrap();
+    assert_eq!(log.writes(), [(SYS + 0xac, 14 << 8)], "only the input map is the mux's own");
+    assert_eq!(ASKED.take(), [("dout", 12, 58), ("doen", 12, 20)]);
+    log.clear();
+    assert_eq!(sys.set_mux(gpiomux(HELD, 58, 20, 45)), Err(Error::Constraint));
+    assert_eq!((log.writes().len(), ASKED.take().len()), (0, 1), "a held pin keeps its whole routing");
+    sys.set_mux(gpiomux(UNBOUND, 58, 20, GPI_NONE)).unwrap();
+    assert_eq!(log.writes(), [(SYS + 0x48, 58 << 8), (SYS + 0x08, 20 << 8)]);
+    let mut aon = Jh7110Iomux::aon(win_at(&bus, AON));
+    aon.share(gpio);
+    ASKED.take();
+    aon.set_mux(gpiomux(3, 4, 5, GPI_NONE)).unwrap();
+    assert!(ASKED.take().is_empty(), "the AON block is not the GPIO driver's");
+}
+
 #[test]
 fn a_word_the_blocks_do_not_have_is_a_bad_spec_and_writes_nothing() {
     let (log, bus) = rig();

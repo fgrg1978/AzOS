@@ -186,3 +186,51 @@ fn unmap_inside_containment_pass() {
     drop(a);
     clean();
 }
+
+/// **An exit with the leaf of its shared file mapping in gives no frame of the cache away**, outside containment, in it, and with the
+/// edge entered or left between the end of the booking and the end of the space. A fault in between installs nothing.
+/// **Canary** `mm-rmap-missing-canary`: the space's end leaves the leaf to the sweep, which frees the cache's frame.
+#[test]
+fn exit_leaves_frame_to_cache() {
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let _hooks = ContainHooks::install();
+    let mut applied = false;
+    let mut level = |on: bool| {
+        azos_caps::cap::degraded_set(on);
+        azos_mm::contain::contain_serve(&mut applied, azos_caps::cap::degraded_active);
+        assert_eq!(applied, on);
+    };
+    for (at_exit, at_end) in [(false, false), (true, true), (false, true), (true, false)] {
+        let a = task(7125, 61);
+        let fa = open_as(&a, b'A', READ_WRITE);
+        let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
+        fault(&a, va);
+        if at_exit {
+            level(true);
+            assert_eq!(demand(&a, va), Ok(()), "a read faults in");
+        }
+        assert_eq!(leaf_writes(&a, va), !at_exit);
+        let (obj, fr) = (obj_at(&a, va), frame(&a, va));
+        let bad = azos_mm::pmm::bad_frees();
+
+        enter(&a);
+        crate::file_map::exit_writeback(a.tid);
+        azos_ipc::memobj::memobj_exec(a.tid, a.pt);
+        azos_ipc::memobj::memobj_release_all(a.tid);
+        level(at_end);
+        assert!(leaf_reads(&a, va), "the leaf is the space's to take");
+        assert!(demand(&a, va + PAGE_SIZE).is_err() && !leaf_reads(&a, va + PAGE_SIZE), "a leaf with no booking");
+        azos_sched::set_current_user_pt(0);
+        azos_sched::shim_end_space(a.pt);
+
+        assert_eq!(azos_ipc::memobj::memobj_page_phys_ref(obj, 0), Ok(Some(fr)), "the cache still names the frame");
+        assert!(azos_mm::pmm::is_freeable(fr), "the end of the space freed the cache's frame");
+        assert_eq!(azos_ipc::memobj::memobj_paged_close_ref(obj), Ok(()));
+        assert_eq!(azos_mm::pmm::bad_frees(), bad, "a frame was freed twice");
+        level(false);
+        drop(a);
+        clean();
+    }
+}

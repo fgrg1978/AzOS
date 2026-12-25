@@ -1,59 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The `Power` interface's limits and policy words (the interface is
-//! `azos_devif::Power`, served by the kernel on the `power` endpoint to the
-//! `POWER.ELF` tool).
+//! The words of the `Power` and `EnergyPolicy` interfaces (`azos_devif::power`), which the kernel serves on the `power` and
+//! `energypolicy` endpoints: limits, selectors and refusal codes.
 
-// ── The energy policy ────────────────────────────────────────────────────────
-//
-// User space owns the power POLICY, the kernel only enforces LIMITS. These
-// operations set the energy seams at run time (`azos_energy::policy`); a value
-// outside the kernel's hard floors is refused and recorded. They are ops of the
-// `Power` interface (`WRITE` to set, `READ` to read) and need the kernel
-// feature `energy` (else `UNSUPPORTED`). A setter answers applied (`OK`, 0), or
-// `REFUSED` with a `POLICY_REFUSED_*` reason (the limit check refused it;
-// recorded), or another outcome (not a policy question: right, malformed call,
-// no `energy`). The numbers below are the setter ids a refusal record carries.
+// The energy policy. User space owns it and the kernel only enforces limits: a value outside the kernel's hard floors is
+// refused and recorded. Each setter of `EnergyPolicy` needs `WRITE`, each reader `READ`, and all of them the kernel feature
+// `energy` (else `UNSUPPORTED`). A setter answers applied (`OK`, 0), `REFUSED` with a `POLICY_REFUSED_*` reason, or another
+// outcome (the right, a malformed call).
 
-/// Choose the frequency governor: `a2` = [`POLICY_GOV_FIXED`] or
-/// [`POLICY_GOV_DEADLINE_FLOOR`]. Needs `WRITE`.
-pub const POWER_OP_POLICY_GOVERNOR: u64 = 6;
-/// Restrict one domain's OPP range: `a2` = `domain | min << 8 | max << 16`
-/// (OPP indices, slowest first). Needs `WRITE`.
-pub const POWER_OP_POLICY_OPP_RANGE: u64 = 7;
-/// Schedutil headroom over the busiest CPU's demand, percent. Needs `WRITE`.
-pub const POWER_OP_POLICY_HEADROOM: u64 = 8;
-/// Shortest interval between two evaluations of a domain, microseconds.
-/// Needs `WRITE`.
-pub const POWER_OP_POLICY_RATE_LIMIT: u64 = 9;
-/// Deepest idle state the idle governor may choose (0 = `wfi` only). Needs
-/// `WRITE`.
-pub const POWER_OP_POLICY_IDLE_DEPTH: u64 = 10;
-/// Read the policy state word `a2` (a `POLICY_STATE_*` selector). Needs `READ`.
-pub const POWER_OP_POLICY_STATE: u64 = 11;
-/// Read the policy statistics word `a2` (a `POLICY_STATS_*` selector). Needs
-/// `READ`.
-pub const POWER_OP_POLICY_STATS: u64 = 12;
-/// Cap one domain's power: `a2` = `domain | mw << 8` (0 mW lifts the cap). The
-/// kernel turns it into an OPP cap through the energy model. Needs `WRITE`.
-pub const POWER_OP_POLICY_POWER_CAP: u64 = 13;
-/// Park CPUs: `a2` = the mask of CPUs to park (bit n = CPU n); the CPUs not in
-/// it are unparked. A parked CPU gets no energy-aware wake placement and idles
-/// as deep as the real-time slack allows. Needs `WRITE`.
-pub const POWER_OP_POLICY_PARK: u64 = 14;
-/// Map one QoS class to the domains its tasks may be placed on by the
-/// energy-aware wake placement: `a2` = `class | domain_mask << 8`. Needs
-/// `WRITE`.
-pub const POWER_OP_POLICY_QOS_DOMAINS: u64 = 15;
-/// Report the battery: `a2` = `soc_pct | level << 8` (the state of charge the
-/// power service estimated and the degrade level, `0..=3` as `DEGRADE_LEVEL_*`,
-/// it holds). Needs `WRITE`.
-pub const POWER_OP_POLICY_BATTERY: u64 = 16;
+/// Setter ids: what a refusal record names. Each is the op number of its method of `EnergyPolicy`.
+pub const POLICY_SETTER_GOVERNOR: u64 = 1;
+/// The lowest and highest clock of a domain.
+pub const POLICY_SETTER_OPP_RANGE: u64 = 2;
+/// Spare capacity kept over the load.
+pub const POLICY_SETTER_HEADROOM: u64 = 3;
+/// Shortest time between two clock changes.
+pub const POLICY_SETTER_RATE_LIMIT: u64 = 4;
+/// The deepest idle state allowed.
+pub const POLICY_SETTER_IDLE_DEPTH: u64 = 5;
+/// The power ceiling.
+pub const POLICY_SETTER_POWER_CAP: u64 = 6;
+/// The CPUs to park.
+pub const POLICY_SETTER_PARK: u64 = 7;
+/// The domains a service class may use.
+pub const POLICY_SETTER_QOS_DOMAINS: u64 = 8;
+/// The battery thresholds.
+pub const POLICY_SETTER_BATTERY: u64 = 9;
+
+/// Words of 64 bits in a set of CPUs, or of performance domains, as these interfaces carry it: one word a call, with its
+/// index. Bit `n` of word `w` is number `64 * w + n`.
+pub const POWER_CPU_WORDS: u32 = 16;
 
 /// Governor: no frequency request (the boot clock).
 pub const POLICY_GOV_FIXED: u64 = 0;
-/// Governor: schedutil with the deadline and safety floors. (1 is the bare
-/// schedutil, which cannot honour the real-time floor: always refused.)
+/// Governor: the bare schedutil. It cannot honour the real-time floor, so it is
+/// always refused.
+pub const POLICY_GOV_SCHEDUTIL_REFUSED: u64 = 1;
+/// Governor: schedutil with the deadline and safety floors.
 pub const POLICY_GOV_DEADLINE_FLOOR: u64 = 2;
 
 /// Refusal: the machine has no energy model (nothing to govern).
@@ -112,8 +95,6 @@ pub const POLICY_STATE_HEADROOM: u64 = 3;
 pub const POLICY_STATE_RATE_LIMIT: u64 = 4;
 /// State selector: idle depth limit (`POLICY_IDLE_UNLIMITED` = none).
 pub const POLICY_STATE_IDLE_DEPTH: u64 = 5;
-/// State selector: the mask of parked CPUs.
-pub const POLICY_STATE_PARKED: u64 = 6;
 /// State selector: the battery, packed `soc_pct | level << 8 |
 /// reserve_held << 16 | rows << 24 | stale << 32 | reserve_pct << 40`.
 /// `soc_pct` is 255 until the power service reported one; `level` is the
@@ -122,31 +103,41 @@ pub const POLICY_STATE_PARKED: u64 = 6;
 /// last accepted report is older than the kernel's timeout; `reserve_pct` is
 /// the reserve (Kconfig `ENERGY_BATTERY_RESERVE_PCT`).
 pub const POLICY_STATE_BATTERY: u64 = 7;
-/// State selector base: `POLICY_STATE_BATTERY_ROW_BASE + i` is the topology's
-/// `[degrade.NAME]` row `i` (file order), packed `level | battery_pct << 8 |
-/// clear_pct << 16`: the level is entered at or below `battery_pct` and left
-/// above `clear_pct`.
-pub const POLICY_STATE_BATTERY_ROW_BASE: u64 = 0x80;
-/// State selector base: `POLICY_STATE_QOS_BASE + class` is the mask of domains
-/// QoS class `class` may be placed on.
-pub const POLICY_STATE_QOS_BASE: u64 = 0xC0;
-/// State selector base: `POLICY_STATE_POWER_CAP_BASE + d` is domain `d`'s power
-/// cap in mW (0 = none).
-pub const POLICY_STATE_POWER_CAP_BASE: u64 = 0xE0;
-/// State selector base: `POLICY_STATE_CPUS_BASE + d` is the mask of CPUs of
-/// domain `d` (bit n = CPU n).
-pub const POLICY_STATE_CPUS_BASE: u64 = 0xF0;
-/// State selector base: `POLICY_STATE_OPP_BASE + d * 16 + i` is OPP `i` of
-/// domain `d`, packed `power_mw | capacity << 32` (capacity on a scale of
-/// 1024 for the fastest CPU of the machine at its fastest OPP).
-pub const POLICY_STATE_OPP_BASE: u64 = 0x200;
-/// OPP indices per domain in the `POLICY_STATE_OPP_BASE` selector space.
-pub const POLICY_STATE_OPP_STRIDE: u64 = 16;
-/// State selector base: `POLICY_STATE_DOMAIN_BASE + d` is domain `d`, packed
-/// `n_opps | cur_opp << 8 | min << 16 | max << 24 | safety_floor << 32 |
-/// n_idle << 40` (`cur_opp` = 255 before the governor's first decision, `max`
-/// = 255 for no cap).
-pub const POLICY_STATE_DOMAIN_BASE: u64 = 0x100;
+/// State selector: presses of the machine's power key since the kernel took it.
+/// `UNSUPPORTED` when it serves none. Served with or without `energy`.
+pub const POLICY_STATE_POWER_KEY: u64 = 8;
+
+/// Kinds of [`policy_sel`]: domain `unit`, packed `n_opps | cur_opp << 8 | min << 16 | max << 24 | safety_floor << 32 |
+/// n_idle << 40` (`cur_opp` = 255 before the governor's first decision, `max` = 255 for no cap).
+pub const POLICY_SEL_DOMAIN: u32 = 1;
+/// Word `index` of the set of CPUs of domain `unit`.
+pub const POLICY_SEL_CPUS: u32 = 2;
+/// OPP `index` of domain `unit`, packed `power_mw | capacity << 32` (capacity on a scale of 1024 for the fastest CPU of the
+/// machine at its fastest OPP).
+pub const POLICY_SEL_OPP: u32 = 3;
+/// The power cap of domain `unit` in mW (0 = none).
+pub const POLICY_SEL_POWER_CAP: u32 = 4;
+/// Word `index` of the set of domains QoS class `unit` may be placed on.
+pub const POLICY_SEL_QOS: u32 = 5;
+/// `[degrade.NAME]` row `unit` of the topology (file order), packed `level | battery_pct << 8 | clear_pct << 16`: the level is
+/// entered at or below `battery_pct` and left above `clear_pct`.
+pub const POLICY_SEL_BATTERY_ROW: u32 = 6;
+/// Word `index` of the set of parked CPUs; `unit` is 0.
+pub const POLICY_SEL_PARKED: u32 = 7;
+
+/// The state selector of a word that has a number: `kind << 24 | unit << 8 | index`. One that does not fit names no word.
+pub const fn policy_sel(kind: u32, unit: u32, index: u32) -> u32 {
+    if kind > 0xFE || unit > 0xFFFF || index > 0xFF {
+        return u32::MAX;
+    }
+    kind << 24 | unit << 8 | index
+}
+
+/// `(kind, unit, index)` of a selector.
+pub const fn policy_sel_parts(sel: u32) -> (u32, u32, u32) {
+    (sel >> 24, sel >> 8 & 0xFFFF, sel & 0xFF)
+}
+
 /// The idle depth meaning "no limit".
 pub const POLICY_IDLE_UNLIMITED: u32 = 255;
 
@@ -180,24 +171,88 @@ pub const POLICY_STATS_OPP_UNAPPLIED: u64 = 10;
 /// domain the board can move (the governor's assertion; must stay 0).
 pub const POLICY_STATS_OPP_OVERDUE: u64 = 11;
 /// Stats selector base: `POLICY_STATS_LOG_BASE + i` is the `i`-th most recent
-/// refusal record, packed `op << 56 | reason << 48 | seq << 32 | arg` (0 = none):
-/// `op` is the `POWER_OP_POLICY_*` number and `arg` the call's argument as it
-/// travelled (`seq` counts refusals, modulo 65536).
+/// refusal record, packed `setter << 56 | reason << 48 | seq << 32 | first`
+/// (0 = none): `setter` is a `POLICY_SETTER_*`, `first` the call's first
+/// argument and `seq` counts refusals, modulo 65536.
 pub const POLICY_STATS_LOG_BASE: u64 = 0x10;
 /// Stats selector base: `POLICY_STATS_BY_REASON_BASE + r` counts refusals with
 /// reason `r`.
 pub const POLICY_STATS_BY_REASON_BASE: u64 = 0x20;
-/// Stats selector base: `POLICY_STATS_LOG_HI_BASE + i` is bits 63..32 of the
-/// argument of the `i`-th most recent refusal record (a CPU mask can name 64
-/// CPUs; the record word carries the low 32 bits).
-pub const POLICY_STATS_LOG_HI_BASE: u64 = 0x40;
+/// Stats selector base: `POLICY_STATS_LOG_REST_BASE + i` is the rest of that
+/// call: the maximum over the minimum (`max << 32 | min`), the milliwatts, the
+/// word of a set, or the level; 0 for a setter of one argument.
+pub const POLICY_STATS_LOG_REST_BASE: u64 = 0x40;
 
 /// `soc_pct` before the power service reported one.
 pub const POLICY_SOC_UNKNOWN: u32 = 255;
 /// Most degrade rows a topology declares (`azos_topology::MAX_DEGRADE_ROWS`).
 pub const POLICY_DEGRADE_ROWS_MAX: usize = 3;
 
-/// Lowest rate `POWER_OP_SCHED_HZ_SET` takes; the console's `sched_hz` range.
+/// Lowest rate `Power::set_sched_hz` takes; the console's `sched_hz` range.
 pub const POWER_SCHED_HZ_MIN: u64 = 10;
-/// Highest rate `POWER_OP_SCHED_HZ_SET` takes.
+/// Highest rate `Power::set_sched_hz` takes.
 pub const POWER_SCHED_HZ_MAX: u64 = 10_000;
+
+// `Power::suspend` answers `REFUSED` with one of these. The number is also the record's.
+/// Not in this build.
+pub const SUSPEND_REFUSED_DISABLED: u32 = 1;
+/// The firmware has no suspend call.
+pub const SUSPEND_REFUSED_NO_FIRMWARE: u32 = 2;
+/// The firmware has nowhere to return to.
+pub const SUSPEND_REFUSED_NO_RESUME_ENTRY: u32 = 3;
+/// S3 needs `\\_S3` of the DSDT, which only an AML interpreter reads.
+pub const SUSPEND_REFUSED_NO_ACPI_S3: u32 = 4;
+/// Another CPU is online.
+pub const SUSPEND_REFUSED_CPUS_ONLINE: u32 = 5;
+/// The caller holds nothing that could end the sleep.
+pub const SUSPEND_REFUSED_NO_WAKE_SOURCE: u32 = 6;
+/// A user task could not be frozen.
+pub const SUSPEND_REFUSED_FREEZE_FAILED: u32 = 7;
+/// A device of the kernel's stayed up.
+pub const SUSPEND_REFUSED_DEVICE_BUSY: u32 = 8;
+/// The CPU or interrupt state could not be saved.
+pub const SUSPEND_REFUSED_SAVE_FAILED: u32 = 9;
+/// The firmware refused and never slept.
+pub const SUSPEND_REFUSED_ENTER_FAILED: u32 = 10;
+/// Nothing keeps user tasks off the CPUs.
+pub const SUSPEND_REFUSED_NO_FREEZER: u32 = 11;
+/// A suspend is already running.
+pub const SUSPEND_REFUSED_IN_PROGRESS: u32 = 12;
+/// A task holds a power assertion.
+pub const SUSPEND_REFUSED_ASSERTED: u32 = 13;
+/// A row that would freeze holds a live effect.
+pub const SUSPEND_REFUSED_EFFECT_LIVE: u32 = 14;
+/// A wake source fired on the way down.
+pub const SUSPEND_REFUSED_WAKE_PENDING: u32 = 15;
+/// A ring-3 driver's device stayed up, or its driver did not answer.
+pub const SUSPEND_REFUSED_DRIVER_BUSY: u32 = 16;
+
+// `Power::cpu_online` answers `REFUSED` with one of these. The number is also the record's.
+/// No such CPU.
+pub const HOTPLUG_REFUSED_NOT_POSSIBLE: u32 = 1;
+/// It is already in that state.
+pub const HOTPLUG_REFUSED_NO_CHANGE: u32 = 2;
+/// The boot CPU stays.
+pub const HOTPLUG_REFUSED_BOOT_CPU: u32 = 3;
+/// It is the last one online.
+pub const HOTPLUG_REFUSED_LAST_CPU: u32 = 4;
+/// The caller runs on it.
+pub const HOTPLUG_REFUSED_CALLER_CPU: u32 = 5;
+/// It holds real-time state.
+pub const HOTPLUG_REFUSED_REAL_TIME: u32 = 6;
+/// It is isolated.
+pub const HOTPLUG_REFUSED_ISOLATED: u32 = 7;
+/// A task is pinned to it.
+pub const HOTPLUG_REFUSED_PINNED: u32 = 8;
+/// Only the CPU at the edge of the online prefix changes.
+pub const HOTPLUG_REFUSED_NOT_AT_PREFIX_EDGE: u32 = 9;
+/// The firmware cannot stop or start a CPU.
+pub const HOTPLUG_REFUSED_NO_FIRMWARE: u32 = 10;
+/// Another change is running.
+pub const HOTPLUG_REFUSED_BUSY: u32 = 11;
+/// It did not reach the point where it can stop or start in time.
+pub const HOTPLUG_REFUSED_TIMEOUT: u32 = 12;
+/// The firmware refused.
+pub const HOTPLUG_REFUSED_FIRMWARE_REFUSED: u32 = 13;
+/// It never ran here, so there is nothing to resume.
+pub const HOTPLUG_REFUSED_NEVER_STOPPED: u32 = 14;

@@ -51,14 +51,6 @@ impl Durability {
 pub use azos_devif::block::{FLAGS_ALL, FLAG_FUA, FLAG_PREFLUSH};
 use azos_devif::block::{REQ_DISCARD, REQ_FLUSH, REQ_READ, REQ_WRITE};
 
-/// Partition named by a `block` endpoint badge. Badge `n + 1` is partition
-/// `n` of the table the kernel publishes. Badge 0 is the whole medium and
-/// names no partition.
-#[inline]
-pub const fn partition_of_badge(badge: u32) -> Option<u32> {
-    if badge >= 1 && badge <= azos_devif::block::PARTS { Some(badge - 1) } else { None }
-}
-
 /// What a [`BlockReq`] does. Discriminants are the wire codes from
 /// `azos_devif::block` (`REQ_READ` through `REQ_DISCARD`). Those numbers
 /// are defined only there.
@@ -161,8 +153,19 @@ impl<'a> BlockReq<'a> {
     }
 }
 
-/// Bytes in a sector. Every block device in the tree uses 512.
+/// Bytes in a sector: the unit of every sector number and count, whatever the
+/// device's logical block ([`HwCaps::block_shift`]).
 pub const SECTOR: usize = 512;
+/// `SECTOR` as a power of two, the smallest [`HwCaps::block_shift`].
+pub const SECTOR_SHIFT: u8 = 9;
+/// The largest [`HwCaps::block_shift`] a driver accepts: 4 KiB.
+pub const BLOCK_SHIFT_MAX: u8 = 12;
+
+/// Sectors in a logical block of `1 << shift` bytes. `None` for a size no
+/// driver accepts.
+pub const fn sectors_per_block(shift: u8) -> Option<u32> {
+    if shift < SECTOR_SHIFT || shift > BLOCK_SHIFT_MAX { None } else { Some(1 << (shift - SECTOR_SHIFT)) }
+}
 
 /// Why a request came back unfinished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +187,16 @@ pub enum BlockError {
     Invalid,
     /// The caller may not do block I/O (a real-time task never does); no request exists.
     Refused,
+    /// The request's deadline passed before it was started. The device never saw it.
+    Deadline,
+    /// The device did not answer within its command budget. A write may or may not have reached the medium.
+    Timeout,
+    /// The medium lost or cannot take a sector of the command. Another copy can repair it; the same request again will not.
+    Medium,
+    /// The bytes do not match the protection information stored with them.
+    DataCheck,
+    /// No device, or one that is gone until reboot.
+    NoDevice,
 }
 
 /// Why the sectors were not discarded.
@@ -215,6 +228,9 @@ pub struct Geometry {
     pub fua: bool,
 }
 
+/// [`BlockDev::disk_start`] of the boot disk.
+pub const BOOT_DISK: u32 = 0;
+
 /// A boot disk, a stick, a partition of either, or a verity view over one.
 /// `submit` returns only after the request has finished.
 pub trait BlockDev {
@@ -227,6 +243,15 @@ pub trait BlockDev {
     /// A device that transforms them returns `None`.
     fn medium_start(&self) -> Option<u64> {
         None
+    }
+
+    /// The disk under this device, and the sector of it where sector 0 is, on
+    /// the terms of [`BlockDev::medium_start`]. That one is for the boot disk
+    /// alone: its sector means nothing on another, so whoever writes past the
+    /// device goes by both. [`BOOT_DISK`] is the boot disk's number. A number
+    /// is of one disk, not of its place, for as long as the kernel runs.
+    fn disk_start(&self) -> Option<(u32, u64)> {
+        self.medium_start().map(|start| (BOOT_DISK, start))
     }
 
     #[inline]
@@ -248,7 +273,8 @@ pub trait BlockDev {
     }
 
     /// Make every completed write durable. A device that cannot confirm that
-    /// returns `Err(Unsupported)`, never `Ok`.
+    /// returns `Err(Unsupported)`, never `Ok`. After any other error the writes
+    /// before it may be lost: write them again, then flush.
     #[inline]
     fn flush(&mut self) -> Result<(), BlockError> {
         self.submit(BlockReq::flush())
@@ -370,12 +396,135 @@ impl<D: BlockDev> BlockDev for Part<D> {
     fn medium_start(&self) -> Option<u64> {
         Some(self.inner.medium_start()? + self.start)
     }
+
+    fn disk_start(&self) -> Option<(u32, u64)> {
+        self.inner.disk_start().map(|(disk, at)| (disk, at + self.start))
+    }
 }
 
 // The request layer (`azos_drv_block::queue`) drives a device through
 // [`HwQueue`]. The types live here because the drivers sit on both sides of
 // that crate: NVMe in the block crate, virtio-blk in the virtio crate, and
 // the block crate already depends on virtio.
+
+/// Which disk a disk says it is, whatever is written on it. The device's own word: a person can tell two disks apart by it, and it proves nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskId {
+    kind: IdKind,
+    len: u8,
+    bytes: [u8; DiskId::MAX],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IdKind {
+    /// Text, as on the label.
+    Serial = 1,
+    /// A World Wide Name, EUI-64 or NGUID: bytes, the most significant first.
+    Wwn = 2,
+}
+
+impl DiskId {
+    pub const MAX: usize = 20;
+
+    /// `text` without the spaces and zeros around it. `None` when nothing is left, or when a byte could not be shown to a person as it is.
+    pub fn serial(text: &[u8; DiskId::MAX]) -> Option<DiskId> {
+        let pad = |b: &u8| matches!(b, 0 | b' ');
+        let start = text.iter().position(|b| !pad(b))?;
+        let end = text.iter().rposition(|b| !pad(b))? + 1;
+        let shown = &text[start..end];
+        if !shown.iter().all(|b| matches!(b, b' '..=b'~')) {
+            return None;
+        }
+        let mut bytes = [0; DiskId::MAX];
+        bytes[..shown.len()].copy_from_slice(shown);
+        Some(DiskId { kind: IdKind::Serial, len: shown.len() as u8, bytes })
+    }
+
+    /// `None` for all zeros, which is how a disk says it has none, and for more than fits.
+    pub fn wwn(name: &[u8]) -> Option<DiskId> {
+        let mut bytes = [0; DiskId::MAX];
+        if name.iter().all(|&b| b == 0) {
+            return None;
+        }
+        bytes.get_mut(..name.len())?.copy_from_slice(name);
+        Some(DiskId { kind: IdKind::Wwn, len: name.len() as u8, bytes })
+    }
+
+    pub fn kind(&self) -> IdKind {
+        self.kind
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+
+    /// Zeros after [`DiskId::as_bytes`].
+    pub fn padded(&self) -> &[u8; DiskId::MAX] {
+        &self.bytes
+    }
+}
+
+impl core::fmt::Display for DiskId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.kind {
+            IdKind::Serial => write!(f, "serial {}", core::str::from_utf8(self.as_bytes()).unwrap_or("?")),
+            IdKind::Wwn => {
+                f.write_str("wwn ")?;
+                self.as_bytes().iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+        }
+    }
+}
+
+/// Where the machine drives a disk from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskPath {
+    /// Requester id of the PCI function, and the port on it of a SATA disk.
+    Pci { function: u32, port: Option<u8> },
+    /// Base of a virtio-mmio window.
+    Mmio(u64),
+    /// USB controller, its root port, the hub ports below it (four bits each, the first lowest), and the logical unit of the device.
+    Usb { controller: u8, port: u8, route: u32, unit: u8 },
+}
+
+impl core::fmt::Display for DiskPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match *self {
+            DiskPath::Pci { function: r, port } => {
+                write!(f, "pci {:02x}:{:02x}.{}", r >> 8, r >> 3 & 0x1f, r & 7)?;
+                port.map_or(Ok(()), |p| write!(f, " port {p}"))
+            }
+            DiskPath::Mmio(base) => write!(f, "mmio {base:#x}"),
+            DiskPath::Usb { controller, port, route, unit } => {
+                write!(f, "usb {controller} port {port}")?;
+                (0..8).map(|i| route >> (4 * i) & 0xf).take_while(|&p| p != 0).try_for_each(|p| write!(f, ".{p}"))?;
+                if unit == 0 { Ok(()) } else { write!(f, " unit {unit}") }
+            }
+        }
+    }
+}
+
+/// The name of a disk with nothing on it to name it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskName {
+    pub path: DiskPath,
+    pub id: DiskId,
+}
+
+impl DiskName {
+    /// FNV-1a over all of it: what a program says it by.
+    pub fn digest(&self) -> u64 {
+        let (tag, at, port) = match self.path {
+            DiskPath::Pci { function, port } => (0u8, function as u64, port.map_or(0, |p| p as u16 + 1)),
+            DiskPath::Mmio(base) => (1, base, 0),
+            DiskPath::Usb { controller, port, route, unit } => (2, (controller as u64) << 32 | route as u64, port as u16 | (unit as u16) << 8),
+        };
+        let head = [tag, self.id.kind as u8, self.id.len];
+        let bytes = head.iter().copied().chain(at.to_le_bytes()).chain(port.to_le_bytes()).chain(self.id.bytes);
+        bytes.fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
+    }
+}
 
 /// Commands a device may hold at once through [`HwQueue`]. 32 is the tag
 /// count of SATA native command queuing, the AHCI Kconfig `AHCI_NCQ_DEPTH`.
@@ -407,6 +556,18 @@ pub struct HwCmd<'a> {
     pub segs: &'a [&'a [u8]],
 }
 
+impl HwCmd<'_> {
+    /// First logical block and block count on a device of `1 << shift` byte
+    /// blocks. `None` when the run is not whole blocks.
+    pub fn blocks(&self, shift: u8) -> Option<(u64, u32)> {
+        let per = sectors_per_block(shift)?;
+        if self.lba % per as u64 != 0 || self.sectors % per != 0 {
+            return None;
+        }
+        Some((self.lba / per as u64, self.sectors / per))
+    }
+}
+
 /// How the device finished one command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HwStatus {
@@ -416,18 +577,22 @@ pub enum HwStatus {
     Unsupported,
     /// The command failed, or the device is dead.
     Io,
-    /// The command missed the driver's budget. The driver then reset the
-    /// device, or latched it dead once its resets were spent
-    /// ([`crate::recovery`]). Only a command whose own budget ran out says
+    /// The device named the medium: an unrecovered read or a write fault.
+    Medium,
+    /// The device's end-to-end check of the data failed.
+    DataCheck,
+    /// The command missed the driver's budget. The driver had the device give
+    /// it up, or reset the device, or latched it dead once its resets were
+    /// spent ([`crate::recovery`]). Only a command whose own budget ran out says
     /// this. Ones a reset abandoned are [`HwStatus::Reset`]. Ones a dead
     /// device still held are [`HwStatus::Io`]. The request layer fails the
-    /// request the way it fails `Io`, and reports the timeout
+    /// request and reports the timeout
     /// (`azos_drv_block::queue::set_timeout_sink`).
     Timeout,
     /// The device was reset because some other command ran out of budget,
     /// while this command was still in it. It did not finish. A write may
-    /// or may not have reached the medium. The request layer does not retry
-    /// it. The request fails the way an `Io` does.
+    /// or may not have reached the medium. The device's stop was confirmed,
+    /// so the request layer may start it again, but for a flush.
     Reset,
 }
 
@@ -436,6 +601,9 @@ pub enum HwStatus {
 pub struct HwDone {
     pub tag: u8,
     pub status: HwStatus,
+    /// The device says the same command may succeed later. The request layer
+    /// starts it again, a bounded number of times.
+    pub again: bool,
 }
 
 /// What [`HwQueue::claim`] found.
@@ -456,6 +624,10 @@ pub enum Claim {
 pub struct HwCaps {
     /// Sectors on the medium.
     pub sectors: u64,
+    /// The device's logical block, a power of two of bytes
+    /// ([`SECTOR_SHIFT`]`..=`[`BLOCK_SHIFT_MAX`]). A run that is not whole
+    /// blocks is refused. The two maxima below are whole blocks.
+    pub block_shift: u8,
     /// Most sectors one read or write command may carry.
     pub max_sectors: u32,
     /// Most sectors one [`HwOp::Discard`] covers. Zero means no discard, and
@@ -465,6 +637,33 @@ pub struct HwCaps {
     /// completes, with no flush after. virtio-blk has no per-request FUA and
     /// sets this false. The layer then refuses a request that asks for it.
     pub fua: bool,
+}
+
+/// How far a disk's own erase is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EraseStep {
+    /// None was begun, as far as the disk says.
+    Idle,
+    /// Parts of 65536 done; 0 throughout on a disk that does not say.
+    Running(u16),
+    /// The disk says that the last one ended well.
+    Done,
+    /// It ended, and what is on the disk is not known.
+    Failed,
+}
+
+/// An erase the disk does by itself, minutes or hours long. Its commands go
+/// past the request queue, so whoever calls has the disk alone and its queue
+/// empty: reads and writes fail meanwhile.
+pub trait OwnErase {
+    /// Begin it and come back. `Err`: the disk did not take the command.
+    fn begin(&self) -> Result<(), BlockError>;
+    /// `None`: the disk did not say. One begun before a reset or a power cut
+    /// may still be [`Running`](EraseStep::Running).
+    fn look(&self) -> Option<EraseStep>;
+    /// It failed, or was refused, and the disk is to be read and written all
+    /// the same. Some disks do neither until they are told so.
+    fn give_up(&self);
 }
 
 /// A device's hardware queue, driven by the request layer. NVMe and
@@ -487,9 +686,34 @@ pub struct HwCaps {
 /// writes to none of them.
 pub trait HwQueue: Sync {
     fn caps(&self) -> HwCaps;
+    /// Where it is and which disk it says it is. `None` when it says neither a
+    /// serial nor a WWN: then nobody can be asked about it. It may be read from
+    /// the device, so it is asked before the queue carries anything.
+    fn name(&self) -> Option<DiskName> {
+        None
+    }
+    /// The machine goes down: what is still asked of the device is a last flush. A device that can hold that up bounds it from now on.
+    fn last_call(&self) {}
+
+    /// The disk's own erase of all it holds, when it has one that reaches
+    /// nothing else. `None`, the default: it has none.
+    fn own_erase(&self) -> Option<&dyn OwnErase> {
+        None
+    }
     /// Which per-hart queue the calling task submits on. That queue is its CPU.
     fn cpu(&self) -> usize;
+    /// Queues of the device that take commands without waiting for each other.
+    /// The layer starts at most this many commands at once, each from another
+    /// task, so `claim`, `start` and `release` may then run beside each other.
+    fn queues(&self) -> usize {
+        1
+    }
     fn claim(&self) -> Claim;
+    /// [`HwQueue::claim`] for a command of the real-time class. A driver whose device can be told that a command is urgent
+    /// keeps a slot for these and tells it so at `start`.
+    fn claim_urgent(&self) -> Claim {
+        self.claim()
+    }
     /// Start the command on a claimed slot. `Err` only if the device died
     /// between the claim and here. The slot is then the caller's to `release`.
     fn start(&self, tag: u8, cmd: &HwCmd<'_>) -> Result<(), ()>;
@@ -505,6 +729,11 @@ pub trait HwQueue: Sync {
     /// A `start` it refuses goes back on the queue, still pending.
     fn parked(&self) -> bool {
         false
+    }
+    /// The task that moves the device's commands along: without its turns none
+    /// ends. The layer never lets that task wait for one. 0: nobody has to.
+    fn server(&self) -> u32 {
+        0
     }
     /// Sleep until the device may have finished something, or until `until_ns`
     /// on the monotonic clock. `false` means it cannot sleep (polled, or no

@@ -5,7 +5,7 @@
 use azos_abi::vdso::{
     VDSO_TASK, VDSO_TASK_MAGIC, VTP_CPU_TIME, VTP_DOMAIN_LABEL, VTP_LAST_DECISION, VTP_LAST_READY_SITE, VTP_LAST_SAMPLE, VTP_MAGIC,
     VTP_OWNER_TID, VTP_PUBLISHES, VTP_SENSORS, VTP_SENSOR_ACQ_NS, VTP_SENSOR_DATA, VTP_SENSOR_DATA_MAX,
-    VTP_SENSOR_MASK, VTP_SENSOR_SLOTS, VTP_SENSOR_STRIDE, VTP_SEQ, VTP_SW_PREEMPTED, VTP_SW_VOLUNTARY, VTP_SYSCALLS, VTP_VERSION,
+    VTP_SENSOR_FLAGS, VTP_SENSOR_INSTANCE, VTP_SENSOR_MASK, VTP_SENSOR_SLOTS, VTP_SENSOR_STRIDE, VTP_SEQ, VTP_SW_PREEMPTED, VTP_SW_VOLUNTARY, VTP_SYSCALLS, VTP_USER_VA_TOP, VTP_VERSION,
 };
 use azos_abi::version::Version;
 use core::sync::atomic::{fence, Ordering};
@@ -40,14 +40,17 @@ pub struct VdsoTaskCounters {
 /// One published sensor value's header, from [`TaskPage::sensor`].
 #[derive(Clone, Copy, Debug)]
 pub struct VdsoSensorValue {
-    /// Publications of this sensor into the page (never 0 here).
+    /// Samples of this sensor published into the page (never 0 here).
     pub seq: u32,
     /// Bytes copied into the caller's buffer.
     pub len: usize,
-    /// Timebase counter when PUBLISHED into the page.
+    /// Timebase counter when this sample was published into the page. Not its age: that is `acq_ns`.
     pub stamp: u64,
-    /// When the value was acquired, on `vdso_now_ns`'s clock; 0 when unknown.
+    /// When the value was acquired, on `vdso_now_ns`'s clock; 0 when unknown. The one word that says how fresh it is
+    /// (`sample_is_fresh_ns`): a sensor that stopped keeps its last value here.
     pub acq_ns: u64,
+    /// `azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_*`.
+    pub flags: u32,
 }
 
 impl TaskPage {
@@ -109,29 +112,42 @@ impl TaskPage {
         Some(self.read(|| self.u64_at(VTP_DOMAIN_LABEL))).filter(|&l| l != 0)
     }
 
+    /// One past the highest address this process is given, the same for its whole life: how many high bits of a pointer
+    /// are free for a mark. `None` when the kernel published none.
+    pub fn user_va_top(&self) -> Option<u64> {
+        Some(self.read(|| self.u64_at(VTP_USER_VA_TOP))).filter(|&top| top != 0)
+    }
+
     /// This thread's id and the receipt of its last refusal (0: none yet), the pair `Decisions::resolve` takes.
     pub fn last_decision(&self) -> (u32, u64) {
         self.read(|| (self.u32_at(VTP_OWNER_TID), self.u64_at(VTP_LAST_DECISION)))
     }
 
-    /// Copy sensor `sensor_type`'s latest published value into `out`. `None` without a slot or a publication: only a
-    /// bound sensor is published.
-    pub fn sensor(&self, sensor_type: u32, out: &mut [u8]) -> Option<VdsoSensorValue> {
-        if sensor_type as usize >= VTP_SENSOR_SLOTS {
+    /// Copy sensor `instance`'s latest published value into `out`. `None` without a slot or a publication: only a
+    /// bound sensor is published, and no longer than the capability it was bound with lasts.
+    pub fn sensor(&self, instance: u32, out: &mut [u8]) -> Option<VdsoSensorValue> {
+        if instance as usize >= VTP_SENSOR_SLOTS {
             return None;
         }
-        let slot = VTP_SENSORS + sensor_type as usize * VTP_SENSOR_STRIDE;
+        let slot = VTP_SENSORS + instance as usize * VTP_SENSOR_STRIDE;
         // Whole words inside the seqlock, bytes after: a `copy_from_slice` per word is a `memcpy` each.
         let mut w = [0u64; VTP_SENSOR_DATA_MAX / 8];
-        let (seq, len, stamp, acq_ns) = self.read(|| {
+        let (seq, len, stamp, acq_ns, flags, published) = self.read(|| {
             for (i, x) in w.iter_mut().enumerate() {
                 *x = self.u64_at(slot + VTP_SENSOR_DATA + i * 8);
             }
-            (self.u32_at(slot), self.u32_at(slot + 4) as usize, self.u64_at(slot + 8), self.u64_at(slot + VTP_SENSOR_ACQ_NS))
+            (
+                self.u32_at(slot),
+                self.u32_at(slot + 4) as usize,
+                self.u64_at(slot + 8),
+                self.u64_at(slot + VTP_SENSOR_ACQ_NS),
+                self.u32_at(slot + VTP_SENSOR_FLAGS),
+                self.u32_at(slot + VTP_SENSOR_INSTANCE),
+            )
         });
         // `seq` alone decides: asking the bound mask too would hide a kernel that published an unbound sensor, the
         // failure vsbench's scope canary catches.
-        if seq == 0 {
+        if seq == 0 || published != instance {
             return None;
         }
         let n = len.min(out.len()).min(VTP_SENSOR_DATA_MAX);
@@ -141,6 +157,6 @@ impl TaskPage {
         }
         let last = w[(n / 8).min(w.len() - 1)].to_le_bytes();
         tail.copy_from_slice(&last[..tail.len()]);
-        Some(VdsoSensorValue { seq, len: n, stamp, acq_ns })
+        Some(VdsoSensorValue { seq, len: n, stamp, acq_ns, flags })
     }
 }

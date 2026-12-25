@@ -5,9 +5,10 @@
 
 A module is a top-level name of a source directory: `foo.rs`, `foo.S` or the
 directory `foo/` all name the module `foo` (`lib` and `mod` are crate roots,
-not modules). Three directories per ISA are compared:
+not modules). These directories of each ISA are compared:
 
   arch   arch/<isa>/src                  the ISA crate
+  cpu    arch/<isa>/src/cpu              its core: identity, errata, features
   entry  kernel/src/entry/<isa>          the kernel's per-ISA trap/boot entry
   asm    kernel/src/entry/<isa>/asm      the asm files (names include the suffix)
 
@@ -19,7 +20,7 @@ This lint fails when:
      REQUIRED, or names an unknown ISA;
   3. a module outside REQUIRED sits at the top level of a directory instead of
      under `ext/` (ISA-only extras are `ext/` material) and is not in
-     ALLOW_EXTRA;
+     ALLOW_EXTRA (`cpu` is not held to this: OPEN);
   4. an ALLOW_EXTRA entry is stale: the module is gone, or is required now;
   5. a directory has no `ext` (arch, entry), the one place for ISA-only code.
 
@@ -46,6 +47,7 @@ ARCH_DIR = {"riscv64": "riscv"}
 # group -> directory, relative to the repo root, with {isa} and {archdir}.
 DIRS = {
     "arch": "arch/{archdir}/src",
+    "cpu": "arch/{archdir}/src/cpu",
     "entry": "kernel/src/entry/{isa}",
     "asm": "kernel/src/entry/{isa}/asm",
 }
@@ -54,14 +56,18 @@ REQUIRED = {
     "arch": (
         "api_impl", "cache", "cpu", "ext", "firmware", "fork_regs", "fp", "irq",
         "lat_hook", "lines", "mmu", "platform_impl", "pmu", "seed", "smp", "spin", "timer", "tlb",
-        "trap", "user_fp",
+        "trap", "user_copy", "user_fp",
     ),
+    "cpu": ("errata", "features"),
     "entry": (
         "arch_entry", "asm", "board_map", "boot_hooks", "ext", "fp", "irq", "resume",
         "smp", "trap",
     ),
     "asm": ("boot.S", "context_switch.S", "trap_entry.S"),
 }
+
+# Groups whose other modules are the ISA's own: only what is required is compared.
+OPEN = ("cpu",)
 
 # Groups that must own an `ext` (ISA-only code goes there).
 NEEDS_EXT = ("arch", "entry")
@@ -72,18 +78,14 @@ ALLOW_MISSING = {
         "the fork snapshot is the trap frame's GPR block itself (azos_sched::UserRegs = [u64; 32], x0..x31)",
     ("arch", "riscv64", "smp"):
         "secondary harts start from kernel/src/entry/riscv64/smp.rs (SBI HSM hart_start)",
-    ("arch", "riscv64", "timer"):
-        "the timer is the CLINT/ACLINT in irq/clint.rs",
-    ("arch", "aarch64", "trap"):
-        "the TrapFrame lives in kernel/src/entry/aarch64/mod.rs",
+    ("cpu", "riscv64", "features"):
+        "S-mode has no identification registers: crates/drivers/dtb reads the ISA string, kernel/src/entry/riscv64/boot_hooks.rs judges it",
     ("arch", "x86_64", "cache"):
         "x86 DMA is cache-coherent: no maintenance operations to host",
     ("entry", "aarch64", "board_map"):
         "the windows come from arch/aarch64/src/ext/board_map.rs (azos_arch_aarch64::ext::board_map)",
     ("entry", "x86_64", "board_map"):
         "the memory map comes from Limine (entry/x86_64/ext/limine.rs) and ACPI, not a board table",
-    ("entry", "riscv64", "fp"):
-        "the F/D state is moved by azos_sched::fp over arch-riscv64 user_fp from set_current_task, no entry hook",
 }
 
 # (group, isa, module) -> why a module outside REQUIRED sits outside ext/.
@@ -137,7 +139,7 @@ def lint(root, required=REQUIRED, allow_missing=ALLOW_MISSING, allow_extra=ALLOW
                     out.append(f"{rel}: required module `{name}` missing "
                                f"(add it, or list the gap in ALLOW_MISSING with its reason)")
             for name in sorted(have[isa] - req):
-                if name == "ext" or (group, isa, name) in allow_extra:
+                if name == "ext" or group in OPEN or (group, isa, name) in allow_extra:
                     continue
                 where = "the only ISA" if all(name not in have[o] for o in ISAS if o != isa) \
                     else "some ISAs"
@@ -171,12 +173,12 @@ def lint(root, required=REQUIRED, allow_missing=ALLOW_MISSING, allow_extra=ALLOW
 
 def self_test():
     """Fixtures on a toy spec: the clean tree passes, each rule has a mutant that fails."""
-    req = {"arch": ("cpu", "ext", "irq"), "entry": ("asm", "ext", "trap"), "asm": ("boot.S",)}
+    req = {"arch": ("cpu", "ext", "irq"), "cpu": ("errata",), "entry": ("asm", "ext", "trap"), "asm": ("boot.S",)}
     miss = {("arch", "aarch64", "irq"): "irq is in cpu here"}
     extra = {("asm", "x86_64", "ap.S"): "AP entry"}
     tree = {}
     for isa in ISAS:
-        tree[f"arch/{ARCH_DIR.get(isa, isa)}/src"] = ["cpu.rs", "ext/mod.rs", "irq.rs", "lib.rs"]
+        tree[f"arch/{ARCH_DIR.get(isa, isa)}/src"] = ["cpu.rs", "ext/mod.rs", "irq.rs", "lib.rs", "cpu/errata.rs"]
         tree[f"kernel/src/entry/{isa}"] = ["ext/mod.rs", "mod.rs", "trap.rs", "asm/boot.S"]
     tree["arch/aarch64/src"].remove("irq.rs")
     tree["kernel/src/entry/x86_64"].append("asm/ap.S")
@@ -199,8 +201,12 @@ def self_test():
     a = "arch/riscv/src"
     mutants = [
         ("clean toy tree", None, miss, extra, None),
-        ("required module missing", lambda t: t[a].remove("cpu.rs"), miss, extra,
-         "required module `cpu` missing"),
+        ("required module missing", lambda t: t[a].remove("ext/mod.rs"), miss, extra,
+         "required module `ext` missing"),
+        ("required module of the core missing",
+         lambda t: (t[a].remove("cpu/errata.rs"), t[a].append("errata.rs"), t[a].append("cpu/mod.rs")), miss, extra,
+         "src/cpu: required module `errata` missing"),
+        ("ISA-only module of the core", lambda t: t[a].append("cpu/ucode.rs"), miss, extra, None),
         ("ISA-only module outside ext/", lambda t: t[a].append("pmu.rs"), miss, extra,
          "`pmu` is on the only ISA"),
         ("ISA-only module under ext/", lambda t: t[a].append("ext/pmu.rs"), miss, extra, None),

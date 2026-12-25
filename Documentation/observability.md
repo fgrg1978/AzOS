@@ -74,12 +74,12 @@ recorder's compact receipts carry the recorder's own timestamp. Each stored
 record is stamped with the kernel clock (`set_clock`; nanoseconds of monotonic
 time since boot until PTP or NTP has set an offset).
 
-**Provenance record.** `ProvenanceRecord` (152 bytes, little endian, version 2) is the
+**Provenance record.** `ProvenanceRecord` (160 bytes, little endian, version 1.1) is the
 record plus the fields that say who and what the decision was about. It exists
-in three forms: the full form for readers on the host, a 19-word form that the
+in three forms: the full form for readers on the host, a 20-word form that the
 journal stores and the `Decisions` interface carries, and a compact form for the
-durable receipt (20-byte flight-recorder payloads, four pushed together and a
-fifth with the image hash prefix: every number whole, the receipt id, the boot,
+durable receipt (20-byte flight-recorder payloads, four pushed together, one
+more with the image hash prefix and one more with the launch: every number whole, the receipt id, the boot,
 the clock and the topology row; a refusal the recorder cannot take is counted
 by rule and reported by a `refusal-limited` record). Which
 fields are filled:
@@ -89,6 +89,7 @@ fields are filled:
 | `rule`, `verdict`, `subject`, `n[3]`, `seq`, `clock_ns` | Filled by every record |
 | `topology_row_id` | Filled by `placement` (the row's index plus one); 0 otherwise |
 | `warrant`, `parent` | Filled by the warrant rules (`cap-derive`, `cap-revoke`) from their first two numbers; 0 otherwise |
+| `launch` | Filled by every record whose subject is a task or a Domain that has not ended (`present` bit `PRESENT_LAUNCH`); 0 otherwise |
 | `slack`, `slack_unit` | With Kconfig `DECISION_SLACK`, the margin of a `kmem-charge`, `deadline-expired`, `deadline-admission` or `memory-admission` refusal (`present` bit `PRESENT_SLACK`), in the full form only (the journal and the durable sink); 0 otherwise |
 | `origin`, `tier` | Bytes 102 and 103 (the old reserved `u16`); 0 means not set. A value past the closed lists below is refused at the same minor |
 | `signer`, `site`, `cite_count`, `cites`, `node_id`, `session_id`, `image_hash_prefix` | Part of the layout; no call site has the value, so they read 0 (the kernel keeps no image hash per task) |
@@ -173,9 +174,9 @@ what `RuleInfo::fields` names.
 | 31 | `suspend` | domain | state, blockers, reason | Suspend of the system or a domain |
 | 32 | `battery-degrade` | mode | level, from mode, to mode | A drop to a lower mode on low battery |
 | 33 | `provenance-meet` | tid | inputs, label, result | Labelled inputs combined, result given the meet of the labels |
-| 34 | `effect-record` | tid | effect, reason, ring length | An effect refused because its record could not be committed first |
+| 34 | `effect-record` | tid | effect, reason, ring length | An effect refused because its record could not be committed first, or because its task has ended |
 | 35 | `measured-boot` | pcr | stage, digest, how | A boot stage extended into a TPM PCR, or the extend failed |
-| 36 | `hardening-fallback` | guard | isa, why | A hardware guard on the kernel's access to user memory (SMEP, SMAP, PAN) that the CPU lacks, with the boot going on without it. Subjects 4, 6, 7, 8, 11, 12 and 13 are the TPM's: 4 an OTA floor index that is not undeletable (advisory), 6 and 7 the TPM root on a binding nothing external measured (6 advisory, 7 refused; `why` is the TPM root index and a mask), 8 TPM commands that use password authorization because the entropy pool is unseeded, 11 an OTA floor with no index defined because the bound PCRs hold no loader measurement or the image declares no measured chain, 12 the security log's indexes on such a binding (advisory), 13 the security log's seal refused for it (strict, or no declared measured chain), which seals forward-only with reason `unmeasured`. Subject 10 is x86_64 interrupt remapping the boot went on without: `why` 1 the firmware tables list no IOMMU (Kconfig `X86_IOMMU_REQUIRED` off), 2 an IOMMU whose tables offer no remapping (`X86_INTR_REMAP_PROBE`). Subject 9 is the kernel's page-table pool: an admit when its protection holds, a refusal when it does not; `why` 0 supervisor key, 6 software window (both admits), 1 the CPU has no key, 2 the hypervisor excludes the key, 3 the ISA has none, 4 the lock did not take, 5 the key is set off by hand, 7 a pool page is not a 4 KiB leaf of the direct map (a kernel layout fault, not the CPU). Subject 14 records the handle mask seeded from the monotonic boot clock when the entropy pool is unseeded. Subject 15 is a lost boot record (update.md): `why` 1 a format this build does not read, 2 a file that could not be read, 3 no record on a volume that is not new. Subject 16 is a key set whose floors are only on the volume (`key floor: bootmeta-only`). Subject 17 is x86_64 PCID kept off for the INVLPG erratum: `why` is the microcode revision that lacks the fix. Subject 23 is a trust policy set weaker than the default of the build's SECURITY posture: `why` is the posture (0 general, 1 hardened, 2 separation static, 3 confidential) the third number is how many there are, and the console names each one (`tools/lint/kconfig_posture.tsv`). The numbers are one list, `azos_decision::Guard`. |
+| 36 | `hardening-fallback` | guard | isa, why | A hardware guard on the kernel's access to user memory (SMEP, SMAP, PAN) that the CPU lacks, with the boot going on without it. Subjects 4, 6, 7, 8, 11, 12 and 13 are the TPM's: 4 an OTA floor index that is not undeletable (second number 1: an index of it was undefined, or its answers are not the TPM's; 2: it stayed with the PCR values of an earlier loader or kernel, so its level holds and does not rise; advisory), 6 and 7 the TPM root on a binding nothing external measured (6 advisory, 7 refused; `why` is the TPM root index and a mask), 8 TPM commands that use password authorization because the entropy pool is unseeded, 11 an OTA floor with no index defined because the bound PCRs hold no loader measurement or the image declares no measured chain, 12 the security log's indexes on such a binding (advisory), 13 the security log's seal refused for it (strict, or no declared measured chain), which seals forward-only with reason `unmeasured`. Subject 10 is x86_64 interrupt remapping the boot went on without: `why` 1 the firmware tables list no IOMMU (Kconfig `X86_IOMMU_REQUIRED` off), 2 an IOMMU whose tables offer no remapping (`X86_INTR_REMAP_PROBE`). Subject 9 is the kernel's page-table pool: an admit when its protection holds, a refusal when it does not; `why` 0 supervisor key, 6 software window (both admits), 1 the CPU has no key, 2 the hypervisor excludes the key, 3 the ISA has none, 4 the lock did not take, 5 the key is set off by hand, 7 a pool page is not a 4 KiB leaf of the direct map (a kernel layout fault, not the CPU). Subject 14 records the handle mask seeded from the monotonic boot clock when the entropy pool is unseeded. Subject 15 is a lost boot record (update.md): `why` 1 a format this build does not read, 2 a file that could not be read, 3 no record on a volume that is not new. Subject 16 is a key set whose floors are only on the volume (`key floor: bootmeta-only`). Subject 17 is x86_64 PCID kept off for the INVLPG erratum: `why` is the microcode revision that lacks the fix. Subject 22 is a build above the General security level whose grants may name a NIC queue by `eth<N>` (Kconfig `NET_NICQ_ETH_NAMES`). Subject 23 is a trust policy set weaker than the default of the build's SECURITY posture: `why` is the posture (0 general, 1 hardened, 2 separation static, 3 confidential), the third number is how many there are, and the console names each one (`tools/lint/kconfig_posture.tsv`). The numbers are one list, `azos_decision::Guard`. |
 | 37 | `pledge` | tid | mask, action, nr | A call refused by the pledge mask of the caller's Domain, at the trap prologue or on an `io_ring` entry (the action word says which), or the mask narrowed |
 | 38 | `accel-admission` | domain or badge | accel, need_kib, free_kib | A job admitted to, or refused by, an accelerator's memory and time budget |
 | 39 | `tsn-admission` | stream | period_ns, frame_bytes, reason | A time-sensitive network stream admitted to a port's gate schedule, or refused |
@@ -195,7 +196,7 @@ what `RuleInfo::fields` names.
 | 53 | `deferred-activity` | tid | kind, wait_ms, reason | An activity deferred to an idle or charging window, or run now for its deadline |
 | 54 | `time-protection` | domain | from, to, mechanism | A switch between two time-protected Domains (`TIME_PROTECTION`), once per Domain and mechanism set: `from` and `to` the Domains, `mechanism` the bits that ran (1 L1D flush, 2 branch predictors, 4 distinct isolated cache partitions, 8 padded): Admit; Deny with 0 when nothing could run |
 | 55 | `attest` | tid | scope, nonce, reason | A quote of the measured state given to a verifier, or refused |
-| 56 | `boot-chain` | stage | version, floor, reason | A boot chain link verified before it ran, or refused; stage 6 is the CPU microcode (revision after, revision before, outcome and CPU), stage 8 a program image that cannot be read at boot (first 8 bytes of its name, 0, 1) |
+| 56 | `boot-chain` | stage | version, floor, reason | A boot chain link verified before it ran, or refused; stage 6 is the CPU microcode (revision after, revision before, outcome and CPU); stage 8 a program image that cannot be read at boot (first 8 bytes of its name, 0, 1); stage 9 is the boot partition (the two halves of its GPT GUID; 0 named by the loader, 1 the loader named none, 2 unusable name, 3 on no disk, 4 on two disks the loader does not tell apart, 5 named by the loader with a controller that could not be asked, refused where a verified boot is enforced) |
 | 57 | `ras` | cpu | kind, addr, action | A hardware error report and the action taken on it |
 | 58 | `fieldbus` | bus | node, id, reason | A fieldbus node or frame admitted, or refused |
 | 59 | `audio-capture` | tid | device, rate_hz, reason | An audio capture stream admitted once open, refused, failed to open, or ended. `reason` 0 admitted, 1 no grant, 2 no indicator, 3 held, 4 no request, 5 open failed, 6 ended |
@@ -211,10 +212,10 @@ what `RuleInfo::fields` names.
 | 69 | `call-admission` | tid | deadline_ns, alt, kind<<32+server | A v2 call refused because its server's scheduling context cannot meet the remaining deadline; `alt` is the counter-offer (kind 1: a deadline in ns, 2: a budget in us) |
 | 70 | `opp-apply` | domain | choice, target, outcome | The energy governor's OPP choice stopped reaching the clock (the actuator refused it: refuse; no apply step answered it by `ENERGY_APPLY_DEADLINE_MS`: deny, `outcome` 6) or reaches it again (admit); `target` 255: no apply step answered |
 | 71 | `power-assertion` | task | reason, ttl_ms, id | A system power assertion (keep the machine out of system suspend) refused by its quota, or released by the kernel at its timeout with the holder silent; a grant is not recorded |
-| 72 | `nic-queue` | tid | ifindex, queue, why | A program refused a NIC queue that carries the node's own stack (1) or the route to its link peer, the e-stop's path (2) |
+| 72 | `nic-queue` | tid | ifindex, queue, why | A program refused a NIC queue that carries the node's own stack (1) or the route to its link peer, the e-stop's path (2); `deny` with 3: the holder's capability was revoked or moved away, so its attachment ended |
 | 73 | `clocksource` | clock | reason, drift_ppm, limit_ppm | x86_64: the TSC refused as the clock at boot (not invariant) or demoted by the watchdog (it drifted from the HPET or the PM timer) (refuse), or kept though not invariant because nothing else can be read (admit) |
 | 74 | `ioport-reserved` | tid | first, last, kernel_port | A topology row's I/O port grant refused: the range holds a port a kernel driver bound (COM1, the CMOS clock, PCI configuration, the 8042, the PIT's channel 0) |
-| 85 | `exec-grant` | tid | image digest prefix, basis, site | A process exec, or a Linux module that asks for a place in executable memory. Basis: admitted on 1 a launch grant on the image, 2 one on its package, 3 the process's own row; refused for 4 no grant, 5 bytes bound to no image, 6 a native row, 7 no topology row, 8 a package below its security floor, 16 an `execve` into a row that names another principal, 18 one into a row that only a spawn starts (a reservation, another trust class, `shadow` on either side) or whose capabilities have no room (after an admitting record of the same exec: the room was gone once the old image was, and the process ended); for a module 9 not in the module table, 10 too many pages, 11 outside the module window, 12 not the caller's private memory, 13 still writable, 14 not the text the build computed, 15 a rollback floor that could not be kept, 17 a native module whose host exited before it confirmed the start (from 10 to 14 the first number is the address asked, for 15 and 17 the epoch). Site: 0 `SYS_SPAWN_EX`, 1 `execve`, 2 a module, 3 the autorun loader (a refusal only) |
+| 85 | `exec-grant` | tid | image digest prefix, basis, site | A process exec, or a Linux module that asks for a place in executable memory. Basis: admitted on 1 a launch grant on the image, 2 one on its package, 3 the process's own row; refused for 4 no grant, 5 bytes bound to no image, 6 a native row, 7 no topology row, 8 a package below its security floor, 16 an `execve` into a row that names another principal, 18 one into a row that only a spawn starts (a reservation, another trust class, `shadow` on either side) or whose capabilities have no room (after an admitting record of the same exec: the room was gone once the old image was, and the process ended); for a module 9 not in the module table, 10 too many pages, 11 outside the module window, 12 not the caller's private memory, 13 still writable, 14 not the text the build computed, 15 a rollback floor that could not be kept, 17 a native module whose host exited, or ran another image, before it confirmed the start (from 10 to 14 the first number is the address asked, for 15 and 17 the epoch). Site: 0 `SYS_SPAWN_EX`, 1 `execve`, 2 a module, 3 the autorun loader (a refusal only) |
 | 87 | `package-index` | signer | entries, serial, event | A signed repository index accepted (the installer's journal, the boot-time apply: event 0, the body's digest prefix as provenance; event 6 when it rebuilt a lost memory), or a refusal of the boot-time apply about the device's memory of the indexes, by event: 0 no index at or above the one remembered (older, different at the same serial, or deleted: the remembered floors stand), 1 the index not remembered (first number: 1 the table is full, 2 the write or flush failed, 3 a sector did not read), 2 the memory lost (first number: 0 damaged, 1 erased on a provisioned medium), 3 floors past the signer's quota not remembered (first number: how many), 4 a sector of the memory did not read (nothing written that boot), 5 a bank ignored (first number: which) |
 | 88 | `budget-grow` | domain | pages, limit, ceiling | A request (`mmap`, a `brk` growth) grew the Domain's budget past its base, within its row's `mem_pages_max` (admit: the limit after), or was refused at that ceiling (refuse) |
 | 89 | `safety-line` | tid | controller, pin, op | An op that would drive or turn a GPIO line the safety core reads (the kill switch's input, CONFIG.INI `estop_gpio_pin`, or a `gpio-keys` line) refused, whatever the capability: `op` is the `Gpio` IDL op (an `io_ring` GPIO write is `write`). Also a change of a setting a person's stop depends on, refused while a drone flies: `controller` is 255, `pin` the value and `op` the kind (256 a configuration key, its first eight bytes; 257 the defaults; 258 the tick rate; 259 a network interface handed to a program; 260 a new address) |
@@ -236,7 +237,7 @@ what `RuleInfo::fields` names.
 | 105 | `wait-depth` | task | kind, owner, links | A wait would put the task behind more owners than Kconfig `PI_MAX_DEPTH` (`links`, the bound; `owner` the first task past it; `kind` the object's edge kind): a PI futex lock or an IPC call is refused with `Deadlock` (Refuse); a kernel mutex or claim waits on, its inheritance stopping at the bound (Admit) |
 | 106 | `boot-meta-repair` | refusal | fw_floor, epoch_floor, key_seq | A lost BOOTMETA (unreadable, damaged or of a format this build does not read) was rewritten from the signed recovery image (`ota bootmeta repair`), or the rewrite was refused: Admit with subject 0; Refuse with the code of `azos_ota::RepairRefusal` (1 not refused, 2 not the recovery slot, 3 a floor below one the boot can still read, 4 a floor unreadable or no read-back). The fields are the record's floors |
 | 107 | `partition` | row | partition, controller, why | A row's `partition_id` at the boot admission: Admit isolated; Place run in the default partition, not isolated; Refuse under `QOS_PARTITION_REFUSE`. `controller` is the kind (0 none, 1 CBQRI, 2 MPAM, 3 RDT) << 16 \| the highest id it holds; `why` 0, or 1 no tag, 2 a tag with no allocation controller, 3 above the hardware's highest id, 4 no slice in the plan |
-| 108 | `dma-gate` | rid | gate, why, standing | What the boot did with a PCI function's DMA (security class `Hardening`): kept off the bus (Refuse), or left mastering it with nothing to confine it, which only the General posture does and only where no IOMMU confines (Admit; gate 4 too). `rid` is its requester id, `bus << 8 \| dev << 3 \| fn`. `gate` 0 its bus master cleared before any driver binds, 1 cleared after the drivers settled, 2 placed into IOMMU Block, 3 left mastering, unconfined, 4 left unconfined by a signed `[device_allow.NAME]` row. `why` is 0 for gates 0, 1, 3 and 4; for gate 2 the code of `azos_iommu::Why`: 1 no kernel driver took it, 2 its driver hands the device physical addresses, 3 no translating domain left (Kconfig `IOMMU_DOMAINS`), 4 no memory for its page table, 5 the domain registry full or taken, 6 a domain made, blocked until its driver enables it, 7 a bound function whose driver never enabled its domain, 8 no driver bound it, 9 the unit refused the attach (the function stays as the unit had it), 10 the scopes of the ACPI tables put the function past the unit (only its cleared bus master bit holds it). `standing` is 0 for gate 2; for gates 0, 1, 3 and 4 bit 0 an IOMMU unit is up, bit 1 the unit holds the function blocked or translating, bit 2 a kernel driver bound it |
+| 108 | `dma-gate` | rid | gate, why, standing | What the boot did with a PCI function's DMA (security class `Hardening`): kept off the bus (Refuse), or left mastering it with nothing to confine it, which only the General posture does and only where no IOMMU confines (Admit; gate 4 too). `rid` is its requester id, `bus << 8 \| dev << 3 \| fn`. `gate` 0 its bus master cleared before any driver binds, 1 cleared after the drivers settled, 2 placed into IOMMU Block, 3 left mastering, unconfined, 4 left unconfined by a signed `[device_allow.NAME]` row, 5 an IOMMU unit the firmware lists did not start (Refuse; `rid` is its place in the list; `why` 1 its registers could not be mapped, 2 it refused to start). `why` is 0 for gates 1, 3 and 4; for gate 0 it is 0, or 1 when the firmware did not give a USB controller up; for gate 2 the code of `azos_iommu::Why`: 1 no kernel driver took it, 2 its driver hands the device physical addresses, 3 no translating domain left (Kconfig `IOMMU_DOMAINS`), 4 no memory for its page table, 5 the domain registry full or taken, 6 a domain made, blocked until its driver enables it, 7 a bound function whose driver never enabled its domain, 8 no driver bound it, 9 the unit refused the attach (the function stays as the unit had it), 10 the firmware (`iommu-map`, or the scopes of the ACPI tables) puts the function past every unit the kernel drives, or gives it a device id another function has too (only its cleared bus master bit holds it), 11 the memory the firmware keeps for it does not fit a domain. `standing` is 0 for gates 2 and 5; for gates 0, 1, 3 and 4 bit 0 an IOMMU unit is up, bit 1 the unit holds the function blocked or translating, bit 2 a kernel driver bound it |
 | 110 | `rt-block-io` | tid | base_prio, op, sector | A real-time task's block request refused at the block layer, with the typed error `Refused` (Deny, ring only: the durable sink is a block write from the layer that refused). `op` 0 read, 1 write, 2 flush, 3 discard, 4 wait for a queued request; `sector` the first sector asked |
 | 111 | `bad-free` | domain | total, site_omitted, offset | PMM refused a frame free. The first refusal is recorded immediately. Later records are at least one second apart and count the intervening omissions in the low half of `site_omitted`. With `PMM_PAGE_OWNER` the subject is the Domain that allocated the frame and the high half is the hash of the allocating call site (file, line and column), both 0 for a frame never recorded. A frame already free keeps its last owner: bit 31 of `site_omitted` is then set and the omissions use the other 31 bits. The offset is `u64::MAX` unless `PMM_BAD_FREE_RECORD_OFFSET` permits a managed RAM offset. |
 | 112 | `image-missing` | row | action, hardened, start | The image of a required topology row (`install = "required"`) is not on the volume at boot (Refuse). `action` 0 a warning, 1 safe mode entered (Kconfig `TOPOLOGY_MISSING_IMAGE_SAFE_MODE` with a safe set), 2 the row refused with an alarm (a build with no safe set: safe mode is never entered by guess); `hardened` that option, on by default in every posture above General; `start` the row's `start` flag. A deferred row (`install = "deferred"`) is not recorded: it waits for its package |
@@ -247,6 +248,9 @@ what `RuleInfo::fields` names.
 | 117 | `last-resort` | domain | stall, place, tasks | The pressure service neither asked a Domain to shrink nor ended one within `PRESSURE_SERVICE_DEADLINE_MS` while a Domain of its list stayed `Critical`: the kernel force-stopped the listed Domain with the largest stalled share (Deny). `stall` per mille, `place` its place in the service's list, `tasks` the tasks stopped. |
 | 118 | `vdso-place` | count | base, free, count | A native image's vDSO was placed in a 2 MiB slot of its new address space under Kconfig `USER_ASLR` (Admit): `base` is the data page's address, `free` how many slots the draw chose among, `count` the boot's placement count. Deny: it stayed at the fixed base, `free` says why (1 no entropy seed, 2 no free slot). The key never appears; security class `ImageLoad` |
 | 119 | `aslr-areas` | count | stack_top, mmap_base, count | A native image's stack and mmap area were placed at spawn under Kconfig `USER_ASLR` (Admit): `stack_top` is where the stack ends, `mmap_base` the address the mmap area goes down from, `count` the boot's count of these draws. Deny: both stayed at their fixed places, `stack_top` is 0 and `mmap_base` says why (1 no entropy seed, 2 a device window in each place drawn for the stack). The key never appears; security class `ImageLoad` |
+| 120 | `hw-integrity` | tid | kind, pc, cause | A task was ended by a control-flow or data-integrity check of the hardware (Refuse, security class `CapDenial`): `kind` is the exit note's fault kind (64 landing pad, 65 shadow stack, 66 signed pointer, 67 memory tag), `pc` the user address that faulted, `cause` the ISA's own word (`scause`, `ESR_EL1`, the vector). A supervisor that restarts such a task restarts what an exploit attempt looks like |
+| 121 | `sensor-fault` | I2C bus << 8, address | why, value | A sensor's answer cannot be a reading, so its consumers get none (Refuse). `why` 1: the calibration gives no answer, and the sensor stays bad until it is probed again; 2: `value` is outside what the part measures. One record when it goes bad, not one a read |
+| 122 | `pcie-error` | rid | severity, uncorrectable, corrected | A PCI Express function reported an error that nothing mended (Admit: the function stays with its driver). `severity` 1 a transaction was lost, 2 the link or the function is not to be trusted; the other two are the bits of the Uncorrectable and Correctable Error Status registers that are not masked, both 0 when the root port named the function and the function itself says nothing. Only with Kconfig `PCIE_ERRORS` |
 | 86 | `effect-unserved` | tid | effect, device | An effect of a kind no installed effect provider owns, refused: the image has no such device (a motor op on an image without wheels) |
 
 **Reading them.**
@@ -278,8 +282,8 @@ what `RuleInfo::fields` names.
   own rows export, since the receipts they hand out are their own decisions.
   The holders of the admin introspection region read the records directly, as
   the server does. `query` lists ids matching a `Filter` (rule, verdict, subject, an
-  exclusive `after` id) a page at a time; `get` returns one record in three parts
-  (a reply holds seven words and a record is nineteen), re-asked if the slot was
+  exclusive `after` id) a page at a time; `get` returns one record in four parts
+  (a reply holds seven words and a record is twenty), re-asked if the slot was
   rewritten in between. On each request the server reads the records again;
   the kernel writes a record into the region before its caller goes on, so a
   request sees every decision made before it without waiting for a refresh.
@@ -355,7 +359,8 @@ nothing to be refused. A task finds the capability with the capability lookup
 (`SYS_CAP_INFO`, query `CAP_INFO_LOOKUP`; `azos_libsys::caps::find`) for type
 `Shm` and the key `SHM_INSPECT_PUBLIC`, `SHM_INSPECT_ADMIN` for the admin
 region or `SHM_INSPECT_<VIEW>` for a view, then acquires and maps it read-only
-(`azos_libsys::inspect_map`). Before a
+(`azos_libsys::inspect_map`, which hands back the region's words for
+`Inspector::from_words`, so a reader needs no `unsafe`). Before a
 region is published, the kernel opens it the way a ring-3 reader does and
 publishes nothing for a region that fails.
 
@@ -382,10 +387,10 @@ sched/{tasks_ready, tasks_blocked, tasks_running,
        cpu/cpuN/{runq_len, moved_in, moved_out, rt_load_ppm, rt_band_ppm}, blocked_on/{...},
        rt/{...}, balance/{...}}
 memory/{page_size, pages_total, pages_free, pages_used, peak_user_pages,
-        quota_refusals, budget_growths, bad_frees, domains}
+        quota_refusals, budget_growths, bad_frees, domains, blocks_free, blocks_cleared}   (the last two: MM_COMPACT_BUDGET_PAGES)
 system/{version, platform}
 fs/tmpfs/{files, used_bytes, max_bytes}                    (the /tmp mount)
-devices/<handle>/{name, identity, state, driver, base, size, irq}
+devices/<handle>/{name, identity, state, driver, base, windows, irq}   (windows: "0:8192 4:16384", the bytes a map of each register window gives ring 3 now)
 chaos/{seed, <point>/{rate, checked, fired}}                (CHAOS)
 soc/{up, clocks, resets, ...}                               (SOC_FRAMEWORKS)
 thermal/{status, board, ticks, level, shutdown, records, zones/<z>/active, domains/<d>/{cap, opp}}   (THERMAL)
@@ -1001,7 +1006,7 @@ no ISA both parks words and needs that answer.
 
 ## Hung tasks and stuck CPUs
 
-Source: `crates/core/sched/src/hung.rs`, `crates/core/actuation/src/sys_wdt.rs`
+Source: `crates/core/sched/src/hung.rs`, `crates/core/sched/src/hung_chain.rs`, `crates/core/actuation/src/sys_wdt.rs`
 (`hung_pass`), `crates/core/syscall/src/trap/irq.rs` (`tick_work`), Kconfig `HUNG_DETECT`,
 `HUNG_ACTION`, `HUNG_TASK_TIMEOUT_MS`, `HUNG_CPU_TIMEOUT_MS`.
 
@@ -1024,9 +1029,25 @@ reply (and a `FastIpcClient` wait with no edge), a kernel mutex, a user driver
 serving a kernel request, a FAT claim. Never hung, however long: a server
 waiting for calls, an idle worker on a wait queue, a ring or event-port wait, a
 timed sleep (no owner), a PI futex wait (a user lock; interruptible on Linux
-too). Reported once per hang; a task that runs again is watched afresh. Not
-detected: a lost timer wake (a sleeper past its deadline), because a timed
-sleep names no owner.
+too). Reported once per hang; a task that runs again is watched afresh.
+
+The culprit is the task at the end of the waits (`hung_chain::held_up_by`): when
+a service has called a driver that neither accepts nor answers, the service's
+own callers run out of time with it, and it is the driver that is stopped, not
+the service. A wait is followed only if that same wait has itself stood for the
+timeout. A task whose own wait is younger than half of it has run meanwhile and
+answered nobody: it is the culprit, whoever it calls at the moment, so a program
+cannot have a healthy server stopped by keeping a client waiting. In between
+there is no culprit yet: with `HUNG_ACTION_RESTART` the wait is asked about again
+at every pass, until the younger wait ends (its task is the culprit) or has stood
+as long (what it waits for is), and only then is a second line written. A chain that ends at input from outside (a shell that waits for a
+key) has none. This is how a hung driver is found: with
+`HUNG_ACTION_RESTART` it is stopped, and the component manager starts it again.
+A loop that nobody calls is not seen here and is watched by what it leaves
+behind: the wheel, flight and enforcement loops count their own passes, which
+the hardware watchdog's feed judges (`liveness.rs`), and a row that declares a
+period has its output judged stale (`bus_stale.rs`). Not detected: a lost timer
+wake (a sleeper past its deadline), because a timed sleep names no owner.
 
 **Stuck CPU.** Another CPU's QSBR word (`qsbr::cpu_word`) is odd (in the
 kernel) and unmoved for `HUNG_CPU_TIMEOUT_MS` (no kernel entry, exit, idle or

@@ -106,18 +106,14 @@ pub(super) const LOGD_KLOG_ACK: CapSpec = CapSpec {
 /// The log sink's own tree on the volume: the only directory its safe row holds.
 pub const LOGD_TREE: &[u8] = b"/fat/LOG";
 
-pub(super) const LOGD_TREE_RW: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(LOGD_TREE), transfer: false, actuator: false, ops: 0,
-};
+pub(super) const LOGD_TREE_KEPT: CapSpec = CapSpec::folder(LOGD_TREE, KEEP);
 
 /// `LOGD.ELF`'s authority: the ring, its page with the security log, and the
 /// [`LOGD_TREE`] its files are written in, its own directory.
 pub(super) const LOGD_CAPS: &[CapSpec] = if azos_limits::SEC_LOG {
-    &[LOGD_KLOG_RING, LOGD_KLOG_ACK, LOGD_TREE_RW]
+    &[LOGD_KLOG_RING, LOGD_KLOG_ACK, LOGD_TREE_KEPT]
 } else {
-    &[LOGD_KLOG_RING, LOGD_TREE_RW]
+    &[LOGD_KLOG_RING, LOGD_TREE_KEPT]
 };
 
 /// `WHY.ELF`'s authority: the right to ask `endpoint.decisions`, (`why

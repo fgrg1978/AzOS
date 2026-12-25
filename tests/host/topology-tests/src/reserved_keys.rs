@@ -7,7 +7,7 @@
 //! hold the shared region of a USB class.
 
 use crate::topo_rows::{parse_with, SCHED};
-use azos_topology::parser::{check_effect_raise, effect_class_word, EFFECT_RAISE_KEY};
+use azos_topology::parser::{check_effect_raise, effect_class_word, EFFECT_RAISE_KEY, STORAGE_ROOT_MINOR};
 #[cfg(feature = "foreign-drivers-lx")]
 use azos_topology::AdmissionError;
 use azos_topology::{parse_binding, ParseError};
@@ -17,11 +17,17 @@ fn caps(body: &str) -> Result<(), ParseError> {
     parse_with(SCHED, src).1
 }
 
+/// A file of the minor that has `[storage]`.
+fn storage(rows: &str) -> Result<(), ParseError> {
+    let src: &'static str = Box::leak(format!("format = \"1.{STORAGE_ROOT_MINOR}\"\n[storage]\n{rows}").into_boxed_str());
+    parse_with(SCHED, src).1
+}
+
 fn grant(fields: &str) -> Result<(), ParseError> {
     caps(&format!("[task.A.ELF]\ncaps = [ {{ {fields} }} ]\n"))
 }
 
-/// **Canary** `topo-reserved-canary`: a reserved key is read as no key.
+/// **Canary** `topo-reserved-canary`: a reserved key is read as no key. Mutants: `topo-closed-key-unknown`, `topo-place-key-dropped`, `topo-place-remote-unknown`.
 #[test]
 fn reserved_keys_are_refused() {
     let node = "kind = \"node\", target = \"/fat\", perm = \"r\"";
@@ -29,16 +35,90 @@ fn reserved_keys_are_refused() {
     assert_eq!(grant(&format!("{node}, tripwire = true")), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{node}, ttl = 30")), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{node}, {EFFECT_RAISE_KEY} = \"irreversible\"")), Err(ParseError::Reserved));
-    for key in ["mobility = \"pinned\"", "replay = true", "projection = true"] {
+    for key in ["mobility = \"pinned\"", "replay = true", "projection = true", "closed = true", "rehearse = true", "stop_bound_ms = 200"] {
         assert_eq!(caps(&format!("[task.A.ELF]\n{key}\n")), Err(ParseError::Reserved), "{key}");
     }
     assert_eq!(grant(&format!("{node}, label = \"secret\"")), Err(ParseError::Reserved));
+    let server = "kind = \"endpoint\", target = \"i2c\", perm = \"w\"";
+    for place in ["kernel", "ring3", "remote"] {
+        assert_eq!(grant(&format!("{server}, place = \"{place}\"")), Err(ParseError::Reserved), "{place}");
+    }
+    assert_eq!(grant(&format!("{server}, place = \"moon\"")), Err(ParseError::UnknownEnumValue));
+    assert_eq!(grant(&format!("{server}, place = true")), Err(ParseError::TypeMismatch));
     let hex = "ab".repeat(32);
     let top = format!("dtb_sha256 = \"{hex}\"\n[task.A.ELF]\n");
     assert_eq!(caps(&top), Err(ParseError::UnknownField));
     assert_eq!(parse_binding(format!("format = 1\ndtb_sha256 = \"{hex}\"\n").as_bytes()), Err(ParseError::UnknownField));
-    assert_eq!(caps("[storage]\nroot = \"gpt:x\"\n"), Err(ParseError::Reserved));
+    for root in ["nguid:00", "eui64:00", "wwn:00"] {
+        assert_eq!(storage(&format!("root = \"{root}\"\n")), Err(ParseError::Reserved), "{root}");
+    }
     assert_eq!(caps("[device.x]\nirq.vectors = 8\n"), Err(ParseError::Reserved));
+}
+
+/// `irq.vectors` is read from the minor that has it, survives the emitter, and is a ceiling: the lowest of the rows that name the
+/// function, one vector when none does. **Mutation.** Take the highest, or answer the table's size for a function no row names.
+#[test]
+fn device_vectors_are_a_ceiling() {
+    use azos_topology::parser::DEVICE_VECTORS_MINOR;
+    let parse = |minor: u16, rows: &str| {
+        let src: &'static str = Box::leak(format!("format = \"1.{minor}\"\n{rows}").into_boxed_str());
+        parse_with(SCHED, src)
+    };
+    let row = |name: &str, sel: &str, n: &str| format!("[device.{name}]\nmatch = \"{sel}\"\nirq.vectors = {n}\n");
+    let nic = row("nic", "pci:1af4:1041", "8");
+    assert_eq!(parse(DEVICE_VECTORS_MINOR - 1, &nic).1, Err(ParseError::Reserved));
+    for bad in ["2049", "-1", "\"4\"", "4 5"] {
+        assert!(parse(DEVICE_VECTORS_MINOR, &row("nic", "pci:1af4:1041", bad)).1.is_err(), "{bad}");
+    }
+    let refused = format!("{nic}admit = false\n");
+    assert!(parse(DEVICE_VECTORS_MINOR, &refused).1.is_err(), "a device nobody drives has no vectors");
+    let two = nic.clone() + &row("net", "pciclass:020000:ff0000", "4") + &row("off", "pci:8086:*", "0");
+    let (t, r) = parse(DEVICE_VECTORS_MINOR, &two);
+    assert_eq!(r, Ok(()));
+    let ceiling = |text: &'static str| t.vector_ceiling(|p| azos_hwbus::Pattern::parse(text).is_some_and(|q| *p == q));
+    assert_eq!((ceiling("pci:1af4:1041"), ceiling("pci:8086:*"), ceiling("virtio:4")), (8, 0, 1));
+    assert_eq!(t.vector_ceiling(|_| true), 0);
+    let mut out = String::new();
+    azos_topology::emit::emit_caps(&t, &azos_topology::parser::Binding::default(), &mut out).unwrap();
+    assert!(out.contains("irq.vectors = 8\n") && out.contains("irq.vectors = 0\n"), "{out}");
+}
+
+/// `[storage] root` is kept as the medium holds a GUID, survives the emitter,
+/// and a value that names no partition is refused.
+/// Mutation: skip the byte swap in `guid_from_text` (no disk ever matches).
+#[test]
+fn the_storage_root_is_a_gpt_guid() {
+    let text = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    let body: &'static str = Box::leak(format!("format = \"1.{STORAGE_ROOT_MINOR}\"\n[storage]\nroot = \"gpt:{text}\"\n").into_boxed_str());
+    let (t, r) = parse_with(SCHED, body);
+    assert_eq!(r, Ok(()));
+    let want = [0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b];
+    assert_eq!(t.storage_root(), Some(want));
+    let mut out = String::new();
+    azos_topology::emit::emit_caps(&t, &azos_topology::parser::Binding::default(), &mut out).unwrap();
+    assert!(out.contains(&format!("[storage]\nroot = \"gpt:{text}\"\n")), "{out}");
+    for bad in ["gpt:x", "gpt:", "x", "gpt:c12a7328f81f11d2ba4b00a0c93ec93b", "gpt:00000000-0000-0000-0000-000000000000",
+                "gpt:g12a7328-f81f-11d2-ba4b-00a0c93ec93b"] {
+        assert_eq!(storage(&format!("root = \"{bad}\"\n")), Err(ParseError::BadValue), "{bad}");
+    }
+    let row = format!("root = \"gpt:{text}\"\n");
+    assert_eq!(storage(&format!("{row}{row}")), Err(ParseError::BadValue), "twice");
+    assert_eq!(storage("swap = \"x\"\n"), Err(ParseError::UnknownField));
+}
+
+/// A kernel that does not know the section refuses the file, so a file may not claim an older minor and carry it.
+/// Mutation: drop the minor check of the section (an older kernel refuses what this one takes).
+#[test]
+fn the_storage_section_needs_its_minor() {
+    let row = "[storage]\nroot = \"gpt:c12a7328-f81f-11d2-ba4b-00a0c93ec93b\"\n";
+    for minor in 0..STORAGE_ROOT_MINOR {
+        for body in [row, "[storage]\n"] {
+            let src: &'static str = Box::leak(format!("format = \"1.{minor}\"\n{body}").into_boxed_str());
+            assert_eq!(parse_with(SCHED, src).1, Err(ParseError::Reserved), "minor {minor}");
+        }
+    }
+    assert_eq!(caps(row), Err(ParseError::Reserved), "a file that names no minor");
+    assert!(azos_topology::parser::CAPS_FORMAT_MINOR >= STORAGE_ROOT_MINOR, "the emitter writes what it reads");
 }
 
 /// **Canary** `topo-effect-lower-canary`: a lowering passes.
@@ -129,4 +209,18 @@ fn general_accepts_dtb_firmware() {
     assert_eq!(parse_binding_for_posture(b"format = \"1.4\"\ndtb = firmware\n", false).unwrap().dtb, Some(DtbSource::Firmware));
     assert_eq!(parse_binding_for_posture(b"dtb = firmware\ndtb = image\n", false), Err(ParseError::BadValue));
     assert_eq!(parse_binding_for_posture(b"dtb = other\n", false), Err(ParseError::UnknownEnumValue));
+}
+
+/// A signed topology written for the tree in the image does not run on the firmware's, nor the other way round.
+/// Canary `topo-dtb-source-ignored`.
+#[test]
+fn tree_source_is_the_boots() {
+    use azos_topology::parser::DtbSource::{Firmware, Image};
+    use azos_topology::signed::{check_tree, SignedRefusal};
+    let image = b"format = \"1.4\"\ndtb = image\n";
+    assert_eq!(check_tree(image, Some(Image)), Ok(()));
+    assert_eq!(check_tree(image, Some(Firmware)), Err(SignedRefusal::DeviceTree));
+    assert_eq!(check_tree(image, None), Ok(()), "x86_64 has no tree");
+    assert_eq!(check_tree(b"format = \"1.4\"\n", Some(Firmware)), Ok(()), "the file does not say");
+    assert_eq!(SignedRefusal::DeviceTree.code() >> 28, 14);
 }

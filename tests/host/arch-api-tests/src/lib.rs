@@ -157,6 +157,8 @@ mod pmu;
 #[cfg(test)]
 mod intr_remap;
 #[cfg(test)]
+mod memory_source;
+#[cfg(test)]
 mod ioport;
 #[cfg(test)]
 mod qos;
@@ -585,6 +587,7 @@ mod tests {
             mem: MemType::WB,
             accessed: false,
             dirty: false,
+            guarded: false,
         }
     }
 
@@ -1109,6 +1112,37 @@ mod aarch64_fp_tests {
 /// see this file's header comment on why that would crash here).
 #[cfg(test)]
 mod aarch64_cpu_tests {
+    /// The core's own errata and no other's, up to the last affected revision, and what the build changes in the answer.
+    ///
+    /// Mutation: drop the revision test, and a Pi 5 (Cortex-A76 r4p1) is told it needs repeated TLBIs.
+    #[test]
+    fn errata_follow_the_midr() {
+        use crate::aarch64_cpu::{errata, Midr};
+        let core = |implementer, part_num, variant, revision| Midr { raw: 0, implementer, variant, architecture: 0xf, part_num, revision };
+        let arm = Midr::IMPL_ARM;
+        let build = errata::Build { compiled_around_835769: false, guests: false };
+        let ids = |m, revidr, b| errata::of(m, revidr, b).map(|(id, _)| id).collect::<Vec<_>>();
+        let a53 = |r| core(arm, Midr::PART_CORTEX_A53, 0, r);
+        assert_eq!(ids(a53(4), 0, build), [843419, 835769, 855873], "Raspberry Pi 3");
+        assert_eq!(ids(a53(4), 1 << 8, build), [835769, 855873], "REVIDR says it is fixed");
+        assert_eq!(ids(a53(2), 1 << 8, build), [843419, 835769, 855873, 824069, 826319, 827319], "the bit means nothing before r0p4");
+        assert_eq!(ids(a53(5), 0, build), [855873]);
+        let a76 = |v, r| core(arm, Midr::PART_CORTEX_A76, v, r);
+        assert!(ids(a76(4, 1), 0, build).is_empty(), "Raspberry Pi 5");
+        assert_eq!(ids(a76(3, 0), 0, build), [1286807]);
+        assert!(ids(a76(3, 1), 0, build).is_empty());
+        assert!(ids(core(Midr::IMPL_QUALCOMM, Midr::PART_CORTEX_A53, 0, 4), 0, build).is_empty(), "another maker's part number");
+        let guests = errata::Build { guests: true, ..build };
+        let a72 = core(arm, Midr::PART_CORTEX_A72, 0, 3);
+        assert!(ids(a72, 0, build).is_empty());
+        let fixed = |b| errata::of(a53(4), 0, b).any(|(id, h)| id == 835769 && h.open().is_none());
+        assert!(!fixed(build) && fixed(errata::Build { compiled_around_835769: true, ..build }));
+        let mask = |m| errata::open_mask(m, 0, build);
+        assert_eq!(mask(a76(4, 1)), 0);
+        assert!(mask(a53(4)) != 0 && mask(a53(4)) & mask(a76(3, 0)) == 0 && mask(a53(2)) & mask(a53(4)) == mask(a53(4)), "one bit per row");
+        assert_eq!(ids(a72, 0, guests), [1319367]);
+    }
+
     use crate::aarch64_cpu::{affinity_key, mpidr_affinity_key, Mpidr};
 
     /// Four DISTINCT nonzero bytes, one per field — a copy-paste shift
@@ -1167,8 +1201,61 @@ mod aarch64_cpu_tests {
 #[cfg(test)]
 mod aarch64_gic_tests {
     use crate::aarch64_gic::{
-        sgi1r_encode, typer_affinity_key, typer_frame_stride, typer_is_last, GICR_STRIDE,
+        rdist_walk, sgi1r_encode, typer_affinity_key, typer_frame_stride, typer_is_last, GICR_STRIDE,
     };
+
+    const LAST: u64 = 1 << 4;
+    const VLPIS: u64 = 1 << 1;
+
+    /// Frames by address. A read of any other address is the abort a real boot would take.
+    fn walk(regions: &[(usize, usize)], stride: usize, frames: &[(usize, u64)], key: u32) -> Option<usize> {
+        rdist_walk(regions.iter().copied(), stride, key, |a| {
+            frames.iter().find(|f| f.0 == a).unwrap_or_else(|| panic!("read outside every frame: {a:#x}")).1
+        })
+    }
+
+    /// Canary: `Last` ends the walk and the CPUs of the second region have no redistributor.
+    #[test]
+    fn walk_crosses_regions_and_sizes() {
+        let regions = [(0x10_0000, 0x20_0000), (0x80_0000, 0x20_0000)];
+        let frames = [
+            (0x10_0000, 1 << 32 | VLPIS), (0x10_0000 + 2 * GICR_STRIDE, 7 << 32 | LAST),
+            (0x80_0000, 1 << 40), (0x80_0000 + GICR_STRIDE, 1 << 40 | 1 << 32 | LAST),
+        ];
+        for (key, at) in [(1, 0x10_0000), (7, 0x10_0000 + 2 * GICR_STRIDE), (0x100, 0x80_0000), (0x101, 0x80_0000 + GICR_STRIDE)] {
+            assert_eq!(walk(&regions, 0, &frames, key), Some(at), "{key:#x}");
+        }
+        assert_eq!(walk(&regions, 0, &frames, 0x202), None);
+        let padded = [(0x10_0000, 0), (0x10_0000 + 0x8_0000, 1 << 32 | LAST)];
+        assert_eq!(walk(&regions[..1], 0x8_0000, &padded, 1), Some(0x18_0000), "the tree's own stride");
+    }
+
+    /// Canary: walk without the length and the frame past the region is read.
+    #[test]
+    fn region_ends_at_its_length() {
+        let frames = [(0x10_0000, 0), (0x10_0000 + GICR_STRIDE, 1 << 32)];
+        assert_eq!(walk(&[(0x10_0000, 2 * GICR_STRIDE)], 0, &frames, 9), None);
+        assert_eq!(walk(&[(0x10_0000, 2 * GICR_STRIDE - 1)], 0, &frames[..1], 9), None, "half a frame is none");
+    }
+
+    #[test]
+    fn boot_maps_the_selected_windows() {
+        use crate::aarch64_gic as gic;
+        assert!(!gic::v3_selected());
+        gic::select_v3((0x2f00_0000, 0x1_0000), &[(0x2f10_0000, 0x4_0000), (0x40_0000_0000, 1 << 40)], 0, &[]);
+        assert_eq!((gic::gicd_base(), gic::gicr_base(), gic::its_window(0)), (0x2f00_0000, 0x2f10_0000, None));
+        let w = gic::v3_windows();
+        assert_eq!((w[0], w[1]), ((0x2f00_0000, 0x1_0000), (0x2f10_0000, 0x4_0000)));
+        assert_eq!(w[2], (0x40_0000_0000, 2 * GICR_STRIDE * gic::GICR_WALK_MAX_FRAMES), "no more than NR_CPUS can need");
+        assert!(w[3..].iter().all(|x| x.1 == 0));
+        let its: Vec<_> = (0..gic::MAX_ITS).map(|i| (0x50_0000_0000 + i * 0x10_0000, 0x2_0000)).collect();
+        gic::select_v3((0x2f00_0000, 0x1_0000), &[(0x2f10_0000, 0x4_0000)], 0, &its);
+        assert!((0..gic::MAX_ITS).all(|i| gic::its_window(i) == Some(its[i])) && gic::its_window(gic::MAX_ITS).is_none());
+        assert!(its.iter().all(|w| gic::v3_windows().contains(w)), "every ITS is mapped");
+        gic::select_virt();
+        assert_eq!((gic::its_window(0), gic::its_window(1)), (Some((0x0808_0000, 0x2_0000)), None), "the old ITSes are gone");
+        assert_eq!(gic::v3_windows()[2].1, 0, "the old regions are gone");
+    }
 
     /// GICR_TYPER's affinity nibble positions are Aff0=[39:32], Aff1=[47:40],
     /// Aff2=[55:48], Aff3=[63:56] — a DIFFERENT layout than MPIDR's own
@@ -1777,6 +1864,11 @@ mod aarch64_gic_user_spi_tests {
         assert!(!user_spi_in_range(27), "PPI 27 is the kernel's tick: the EL1 virtual timer");
         assert_eq!(crate::aarch64_gic::PPI_VIRT_TIMER, 27, "the kernel's tick line");
         assert_eq!(crate::aarch64_gic::PPI_EL1_PHYS_TIMER, 30);
+        use crate::aarch64_gic::{set_virt_timer_ppi, virt_timer_ppi};
+        assert_eq!(virt_timer_ppi(), 27, "until the firmware says");
+        assert!(!set_virt_timer_ppi(15) && !set_virt_timer_ppi(32) && virt_timer_ppi() == 27);
+        assert!(set_virt_timer_ppi(22) && virt_timer_ppi() == 22);
+        assert!(set_virt_timer_ppi(27));
         assert!(!user_spi_in_range(crate::aarch64_gic::PPI_VIRT_TIMER));
         assert!(!user_spi_in_range(31));
         assert!(user_spi_in_range(32));
@@ -2331,6 +2423,67 @@ mod tlb_space_mask_tests {
         }
     }
 
+    /// Hart 1 enters a space for the first time, leaves for the kernel root and comes back, while hart 0 stores a PTE and shoots down.
+    /// `schedule` has a bit per step, set where the shooter runs. True when hart 1 is left with no `sfence.vma` after the store: its walker
+    /// may then use the old PTE.
+    fn walks_the_old_pte(schedule: u32, ordered: bool) -> bool {
+        const H: usize = 1;
+        const KEY: usize = 0x42;
+        const G: u32 = 1;
+        let t: SpaceTable<4, 1> = SpaceTable::new();
+        let (mut published, mut hart_gen) = (0, G);
+        let (mut stored, mut old_pte) = (false, true);
+        let (mut ran, mut marks, mut flush) = (None, false, false);
+        let (mut shooter, mut hart) = (0, 0);
+        for step in 0..SHOOTER + HART {
+            if schedule >> step & 1 == 1 {
+                match shooter {
+                    0 => stored = true,
+                    1 => ran = t.lookup_in(G, KEY, 4),
+                    2 => marks = space_targets(ran, |_| hart_gen, G, 2, 0).test(H),
+                    3 => if marks { hart_gen = STALE },
+                    _ => if published == KEY { old_pte = false },
+                }
+                shooter += 1;
+            } else {
+                match hart {
+                    0 => assert!(t.note(KEY, H, 4)),
+                    1 | 5 => published = KEY,
+                    2 | 6 => flush = std::mem::replace(&mut hart_gen, G) != G,
+                    3 => if (flush || ordered) && stored { old_pte = false },
+                    4 => published = 0,
+                    _ => if flush && stored { old_pte = false },
+                }
+                hart += 1;
+            }
+        }
+        old_pte
+    }
+
+    const SHOOTER: u32 = 5;
+    const HART: u32 = 8;
+
+    /// The fence of a hart's first entry to a space is what closes every interleaving. Mutants `first-entry-unordered` (the switch) and
+    /// `rv-root-walks-unordered` (the ISA half).
+    #[test]
+    fn first_entry_orders_its_walks() {
+        let schedules = || (0u32..1 << (SHOOTER + HART)).filter(|s| s.count_ones() == SHOOTER);
+        assert!(schedules().any(|s| walks_the_old_pte(s, false)), "the model does not see the hole");
+
+        const ASID: &str = include_str!("../../../../crates/core/sched/src/asid.rs");
+        const RISCV: &str = include_str!("../../../../arch/riscv/src/platform_impl.rs");
+        let slow = &ASID[ASID.find("unsafe fn prepare_switch_slow(").expect("the first entry's path")..];
+        let at = |s: &str| slow.find(s).unwrap_or_else(|| panic!("`{s}` left prepare_switch_slow"));
+        let keeps = at("if prev == g {");
+        let orders = slow[keeps..].split("} else {").next().unwrap().contains("ARCH.order_root_walks_local(word);")
+            && at("ARCH.publish_user_root(word);") < keeps;
+        let isa = &RISCV[RISCV.find("fn order_root_walks_local(").expect("riscv64 orders its walks")..];
+        let fences = isa[..isa.find("\n    }").unwrap()].contains("sfence_vma_asid(self.user_root_asid(word) as usize)");
+        for s in schedules() {
+            assert!(!walks_the_old_pte(s, orders && fences), "schedule {s:#b}: the hart walks a PTE its shooter replaced");
+        }
+    }
+
     #[test]
     fn a_full_probe_window_overflows_and_a_miss_becomes_unknown() {
         let t: SpaceTable<4, 1> = SpaceTable::new();
@@ -2651,6 +2804,21 @@ mod aarch64_gicv2_tests {
         assert_eq!(pidr2_arch_rev(0xFFFF_FF2F), 2, "other bits do not count");
     }
 
+    /// The controller the tree names against the distributor's revision. A GICv4 is driven as a GICv3; a GICv1, or any
+    /// other number, by neither driver.
+    ///
+    /// **Mutation.** Let a v2 name take any revision (`2 => true`): the v3 distributor under a GICv2 name passes, red.
+    #[test]
+    fn the_named_gic_must_be_the_distributors() {
+        use crate::aarch64_gicv2::{revision_fits, GICD_PIDR2_V3};
+        assert!(revision_fits(2, pidr2_arch_rev(0x2B)), "the GIC-400 of the Raspberry Pi 5, QEMU's GICv2");
+        assert!(revision_fits(3, 3) && revision_fits(3, 4));
+        for (named, rev) in [(2, 3), (2, 4), (3, 2), (2, 1), (3, 1), (2, 0), (3, 0), (4, 4), (0, 2)] {
+            assert!(!revision_fits(named, rev), "GICv{named} named, revision {rev}");
+        }
+        assert_eq!(GICD_PIDR2_V3, 0xFFE8);
+    }
+
     /// The ID register is read at boot from the distributor window, which is
     /// 0x1000 bytes on a GIC-400 and on QEMU `virt`. The GICv3 offset 0xFFE8
     /// lies past it and would fault.
@@ -2710,6 +2878,71 @@ mod aarch64_gicv2_tests {
         select(0x10_7fff_9000, 0x1000, 0x10_7fff_a000, 0x2000);
         assert!(active());
         assert_eq!(windows(), [(0x10_7fff_9000, 0x1000), (0x10_7fff_a000, 0x2000)]);
+    }
+}
+
+/// Kconfig `RISCV64_LEVEL`: a hart that lacks one token of the level is refused by that name.
+/// Canary: a token dropped from `Level::tokens`.
+#[cfg(test)]
+mod riscv_levels {
+    use azos_arch_api::isa::riscv64::Level;
+
+    #[test]
+    fn a_profile_names_the_extension_a_hart_lacks() {
+        // `riscv,isa` tokens of an RVA23S64 hart that the levels ask for.
+        let rva23 = ["f", "d", "v", "zba", "zbb", "zbs", "zihintpause", "zicbom", "zicboz", "zfhmin", "svpbmt", "zawrs", "zicond", "zcb",
+                     "zfa", "svnapot", "sstc", "sscofpmf"];
+        for missing in rva23 {
+            let has = |t: &str| t != missing && rva23.contains(&t);
+            assert_eq!(Level::Rva23S64.lacks(has), Some(missing));
+        }
+        let all = |t: &str| rva23.contains(&t);
+        let levels = [Level::Rv64Imac, Level::Rv64Gc, Level::Rv64Gcv, Level::Rva22S64, Level::Rva23S64];
+        assert!(levels.iter().all(|l| l.lacks(all).is_none()));
+        // The options of RVA22 are not asked for, and each level holds the one below it.
+        assert_eq!(Level::Rva22S64.lacks(|t| t != "v" && t != "sstc" && all(t)), None);
+        assert!(Level::Rva22S64.tokens().iter().all(|t| Level::Rva23S64.tokens().contains(t)));
+        assert_eq!(Level::Rv64Imac.lacks(|_| false), None);
+        assert_eq!(Level::Rv64Gcv.lacks(|t| t != "v"), Some("v"));
+    }
+}
+
+/// `azos_arch_api::vuln`: a core no table covers is as open as a vulnerable one wherever the choice is `require`.
+#[cfg(test)]
+mod vuln {
+    use azos_arch_api::isa::ExtPolicy;
+    use azos_arch_api::vuln::{refusal, Verdict};
+
+    const ALL: [(Verdict<&str>, &str, bool); 5] = [
+        (Verdict::Off, "off", false), (Verdict::NotAffected("in order"), "not-affected", false), (Verdict::Mitigated("fenced"), "fenced", false),
+        (Verdict::Vulnerable("no fix"), "vulnerable", true), (Verdict::Unknown("no table"), "unknown", true),
+    ];
+
+    /// Mutation: leave `Unknown` out of `open`, and a `require` boots on a core nobody knows.
+    #[test]
+    fn unknown_core_is_refused() {
+        for (v, label, open) in ALL {
+            assert_eq!((v.label(), v.open().is_some()), (label, open));
+            for policy in [ExtPolicy::Never, ExtPolicy::Probe, ExtPolicy::Require] {
+                let got = refusal([("a", "A", ExtPolicy::Require, Verdict::Mitigated("x")), ("b", "B", policy, v)]);
+                assert_eq!(got.map(|r| r.symbol), (open && policy == ExtPolicy::Require).then_some("B"), "{label} {policy:?}");
+            }
+        }
+    }
+    /// Mutation: refuse on any difference, and a machine of two core types loses half its CPUs; pass them all, and a `require` holds
+    /// for the boot CPU alone.
+    #[test]
+    fn worst_cpu_decides() {
+        use azos_arch_api::vuln::{joins, open_mask, Joins, BEYOND_PLAN};
+        let rows = |a, b| open_mask([("a", a), ("b", b)]);
+        let (closed, open, unknown) = (Verdict::Mitigated("x"), Verdict::Vulnerable("no fix"), Verdict::Unknown("no table"));
+        assert_eq!((rows(closed, closed), rows(open, closed), rows(closed, unknown)), (0, 1, 2));
+        for (mine, required, boot, want) in [
+            (0, false, 0, Joins::Same), (1, false, 1, Joins::Same), (0, false, 1, Joins::Same), (1, false, 0, Joins::Exposed), (3, false, 1, Joins::Exposed),
+            (BEYOND_PLAN, false, 0, Joins::Exposed), (1, true, 1, Joins::Refused), (1, true, 0, Joins::Refused),
+        ] {
+            assert_eq!(joins(mine, required, boot), want, "{mine:#x} {required} {boot:#x}");
+        }
     }
 }
 

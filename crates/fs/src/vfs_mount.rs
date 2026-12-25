@@ -8,8 +8,8 @@ fn inode_alloc(backing: InodeBacking) -> u32 {
     let mut fs = FS.lock();
     for i in 0..MAX_FILES {
         if fs.inodes[i].ino == 0 {
-            let ino = fs.next_ino;
-            fs.next_ino += 1;
+            fs.last_ino += 1;
+            let ino = fs.last_ino;
             fs.inodes[i] = ZEROED_INODE;
             fs.inodes[i].ino     = ino;
             fs.inodes[i].backing = backing;
@@ -162,9 +162,28 @@ pub(super) fn is_gone(b: &dyn FileSystem) -> bool {
     b.fs_type() == FS_TYPE_GONE
 }
 
+azos_common::ro_hook! {
+    static UNMOUNT_HOOK: fn(&[u8], bool);
+}
+
+/// `f` hears of every mount that is retired, after nothing is opened there any more and before another volume can take the place. It
+/// may wait for calls that are using it, not for long when it hears `true`: the machine goes down and no volume comes after. Boot, once.
+pub fn set_unmount_hook(f: fn(&[u8], bool)) {
+    UNMOUNT_HOOK.set(f);
+}
+
 /// Retire the mount at `path`. Its inodes go to [`GONE_FS`], so a path-keyed backend cannot answer them from the next medium.
 /// Dirty pages are written first when `writeback` is set, after the retirement. `Err` if nothing is mounted there or the write-back failed. The mount is retired either way.
 pub fn vfs_unmount(path: &[u8], writeback: bool) -> Result<(), ()> {
+    unmount(path, writeback, false)
+}
+
+/// [`vfs_unmount`] with the write-back, for the last time before power-off.
+pub fn vfs_unmount_last(path: &[u8]) -> Result<(), ()> {
+    unmount(path, true, true)
+}
+
+fn unmount(path: &[u8], writeback: bool, last: bool) -> Result<(), ()> {
     let backend = {
         let mut fs = FS.lock();
         let path = trim_nul(path);
@@ -179,6 +198,9 @@ pub fn vfs_unmount(path: &[u8], writeback: bool) -> Result<(), ()> {
         }
         b
     };
+    if let Some(f) = UNMOUNT_HOOK.get() {
+        f(trim_nul(path), last);
+    }
     let r = if writeback { page_cache_flush_fs(backend).map_err(|_| ()) } else { Ok(()) };
     page_cache_drop(backend, None, 0);
     let _ = cache::wb_take_failed(backend);
@@ -289,6 +311,14 @@ pub(super) fn overlaid<'a>(path: &'a [u8], buf: &'a mut [u8; OVERLAY_PATH_MAX]) 
     buf[o.dir_len] = b'/';
     buf[o.dir_len + 1..o.dir_len + 1 + set_name.len()].copy_from_slice(set_name);
     &buf[..o.dir_len + 1 + set_name.len()]
+}
+
+/// Where the volume of `path`, a normal path, takes names that differ in case for one: the length of the mount's own path, which is
+/// looked up byte for byte.
+pub fn vfs_names_fold(path: &[u8]) -> Option<usize> {
+    let (backend, sub) = backend_for_path(path)?;
+    let mount = &path[..path.len() - sub.len()];
+    backend.names_fold().then(|| mount.strip_suffix(b"/").unwrap_or(mount).len())
 }
 
 /// Backend a write of `path` lands on, or [`GONE_FS`] when no mount does.
@@ -429,13 +459,14 @@ fn stream_open(backend: &'static dyn FileSystem, sub: &[u8], flags: u32, floor: 
     // to hear of it. Never beside the cut's turn below: one that has a turn and waits for another stops a directory's rename.
     let turn = if backend.handle_key(&key).is_ok_and(|k| k == key) { writers::hold(backend, &key) } else { None };
     let size = match backend.stat(&key) {
+        Ok(_) if flags & O_EXCL != 0 => return Err(FsErr::Exists),
         Ok(st) if st.is_dir && !cfg!(feature = "dir-opens-as-file-canary") => return Err(FsErr::IsDir),
         Ok(st) => st.size,
         Err(e) if flags & O_CREAT == 0 => return Err(e),
         // Only a name that is absent may be created. One that could not be read may be there.
         Err(e) if e != FsErr::NotFound && !cfg!(feature = "create-on-stat-error-canary") => return Err(e),
         Err(_) => {
-            backend.create(&key)?;
+            if flags & O_EXCL != 0 { backend.create_new(&key)? } else { backend.create(&key)? }
             // The file exists now, under the key it keeps.
             key = named()?;
             0

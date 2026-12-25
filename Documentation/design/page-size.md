@@ -29,7 +29,7 @@ mapping in blocks of 64 KiB, 2 MiB or 1 GiB) are described in
 | x86_64 | 4 KiB | Fixed: the Kconfig choice exists only for aarch64. |
 | aarch64 | 4, 16 or 64 KiB | Kconfig `AARCH64_PAGE_4K` (default), `AARCH64_PAGE_16K`, `AARCH64_PAGE_64K`, at compile time. |
 
-On aarch64 the whole system, kernel and every user image, uses the one granule.
+On aarch64 the whole system, kernel and every user page, uses the one granule.
 The choice reaches the build twice and the kernel refuses to compile if the
 two disagree:
 - as the cargo feature `page-16k` or `page-64k` (emitted by
@@ -46,14 +46,27 @@ entries. The 64 KiB granule needs a 48-bit range to walk three levels, so the
 kernel's upper half moves to `0xFFFF_0000_0000_0000`. A level-1 block is 2 MiB,
 32 MiB and 512 MiB at the three granules.
 
+`A64_VA_48` widens the first two: 48 bits and a fourth level at 4 KiB, 47 bits
+and three full levels at 16 KiB. The boot tables stay three levels deep: a
+four-level build hangs them from the first entry of a root of its own, and the
+slid image from another, so they reach the first 512 GiB. The kernel's own table
+reaches the rest. The address space of a program does not change.
+
 A CPU that does not implement the granule the kernel was built for never
 translates once the MMU is on, so the boot checks `ID_AA64MMFR0_EL1.TGran`
 before enabling it and halts with an `[AARCH64-GRANULE] FATAL` message on the
 console.
 
-User images are linked for the same granule (`make AARCH64_PAGE_SIZE=16384` or
-`65536`), and `libsys` exports `PAGE_SIZE`, taken from `AZOS_PAGE_SIZE` at
-compile time.
+One user image runs on every aarch64 granule. It is linked for the largest
+(`-z max-page-size` of 64 KiB, `sdk/targets/aarch64-unknown-azos.json`): each
+segment starts on a 64 KiB page of its own in the address space, and the file
+gets no padding for it. The loader refuses an image whose `PT_LOAD` alignment
+is below the kernel's page. The exception is a client of the shared system
+image: that image is laid out for the one kernel that maps it, and its clients
+are linked with it. A program carries no page size: both native runtimes read the running
+kernel's from the vDSO page once, at start (`azos_rt_core::page`), relibc gives
+the same one to C programs (`sysconf`, `AT_PAGESZ`), and
+`tools/lint/user_page_size_lint.py` refuses a page constant in ring 3.
 
 **The topology unit does not move.** `mem_pages` in the signed topology is
 counted in 4 KiB units (`TOPOLOGY_PAGE`) on every build and is converted to
@@ -63,7 +76,7 @@ ISA and granule.
 Source: `config/arch/Kconfig.isa` (`AARCH64_PAGE_*`, `PAGE_SHIFT`),
 `arch/api/src/lib.rs`, `arch/riscv/src/lib.rs`,
 `arch/aarch64/src/mmu/mod.rs`, `kernel/src/main.rs`,
-`kernel/src/entry/aarch64/mod.rs`, `crates/core/libsys/src/lib.rs`,
+`kernel/src/entry/aarch64/mod.rs`, `crates/core/rt-core/src/page.rs`,
 `crates/core/topology/src/memory.rs`.
 
 ## 2. Why the base page is not a runtime choice

@@ -3,20 +3,25 @@
 //! One INA219 source, two placements: linked in (`y`) and a module (`m`). This test is the ring-3 host for `m`. Both must return the same records.
 
 use azos_drvkit::az::{grant, Grant};
-use azos_ina219::{Bus, Ina219, POWER_DATA_SIZE};
+use azos_ina219::{Bus, Calibration, Ina219, POWER_DATA_SIZE};
 use std::cell::RefCell;
+
+/// The row both placements are given: 10 mOhm, 32 A.
+const ROW: [u32; 3] = [azos_devif::i2c::chip::INA219, 10_000, 32_000];
+const CAL: Calibration = Calibration::of(ROW[1], ROW[2]).unwrap();
 
 /// Fixed bus-voltage and current words, plus a log of every write.
 #[derive(Default, Clone)]
 struct Chip {
     writes: Vec<Vec<u8>>,
     dead: bool,
+    no_row: bool,
 }
 
 impl Chip {
     fn reg(reg: u8) -> [u8; 2] {
         match reg {
-            0x02 => ((12_000u16 / 4) << 3).to_be_bytes(),
+            0x02 => (((12_000u16 / 4) << 3) | 2).to_be_bytes(),
             0x04 => 4_000u16.to_be_bytes(),
             _ => [0, 0],
         }
@@ -61,6 +66,15 @@ extern "C" fn azk_i2c_read(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool 
     })
 }
 #[no_mangle]
+extern "C" fn azk_i2c_row(dev: u32, out: *mut u32) -> bool {
+    let has = KIT_CHIP.with(|c| c.borrow().0 == dev && !c.borrow().1.no_row);
+    if has {
+        // SAFETY: the module passes three exclusive words.
+        unsafe { std::slice::from_raw_parts_mut(out, 3) }.copy_from_slice(&ROW);
+    }
+    has
+}
+#[no_mangle]
 extern "C" fn azk_now_us() -> u64 {
     0
 }
@@ -90,7 +104,7 @@ fn stats_m() -> [u64; 4] {
 fn both_placements_read_the_same() {
     let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut y_bus = Chip::default();
-    let mut y = Ina219::new();
+    let mut y = Ina219::new(CAL);
     assert!(y.init(&mut y_bus));
     KIT_CHIP.with(|c| *c.borrow_mut() = (9, Chip::default()));
     let g = [Grant { kind: grant::I2C, handle: 9 }];
@@ -103,7 +117,7 @@ fn both_placements_read_the_same() {
     let mut rec_y = [0u8; POWER_DATA_SIZE];
     assert_eq!(y.read_power(&mut rec_y), POWER_DATA_SIZE);
     assert_eq!(record_m(), rec_y, "the same record in both placements");
-    assert_eq!(stats_m(), [y.sample_count() as u64, y.read_failures() as u64, 1, y.charge_ma_us()]);
+    assert_eq!(stats_m(), [y.sample_count() as u64, y.read_failures() as u64, 1, y.charge_ma_us() as u64]);
     let m_writes = KIT_CHIP.with(|c| c.borrow().1.writes.clone());
     assert_eq!(m_writes, y_bus.writes, "the same register writes");
 }
@@ -128,4 +142,15 @@ fn entry_without_i2c_is_refused() {
     let g = [Grant { kind: grant::MMIO, handle: 1 }];
     // SAFETY: one grant.
     assert_eq!(unsafe { azos_ina219_az::azmod_entry(g.as_ptr(), 1) }, -1);
+}
+
+/// **Mutant** `ina219-module-guesses-row`: the module starts with a calibration of its own.
+#[test]
+fn module_without_row_refuses() {
+    let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    KIT_CHIP.with(|c| *c.borrow_mut() = (9, Chip { no_row: true, ..Chip::default() }));
+    let g = [Grant { kind: grant::I2C, handle: 9 }];
+    // SAFETY: one grant.
+    assert_eq!(unsafe { azos_ina219_az::azmod_entry(g.as_ptr(), 1) }, -2);
+    assert!(KIT_CHIP.with(|c| c.borrow().1.writes.is_empty()), "nothing was written to the chip");
 }

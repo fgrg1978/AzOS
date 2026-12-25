@@ -51,6 +51,11 @@ pub const ERDP: usize = 0x18;
 
 pub const IMAN_IP: u32 = 1 << 0;
 pub const IMAN_IE: u32 = 1 << 1;
+/// IMOD for one interrupt in `ns` at most: the interval counts 250 ns (xHCI 1.2, 5.5.2.2).
+pub const fn imod(ns: u32) -> u32 {
+    let n = ns / 250;
+    if n > 0xffff { 0xffff } else { n }
+}
 /// ERDP bit 3: Event Handler Busy, write 1 to clear.
 pub const ERDP_EHB: u64 = 1 << 3;
 
@@ -86,11 +91,15 @@ pub const PORTSC_NEUTRAL: u32 = PORTSC_CCS | PORTSC_OCA | PORTSC_PLS_MASK | PORT
 
 /// U0. RxDetect, just below, is a USB 3 port with nothing attached.
 pub const PLS_U0: u32 = 0;
+pub const PLS_U3: u32 = 3;
 pub const PLS_RXDETECT: u32 = 5;
 pub const PLS_POLLING: u32 = 7;
+pub const PLS_RESUME: u32 = 15;
 
 /// Extended capability id: USB Legacy Support (the BIOS/OS ownership handoff).
 pub const XCAP_LEGACY: u32 = 1;
+/// Extended capability id: USB Debug Capability.
+pub const XCAP_DEBUG: u32 = 10;
 /// USBLEGSUP ownership semaphores, BIOS then OS.
 pub const LEGSUP_BIOS_OWNED: u32 = 1 << 16;
 pub const LEGSUP_OS_OWNED: u32 = 1 << 24;
@@ -122,6 +131,8 @@ pub struct Caps {
     pub rtsoff: usize,
     /// Byte offset of the first extended capability (HCCPARAMS1.xECP, in dwords). 0: none.
     pub xecp: usize,
+    /// HCCPARAMS1.MaxPSASize: an endpoint's stream array has `2^(n + 1)` entries at most. 0: no streams.
+    pub max_psa: u8,
 }
 
 impl Caps {
@@ -154,6 +165,7 @@ impl Caps {
             dboff: (dboff & !3) as usize,
             rtsoff: (rtsoff & !0x1f) as usize,
             xecp: (hcc1 >> 16) as usize * 4,
+            max_psa: (hcc1 >> 12 & 0xf) as u8,
         }
     }
 

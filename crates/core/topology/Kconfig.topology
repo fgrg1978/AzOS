@@ -8,7 +8,7 @@
 
 choice
     prompt "Capability topology source"
-    default TOPOLOGY_SOURCE_SIGNED_REQUIRED if !BOARD_QEMU
+    default TOPOLOGY_SOURCE_SIGNED_REQUIRED if !BOARD_QEMU || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     default TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN
     help
       Where the boot takes the capability topology from: the rows every
@@ -50,9 +50,15 @@ choice
       $AZOS_OUT/build/disk-board-fleet.img; without TOPOLOGY_PRIVKEY_PATH they
       refuse. "Signed if present" on BOARD_QEMU (development and the gate),
       where one disk is booted by kernels with different built-in
-      topologies. The signed-or-built-in
-      source is for development builds only: tools/lint/check_presets.py
-      refuses a defconfig that has it without BUILD_TYPE_DEV.
+      topologies, except under SECURITY_SEPARATION_STATIC and
+      SECURITY_CONFIDENTIAL: there a missing or altered set stops the
+      boot as on a board, and the system volume `make build` makes for
+      `make qemu` carries the set, bound to the volume and signed with
+      TOPO_PRIV (the TEST key unless given). For any other board `make
+      build` signs it with TOPOLOGY_PRIVKEY_PATH or refuses. The signed-
+      or-built-in source is for development builds only:
+      tools/lint/check_presets.py refuses a defconfig that has it
+      without BUILD_TYPE_DEV.
 
       Cost, instructions at the topology install (QEMU virt, -icount
       shift=0, -smp 1, the gate's 19-row topology),
@@ -251,10 +257,11 @@ config TOPOLOGY_FLOOR_SECTOR
     default 3
     help
       Index in the reserved tail past the FAT32 volume
-      (kernel/src/reserved_tail.rs, 8 sectors) of the "KTPF" floor record
+      (kernel/src/reserved_tail.rs, 16 sectors) of the "KTPF" floor record
       (crates/core/topology/src/device_record.rs) and of the "KACC" account
       record beside it (accounts.rs). 0 is the link key, 1 the entropy seed,
-      2 the device record; 3..7 are free. Change it only to move it off a
+      2 the device record; 3..7 are free, and the second copies of the
+      device record and of this sector are 10 and 11. Change it only to move it off a
       sector another feature of your build claims, and give
       tools/sign/device_provision.py --topo-sector the same value.
 
@@ -294,7 +301,7 @@ config TOPOLOGY_CAPS_MAX_KB
     int "Largest CAPS.TOM the boot reads (KiB)"
     range 1 4096
     default 8   if HWCLASS_EMBEDDED
-    default 16  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 32  if (HWCLASS_SBC || HWCLASS_DESKTOP)
     default 256 if HWCLASS_SERVER
     help
       The buffer CAPS.TOM is read into (kernel/src/boot/topology.rs). It
@@ -304,7 +311,9 @@ config TOPOLOGY_CAPS_MAX_KB
 
       Cost: this many KiB of .bss on riscv64 and aarch64 alike, whether or
       not the volume carries the file (also under TOPOLOGY_SOURCE_BUILTIN).
-      Size it from your file: each row and each grant takes room in it.
+      Size it from your file: each row and each grant takes room in it, and
+      each login added to it later. `make topology-files` writes no file
+      larger than this.
 
 config TOPOLOGY_SCHED_MAX_KB
     int "Largest SCHED.TOM the boot reads (KiB)"
@@ -362,7 +371,7 @@ config TOPOLOGY_MAX_PIPELINES
 config TOPOLOGY_MAX_DEVICE_ROWS
     int "[device.NAME] rows a topology may declare"
     range 1 255
-    default 16 if HWCLASS_EMBEDDED
+    default 24 if HWCLASS_EMBEDDED
     default 32
     help
       Size of the device row table (MAX_DEVICE_ROWS):
@@ -420,7 +429,8 @@ config TOPOLOGY_SIGNER_WARRANTS_TOTAL
     help
       Size of the pool behind the signers' `warrants = ["kind:prefix", ...]`
       lists (types.rs, SIGNER_WARRANTS_TOTAL): the ceiling of what each
-      signer's packages may ask for. A package row holding a grant no entry
+      signer's packages may ask for. The names in `classes = [...]` take entries
+      of the same pool. A package row holding a grant no entry
       of its signer covers is refused. More entries than the pool holds are
       refused by the parser.
 
@@ -508,10 +518,10 @@ config TOPOLOGY_MAX_SWAPS
     default 1
     help
       Size of the swap table (types.rs, MAX_SWAPS): each
-      `[swap.NAME]` row names either the partition (1 to 16, the block
-      layer's partition table) that holds a swap area, used by one row of the
-      swap and volume tables together, or a read-write azvol `[volume.NAME]`
-      row, named by one swap row at most. More rows are refused.
+      `[swap.NAME]` row names either the partition, by its GPT GUID, that
+      holds a swap area, used by one row of the swap and volume tables
+      together, or a read-write azvol `[volume.NAME]` row, named by one swap
+      row at most. More rows are refused.
 
       Cost: RAM per entry, either ISA.
 
@@ -816,6 +826,132 @@ config TOPOLOGY_MAX_USB_RULES
 
       Cost: RAM per entry, either ISA.
 
+config TOPOLOGY_MAX_SENSORS
+    int "[sensor.NAME] rows (sensor chips) a topology may declare"
+    range 1 32
+    default 8 if HWCLASS_EMBEDDED
+    default 16
+    help
+      Size of the sensor table (types.rs, MAX_SENSORS): each
+      `[sensor.NAME]` row names a part and how it is wired: its bus and
+      address, its serial line, its shunt. More rows are refused.
+
+      Cost: RAM per entry, either ISA.
+
+menu "Sensor chips of the built-in topology"
+
+comment "A signed CAPS.TOML replaces these rows; a chip with no row is not started"
+
+config SENSOR_MPU6050_BUS
+    int "MPU-6050 (IMU): I2C bus"
+    range 0 255
+    default 0
+
+config SENSOR_MPU6050_ADDR
+    hex "MPU-6050 (IMU): address (0: the board has none)"
+    range 0x0 0x77
+    default 0x68 if USE_ROBOT
+    default 0x0
+    help
+      The part's AD0 pin selects 0x68 or 0x69. The built-in topology
+      declares `[sensor.imu]` with it. An image with the simulated I2C
+      devices (I2C_SIM) declares those instead, whatever these options say.
+
+config SENSOR_BMP280_BUS
+    int "BMP280 (barometer): I2C bus"
+    range 0 255
+    default 0
+
+config SENSOR_BMP280_ADDR
+    hex "BMP280 (barometer): address (0: the board has none)"
+    range 0x0 0x77
+    default 0x76 if USE_ROBOT
+    default 0x0
+    help
+      The part's SDO pin selects 0x76 or 0x77. The built-in topology
+      declares `[sensor.barometer]` with it.
+
+config SENSOR_ADS1115_BUS
+    int "ADS1115 (converter): I2C bus"
+    range 0 255
+    default 1
+
+config SENSOR_ADS1115_ADDR
+    hex "ADS1115 (converter): address (0: the board has none)"
+    range 0x0 0x77
+    default 0x0
+    help
+      0x48 to 0x4b, by the part's ADDR pin. The built-in topology declares
+      `[sensor.adc]` with it. The robot's battery voltage and the `Adc`
+      interface read this part; without a row both have no reading.
+
+config SENSOR_INA219_BUS
+    int "INA219 (power monitor): I2C bus"
+    range 0 255
+    default 1
+
+config SENSOR_INA219_ADDR
+    hex "INA219 (power monitor): address"
+    range 0x8 0x77
+    default 0x40
+    help
+      0x40 to 0x4f, by the part's A0 and A1 pins. The grant of its ring-3
+      driver (INADRV.ELF) names this device.
+
+config SENSOR_INA219_SHUNT_UOHM
+    int "INA219 (power monitor): shunt resistor in micro-ohms (0: not declared)"
+    range 0 100000000
+    default 0
+    help
+      The resistor the current is measured across: 100000 for the 0.1 ohm
+      of the common breakout boards. There is no default, because another
+      value gives a current that looks right and is not. With 0 the built-in
+      topology has no `[sensor.power]` row and the monitor is not started.
+
+config SENSOR_INA219_MAX_CURRENT_MA
+    int "INA219 (power monitor): largest current the board draws (mA)"
+    range 1 1000000
+    default 3200
+    help
+      Sets the resolution of the current. At this current the shunt must
+      drop between 20.5 and 320 mV, the part's range: 3200 mA across 0.1 ohm
+      is 320 mV. A pair outside it does not build, and a signed row
+      with it is refused.
+
+config SENSOR_GNSS_UART
+    int "Satellite receiver (NMEA): serial port"
+    range 2 3
+    default 2
+    help
+      The port of the `Uart` interface the receiver is on. `uart.2` is the
+      USB serial line (USB_CDC); `uart.1` is the emergency stop's on a
+      robot.
+
+config SENSOR_GNSS_BAUD
+    int "Satellite receiver (NMEA): line rate (0: the board has none)"
+    range 0 921600
+    default 0
+    help
+      9600 is what most receivers start with; it also bounds how much of
+      the line is read. The built-in topology declares `[sensor.gnss]` with
+      it. The device plugged into that port is then believed for the
+      position, and its time may correct the wall clock: name which device
+      may be there with a `[usb.NAME]` row. With 0 no serial device is a
+      receiver, and a USB serial line stays free for the console.
+
+config SENSOR_GNSS_PPS_GPIO
+    int "Satellite receiver: GPIO line of its pulse per second (0: not wired)"
+    range 0 63
+    default 0
+    help
+      A line of the board's GPIO controller that rises at the start of each
+      second. Each edge is stamped in its interrupt, so the receiver's time
+      is good to the interrupt's delay instead of to the second a sentence
+      may be late. Needs a controller whose interrupts the kernel serves
+      (JH7110, SpacemiT K1); on another board the sentence's time is used.
+
+endmenu
+
 config TOPOLOGY_GUEST_PASSTHROUGH
     int "Devices one [guest.NAME] row may pass through"
     range 1 16
@@ -858,6 +994,19 @@ config TOPOLOGY_INLINE_FIELDS_MAX
       may hold (kind, target, perm, transfer, ops are the five in use). More
       are refused. Cost: parser stack per field, either ISA.
 
+config POWER_SERVICE_START
+    bool "Start the power service at boot"
+    depends on USERSPACE_POWER && USERSPACE_COMPMGR
+    default y if X86_POWER_KEY || GPIO_POWER_KEY || ENERGY
+    help
+      The component manager starts `POWER.ELF`, which stays resident as
+      `power serve` with the preset of the topology's `[energy] mode`: it
+      answers the power key, applies the energy profile and gives the
+      devices their idle timeouts. The shell's `power` tool runs beside it.
+      n: nothing answers the power key until someone runs `power serve`.
+
+      Cost: one resident task and its frame budget.
+
 config TOPOLOGY_IMAGE_PATH_MAX
     int "Longest image path of a task row (bytes)"
     range 17 160
@@ -865,7 +1014,7 @@ config TOPOLOGY_IMAGE_PATH_MAX
     default 64
     help
       MAX_IMAGE_PATH_LEN: the longest `image = "/path"` of a `[task.NAME]`
-      row (topology format minor 5); longer is refused when the topology is
+      row (topology format minor 7); longer is refused when the topology is
       read. The component manager receives the path in the introspection
       view, whose strings stop at 160 bytes, so the range does too. No RAM
       cost in the topology (the path borrows from the file buffer); the
@@ -900,9 +1049,12 @@ config COMPMGR_SPAWN_FRAMES
     range 1 65536
     default 16 if AARCH64_PAGE_64K
     default 32 if AARCH64_PAGE_16K
+    default 112 if ARCH_AARCH64
     default 64
     help
       Native frames for COMPMGR.ELF's load segments, stack and page tables.
+      The span from the first segment to the last counts, gaps included: on
+      aarch64 the segments are linked 64 KiB apart.
       The kernel build checks the linked image against this ceiling. The
       built-in row also reserves the largest components view.
 
@@ -961,6 +1113,15 @@ config MCPD_WORK_PAGES
     int "MCPD.ELF codec heap and proposals (4 KiB working pages)" if USERSPACE_MCPD
     range 0 1048576
     default 96
+
+config ACPID_WORK_PAGES
+    int "ACPID.ELF namespace and values (4 KiB working pages)" if USERSPACE_ACPID
+    range 0 1048576
+    default 1024
+    help
+      The nodes of the firmware's namespace, the values its methods build
+      and the results kept for callers. A PC's tables make some thousands
+      of nodes; past the limit the service ends and is started again.
 
 config AUDIOD_WORK_PAGES
     int "AUDIOD.ELF mappings for stream queues and arenas (4 KiB working pages)" if USERSPACE_AUDIOD

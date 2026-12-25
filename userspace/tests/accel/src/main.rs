@@ -32,9 +32,7 @@ static mut CMDS: Region<RING_BYTES> = Region([0; RING_BYTES]);
 static mut DONE: Region<RING_BYTES> = Region([0; RING_BYTES]);
 static mut ARENA: Region<ARENA_BYTES> = Region([0; ARENA_BYTES]);
 static mut SERVER: Option<Server<Soft, CONTEXTS>> = None;
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut STACK: Stack = Stack([0; 16384]);
+static STACK: sys::Claim<sys::thread::Stack<16384>> = sys::Claim::new(sys::thread::Stack::new());
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn say(s: &[u8], nums: &[(&[u8], u64)]) {
@@ -199,8 +197,7 @@ pub extern "C" fn _start() -> ! {
     }
     say(b"attached", &[(b"mem", ARENA_BYTES as u64), (b"slice_us", at.slice_us as u64)]);
 
-    let top = core::ptr::addr_of_mut!(STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(driver, top, 0, core::ptr::null_mut()).is_err() {
+    if STACK.take().is_none_or(|s| sys::thread::create(driver, s, 0).is_err()) {
         fail(b"no thread for the driver");
     }
     let mut c = Client { cmds: at.cmds, done: at.done, slept: 0 };

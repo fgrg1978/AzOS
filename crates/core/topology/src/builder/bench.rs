@@ -9,6 +9,12 @@ const TASK_VSBENCH_IMAGE: &[u8] = b"VSBENCH.ELF";
 /// `ctxsw-loaded` lane forks, and a peer of an earlier lane still exiting.
 const VSBENCH_INSTANCES: u16 = 6;
 
+/// The `nicq` lanes' grant, which the autorun row holds as it does the program's others: the queue of the second NIC. It is named by
+/// the order the NICs came up in, which a bench boot fixes.
+pub(super) const NIC_QUEUE: bool = cfg!(feature = "vsbench-row") && azos_limits::NET_NIC_QUEUES && azos_limits::NET_NICQ_ETH_NAMES;
+pub(super) const NIC_QUEUE_CAP: CapSpec<'static> =
+    CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(b"nicq.eth1.0"), transfer: false, actuator: false, ops: 0 };
+
 /// `VSBENCH.ELF`'s row under feature `vsbench-row`: the peers it forks are
 /// instances of it. Class and priority are the `autorun` row's, which also
 /// still gives the program its capabilities.

@@ -117,8 +117,8 @@ impl Env for Kernel {
 
     fn dev_open(&mut self, params: Params) -> Result<DevMem, u32> {
         let geo = params.check()?;
-        let slots = server::slots_for(sys::PAGE_SIZE).ok_or(azos_devif::outcome::FAULT)?;
-        let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::PAGE_SIZE);
+        let slots = server::slots_for(sys::page_size()).ok_or(azos_devif::outcome::FAULT)?;
+        let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::page_size());
         let (Some(ready), Some(done), Some(arena)) = (
             make(1, azos_abi::syscall_nr::SHM_KIND_ANON),
             make(1, azos_abi::syscall_nr::SHM_KIND_ANON),
@@ -286,9 +286,7 @@ fn reserve_mixer_time() -> i64 {
     r.map_or_else(|e| -i64::from(e.code()), |()| 0)
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 16384]);
-static mut PUMP_STACK: Stack = Stack([0; 16384]);
+static PUMP_STACK: sys::Claim<sys::thread::Stack<16384>> = sys::Claim::new(sys::thread::Stack::new());
 
 extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
     let me = pi_self();
@@ -342,9 +340,7 @@ pub extern "C" fn _start() -> ! {
         Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), dev: None }, limits);
         *SHARED.up.get() = true;
     }
-    // The pump thread's stack alone. The top is 16-aligned.
-    let top = core::ptr::addr_of_mut!(PUMP_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(pump_thread, top, 0, core::ptr::null_mut()).is_err() {
+    if PUMP_STACK.take().is_none_or(|s| sys::thread::create(pump_thread, s, 0).is_err()) {
         sys::println(b"[audiod] FAILED: no thread for the pump");
         sys::exit(1);
     }

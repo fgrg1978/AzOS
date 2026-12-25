@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Resolve a `DtThermal` into a `Thermal`.
 //!
-//! A zone is dropped when its sensor does not resolve, or when no trip is left.
+//! A zone is dropped when its sensor does not resolve.
 //! An unknown trip type is dropped along with every map that names it.
 //!
 //! `cooling-device = <&cpuN min max>` is a CPU, numbered by its slot in
@@ -18,9 +18,12 @@
 //! A `regulator-fixed` GPIO `fan-supply` is a switched supply. Fan states clamp
 //! to the fan's table. A falling duty table drops that fan and every map that
 //! names it. A bad map leaves the zone, so `critical` still applies.
+//!
+//! The firmware wrote the tree, so what it may ask for is bounded ([`Bounds`]):
+//! no trip, delay or missing trip in it turns the protection off.
 
 use azos_dtb::{
-    DtThermal, DtZone, DT_THERMAL_NO_LIMIT, DT_TRIP_ACTIVE, DT_TRIP_CRITICAL, DT_TRIP_HOT, DT_TRIP_PASSIVE,
+    DtThermal, DtTrip, DtZone, DT_THERMAL_NO_LIMIT, DT_TRIP_ACTIVE, DT_TRIP_CRITICAL, DT_TRIP_HOT, DT_TRIP_PASSIVE,
 };
 use azos_energy::model::EnergyModel;
 use azos_energy::thermal::{CoolingMap, Thermal, ThermalFault, Trip, TripKind, Zone, MAX_TRIPS};
@@ -42,14 +45,34 @@ struct Fans {
     of_node: [Option<u8>; DT_FANS],
 }
 
+/// The least a tree may give as a critical trip, milli-degrees: under it a machine at a normal
+/// temperature would power off at every boot. The x86_64 package's Kconfig trip has the same floor.
+pub const CRITICAL_MIN_MDEG: i32 = 60_000;
+
+/// The critical trip of a SoC with no maker's figure in this tree, milli-degrees.
+pub const CRITICAL_MAX_DEFAULT_MDEG: i32 = 125_000;
+
+/// The most a tree may ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    /// Highest trip temperature, and the critical trip of a zone with none, milli-degrees.
+    pub critical_max_mdeg: i32,
+    /// Longest time between two reads, milliseconds (Kconfig `THERMAL_POLL_MAX_MS`).
+    pub poll_max_ms: u32,
+}
+
 /// What [`build`] kept, and the counts of what it left out.
 pub struct Built {
     /// Zones that made it in.
     pub thermal: Thermal,
-    /// Zones with no sensor, no trip left, or no room in [`Thermal`].
+    /// Zones with no sensor, or no room in [`Thermal`].
     pub zones_dropped: u8,
-    /// Trips whose `type` was not one of the four the framework knows.
+    /// Trips whose `type` was not one of the four the framework knows, or that [`trip_of`] refuses.
     pub trips_dropped: u8,
+    /// Temperatures and delays cut to the [`Bounds`].
+    pub bounded: u8,
+    /// Zones given a critical trip because the tree had none to use.
+    pub criticals_added: u8,
     /// Cooling entries naming an unknown CPU, a CPU in no domain, or an unknown trip.
     pub coolers_dropped: u8,
     /// The DTB reader, or a zone, ran out of room.
@@ -107,6 +130,24 @@ pub fn cpus_by_logical(dt: &mut DtThermal, logical: &dyn Fn(u64) -> Option<usize
     dt.n_cpus = n as u8;
 }
 
+/// `t` as the zone takes it, before the cut to [`Bounds`]. `None`: an unknown type, a hysteresis that reaches
+/// under 0 degrees and would never let go, or a critical trip under [`CRITICAL_MIN_MDEG`].
+fn trip_of(t: &DtTrip) -> Option<Trip> {
+    let kind = kind(t.kind)?;
+    let low = kind == TripKind::Critical && t.temp_mdeg < CRITICAL_MIN_MDEG;
+    let sticks = i64::from(t.hyst_mdeg) > i64::from(t.temp_mdeg);
+    (!low && !sticks).then_some(Trip { temp_mdeg: t.temp_mdeg, hyst_mdeg: t.hyst_mdeg, kind })
+}
+
+/// `v`, or `max` and one more in `cut`.
+fn at_most<T: Ord>(v: T, max: T, cut: &mut u8) -> T {
+    if v <= max {
+        return v;
+    }
+    *cut = cut.saturating_add(1);
+    max
+}
+
 fn cpu_of(dt: &DtThermal, phandle: u32) -> Option<usize> {
     if phandle == 0 {
         return None;
@@ -114,12 +155,14 @@ fn cpu_of(dt: &DtThermal, phandle: u32) -> Option<usize> {
     dt.cpus().iter().position(|&p| p == phandle)
 }
 
-/// Zones of `dt` over `model`. `resolve(sensor_phandle, cell)` is the board's sensor index.
-pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> Option<u8>) -> Built {
+/// Zones of `dt` over `model`, inside `bounds`. `resolve(sensor_phandle, cell)` is the board's sensor index.
+pub fn build(dt: &DtThermal, model: &EnergyModel, bounds: &Bounds, resolve: impl Fn(u32, u32) -> Option<u8>) -> Built {
     let mut b = Built {
         thermal: Thermal::new(),
         zones_dropped: 0,
         trips_dropped: 0,
+        bounded: 0,
+        criticals_added: 0,
         coolers_dropped: 0,
         truncated: dt.truncated,
         #[cfg(feature = "fan")]
@@ -153,12 +196,13 @@ pub fn build(dt: &DtThermal, model: &EnergyModel, resolve: impl Fn(u32, u32) -> 
             dt,
             dz,
             model,
+            bounds,
             sensor,
             &mut b,
             #[cfg(feature = "fan")]
             &fans,
         );
-        if zone.trips().is_empty() || b.thermal.push_zone(zone).is_err() {
+        if b.thermal.push_zone(zone).is_err() {
             b.zones_dropped = b.zones_dropped.saturating_add(1);
         }
     }
@@ -169,19 +213,27 @@ fn zone_of(
     dt: &DtThermal,
     dz: &DtZone,
     model: &EnergyModel,
+    bounds: &Bounds,
     sensor: u8,
     b: &mut Built,
     #[cfg(feature = "fan")] fans: &Fans,
 ) -> Zone {
     let mut zone = Zone::new(dz.name(), sensor);
-    zone.poll_passive_ms = dz.poll_passive_ms;
-    zone.poll_ms = dz.poll_ms;
+    zone.poll_passive_ms = at_most(dz.poll_passive_ms, bounds.poll_max_ms, &mut b.bounded);
+    zone.poll_ms = at_most(dz.poll_ms, bounds.poll_max_ms, &mut b.bounded);
+
+    // First, so a full table drops one of the tree's trips and not this one.
+    if !dz.trips().iter().filter_map(trip_of).any(|t| t.kind == TripKind::Critical) {
+        let _ = zone.push_trip(Trip { temp_mdeg: bounds.critical_max_mdeg, hyst_mdeg: 0, kind: TripKind::Critical });
+        b.criticals_added = b.criticals_added.saturating_add(1);
+    }
 
     // `None`: that DT trip was dropped.
     let mut index = [None::<u8>; MAX_TRIPS];
     for (i, t) in dz.trips().iter().enumerate() {
-        let pushed = kind(t.kind).and_then(|k| {
-            zone.push_trip(Trip { temp_mdeg: t.temp_mdeg, hyst_mdeg: t.hyst_mdeg, kind: k }).ok()
+        let pushed = trip_of(t).and_then(|t| {
+            let temp_mdeg = at_most(t.temp_mdeg, bounds.critical_max_mdeg, &mut b.bounded);
+            zone.push_trip(Trip { temp_mdeg, ..t }).ok()
         });
         match pushed {
             Some(n) => index[i] = Some(n),

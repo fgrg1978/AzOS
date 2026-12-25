@@ -77,7 +77,7 @@ pub(crate) fn hold_line(h: Handle, line: u32, target: u32) {
 /// Device `h` as a class registry names it: its handle and the occupancy of
 /// its slot (`azos_drv_base::instances::DeviceId`). The bus lock is taken from
 /// a driver op, which the bus calls with it released.
-#[cfg(feature = "gpio-soft-expander")]
+#[cfg(any(feature = "gpio-soft-expander", feature = "gpio-pl061"))]
 fn device_id(h: Handle) -> Option<azos_drv_base::instances::DeviceId> {
     hwbus::with(|b| b.get(h).map(|s| azos_drv_base::instances::DeviceId { handle: h.0, generation: s.generation() }))
 }
@@ -232,6 +232,8 @@ const SOC: Ops<Kernel> = PINNED;
 const RISCV_IOMMU: Ops<Kernel> = PINNED;
 #[cfg(feature = "iommu-smmuv3")]
 const SMMUV3: Ops<Kernel> = PINNED;
+#[cfg(feature = "iommu-virtio")]
+const VIRTIO_IOMMU: Ops<Kernel> = PINNED;
 
 // ── virtio-mmio ─────────────────────────────────────────────────────────
 
@@ -243,6 +245,8 @@ fn virtio_blk_probe(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
     book_live(h, true);
     if super::virtio_blk_irq_stage_ran() {
         super::wire_virtio_blk_irq();
+        // Back after an unbind, beside another boot disk: its partitions have names again, and need new grants.
+        azos_drv_block::blkdev::data_disk_back(azos_drv_block::queue::Bound::VirtioBlk);
     }
     Ok(())
 }
@@ -273,6 +277,7 @@ fn virtio_blk_unbind(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
         return Err(ProbeError::Busy);
     }
     blk::park(dev.base as usize).map_err(|()| ProbeError::Busy)?;
+    azos_drv_block::data_disks::device_gone(azos_drv_block::queue::Bound::VirtioBlk);
     if canary!("unbind-leaves-irq") {
         crate::kprintln!("[CANARY] unbind-leaves-irq: virtio-blk's unbind keeps its interrupt line");
         book_live(h, false);
@@ -386,6 +391,22 @@ fn virtio_net_pci_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
 #[cfg(feature = "pci")]
 const VIRTIO_NET_PCI: Ops<Kernel> = Ops { power: power(virtio_net_suspend, virtio_net_resume), ..bring_up(virtio_net_pci_probe) };
 
+/// Suspend and resume are the driver's own: a PCI function has no register window the bus could name it by.
+#[cfg(feature = "pci")]
+fn virtio_blk_pci_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
+    super::pci::probe_virtio_blk_pci(env.pci_fn(dev)?)
+}
+#[cfg(feature = "pci")]
+fn virtio_blk_pci_suspend(_: &mut KernelEnv<'_>, _: Handle, _: &Device) -> R {
+    azos_drv_virtio::virtio::blk::suspend().map_err(|()| ProbeError::Busy)
+}
+#[cfg(feature = "pci")]
+fn virtio_blk_pci_resume(_: &mut KernelEnv<'_>, _: Handle, _: &Device) -> R {
+    azos_drv_virtio::virtio::blk::resume().map_err(|()| ProbeError::Failed)
+}
+#[cfg(feature = "pci")]
+const VIRTIO_BLK_PCI: Ops<Kernel> = Ops { power: power(virtio_blk_pci_suspend, virtio_blk_pci_resume), ..bring_up(virtio_blk_pci_probe) };
+
 #[cfg(all(feature = "fb-generic", feature = "pci"))]
 fn virtio_gpu_pci_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
     super::pci::probe_virtio_gpu_pci(env.pci_fn(dev)?, dev)
@@ -449,6 +470,13 @@ fn i2c_lpss_cnl_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
 #[cfg(all(feature = "i2c-dw", feature = "pci"))]
 const I2C_LPSS_CNL: Ops<Kernel> = bring_up(i2c_lpss_cnl_probe);
 
+#[cfg(feature = "smbus-i801")]
+fn smbus_i801_probe(env: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
+    super::pci::probe_smbus(env.pci_fn(dev)?)
+}
+#[cfg(feature = "smbus-i801")]
+const SMBUS_I801: Ops<Kernel> = bring_up(smbus_i801_probe);
+
 // ── Board controllers: the node's window, mapped, to the driver ─────────
 
 // A second node for a one-controller driver is `Busy`. The GPIO window is
@@ -469,7 +497,7 @@ const GPIO: Ops<Kernel> = bring_up(gpio_probe);
 #[cfg(feature = "gpio-soft-expander")]
 fn gpio_soft_probe(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
     let dev = device_id(h).ok_or(ProbeError::Failed)?;
-    let ctrl = azos_drv_gpio::chips::register(dev, &azos_drv_gpio::expander::EXPANDER).map_err(|_| ProbeError::Busy)?;
+    let ctrl = azos_drv_gpio::chips::register_in(dev, &azos_drv_gpio::expander::EXPANDERS).map_err(|_| ProbeError::Busy)?;
     crate::kprintln!("[GPIO] soft expander: controller {}, {} pins ({} controllers registered)",
         ctrl, azos_drv_gpio::expander::PINS, azos_drv_gpio::chips::count());
     Ok(())
@@ -477,13 +505,42 @@ fn gpio_soft_probe(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
 #[cfg(feature = "gpio-soft-expander")]
 fn gpio_soft_unbind(_: &mut KernelEnv<'_>, h: Handle, _: &Device) -> R {
     let dev = device_id(h).ok_or(ProbeError::Failed)?;
-    azos_drv_gpio::chips::unregister(dev, &mut unbind_wait()).map(|_| ()).map_err(|e| {
+    azos_drv_gpio::chips::unregister_in(dev, &azos_drv_gpio::expander::EXPANDERS, &mut unbind_wait()).map(|_| ()).map_err(|e| {
         azos_records::kwarn!("[GPIO] the soft expander stays bound: {:?}", e);
         ProbeError::Failed
     })
 }
 #[cfg(feature = "gpio-soft-expander")]
 const GPIO_SOFT: Ops<Kernel> = Ops { probe: gpio_soft_probe, unbind: unbind(gpio_soft_unbind), power: Power::Stateless };
+
+// A PL061 node: its window, checked to be one, becomes the next GPIO controller (Kconfig GPIO_PL061), and the power key is armed
+// when the tree puts it there (GPIO_POWER_KEY). No unbind: the key is read from it. x86_64's power key is the ACPI button.
+#[cfg(any(feature = "gpio-pl061", feature = "gpio-power-key"))]
+fn gpio_pl061_probe(_: &mut KernelEnv<'_>, h: Handle, dev: &Device) -> R {
+    let base = super::hwbus::map_window(dev)?;
+    #[cfg(feature = "gpio-pl061")]
+    {
+        use azos_drv_gpio::pl061::{self, Pl061Error};
+        let id = device_id(h).ok_or(ProbeError::Failed)?;
+        let ctrl = azos_drv_gpio::chips::register_in_with(id, &pl061::PL061S, |chip| pl061::bring_up(chip, base)).map_err(|e| match e {
+            Pl061Error::NotPl061 => ProbeError::Failed,
+            Pl061Error::Register(_) => ProbeError::Busy,
+        })?;
+        crate::kprintln!("[GPIO] pl061 {:#x}: controller {}, {} pins", dev.base, ctrl, pl061::PINS);
+    }
+    let _ = h;
+    #[cfg(feature = "gpio-power-key")]
+    {
+        let key = crate::entry::aarch64::ext::power_key::attach(dev, base);
+        // A controller that serves its other pins stays, with the key or without.
+        if !cfg!(feature = "gpio-pl061") {
+            return key;
+        }
+    }
+    Ok(())
+}
+#[cfg(any(feature = "gpio-pl061", feature = "gpio-power-key"))]
+const GPIO_PL061: Ops<Kernel> = Ops { probe: gpio_pl061_probe, unbind: Unbind::Unsupported, power: Power::Stateless };
 
 #[cfg(all(any(feature = "starfive", feature = "spacemit"), any(feature = "board-io", feature = "fan")))]
 fn pwm_probe(_: &mut KernelEnv<'_>, _: Handle, dev: &Device) -> R {
@@ -630,8 +687,8 @@ azos_ktest::ktest_late! {
     fn driver_records_unbind_and_rebind_each_bound_driver() {
         use azos_drv_bus::hwbus::{Binding, State};
         let (mut n, mut refused, mut cycled_disk) = (0, false, false);
-        for i in 0..hwbus::MAX_DEVICES as u32 {
-            let h = Handle(i);
+        for i in 0..hwbus::MAX_DEVICES {
+            let Some(h) = hwbus::with(|b| b.at(i)) else { continue };
             let bound = hwbus::with(|b| match b.get(h) {
                 Some(s) if s.state == State::Bound => match s.binding {
                     Binding::Native(name) => Some(name),

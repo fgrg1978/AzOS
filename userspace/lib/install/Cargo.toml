@@ -1,0 +1,16 @@
+[package]
+name = "azos_install"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "What the installer (userspace/services/install) does to a disk, and in which order: the partition table it writes, the copy of the system's image, the read back, and what is told to the person. No I/O of its own. no_std; tested on the host (tests/host/install-tests). Standalone, not a member of the root workspace."
+
+[dependencies]
+azos_crypto = { path = "../../../crates/core/crypto" }
+azos_devif = { path = "../../../crates/core/devif" }
+# The partition reader the kernel names a disk's partitions with: its type GUIDs, its CRC and a disk's name.
+azos_drv_api = { path = "../../../crates/drivers/api" }
+
+# Standalone, like the userspace images (see Cargo.toml's exclude list).
+[workspace]

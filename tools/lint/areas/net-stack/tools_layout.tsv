@@ -8,3 +8,4 @@ gate	net_pair_smoke.sh	placed	-
 gate	netboot/	placed	-
 dev	tftp_serve.py	placed	-
 gate	ipv6_fw_row.sh	incoming	-
+gate	dns_peer.py	incoming	-

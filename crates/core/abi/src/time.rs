@@ -574,6 +574,14 @@ impl Default for ClockRateWords {
 /// Multiplier of a counter that already counts the clock's ticks.
 pub const COUNTER_MULT_ONE: u64 = 1 << 32;
 
+/// Rate of a counter that `mult` scales to a clock of `clock_hz`, to the nearest Hz; 0 for a `mult` of 0.
+pub const fn counter_hz(clock_hz: u64, mult: u64) -> u64 {
+    if mult == 0 {
+        return 0;
+    }
+    ((((clock_hz as u128) << 32) + mult as u128 / 2) / mult as u128) as u64
+}
+
 /// The scale from the counter ring 3 reads to the clock's ticks, the three
 /// words at `vdso::VDSO_COUNTER_BASE_OFFSET` of the vDSO page, on every ISA:
 /// `ticks = ticks_base + ((counter - counter_base) * mult) >> 32` (64 by 64

@@ -81,12 +81,12 @@ impl Placed {
         let region = rig.buffer(layout.total);
         // SAFETY: the mock's region is zeroed, page aligned and ours.
         let view = unsafe { View::create(region.cpu() as usize, layout) };
-        let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.window_len };
+        let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.slice_len() };
         let bridge = Bridge::new(rig.rings, window);
         let kernel = Rc::new(RefCell::new(Kernel { rig, rule, bridge, view, woke_driver: 0 }));
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         // SAFETY: the window of the region the mock allocated, used by nothing else here.
-        let mem = unsafe { WindowMemory::new(view.window(), layout.window_len) }.unwrap();
+        let mem = unsafe { WindowMemory::slices(&view) }.unwrap();
         let port = Port::new(view, KSys(kernel.clone()), mem, local);
         Placed { kernel, port, local }
     }
@@ -96,7 +96,7 @@ impl Placed {
         let view = *self.port.view();
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         // SAFETY: the same window, whose old user has stopped.
-        let mem = unsafe { WindowMemory::new(view.window(), view.layout.window_len) }.unwrap();
+        let mem = unsafe { WindowMemory::slices(&view) }.unwrap();
         self.port = Port::new(view, KSys(self.kernel.clone()), mem, local);
         self.local = local;
         self.port.hello()

@@ -34,6 +34,11 @@ pub(super) mod ns16550a {
         const { core::sync::atomic::AtomicU8::new(0) },
     ]);
 
+    azos_common::ro_hook! {
+        /// Bytes go here instead of a device ([`super::select_firmware_console`]). The registers are [`SINK`] then: always ready to send, never anything to read.
+        pub(super) static FIRMWARE: fn(u8);
+    }
+
     #[inline(always)]
     fn reg_addr(reg: usize) -> (usize, bool) {
         let p = PORT.load(Ordering::Relaxed);
@@ -138,9 +143,17 @@ pub(super) mod ns16550a {
         read_reg(REG_LSR) & LSR_DATA_READY != 0
     }
 
+    #[inline(always)]
+    fn send(b: u8) {
+        match FIRMWARE.get() {
+            Some(put) => put(b),
+            None => write_reg(REG_THR, b),
+        }
+    }
+
     pub fn putc_raw(c: u8) {
         while !can_write() {}
-        write_reg(REG_THR, c);
+        send(c);
     }
 
     const TX_FIFO_DEPTH: usize = azos_limits::UART_16550_TX_FIFO_DEPTH;
@@ -152,7 +165,7 @@ pub(super) mod ns16550a {
             while !can_write() {}
             let n = (bytes.len() - i).min(TX_FIFO_DEPTH);
             for &b in &bytes[i..i + n] {
-                write_reg(REG_THR, b);
+                send(b);
             }
             i += n;
         }
@@ -198,7 +211,7 @@ pub(super) mod ns16550a {
         }
         let n = src.len().min(TX_FIFO_DEPTH);
         for &b in &src[..n] {
-            write_reg(REG_THR, b);
+            send(b);
         }
         n
     }
@@ -241,6 +254,8 @@ pub(super) mod pl011 {
     // `!TXFF` is one free byte. The batch write uses TXFE, which means the FIFO can take a burst.
     const FR_TXFF: u32 = 1 << 5;
     const FR_TXFE: u32 = 1 << 7; // transmit FIFO completely empty
+    /// Nothing to send, nothing received: what the flags of [`super::arm_uart::SINK`] always say.
+    pub(super) const FR_IDLE: u32 = FR_TXFE | FR_RXFE;
     const FR_BUSY: u32 = 1 << 3; // FIFO or shift register still sending
 
     const LCRH_FEN:     u32 = 1 << 4;      // FIFOs on
@@ -478,11 +493,21 @@ pub(super) mod bcm2835_aux {
 /// ([`select_console`]). One relaxed load picks the back end on each call.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub(super) mod arm_uart {
-    use super::{bcm2835_aux as aux, pl011};
+    use super::{bcm2835_aux as aux, pl011, ConsoleUart, UART_BASE};
+    use core::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+
+    pub(super) static BASE: AtomicUsize = AtomicUsize::new(UART_BASE);
+    pub(super) static KIND: AtomicU8 = AtomicU8::new(ConsoleUart::Pl011 as u8);
+    /// The PL011's registers up to `ICR`, a word each of the kernel's own.
+    pub(super) static SINK: [AtomicU32; 18] = {
+        let mut regs = [const { AtomicU32::new(0) }; 18];
+        regs[6] = AtomicU32::new(pl011::FR_IDLE);
+        regs
+    };
 
     #[inline(always)]
     fn aux() -> bool {
-        super::CONSOLE_KIND.load(core::sync::atomic::Ordering::Relaxed) == super::ConsoleUart::Bcm2835Aux as u8
+        KIND.load(Ordering::Relaxed) == super::ConsoleUart::Bcm2835Aux as u8
     }
 
     pub fn init() { if aux() { aux::init() } else { pl011::init() } }
@@ -517,34 +542,37 @@ pub enum ConsoleUart {
     Bcm2835Aux = 1,
 }
 
+/// No console: the tree names none this kernel drives. The registers become [`arm_uart::SINK`], so output is dropped and
+/// nothing is read.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-static CONSOLE_BASE: AtomicUsize = AtomicUsize::new(UART_BASE);
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-static CONSOLE_KIND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(ConsoleUart::Pl011 as u8);
+pub fn select_no_console() {
+    select_console(core::ptr::addr_of!(arm_uart::SINK) as usize, ConsoleUart::Pl011);
+    NO_CONSOLE.store(true, Ordering::Relaxed);
+}
 
 /// Make the UART at `base` (a physical address the boot identity-maps as
-/// Device) of kind `kind` the console. Boot CPU only, before [`init`]. The
-/// device tree's `stdout-path` decides. Without one, the console stays the
-/// PL011 at `platform::hw::UART_BASE`.
+/// Device) of kind `kind` the console. Boot CPU only, before [`init`]. Without
+/// a call the console is the PL011 at `platform::hw::UART_BASE`, which only a
+/// boot with no device tree on a QEMU build may keep.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn select_console(base: usize, kind: ConsoleUart) {
-    CONSOLE_BASE.store(base, Ordering::Relaxed);
-    CONSOLE_KIND.store(kind as u8, Ordering::Relaxed);
+    arm_uart::BASE.store(base, Ordering::Relaxed);
+    arm_uart::KIND.store(kind as u8, Ordering::Relaxed);
 }
 
 /// The console UART's register window, physical address. What the boot maps
-/// as a device window. On aarch64, the UART [`select_console`] chose.
+/// as a device window. On aarch64, the UART [`select_console`] chose, 0 when there is none.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline(always)]
 pub fn mmio_base() -> usize {
-    CONSOLE_BASE.load(Ordering::Relaxed)
+    if NO_CONSOLE.load(Ordering::Relaxed) { 0 } else { arm_uart::BASE.load(Ordering::Relaxed) }
 }
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[inline(always)]
 fn console_regs() -> azos_drvkit::Window {
-    // SAFETY: the boot maps [`mmio_base`] as a device window, and the console
-    // modules touch only their UART's registers in it.
-    unsafe { azos_drvkit::Window::new(mmio_base()) }
+    // SAFETY: the boot maps the UART's page as a device window, and the console
+    // modules touch only their UART's registers in it; or it is [`arm_uart::SINK`].
+    unsafe { azos_drvkit::Window::new(arm_uart::BASE.load(Ordering::Relaxed)) }
 }
 /// The console UART's register window: the one [`select_console`] chose.
 #[cfg(target_arch = "riscv64")]
@@ -556,9 +584,7 @@ pub fn mmio_base() -> usize {
     ns16550a::PORT.load(Ordering::Relaxed) & !(ns16550a::SHIFT | ns16550a::WIDE)
 }
 
-/// No console. The tree names none this kernel drives, on a machine whose
-/// RAM covers QEMU virt's UART window, so the default would store into
-/// memory. The registers become a word of the kernel's own. Line status
+/// No console: the tree names none this kernel drives. The registers become a word of the kernel's own. Line status
 /// always reads "transmitter empty, no data": output is dropped, nothing is
 /// read, and no device window is mapped ([`mmio_base`] is 0).
 #[cfg(target_arch = "riscv64")]
@@ -566,19 +592,27 @@ pub fn select_no_console() {
     use ns16550a::{DW, PORT, SINK};
     PORT.store(core::ptr::addr_of!(SINK) as usize, Ordering::Relaxed);
     DW.store(false, Ordering::Relaxed);
+    set_console_irq(0);
     NO_CONSOLE.store(true, Ordering::Relaxed);
 }
 
+/// The firmware's console, output only: [`select_no_console`], and each byte goes to `put`. Boot CPU only, before [`init`].
 #[cfg(target_arch = "riscv64")]
+pub fn select_firmware_console(put: fn(u8)) {
+    select_no_console();
+    ns16550a::FIRMWARE.set(put);
+}
+
+/// The registers are the kernel's own memory.
+#[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
 static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
 
 /// Make the 16550 at `base` (a physical address the boot maps as a device
 /// window) the console. Register `n` lives at `base + (n << reg_shift)`,
 /// 32 bits wide when `wide`, with the DesignWare LCR retry when `dw`.
-/// `irq` 0 means the node names none the boot reads, and line 10 stays.
-/// Boot CPU only, before [`init`]. Without a call the console stays QEMU
-/// virt's UART at `platform::hw::UART_BASE`, line 10. A window that is not
-/// 8-aligned, or a stride past 3, is refused.
+/// `irq` 0 means the node names none the boot reads: the console is polled.
+/// Boot CPU only, before [`init`]. A window that is not 8-aligned, or a
+/// stride past 3, is refused.
 #[cfg(target_arch = "riscv64")]
 pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32) -> bool {
     use ns16550a::{DW, PORT, SHIFT, WIDE};
@@ -587,9 +621,7 @@ pub fn select_console(base: usize, reg_shift: u8, wide: bool, dw: bool, irq: u32
     }
     PORT.store(base | reg_shift as usize | if wide { WIDE } else { 0 }, Ordering::Relaxed);
     DW.store(dw, Ordering::Relaxed);
-    if irq != 0 {
-        CONSOLE_IRQ.store(irq, Ordering::Relaxed);
-    }
+    set_console_irq(irq);
     true
 }
 /// COM1's port number. x86_64's console is port I/O, never mapped

@@ -39,5 +39,30 @@ host_job host_canary_row "console: unlisted command refused canary" shell-tests 
 gate_rows_sh_jail_writable_by_default_canary() {
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
 host_job host_canary_row "sh: an output redirection overwrites canary" sh-tests redirect-overwrites-canary output_redirects_only_add
+host_job mutant_row "sh: a memory limit rounded down canary" sh-limit-rounds-down
+host_job mutant_row "sh: a memory limit of 0 canary" size-zero-kept
+} # gate rows
+
+# gate-slot: usb_mount_row 90
+gate_rows_release_a_program_held_to_a_memory_limit_server() {
+# A person starts a program under a memory limit at the server preset's shell (tools/gate/preset_release.tsv),
+# on the preset's own machine. `limit --mem 64K hold 1M` holds the toolbox's `hold` to 64 KiB through the
+# handle its spawn gave; `hold` says its limit and asks for 1 MiB at once, and is refused, or the limit ends
+# it at a page it needed first (`limit pages`). Canary: `hold 1M` without the limit says the limit of its
+# own row, and is refused for that row, not for 64K.
+release_limit_row() { # release_limit_row <label> <arm|x86> <PASS|FAIL>
+    local s="limit --mem 64K hold 1M"
+    [ "$3" = PASS ] || s="hold 1M"
+    USH_PRESET=server USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|sh: hold: the" ushell_row "$1" "$2" - "$3" "$s
+echo status=\$?" 300 "re:^(hold: limit 64K, 1M refused|status=limit pages)"
+}
+par -s "release: a program held to a memory limit (server x86_64)" release_limit_row \
+    "release: a program held to a memory limit (server x86_64)" x86 PASS
+par -s "release: a program held to a memory limit (server x86_64) canary" release_limit_row \
+    "release: a program held to a memory limit (server x86_64) canary" x86 FAIL
+par -s "release: a program held to a memory limit (server aarch64)" release_limit_row \
+    "release: a program held to a memory limit (server aarch64)" arm PASS
+par -s "release: a program held to a memory limit (server aarch64) canary" release_limit_row \
+    "release: a program held to a memory limit (server aarch64) canary" arm FAIL
 } # gate rows
 

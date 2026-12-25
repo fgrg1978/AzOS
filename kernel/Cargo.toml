@@ -38,6 +38,8 @@ vdso-write-canary = ["azos_mm/vdso-write-canary"]
 vdso-code-unmap-canary = ["azos_mm/vdso-code-unmap-canary"]
 # SYSCALL_VDSO_ONLY: the call-site check accepts a trap from anywhere.
 vdso-entry-check-canary = ["azos_syscall/vdso-entry-check-canary"]
+# A kernel slowed on purpose: the speed alarm must be red on it.
+bench-slow-canary = ["azos_syscall/bench-slow-canary"]
 cow-reuse-canary = ["azos_mm/cow-reuse-canary"]
 cow-spurious-canary = ["azos_mm/cow-spurious-canary"]
 cow-shared-write-canary = ["azos_mm/cow-shared-write-canary"]
@@ -49,6 +51,7 @@ uaccess-mmio-canary = ["azos_mm/uaccess-mmio-canary"]
 # D3/L4: a capability derived from a revoked one is refused before the sweep
 # frees it; this canary skips that check (host row: tests/host/cap-tests).
 revoke-chain-canary = ["azos_caps/revoke-chain-canary"]
+opened-file-is-a-root-canary = ["azos_syscall/opened-file-is-a-root-canary"]
 # ktest `ram_fs_bound_refuses`: a full tmpfs entry table does not refuse (`crates/fs/Cargo.toml`).
 tmpfs-bound-canary = ["azos_fs/tmpfs-bound-canary"]
 threads-tls-canary = ["azos_sched/threads-tls-canary"]
@@ -60,6 +63,7 @@ aslr-fixed-seed-canary = ["azos_sched/aslr-fixed-seed-canary"]
 vdso-fixed-canary = ["azos_sched/vdso-fixed-canary"]
 aslr-no-seed-smoke = ["azos_sched/aslr-no-seed-smoke"]
 rodata-exec-canary = ["azos_sched/rodata-exec-canary"]
+user-bti-unguarded-canary = ["azos_sched/user-bti-unguarded-canary"]
 relro-writable-canary = ["azos_sched/relro-writable-canary"]
 exec-sig-handover-canary = ["azos_sched/exec-sig-handover-canary"]
 signal-sender-per-slot-canary = ["azos_sched/signal-sender-per-slot-canary"]
@@ -91,6 +95,7 @@ udp-recv-zero-canary = ["azos_net/udp-recv-zero-canary"]
 hosted-startup-canary = ["azos_syscall/hosted-startup-canary"]
 percpu-hazard-canary = ["azos_sched/percpu-hazard-canary"]
 kcall-atomic-canary = ["azos_syscall/kcall-atomic-canary"]
+notice-no-exec-canary = ["azos_syscall/notice-no-exec-canary"]
 call-deadline-handoff-canary = ["azos_syscall/call-deadline-handoff-canary"]
 call-wait-always-timed-canary = ["azos_syscall/call-wait-always-timed-canary"]
 call-abandon-answered-canary = ["azos_syscall/call-abandon-answered-canary"]
@@ -158,22 +163,20 @@ usb-deny-test = ["azos_topology/usb-deny-test"]
 usb-listed-test = ["azos_topology/usb-listed-test"]
 # Gate canary of the same row: every interface is admitted whatever the rows say.
 usb-admit-all-canary = ["azos_usb/canary-admit-all"]
+# Gate canaries of the `usb: attached drive ...` rows: its stream contexts are no
+# transfer rings, a drive that leaves stays, and one given up on is not reset.
+usb-stream-type-canary = ["azos_usb/canary-xhci-stream-type"]
+usb-unplug-canary = ["azos_usb/canary-unplug"]
+usb-give-up-canary = ["azos_usb/canary-give-up-uncharged"]
 topo-replay-canary = ["azos_topology/topo-replay-canary"]
 topo-floor-early-canary = ["azos_topology/topo-floor-early-canary"]
-# F4: irq-in-syscall-probe -- a syscall the ecall arm intercepts
-# before normal dispatch, which spins ~50 ms reading `time` while the timer
-# fires (-smp 1), to prove the O3.1 nested-trap fix in
-# kernel/src/entry/riscv64/asm/trap_entry.S (trap_return's sstatus-before-
-# sscratch ordering) actually closes the corruption window: it must FAIL
-# against the old asm with enable_all() on, and PASS against the fixed asm.
-# Opt-in only -- not part of `qemu` or any board feature.
-irq-in-syscall-probe = []
 # Native PCI/ECAM enumeration + virtio-pci modern
 # transport. QEMU `virt` (both ISAs; the built-in ECAM constants of
 # `main.rs` apply to the `qemu` board only), any tree with a
 # `pci-host-ecam-generic` node, and, with `pci-soc-host`, the VF2 and Pi 5
 # controllers. K1's root complex has no bring-up flow yet.
-pci = ["azos_drv_virtio/pci", "azos_pci"]
+# azos_usb: an xHCI the firmware runs is taken over whether or not a USB host is built.
+pci = ["azos_drv_virtio/pci", "azos_pci", "dep:azos_usb", "dep:azos_drvkit"]
 # Kconfig PCI_SOC_HOST: the SoC PCIe host controllers (JH7110 PLDA, BCM2712
 # brcmstb) brought up from the device tree before the enumeration, with their
 # clocks and resets from the SoC frameworks (kernel/src/boot/pci.rs).
@@ -253,8 +256,11 @@ usb-uvc = ["usb-hc", "camera", "azos_usb/uvc"]
 # Gate canary only: the virtio-net TX buffers are left out of the NIC's
 # translating domain; its first transmitted frame must be refused and logged.
 iommu-tx-canary = ["azos_drv_virtio/iommu-tx-canary"]
-iommu-riscv = ["pci", "azos_iommu", "dep:azos_drvkit"]
-iommu-smmuv3 = ["pci", "azos_iommu", "dep:azos_drvkit"]
+# azos_soc reads the host bridge's `iommu-map`.
+iommu-riscv = ["pci", "azos_iommu", "dep:azos_drvkit", "dep:azos_soc"]
+iommu-smmuv3 = ["pci", "azos_iommu", "dep:azos_drvkit", "dep:azos_soc"]
+# Beside the unit of the ISA's own, for a machine that has a hypervisor's instead.
+iommu-virtio = ["pci", "azos_iommu", "azos_drv_virtio/iommu"]
 iommu-vtd = ["pci", "azos_iommu", "dep:azos_drvkit"]
 iommu-amdvi = ["pci", "azos_iommu", "dep:azos_drvkit"]
 # Kconfig NET: network bring-up, the net-poll task and the network clients.
@@ -609,8 +615,8 @@ a64-bhb-vectors-skip-canary = []
 # Gate canary: `install_vectors` records no guest-exit clear; ktest `a64_bhb_guest_exit_clear_on_every_cpu` must fail on cortex-a72.
 a64-bhb-guest-exit-skip-canary = []
 # x86_64 machine check (`azos_arch::ext::mce`, `entry/x86_64/trap.rs`). The
-# smoke raises #MC with `int $18` at the end of the boot self-tests (QEMU
-# raises none): the handler must stop the actuators, record, name the check on
+# smoke raises #MC with `int $18` at the end of the boot self-tests (no bank
+# says why): the handler must stop the actuators, record, name the check on
 # the console and halt (row `x86_64: machine check`). `mce-cr4-canary` leaves
 # CR4.MCE clear (ktest `user_visible_state_is_set_on_every_cpu` goes red);
 # `mce-record-canary` skips the record (the row's `count=1` is missing);
@@ -677,6 +683,13 @@ rpi5 = ["azos_robot_drivers?/rpi5", "azos_drv_bus/rpi5", "i2c-dw"]
 # I2C is this IP default it on (crates/drivers/bus/Kconfig.i2c), and their features imply it, so
 # a board build never runs the simulated sensors.
 i2c-dw = ["azos_drv_bus/i2c-dw"]
+# Kconfig I2C_SIM: the simulated IMU, barometer and INA219 of a QEMU build with
+# no I2C controller driver; off, the buses answer nothing.
+i2c-sim = ["azos_drv_bus/i2c-sim", "azos_topology/sim-sensors"]
+# Kconfig SMBUS_I801: the SMBus of an Intel chipset as I2C bus 4 (crates/drivers/bus/src/smbus.rs).
+smbus-i801 = ["pci", "azos_drv_bus/smbus-i801"]
+# Gate canary (row "x86_64: SMBus lists the memory modules canary"): no transaction is started.
+smbus-no-start-canary = ["smbus-i801", "azos_drv_bus/smbus-no-start-canary"]
 rvv  = ["azos_arch/rvv", "azos_camera?/rvv"]
 # `dma-contig-canary`: the boot's first topology admission reserves its DMA
 # pool with one free frame in every pool-length taken (frames enough, no run
@@ -705,6 +718,9 @@ wcet = ["azos_wcet/wcet"]
 # Kconfig FW_DEVICE_TREE (every ISA but x86_64): the early boot parses the
 # firmware's device tree (`kernel/src/boot/early.rs`, `console_mode.rs`).
 fw-device-tree = []
+# Kconfig DTB_FROM_IMAGE: the tree of DTB_IMAGE_FILE, with the bounded facts of
+# the firmware's (`boot/dt_source.rs`; `kernel/build.rs` names the file).
+dtb-from-image = ["fw-device-tree"]
 
 # Kconfig DRV_INA219_PLACEMENT = kernel. The built-in topology declares no
 # INADRV.ELF row and the kernel places the INA219 in the kernel (`powermon.rs`):
@@ -733,7 +749,7 @@ buzzer-kernel = ["board-io", "azos_topology/buzzer-kernel"]
 # space (buzzer, INA219), run from a kernel task through the same kernel API
 # the syscall handlers call (`ring3_drv_smoke` in kernel/src/smokes/ring3_drv_smoke.rs). Booted
 # by the `drivers: buzzer` and `drivers: INA219 power monitor` rows.
-ring3-drv-smoke = ["qemu", "board-io"]
+ring3-drv-smoke = ["qemu", "board-io", "i2c-sim"]
 # Its canary: the buzzer row has no `start = true`, so nothing starts the
 # buzzer driver and `drivers: buzzer` must fail on "no ring-3 driver
 # registered" (the INA219 still starts and passes).
@@ -772,6 +788,8 @@ irq-reinit-probe = ["qemu"]
 # Kconfig GPIO_SOFT_EXPANDER: a soft expander on the hardware bus, a second
 # GPIO controller (gate rows "ktest gpio two controllers").
 gpio-soft-expander = ["azos_drv_gpio/soft-expander"]
+# Kconfig GPIO_PL061: ARM PL061 GPIO controllers on the hardware bus (QEMU aarch64 virt).
+gpio-pl061 = ["azos_drv_gpio/pl061"]
 # Canary: a gpio badge is stamped without its controller (ktest
 # `gpio_two_controllers_serve_one_interface` goes red).
 gpio-badge-canary = ["azos_devif/badge-without-controller-canary"]
@@ -912,13 +930,6 @@ syscall-abi-canary = []
 rv-sum-entry-canary = []
 # Capability tables come from a cache of another type: the `cap table cache` ktest goes red.
 cap-table-cross-type-canary = ["azos_caps/cap-table-cross-type-canary"]
-# F4: irq-in-syscall-probe -- a syscall the ecall arm intercepts
-# before normal dispatch, which spins ~50 ms reading `time` while the timer
-# fires (-smp 1), to prove the O3.1 nested-trap fix in
-# kernel/src/entry/riscv64/asm/trap_entry.S (trap_return's sstatus-before-
-# sscratch ordering) actually closes the corruption window: it must FAIL
-# against the old asm with enable_all() on, and PASS against the fixed asm.
-# Opt-in only -- not part of `qemu` or any board feature.
 # Canary: the ext4 mount takes the server's short read as it comes; the QEMU
 # row's size check must fail.
 # Leave the vDSO's rdtime flag clear, so libsys `uptime()` traps.
@@ -1045,10 +1056,6 @@ kmem-cache-cross-type-canary = ["azos_mm/kmem-cache-cross-type-canary"]
 # A private anonymous page's fault believes the leaf over its object's slot:
 # the ktest `anon_fault_decides_from_the_slot_not_the_leaf` goes red.
 mm-pte-truth-canary = ["azos_mm/mm-pte-truth-canary"]
-# A demand fault the Domain's limit refused is killed as SIGSEGV with no
-# record (crates/core/syscall/src/trap/fault.rs): trap-tests
-# `a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such` fails.
-mm-quota-as-segv-canary = ["azos_syscall/mm-quota-as-segv-canary"]
 # Gate canary (x86_64, ktest): see `crates/core/mm/Cargo.toml`.
 kheap-token-canary = ["azos_mm/kheap-token-canary"]
 # The heap guard's quarantine checks for room and pushes in two critical
@@ -1106,6 +1113,8 @@ board-image = ["azos_caps/board-image", "azos_topology/board-image"]
 # kernel/build.rs derives the linker-script page alignment from them.
 page-16k = ["azos_arch_api/page-16k", "azos_caps/page-16k"]
 page-64k = ["azos_arch_api/page-64k", "azos_caps/page-64k"]
+# aarch64: Kconfig A64_VA_48. kernel/build.rs links the upper half where these bits put it.
+va-48 = ["azos_arch_api/va-48"]
 # Kconfig PT_PROTECTION (derived from the per-ISA key choice, X86_PKS): the kernel
 # half's tables come from a pool the kernel write-protects from itself, written
 # in a window `pt_set` opens (azos_mm::ptprot).
@@ -1162,7 +1171,7 @@ use-robot = [
     "dep:azos_behavior", "dep:azos_robot", "dep:azos_safety_core", "dep:azos_robot_sensors",
     "dep:azos_flight", "dep:azos_nav", "dep:azos_gps",
     "dep:azos_imu", "dep:azos_baro", "dep:azos_ahrs",
-    "dep:azos_telemetry", "dep:azos_robot_bench",
+    "dep:azos_robot_bench",
     "dep:azos_camera", "dep:azos_robot_drivers", "camera",
     "azos_syscall/use-robot", "board-io", "kill-switch",
 ]
@@ -1425,6 +1434,9 @@ blk-lock-wait-canary = ["lat-fat", "azos_drv_virtio/blk-lock-wait-canary"]
 # recorder treats every caller as non-RT, so rt-motor's durable SAFE STOP
 # record flushes in rt-motor and the block layer must refuse it, naming it.
 rt-io-canary = ["azos_actuation/rt-flush-canary"]
+# A writer never looks at the latch again after its write (ktest
+# `effect_a_late_write_never_outlasts_the_stop`).
+stop-look-skipped-canary = ["azos_common/stop-look-skipped-canary"]
 # Canary: a port's timer source is accepted and never
 # armed; ipctest's phase P must then fail its timer check (gate rows
 # `portwait: ring-3 multi-source wait`, riscv64 and aarch64).
@@ -1449,6 +1461,7 @@ schedctl-no-move-canary = ["azos_syscall/schedctl-no-move-canary"]
 # A task holding a reservation does not pin its memory against reclaim.
 pin-reserved-canary = ["azos_sched/pin-reserved-canary"]
 rt-self-declare-unowned-canary = ["azos_sched/rt-self-declare-unowned-canary"]
+rt-admit-own-cpu-canary = ["azos_sched/rt-admit-own-cpu-canary"]
 rt-fp-admit-canary = ["sched-rt-util", "azos_sched/rt-fp-admit-canary"]
 rt-edf-canary = ["sched-rt-smoke", "azos_sched/rt-edf-canary"]
 dispatch-skip-class-canary = ["sched-rt-smoke", "azos_sched/dispatch-skip-class-canary"]
@@ -1577,10 +1590,17 @@ pkg-supersede-canary = ["azos_ota/pkg-supersede-canary"]
 # verifies and never applies it again: a new version that then fails leaves no component.
 pkg-park-canary = ["azos_ota/pkg-park-canary"]
 # Gate row (`disk: partition cap refused from ring 3`): the autorun
-# row is granted `disk.part.1` read/write, and a probe task reads captest's
+# row is granted a raw partition read/write, and a probe task reads captest's
 # out-of-partition refusal (`SAFETY_CAP_DENIED`, Disk) back off the flight
 # recorder. Booted only on the partitioned image `$AZOS_OUT/build/disk-parted.img`.
 disk-part-row = ["qemu", "use-robot", "azos_topology/disk-part-row"]
+# Kconfig BLK_INSTALL_TARGET: a blank disk is offered to a row that may ask a person for it.
+blk-install-target = ["azos_drv_block/install-target"]
+# Gate row `block: an installer's blank disk`: the autorun row may ask for one.
+disk-install-row = ["qemu", "use-robot", "blk-install-target", "azos_topology/disk-install-row"]
+# Gate row (`block: a data disk's partition by its GUID`): the autorun row is granted
+# `block.gpt.<GUID>` of the second disk the row boots with.
+disk-data-row = ["qemu", "use-robot", "azos_topology/disk-data-row"]
 # Vsbench diagnostic: per-phase cost of a backend file open/read/close
 # (crates/fs/src/census.rs). Never in a shipped build.
 file-census = ["azos_fs/file-census"]
@@ -1596,6 +1616,9 @@ fat-mutate-spin-canary = ["lat-fat", "lat-trace", "azos_fs/fat-mutate-spin-canar
 # interrupt line is wired: the `[VIRTIO-BLK] completions by interrupt` line
 # says NOT taken, and blk_irq_counts stays (0, 0).
 blk-poll-canary = ["azos_drv_virtio/blk-poll-canary"]
+# Gate row `x86_64: EFI unnamed boot function canary`, never in a real build: virtio-blk does not say which PCI function its
+# disk is behind, so the disk the firmware booted from is not taken.
+boot-part-silent-function-canary = ["azos_drv_virtio/boot-part-silent-function-canary"]
 # Gate canary: virtio-blk's command budget is wall-clock again (no stall credit).
 blk-stall-canary = ["azos_drv_virtio/blk-stall-canary"]
 # Gate canary: a virtio-blk discard sets `unmap`, which the device refuses.
@@ -1662,6 +1685,9 @@ ps2 = []
 # Kconfig USB_CDC_CONSOLE: the console over the CDC-ACM function
 # (kernel/src/boot/usb/console.rs); taps the console through its mirror hook.
 usb-cdc-console = ["usb-cdc", "azos_console/console-mirror"]
+# Kconfig USB_XHCI_DBC: the console over an xHCI's Debug Capability
+# (kernel/src/boot/usb/dbc.rs), through the same hook.
+usb-xhci-dbc = ["usb-xhci", "azos_console/console-mirror"]
 # Kconfig USB_UVC: the USB video class driver (crates/drivers/usb/src/class/uvc.rs)
 # as a producer of the frame class's pool of the camera pipeline
 # (kernel/src/tasks/cam_capture.rs, which `camera` compiles).
@@ -1700,6 +1726,8 @@ fb-generic = ["azos_fb"]
 # screen (FB_PANIC_SCREEN).
 fb-console = ["fb-generic", "azos_fb/console", "azos_console/console-mirror"]
 fb-panic-screen = ["fb-generic", "azos_fb/panic-screen"]
+# The kernel's own lines over whoever owns the screen (HMI_TRUSTED_PLANE).
+trusted-plane = ["fb-generic", "azos_fb/trusted-plane"]
 
 # ===== features: Virtualization and platforms =====
 # Kconfig RV_NO_BITMANIP: no bit-manipulation instruction in the image, not even
@@ -1724,13 +1752,16 @@ qemu-dev-keys = ["azos_topology/dev-key", "azos_ota/dev-module-key"]
 qemu-dev-scenarios = ["azos_topology/profile-actuation", "azos_topology/ring3-driver-start",
                       "azos_ipc/profile-actuation", "azos_gps?/simulated-fix"]
 # Relaxed timing bounds for QEMU emulation (timer ISR ~100x slower than hardware).
-qemu = ["azos_drv_base/qemu", "azos_wcet/qemu", "azos_net/qemu",
+qemu = ["azos_drv_base/qemu", "azos_gps?/qemu", "azos_wcet/qemu", "azos_net/qemu",
         # `qemu-devices`: the hardware bus rows that admit the QEMU machine's
         # devices (the disk the signed topology is read from, the NIC).
         "azos_topology/qemu-devices",
         "azos_actuation/qemu"]
 # Gate canary (riscv64): a Linux task's F/D state is never saved at a switch.
 riscv-fp-clean-canary = ["azos_arch/riscv-fp-clean-canary", "azos_topology/linux-abi-test"]
+# Never in a real build, and no canary of a row: the kernel of a fast repeat (tools/gate CI_FAST), which starts a changed
+# test program under the row of its name instead of refusing its digest.
+image-digest-skip-canary = ["azos_syscall/image-digest-skip-canary"]
 # Gate canary (riscv64): an illegal instruction on the boot hart just before `kernel_main`; `early_trap` reports and parks.
 early-trap-canary = []
 # Gate canary (riscv64): the same at the top of `_secondary_start`, before the hart's trap vector slot and boot root.
@@ -1738,11 +1769,12 @@ early-trap-secondary-canary = []
 # Gate canary (riscv64): `context_switch` keeps `sstatus.SUM`, so a task switched in while another
 # task's `UserAccess` window is open runs with user memory open: `rv_context_switch_clears_sum` goes not ok.
 rv-sum-switch-canary = []
-# Two riscv64 kernel tasks pinned to the SAME hart each fill v0-v31 with a
-# distinct pattern, yield to each other, then verify their own pattern
-# survived — a canary for the rvv_ctx_save/restore TID-vs-offset-120 bug
-# (arch/riscv/src/fp.rs). QEMU only, requires `rvv`.
+# Two riscv64 kernel tasks pinned to the SAME hart: one holds its v0-v31 pattern across the switches, the other
+# first finds the registers zero, then holds its own (arch/riscv/src/fp.rs). QEMU only, requires `rvv`.
 rvv-isolation-probe = []
+# Gate canary (riscv64): the vector registers are never zeroed at a switch or a region's end; the
+# `rvv-isolation-probe` row prints ISOLATION FAILED.
+rvv-scrub-canary = ["azos_arch/rvv-scrub-canary"]
 # O3.2 (PAN/SUM): touches a USER-tagged page from EL1/S-mode
 # OUTSIDE any UserAccess guard — must fault now that SPAN=0/SUM starts clear.
 pan-probe = []
@@ -1757,6 +1789,8 @@ a64-pan-unprobed-canary = []
 a64-early-trap-canary = []
 # The Raspberry Pi VideoCore mailbox (Kconfig RPI_FIRMWARE): power domains, and thermal.
 rpi-firmware = ["dep:azos_firmware", "dep:azos_drvkit"]
+# The power key a device tree puts on a PL061 (Kconfig GPIO_POWER_KEY).
+gpio-power-key = ["azos_drv_gpio/pl061", "dep:azos_soc", "dep:azos_drvkit"]
 # VF2-only DC8200 + Innosilicon HDMI TX framebuffer driver
 # (crates/drivers/display). Opt-in, not part of the `starfive` driver set: fixed
 # resolution (HDMI_WIDTH/HDMI_HEIGHT in config/arch/Kconfig.platform), no EDID
@@ -1819,6 +1853,10 @@ hyp-secondary-guard-probe = ["hyp-monitor-row"]
 [[bin]]
 name = "kernel"
 path = "src/main.rs"
+
+# The PC's I/O ports: the CMOS clock of kernel/src/boot/rtc.rs.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+azos_drv_base = { workspace = true, features = ["pc-ports"] }
 
 [dependencies]
 azos_memory_api = { path = "../crates/core/memory-api" }
@@ -1892,7 +1930,6 @@ azos_robot_sensors = { workspace = true, optional = true }
 azos_ahrs     = { workspace = true, optional = true }
 azos_gps       = { workspace = true, optional = true }
 azos_flight    = { workspace = true, optional = true }
-azos_telemetry = { workspace = true, optional = true }
 azos_nav       = { workspace = true, optional = true }
 azos_ota       = { workspace = true }
 azos_azmod     = { workspace = true, optional = true }

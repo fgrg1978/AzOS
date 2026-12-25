@@ -55,7 +55,7 @@ pub const OTA_OP_STATUS: u64 = 1;
 /// `Denied` when that slot failed secure-boot verification. Needs `WRITE`.
 pub const OTA_OP_ROLLBACK: u64 = 2;
 /// Switch to the whole-system set staged in the inactive slot (the installer,
-/// `pkg update`, stages it; `azos_ota::ota_update_switch` verifies it again and
+/// `azpkg update`, stages it; `azos_ota::ota_update_switch` verifies it again and
 /// flips the one BOOTMETA record; it applies at the next boot and confirms or
 /// rolls back with it). The value is the set's `sec_epoch`. `Denied` when the
 /// set is not valid, not admissible or no update key is installed, `Busy`

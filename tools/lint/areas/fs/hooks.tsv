@@ -3,3 +3,5 @@
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 crates/fs/src/vfs.rs	DELETE_GATE	-	trait-pending	FileSystem/BlockDev contract
 crates/fs/src/vfs.rs	NAME_GATE	-	trait-pending	FileSystem/BlockDev contract
+crates/fs/src/vfs_mount.rs	UNMOUNT_HOOK	-	trait-pending	FileSystem/BlockDev contract
+crates/fs/src/vfs_mount.rs	set_unmount_hook	kernel/src/boot/seams.rs	trait-pending	FileSystem/BlockDev contract

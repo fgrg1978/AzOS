@@ -320,6 +320,7 @@ mod tests {
             (N::LinkLoop, 40),
             (N::PeerReset, 104),
             (N::Unreachable, 113),
+            (N::TooDeep, errno::EMFILE),
         ] {
             assert_eq!(errno_of_status(s), e, "{s:?}");
         }
@@ -666,6 +667,12 @@ mod wait4_codes {
             (code::FAULT_ALIGNMENT, 135, 7),
             (code::FAULT_DEBUG, 133, 5),
             (code::FAULT_KERNEL, 134, 6),
+            (ExitNote::Faulted(FaultKind::Arithmetic).code(), 136, 8),
+            (ExitNote::Faulted(FaultKind::ShadowStack).code(), 139, 11),
+            (ExitNote::Faulted(FaultKind::TagCheck).code(), 139, 11),
+            (ExitNote::Faulted(FaultKind::PointerAuth).code(), 132, 4),
+            (ExitNote::Faulted(FaultKind::HardwareError).code(), 135, 7),
+            (ExitNote::Faulted(FaultKind::LandingPad).code(), if cfg!(target_arch = "aarch64") { 132 } else { 139 }, if cfg!(target_arch = "aarch64") { 4 } else { 11 }),
             (forced.code(), 137, 9),
             (code::LIMIT_PAGES, 137, 9),
             (breach.code(), 159, 31),
@@ -680,6 +687,16 @@ mod wait4_codes {
             assert_eq!(wait_status(c), c << 8);
         }
         assert_eq!(shell_code(ExitNote::exited(0x1_0105).code()), 5, "8 bits of a 16-bit code");
+    }
+
+    /// A note of a later ABI is a death, never a success. Mutation: answer `None` for it, and a crash reads as exit 0.
+    #[test]
+    fn unnamed_note_is_no_exit() {
+        for (word, sig) in [(2u32 << 28 | 7 << 16, 11), (2 << 28 | 68 << 16, 11), (2 << 28 | 129 << 16, 7), (4 << 28 | 9 << 16, 9), (7 << 28, 9), (15 << 28 | 1, 9)] {
+            let c = word as i32;
+            assert!(matches!(ExitNote::from_code(c), ExitNote::Other(_)), "{word:#x} has a name now: take another");
+            assert_eq!((shell_code(c), wtermsig(wait_status(c))), (128 + sig, Some(sig)), "{word:#x}");
+        }
     }
 
     #[test]
@@ -1825,21 +1842,21 @@ mod startup_fds {
 
         #[test]
         fn cwd_authority() {
-            use azos_abi::cap::CapPerms;
+            use azos_abi::cap::DirRights;
             use azos_linux_abi::startup::{cwd_move, CwdDir};
-            let resolve = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 1, rights: CapPerms::READ, relative: b"fat/work\0" });
+            let resolve = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 1, rights: DirRights::VIEW, relative: b"fat/work\0" });
             let m = cwd_move(b"/fat/work\0", resolve, |dir| {
                 assert_eq!(dir.relative, b"fat/work\0");
-                assert_eq!((dir.handle, dir.rights), (1, CapPerms::READ));
-                Ok((17, CapPerms::RW))
+                assert_eq!((dir.handle, dir.rights), (1, DirRights::VIEW));
+                Ok((17, DirRights::WORK))
             }).unwrap().unwrap();
             assert_eq!(m.role(), Some(Role::Dir));
             assert_eq!(m.handle, 17);
-            assert_eq!(m.perms, u16::from(CapPerms::RW.bits()), "the rights of the handle that travels");
+            assert_eq!(m.perms, DirRights::WORK.bits(), "the rights of the handle that travels");
             assert!(!m.same_rights());
-            let here = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 5, rights: CapPerms::READ, relative: b"" });
+            let here = |_: &[u8]| Ok::<_, ()>(CwdDir { handle: 5, rights: DirRights::VIEW, relative: b"" });
             let m = cwd_move(b"/fat/work\0", here, |_| panic!("the inherited directory is minted again")).unwrap().unwrap();
-            assert_eq!((m.handle, m.perms), (5, u16::from(CapPerms::READ.bits())));
+            assert_eq!((m.handle, m.perms), (5, DirRights::VIEW.bits()));
             assert_eq!(cwd_move::<()>(b"/\0", |_| panic!("root resolved"), |_| panic!("root lent")), Ok(None));
             assert_eq!(cwd_move(b"/fat/work\0", resolve, |_| Err(())), Err(()));
         }

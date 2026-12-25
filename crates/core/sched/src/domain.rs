@@ -12,7 +12,7 @@ use azos_abi::syscall_nr::CASES;
 use azos_common::slot_ref::{take_slot_gen, Layout, SlotGen, MIN_GEN_BITS};
 use azos_decision::{Rule, Verdict};
 pub use azos_mm::budget::KmemClass;
-use azos_mm::budget::{KmemBudget, PageBudget};
+use azos_mm::budget::{Borrowed, KmemBudget, PageBudget};
 use azos_sync::spinlock::SpinLock;
 
 use crate::task::MAX_TASKS;
@@ -195,13 +195,21 @@ pub struct PressureBind {
     pub key: u64,
 }
 
+#[path = "domain_withdrawal.rs"]
+mod orders;
+pub use orders::{close_out, left_loans, order_on, order_withdrawal, stop_reaches, withdrawal, Withdrawal};
+
 struct Domain {
     gen: AtomicU32,
     live: AtomicU32,
     departing: AtomicU32,
     budget: PageBudget,
     kmem: KmemBudget,
+    /// Memory of other Domains it uses.
+    borrowed: Borrowed,
     parent: AtomicU32,
+    /// The number of the share of memory objects this one counts in ([`objects_of`]).
+    objects: AtomicU64,
     depth: AtomicU8,
     kids: AtomicU32,
     own: AtomicU64,
@@ -224,7 +232,7 @@ struct Domain {
     /// The Port of the one holder of the Domain's capability that is told its pressure (`PORT_SRC_PRESSURE` on a `Cap<Domain>`). A leaf lock like `pressure_port`.
     pressure_observer: SpinLock<Option<PressureBind>>,
     /// One-shot `(owner_root, lapse second)`. A reused slot starts without one.
-    login_grant: SpinLock<Option<(u32, u64)>>,
+    login_grant: SpinLock<Option<(u64, u64)>>,
     /// Any hart's switch path reads this.
     partition: AtomicU16,
     tp_noted: AtomicU16,
@@ -239,7 +247,12 @@ struct Domain {
     /// Times the slot's generation wrapped: the high half of [`label`].
     wraps: AtomicU32,
     /// User root warrant id. 0 is the system.
-    owner_root: AtomicU32,
+    owner_root: AtomicU64,
+    /// The order it ends under, named by the Domain that got it ([`withdrawal`]). Kept until the slot is taken again, as the two below.
+    order: AtomicU32,
+    /// Its table is closed.
+    closed: AtomicBool,
+    loans_left: AtomicBool,
     /// Written at exec while other members may read it, so a reader never sees half of it.
     measurement: SpinLock<[u8; 32]>,
 }
@@ -252,7 +265,9 @@ impl Domain {
             departing: AtomicU32::new(0),
             budget: PageBudget::new(),
             kmem: KmemBudget::new(),
+            borrowed: Borrowed::new(),
             parent: AtomicU32::new(NONE),
+            objects: AtomicU64::new(0),
             depth: AtomicU8::new(0),
             kids: AtomicU32::new(0),
             own: AtomicU64::new(0),
@@ -278,7 +293,10 @@ impl Domain {
             ended: AtomicBool::new(false),
             mem_policy: AtomicU8::new(0),
             wraps: AtomicU32::new(0),
-            owner_root: AtomicU32::new(0),
+            owner_root: AtomicU64::new(0),
+            order: AtomicU32::new(NONE),
+            closed: AtomicBool::new(false),
+            loans_left: AtomicBool::new(false),
             measurement: SpinLock::new([0; 32]),
         }
     }
@@ -336,6 +354,7 @@ const FLAG_EXPORT_DECISIONS: u32 = 16;
 /// The share is this Domain's own, not its parent's.
 const FLAG_OWN_SHARE: u32 = 32;
 const FLAG_NO_DUMP: u32 = 64;
+const FLAG_SEES_ORIGIN: u32 = 128;
 const TRUST_SHIFT: u32 = 8;
 const TRUST_MASK: u32 = 0xFF << TRUST_SHIFT;
 /// The label of no Domain. No set label equals it.
@@ -375,14 +394,39 @@ pub fn root_of(key: Key) -> Key {
     k
 }
 
-/// The number ring 3 tells a Domain by (`VTP_DOMAIN_LABEL`, `DOMAIN_LABEL`): never given to another before a reboot, and
-/// no call takes it. Its low half is the key, its high half counts the wraps of the slot, so it is the same after the
-/// Domain ended. 0 for [`NONE`]. The key must be one a held handle or a live task names: the wrap sweeps those first.
-pub fn label(key: Key) -> u64 {
+/// Where the number of the boot starts in a launch id, above the key and the wraps of its slot.
+const BOOT_SHIFT: u32 = 40;
+/// Times a slot's generation may start again: more would not fit the id, and the slot is then used no more.
+const WRAPS_MAX: u32 = (1 << (BOOT_SHIFT - 32)) - 1;
+static BOOT: AtomicU32 = AtomicU32::new(0);
+
+/// Tell the launches of this boot from those of every other: 24 bits of the count of boots the device keeps, or drawn when it keeps
+/// none. Boot, once, before the first user task.
+pub fn set_boot(number: u32) {
+    BOOT.store(number, Ordering::Release);
+}
+
+/// The launch id of the Domain `key`: the one number that says whose work something is, in a record, in a message's `origin` and to
+/// ring 3 (`VTP_DOMAIN_LABEL`, `DOMAIN_LABEL`). Opaque, compared for equality only; no call takes it and it grants nothing. Never
+/// given to another Domain, nor in a later boot while the device keeps its count ([`set_boot`]). It is the same after the Domain
+/// ended. 0 for [`NONE`]. The key must be one a held handle or a live task names: the wrap sweeps those first.
+///
+/// Its low half is the key, the 8 bits above count the wraps of the slot, and the boot has the rest.
+pub fn launch_id(key: Key) -> u64 {
     match DOMAINS.get(index(key)) {
-        Some(d) if key != NONE => u64::from(d.wraps.load(Ordering::Acquire)) << 32 | u64::from(key),
+        Some(d) if key != NONE => {
+            u64::from(BOOT.load(Ordering::Acquire)) << BOOT_SHIFT | u64::from(d.wraps.load(Ordering::Acquire)) << 32 | u64::from(key)
+        }
         _ => 0,
     }
+}
+
+/// [`launch_id`] of a key that nothing holds, as a record's subject: 0 once its slot was taken again, when the wraps may already be those
+/// of a later Domain with the same key.
+pub fn recorded_launch(key: Key) -> u64 {
+    // The wraps first: they move before the slot has a generation again.
+    let id = launch_id(key);
+    if DOMAINS.get(index(key)).is_some_and(|d| d.gen.load(Ordering::Acquire) == gen_of(key)) { id } else { 0 }
 }
 
 /// `None` when every slot is in use.
@@ -401,10 +445,16 @@ pub fn set_sweep_hook(f: fn(u32)) {
 }
 
 /// `None` when every slot is in use, `parent` is dead, or `parent` is already [`WALK_MAX`] deep.
-/// With no [`SWEEP_HOOK`] a wrapping slot is retired, never reused unswept.
+/// With no [`SWEEP_HOOK`] a wrapping slot is retired, never reused unswept, and so is one that wrapped [`WRAPS_MAX`] times.
 pub fn create_child(parent: Key) -> Option<Key> {
+    create_child_with(parent, |_| {})
+}
+
+/// [`create_child`]. `fresh` clears what another table keeps for the slot: it runs under this module's lock, before anyone can find the
+/// new Domain there, and must not come back here.
+pub fn create_child_with(parent: Key, fresh: impl Fn(usize)) -> Option<Key> {
     loop {
-        let slot = match take_slot(parent)? {
+        let slot = match take_slot(parent, &fresh)? {
             Ok(key) => return Some(key),
             Err(slot) => slot,
         };
@@ -413,13 +463,16 @@ pub fn create_child(parent: Key) -> Option<Key> {
             sweep(slot as u32);
         }
         let _g = LIFECYCLE.lock();
+        if DOMAINS[slot].wraps.load(Ordering::Relaxed) >= WRAPS_MAX {
+            continue;
+        }
         DOMAINS[slot].wraps.fetch_add(1, Ordering::Release);
         DOMAINS[slot].gen.store(0, Ordering::Relaxed);
     }
 }
 
 /// `Err(slot)`: the first free slot's generation would wrap; it is marked [`SWEEPING`] for the caller to sweep.
-fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
+fn take_slot(parent: Key, fresh: &impl Fn(usize)) -> Option<Result<Key, usize>> {
     let _g = LIFECYCLE.lock();
     let p = get(parent);
     if parent != NONE && p.is_none() && !cfg!(feature = "domain-orphan-root-canary") {
@@ -429,7 +482,10 @@ fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
     if usize::from(depth) > WALK_MAX && !cfg!(feature = "domain-nest-past-walk-canary") {
         return None;
     }
-    for (i, d) in DOMAINS.iter().enumerate() {
+    // The place of one whose order somebody may still ask about is the last to go.
+    let asked = |&(i, d): &(usize, &Domain)| orders::was_ordered(key_of(i, d), d);
+    let all = || DOMAINS.iter().enumerate();
+    for (i, d) in all().filter(|e| !asked(e)).chain(all().filter(asked)) {
         let old = d.gen.load(Ordering::Relaxed);
         if d.live.load(Ordering::Relaxed) != 0 || old == SWEEPING {
             continue;
@@ -441,6 +497,8 @@ fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
                 return Some(Err(i));
             }
         };
+        // No key names the slot while it is filled ([`objects_of`]).
+        d.gen.store(SWEEPING, Ordering::Relaxed);
         d.mem_policy.store(0, Ordering::Relaxed);
         // Only login writes a non-zero root.
         d.owner_root.store(p.map_or(0, |p| p.owner_root.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -448,6 +506,7 @@ fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
         d.budget.reset();
         d.budget.set_limit(0);
         d.kmem.reset();
+        d.borrowed.reset();
         d.kids.store(0, Ordering::Relaxed);
         d.own.store(0, Ordering::Relaxed);
         // Release, and the parent below: a walk that still looks here for the Domain that ended then sees that it did, and what it
@@ -479,14 +538,20 @@ fn take_slot(parent: Key) -> Option<Result<Key, usize>> {
             p.map_or(0, |p| p.page_cap.load(Ordering::Relaxed))
         };
         d.page_cap.store(cap, Ordering::Relaxed);
+        // Release: a reader that sees it sees the generation above gone.
+        d.objects.store(new_share(), Ordering::Release);
         d.exit.store(0, Ordering::Relaxed);
         d.ended.store(false, Ordering::Relaxed);
         d.departing.store(0, Ordering::Relaxed);
+        d.order.store(p.map_or(NONE, |p| p.order.load(Ordering::Relaxed)), Ordering::Release);
+        d.closed.store(false, Ordering::Relaxed);
+        d.loans_left.store(false, Ordering::Release);
         d.parent.store(if p.is_some() { parent } else { NONE }, Ordering::Release);
         d.depth.store(depth, Ordering::Relaxed);
         if let Some(p) = p {
             p.kids.fetch_add(1, Ordering::Relaxed);
         }
+        fresh(i);
         d.gen.store(gen, Ordering::Release);
         d.live.store(1, Ordering::Release);
         return Some(Ok(LAYOUT.pack(i as u32, gen)));
@@ -504,6 +569,14 @@ pub fn seed_gen(slot: usize, gen: u32) -> bool {
         d.gen.store(gen, Ordering::Relaxed);
     }
     free
+}
+
+/// Test aid: the free `slot` wrapped `wraps` times. False when the slot is in use.
+#[cfg(any(test, feature = "ktest"))]
+pub fn seed_wraps(slot: usize, wraps: u32) -> bool {
+    let _g = LIFECYCLE.lock();
+    DOMAINS[slot].wraps.store(wraps, Ordering::Relaxed);
+    DOMAINS[slot].live.load(Ordering::Relaxed) == 0
 }
 
 /// False when the key is dead, or every member is already exiting.
@@ -862,6 +935,29 @@ pub fn charge_restore(key: Key) {
     }
 }
 
+/// The most a Domain with a frame limit of `pages` may borrow (Kconfig `MM_BORROW_PCT`, `MM_BORROW_MIN_KIB`).
+const fn borrow_ceiling(pages: u32) -> u32 {
+    azos_mm::budget::borrow_limit_for(pages, azos_limits::MM_BORROW_PCT as u32, azos_limits::MM_BORROW_MIN_KIB as u32)
+}
+
+/// Count `pages` of other Domains' memory in the account of the Domain `key` names, all or none
+/// (`azos_mm::budget::Borrowed`). `false` past its ceiling, or for a key that names no Domain.
+pub fn borrow(key: Key, pages: u32) -> bool {
+    get(key).is_some_and(|d| d.borrowed.charge(pages))
+}
+
+/// Give back what [`borrow`] counted. A key that names no live Domain needs nothing.
+pub fn borrow_end(key: Key, pages: u32) {
+    if let Some(d) = get(key) {
+        d.borrowed.discharge(pages);
+    }
+}
+
+/// Pages the Domain borrows and the most it may; zeroes for a key that names none.
+pub fn borrowed_limit(key: Key) -> (u32, u32) {
+    get(key).map_or((0, 0), |d| (d.borrowed.used(), d.borrowed.limit()))
+}
+
 /// What the retained hook is given to report into: it calls this with the pages
 /// the Domain holds in objects, while it holds whatever lock orders those
 /// objects' own charges and releases, so the count and what is done with it are
@@ -950,6 +1046,7 @@ pub fn set_limit(key: Key, limit: u32) {
         // The row's limit is also where reclaim starts and stops: the high and
         // low watermarks follow from it (none for no limit, or with reclaim off).
         d.budget.set_limit_marked(limit, RECLAIM_HIGH_PCT, RECLAIM_LOW_PCT);
+        d.borrowed.set_limit(borrow_ceiling(limit));
     }
 }
 
@@ -1099,13 +1196,6 @@ pub fn kmem_try_charge(key: Key, class: KmemClass, bytes: u64) -> bool {
 fn charge_with(key: Key, class: KmemClass, bytes: u64, verdict: Verdict) -> bool {
     let Some(d) = get(key) else { return true };
     d.kmem.charge(class, bytes).map_err(|r| record_kmem_refusal(key, r, verdict)).is_ok()
-}
-
-/// The slot storage of an admitted page, charged to both of its Domain's ledgers.
-pub fn charge_slot_frame(key: Key, bytes: u64) -> Option<u32> {
-    let d = get(key)?;
-    d.kmem.charge_slot_frame(&d.budget, bytes).map_err(|r| record_kmem_refusal(key, r, Verdict::Deny)).ok()?;
-    Some(d.budget.used())
 }
 
 fn record_kmem_refusal(key: Key, r: azos_mm::budget::KmemRefusal, verdict: Verdict) {
@@ -1268,6 +1358,7 @@ pub fn narrow(key: Key, n: Narrow) -> Result<(), NarrowError> {
         d.page_cap.store(n.pages, Ordering::Relaxed);
         let ceiling = d.budget.ceiling();
         d.budget.set_limit_marked(n.pages, RECLAIM_HIGH_PCT, RECLAIM_LOW_PCT);
+        d.borrowed.set_limit(borrow_ceiling(n.pages));
         d.budget.set_ceiling(d.capped_ceiling(ceiling));
     }
     Ok(())
@@ -1737,7 +1828,7 @@ pub struct Info {
     pub parent: Key,
     /// Levels below its root, at most [`WALK_MAX`].
     pub depth: u8,
-    pub owner_root: u32,
+    pub owner_root: u64,
     pub partition_id: u16,
     pub security_boundary: bool,
     pub measurement: [u8; 32],
@@ -1761,7 +1852,7 @@ pub fn info(key: Key) -> Option<Info> {
 /// beneath it inherits ([`create_child`]). Called by the spawn that a login
 /// grant admits (`SPAWN_F_USER`), on the child before it runs. `false`, nothing
 /// changed, when `key` names no live domain.
-pub fn set_owner_root(key: Key, owner_root: u32) -> bool {
+pub fn set_owner_root(key: Key, owner_root: u64) -> bool {
     get(key).map(|d| d.owner_root.store(owner_root, Ordering::Release)).is_some()
 }
 
@@ -1771,14 +1862,14 @@ pub fn set_owner_root(key: Key, owner_root: u32) -> bool {
 /// second `until_s`. A grant already armed is replaced, never stacked: one
 /// credential, one session. `false`, nothing armed, when `key` names no live
 /// domain.
-pub fn arm_login_grant(key: Key, owner_root: u32, until_s: u64) -> bool {
+pub fn arm_login_grant(key: Key, owner_root: u64, until_s: u64) -> bool {
     get(key).map(|d| *d.login_grant.lock() = Some((owner_root, until_s))).is_some()
 }
 
 /// Spend the login grant of the domain `key` names at second `now_s`: the root
 /// it admits, or `None` when none is armed or it has lapsed. The grant is gone
 /// either way (a lapsed one is not kept for a later look).
-pub fn take_login_grant(key: Key, now_s: u64) -> Option<u32> {
+pub fn take_login_grant(key: Key, now_s: u64) -> Option<u64> {
     let grant = get(key).and_then(|d| d.login_grant.lock().take());
     grant.filter(|&(_, until)| now_s <= until).map(|(root, _)| root)
 }
@@ -1896,6 +1987,47 @@ pub fn within(key: Key, top: Key) -> bool {
     false
 }
 
+/// The next share of memory objects. A number is never used again, so a share outlives every Domain that counted in it.
+static NEXT_SHARE: AtomicU64 = AtomicU64::new(1);
+
+fn new_share() -> u64 {
+    NEXT_SHARE.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The share of memory objects `key` counts in: a number of its own, or for a copy a fork made the one its program has. A key
+/// that names no Domain any more has one nobody else is in.
+pub fn objects_of(key: Key) -> u64 {
+    objects_of_in(key, || ())
+}
+
+/// [`objects_of`], with `window` between the look at the slot and the read of its share: the Domain may end there, and another
+/// take the slot.
+pub fn objects_of_in(key: Key, window: impl FnOnce()) -> u64 {
+    let named = |d: &&'static Domain| key != NONE && d.gen.load(Ordering::Acquire) == gen_of(key);
+    DOMAINS.get(index(key)).filter(named).and_then(|d| {
+        window();
+        let share = d.objects.load(Ordering::Acquire);
+        named(&d).then_some(share)
+    }).unwrap_or(1 << 63 | u64::from(key))
+}
+
+/// `child` is a copy of the program of `parent`: one share for both. An exec of another program gives it its own
+/// ([`count_objects_alone`]).
+#[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
+pub fn count_objects_with(child: Key, parent: Key) {
+    if let Some(d) = get(child) {
+        d.objects.store(objects_of(parent), Ordering::Release);
+    }
+}
+
+/// `key` runs another program from here, in a new share: the copies of the one before stay together in the old one.
+/// `memobj_share_moved` takes the objects it owns along.
+pub fn count_objects_alone(key: Key) {
+    if let Some(d) = get(key) {
+        d.objects.store(new_share(), Ordering::Release);
+    }
+}
+
 /// Mark the domain `key` names as a security boundary (or not), from its row.
 pub fn set_security_boundary(key: Key, on: bool) {
     if let Some(d) = get(key) {
@@ -1924,6 +2056,22 @@ pub fn set_export_decisions(key: Key, on: bool) {
 /// for a key that names no live Domain.
 pub fn exports_decisions(key: Key) -> bool {
     get(key).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_EXPORT_DECISIONS != 0)
+}
+
+/// Tell the servers of the Domain `key` names whose work a message is (or not), from its row.
+pub fn set_sees_origin(key: Key, on: bool) {
+    if let Some(d) = get(key) {
+        if on {
+            d.flags.fetch_or(FLAG_SEES_ORIGIN, Ordering::Relaxed);
+        } else {
+            d.flags.fetch_and(!FLAG_SEES_ORIGIN, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Is a server of the Domain `key` names told whose work a message is? One load, at each accept of a descriptor.
+pub fn sees_origin(key: Key) -> bool {
+    get(key).is_some_and(|d| d.flags.load(Ordering::Relaxed) & FLAG_SEES_ORIGIN != 0)
 }
 
 /// One way: a Domain that may hold private input never loses it, and the

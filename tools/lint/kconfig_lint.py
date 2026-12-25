@@ -88,6 +88,7 @@ _MODULE_WORD_RE = re.compile(r"(?:^|_)(?:MODULES?|KMODS?|KMODULES?)(?:_|$)")
 _MODULE_NS_RE = re.compile(r"^(?:SECURITY_WEAKER_)?(?:AZ_|LX_|DRV_\w+_PLACEMENT_)")
 SHARED_MODULE_SYMBOLS = {
     "MODULE_TOKENS": "one token table shared by the native .az hosts and the Linux-driver environments",
+    "KASLR_MODULE": "one of the KASLR_* places: where the pool the native .az modules load into lies",
 }
 
 

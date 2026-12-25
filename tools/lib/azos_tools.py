@@ -99,8 +99,9 @@ def gate_line_map(root=None):
         at += len(lines)
 
 
-def gate_locate(line, root=None):
-    for rel, a, b, first in gate_line_map(root):
+def gate_locate(line, root=None, spans=None):
+    """`spans`: the list of gate_line_map, for a caller that asks for many lines."""
+    for rel, a, b, first in spans or gate_line_map(root):
         if a <= line <= b:
             return rel, first + line - a
     return None

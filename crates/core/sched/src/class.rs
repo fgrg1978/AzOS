@@ -57,6 +57,11 @@ impl SchedClass {
         matches!(self, Self::SafetyCritical | Self::HardRT | Self::SoftRT)
     }
 
+    /// [`Self::is_realtime`] of a stored discriminant.
+    pub fn raw_is_realtime(raw: u8) -> bool {
+        Self::from_raw(raw).is_some_and(Self::is_realtime)
+    }
+
     /// Reported name. `Interactive` is `interactive`. The topology declares it `session`.
     pub const fn name(self) -> &'static str {
         match self {

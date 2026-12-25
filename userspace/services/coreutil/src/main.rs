@@ -23,7 +23,7 @@ fn fail(what: &[u8], why: &[u8]) {
 
 /// `bytes` of fresh memory: a memory object of this task's own, mapped.
 fn scratch(bytes: usize) -> Option<&'static mut [u8]> {
-    let pages = bytes.div_ceil(4096) as u64;
+    let pages = bytes.div_ceil(sys::page_size()) as u64;
     let (cap, va) = sys::mem::create_mapped(pages, sys::SHM_RW).ok()?;
     let _open = cap.leak();
     // SAFETY: the mapping is `pages` pages of read-write memory that nothing else in this task refers to, kept for the task's life.

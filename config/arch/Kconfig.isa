@@ -111,10 +111,11 @@ choice
         bool "RISC-V D extension (32 × f64 = 256 B, default rv64)"
         depends on ARCH_RISCV64
         help
-          Saves all 32 double-precision FP registers of a Linux task, which
-          gets the file on its first FP instruction (crates/core/sched/src/fp.rs).
-          Native riscv64 images are rv64imac and run with sstatus.FS off, so no
-          native task uses FP; aarch64 and x86_64 save FP state for every task.
+          Saves all 32 double-precision FP registers of a task that uses them:
+          it gets the file on its first FP instruction (crates/core/sched/src/fp.rs).
+          A native image has such instructions when it is built for lp64d
+          (RV_USER_LP64D) or asks for them itself. aarch64 and x86_64 save FP
+          state for every task.
 
     config FP_RVV
         bool "RISC-V V extension (32 × vlen-bit + control regs)"
@@ -156,12 +157,12 @@ endchoice
 # below).
 #
 # aarch64: VMSAv8-64 has three translation granules and the whole system
-# (kernel and every user image) uses the one chosen here. It reaches the
+# (kernel and every user page) uses the one chosen here. It reaches the
 # build twice and the kernel refuses to compile if the two disagree: as the
 # cargo feature `page-16k` / `page-64k` (tools/build/kconfig_to_cargo.py emits it)
 # that sets azos_arch_api::PAGE_SIZE, and as azos_limits::PAGE_SHIFT
-# from this file. User images must be linked for the same granule
-# (`make AARCH64_PAGE_SIZE=16384 ...`, see the Makefile).
+# from this file. A user image is linked once, for the largest granule, and
+# reads the page size from the running kernel: one file runs on all three.
 
 choice
     prompt "Page size (aarch64 translation granule)"
@@ -176,17 +177,17 @@ choice
       count pages of this size.
 
     config AARCH64_PAGE_4K
-        bool "4 KiB (39-bit VA, 3 levels)"
+        bool "4 KiB"
         help
-          TG0/TG1 = 4 KiB, T0SZ = T1SZ = 25. The default, and the only page
-          size riscv64 has.
+          TG0/TG1 = 4 KiB, 3 levels at 39 bits (A64_VA_39). The default, and
+          the only page size riscv64 has.
 
     config AARCH64_PAGE_16K
         # cargo-feature: page-16k
-        bool "16 KiB (39-bit VA, 3 levels)"
+        bool "16 KiB"
         help
-          TG0/TG1 = 16 KiB with the same 39-bit input range as the 4 KiB
-          build, so every virtual address (user layout, vDSO, the kernel's
+          TG0/TG1 = 16 KiB with the same input range as the 4 KiB
+          build at 39 bits, so every virtual address (user layout, vDSO, the kernel's
           upper half at 0xFFFF_FF80_0000_0000) is unchanged; the root table
           has 8 live entries. Level-1 blocks are 32 MiB. The CPU must
           implement the granule (ID_AA64MMFR0_EL1.TGran16): the kernel stops
@@ -200,6 +201,47 @@ choice
           granule (39 bits would walk two), so the kernel's upper half moves
           to 0xFFFF_0000_0000_0000. Level-1 blocks are 512 MiB. The CPU must
           implement the granule (ID_AA64MMFR0_EL1.TGran64).
+
+endchoice
+
+choice
+    prompt "Address bits of the kernel's map (aarch64)"
+    depends on ARCH_AARCH64 && !AARCH64_PAGE_64K
+    default A64_VA_39
+    help
+      How far the kernel's own page tables reach, in each half: RAM in the
+      upper one, device registers at their own address in the lower one. A
+      64 KiB page is 48 bits either way and the choice is hidden.
+
+      The layout of a program does not change with it: programs still end
+      where the board's RAM starts.
+
+      39 bits is the default of every class. The desktop and server classes
+      take 48 once the gate row `ktest 48-bit addresses (arm)` passes: add
+      `default A64_VA_48 if (HWCLASS_DESKTOP || HWCLASS_SERVER) &&
+      !HYP_MONITOR` above the default here.
+
+    config A64_VA_39
+        bool "39 bits: 256 GiB of RAM, devices below 512 GiB"
+        help
+          Three levels. RAM above 256 GiB is left out with KASLR on, and a
+          device window past 512 GiB (the high PCIe windows of a server, QEMU
+          virt's `highmem-ecam` with much RAM) is refused with a message.
+
+    config A64_VA_48
+        # cargo-feature: va-48
+        bool "48 bits: 128 TiB of RAM, devices below 256 TiB"
+        depends on !HYP_MONITOR
+        help
+          Four levels at 4 KiB; 47 bits and still three levels at 16 KiB. The
+          kernel's upper half moves to 0xFFFF_0000_0000_0000 and KASLR has 26
+          bits in place of 17. The boot tables reach the first 512 GiB, where
+          the image, the device tree and the console must be.
+
+          Cost with the smallest page: a table more per address space and a load
+          more on each walk the TLB and the walk caches do not answer. The resident
+          monitor (VIRT_SPLIT) checks three-level tables, so the two exclude
+          each other.
 
 endchoice
 
@@ -220,6 +262,7 @@ config PAGE_SHIFT
 config X86_IOPORT_BITMAP_PORTS
     int "Ring-3 port I/O: ports the TSS I/O permission bitmap covers (0: none)"
     range 0 65536
+    default 8192 if ARCH_X86_64 && X86_ACPI_SERVICE
     default 1024 if ARCH_X86_64
     default 0
     help
@@ -230,11 +273,12 @@ config X86_IOPORT_BITMAP_PORTS
       bit per port).  Each CPU's TSS carries this / 8 + 1 bytes of bitmap
       (.data, NR_CPUS of them, padded to 4 bytes): 132 at the default,
       which covers the PC's legacy ISA ports (0x000..0x3FF: the PIT, the
-      speaker, COM2-4);
+      speaker, COM2-4); 1028 at 8192, which reaches the ACPI event
+      registers of today's chipsets (0x620, 0x800, 0x1860);
       65536 (8 KiB per CPU, Linux's IO_BITMAP_BITS) reaches the I/O BARs
       PCI firmware assigns above 0x1000.  The ports the kernel's own
       drivers bind (the CMOS clock, 0xCF8-0xCFF, the 8042, the PIT's
-      channel 0, the 8259s, the ACPI PM timer) are never granted, whatever
+      channel 0, the 8259s, the ACPI registers) are never granted by number, whatever
       the topology asks: one more bit per port of .bss records them.  Only x86_64 has a port space: on
       riscv64 and aarch64 this must stay 0, and the op answers -ENODEV
       there.  A switch between tasks that hold no port costs one load and

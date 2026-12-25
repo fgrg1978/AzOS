@@ -3,11 +3,15 @@
 //! LAPIC, IOAPIC and MSI register words, and the clock conversions.
 // 8259 vectors 32..47 stay off the exception range, so a spurious IRQ 7/15 is not an exception. System vectors start at `0xE0`.
 
+use azos_arch_api::{RemapFormat, RemapMsg};
+
 pub const PIC_VECTOR_BASE: u8 = 0x20;
 pub const SYSTEM_VECTOR_FLOOR: u8 = 0xE0;
 /// A vector, not NMI.
 pub const PMI_VECTOR: u8 = 0xEE;
 pub const TIMER_VECTOR: u8 = 0xEF;
+/// A machine-check bank corrected an error.
+pub const CMCI_VECTOR: u8 = 0xFA;
 pub const CALL_VECTOR: u8 = 0xFB;
 pub const TLB_VECTOR: u8 = 0xFC;
 pub const RESCHED_VECTOR: u8 = 0xFD;
@@ -76,6 +80,8 @@ pub const LAPIC_TPR: u32 = 0x080;
 pub const LAPIC_EOI: u32 = 0x0B0;
 pub const LAPIC_SVR: u32 = 0x0F0;
 pub const LAPIC_ESR: u32 = 0x280;
+/// Exists when IA32_MCG_CAP says the banks can interrupt.
+pub const LAPIC_LVT_CMCI: u32 = 0x2F0;
 pub const LAPIC_ICR_LOW: u32 = 0x300;
 pub const LAPIC_ICR_HIGH: u32 = 0x310;
 pub const LAPIC_LVT_TIMER: u32 = 0x320;
@@ -264,9 +270,29 @@ pub const fn ioapic_has_eoi(ver: u32) -> bool {
     ver & 0xFF >= IOAPIC_EOI_VERSION
 }
 
-/// A level pin needs the EOI register (the RTE vector is the pin, so the LAPIC's broadcast EOI no longer matches), and the IOAPIC needs a requester id.
-pub const fn remap_ok(level: bool, eoi_reg: bool, rid: u32) -> bool {
-    rid != azos_arch_api::MSI_RID_NONE && (!level || eoi_reg)
+/// What an RTE keeps when its pin is routed another way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trigger {
+    pub level: bool,
+    pub active_low: bool,
+    pub masked: bool,
+}
+
+impl Trigger {
+    /// Of an RTE's low word.
+    pub const fn of(low: u32) -> Self {
+        let low = low as u64;
+        Trigger { level: low & RTE_LEVEL != 0, active_low: low & RTE_ACTIVE_LOW != 0, masked: low & RTE_MASKED != 0 }
+    }
+}
+
+/// The RTE of `pin` through table entry `e`. In the index format the RTE vector is the pin, so the LAPIC's broadcast EOI no longer
+/// matches and a level pin needs the EOI register. In the vector format the unit takes the destination from the entry.
+pub fn rte_of_entry(e: &RemapMsg, pin: u8, t: Trigger, eoi_reg: bool) -> Option<u64> {
+    match e.format {
+        RemapFormat::Index => (!t.level || eoi_reg).then(|| rte_remapped(e.index, pin, t.level, t.active_low, t.masked)),
+        RemapFormat::Vector => rte(u8::try_from(e.data).ok()?, 0, t.level, t.active_low, t.masked),
+    }
 }
 
 /// A live compatibility RTE (vector set) that was routed, as opposed to masked and empty.
@@ -282,11 +308,6 @@ pub const fn rte_masked(low: u32, masked: bool) -> u32 {
 /// APIC id of a compatibility RTE's high word.
 pub const fn rte_dest(high: u32) -> u32 {
     high >> 24
-}
-
-/// A routed compatibility RTE rewritten to name table entry `index`: trigger, polarity and mask kept, the pin number as the RTE vector.
-pub const fn rte_to_remapped(low: u32, index: u16, pin: u32) -> u64 {
-    rte_remapped(index, pin as u8, low as u64 & RTE_LEVEL != 0, low as u64 & RTE_ACTIVE_LOW != 0, low as u64 & RTE_MASKED != 0)
 }
 
 
@@ -309,6 +330,10 @@ pub const fn pci_port_address(bus: u8, device: u8, function: u8, offset: u8) -> 
         | (((function & 0x07) as u32) << 8) | (offset & 0xFC) as u32
 }
 
+
+/// The kernel's while the machine has 8259s: both controllers, and the registers that say which of their lines are level triggered
+/// (ELCR), which would lose or repeat an interrupt of any device.
+pub const PIC_PORTS: [(u16, u16); 3] = [(0x20, 0x21), (0xA0, 0xA1), (0x4D0, 0x4D1)];
 
 /// Both 8259s to `base..base+16`, cascade on IRQ 2, 8086 mode. OCW1 masking is the caller's.
 pub const fn pic_remap(base: u8) -> [(u16, u8); 8] {

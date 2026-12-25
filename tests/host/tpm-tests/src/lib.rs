@@ -6,6 +6,7 @@ mod adapters;
 mod banks;
 mod cmds;
 mod crb;
+mod eventlog;
 mod fake;
 mod keyroot;
 mod model;

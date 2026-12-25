@@ -72,7 +72,7 @@ const fn v(nr: u32, x86_64: u32, name: &'static str) -> Syscall {
 
 /// Ascending by number. BPF compares in this order, the same linear scan as
 /// `SyscallFilter::is_allowed` (`crates/core/sched/src/filter.rs`).
-pub const ALLOWED: [Syscall; 43] = [
+pub const ALLOWED: [Syscall; 45] = [
     // `ipc-roundtrip-port`'s Linux twin: an epoll set on the request pipe.
     v(20, 291, "SYS_EPOLL_CREATE1"),
     v(21, 233, "SYS_EPOLL_CTL"),
@@ -113,6 +113,8 @@ pub const ALLOWED: [Syscall; 43] = [
     v(207, 45, "SYS_RECVFROM"),
     // `nic-egress`: SO_BROADCAST / SO_BINDTODEVICE.
     v(208, 54, "SYS_SETSOCKOPT"),
+    // `nicq-*`: the AF_XDP rings' offsets, and the program that fills them.
+    v(209, 55, "SYS_GETSOCKOPT"),
     v(214, 12, "SYS_BRK"),
     v(215, 11, "SYS_MUNMAP"),
     v(220, 56, "SYS_CLONE"),
@@ -124,6 +126,7 @@ pub const ALLOWED: [Syscall; 43] = [
     // `ipc-call-v2-dl`'s Linux pair: the pinger enters `SCHED_DEADLINE`.
     v(274, 314, "SYS_SCHED_SETATTR"),
     v(278, 318, "SYS_GETRANDOM"),
+    v(280, 321, "SYS_BPF"),
     v(425, 425, "SYS_IO_URING_SETUP"),
     v(426, 426, "SYS_IO_URING_ENTER"),
 ];

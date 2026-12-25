@@ -7,7 +7,9 @@ pub const REQ_HDR_BYTES: usize = 16;
 pub const T_IN: u32 = 0;
 pub const T_OUT: u32 = 1;
 pub const T_FLUSH: u32 = 4;
+/// The device answers with [`ID_BYTES`] of serial number: ASCII, a zero after it when it is shorter.
 pub const T_GET_ID: u32 = 8;
+pub const ID_BYTES: usize = 20;
 pub const T_DISCARD: u32 = 11;
 
 pub const S_OK: u8 = 0;
@@ -16,11 +18,15 @@ pub const S_UNSUPP: u8 = 2;
 
 pub const F_SEG_MAX: u64 = 1 << 2;
 pub const F_RO: u64 = 1 << 5;
+/// `blk_size` is valid.
+pub const F_BLK_SIZE: u64 = 1 << 6;
 pub const F_FLUSH: u64 = 1 << 9;
 pub const F_MQ: u64 = 1 << 12;
 /// `T_DISCARD` is implemented; the discard limits are valid.
 pub const F_DISCARD: u64 = 1 << 13;
 
+/// `le32 blk_size`, the logical block in bytes. Requests count in 512-byte sectors whatever it says.
+pub const CFG_BLK_SIZE: u32 = 20;
 /// `num_queues` is the `le16` at byte 34, the upper half of this word, then `le32 max_discard_sectors` and `le32 max_discard_seg`.
 pub const CFG_NUM_QUEUES_WORD: u32 = 32;
 pub const CFG_MAX_DISCARD_SECTORS: u32 = 36;

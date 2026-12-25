@@ -388,11 +388,13 @@ impl<H: Host> Compositor for Service<H> {
     }
 
     fn status(&self) -> Out<Status> {
+        // A frame follows each key a window echoes: read in a loop, these two time what is typed into it.
+        let sees = matches!(Class::of(self.caller), Class::Safety);
         Out::ok(Status {
             windows: self.windows(),
             chords: self.counters.chords,
-            presents: self.counters.presents,
-            rects: self.counters.rects,
+            presents: if sees { self.counters.presents } else { 0 },
+            rects: if sees { self.counters.rects } else { 0 },
         })
     }
 }

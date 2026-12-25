@@ -58,8 +58,9 @@ fn counter() -> u64 {
         core::arch::asm!("rdtime {}", out(reg) c, options(nomem, nostack));
     }
     #[cfg(target_arch = "aarch64")]
+    // The `isb` orders the read after earlier instructions, as in the kernel's clock.
     unsafe {
-        core::arch::asm!("mrs {}, cntvct_el0", out(reg) c, options(nomem, nostack));
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) c, options(nostack, preserves_flags));
     }
     #[cfg(target_arch = "x86_64")]
     {

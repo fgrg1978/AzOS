@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! When queued writes go to the device, who waits for them, and what a sector the device cannot store costs.
+//! When queued writes go to the device, who waits for them, and what a sector the device cannot store or read costs.
 
 use super::*;
 
@@ -13,23 +13,158 @@ pub(super) fn write_singly(v: &'static Vol, run: &crate::bcache::Run, bytes: &[u
         (one.block, one.lba, one.blocks, one.sectors) = (run.block + k as u64, run.lba + k as u64, 1, 1);
         pi_io_probe();
         if v.dev().write_quiet(dev_lba(v, one.lba), 1, sector).is_ok() {
-            v.sector_cache.lock().checkin(&one, true);
+            stored(v, &one);
             continue;
         }
         if !takes_writes(v) { return Err(FsError::Io); }
         // The failure may be from before the device came back.
         if v.dev().write_quiet(dev_lba(v, one.lba), 1, sector).is_ok() {
-            v.sector_cache.lock().checkin(&one, true);
+            stored(v, &one);
             continue;
         }
-        if !v.sector_cache.lock().give_up(&one) {
+        // Noted before the line goes: a read that misses the line then sees the note.
+        let noted = v.given_up.note(one.lba, sector);
+        if !noted || !v.sector_cache.lock().give_up(&one) {
+            if noted { v.given_up.written(one.lba, 1); }
             journal_strand(v);
             return Err(FsError::Io);
         }
-        for told in [&v.lost, &v.unwritten, &v.wb_error] { told.store(true, Relaxed); }
+        // Lost and unwritten only if the remap neither moves it nor cuts it off before the unmount.
+        v.wb_error.store(true, Relaxed);
         azos_records::kwarn!("[FAT32] sector {} cannot be written: a file's bytes are lost", one.lba);
     }
     Ok(())
+}
+
+fn stored(v: &'static Vol, one: &crate::bcache::Run) {
+    v.given_up.written(one.lba, 1);
+    v.sector_cache.lock().checkin(one, true);
+}
+
+/// Past this many, a sector is not given up: it strands the volume, and its bytes stay in RAM.
+const GIVEN_UP_SLOTS: usize = 8;
+
+/// File sectors whose bytes this mount gave up, with those bytes. Their cluster may already be in a chain and under a size on the
+/// medium, while the device still holds what was there before, maybe a deleted file's: a read of one fails until a write lands
+/// there or a sync moves its cluster. The medium keeps no list of them: unmount ends the file before
+/// a sector that did not move, if nothing else of the file goes with it.
+pub(super) struct GivenUp {
+    count: core::sync::atomic::AtomicUsize,
+    /// Sector 0 is free: it is never a file's.
+    at: SpinLock<[(u64, [u8; SECTOR_SIZE]); GIVEN_UP_SLOTS]>,
+    /// Sectors noted in a free slot so far.
+    noted: core::sync::atomic::AtomicU32,
+    /// [`stuck_key`] of a pass that left a sector where it was, `u64::MAX` when none did.
+    stuck_at: core::sync::atomic::AtomicU64,
+}
+
+/// `free_gen` `None`: whatever the FAT holds.
+const fn stuck_key(free_gen: Option<u32>, noted: u32) -> u64 {
+    let fat = match free_gen {
+        Some(g) => g,
+        None => u32::MAX,
+    };
+    (fat as u64) << 32 | noted as u64
+}
+
+impl GivenUp {
+    pub(super) const fn new() -> GivenUp {
+        GivenUp {
+            count: core::sync::atomic::AtomicUsize::new(0),
+            at: SpinLock::new([(0, [0; SECTOR_SIZE]); GIVEN_UP_SLOTS]),
+            noted: core::sync::atomic::AtomicU32::new(0),
+            stuck_at: core::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// The count [`GivenUp::stuck_since`] takes, read before the pass.
+    pub(super) fn noted(&self) -> u32 {
+        self.noted.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A pass that began at `noted` left a sector unmoved, and only a FAT other than at `free_gen` may move it. `None`: no FAT will.
+    pub(super) fn stuck_since(&self, free_gen: Option<u32>, noted: u32) {
+        self.stuck_at.store(stuck_key(free_gen, noted), core::sync::atomic::Ordering::Release);
+    }
+
+    /// Nothing that could move a sector happened since a pass left one unmoved: another pass would fail the same way.
+    pub(super) fn stuck(&self, free_gen: u32) -> bool {
+        let at = self.stuck_at.load(core::sync::atomic::Ordering::Acquire);
+        [Some(free_gen), None].into_iter().any(|g| at == stuck_key(g, self.noted()))
+    }
+
+    /// `false`: no room. Noted again, the newer bytes stay.
+    fn note(&self, lba: u64, bytes: &[u8]) -> bool {
+        let mut at = self.at.lock();
+        let slot = match at.iter().position(|s| s.0 == lba) {
+            Some(i) => i,
+            None => {
+                let Some(i) = at.iter().position(|s| s.0 == 0) else { return false };
+                self.count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.noted.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+                i
+            }
+        };
+        at[slot].0 = lba;
+        at[slot].1.copy_from_slice(bytes);
+        true
+    }
+
+    /// The device took `[first, first + count)`.
+    pub(super) fn written(&self, first: u64, count: u32) {
+        if self.count.load(core::sync::atomic::Ordering::Relaxed) == 0 { return; }
+        let end = first.saturating_add(u64::from(count));
+        for slot in self.at.lock().iter_mut().filter(|s| s.0 != 0 && (first..end).contains(&s.0)) {
+            slot.0 = 0;
+            self.count.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn covers(&self, first: u64, count: u32) -> bool {
+        if self.count.load(core::sync::atomic::Ordering::Relaxed) == 0 { return false; }
+        let end = first.saturating_add(u64::from(count));
+        self.at.lock().iter().any(|s| s.0 != 0 && (first..end).contains(&s.0))
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.count.load(core::sync::atomic::Ordering::Relaxed) != 0
+    }
+
+    /// The sectors noted now, 0 for a free slot.
+    pub(super) fn sectors(&self) -> [u64; GIVEN_UP_SLOTS] {
+        let mut out = [0; GIVEN_UP_SLOTS];
+        for (o, s) in out.iter_mut().zip(self.at.lock().iter()) { *o = s.0; }
+        out
+    }
+
+    pub(super) fn bytes_of(&self, lba: u64) -> Option<[u8; SECTOR_SIZE]> {
+        if lba == 0 { return None; }
+        self.at.lock().iter().find(|s| s.0 == lba).map(|s| s.1)
+    }
+
+    pub(super) fn reset(&self) {
+        for s in self.at.lock().iter_mut() { s.0 = 0; }
+        self.count.store(0, core::sync::atomic::Ordering::Relaxed);
+        self.stuck_at.store(u64::MAX, core::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A run the device would not read whole. Newer bytes in the cache answer for a sector, so only one that has none fails.
+pub(super) fn read_singly(v: &'static Vol, first: u32, dst: &mut [u8], retain: bool) -> Result<(), ()> {
+    for (sector, part) in (first..).zip(dst.chunks_exact_mut(SECTOR_SIZE)) {
+        read_sector_with(v, sector, part.try_into().map_err(|_| ())?, retain)?;
+    }
+    Ok(())
+}
+
+/// `dst` has just failed to read whole: what is before the first bad sector.
+pub(super) fn read_before_error(
+    v: &'static Vol, key: &crate::vfs::InodeKey, offset: u64, dst: &mut [u8],
+) -> Result<usize, crate::vfs::FsErr> {
+    crate::vfs::read_by_halves(offset, dst, SECTOR_SIZE, |at, part| {
+        let Ok(at) = u32::try_from(at) else { return Ok(0) };
+        read_named(v, key, at, part, false)
+    })
 }
 
 /// Does the device take any write now? A sector nothing here writes goes back with the bytes it has.

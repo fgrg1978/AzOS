@@ -4,10 +4,10 @@
 //! It answers the `Packages` object (`userspace/lib/packages`) to whoever holds a call capability on that endpoint, copying the package out of the memory object the request carries. A package is staged on that native volume only: the kernel applies it at the next boot, from there (`crates/core/ota/src/pkg_apply.rs`).
 //! Everything it decides is `azos_pkg`'s and the library's. This file is the ring-3 half of the volume (libsys calls, the shared memory of a request, the OTA endpoint) and the loop. `stage.rs` is where the staged files live and the order they are written in (a staged package and its journal record become durable together or not at all). The kernel verifies again at the next boot (its verdict is not a trust anchor: whoever can write the staging volume can stage a file without it). `snap.rs` keeps the restore points that apply leaves, to the retention.
 //! `Packages::update` streams a signed manifest and the kernel, userspace images, topology and configuration it covers out of the client's memory object into the inactive slot's directory under `/fat/PKG` (on the boot volume, where the kernel-side switch reads it) and reads them back before the stage is reported. The switch of the boot record is not here: this program holds no authority over it, and the kernel-side switch verifies the staged set again.
-//! The installer fetches from a pinned HTTPS source when the operator asks (`pkg fetch`, `Packages::fetch`). TLS (`userspace/lib/tls`: rustls with the rustls-rustcrypto provider) needs the std port, so `pkgd` is built like `rpcquic` is: `-Zbuild-std` for `<isa>-unknown-azos`, the crates.io tree `third_party/vendor` (`tools/build/sdk_cargo.py --vendored`). Its loop and its files are still the native calls of `azos_libsys`. `std` is what the dial and the handshake run on (`std::net`, the clock, the heap). A fetched package is verified, admitted and staged exactly as one a client handed over. Its row adds `READ` on `entropy` (the handshake's keys, the allocator's seed) and its seccomp profile the TCP socket ops. The file authority is unchanged.
+//! The installer fetches from a pinned HTTPS source when the operator asks (`azpkg fetch`, `Packages::fetch`). TLS (`userspace/lib/tls`: rustls with the rustls-rustcrypto provider) needs the std port, so `pkgd` is built like `rpcquic` is: `-Zbuild-std` for `<isa>-unknown-azos`, the crates.io tree `third_party/vendor` (`tools/build/sdk_cargo.py --vendored`). Its loop and its files are still the native calls of `azos_libsys`. `std` is what the dial and the handshake run on (`std::net`, the clock, the heap). A fetched package is verified, admitted and staged exactly as one a client handed over. Its row adds `READ` on `entropy` (the handshake's keys, the allocator's seed) and its seccomp profile the TCP socket ops. The file authority is unchanged.
 //! Each request is served under a system power assertion (`WRITE` on `powerassert`, [`Awake`]): the machine does not suspend in the middle of one. In a development build (`PKG_FETCH_TFTP`) `SOURCE.CFG` may name a TFTP server on the development host instead (`tftp.rs`): the same fetch, the same verification, a different transport, over the UDP ops the profile already has. Nothing about the package is trusted for having come from there.
 
-#![cfg_attr(target_os = "azos", feature(random))]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -32,16 +32,7 @@ use sys::dev::{OtaCall, PowerAssertCall};
 use azos_pkg::Device;
 
 #[cfg(target_os = "azos")]
-mod azos_random {
-    use std::random::{DefaultRandomSource, RandomSource};
-
-    /// getrandom 0.2's custom backend (rand_core 0.6, the TLS provider's keys): the std port's random source, the kernel pool behind the `entropy` capability.
-    fn kernel_pool(buf: &mut [u8]) -> Result<(), getrandom02::Error> {
-        DefaultRandomSource.fill_bytes(buf);
-        Ok(())
-    }
-    getrandom02::register_custom_getrandom!(kernel_pool);
-}
+extern crate azos_random_hook as _;
 
 /// The key the signed topology is checked with, as one 32-byte object in the image. Passed straight to `Service::new` the constant is split by the compiler into the immediates of the code that builds the argument, and `tools/sign/check_board_keys.py elf` (a board image embeds its own key and not the test one) cannot find the key's 32 bytes in the ELF. A read through `black_box` of this `#[used]` static cannot be folded away.
 #[used]
@@ -51,10 +42,10 @@ static TRUSTED_PUBKEY: [u8; 32] = azos_topology::TRUSTED_PUBKEY;
 const FETCH_TFTP: bool = azos_limits::PKG_FETCH_TFTP;
 const _: () = assert!(!FETCH_TFTP || azos_limits::BUILD_TYPE_DEV, "PKG_FETCH_TFTP is for development builds only");
 
-static mut WORK: Work = Work::new();
-static mut TOPOLOGY: azos_topology::Topology<'static> = azos_topology::Topology::empty();
+static WORK: sys::Claim<Work> = sys::Claim::new(Work::new());
+static TOPOLOGY: sys::Claim<azos_topology::Topology<'static>> = sys::Claim::new(azos_topology::Topology::empty());
 /// The table and the requests the restore points are read into (`.bss`).
-static mut SNAP_BUF: [u8; snap::BUF] = [0; snap::BUF];
+static SNAP_BUF: sys::Claim<[u8; snap::BUF]> = sys::Claim::new([0; snap::BUF]);
 
 /// The levels the shared table (`azos_pkg::api`) restates for the interfaces this program's own libraries serve: a drift between the restatement and the libraries is a build error here, and the kernel's boot-time apply reads the same table.
 const _: () = {
@@ -81,9 +72,9 @@ fn copy_region(cap: sys::HandleWord, len: usize, buf: &mut [u8]) -> Result<usize
         return Err(VolErr::TooLarge);
     }
     let loan = map_region(cap, len)?;
-    // SAFETY: the object is mapped for at least `len` readable bytes (`map_region`) until `loan` drops, after the slice.
-    let src = unsafe { core::slice::from_raw_parts(loan.base() as *const u8, len) };
-    buf[..len].copy_from_slice(src);
+    if loan.read(0, &mut buf[..len]) != len {
+        return Err(VolErr::Io);
+    }
     Ok(len)
 }
 
@@ -104,10 +95,9 @@ impl Source for Mapped {
         if off > self.len {
             return Err(IoErr::Io);
         }
+        // The client can write the same pages while we read: the stager hashes the copy, not the object.
         let n = buf.len().min(self.len - off);
-        // SAFETY: the loan's first `len` bytes are mapped readable for as long as `self` lives (`map_region`). The client can write the same pages while we read, so the bytes are copied through raw pointers, never viewed as a slice, and the stager hashes the copy, not the object.
-        unsafe { core::ptr::copy_nonoverlapping((self.loan.base() + off) as *const u8, buf.as_mut_ptr(), n) };
-        Ok(n)
+        Ok(self.loan.read(off, &mut buf[..n]))
     }
 }
 
@@ -117,14 +107,24 @@ impl Drop for Mapped {
     }
 }
 
-/// The volume's tree, the row's own directory. The installer library names its files by absolute path. An open is `NODE_OPENAT` beneath the root `Cap<Dir>` this holds, on the name without its leading `/`, and a change to the tree is authorised by the write trees its row grants.
+/// The boot volume's tree, the row's own directory. The installer library names its files by absolute path. An open is `NODE_OPENAT` beneath the `Cap<Dir>` of the volume the path is on ([`stage::locate`]), and a change to a tree is authorised by the write trees the row grants.
 /// The installer names an open file by the handle's word. The word is the `Cap<File>` the open minted, given back and closed at `close`.
 const OWN: &[u8] = b"/fat";
 
 #[derive(Clone, Copy)]
 struct SysFiles {
     /// The row's own directory ([`OWN`]), read-only. The staging tree in it is the write authority.
-    root: sys::CapRef<'static, sys::targets::Dir>,
+    boot: sys::CapRef<'static, sys::targets::Dir>,
+    /// The package volume's, read and write. `None` when the row grants none or none is mounted.
+    package: Option<sys::CapRef<'static, sys::targets::Dir>>,
+}
+
+/// The type of the file system `dir` is on. `None` when nothing is there.
+fn fs_type(dir: sys::CapRef<'static, sys::targets::Dir>) -> Option<u32> {
+    use azos_abi::syscall_nr::{STATFS_BYTES, STATFS_OFF_TYPE};
+    let mut st = [0u8; STATFS_BYTES];
+    sys::fs::statfs_at(dir, b".\0", &mut st).ok()?;
+    st[STATFS_OFF_TYPE..].first_chunk().map(|b| u32::from_le_bytes(*b))
 }
 
 /// The open file the installer names by `h`, borrowed.
@@ -150,30 +150,33 @@ fn place(h: FileHandle) -> Result<&'static AtomicU64, ()> {
 }
 
 impl SysFiles {
-    /// The files of the row's own directory; `None` when its row grants none.
+    /// The files of the volumes the row grants; `None` when it grants no directory of its own.
     fn new() -> Option<SysFiles> {
-        Some(SysFiles { root: sys::fs::own_dir().ok()? })
+        let boot = sys::fs::own_dir().ok()?;
+        let granted = (1..sys::fs::SEEDED_TREES).filter_map(|i| {
+            let dir = sys::caps::lookup::<sys::targets::Dir>(azos_abi::invoke::ROOT_DIR_RESOURCE + i).ok()?.leak();
+            Some((dir, fs_type(dir)?))
+        });
+        Some(SysFiles { boot, package: stage::package_dir(granted) })
     }
 
-    /// `path`'s name beneath [`OWN`], with the NUL the kernel scans for.
-    fn cstr(path: &[u8]) -> Option<([u8; PATH_MAX], usize)> {
-        if path.len() >= PATH_MAX {
-            return None;
-        }
-        let mut abs = [0u8; PATH_MAX];
-        abs[..path.len()].copy_from_slice(path);
-        let name = sys::name_beneath(OWN, &abs[..path.len() + 1])?;
-        let mut out = [0u8; PATH_MAX];
-        out[..name.len()].copy_from_slice(name);
-        Some((out, name.len()))
+    /// The directory `path` is beneath, and its name there in `name`: how many bytes, with the NUL.
+    fn at(&self, path: &[u8], name: &mut [u8; PATH_MAX]) -> Option<(sys::CapRef<'static, sys::targets::Dir>, usize)> {
+        let (tree, n) = stage::locate(OWN, path, name)?;
+        let dir = match tree {
+            stage::Tree::Boot => self.boot,
+            stage::Tree::Package => self.package?,
+        };
+        Some((dir, n))
     }
 }
 
 impl Files for SysFiles {
     fn open(&mut self, path: &[u8], flags: stage::OpenFlags) -> Option<FileHandle> {
-        let (p, n) = Self::cstr(path)?;
+        let mut p = [0u8; PATH_MAX];
+        let (dir, n) = self.at(path, &mut p)?;
         let slot = PLACES.iter().find(|p| p.file.load(Relaxed) == 0)?;
-        let file = sys::fs::open_at(self.root, &p[..n], flags).ok()?.into_raw();
+        let file = sys::fs::open_at(dir, &p[..n], flags).ok()?.into_raw();
         slot.at.store(if flags.contains(stage::OpenFlags::APPEND) { AT_END } else { 0 }, Relaxed);
         slot.file.store(file, Relaxed);
         Some(file)
@@ -212,8 +215,9 @@ impl Files for SysFiles {
     }
 
     fn unlink(&mut self, path: &[u8]) -> Unlinked {
-        let Some((p, n)) = Self::cstr(path) else { return Unlinked::Failed };
-        if sys::fs::unlink_at(self.root, &p[..n]).is_ok() {
+        let mut p = [0u8; PATH_MAX];
+        let Some((dir, n)) = self.at(path, &mut p) else { return Unlinked::Failed };
+        if sys::fs::unlink_at(dir, &p[..n]).is_ok() {
             return Unlinked::Done;
         }
         // Say "missing" only when the file is not there.
@@ -221,8 +225,9 @@ impl Files for SysFiles {
     }
 
     fn exists(&mut self, path: &[u8]) -> Result<bool, ()> {
-        let Some((p, n)) = Self::cstr(path) else { return Ok(false) };
-        match sys::fs::stat_at(self.root, &p[..n]) {
+        let mut p = [0u8; PATH_MAX];
+        let Some((dir, n)) = self.at(path, &mut p) else { return Ok(false) };
+        match sys::fs::stat_at(dir, &p[..n]) {
             Ok(_) => Ok(true),
             Err(sys::call_error::FsError::NotFound | sys::call_error::FsError::NotDir) => Ok(false),
             Err(_) => Err(()),
@@ -230,14 +235,16 @@ impl Files for SysFiles {
     }
 
     fn mkdir(&mut self, path: &[u8]) -> bool {
-        let Some((p, n)) = Self::cstr(path) else { return false };
-        sys::fs::mkdir_at(self.root, &p[..n]).is_ok()
+        let mut p = [0u8; PATH_MAX];
+        let Some((dir, n)) = self.at(path, &mut p) else { return false };
+        sys::fs::mkdir_at(dir, &p[..n]).is_ok()
     }
 
     fn entry(&mut self, dir: &[u8], index: usize, name: &mut [u8; NAME_BUF]) -> Result<Option<usize>, ()> {
         const _: () = assert!(NAME_BUF == sys::READDIR_NAME_BYTES);
-        let (p, n) = Self::cstr(dir).ok_or(())?;
-        let mut list = sys::fs::list::<1024>(self.root, &p[..n]).map_err(|_| ())?;
+        let mut p = [0u8; PATH_MAX];
+        let (tree, n) = self.at(dir, &mut p).ok_or(())?;
+        let mut list = sys::fs::list::<1024>(tree, &p[..n]).map_err(|_| ())?;
         for _ in 0..index {
             if list.next().map_err(|_| ())?.is_none() {
                 return Ok(None);
@@ -276,6 +283,14 @@ impl Drop for Awake {
 struct SysPlatform;
 
 impl Platform for SysPlatform {
+    /// A region and not the heap: a large heap block takes addresses, and the page tables over them, that no later one gets
+    /// again, which a server cannot pay for each request.
+    type Memory = sys::mem::Scratch;
+
+    fn memory(&mut self, bytes: usize) -> Option<sys::mem::Scratch> {
+        sys::mem::scratch(bytes).ok()
+    }
+
     type Bundle = Mapped;
 
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr> {
@@ -324,8 +339,7 @@ fn device_context() -> azos_topology::signed::DeviceContext {
     let mut id = None;
     let mut floor = FLOOR_UNKNOWN;
     if let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_DEVICE) {
-        // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
-        if let Ok(mut view) = unsafe { Inspector::from_mapped(m, None) } {
+        if let Ok(mut view) = Inspector::from_words(m, None) {
             if let Ok(Some((_, Value::Bytes(b)))) = view.read("device/id") {
                 id = <[u8; azos_topology::device_record::DEVICE_ID_LEN]>::try_from(b.as_bytes()).ok();
             }
@@ -338,8 +352,7 @@ fn device_context() -> azos_topology::signed::DeviceContext {
 fn main() -> ExitCode {
     println!("[pkgd] AzOS package installer (Packages on endpoint.packages)");
     let table = azos_pkg::api::device_api();
-    // SAFETY: the one reference to each, for the life of the program.
-    let (work, topo) = unsafe { (&mut *core::ptr::addr_of_mut!(WORK), &mut *core::ptr::addr_of_mut!(TOPOLOGY)) };
+    let (Some(work), Some(topo), Some(buf)) = (WORK.take(), TOPOLOGY.take(), SNAP_BUF.take()) else { return ExitCode::from(1) };
     // Staged packages and the journal go to the native volume when the topology mounts one for them, else to the boot volume.
     let Some(files) = SysFiles::new() else {
         println!("[pkgd] no root directory granted");
@@ -353,8 +366,6 @@ fn main() -> ExitCode {
     let mut svc = Service::new(vol, Sources::<_, FETCH_TFTP>::new(HttpsRemote::device().tls13_only(azos_limits::PKG_TLS13_ONLY)), work, topo, *core::hint::black_box(&TRUSTED_PUBKEY), Device::this(&table));
     svc.ctx = device_context();
 
-    // SAFETY: the one reference to it, for the life of the program.
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(SNAP_BUF) };
     match snap::list(&mut snaps, buf) {
         Ok(p) if p.kept != 0 || p.trial => {
             println!("[pkgd] restore points kept{}", if p.trial { ", a trial on probation" } else { "" });

@@ -25,6 +25,9 @@ pub mod parse;
 #[path = "../../../../userspace/services/sh/src/jail.rs"]
 pub mod jail;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
+#[path = "../../../../userspace/services/sh/src/limit.rs"]
+pub mod limit;
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/ident.rs"]
 pub mod ident;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
@@ -44,12 +47,12 @@ pub mod jobs;
 /// A job is waited on by the handles its spawns gave, each until it ends and never again.
 #[cfg(test)]
 mod job_table {
-    use crate::jobs::{Job, Look, LOST};
+    use crate::jobs::{Job, Look, Took, LOST};
 
     fn job(stages: &[(u32, usize)]) -> Job {
         let mut j = Job::new(1);
         for &(tid, dom) in stages {
-            j.started(tid, dom);
+            j.started(tid, dom, 0);
         }
         j
     }
@@ -80,6 +83,32 @@ mod job_table {
         let mut j = job(&[(10, 0xa)]);
         assert!(j.reap(|_| Look::Lost, |_| {}));
         assert_eq!((j.finished(), j.status), (true, LOST), "another wait took its end");
+    }
+
+    /// The folder a stage was lent can be taken back once while it runs, and is closed with the stage else.
+    /// While something is still ending the shell keeps the handle to ask with, and one it could not take back.
+    /// **Mutation.** Leave the word in place after it was taken back: it is closed again when the stage ends.
+    #[test]
+    fn lent_folder_taken_back_once() {
+        let mut j = Job::new(1);
+        j.started(10, 0xa, 0x1a);
+        j.started(11, 0xb, 0);
+        j.started(12, 0xc, 0x1c);
+        let mut asked = Vec::new();
+        assert_eq!(j.take_folders(|h| { asked.push(h); if h == 0x1a { Took::Ending(0x2a) } else { Took::All } }), Some(Took::Ending(0x2a)));
+        assert_eq!(asked, [0x1a, 0x1c]);
+        assert_eq!(j.take_folders(|h| { asked.push(h); Took::Failed }), Some(Took::Failed));
+        assert_eq!(j.take_folders(|h| { asked.push(h); Took::All }), Some(Took::All));
+        assert_eq!(asked, [0x1a, 0x1c, 0x2a, 0x2a]);
+        assert_eq!(j.take_folders(|_| panic!("asked again")), None);
+        let mut closed = Vec::new();
+        j.reap(|_| Look::Ended(0), |d| closed.push(d));
+        assert_eq!(closed, [0xa, 0xb, 0xc]);
+        let mut j = Job::new(1);
+        j.started(10, 0xa, 0x1a);
+        closed.clear();
+        j.reap(|_| Look::Ended(0), |d| closed.push(d));
+        assert_eq!(closed, [0xa, 0x1a]);
     }
 
     /// Only a stage that runs can be named or stopped. A task the shell did not start is none of its stages.
@@ -339,7 +368,7 @@ mod paths {
 
     #[test]
     fn applets_are_the_toolbox_table() {
-        for a in ["ls", "cat", "echo", "wc", "args", "spin", "yes", "sleep", "true", "false", "ps", "inspect", "host", "ntp", "swapon", "swapoff"] {
+        for a in ["ls", "cat", "echo", "wc", "args", "spin", "hold", "yes", "sleep", "true", "false", "ps", "inspect", "host", "ntp", "swapon", "swapoff"] {
             assert!(is_applet(a.as_bytes()), "{a}");
         }
         assert!(!is_applet(b"cd"));
@@ -524,21 +553,21 @@ mod ps {
 mod jails {
     use crate::jail::{split, JailError};
     use crate::req::{Lend, ReqBuilder};
-    use azos_abi::cap::CapPerms;
+    use azos_abi::cap::DirRights;
     use azos_abi::ushell::Role;
 
     fn w(s: &[&'static str]) -> Vec<&'static [u8]> {
         s.iter().map(|x| x.as_bytes()).collect()
     }
 
-    /// **A jail is read-only unless asked otherwise.** `jail DIR cmd` mints `READ`, `jail -w DIR cmd` mints `READ | WRITE`. The command starts at the word after the directory. A missing directory, a missing command, or another option is refused before anything is minted.
+    /// **A jail is read-only unless asked otherwise.** `jail DIR cmd` lists and reads, `jail -w DIR cmd` changes too, and neither lends the directory on. The command starts at the word after the directory. A missing directory, a missing command, or another option is refused before anything is minted.
     /// **Canary.** `jail-writable-canary`: the default is writable.
     #[test]
     fn jail_defaults_to_read_only() {
         let j = split(&w(&["jail", "/fat/job", "ls", "-l"])).unwrap();
-        assert_eq!((j.dir, j.rights, j.skip), (&b"/fat/job"[..], CapPerms::READ, 2));
+        assert_eq!((j.dir, j.rights, j.skip), (&b"/fat/job"[..], DirRights::VIEW, 2));
         let j = split(&w(&["jail", "-w", "job", "cp", "a", "b"])).unwrap();
-        assert_eq!((j.dir, j.rights, j.skip), (&b"job"[..], CapPerms::RW, 3));
+        assert_eq!((j.dir, j.rights, j.skip), (&b"job"[..], DirRights::WORK, 3));
         assert_eq!(split(&w(&["jail"])), Err(JailError::NoDir));
         assert_eq!(split(&w(&["jail", "-w"])), Err(JailError::NoDir));
         assert_eq!(split(&w(&["jail", "d"])), Err(JailError::NoCommand));
@@ -562,11 +591,57 @@ mod jails {
     fn jail_lends_the_dir_role() {
         let mut rb = ReqBuilder::new();
         assert!(rb.arg(b"ls"));
-        assert!(rb.role(Role::Dir, Lend::Directory(0x77, CapPerms::READ)));
+        assert!(rb.role(Role::Dir, Lend::Directory(0x77, DirRights::VIEW)));
         assert!(rb.console());
         let (_, moves, _) = super::request_block::decode(&rb, 0);
         assert!(moves.iter().any(|m| m.role() == Some(Role::Dir) && m.handle == 0x77 && !m.is_endpoint()));
-        assert!(moves.iter().any(|m| m.role() == Some(Role::Dir) && m.perms == CapPerms::READ.bits() as u16 && !m.same_rights()));
+        assert!(moves.iter().any(|m| m.role() == Some(Role::Dir) && m.dir_rights() == Some(DirRights::VIEW) && !m.same_rights()));
+    }
+}
+
+/// `limit --mem SIZE command`: the page limit the shell asks the kernel for, and what it refuses before anything starts.
+#[cfg(test)]
+mod limits {
+    use crate::limit::{split, Limit, LimitError};
+    use azos_coreutils::util::size_bytes;
+
+    fn w(s: &[&'static str]) -> Vec<&'static [u8]> {
+        s.iter().map(|x| x.as_bytes()).collect()
+    }
+
+    /// **A limit is never looser than asked.** SIZE is rounded up to whole pages of the running kernel's size, so the
+    /// program never gets less than SIZE either. The command starts after the size.
+    /// **Mutant** `sh-limit-rounds-down`: 6K on 4 KiB pages is 1 page.
+    #[test]
+    fn limit_is_whole_kernel_pages() {
+        assert_eq!(split(&w(&["limit", "--mem", "6K", "hold", "1M"]), 4096), Ok(Limit { pages: 2, skip: 3 }));
+        assert_eq!(split(&w(&["limit", "--mem", "1M", "wc"]), 4096), Ok(Limit { pages: 256, skip: 3 }));
+        assert_eq!(split(&w(&["limit", "--mem", "64K", "wc"]), 65536), Ok(Limit { pages: 1, skip: 3 }));
+        assert_eq!(split(&w(&["limit", "--mem", "1", "wc"]), 16384), Ok(Limit { pages: 1, skip: 3 }));
+    }
+
+    /// **A limit the shell cannot say exactly starts nothing.** No `--mem`, no size, a size of 0, a size with another
+    /// letter, a size past what a page count holds, and a missing command are refused.
+    /// **Mutant** `size-zero-kept`: `0K` is a size.
+    #[test]
+    fn unclear_limit_starts_nothing() {
+        assert_eq!(split(&w(&["limit"]), 4096), Err(LimitError::Usage));
+        assert_eq!(split(&w(&["limit", "-m", "1M", "wc"]), 4096), Err(LimitError::Usage));
+        assert_eq!(split(&w(&["limit", "--mem"]), 4096), Err(LimitError::Usage));
+        for bad in ["0", "0K", "K", "1Q", "1.5M", "-1M", "20000G", "99999999999999999999"] {
+            assert_eq!(split(&w(&["limit", "--mem", bad, "wc"]), 4096), Err(LimitError::BadSize), "{bad}");
+        }
+        assert_eq!(split(&w(&["limit", "--mem", "1M"]), 4096), Err(LimitError::NoCommand));
+    }
+
+    #[test]
+    fn sizes_are_powers_of_1024() {
+        assert_eq!(size_bytes(b"512"), Some(512));
+        assert_eq!(size_bytes(b"1k"), Some(1 << 10));
+        assert_eq!(size_bytes(b"2M"), Some(2 << 20));
+        assert_eq!(size_bytes(b"3G"), Some(3 << 30));
+        assert_eq!(size_bytes(b"20000000000G"), None);
+        assert_eq!(size_bytes(b""), None);
     }
 }
 

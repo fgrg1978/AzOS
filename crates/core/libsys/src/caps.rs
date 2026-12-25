@@ -11,11 +11,12 @@ use azos_abi::error::Status;
 use azos_abi::invoke::{ENDPOINT_DERIVE, ENDPOINT_DERIVE_CAVEATS_MAX, ENDPOINT_DERIVE_FILES};
 use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_abi::cap::HandleWord;
-use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_SWAP, CAP_INFO_VICTIM, CAP_REVOKE_PENDING, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE, SYS_CAP_INFO};
+use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_SWAP, CAP_INFO_VICTIM, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE, SYS_CAP_INFO};
 
 use super::{invoke_desc, syscall1, syscall4, syscall5, syscall_replies};
 
 word64! {
+use azos_abi::cap::DirRights;
 use azos_abi::syscall_nr::CAP_INFO_QUERY;
 }
 
@@ -242,10 +243,12 @@ fn derive_words(
 /// How far a revoke that stands got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Revoked {
-    /// Every hook the revoke owes has run: no mapping or share made under the copies is usable on any hart.
+    /// All of it ended: no mapping or share made under the copies is usable on any hart, and no call made through one is under way.
     Done,
-    /// The copies are gone, but the unmaps another hart owes the revoke are not finished. Revoke again, or wait, before relying on them.
+    /// The copies are gone, but an unmap, a close or a call is not finished, or what a later kernel names. Revoke again, or wait, before relying on it.
     Pending,
+    /// Of a stop: all ended, but one of the Domains had closed something it had lent on, which stays with who holds it (`STOP_LOANS_LEFT`).
+    LoansLeft,
 }
 
 /// Revoke everything derived from `cap`: `cap` becomes the replacement the kernel minted (the old word is stale and is not closed), whether the answer is [`Revoked::Done`] or [`Revoked::Pending`].
@@ -256,7 +259,7 @@ pub fn revoke<T: CapTarget>(cap: &mut Cap<T>) -> Result<Revoked, TableError> {
     if r <= 0 {
         return Err(table_error(r));
     }
-    let pending = owed & CAP_REVOKE_PENDING != 0;
+    let pending = owed != 0;
     if pending && cfg!(feature = "revoke-pending-keeps-stale-canary") {
         return Err(table_error(-(Status::Busy as isize)));
     }
@@ -278,7 +281,9 @@ pub fn describe(handle: HandleWord) -> Result<CapInfo, TableError> {
     if ret < 0 {
         return Err(table_error(ret));
     }
-    Ok(CapInfo { ty: (ret & 0xFF) as u8, rights: ((ret >> 8) as u8) & CapPerms::ALL.bits(), badge: badge as u32, expiry_ns: expiry, endpoint })
+    let rights = ((ret >> 8) as u8) & CapPerms::ALL.bits();
+    let dir = DirRights::from_parts(CapPerms::from_bits_truncate(rights), (ret >> 16) as u8);
+    Ok(CapInfo { ty: (ret & 0xFF) as u8, rights, dir, badge: badge as u32, expiry_ns: expiry, endpoint })
 }
 
 /// The answer of [`info`].
@@ -288,6 +293,8 @@ pub struct CapInfo {
     pub ty: u8,
     /// The rights (`CapPerms` bits).
     pub rights: u8,
+    /// Of a directory, the classes it gives; of any other handle nothing but those rights again.
+    pub dir: DirRights,
     /// The badge a derived endpoint copy carries; 0 for none.
     pub badge: u32,
     /// Absolute ns on the MONO clock the capability lapses at; 0 for never.

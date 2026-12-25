@@ -21,12 +21,12 @@ Source: `crates/core/energy/Kconfig.energy` (`ENERGY`, `THERMAL`, `SCHED_EAS`), 
 
 ## Energy model
 
-`EnergyModel` describes performance domains: sets of CPUs that share a clock. A model holds up to `MAX_DOMAINS` (4) domains. Per domain:
+`EnergyModel` describes performance domains: sets of CPUs that share a clock. A model holds up to `MAX_DOMAINS` (Kconfig `ENERGY_MAX_DOMAINS`, 4 by default) domains. Per domain:
 
-* up to `MAX_OPPS` (16) operating points `Opp { freq_khz, capacity, power_mw }`, slowest first; `capacity` is on `CAPACITY_SCALE` (1024 is the fastest CPU of the machine at its fastest point);
+* up to `MAX_OPPS` (Kconfig `ENERGY_MAX_OPPS`, 16 by default) operating points `Opp { freq_khz, capacity, power_mw }`, slowest first; `capacity` is on `CAPACITY_SCALE` (1024 is the fastest CPU of the machine at its fastest point);
 * up to `MAX_IDLE_STATES` (4) idle states `IdleState { name, exit_latency_us, target_residency_us, power_mw, loses_context }`, shallowest first; `loses_context` marks a power-down state, set at boot from what the ISA will enter (`PerfDomain::mark_context_loss`), not read from the device tree;
-* `wcet_ref_khz`: the clock at which the safety path's execution-time bounds were established (0 = not declared, which makes the fastest point the floor);
-* `cpus`: a mask of at most `MAX_MODEL_CPUS` (32) CPUs.
+* `wcet_ref_khz`: the clock at which the safety path's execution-time bounds were established (0 = not declared: Kconfig `ENERGY_WCET_UNSTATED` says the floor);
+* `cpus`: a mask of at most `MAX_MODEL_CPUS` (64) CPUs.
 
 `energy::resolve` picks the source, in order: the signed topology's `[energy.domain.NAME]` sections; the device tree's `operating-points-v2` and `idle-states` (`azos_energy::dt`); on x86_64, the core types the CPUs report through CPUID (`EnergyModel::from_core_reports`, resolved once the secondary CPUs have started and recorded their type, `install_energy_after_smp`; a started CPU that recorded none refuses the model); on a Raspberry Pi, the firmware's ARM clock range (below); none. A model that fails `EnergyModel::validate` is refused and reported, and the machine runs with none. A topology or device-tree model that fails does not fall through to the next source. A device-tree idle state whose `min-residency-us` is below its exit latency has its residency raised to the latency, with a warning.
 
@@ -38,7 +38,14 @@ Source: `crates/core/energy/Kconfig.energy` (`ENERGY`, `THERMAL`, `SCHED_EAS`), 
 
 Kconfig `ENERGY` must be on for any of this (`config/fragments/overlays/rpi5.frag` sets it); a board's exact PLL rates and power come from its topology table.
 
-The energy mode is the topology's alone (`[energy] mode`): `EnergyMode::Performance`, `Balanced` or `Endurance`. It is not a Kconfig symbol.
+The energy mode is the topology's (`[energy] mode`): `EnergyMode::Performance`, `Balanced` or `Endurance`. A topology that names none, the built-in one included, has the mode of Kconfig `ENERGY_MODE`, whose default comes from the preset:
+
+| Preset | `ENERGY` | `ENERGY_MODE` | `ENERGY_WCET_UNSTATED` |
+|---|---|---|---|
+| desktop, server, IoT-HMI, wearable | on | balanced | no floor of its own |
+| every other | off | performance | the fastest clock |
+
+`ENERGY_WCET_UNSTATED` is the safety floor (I6) of a domain that states no `wcet_ref_khz`, which is every domain of a model that is not the topology's. With the fastest clock as the floor the governor never lowers that domain, whatever the mode, and the boot says so; the robot, industrial and automotive presets cannot choose otherwise.
 
 Source: `crates/core/energy/src/model.rs`, `crates/core/energy/src/dt.rs`, `crates/drivers/thermal/src/rpi.rs` (`ArmClock::energy_model`), `kernel/src/entry/aarch64/ext/rpi_mbox.rs` (`energy_model`), `kernel/src/boot/energy.rs` (`install_energy`).
 
@@ -189,7 +196,18 @@ The hardware facts the K1 code is written against, with the Linux v7.3 file each
 1. takes from the governor seam the OPP the governor recorded for each domain (`azos_sched::energy::domain_opp`; none while the governor is `Fixed`) and the real-time density admitted on the domain's most loaded hart (`domain_admitted_ppm`, the I1 floor), so the floors are the live ledger's;
 2. ticks the runtime. This is the one place a governor decision reaches a clock: `gov_maybe` records, the thermal task actuates, capped by the heat and held up by the floors. It then answers each choice to the governor (`gov_ack`: applied, capped, raised, refused by the actuator, no actuator). The governor asserts the answer comes: a choice for a domain the board can move that is still unanswered after `ENERGY_APPLY_DEADLINE_MS` is overdue. Refused and overdue choices are counted (`POLICY_STATS_OPP_REACHED`, `_CAPPED`, `_UNAPPLIED`, `_OVERDUE`) and recorded under `opp-apply`, once per run (`azos_energy::opp::apply_record`);
 3. leaves every new entry of the framework's ring as a console line (`[THERMAL] zone ...`) and a `Rule::Thermal` decision record (`why`: a trip that fired is `place`, a domain the floors keep hot, a level raise, a lost sensor and the shutdown request are `refuse`, their relaxations `admit`);
-4. on a latched critical trip, powers the machine off in order (`power_off_orderly`).
+4. on a latched critical trip, latches the e-stop and stops every registered actuator (`azos_actuation::estop::latch_and_stop`; a machine with none stops nothing), then powers the machine off in order (`power_off_orderly`).
+
+The tree is the firmware's, so what it may ask for is bounded (`azos_thermal::dt::Bounds`), and each cut is a `[THERMAL]` warning at boot:
+
+| The tree says | The zone gets |
+|---|---|
+| a trip above the board's highest critical temperature | that temperature: 100 degrees on the JH7110, 115 on the K1, 125 on a board with no maker's figure in this tree (the Raspberry Pis) |
+| no critical trip, or one under 60 degrees | a critical trip at that temperature |
+| a hysteresis larger than the trip's temperature | no such trip: it would never let go |
+| a polling delay above `THERMAL_POLL_MAX_MS` | `THERMAL_POLL_MAX_MS` |
+
+The x86_64 package's trips are Kconfig's and keep their own ranges; its delay is held to `THERMAL_POLL_MAX_MS`.
 
 The introspection tree's `thermal/` shows the board, the evaluations made, the level, the shutdown request, the active trips of each zone and each domain's cap and OPP; the ring is on the console and in the decision records. The degrade level the framework settles on is not carried to the power service: no channel exists for a level the kernel raised (the power interface's state words carry the battery's level the other way), so it shows in `thermal/level` and on the console only.
 
@@ -226,24 +244,34 @@ tree. The K1 rows are detailed in the table under [Thermal](#thermal).
 
 ## Run-time policy
 
-Policy lives in user space; the kernel enforces limits. The `Power` interface (`azos_devif::power::Power`, interface id `POWER_ID`) is served on the `power` endpoint. Observing ops need `READ`; every op that changes something needs `WRITE`. A setter answers `OK` with 0 (applied); `REFUSED` with a `POLICY_REFUSED_*` value when a kernel limit refused it, which is recorded; `DENIED`, `UNSUPPORTED` (no `energy`) or `BAD_ARGUMENT` when the call itself failed.
+Policy lives in user space; the kernel enforces limits. The power family is two interfaces (`azos_devif::power`) on two kernel-hosted endpoints, and holding one is no right on the other: a program that tunes the clocks cannot turn the machine off. On both, ops that observe need `READ` and ops that change something need `WRITE`.
+
+`Power`, on the `power` endpoint:
 
 | Op | Effect |
 |---|---|
 | `shutdown`, `reboot` | orderly power-off or reboot; `once_only`, never retried; `REFUSED` while a vehicle is armed for flight |
-| `suspend` | system suspend ([System suspend](#system-suspend)) |
+| `suspend` | system suspend ([System suspend](#system-suspend)); `REFUSED` carries a `SUSPEND_REFUSED_*` value |
 | `wake_all` | end a partial wake: every frozen row thaws and `suspend` answers; `NO_RESOURCE` with no suspend running, `UNSUPPORTED` without `SUSPEND_FREEZER` |
 | `sched_hz`, `set_sched_hz` | read or set the tick rate (`POWER_SCHED_HZ_MIN`..`POWER_SCHED_HZ_MAX`, 10..10000 Hz; `BAD_ARGUMENT` outside) |
+| `cpu_online` | take a CPU offline or bring it back ([CPU hotplug](#cpu-hotplug)); `REFUSED` carries a `HOTPLUG_REFUSED_*` value |
+| `sync` | write back the caches and flush each mounted volume's disk |
+
+`EnergyPolicy`, on the `energypolicy` endpoint. A setter answers `OK` with 0 (applied); `REFUSED` with a `POLICY_REFUSED_*` value when a kernel limit refused it, which is recorded under the setter's op number (`POLICY_SETTER_*`); `DENIED`, `UNSUPPORTED` (no `energy`) or `BAD_ARGUMENT` when the call itself failed.
+
+| Op | Effect |
+|---|---|
 | `set_governor` | `POLICY_GOV_FIXED` or `POLICY_GOV_DEADLINE_FLOOR` |
 | `set_opp_range` | restrict a domain to OPP indices `min..=max` |
 | `set_headroom`, `set_rate_limit` | schedutil headroom (percent), shortest interval between evaluations (us) |
 | `set_idle_depth` | deepest idle state the idle governor may pick; `POLICY_IDLE_UNLIMITED` lifts it |
 | `set_power_cap` | cap a domain at `mw` milliwatts; the kernel turns it into an OPP ceiling through the model; 0 lifts it |
-| `set_parked` | park the CPUs of a mask (energy-aware wake placement never chooses them and the idle governor lets them sleep as deep as the slack allows; load-based placement and the balancer do not read the mask, so work already there stays) |
+| `set_parked` | park CPUs (energy-aware wake placement never chooses them and the idle governor lets them sleep as deep as the slack allows; load-based placement and the balancer do not read the set, so work already there stays) |
 | `set_qos_domains` | place tasks of a QoS class on the given domains only |
 | `report_battery` | report charge and degrade level ([Battery](#battery)) |
-| `state`, `stats` | read a `POLICY_STATE_*` or `POLICY_STATS_*` word |
-| `cpu_online` | take a CPU offline or bring it back ([CPU hotplug](#cpu-hotplug)) |
+| `state`, `stats` | read a `POLICY_STATE_*` or `POLICY_STATS_*` word, or a word that has a number (`policy_sel`: a domain, its CPUs, an OPP); `POLICY_STATE_POWER_KEY` counts presses of the machine's power key (x86_64: the ACPI button, `X86_POWER_KEY`; aarch64: the `gpio-keys` key of the device tree on a PL061, `GPIO_POWER_KEY`; riscv64: none, `UNSUPPORTED`), which `power serve` answers with an orderly power-off |
+
+A set of CPUs or of domains travels one 64-bit word a call with the word's index, `POWER_CPU_WORDS` (16) words in all. The energy model holds CPUs 0 to 63, so a bit of a later word is refused as a CPU the model does not cover.
 
 Each op declares what happens when the service fails (`on_failure`) and how long it may take; a failed power-off or reboot escalates to the safety path, policy changes and reads degrade (the previous policy stays in force).
 
@@ -267,13 +295,13 @@ Source: `crates/core/devif/src/power.rs`, `crates/core/energy/src/policy.rs`, `c
 
 ## Power service
 
-`POWER.ELF` (`userspace/services/power`) decides policy and applies it through the `Power` interface on the `power` endpoint its topology row grants. Its preset is the topology's `[energy] mode`, unless one is named on the command line. It applies a built-in profile per preset (`policy.rs`), logs each kernel verdict, and answers a refusal with a fallback decision. It also decides the machine's budget (power cap per domain, parked CPUs, the domains each QoS class may use), reads the battery, chooses the degrade level from the topology's `[degrade.NAME]` rows with their hysteresis, and keeps device idle timeouts.
+`POWER.ELF` (`userspace/services/power`) decides policy and applies it through the `EnergyPolicy` interface on the `energypolicy` endpoint its topology row grants. Its preset is the topology's `[energy] mode`, unless one is named on the command line. It applies a built-in profile per preset (`policy.rs`), logs each kernel verdict, and answers a refusal with a fallback decision. It also decides the machine's budget (power cap per domain, parked CPUs, the domains each QoS class may use), reads the battery, chooses the degrade level from the topology's `[degrade.NAME]` rows with their hysteresis, and keeps device idle timeouts.
 
 **What a degrade level asks.** A level is entered at the charge its row declares (`battery_pct`) and caps every domain's power at a share of its top OPP's, derived from that charge and the kernel's reserve (`ENERGY_BATTERY_RESERVE_PCT`, read back in `POLICY_STATE_BATTERY`): `share = (battery_pct - reserve) / (100 - reserve)`. The reserve is the energy kept for the safe stop, so only the charge above it is the mission's, and the share makes that charge last, at the level's entry, as long as a full pack lasts at full power; the pack's capacity cancels. Rows at 30, 20 and 12 % over a 10 % reserve give 22, 11 and 2 %. A product that wants a gentler first level raises that row's threshold (55 over a 10 % reserve asks half the power). Below what the slowest OPP can draw, the CPUs the share still needs are parked (a domain's power taken to scale with the CPUs it keeps; CPU 0 and a domain's last CPU never park), and a share under the lowest power the kernel allows is answered with that power. The preset floor climbs one rung per level (`balanced`, then `endurance`). Source: `policy::Levels`, `Machine::park_for`.
 
 | Command | Effect |
 |---|---|
-| `power serve [PRESET]` | apply the profile, stay resident, re-apply when another client moved the policy |
+| `power serve [PRESET]` | apply the profile, stay resident, re-apply when another client moved the policy. A kernel without `ENERGY` has no policy to apply: the power key and the devices are still answered. A row without the right to the `power` endpoint stops after three refusals. Kconfig `POWER_SERVICE_START` starts it at boot |
 | `power apply [PRESET]` | apply once |
 | `power state` | print the policy state, the battery and the statistics |
 | `power devices` | print the runtime power of each tracked device |
@@ -301,9 +329,11 @@ A wakelock is a warrant in the kernel's sense: a lease id naming one holder's cl
 
 Op classes travel in the badge the signed topology stamps on the grant (`CLASS_READ`, `CLASS_WRITE`, `CLASS_EXEC`); the holder cannot choose it. `PmServer` answers `DENIED` to an op whose class the badge does not carry, so a call with no badge is refused entirely.
 
-**Endpoints and rows.** Each device is served on a task-hosted endpoint, `endpoint.pm-<device>` (`runtime::DEVICES`: `gpio`, `ina`). The driver's row (`GPIODRV.ELF`, `INADRV.ELF`) holds `READ` on it, which is the right to serve; `POWER.ELF`'s row holds `EXEC` on it (the `ina` grant exists only where the monitor has a ring-3 row, `INADRV_ROW`). The kernel badges the calling grant when it seeds the row (`cap_seed`, `runtime::grant_badge`): the low bits are the op classes (holding the grant is `CLASS_READ`; `WRITE` and `EXEC` map to their classes, so `POWER.ELF` carries observe and control and cannot take a wakelock), the bits above are the device's key (its position in `runtime::DEVICES`, plus one). Ring 3 has no by-name lookup of a task-hosted endpoint and its pool index is the topology's row order, so the power service scans the endpoint capabilities it holds once, at start, and takes the one whose badge carries each device's key (`devices::resolve`).
+**Endpoints and rows.** Each device is served on a task-hosted endpoint, `endpoint.pm-<class>-<device>`: `io-gpio`, `monitor-ina`, `io-rng`. The class (`runtime::DeviceClass`) is `io`, a device that works on request only, or `monitor`, a failsafe monitor whose samples must stay fresh; it is part of the signed name, so what a device is for is the topology's word and no list of names exists in the service. The driver's row holds `READ` on the endpoint, which is the right to serve; `POWER.ELF`'s row holds `EXEC` on it. The kernel badges the calling grant when it seeds the row (`cap_seed`, `runtime::grant_badge`): the low byte is the op classes (holding the grant is `CLASS_READ`; `WRITE` and `EXEC` map to their classes, so `POWER.ELF` carries observe and control and cannot take a wakelock), above it the device's class and a tag no other interface's badge has. A name with no known class gets no badge, and its server refuses every op. The power service scans the endpoint capabilities it holds once, at start, and manages each one so badged (`devices::resolve`), up to Kconfig `POWER_DEVICES`; it prints how many it left out. The name it prints for a device is the driver's own (`PM_STAT_NAME`).
 
-Source: `crates/core/devif/src/power.rs` (`DevicePower`, `runtime`), `userspace/drivers/gpio_drv/src/main.rs`, `userspace/drivers/ina_drv/src/main.rs`, `config/subsys/Kconfig.drivers` (`DEVICE_WAKELOCKS`).
+**System suspend.** The kernel itself asks each of these drivers to suspend its device before it freezes them, and to resume it after the thaw ([System suspend](#system-suspend)), whoever called `Power::suspend`.
+
+Source: `crates/core/devif/src/power.rs` (`DevicePower`, `runtime`), `userspace/drivers/gpio_drv/src/main.rs`, `userspace/drivers/ina_drv/src/main.rs`, `userspace/drivers/rng_drv/src/main.rs`, `crates/core/devhost/Kconfig.wakelocks`.
 
 ## CPU hotplug
 
@@ -361,6 +391,8 @@ gates      enabled; the platform can sleep and come back; no system power
            online; the caller holds a wake source, and no line of its own
            waits for its acknowledgement
 record     Rule::Suspend, Admit, state ENTER
+notify     ring-3 drivers take their devices down, while they can run; the
+           assertions and the live effects are read again after it
 freeze     user tasks stop at their next return to user mode
 quiesce    devices go down (suspend to idle: the volumes are synced only)
 save       CPU and interrupt state the sleep will not keep; a wake source
@@ -368,7 +400,7 @@ save       CPU and interrupt state the sleep will not keep; a wake source
 enter      the sleep; a partial wake is recorded (state WAKE_PARTIAL), its
            set runs, and once it is idle the machine goes down again (state
            REDARK), until a full wake
-restore, unquiesce, thaw    in reverse
+restore, unquiesce, thaw, unnotify    in reverse
 boot clock the slept time is added to the boot offset
 record     Rule::Suspend, Admit, state RESUME
 ```
@@ -382,7 +414,7 @@ A step that fails undoes the steps before it, newest first, and the suspend is r
 | `NoResumeEntry` | 3 | the kernel has no entry point for the firmware to resume at |
 | `NoAcpiS3` | 4 | x86_64: S3 needs the DSDT's `\_S3` object, which only an AML interpreter reads |
 | `CpusOnline` | 5 | a CPU other than the caller's is online (with `CPU_HOTPLUG`, take them off first), or one is changing now; from this gate until the suspend ends no CPU changes (`cpu_online` answers `Busy`) |
-| `NoWakeSource` | 6 | the caller holds no interrupt capability: nothing could end the sleep |
+| `NoWakeSource` | 6 | the caller holds no interrupt capability and the kernel serves no power key: nothing could end the sleep |
 | `FreezeFailed` | 7 | the user tasks could not be frozen |
 | `DeviceBusy` | 8 | a device refused to go down (a live wakelock, or a failing callback) |
 | `SaveFailed` | 9 | the CPU or interrupt state could not be saved |
@@ -392,8 +424,13 @@ A step that fails undoes the steps before it, newest first, and the suspend is r
 | `Asserted` | 13 | a task holds a system power assertion (blockers: the live ones) |
 | `EffectLive` | 14 | a row the freeze would hold has a live effect: its Domain holds effects in the effect gate's speculation (blockers: those tasks); also refuses a redark |
 | `WakePending` | 15 | an interrupt line of the caller fired before the suspend and is not acknowledged, so it is masked and could not end the sleep (blockers: 1; the line above the low byte of the record's reason); or a wake source fired while the machine was going down |
+| `DriverBusy` | 16 | a ring-3 driver's device stayed up: a live wakelock, a failed callback, or no answer in `POWER_DEVICE_ANSWER_MS` |
 
 The record states are `ENTER` (1), `RESUME` (2, the milliseconds slept above the low byte), `WAKE_PARTIAL` (3, the woken root row's topology index plus one above the low byte; also written for each widen, with the widened row) and `REDARK` (4, the milliseconds the set was up above the low byte). A redark refused by a live effect is a `Refuse` record of state `REDARK`, reason 14, and the machine comes up in full.
+
+### Ring-3 drivers
+
+`notify` is a `DevicePower::suspend` call to every endpoint whose signed name is a device's (`endpoint.pm-<class>-<device>`) and that has a server, in the order of the endpoint table, made by the kernel with a badge of its own (`azos_syscall::suspend_notice`, `kcall::call_named_badged`): the caller of `suspend` lends no right to it and cannot leave a driver out. A device that was suspended before is left as it is. The first that stays up refuses the suspend; the ones already down are resumed, and so is that one, whose suspend may land late. The caller waits for each driver in turn, at most `POWER_DEVICE_ANSWER_MS`. `unnotify` resumes them in reverse order. A driver whose device is used between the notice and the freeze, or by a partial wake, resumes it as on any use.
 
 ### The freezer
 
@@ -401,7 +438,7 @@ Kconfig `SUSPEND_FREEZER` (`azos_sched::scheduler::freezer`, the rule in `crates
 
 A task woken while frozen runs when its wake is a wake source of the signed topology: its own timer for the task of a `wakes` timer activity, an event on a port or ring for the holder of a `thaws` grant. That source's wake set thaws (its root's signed `wake_closure`, the holder added) and the suspend sequence records a partial wake. A task called over fast IPC by a task of a thawed row thaws its own row (the set widens, recorded the same way). Anything else parks; the holder of a timer source parks on its period, so its timer still wakes the machine.
 
-Two things end the sleep in full (every row thaws and `suspend` answers): an interrupt on a line the caller of `suspend` binds (its interrupt capabilities are the wake sources the `NoWakeSource` gate counts), and the `Power` op `wake_all` (`WRITE`), which a woken row calls when the user wants the whole machine. The topology's sources only thaw their sets.
+Three things end the sleep in full (every row thaws and `suspend` answers): an interrupt on a line the caller of `suspend` binds (its interrupt capabilities are wake sources the `NoWakeSource` gate counts), a press of the machine's power key where the kernel serves one (counted by the gate too; that press is not reported in `POLICY_STATE_POWER_KEY`, so it does not turn the machine off), and the `Power` op `wake_all` (`WRITE`), which a woken row calls when the user wants the whole machine. The topology's sources only thaw their sets.
 
 ### Suspend to idle
 
@@ -413,7 +450,7 @@ Not covered yet:
 
 - kernel devices do not go down in suspend to idle (a per-record resume on first use needs a hook in each driver's submit path);
 - effect leases have no runtime table in the kernel, so `EffectLive` counts the effect gate's held effects only (Kconfig `EFFECT_SPECULATION`);
-- a device wakelock of a ring-3 driver is not seen by the kernel, so it does not hold a redark;
+- a device wakelock of a ring-3 driver refuses a suspend, but does not hold a redark;
 - a widen reaches a server woken from its receive by a fast-IPC call; a call over a slow endpoint (a port wake), a call to a server already parked at its freeze point, and a kernel call into a ring-3 driver (no row) do not widen;
 - any timer wake of a timer source's holder thaws its set, so `period_ms` does not bound how often the machine wakes;
 - the volumes are synced after the freeze, so a ring-3 driver the sync needs must be in no frozen row.
@@ -424,7 +461,7 @@ In the kernel's platform (`KernelSuspend`), wake sources are the interrupt capab
 
 On a resume where the monotonic counter stopped, `slept_ns` (the persistent clock's advance minus the monotonic clock's) is added to the boot offset with `vdso_add_suspended`, so `CLOCK_BOOTTIME` includes the sleep ([time.md](time.md)).
 
-Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `install_wake_sources`, `enter_firmware`), `crates/core/sched/src/freezer.rs`, `crates/core/sched/src/freeze_rule.rs`, `crates/core/syscall/src/trap/syscall.rs` and `kernel/src/trap/kernel.rs` (the freeze points), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `SUSPEND_FREEZER`, `SUSPEND_TO_IDLE`, `SUSPEND_WAKE_SOURCES`, `SUSPEND_WAKE_CLOSURE`, `WAKE_REDARK_IDLE_MS`), `crates/core/devif/src/power.rs` (`Power::suspend`, `Power::wake_all`).
+Source: `crates/drivers/power/src/pm/suspend.rs`, `crates/drivers/power/src/pm/notice.rs`, `crates/core/syscall/src/suspend_notice.rs`, `crates/drivers/power/src/pm.rs`, `kernel/src/boot/energy.rs` (`KernelSuspend`, `install_suspend`, `install_wake_sources`, `enter_firmware`), `crates/core/sched/src/freezer.rs`, `crates/core/sched/src/freeze_rule.rs`, `crates/core/syscall/src/trap/syscall.rs` and `kernel/src/trap/kernel.rs` (the freeze points), `arch/x86_64/src/firmware/suspend.rs`, `config/arch/Kconfig.platform` (`SYSTEM_SUSPEND`, `SUSPEND_FREEZER`, `SUSPEND_TO_IDLE`, `SUSPEND_WAKE_SOURCES`, `SUSPEND_WAKE_CLOSURE`, `WAKE_REDARK_IDLE_MS`), `crates/core/devif/src/power.rs` (`Power::suspend`, `Power::wake_all`).
 
 ## Low-power island contract
 

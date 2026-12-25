@@ -4,56 +4,53 @@
 
 use super::*;
 
-/// The tree on `/`, read-only: the task's root `Cap<Dir>`
+/// What a row that keeps files of its own does in its directory: it reads, makes, rewrites and adds to them, and removes none.
+pub(super) const KEEP: DirRights = DirRights::WORK.without(DirRights::LIST.union(DirRights::DELETE));
+
+/// The tree on `/`, to look and read: the task's root `Cap<Dir>`
 /// (`azos_abi::invoke::ROOT_DIR_RESOURCE`). Every open of a ring-3 task is made
-/// beneath a directory it holds. It NAMES, it does not write: an open or a
-/// call that changes the tree needs a write tree (`FAT_RW`, a scratch, ...)
-/// covering the file. Only a row that opens the paths a user types or a POSIX
+/// beneath a directory it holds. It NAMES, it changes nothing: an open or a
+/// call that changes the tree needs a tree covering the file whose classes let
+/// it (`FAT_RW`, a scratch, ...). Only a row that opens the paths a user types or a POSIX
 /// program names holds it, and its row says so; every other row holds the one
 /// directory it reads (its own, `libsys::fs::own_dir`) and nothing above it.
 /// It does not reach another row's scratch beneath [`SCRATCH_ROOT`]: the
 /// kernel opens a path there only for a task holding a tree that covers it
 /// at or beneath [`SCRATCH_ROOT`] (`azos_caps::file_cap::scratch_guarded`).
-pub(super) const ROOT_RO: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(b"/"), transfer: false, actuator: false, ops: 0,
-};
+pub(super) const ROOT_RO: CapSpec = CapSpec::folder(b"/", DirRights::VIEW);
 
-/// The `/tmp` tree, read-write: with Kconfig `SHARED_TMP` the scratch the rows
-/// that need one share; without it the component manager's alone, which makes
-/// each row's private directory beneath it ([`scratch`]).
-pub(super) const TMP_RW: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(SCRATCH_ROOT), transfer: false, actuator: false, ops: 0,
-};
+/// [`ROOT_RO`] for a row that starts programs and lends them the directory they work in.
+pub(super) const ROOT_LENT: CapSpec = CapSpec::folder(b"/", DirRights::VIEW.union(DirRights::LEND));
+
+/// The `/tmp` tree of the component manager, which makes each row's private directory beneath it and empties it
+/// ([`scratch`]): it lists, makes and removes, and opens no file there.
+pub(super) const TMP_MANAGED: CapSpec =
+    CapSpec::folder(SCRATCH_ROOT, DirRights::LIST.union(DirRights::CREATE).union(DirRights::DELETE));
 
 /// A row's scratch, read-write: `own`, its directory beneath [`SCRATCH_ROOT`]
 /// that no other row is granted and the component manager makes empty
 /// (`scratch_of`), or `/tmp` itself where it is shared.
 pub(super) const fn scratch(own: &'static [u8]) -> CapSpec<'static> {
-    CapSpec {
-        kind: CapKind::Node,
-        perms: CapPerms::RW,
-        target: MaybeStr::from_bytes(if PRIVATE_SCRATCH { own } else { SCRATCH_ROOT }),
-        transfer: false,
-        actuator: false, ops: 0,
-    }
+    CapSpec::folder(if PRIVATE_SCRATCH { own } else { SCRATCH_ROOT }, DirRights::WORK)
+}
+
+/// [`scratch`] for a row that lends it, or a directory in it, to the programs it starts.
+pub(super) const fn scratch_lent(own: &'static [u8]) -> CapSpec<'static> {
+    CapSpec::folder(if PRIVATE_SCRATCH { own } else { SCRATCH_ROOT }, DirRights::ALL)
 }
 
 /// The scratch of `SH.ELF`, `COREUTIL.ELF`, `KIBI.ELF` and the Linux rows.
-pub(super) const SH_SCRATCH: CapSpec = scratch(b"/tmp/SH");
+pub(super) const SH_SCRATCH: CapSpec = scratch_lent(b"/tmp/SH");
 
 pub(super) const COREUTIL_SCRATCH: CapSpec = scratch(b"/tmp/COREUTIL");
 
 pub(super) const KIBI_SCRATCH: CapSpec = scratch(b"/tmp/KIBI");
 
 #[cfg(feature = "linux-abi-test")]
-pub(super) const LXHELLO_SCRATCH: CapSpec = scratch(b"/tmp/LXHELLO");
+pub(super) const LXHELLO_SCRATCH: CapSpec = scratch_lent(b"/tmp/LXHELLO");
 
 #[cfg(feature = "linux-threads-test")]
-pub(super) const LXTHR_SCRATCH: CapSpec = scratch(b"/tmp/LXTHR");
+pub(super) const LXTHR_SCRATCH: CapSpec = scratch_lent(b"/tmp/LXTHR");
 
 /// `SH.ELF`'s authority outside `CONSOLE_LOCKDOWN`: [`SH_CAPS_ROWS`], plus
 /// (gate only, `relibc-hello-test`) the right to start `HELLOC.ELF`.
@@ -70,7 +67,7 @@ pub(super) const SH_CAPS_WITH_HELLOC: [CapSpec<'static>; SH_CAPS_ROWS.len() + 1]
     target: MaybeStr::from_bytes(TASK_HELLOC_IMAGE), transfer: false, actuator: false, ops: 0,
 }]);
 
-/// [`SH_CAPS`], plus the right to start `PKG.ELF` when the topology carries
+/// [`SH_CAPS`], plus the right to start `AZPKG.ELF` when the topology carries
 /// its row, plus (gate only, `linux-abi-test`) the right to start
 /// `LXHELLO.ELF`.
 #[cfg(not(feature = "linux-abi-test"))]
@@ -89,7 +86,7 @@ pub(super) const LXHELLO_LAUNCH: CapSpec = CapSpec {
 /// Gate builds: the launch grants of the Linux test rows this build carries,
 /// and the package tool's (the gate's classes all carry the installer's rows).
 #[cfg(feature = "linux-abi-test")]
-const _: () = assert!(PKGD_ROW, "linux-abi-test: the shell's launch list below includes PKG.ELF");
+const _: () = assert!(PKGD_ROW, "linux-abi-test: the shell's launch list below includes AZPKG.ELF");
 
 #[cfg(feature = "linux-abi-test")]
 pub(super) const SH_CAPS_ROWS: &[CapSpec] = &SH_CAPS_UNLOCKED_LX;

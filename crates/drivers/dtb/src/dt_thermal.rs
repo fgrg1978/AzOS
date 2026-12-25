@@ -365,13 +365,13 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
     let mut n_providers = 0usize;
     let mut raws = [FanRaw::EMPTY; DT_FANS];
     loop {
-        match unsafe { c.next() } {
+        match c.next() {
             Some(Tok::Begin) => {
                 depth += 1;
                 if depth >= ENERGY_SCAN_DEPTH {
                     break;
                 }
-                let name = unsafe { c.node_name() };
+                let name = c.node_name();
                 let mut n = ThermalNode::EMPTY;
                 n.kind = match st[depth - 1].kind {
                     ThermalKind::Zones => ThermalKind::Zone,
@@ -464,113 +464,111 @@ pub unsafe fn dtb_thermal(ptr: *const u8) -> Option<DtThermal> {
                 }
                 let parent_cells = st[depth - 1].addr_cells;
                 let n = &mut st[depth];
-                unsafe {
-                    if c.name_is(name, b"device_type") {
-                        n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
-                    } else if c.name_is(name, b"compatible") {
-                        let mut list = c.bytes(off, len).split(|&b| b == 0);
-                        n.is_fan = list.clone().any(|s| s == b"pwm-fan");
-                        n.regulator = list.any(|s| s == b"regulator-fixed");
-                    } else if len >= 4 && len % 4 == 0 && c.name_is(name, b"pwms") {
-                        let k = (len / 4).min(4);
-                        for i in 0..k {
-                            n.fan_raw.pwms[i] = c.be32(off, i);
-                        }
-                        n.fan_raw.pwms_len = k as u8;
-                        n.fan.pwm = c.be32(off, 0);
-                    } else if len == 4 && c.name_is(name, b"#pwm-cells") {
-                        n.prov.pwm_cells = c.be32(off, 0);
-                    } else if c.name_is(name, b"gpio-controller") {
-                        n.prov.gpio_controller = true;
-                    } else if c.name_is(name, b"enable-active-high") {
-                        n.prov.active_high = true;
-                    } else if len >= 8 && len % 4 == 0 && (c.name_is(name, b"gpio") || c.name_is(name, b"gpios")) {
-                        let k = (len / 4).min(4);
-                        for i in 0..k {
-                            n.prov.gpio[i] = c.be32(off, i);
-                        }
-                        n.prov.gpio_len = k as u8;
-                    } else if len == 4 && c.name_is(name, b"interrupt-parent") {
-                        n.fan_raw.irq_parent = c.be32(off, 0);
-                    } else if len % 4 == 0 && c.name_is(name, b"cooling-levels") {
-                        let k = (len / 4).min(DT_FAN_LEVELS);
-                        for i in 0..k {
-                            n.fan.levels[i] = c.be32(off, i).min(255) as u8;
-                        }
-                        n.fan.n_levels = k as u8;
-                        n.fan.truncated = len / 4 > DT_FAN_LEVELS;
-                    } else if len == 4 && c.name_is(name, b"pulses-per-revolution") {
-                        n.fan.ppr = c.be32(off, 0);
-                    } else if len >= 4 && len % 4 == 0 && c.name_is(name, b"interrupts") {
-                        n.fan.tach = true;
-                        let k = (len / 4).min(3);
-                        for i in 0..k {
-                            n.fan_raw.irq[i] = c.be32(off, i);
-                        }
-                        n.fan_raw.irq_len = k as u8;
-                    } else if len >= 8 && len % 4 == 0 && c.name_is(name, b"interrupts-extended") {
-                        n.fan.tach = true;
-                        n.fan_raw.irq_parent = c.be32(off, 0);
-                        let k = (len / 4 - 1).min(3);
-                        for i in 0..k {
-                            n.fan_raw.irq[i] = c.be32(off, 1 + i);
-                        }
-                        n.fan_raw.irq_len = k as u8;
-                    } else if len == 4 && c.name_is(name, b"fan-supply") {
-                        n.fan.supply = c.be32(off, 0);
-                    } else if c.name_is(name, b"status") {
-                        n.disabled = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"disabled"[..]);
-                    } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
-                        n.phandle = c.be32(off, 0);
-                    } else if len == 4 && c.name_is(name, b"#address-cells") {
-                        n.addr_cells = c.be32(off, 0).min(2) as u8;
-                    } else if c.name_is(name, b"reg") && len >= 4 {
-                        // First address, sized by the parent's `#address-cells`. A fan's provider is matched on it.
-                        n.prov.base = if parent_cells == 2 && len >= 8 {
+                if c.name_is(name, b"device_type") {
+                    n.is_cpu = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"cpu"[..]);
+                } else if c.name_is(name, b"compatible") {
+                    let mut list = c.bytes(off, len).split(|&b| b == 0);
+                    n.is_fan = list.clone().any(|s| s == b"pwm-fan");
+                    n.regulator = list.any(|s| s == b"regulator-fixed");
+                } else if len >= 4 && len % 4 == 0 && c.name_is(name, b"pwms") {
+                    let k = (len / 4).min(4);
+                    for i in 0..k {
+                        n.fan_raw.pwms[i] = c.be32(off, i);
+                    }
+                    n.fan_raw.pwms_len = k as u8;
+                    n.fan.pwm = c.be32(off, 0);
+                } else if len == 4 && c.name_is(name, b"#pwm-cells") {
+                    n.prov.pwm_cells = c.be32(off, 0);
+                } else if c.name_is(name, b"gpio-controller") {
+                    n.prov.gpio_controller = true;
+                } else if c.name_is(name, b"enable-active-high") {
+                    n.prov.active_high = true;
+                } else if len >= 8 && len % 4 == 0 && (c.name_is(name, b"gpio") || c.name_is(name, b"gpios")) {
+                    let k = (len / 4).min(4);
+                    for i in 0..k {
+                        n.prov.gpio[i] = c.be32(off, i);
+                    }
+                    n.prov.gpio_len = k as u8;
+                } else if len == 4 && c.name_is(name, b"interrupt-parent") {
+                    n.fan_raw.irq_parent = c.be32(off, 0);
+                } else if len % 4 == 0 && c.name_is(name, b"cooling-levels") {
+                    let k = (len / 4).min(DT_FAN_LEVELS);
+                    for i in 0..k {
+                        n.fan.levels[i] = c.be32(off, i).min(255) as u8;
+                    }
+                    n.fan.n_levels = k as u8;
+                    n.fan.truncated = len / 4 > DT_FAN_LEVELS;
+                } else if len == 4 && c.name_is(name, b"pulses-per-revolution") {
+                    n.fan.ppr = c.be32(off, 0);
+                } else if len >= 4 && len % 4 == 0 && c.name_is(name, b"interrupts") {
+                    n.fan.tach = true;
+                    let k = (len / 4).min(3);
+                    for i in 0..k {
+                        n.fan_raw.irq[i] = c.be32(off, i);
+                    }
+                    n.fan_raw.irq_len = k as u8;
+                } else if len >= 8 && len % 4 == 0 && c.name_is(name, b"interrupts-extended") {
+                    n.fan.tach = true;
+                    n.fan_raw.irq_parent = c.be32(off, 0);
+                    let k = (len / 4 - 1).min(3);
+                    for i in 0..k {
+                        n.fan_raw.irq[i] = c.be32(off, 1 + i);
+                    }
+                    n.fan_raw.irq_len = k as u8;
+                } else if len == 4 && c.name_is(name, b"fan-supply") {
+                    n.fan.supply = c.be32(off, 0);
+                } else if c.name_is(name, b"status") {
+                    n.disabled = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"disabled"[..]);
+                } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
+                    n.phandle = c.be32(off, 0);
+                } else if len == 4 && c.name_is(name, b"#address-cells") {
+                    n.addr_cells = c.be32(off, 0).min(2) as u8;
+                } else if c.name_is(name, b"reg") && len >= 4 {
+                    // First address, sized by the parent's `#address-cells`. A fan's provider is matched on it.
+                    n.prov.base = if parent_cells == 2 && len >= 8 {
+                        ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
+                    } else {
+                        c.be32(off, 0) as u64
+                    };
+                    // Kept on every node and read only for a CPU. `reg` can precede `device_type` (JH7110 CPU nodes).
+                    if len == 4 || len == 8 {
+                        n.reg = if len == 8 {
                             ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
                         } else {
                             c.be32(off, 0) as u64
                         };
-                        // Kept on every node and read only for a CPU. `reg` can precede `device_type` (JH7110 CPU nodes).
-                        if len == 4 || len == 8 {
-                            n.reg = if len == 8 {
-                                ((c.be32(off, 0) as u64) << 32) | c.be32(off, 1) as u64
-                            } else {
-                                c.be32(off, 0) as u64
-                            };
-                        }
-                    } else if len == 4 && c.name_is(name, b"polling-delay-passive") {
-                        n.zone.poll_passive_ms = c.be32(off, 0);
-                    } else if len == 4 && c.name_is(name, b"polling-delay") {
-                        n.zone.poll_ms = c.be32(off, 0);
-                    } else if len >= 4 && c.name_is(name, b"thermal-sensors") {
-                        n.zone.sensor = c.be32(off, 0);
-                        n.zone.sensor_cell = if len >= 8 { c.be32(off, 1) } else { 0 };
-                    } else if len == 4 && c.name_is(name, b"temperature") {
-                        n.trip.temp_mdeg = c.be32(off, 0) as i32;
-                    } else if len == 4 && c.name_is(name, b"hysteresis") {
-                        n.trip.hyst_mdeg = c.be32(off, 0);
-                    } else if c.name_is(name, b"type") {
-                        n.trip.kind = match c.bytes(off, len).split(|&b| b == 0).next() {
-                            Some(b"passive") => DT_TRIP_PASSIVE,
-                            Some(b"active") => DT_TRIP_ACTIVE,
-                            Some(b"hot") => DT_TRIP_HOT,
-                            Some(b"critical") => DT_TRIP_CRITICAL,
-                            _ => DT_TRIP_UNKNOWN,
-                        };
-                    } else if len == 4 && c.name_is(name, b"trip") {
-                        n.map.trip = c.be32(off, 0);
-                    } else if len >= 12 && len % 12 == 0 && c.name_is(name, b"cooling-device") {
-                        let k = (len / 12).min(DT_THERMAL_COOLERS);
-                        for i in 0..k {
-                            n.map.coolers[i] = DtCooler {
-                                phandle: c.be32(off, 3 * i),
-                                min: c.be32(off, 3 * i + 1),
-                                max: c.be32(off, 3 * i + 2),
-                            };
-                        }
-                        n.map.n_coolers = k as u8;
                     }
+                } else if len == 4 && c.name_is(name, b"polling-delay-passive") {
+                    n.zone.poll_passive_ms = c.be32(off, 0);
+                } else if len == 4 && c.name_is(name, b"polling-delay") {
+                    n.zone.poll_ms = c.be32(off, 0);
+                } else if len >= 4 && c.name_is(name, b"thermal-sensors") {
+                    n.zone.sensor = c.be32(off, 0);
+                    n.zone.sensor_cell = if len >= 8 { c.be32(off, 1) } else { 0 };
+                } else if len == 4 && c.name_is(name, b"temperature") {
+                    n.trip.temp_mdeg = c.be32(off, 0) as i32;
+                } else if len == 4 && c.name_is(name, b"hysteresis") {
+                    n.trip.hyst_mdeg = c.be32(off, 0);
+                } else if c.name_is(name, b"type") {
+                    n.trip.kind = match c.bytes(off, len).split(|&b| b == 0).next() {
+                        Some(b"passive") => DT_TRIP_PASSIVE,
+                        Some(b"active") => DT_TRIP_ACTIVE,
+                        Some(b"hot") => DT_TRIP_HOT,
+                        Some(b"critical") => DT_TRIP_CRITICAL,
+                        _ => DT_TRIP_UNKNOWN,
+                    };
+                } else if len == 4 && c.name_is(name, b"trip") {
+                    n.map.trip = c.be32(off, 0);
+                } else if len >= 12 && len % 12 == 0 && c.name_is(name, b"cooling-device") {
+                    let k = (len / 12).min(DT_THERMAL_COOLERS);
+                    for i in 0..k {
+                        n.map.coolers[i] = DtCooler {
+                            phandle: c.be32(off, 3 * i),
+                            min: c.be32(off, 3 * i + 1),
+                            max: c.be32(off, 3 * i + 2),
+                        };
+                    }
+                    n.map.n_coolers = k as u8;
                 }
             }
             Some(Tok::Nop) => {}

@@ -46,9 +46,9 @@ pub(super) unsafe fn alloc_slot(pool: &mut PoolGuard) -> Option<usize> {
         return None;
     }
     pool.slots().claim(i);
-    task_mut(i).set_tid(0);
-    // Previous occupant's "exiting" bit. Same Release fence as the tid clear, before `TASK_VALID` publishes the slot.
-    TASK_EXITING[i].store(false, Ordering::Relaxed);
+    task_mut(i).clear_tid();
+    // Previous occupant's "exiting" bit. Release: who reads it cleared also reads the TID cleared above (`tid_scan::live_after`).
+    TASK_EXITING[i].store(false, Ordering::Release);
     DOMAIN_DEPART[i].store(DEPART_NONE, Ordering::Relaxed);
     SUBREAPER[i].store(false, Ordering::Relaxed);
     EXIT_REPARENTS[i].store(false, Ordering::Relaxed);

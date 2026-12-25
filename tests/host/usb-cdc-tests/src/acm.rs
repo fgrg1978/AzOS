@@ -63,7 +63,7 @@ impl Bench {
     fn new(dev: DevRef) -> Bench {
         let mut rig = Rig::new();
         rig.usb.set_fault_ban(true);
-        let acm = RefCell::new(CdcAcm::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
+        let acm = RefCell::new(CdcAcm::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
         rig.hw.attach_root(1, dev.clone());
         let mut b = Bench {
             rig,
@@ -188,8 +188,12 @@ fn a_serial_function_that_is_not_what_it_says_is_not_charged() {
 #[test]
 fn the_line_is_set_with_set_line_coding() {
     let mut b = Bench::new(acm_device());
-    assert_eq!(Uart::configure(&mut *b.acm.borrow_mut(), 115_200, 8, uart::PARITY_NONE, 1).code, OK);
     b.run(5);
+    assert!(b.acm.borrow().at_rest());
+    assert_eq!(Uart::configure(&mut *b.acm.borrow_mut(), 115_200, 8, uart::PARITY_NONE, 1).code, OK);
+    assert!(!b.acm.borrow().at_rest(), "the next turn sends it");
+    b.run(5);
+    assert!(b.acm.borrow().at_rest());
     let r = b.class_requests(0x20);
     assert_eq!(r.len(), 1);
     // dwDTERate, bCharFormat (0: one stop bit), bParityType, bDataBits.
@@ -212,7 +216,7 @@ fn configure_checks_its_arguments_and_the_state() {
     b.run(5);
     assert!(b.class_requests(0x20).is_empty(), "nothing was sent for a refused line");
     let rig = Rig::new();
-    let mut idle: Acm = CdcAcm::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]);
+    let mut idle: Acm = CdcAcm::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]);
     assert_eq!(Uart::configure(&mut idle, 9600, 8, 0, 1).code, NOT_READY);
     assert_eq!(Uart::attach(&mut idle, Cap::from_raw(1), Cap::from_raw(2)).code, NOT_READY);
 }
@@ -362,8 +366,8 @@ fn an_ethernet_function_is_not_taken_by_the_serial_driver() {
 #[test]
 fn a_composite_device_gives_each_function_to_its_own_driver() {
     let rig = Rig::new();
-    let net: RefCell<Net> = RefCell::new(azos_usb::class::cdc::CdcNet::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
-    let acm: RefCell<Acm> = RefCell::new(CdcAcm::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..]));
+    let net: RefCell<Net> = RefCell::new(azos_usb::class::cdc::CdcNet::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
+    let acm: RefCell<Acm> = RefCell::new(CdcAcm::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..]));
     let mut body = AcmFn::new().bytes();
     body.extend(NetFn { comm: 2, data: 3, union_data: 3, base: 4, ..NetFn::ecm() }.bytes());
     let dev = device(4, body, MAC);

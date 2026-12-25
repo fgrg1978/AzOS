@@ -32,6 +32,8 @@ mod jh7110_tests;
 #[cfg(test)]
 mod k1_tests;
 #[cfg(test)]
+mod keys_tests;
+#[cfg(test)]
 mod reset_tests;
 #[cfg(test)]
 mod pd_tests;

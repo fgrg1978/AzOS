@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Which requesters are behind the one unit the kernel drives, on a machine whose firmware lists several and which knows
-//! them by requester id (VT-d, AMD-Vi).
+//! Which requesters are behind one unit, on a machine whose firmware lists several that know them by requester id (VT-d, AMD-Vi).
 
-use crate::{DmaFault, DomainMode, Flavour, IntrMsi, IommuError, IommuUnit, PtFormat};
-
-const PAST: IommuError = IommuError::Unsupported("the function is not behind the unit");
+use crate::idmap::{DeviceIds, Route};
 
 /// Ranges of requester ids, first to last, this holds for each side.
 const MAX_RANGES: usize = 128;
@@ -33,7 +30,7 @@ impl Ranges {
     }
 }
 
-/// The driven unit's side of the machine.
+/// One unit's side of the machine.
 #[derive(Clone, Copy)]
 pub struct Covers {
     own: Ranges,
@@ -50,6 +47,21 @@ impl Covers {
         Covers { rest, ..self }
     }
 
+    /// The firmware names a requester this machine does not show, for another unit: what no range names is behind this one only when
+    /// `known`, the functions there are now. One that comes later is behind none until the table is read again.
+    pub fn or_known(mut self, known: impl Iterator<Item = u32>) -> Self {
+        for rid in known.filter_map(|r| u16::try_from(r).ok()) {
+            if self.others.has(rid) || self.own.has(rid) {
+                continue;
+            }
+            match self.own.r[..self.own.n].last_mut() {
+                Some(last) if last.1.checked_add(1) == Some(rid) => last.1 = rid,
+                _ => self.add(true, (rid, rid)),
+            }
+        }
+        self
+    }
+
     /// Requesters `first..=last` are behind the unit (`own`) or behind another. One more than fits makes it [`Covers::NONE`]:
     /// a range left out could be another unit's.
     pub fn add(&mut self, own: bool, r: (u16, u16)) {
@@ -64,64 +76,17 @@ impl Covers {
     pub fn holds(&self, rid: u32) -> bool {
         u16::try_from(rid).is_ok_and(|rid| !self.others.has(rid) && (self.rest || self.own.has(rid)))
     }
-}
 
-/// A unit and what is behind it. It can neither block nor translate a function that is not.
-pub struct Behind<U> {
-    unit: U,
-    covers: Covers,
-}
-
-impl<U: IommuUnit> Behind<U> {
-    pub const fn new(unit: U, covers: Covers) -> Self {
-        Behind { unit, covers }
-    }
-
-    fn unit_of(&mut self, rid: u32) -> Result<&mut U, IommuError> {
-        if self.covers.holds(rid) { Ok(&mut self.unit) } else { Err(PAST) }
+    pub fn route(&self, rid: u32) -> Route {
+        if self.holds(rid) { Route::Unit(rid) } else { Route::Direct }
     }
 }
 
-impl<U: IommuUnit> IommuUnit for Behind<U> {
-    fn flavour(&self) -> Flavour {
-        self.unit.flavour()
+impl DeviceIds for Covers {
+    fn route(&self, rid: u32) -> Route {
+        Covers::route(self, rid)
     }
-
-    fn pt_format(&self) -> PtFormat {
-        self.unit.pt_format()
-    }
-
-    /// Pass-through is what a function past the unit has already.
-    fn attach(&mut self, rid: u32, mode: DomainMode) -> Result<(), IommuError> {
-        match self.unit_of(rid) {
-            Ok(u) => u.attach(rid, mode),
-            Err(_) if mode == DomainMode::Bypass => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn flush(&mut self, rid: u32) -> Result<(), IommuError> {
-        self.unit_of(rid).map_or(Ok(()), |u| u.flush(rid))
-    }
-
-    fn poll_faults(&mut self, sink: &mut dyn FnMut(DmaFault)) -> usize {
-        self.unit.poll_faults(sink)
-    }
-
-    fn intr_remap_enable(&mut self, x2apic: bool) -> Result<(), IommuError> {
-        self.unit.intr_remap_enable(x2apic)
-    }
-
-    fn intr_remap_seal(&mut self) -> Result<(), IommuError> {
-        self.unit.intr_remap_seal()
-    }
-
-    /// An entry of this unit's table means nothing to the unit a function past it is behind.
-    fn intr_route(&mut self, rid: u32, vector: u8, dest: u32) -> Result<IntrMsi, IommuError> {
-        self.unit_of(rid)?.intr_route(rid, vector, dest)
-    }
-
-    fn intr_unroute(&mut self, rid: u32, msi: IntrMsi) -> Result<(), IommuError> {
-        self.unit_of(rid)?.intr_unroute(rid, msi)
+    fn rid_of(&self, id: u32) -> Option<u32> {
+        Some(id)
     }
 }

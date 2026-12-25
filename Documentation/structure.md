@@ -118,7 +118,7 @@ Source: `crates/core/*/Cargo.toml` and the `//!` header of each `lib.rs`.
 | `rc-esc` | `azos_robot_drivers`: the ESC outputs for brushless motors (over `actuator`'s PWM) and the RC receiver (SBUS / PPM). |
 | `buzzer` | Piezo buzzer chip logic, one source for both placements. |
 | `ina219` | INA219 power-monitor chip logic, one source for both placements. |
-| `sensor` | INA219, ADS1115 ADC, LD19 LiDAR, range finders, MIPI CSI-2 camera interface. |
+| `sensor` | INA219, ADS1115 ADC, range finders, MIPI CSI-2 camera interface. |
 | `baro`, `imu`, `gps` | BMP280 barometer, MPU-6050 IMU, NMEA GPS parser. |
 | `camera`, `cam-ring` | A virtual camera; the frame class's pool (refcounted buffers, one producer, many readers). |
 | `thermal` | The thermal framework's runtime (the part that touches hardware). |
@@ -183,15 +183,15 @@ one.
 
 | Module | riscv64 | aarch64 | x86_64 |
 |---|---|---|---|
-| `api_impl` | yes | yes | no (the contract impls are in `lib.rs`) |
+| `api_impl` | yes | yes | yes |
 | `cache` | yes | yes | no |
-| `cpu` | yes | yes (`cpu/`) | yes (`cpu/`) |
+| `cpu/` (its `errata.rs` on every ISA) | yes | yes | yes |
 | `ext/` | yes | yes | yes |
 | `firmware` | yes | yes | yes (`firmware/`) |
 | `fork_regs` | no | yes | yes |
 | `fp` | yes | yes | yes |
 | `irq` | yes (`irq/`) | yes (`irq/`) | yes (`irq/`) |
-| `lat_hook` | yes | yes | no |
+| `lat_hook` | yes | yes | yes |
 | `mmu` | yes | yes (`mmu/`) | yes |
 | `platform_impl` | yes | yes | yes |
 | `pmu` | yes | yes | yes |
@@ -199,17 +199,17 @@ one.
 | `smp` | no | yes | yes |
 | `spin` | yes | yes | yes |
 | `timer` | no | yes | yes |
-| `tlb` | yes | no | yes |
-| `trap` | yes | no | yes (`trap/`) |
+| `tlb` | yes | yes | yes |
+| `trap` | yes | yes | yes (`trap/`) |
+| `user_fp` | yes | yes | yes |
 
 Where a module is absent, the function lives elsewhere: riscv64 has no
 `fork_regs` because its fork snapshot is the trap frame's own `[u64; 32]`
 register file (`azos_sched::task::UserRegs`); the riscv64 timer is the
 CLINT/ACLINT in `arch/riscv/src/irq/clint.rs` and its secondary-hart start is in
-`kernel/src/entry/riscv64/smp.rs`; the aarch64 TLB invalidation is in `mmu` and
-`api_impl`, and its trap frame is in `kernel/src/entry/aarch64/mod.rs`; x86_64 has no `cache`
-(its DMA is cache-coherent), no `lat_hook` (the masked-window tracer is absent from this build
-there), and its `Cpu`, `Interrupts` and `Mmu` impls sit in `lib.rs`.
+`kernel/src/entry/riscv64/smp.rs`; x86_64 has no `cache` (its DMA is
+cache-coherent). The trap frame of aarch64 and x86_64 is in
+`kernel/src/entry/<isa>/mod.rs`, riscv64's in its crate's `trap`.
 
 The one module outside the shared set that sits outside `ext/` is aarch64's
 `sysregs.rs` (the system-register accessors).
@@ -271,7 +271,7 @@ ISA by the `mk/userspace.mk` rules.
 
 | Directory | Contents |
 |---|---|
-| `services/` | `compmgr` (component manager), `sh` and `toolbox` (shell and tools), `termd` (terminal server), `namesd` (name server), `logd` (sink of the structured kernel log and the sealed security log), `coreutil` (multicall image of the basic utilities), `ext4d` (read-only ext4 server), `logind` and `sshd` (login service, SSH server), `pkgd` and `pkg` (package installer), `decisd` and `why` (decision server and query), `inputd` (input server), `compositor` (display server and trusted surface), `power`, `tracectl`, `mcpd`, `ptpd`, `audiod` (audio server), `zenohd`, `rpcsrv` and `rpcquic`, `vmmd` (virtual machine monitor), `lxsrv` and `lxrt` (Linux driver server, Linux runtime), `infsrv` (inference broker; its client is the robot engine), `famtools` (four small tool images: behavior, config, flight, ota), and the robot-domain `companion_client` (the ring-3 behaviour engine and companion link) and `reflex`. |
+| `services/` | `compmgr` (component manager), `sh` and `toolbox` (shell and tools), `termd` (terminal server), `namesd` (name server), `logd` (sink of the structured kernel log and the sealed security log), `coreutil` (multicall image of the basic utilities), `ext4d` (read-only ext4 server), `logind` and `sshd` (login service, SSH server), `pkgd` and `azpkg` (package installer), `decisd` and `why` (decision server and query), `inputd` (input server), `compositor` (display server and trusted surface), `power`, `tracectl`, `mcpd`, `ptpd`, `audiod` (audio server), `zenohd`, `rpcsrv` and `rpcquic`, `vmmd` (virtual machine monitor), `lxsrv` and `lxrt` (Linux driver server, Linux runtime), `infsrv` (inference broker; its client is the robot engine), `famtools` (four small tool images: behavior, config, flight, ota), and the robot-domain `companion_client` (the ring-3 behaviour engine and companion link) and `reflex`. |
 | `drivers/` | Ring-3 hosts of drivers: `buzz_drv`, `ina_drv`, `gpio_drv`, `rng_drv`. |
 | `lib/` | Libraries for ring-3 programs: `compose` (the compositor's pixel engine), `compositor`, `decisions`, `inspect`, `names`, `packages`, `power`, `term` (typed objects over IPC); `rpc`, `quic`, `tls`, `zenoh`, `mcp`, `ml`, `ualloc` (hardened allocator), `linux_rt`, `relibc-azos` (overlay for the relibc C library); `coreutils` (the basic utilities, over a `Host` trait), `ext4` (the read-only ext4 parser), `srv` (the ring-3 server runtime), `login` (the `Login` object and the credential the login service checks); `tls-probe` (a rustls client/server handshake run over memory or a stream). |
 | `tests/` | Ring-3 test programs: `abitest` and `abichild` (the processes it spawns), `stress` (races on every CPU from one seed), `captest`, `ipctest`, `hello`, `uhello` (a minimal `no_std` program over `libsys`), `epsrv`, `syscall_test`, the `lx*` programs (`lxbench`, `lxhello`, `lxmod`, `lxthreads`) and `relibc`. |

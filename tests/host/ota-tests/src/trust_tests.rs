@@ -74,11 +74,11 @@ fn can_sign<K: TrustedKeys>(keys: &K, who: u8) -> bool {
 #[test]
 fn the_volumes_key_epoch_is_a_bootmeta_field_written_only_once_raised() {
     let mut buf = [0u8; 512];
-    let n = serialize_boot_meta(&BootMeta::default(), &mut buf);
+    let n = serialize_boot_meta(&BootMeta::default(), b"", &mut buf);
     assert!(!String::from_utf8_lossy(&buf[..n]).contains("min_key_epoch"), "a device that never rotated writes the same record");
     let mut m = BootMeta::default();
     m.min_key_epoch = 7;
-    let n = serialize_boot_meta(&m, &mut buf);
+    let n = serialize_boot_meta(&m, b"", &mut buf);
     assert_eq!(parse_boot_meta(&buf[..n]).min_key_epoch, 7);
     assert_eq!(parse_boot_meta(b"active_slot=b\n").min_key_epoch, 0);
 }

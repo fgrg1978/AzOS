@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Device timeout policy (`azos_drv_api::recovery`, Kconfig `DEVICE_TIMEOUT_RESETS` = 1): one unanswered command or host system error resets the controller and the devices come back. The next fault latches it, and a reset that does not complete latches it at once.
+//! Device timeout policy (`azos_drv_api::recovery`, Kconfig `DEVICE_TIMEOUT_RESETS` = 1 in any `DEVICE_TIMEOUT_WINDOW_S`): one unanswered command or host system error resets the controller and the devices come back. The next fault within the window latches it, and a reset that does not complete latches it at once.
 
 use std::cell::RefCell;
 
 use azos_drv_api::recovery::{Action, Class};
 use azos_rings::Push;
 use azos_usb::class::Match;
+use azos_usb::hw::Clock;
 use azos_usb::usbcore::pipe::{Completion, Dir, Status, Transfer};
 use azos_usb::usbcore::OpenError;
 use azos_usb::xhci::Fault;
@@ -128,6 +129,32 @@ fn a_second_timeout_latches_the_controller_dead() {
     assert_eq!(rig.hw.commands().len(), sent, "a dead controller was given a command");
 }
 
+/// The build's own window: a controller that faults once an hour is reset each time, and given up for two within the hour.
+/// **Mutation.** `DEVICE_TIMEOUT_WINDOW_S` = 0, or the clock left out of `timed_out`: the second fault latches it.
+#[test]
+fn one_reset_an_hour() {
+    const HOUR_US: u32 = 3_600_000_000;
+    assert_eq!((azos_limits::DEVICE_TIMEOUT_RESETS as u32, azos_limits::DEVICE_TIMEOUT_WINDOW_S as u32), (1, HOUR_US / 1_000_000));
+    listen();
+    let (mut rig, d, claim) = with_keyboard();
+    let fault = |rig: &mut Rig, claim: Claim| {
+        rig.hw.lose_commands(1);
+        assert_eq!(rig.usb.open_pipe(claim, 0x81), Err(OpenError::Fault));
+        rig.settle();
+    };
+    let newest = |rig: &Rig| Claim(rig.driver(d).attached.last().expect("attached").0);
+    fault(&mut rig, claim);
+    rig.hw.clock().delay_us(HOUR_US);
+    let second = newest(&rig);
+    fault(&mut rig, second);
+    assert!(!rig.usb.controller().is_dead(), "an hour after the first");
+    let third = newest(&rig);
+    fault(&mut rig, third);
+    assert!(rig.usb.controller().is_dead(), "the second within the hour");
+    let actions: Vec<Action> = records().iter().map(|r| r.2).collect();
+    assert_eq!(actions, [Action::Reset, Action::Reset, Action::Latched]);
+}
+
 #[test]
 fn a_reset_that_does_not_complete_latches_the_controller() {
     listen();
@@ -135,6 +162,7 @@ fn a_reset_that_does_not_complete_latches_the_controller() {
     rig.hw.stick_hcrst();
     rig.hw.lose_commands(1);
     assert_eq!(rig.usb.open_pipe(claim, 0x81), Err(OpenError::Fault));
+    rig.run(1_100);
     assert!(rig.usb.controller().is_dead());
     assert_eq!(rig.hw.hc_resets(), 1, "the stuck reset completed");
     assert_eq!(records(), vec![(Class::Usb, "xhci", Action::ResetFailed, timeout(CONFIGURE_ENDPOINT))]);
@@ -173,8 +201,9 @@ fn mute_address_resets_nothing() {
         mute.borrow_mut().nak_requests.push((0x00, 5));
         rig.hw.attach_root(port, mute);
     }
-    rig.settle();
-    assert_eq!(rig.usb.stats().failed, 2);
+    while rig.usb.stats().failed < 2 {
+        rig.run(1);
+    }
     assert_eq!((rig.hw.hc_resets(), records()), (1, vec![]), "a device reset the controller");
     assert_eq!(rig.hw.enabled_slots(), slots, "a slot was not given back");
     assert!(rig.driver(d).detached.is_empty());

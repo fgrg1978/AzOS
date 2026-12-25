@@ -428,3 +428,53 @@ fn bridge_windows_and_bars_behind_a_translating_host_bridge_are_bus_addresses() 
     assert_eq!(w.bar_cpu_addr(a0, bar0.size), Some(0x20_0000_0000));
     assert_eq!(w.bar_cpu_addr(a2, bar2.size), Some(0x6000_0000));
 }
+
+/// A function behind a bridge answers its own BARs: one the bridge does not send it is not its registers. **Mutation.** Answer
+/// `true` for a bus other than 0, or leave the upper halves of the prefetchable window out.
+#[test]
+fn bar_outside_its_bridge_shows() {
+    let mut t = Tree::new();
+    t.bridge(0, 1, 0);
+    t.endpoint(1, 0, 0, 0x1af4, 0x1050, 0x038000, false);
+    t.bar(1, 0, 0, 0, true, true, 0x4000);
+    t.bar(1, 0, 0, 2, false, false, 0x1000);
+    let Found { funcs: f, n, .. } = enumerate_tree::<Tree, 8>(&mut t, &mut |_| true);
+    let mut w = window();
+    let plan = place_behind_bridges(&mut t, &f[..n], &mut w);
+    let bridge = plan.iter().next().copied().expect("a window");
+    let bdf = Bdf::new(1, 0, 0);
+    let bar = |address, size| Bar { index: 0, kind: BarKind::Mem64, prefetchable: true, address, size };
+    for (base, size) in [bridge.mem.expect("memory"), bridge.pref.expect("prefetchable, past 4 GiB")] {
+        assert!(bridge_forwards(&t, &f[..n], bdf, &bar(base, 0x1000)));
+        assert!(bridge_forwards(&t, &f[..n], bdf, &bar(base + size - 0x1000, 0x1000)));
+        assert!(!bridge_forwards(&t, &f[..n], bdf, &bar(base + size - 0x1000, 0x2000)), "runs past its end");
+    }
+    for lie in [0xfee0_0000, 0xb000_0000, 0x1000] {
+        assert!(!bridge_forwards(&t, &f[..n], bdf, &bar(lie, 0x1000)), "{lie:#x}");
+        assert!(bridge_forwards(&t, &f[..n], Bdf::new(0, 5, 0), &bar(lie, 0x1000)), "no bridge above bus 0");
+    }
+    assert!(!bridge_forwards(&t, &f[..n], Bdf::new(9, 0, 0), &bar(0x1000, 0x1000)), "a bus nothing leads to");
+}
+
+/// A hostile card with a switch inside answers its bridge's window too: the bridge above that one does not forward it. Its own
+/// secondary bus cannot lead the walk back down. **Canary.** `bridge-nearest-canary`: only the nearest bridge is asked.
+#[test]
+fn bridge_that_lies_is_told() {
+    let mut t = Tree::new();
+    t.bridge(0, 1, 0);
+    t.bridge(1, 0, 0);
+    t.endpoint(2, 0, 0, 0x1af4, 0x1050, 0x038000, false);
+    t.bar(2, 0, 0, 2, false, false, 0x1000);
+    let Found { funcs: f, n, .. } = enumerate_tree::<Tree, 8>(&mut t, &mut |_| true);
+    let mut w = window();
+    place_behind_bridges(&mut t, &f[..n], &mut w);
+    let bdf = Bdf::new(2, 0, 0);
+    let ep = func(&f, 2, 0).bars[0].unwrap();
+    let bar = |address| Bar { address, ..ep };
+    let real = w.alloc_bar(bdf, &ep).expect("placed");
+    assert!(bridge_forwards(&t, &f[..n], bdf, &bar(real)));
+    // Memory window 0xfec0_0000..=0xfeff_ffff, answered by the card's own bridge.
+    t.write32(Bdf::new(1, 0, 0), 0x20, 0xfef0_fec0);
+    assert!(!bridge_forwards(&t, &f[..n], bdf, &bar(0xfee0_0000)));
+    assert!(!bridge_forwards(&t, &f[..n], bdf, &bar(real)), "its own window no longer holds it");
+}

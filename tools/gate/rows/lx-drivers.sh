@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: aarch64_kernel_boots_gicv2 10
+gate_rows_aarch64_kernel_boots_gicv2_lx_drivers() {
+# `encode::aarch64::adrp` of the module loader keeps an ADRP where Cortex-A53 erratum 843419 can bite.
+host_job host_canary_row "modules: a53 843419 canary" lx-loader-tests adrp-843419-canary no_adrp_at_page_end
+} # gate rows
+
 # gate-slot: opt_s_canary_row 350
 gate_rows_lx_post_relocation_digest_canary_host() {
 # A Linux module loads only from the signed build-time digest table: the
@@ -66,6 +73,69 @@ if lm_out="$(python3 "${REPO_ROOT}/tools/build/lx_module_map.py" --self-test --i
     bad; echo "      the self-test passed with the caps ignored"
 else ok; fi
 fi; ci_row_end
+# The offline CVE map (tools/build/lx_cve_map.py): a fix commit joined to the tree
+# files each module compiles; its canary matches by version only and must fail.
+if ci_row_begin "lx: cve map self-test"; then
+printf "  %-26s" "lx: cve map self-test..."
+if cm_out="$(python3 "${REPO_ROOT}/tools/build/lx_cve_map.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$cm_out" | sed -n 1,6p | sed 's/^/      /'; fi
+fi; ci_row_end
+if ci_row_begin "lx: cve map canary"; then
+printf "  %-26s" "lx: cve map canary..."
+if cm_out="$(python3 "${REPO_ROOT}/tools/build/lx_cve_map.py" --self-test --by-version 2>&1)"; then
+    bad; echo "      the self-test passed with the files of each fix ignored"
+else ok; fi
+fi; ci_row_end
+# Where each built module can run (tools/build/lx_placement.py): the lx
+# environment, a guest, or a person's review; its canary does not look at DMA
+# and must fail.
+if ci_row_begin "lx: placement self-test"; then
+printf "  %-26s" "lx: placement self-test..."
+if pl_out="$(python3 "${REPO_ROOT}/tools/build/lx_placement.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$pl_out" | sed -n 1,6p | sed 's/^/      /'; fi
+fi; ci_row_end
+if ci_row_begin "lx: placement ignores DMA canary"; then
+printf "  %-26s" "lx: placement ignores DMA canary..."
+if pl_out="$(python3 "${REPO_ROOT}/tools/build/lx_placement.py" --self-test --ignore-dma 2>&1)"; then
+    bad; echo "      the self-test passed with DMA ignored"
+else ok; fi
+fi; ci_row_end
+# The licence manifest of a volume with modules (tools/build/lx_licences.py): made
+# from the volume's files, so a module built but not shipped is absent; its canary
+# reads the build tree instead and must fail.
+if ci_row_begin "lx_licences"; then
+printf "  %-26s" "lx_licences..."
+if ll_out="$(python3 "${REPO_ROOT}/tools/build/lx_licences.py" --self-test 2>&1)"; then ok
+else bad; printf '%s\n' "$ll_out" | sed -n 1,6p | sed 's/^/      /'; fi
+fi; ci_row_end
+if ci_row_begin "lx_licences canary"; then
+printf "  %-26s" "lx_licences canary..."
+if ll_out="$(python3 "${REPO_ROOT}/tools/build/lx_licences.py" --self-test --from-tree 2>&1)"; then
+    bad; echo "      the self-test passed with the manifest read from the build tree"
+else ok; fi
+fi; ci_row_end
+} # gate rows
+
+# gate-slot: lx_module_row 900
+gate_rows_lx_licence_manifest_volume() {
+# Every built volume with Linux modules (the riscv64 and aarch64 lx disks; x86_64
+# has none) carries LXLICENS.TXT equal to what its files give. SKIP, with the
+# reason, when no such volume is built.
+lx_licence_volume_row() {
+    local label="lx: licence manifest matches the volume" img out n=0
+    for img in "$AZOS_OUT/build/disk-lx.img" "$AZOS_OUT/build/disk-aarch64-lx.img"; do
+        [ -f "$img" ] || continue
+        n=$((n + 1))
+        if ! out="$(python3 "${REPO_ROOT}/tools/build/lx_licences.py" --check "$img" 2>&1)"; then
+            printf "  %-26s" "${label}..."; bad; printf '%s\n' "$out" | sed -n 1,4p | sed 's/^/      /'; return
+        fi
+    done
+    if [ "$n" -eq 0 ]; then
+        skip_row "$label"; printf "  %-26s%s\n" "${label}..." "no lx volume built"; return 0
+    fi
+    printf "  %-26s" "${label}..."; ok
+}
+ci_row "lx: licence manifest matches the volume" lx_licence_volume_row
 } # gate rows
 
 # gate-slot: lx_emul 10

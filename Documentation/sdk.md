@@ -23,7 +23,9 @@ Source: `sdk/README.md`, `sdk/targets/`, `sdk/std/sys/`,
 
 A Rust `std` target for each ISA: `riscv64imac-unknown-azos`,
 `aarch64-unknown-azos` and `x86_64-unknown-azos` (`os = "azos"`, panic strategy
-`abort`). `std` is built with `-Zbuild-std` from the toolchain pinned in
+`abort`). riscv64 has a second one, `riscv64gc-unknown-azos`, that passes floats in the F/D
+registers (lp64d instead of lp64): Kconfig `RV_USER_LP64D` picks it for every native image and
+the SDK, and needs a baseline with F and D. `std` is built with `-Zbuild-std` from the toolchain pinned in
 `rust-toolchain.toml`. `make sdk` builds the SDK of the ISA `.config` selects into
 `$AZOS_OUT/sdk/<isa>/` (a sysroot and a `key` over the toolchain, the port layer, the
 target, the vendor pin and the Kconfig values that change its bytes), and builds nothing when the key
@@ -37,11 +39,13 @@ The gate boots `userspace/tests/sdktest` on all three ISAs (`<isa>: sdktest boot
 the SDK of the ISA built by `make sdk`, the program as the autorun image of
 `disk-<isa>-sdktest.img`, `# N tests, 0 failed` read back from its TAP output. Its
 canary row boots the same volume under a 64-page autorun budget and requires no
-passing summary.
+passing summary. The process rows also start a std child with a lent directory
+and pipe, and verify that std and libsys see the same arguments, directory and
+pipe end.
 
 | Path | What |
 |---|---|
-| `sdk/targets/*.json` | One target spec per ISA for native images. It carries the codegen baseline, layout flags for static PIE, and shared linker script that sets `_azos_entry`. Kconfig supplies the selected ISA level. |
+| `sdk/targets/*.json` | One target spec per ISA for native images, and one more on riscv64 for the lp64d calling convention. It carries the codegen baseline, layout flags for static PIE, and shared linker script that sets `_azos_entry`. Kconfig supplies the selected ISA level. |
 | `sdk/std/sys/**` | The files of the port, copied into `library/std/src/sys/` of the library source. Each is thin: a call into `azos_stdrt`. |
 | `crates/core/rt-core` | The native runtime core (`azos_rt_core`) that `azos_libsys` and `azos_stdrt` both stand on: the trap per ISA, `invoke`, the startup block, the roles the spawner lent and the kept process id. It depends on `azos_abi` alone, so the std build graph compiles it. |
 | `userspace/lib/posix-compat` | `azos_posix_compat`, the handle-as-integer file calls of the POSIX layers (relibc for AzOS, the Linux runtime), written on libsys's typed API. The word of a pipe end goes through `pipe`, any other through the file ops. Native programs do not link it, and `tools/lint/native_lx_free_lint.py` holds that. |
@@ -50,6 +54,7 @@ passing summary.
 | `tools/build/sdk_std.py` | Assembles `$AZOS_OUT/build/sdk/rust-src/library` from the toolchain's `rust-src`, `sdk/std/sys` and the dispatch edits to `std`. |
 | `tools/build/sdk_cargo.py` | Runs cargo for one ISA with the target, flags and environment taken from the expanded Kconfig; with `--sdk <dir>` it builds against that SDK. |
 | `tools/build/sdk_build.py` | Builds the SDK of one ISA into `$AZOS_OUT/sdk/<isa>/`. |
+| `tools/build/sysimage_link.py` | Links the images programs share and their clients (`SHARED_SYSIMAGE`). |
 | `crates/core/libsys-macros` | `#[main]` and `#[test]`, re-exported by `azos_libsys`. |
 
 `tools/build/sdk_std.py` points cargo at the assembled tree with
@@ -129,7 +134,7 @@ grants and the streams lent to it, nothing else of the parent.
 | `Stdio::null()` | the stream is not lent: input is at its end, output is dropped by `std` | `Unsupported` for one output while the other goes to the console, which is lent whole |
 | `Stdio::from(File)` | the file is moved, and the child begins at its place in it | one child: a second `spawn` of the same `Command` is `InvalidInput` |
 | `Command::env*` | none: the native contract has no environment | `spawn` answers `Unsupported` |
-| `Command::current_dir` | the directory becomes the child's root (`Role::Dir`): its absolute names are beneath it. It is lent with write where the parent may write there, whether or not the child's row has any | the child's row must say `receives_dir` |
+| `Command::current_dir` | the directory becomes the child's root (`Role::Dir`): its absolute names are beneath it. It is lent with what the parent may do there, or to look and read, whether or not the child's row has any, and the child may start others there. The parent's own directory has to give `t`, as every one does but that of a `jail` | the child's row must say `receives_dir` |
 | `Child::wait`, `try_wait` | `DOMAIN_WAIT` on the child's handle, with no limit or no wait | a stop request to the waiting process ends the wait as `Interrupted` |
 | `Child::kill` | `SYS_STOP`, by force. There are no signals | |
 | `ExitStatus` | the child's exit note: `code()` is `None` when it was stopped, or ended by a fault, a refused call or a limit | |
@@ -165,6 +170,33 @@ A strong startup seed serves local draws until the vDSO generation changes.
 Rekeying requires the topology row’s `entropy` grant and permission to call the interface. `tests/host/seccomp-tests` derives the std baseline of a row
 from `stdrt`.
 
+### The shared copy of std
+
+With Kconfig `SHARED_SYSIMAGE` the std programs of a build share one read-only
+copy of `core`, `alloc`, `std`, `azos_stdrt` and what these stand on: the file
+`STDIMG.ELF`. The native programs on libsys share `SYSIMG.ELF` in the same way.
+There is no dynamic linker. The build links each program at a fixed address over
+the image (`tools/build/sysimage_link.py`), and a note in the program carries the
+image's SHA-256. The kernel hashes the file at boot against the digest compiled
+into it, maps that image's frames into each program that names it, and refuses a
+program that names any other.
+
+* A program keeps its own code, the generic and inline code it instantiates, its
+  heap and its own copy of the library's writable data. Two programs share no
+  writable page.
+* The image grants nothing: a program's capabilities are those of its topology row.
+* The image calls the program for `main` and the allocator shims. A function the
+  program defines over a weak one of the library is the program's, in the image's
+  calls too.
+* A change of the library, the SDK's flags or the configuration changes the digest:
+  the image, every program on it and the kernel's table are built again and shipped
+  together. A program built apart from the system is linked static.
+* A program is linked static when `SYSIMAGE_STATIC` names it, when the option is
+  off, or when fewer than two std programs are in the build.
+
+The build prints one line per program with the pages it keeps of its own and those
+of its static build, and writes them to `build/sysimg/<isa>/clients.tsv`.
+
 ### Tests of user code
 
 `#[azos::test] fn name()` (or `-> Result<(), &'static str>`) registers a test in the
@@ -196,11 +228,11 @@ programs enter at `_azos_entry`, which aligns the stack and calls `_start`.
 | Family | Functions (all in `azos_libsys`) |
 |---|---|
 | Process and thread | `exit`, `yield_now`, `thread_exit`, `futex::{wait, wake}` (`Status`) |
-| Typed (`Result<_, E>` with the call family's error, `azos_abi::call_error`) | `domain::{self_id, spawn, spawn_unheld, stop, wait, reap_any, pledge, filter}` (`Spawned` holds the child's `Cap<Domain>`, which `stop` and `wait` take; a `TaskId` names a task and confers nothing, and no call takes one; the pid-numbered `waitpid` family is relibc's), `time::{sleep_until, sleep_for}`, `sched::{schedule, qos}`, `caps::{lookup, lookup_endpoint, derive, derive_with, revoke, info, close}`, `mem::{map_anon, map_anon_with, map_anon_at, unmap_anon, protect, create, create_mapped, map, acquire, release, restore}` (`map_anon_with` takes `POPULATE` and `LOCKED`, `map_anon_at` places at an address with `EXACT`; an address hint is the Linux personality's), `meminfo`, `taskinfo` and `vdso_task_map` (the caller's Domain, `DomainError`), `ipc::{create_endpoint, call, call_moving, call_sharing, call_msg, accept, reply, reply_accept, accept_msg, accept_msg_poll, reply_msg, reply_delegate}` (`reply_delegate` names the thread by its `CapRef<Thread>`), `thread::{create, create_with_tls}` (a thread is a `Cap<Thread>`, closed on drop; the thread runs on), `port::{create, bind, unbind, poll, wait, destroy}` (a port is a `Cap<Port>`, destroyed on drop; the traps on it take a `CapRef`), `ring::{setup, enter, destroy}` (`Ring` closes on drop; its entry builders and `pop` trap nothing), `fs::{root, here, beneath_root, open_at, open_root, read, write, read_at, write_at, append, fsync, stat_at, read_dir, list, mkdir_at, unlink_at, rmdir_at, rename_at, truncate_at, statfs_at}` (a `Cap<Dir>` names where to look, `open_at` mints a `Cap<File>`; `FsError` for the tree, `IoError` for the bytes; `here` is the program's place, the directory it holds and a path beneath it, against which it resolves relative names: there is no working directory), `roles::{read, write, write_all}` (the standard streams by role: `In`, `Out`, `Log`; the console takes `Out` and `Log` where no handle was lent); `pledge` and `filter` are one way |
+| Typed (`Result<_, E>` with the call family's error, `azos_abi::call_error`) | `domain::{self_id, spawn, spawn_unheld, stop, wait, reap_any, pledge, filter}` (`Spawned` holds the child's `Cap<Domain>`, which `stop` and `wait` take; a `TaskId` names a task and confers nothing, and no call takes one; the pid-numbered `waitpid` family is relibc's), `time::{sleep_until, sleep_for}`, `sched::{schedule, qos}`, `caps::{lookup, lookup_endpoint, derive, derive_with, revoke, info, close}`, `mem::{map_anon, map_anon_with, map_anon_at, unmap_anon, protect, create, create_mapped, map, acquire, release, restore}` (`map_anon_with` takes `POPULATE` and `LOCKED`, `map_anon_at` places at an address with `EXACT`; `unmap_anon` and `protect` are unsafe because they can invalidate a raw address range), `meminfo`, `taskinfo` and `vdso_task_map` (the caller's Domain, `DomainError`), `ipc::{create_endpoint, call, call_moving, call_sharing, call_msg, accept, reply, reply_accept, accept_msg, accept_msg_poll, reply_msg, reply_delegate}` (`reply_delegate` names the thread by its `CapRef<Thread>`), `thread::{create, create_with_tls}` (a thread is a `Cap<Thread>`, closed on drop; the thread runs on; `create` takes the stack for good, `create_with_tls` is unsafe because it runs on any stack), `port::{create, bind, unbind, poll, wait, destroy}` (a port is a `Cap<Port>`, destroyed on drop; the traps on it take a `CapRef`), `ring::{setup, enter, destroy}` (`Ring` closes on drop; its entry builders and `pop` trap nothing), `fs::{root, here, beneath_root, open_at, open_root, read, write, read_at, write_at, append, fsync, stat_at, read_dir, list, mkdir_at, unlink_at, rmdir_at, rename_at, truncate_at, statfs_at}` (a `Cap<Dir>` names where to look, `open_at` mints a `Cap<File>`; `FsError` for the tree, `IoError` for the bytes; `here` is the program's place, the directory it holds and a path beneath it, against which it resolves relative names: there is no working directory), `roles::{read, write, write_all}` (the standard streams by role: `In`, `Out`, `Log`; the console takes `Out` and `Log` where no handle was lent); `pledge` and `filter` are one way |
 | Time | `vdso_now_ns`, `vdso_uptime_ms`, `clock_now`, `sleep` |
 | vDSO and ABI | `vdso_hwcap`, `vdso_hwcap2`, `vdso_task_map` and its `TaskPage` (`counters`, `sensor`, `last_decision`), `abi_matches` |
 | Startup block | `startup_init`, `argc`, `arg`, `config`, `env_at`, `roles::role`, `roles::cap::<K>` (what was lent as a role, as a `CapRef<K>`: `NotFound` when no handle was, `Cap(WrongKind)` for another type or a type the role is never lent as, `Role::admits`) |
-| Memory (`MemError`) | the typed `mem` module's, and `map_region`, `inspect_map` for a region the row grants |
+| Memory (`MemError`) | the typed `mem` module's, `map_region` for a region the row grants, and `inspect_map` for an introspection region (`Invalid` for any other), once per program |
 | Capabilities | `caps::{find, lookup, lookup_kind, lookup_endpoint, derive, derive_with, narrow, restrict, duplicate, revoke, info, describe, close}` (`TableError`); `Cap`, `CapRef`, `CapInfo`, `ty`, `targets`. A call takes a `Cap`, a `CapRef` or a bare word (`caps::Names`): the kernel checks each |
 | IPC | `invoke`, `invoke_desc`; the calls through endpoints are the typed `ipc` module's |
 | Files, for the POSIX layers (relibc, the Linux runtime) that hold handles as integers: crate `azos_posix_compat` (`userspace/lib/posix-compat`, linked by the Linux runtime and relibc only) | `beneath_root`, `file_read_typed`, `file_write_typed`, `file_read_at`, `file_write_at`, `file_seek_typed`, `stat_at`, `statfs_at`, `mkdir_at`, `unlink_at`, `rmdir_at`, `rename_at`, `truncate_at`, `close_typed` (the descriptor numbers are theirs; libsys has none); the console: `console_write`, `print`, `println` |
@@ -216,7 +248,7 @@ Modules:
 | `port` | Event ports: a `Cap<Port>` gathers calls, rings, timers, doorbells, a child Domain's end and memory pressure (`Source`); `wait` and `poll` answer `Option<Event>`. |
 | `device` | Devices, failures as `DeviceError`: `open` (a `Device`: the view of a bus device's grant and the bus's handle) and `mmio_map`; `irq` (the view of a line's grant), `irq_bind`, `irq_unbind`, `irq_ack` on it and a port (`irq_bind` answers the handle to acknowledge with, or `None` for the line's); a device, a line and a NIC queue are topology grants held for the task's life, so their handles are `CapRef<'static, _>` views that no drop closes; `dma_map` (a `DmaMapping` that borrows the device and the region and unmaps on drop) and `dma_unmap`; `ioport_open` (an `IoPorts`, closed on drop), `ioport_enable`, `ioport_close`; `nicq` (the view of a queue's grant), `nicq_attach` (a `NicRings` over two regions, detached on drop) and `nicq_kick`. |
 | `ipc` | Calls through endpoints: the register form (`call`, `accept`, `reply`, `reply_accept`) and the descriptor form (`call_msg`, `accept_msg`, `reply_msg`, `reply_delegate`), failures as `IpcError`. |
-| `thread` | Threads of the calling process: `create` and `create_with_tls` answer the new thread's `Cap<Thread>` (failures as `ThreadError`), the name `ipc::reply_delegate` hands a reply warrant to. |
+| `thread` | Threads of the calling process: `create` on a `Stack<N>` it takes for good (a static `Claim` hands one out), and the unsafe `create_with_tls` on any stack, with a word to clear at the end and a thread pointer. Both answer the new thread's `Cap<Thread>` (failures as `ThreadError`), the name `ipc::reply_delegate` hands a reply warrant to. |
 | `pipe` | The process's byte pipes: a `Cap<Shm>` region with a byte ring (`azos_bytepipe`), with the futex as the doorbell. `read`/`write` wait, `try_read`/`try_write` do not (`Again`); failures are `IoError`, and the pipe keeps no mode (`O_NONBLOCK` is a C or Linux descriptor's flag). |
 | `utest` | The test harness of user code (above). |
 | `hwcap` | The bits of the vDSO hardware-capability word, per ISA. |

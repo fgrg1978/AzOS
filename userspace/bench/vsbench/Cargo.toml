@@ -14,7 +14,7 @@ check_addons = ["fork-bomb", "pmm-counters"]
 # Exactly one. `main.rs` refuses to build otherwise: a benchmark that silently
 # links the wrong ABI reports a number for the wrong kernel, which is worse
 # than not building.
-azos = ["azos_libsys", "azos_lx_sys", "dep:azos_limits"]
+azos = ["azos_libsys", "azos_lx_sys", "dep:azos_limits", "dep:azos_abi"]
 # `azos_libsys` for its PURE ring core only (`SpscRing`, `RingStep`,
 # `RingSleep`, `RingStats`): the Linux `ring-*` lanes run the same ring code
 # as AzOS and issue their own `futex` where AzOS issues notify. No libsys
@@ -62,6 +62,7 @@ domain-share-one-domain-canary = []
 periodic-no-wait-canary = []
 
 [dependencies]
+azos_abi = { path = "../../../crates/core/abi", optional = true }
 azos_libsys = { path = "../../../crates/core/libsys", optional = true }
 azos_lx_sys = { path = "../../lib/lx-sys", optional = true }
 azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core", optional = true }

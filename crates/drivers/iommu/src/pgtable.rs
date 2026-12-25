@@ -4,7 +4,7 @@
 //! Each level is a 4 KiB table of 512 entries. Present is RISC-V `V`, Arm bit 0,
 //! VT-d read or write, or AMD-Vi `PR`.
 //!
-//! Only 4 KiB leaves: a superpage would reach neighbouring pages. Write-only is
+//! A domain has only 4 KiB leaves: a superpage would reach neighbouring pages. Write-only is
 //! reserved on RISC-V and implies read on Arm stage 1, so those grant read-write.
 //! VT-d and AMD-Vi express it. [`Perm`] is a floor, never a ceiling.
 
@@ -167,7 +167,12 @@ impl PtFormat {
         }
     }
 
-    /// A present upper entry that is a leaf (a superpage). This crate never builds one; walking in is corruption.
+    /// A VT-d leaf above the 4 KiB level (the unit's identity table).
+    pub(crate) const fn upper_leaf_entry(&self, pa: u64, perm: Perm) -> u64 {
+        self.leaf_entry(pa, perm) | VTD_SP
+    }
+
+    /// A present upper entry that is a leaf (a superpage). No domain's table has one; walking in is corruption.
     pub const fn is_upper_leaf(&self, e: u64) -> bool {
         match self.kind {
             PtKind::RiscvSv => e & (RV_R | RV_W | RV_X) != 0,
@@ -213,6 +218,16 @@ pub enum PtError {
 pub struct IoPageTable {
     fmt: PtFormat,
     root: u64,
+}
+
+/// The table at `table` and all below it. As deep as the format has levels.
+fn free_table(fmt: PtFormat, mem: &dyn TableMem, table: u64, level: u8) {
+    if level > 0 {
+        for e in (0..512).map(|i| rd64(mem, table, i)).filter(|&e| fmt.is_present(e) && !fmt.is_upper_leaf(e)) {
+            free_table(fmt, mem, fmt.entry_pa(e), level - 1);
+        }
+    }
+    mem.free_page(table);
 }
 
 const fn index(level: u8, iova: u64) -> usize {
@@ -270,6 +285,11 @@ impl IoPageTable {
         }
         self.set(mem, table, idx, new);
         Ok(true)
+    }
+
+    /// Give every table back, the root last. No unit may walk it, now or later.
+    pub(crate) fn free(&mut self, mem: &dyn TableMem) {
+        free_table(self.fmt, mem, self.root, self.fmt.levels - 1);
     }
 
     /// Whether `iova` was mapped. Emptied tables stay allocated.

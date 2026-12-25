@@ -6,6 +6,11 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Host stand-in for the driver class crates (azos_drv_*), used only by tests/host/syscall-tests. NOT part of the kernel."
 
+[features]
+# The installer's ops are served here; without it they are `UNSUPPORTED` before anything is looked at.
+default = ["install-target"]
+install-target = []
+
 [dependencies]
 # platform.rs reads Kconfig TIMER_FREQ through azos_limits
 azos_limits = { path = "../../../../../crates/core/limits" }
@@ -17,7 +22,7 @@ azos_drv_api = { path = "../../../../../crates/drivers/api" }
 # `const` asserts. Same "real crate, not a
 # shim" treatment as `azos_drv_api` above.
 azos_abi = { path = "../../../../../crates/core/abi" }
-# The device-order barrier `hold.rs` and `pwm_hold.rs` (pulled in verbatim) call.
+# The device-order barrier `hold.rs` and `pwm_hold.rs` (pulled in verbatim) call, and the device generations a disk's names end by (`registry.rs`).
 azos_common = { path = "../../../../../crates/core/common" }
 # The `Spi`, `Can`, `Uart` and `Adc` traits the port stand-ins in `h3_ports.rs`
 # implement (real, pure, host-buildable).
@@ -42,4 +47,4 @@ azos_hwbus = { path = "../../../../../crates/drivers/hwbus" }
 # the condition stays visible in the source. Same treatment, and the same
 # reason, as tests/host/drivers-tests/Cargo.toml.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "instances-reuse-canary", "instances-no-drain-canary", "sensor-drop-canary", "sensor-reserve-canary", "pid-no-rebaseline-canary", "pid-max-dt-fixed-canary", "clock-first-step-unbounded-canary", "clock-step-window-reset-canary", "clock-floor-skip-canary", "clock-delay-floor-skip-canary", "clock-pending-reset-canary"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("starfive", "spacemit", "instances-reuse-canary", "instances-no-drain-canary", "arena-free-before-drain-canary", "sensor-drop-canary", "sensor-reserve-canary", "pid-no-rebaseline-canary", "pid-max-dt-fixed-canary", "registry-handles-outlive-disk-canary", "registry-twin-first-canary", "install-open-unasked-canary", "install-open-outlives-holder-canary", "install-twin-named-canary", "swap-any-type-canary", "clock-first-step-unbounded-canary", "clock-step-window-reset-canary", "clock-floor-skip-canary", "clock-delay-floor-skip-canary", "clock-pending-reset-canary"))'] }

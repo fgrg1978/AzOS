@@ -59,7 +59,9 @@ const MODULE_PATH: &[u8] = b"/fat/LXTEST.KO\0";
 const MODULE_NAME: &[u8] = b"LXTEST.KO";
 /// Buffer for one module file. The topology row budgets 64 KiB for it.
 const KO_MAX: usize = 64 * 1024;
-const PAGE: u64 = 1 << azos_limits::PAGE_SHIFT;
+fn page() -> u64 {
+    sys::page_size() as u64
+}
 const ENV: &azos_personality::driver_env::ForeignDriverEnv = &azos_personality::driver_env::LX;
 
 struct Buf(UnsafeCell<[u8; KO_MAX]>);
@@ -178,7 +180,7 @@ fn idle() -> ! {
 }
 
 fn mmap_pages(bytes: u64) -> Option<u64> {
-    let len = bytes.div_ceil(PAGE).max(1) * PAGE;
+    let len = bytes.max(1).next_multiple_of(page());
     sys::mem::map_anon(len as usize, sys::Prot::READ_WRITE).ok().map(|p| p.as_ptr() as u64)
 }
 
@@ -197,7 +199,7 @@ fn plan_module(l: &Layout, slot: Option<(u64, u64)>) -> Option<Placement> {
     let w = unsafe { &mut *WINDOW.0.get() };
     let w = match w {
         Some(w) => w,
-        None => w.insert(Window::new(ENV.window.base as u64, ENV.window.size as u64, PAGE).ok()?),
+        None => w.insert(Window::new(ENV.window.base as u64, ENV.window.size as u64, page()).ok()?),
     };
     match slot {
         // Lengths stop at the data base and the window end, so text ends before its data and both stay inside the window.
@@ -223,8 +225,7 @@ fn map_module(p: &Placement) -> bool {
 
 /// Most modules one server is handed. Kconfig `LX_MODULES_PER_SERVER`, the kernel, and the manager share this limit.
 const MAX_LIST: usize = ENV.modules_per_server;
-/// Room for a volume name such as `NAME1234.KO`.
-const NAME_MAX: usize = 12;
+const NAME_MAX: usize = sys::module::NAME_MAX;
 /// `depends=` entries one module may name: every other module on the list.
 const MAX_DEPS: usize = MAX_LIST - 1;
 
@@ -259,7 +260,7 @@ fn parse_listed(tok: &[u8]) -> Option<Listed> {
         (None, ..) => None,
         (Some(t), Some(d), None) => {
             let base = ENV.window.base as u64;
-            Some((base + (hex_pages(t)? << azos_limits::PAGE_SHIFT), base + (hex_pages(d)? << azos_limits::PAGE_SHIFT)))
+            Some((base + hex_pages(t)? * page(), base + hex_pages(d)? * page()))
         }
         _ => return None,
     };
@@ -423,9 +424,8 @@ fn calibrate() -> u64 {
 }
 
 fn counter_hz() -> u64 {
-    // riscv64: the `time` CSR runs at the device tree's timebase-frequency. The kernel publishes that in the vDSO.
     #[cfg(target_arch = "riscv64")]
-    return sys::vdso_timebase_hz();
+    return sys::vdso_counter_hz();
     #[cfg(target_arch = "aarch64")]
     {
         let f: u64;
@@ -517,11 +517,13 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
             }
         }
     }
-    let token = sys::call_error::word_of(sys::module_verify(file, name));
-    if token <= 0 {
-        line(&[b"[LX] module ", name, b" verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
-        return None;
-    }
+    let token = match sys::module::verify(file, name) {
+        Ok(t) => t,
+        Err(e) => {
+            line(&[b"[LX] module ", name, b" verify REFUSED by the kernel: rc ", dec(e.to_syscall_ret(), &mut d)]);
+            return None;
+        }
+    };
     let t_verify = counter();
     if !map_module(&placed) {
         line(&[b"[LX] module ", name, b" FAIL: the module window refused the regions"]);
@@ -534,7 +536,7 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
     let data = unsafe { core::slice::from_raw_parts_mut(db as *mut u8, dl as usize) };
     // First touch, timed on its own. Demand paging is the kernel's cost, separate from the loader.
     let t_map0 = counter();
-    for pg in text.chunks_mut(PAGE as usize).chain(data.chunks_mut(PAGE as usize)) {
+    for pg in text.chunks_mut(page() as usize).chain(data.chunks_mut(page() as usize)) {
         // SAFETY: a byte inside a mapping this function owns.
         unsafe { core::ptr::write_volatile(pg.as_mut_ptr(), 0) };
     }
@@ -560,9 +562,8 @@ fn lx_load(listed: &Listed, loaded: &[Option<LxModule>]) -> Option<LxModule> {
         }
     };
     let t_reloc = counter();
-    let r = sys::call_error::word_of(sys::module_map_x(token as u64, tb, tl));
-    if r != 0 {
-        line(&[b"[LX] module ", name, b" FAIL: map_x refused, rc ", dec(r as i64, &mut d)]);
+    if let Err(e) = sys::module::map_x(token, tb, tl) {
+        line(&[b"[LX] module ", name, b" FAIL: map_x refused, rc ", dec(e.to_syscall_ret(), &mut d)]);
         return None;
     }
     // `init_module` is Linux's alias for `module_init`. A non-zero return refuses the module, as the Linux loader does.
@@ -637,6 +638,11 @@ const TEST_MODULE: &[u8] = b"LXTEST.KO";
 /// Left off the kernel's list on purpose. The server verifies it anyway, the way a compromised server would, and prints the verdict. Under `LX_MODULE_MAP_PER_ID` the kernel refuses a module no admitted device justifies.
 const UNLISTED_PROBE: &[u8] = b"XZ_DEC.KO";
 
+/// A probe's answer as its line prints it: 0, or the negative status.
+fn rc(r: Result<(), sys::Status>) -> i64 {
+    r.map_or_else(|e| e.to_syscall_ret(), |()| 0)
+}
+
 fn probe_unlisted(list: &[Listed]) {
     if list.iter().any(|l| l.name() == UNLISTED_PROBE) {
         return;
@@ -645,8 +651,8 @@ fn probe_unlisted(list: &[Listed]) {
     path[..5].copy_from_slice(b"/fat/");
     path[5..5 + UNLISTED_PROBE.len()].copy_from_slice(UNLISTED_PROBE);
     let Some(file) = read_static(&path[..6 + UNLISTED_PROBE.len()]) else { return };
-    let rc = sys::call_error::word_of(sys::module_verify(file, UNLISTED_PROBE));
-    line(&[b"[LXSRV] probe unlisted module ", UNLISTED_PROBE, b": rc ", dec(rc as i64, &mut [0u8; 21])]);
+    let rc = rc(sys::module::verify(file, UNLISTED_PROBE).map(|_| ()));
+    line(&[b"[LXSRV] probe unlisted module ", UNLISTED_PROBE, b": rc ", dec(rc, &mut [0u8; 21])]);
 }
 
 /// Modules `run_linux` has loaded, in list order. About 2 KiB each. A local that big overflows the server stack, so the array lives in static data.
@@ -699,8 +705,8 @@ fn xz_selftest(base: &LxModule, xz: &LxModule) {
         line(&[b"[LX] XZ_DEC.KO FAIL: no /fat/XZTEST.XZ"]);
         return;
     };
-    let Some(out_at) = mmap_pages(XZ_PATTERN_SIZE as u64 + PAGE) else { return };
-    let out_cap = XZ_PATTERN_SIZE + PAGE as usize;
+    let Some(out_at) = mmap_pages(XZ_PATTERN_SIZE as u64 + page()) else { return };
+    let out_cap = XZ_PATTERN_SIZE + page() as usize;
     let decode = |src: &[u8]| -> (u32, usize) {
         let s = init(XZ_SINGLE, 0);
         if s.is_null() {
@@ -797,10 +803,10 @@ fn run(test: &Listed) {
            b", imports ", dec(imports as i64, &mut [0u8; 21])]);
 
     // Probe 1: a token the kernel never issued.
-    let probe = mmap_pages(PAGE).unwrap_or(0);
-    let r = sys::call_error::word_of(sys::module_map_x(0x0000_0001_4c58_0001, probe, PAGE));
-    line(&[b"[LXSRV] probe forged token: rc ", dec(r as i64, &mut d)]);
-    let forged_ok = r < 0;
+    let probe = mmap_pages(page()).unwrap_or(0);
+    let r = sys::module::map_x(0x0000_0001_4c58_0001, probe, page());
+    line(&[b"[LXSRV] probe forged token: rc ", dec(rc(r), &mut d)]);
+    let forged_ok = r.is_err();
 
     let Ok(layout) = module.layout() else {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: layout"]);
@@ -812,11 +818,13 @@ fn run(test: &Listed) {
     };
 
     // The kernel's verdict on these file bytes. The tamper row keys on it.
-    let token = sys::call_error::word_of(sys::module_verify(file, MODULE_NAME));
-    if token <= 0 {
-        line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
-        return;
-    }
+    let token = match sys::module::verify(file, MODULE_NAME) {
+        Ok(t) => t,
+        Err(e) => {
+            line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(e.to_syscall_ret(), &mut d)]);
+            return;
+        }
+    };
     if !map_module(&placed) {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: the module window refused the regions"]);
         return;
@@ -835,23 +843,24 @@ fn run(test: &Listed) {
     };
 
     // Probe 2: more pages than the verified module may make executable. The attempt spends the token, so verify again before the real call.
-    let r = sys::call_error::word_of(sys::module_map_x(token as u64, text_base, text_len + 64 * PAGE));
-    line(&[b"[LXSRV] probe oversized range: rc ", dec(r as i64, &mut d)]);
-    let oversized_ok = r < 0;
-    let token = sys::call_error::word_of(sys::module_verify(file, MODULE_NAME));
-    if token <= 0 {
-        line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(token as i64, &mut d)]);
-        return;
-    }
-    let r = sys::call_error::word_of(sys::module_map_x(token as u64, text_base, text_len));
-    if r != 0 {
-        line(&[b"[LXSRV] module LXTEST.KO FAIL: map_x refused, rc ", dec(r as i64, &mut d)]);
+    let r = sys::module::map_x(token, text_base, text_len + 64 * page());
+    line(&[b"[LXSRV] probe oversized range: rc ", dec(rc(r), &mut d)]);
+    let oversized_ok = r.is_err();
+    let token = match sys::module::verify(file, MODULE_NAME) {
+        Ok(t) => t,
+        Err(e) => {
+            line(&[b"[LXSRV] module LXTEST.KO verify REFUSED by the kernel: rc ", dec(e.to_syscall_ret(), &mut d)]);
+            return;
+        }
+    };
+    if let Err(e) = sys::module::map_x(token, text_base, text_len) {
+        line(&[b"[LXSRV] module LXTEST.KO FAIL: map_x refused, rc ", dec(e.to_syscall_ret(), &mut d)]);
         return;
     }
     // Probe 3: the same token a second time. It is one-shot.
-    let r = sys::call_error::word_of(sys::module_map_x(token as u64, text_base, text_len));
-    line(&[b"[LXSRV] probe token reuse: rc ", dec(r as i64, &mut d)]);
-    let reuse_ok = r < 0;
+    let r = sys::module::map_x(token, text_base, text_len);
+    line(&[b"[LXSRV] probe token reuse: rc ", dec(rc(r), &mut d)]);
+    let reuse_ok = r.is_err();
 
     let Some(init) = loaded.symbol(b"lxtest_init") else {
         line(&[b"[LXSRV] module LXTEST.KO FAIL: no lxtest_init"]);

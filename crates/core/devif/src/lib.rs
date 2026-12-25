@@ -5,7 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 20;
+pub const API_LEVEL: u16 = 30;
 
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 
@@ -24,6 +24,7 @@ pub mod linkkey;
 pub use linkkey::{LinkKey, LinkKeyCall, LinkKeyClient, LinkKeyIdl, LINK_KEY_ID};
 
 pub mod power;
+pub use power::{EnergyPolicy, EnergyPolicyCall, EnergyPolicyClient, EnergyPolicyIdl, ENERGY_POLICY_ID};
 pub use power::{Power, PowerCall, PowerClient, PowerIdl, POWER_ID};
 
 pub mod authority;
@@ -36,7 +37,7 @@ pub mod gpio;
 pub use gpio::{Gpio, GpioCall, GpioClient, GpioIdl, GPIO_ID};
 
 pub mod i2c;
-pub use i2c::{Bytes, I2c, I2cCall, I2cClient, I2cIdl, I2C_ID};
+pub use i2c::{Bytes, I2c, I2cCall, I2cClient, I2cIdl, Row as I2cRow, I2C_ID};
 
 pub mod spi;
 pub use spi::{Spi, SpiCall, SpiClient, SpiIdl, SPI_ID};
@@ -82,6 +83,11 @@ pub use powermon::{PowerMon, PowerMonCall, PowerMonClient, PowerMonDirect, Power
 
 pub mod infer;
 pub use infer::{Infer, InferCall, InferClient, InferIdl, INFER_ID};
+
+pub mod acpi;
+pub use acpi::{Acpi, AcpiCall, AcpiClient, AcpiIdl, ACPI_ID};
+pub mod acpi_answers;
+pub mod acpi_tables;
 
 pub mod compositor;
 pub mod decisions;
@@ -155,16 +161,23 @@ fn index_below(rest: &str, limit: u32) -> Option<u32> {
     number(rest).filter(|&n| n < limit)
 }
 
-/// `<controller>.<pin>`, or `<pin>` for controller 0; both values must be below 256.
+/// `<controller>.<pin>`, or `<pin>` for controller 0; both values must be below 256. `<first>-<last>` in place of the pin names neighbouring lines.
 /// Controller 0's pin must be below [`gpio::BOARD_PINS`].
 /// Other controllers and their pin counts are checked when the pin is used.
 fn gpio_pin(rest: &str) -> Option<u32> {
     let (ctrl, pin) = match rest.split_once('.') {
-        Some((c, p)) => (number(c)?, number(p)?),
-        None => (0, number(rest)?),
+        Some((c, p)) => (number(c)?, p),
+        None => (0, rest),
+    };
+    let (first, last) = match pin.split_once('-') {
+        Some((f, l)) => (number(f)?, number(l)?),
+        None => (number(pin)?, number(pin)?),
     };
     let limit = if ctrl == 0 { gpio::BOARD_PINS } else { 256 };
-    (ctrl < 256 && pin < limit).then(|| gpio::badge(ctrl as u8, pin as u8))
+    if ctrl >= 256 || first > last || last >= limit {
+        return None;
+    }
+    gpio::range(ctrl as u8, first as u8, last as u8)
 }
 
 fn pwm_channel(rest: &str) -> Option<u32> {
@@ -175,8 +188,8 @@ fn motor_wheel(rest: &str) -> Option<u32> {
     index_below(rest, motor::WHEELS)
 }
 
-fn sensor_type(rest: &str) -> Option<u32> {
-    index_below(rest, sensor::TYPES)
+fn sensor_instance(rest: &str) -> Option<u32> {
+    index_below(rest, sensor::INSTANCES_MAX)
 }
 
 /// `clock` only reads (badge 0); `clock.ntp`, `clock.ptp` and `clock.ptp.pinned` carry the source a sampler may report; `clock.rtc` writes the chip and `clock.step` steps the wall clock as the operator.
@@ -196,9 +209,12 @@ fn frame_camera(rest: &str) -> Option<u32> {
     index_below(rest, frame::CAMERAS)
 }
 
-/// `part.<n>` names partition `n` with badge `n + 1`; badge 0 is the whole medium and has no spelling.
+/// `gpt.<GUID>` names a partition of any disk, and `install_target` the right to ask for a blank one. A number has no spelling.
 fn block_partition(rest: &str) -> Option<u32> {
-    index_below(rest.strip_prefix("part.")?, block::PARTS).map(|n| n + 1)
+    if rest == "install_target" {
+        return Some(block::INSTALL_TARGET);
+    }
+    block::guid_from_text(rest.strip_prefix("gpt.")?.as_bytes()).map(|g| block::badge_of_guid(&g))
 }
 
 /// `<bus>.<address>`: the device at `address` on `bus`, both below 256.
@@ -237,7 +253,7 @@ fn sound_device(rest: &str) -> Option<u32> {
     index_below(rest, sound::DEVICES).map(sound::device_badge)
 }
 
-/// Volume 0 is the boot volume; `p` names the `[volume.NAME]` row on partition `p`; the badge is `n + 1`.
+/// Volume 0 is the boot volume; `n` names the `n`-th `[volume.NAME]` row of the topology, from 1; the badge is `n + 1`.
 fn volume_index(rest: &str) -> Option<u32> {
     index_below(rest, volume::VOLUMES).map(volume::badge)
 }
@@ -286,8 +302,9 @@ pub mod key {
     pub const VOLUME: u16 = 28;
     pub const FRAME: u16 = 29;
     pub const AUTHORITY: u16 = 30;
-    /// The ring-3 `Infer` endpoint has a key for profiles but no [`super::IFACES`] row.
-    pub const INFER: u16 = 31;
+    pub const ENERGY_POLICY: u16 = 31;
+    /// The ring-3 `Infer` endpoint has a key for profiles but no [`super::IFACES`] row, so it goes after them.
+    pub const INFER: u16 = 32;
 }
 
 /// Every interface the kernel can host, by host key (`IFACES[key - 1]`).
@@ -303,7 +320,7 @@ pub const IFACES: &[Iface] = &[
     Iface { name: "i2c", id: I2C_ID, key: key::I2C, resource: i2c_device },
     Iface { name: "pwm", id: PWM_ID, key: key::PWM, resource: pwm_channel },
     Iface { name: "motor", id: MOTOR_ID, key: key::MOTOR, resource: motor_wheel },
-    Iface { name: "sensor", id: SENSOR_ID, key: key::SENSOR, resource: sensor_type },
+    Iface { name: "sensor", id: SENSOR_ID, key: key::SENSOR, resource: sensor_instance },
     Iface { name: "time", id: TIME_ID, key: key::TIME, resource: no_resource },
     Iface { name: "block", id: BLOCK_ID, key: key::BLOCK, resource: block_partition },
     Iface { name: "clock", id: CLOCK_ID, key: key::CLOCK, resource: clock_source },
@@ -322,6 +339,7 @@ pub const IFACES: &[Iface] = &[
     Iface { name: "volume", id: VOLUME_ID, key: key::VOLUME, resource: volume_index },
     Iface { name: "frame", id: FRAME_ID, key: key::FRAME, resource: frame_camera },
     Iface { name: "authority", id: AUTHORITY_ID, key: key::AUTHORITY, resource: no_resource },
+    Iface { name: "energypolicy", id: ENERGY_POLICY_ID, key: key::ENERGY_POLICY, resource: no_resource },
 ];
 
 /// Split `<iface>[.<resource>]`; reject unknown interfaces, resources and partial name matches.

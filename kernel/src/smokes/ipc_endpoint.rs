@@ -8,7 +8,6 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use azos_abi::error::Status;
-use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_abi::syscall_nr::{SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY};
 use azos_caps::cap::CapPerms;
 use azos_syscall::SyscallOut;
@@ -870,7 +869,7 @@ azos_ktest::ktest_late! {
 
 // Canary `canary=ipc-desc-as-regs`: the accept reads every call in the register form (four words, no badge, one capability), `not ok`.
 
-use azos_abi::ipc_msg::{CapDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, MSG_BADGED};
+use azos_abi::ipc_msg::{CapDesc, CAP_MODE_DUP, CAP_MODE_MOVE, CAP_MODE_SAME_RIGHTS, MSG_BADGED, MSG_VERSION, MsgDesc};
 use azos_abi::syscall_nr::SYS_CAP_DERIVE;
 use azos_caps::cap::targets::Shm;
 

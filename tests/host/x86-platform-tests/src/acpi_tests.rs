@@ -328,10 +328,10 @@ fn remapping_offer_per_table() {
 }
 
 /// What the boot makes of a machine whose tables are `tables`: the offer and the IOMMU the table walk finds, then the verdict.
-fn ir_boot(tables: &[(u64, Vec<u8>)], policy: ExtPolicy, required: bool, vtd_driver: bool) -> IrVerdict {
+fn ir_boot(tables: &[(u64, Vec<u8>)], policy: ExtPolicy, required: bool, drivers: bool) -> IrVerdict {
     let mut a = acpi::AcpiInfo::EMPTY;
     acpi::parse(&machine(tables), 0x1000, &mut a).unwrap();
-    ir_verdict(a.intr_remap_offer(), a.iommu().map(|(name, _)| name), policy, required, vtd_driver)
+    ir_verdict(a.intr_remap_offer(), a.iommu().map(|(name, _)| name), policy, required, &|_| drivers)
 }
 
 #[test]
@@ -369,11 +369,29 @@ fn no_iommu_required_refuses() {
     assert!(!ir_boot(&dmar, ExtPolicy::Probe, true, true).refuse, "an IOMMU satisfies the requirement");
 }
 
+/// The driver may take the offer, so the verdict waits for it; with none built, `require` refuses at once.
 #[test]
-fn amd_vi_refused_under_require() {
+fn amd_vi_offer_deferred() {
     let ivrs = [(0x3000, ivrs_table(0, &[ivhd(0x10, 2, 0xFEB8_0000, 0, 0)]))];
-    assert_eq!(ir_boot(&ivrs, ExtPolicy::Require, false, true), IrVerdict { refuse: true, note: IrNote::OfferNotTaken("IVRS") });
-    assert_eq!(ir_boot(&ivrs, ExtPolicy::Probe, false, true), IrVerdict { refuse: false, note: IrNote::OfferNotTaken("IVRS") });
+    for policy in [ExtPolicy::Require, ExtPolicy::Probe] {
+        assert_eq!(ir_boot(&ivrs, policy, false, true), IrVerdict { refuse: false, note: IrNote::Deferred }, "{policy:?}");
+    }
+    assert_eq!(ir_boot(&ivrs, ExtPolicy::Require, false, false), IrVerdict { refuse: true, note: IrNote::OfferNotTaken("IVRS") });
+    assert_eq!(ir_boot(&ivrs, ExtPolicy::Probe, false, false), IrVerdict { refuse: false, note: IrNote::OfferNotTaken("IVRS") });
+}
+
+/// Which requester an IOAPIC's interrupts carry is in the special entries, by its MADT id. One of an HPET is no IOAPIC, and an id with
+/// two answers has none.
+///
+/// **Mutation.** `ivrs-hpet-as-ioapic`: the HPET's entry answers for IOAPIC 9.
+#[test]
+fn ivrs_names_the_ioapics() {
+    let special = |id: u8, rid: u8, variety: u8| [0x48, 0, 0, 0, id, rid, 0, variety];
+    let entries = [special(8, 0xA0, 1), special(9, 0xA8, 2), special(10, 0x01, 1), special(10, 0x02, 1)];
+    let entries: Vec<&[u8]> = entries.iter().map(|e| &e[..]).collect();
+    let mut a = acpi::AcpiInfo::EMPTY;
+    acpi::parse(&machine(&[(0x3000, ivrs_table(0, &[ivhd_with(0x11, 0xFEB8_0000, &entries)]))]), 0x1000, &mut a).unwrap();
+    assert_eq!([8, 9, 10, 11].map(|id| a.ioapic_rid(id)), [Some(0xA0), None, None, None]);
 }
 
 #[test]
@@ -436,32 +454,16 @@ fn the_lapic_mode_follows_policy_cpu_ids_and_the_dmar_opt_out() {
 }
 
 #[test]
-fn segment_0_unit_is_the_catch_all_drhd_else_the_first_and_the_first_ivhd() {
-    let unit = |entries: &[Vec<u8>]| {
-        let mut d = Dmar::EMPTY;
-        acpi::parse_dmar(&dmar_table(38, 0, entries), &mut d);
-        d.segment0_unit()
-    };
-    // QEMU q35: one DRHD, INCLUDE_PCI_ALL.
-    assert_eq!(unit(&[drhd(1, 0, 0, 0xFED9_0000)]), Some(0xFED9_0000));
-    // A scoped unit first, the catch-all last: the catch-all wins.
-    assert_eq!(unit(&[drhd(0, 0, 0, 0xFED9_0000), drhd(1, 1, 0, 0xFED9_1000)]), Some(0xFED9_1000));
-    // No catch-all: the first unit of segment 0, not another segment's.
-    assert_eq!(unit(&[drhd(0, 0, 1, 0xFED8_0000), drhd(0, 0, 0, 0xFED9_0000)]), Some(0xFED9_0000));
-    // Nothing usable.
-    assert_eq!(unit(&[drhd(1, 0, 3, 0xFED9_0000)]), None);
-    assert_eq!(unit(&[drhd(1, 0, 0, 0)]), None);
-    assert_eq!(unit(&[]), None);
+fn segment_0_units_listed_once() {
+    let units = |entries: &[Vec<u8>]| dmar_of(entries).segment0_units().collect::<Vec<_>>();
+    assert_eq!(units(&[drhd(0, 0, 0, 0xFED9_0000), drhd(0, 0, 1, 0xFED8_0000), drhd(1, 1, 0, 0xFED9_1000)]), [0xFED9_0000, 0xFED9_1000]);
+    assert!(units(&[drhd(1, 0, 3, 0xFED9_0000), drhd(1, 0, 0, 0)]).is_empty());
 
+    // The two AMD units, each in the older form too.
     let mut v = Ivrs::EMPTY;
-    let ivrs = |v: &mut Ivrs, blocks: &[Vec<u8>]| {
-        acpi::parse_ivrs(&ivrs_table(0, blocks), v);
-        v.segment0_unit()
-    };
-    assert_eq!(ivrs(&mut v, &[ivhd(0x11, 8, 0xFED8_0000, 0, 0)]), Some((0xFED8_0000, 8)));
-    assert_eq!(ivrs(&mut v, &[ivhd(0x40, 8, 0xFED7_0000, 2, 0), ivhd(0x40, 2, 0xFED8_0000, 0, 0)]), Some((0xFED8_0000, 2)));
-    assert_eq!(ivrs(&mut v, &[ivmd(0x20, 0x7000_0000, 0x4000)]), None);
-    assert_eq!(ivrs(&mut v, &[]), None);
+    let blocks = [ivhd(0x10, 2, 0xFEB8_0000, 0, 0), ivhd(0x10, 0x402, 0xFEB9_0000, 0, 0), ivhd(0x11, 2, 0xFEB8_0000, 0, 0), ivhd(0x40, 8, 0xFED7_0000, 2, 0)];
+    acpi::parse_ivrs(&ivrs_table(0, &blocks), &mut v);
+    assert_eq!(v.segment0_units().collect::<Vec<_>>(), [(0xFEB8_0000, 2), (0xFEB9_0000, 0x402)]);
 }
 
 /// A device scope: type, enumeration id, start bus, then (device, function) hops.
@@ -501,7 +503,7 @@ type Split = Option<(bool, Vec<(bool, u16, u16)>)>;
 
 fn vtd_split(d: &Dmar, base: u64) -> Split {
     let mut got = vec![];
-    d.coverage(base, &bridges, &mut |own, (first, last)| got.push((own, first, last))).map(|rest| (rest, got))
+    d.coverage(base, &bridges, &mut |own, (first, last)| got.push((own, first, last))).map(|c| (c.rest, got))
 }
 
 const GRAPHICS_UNIT: u64 = 0xFED9_0000;
@@ -515,7 +517,6 @@ fn vtd_scopes_split_functions() {
     let n = rest.len() as u8;
     rest[2] = n;
     let d = dmar_of(&[drhd_with(0, &[scope(1, 0, 0, &[(2, 0)])]), rest]);
-    assert_eq!(d.segment0_unit(), Some(REST_UNIT));
     assert_eq!(vtd_split(&d, REST_UNIT), Some((true, vec![(false, 0x10, 0x10), (true, 0xF0F8, 0xF0F8)])));
     assert_eq!(vtd_split(&d, GRAPHICS_UNIT), Some((false, vec![(true, 0x10, 0x10), (false, 0xF0F8, 0xF0F8)])));
 }
@@ -530,6 +531,60 @@ fn scope_paths_follow_bridges() {
     assert_eq!(of(scope(1, 0, 0, &[(1, 0)])), [(true, 0x0008, 0x0008)]);
     // No bridge at 00:05.0: nothing is behind it.
     assert!(of(scope(1, 0, 0, &[(5, 0), (0, 0)])).is_empty());
+}
+
+/// Canary `vtd-two-catch-alls`.
+#[test]
+fn two_catch_alls_have_nothing() {
+    let d = dmar_of(&[drhd_with(0, &[scope(1, 0, 0, &[(2, 0)])]), drhd(1, 0, 0, REST_UNIT), drhd(1, 0, 0, REST_UNIT + 0x1000)]);
+    let rest = |base| vtd_split(&d, base).unwrap().0;
+    assert_eq!([GRAPHICS_UNIT, REST_UNIT, REST_UNIT + 0x1000].map(rest), [false; 3]);
+}
+
+/// Canary `vtd-lost-scope-silent`: the bridge 00:05.0 is not there, so whom the graphics unit names behind it is not known.
+#[test]
+fn lost_scope_said() {
+    let graphics = drhd_with(0, &[scope(1, 0, 0, &[(5, 0), (0, 0)])]);
+    let d = dmar_of(&[graphics, drhd(1, 0, 0, REST_UNIT)]);
+    let lost = |base| d.coverage(base, &bridges, &mut |_, _| ()).map(|c| (c.rest, c.lost));
+    assert_eq!(lost(REST_UNIT), Some((true, true)));
+    assert_eq!(lost(GRAPHICS_UNIT), Some((false, false)), "its own loss takes nothing from what it has");
+}
+
+/// Canaries `kept-region-for-all`, `kept-region-writable`: the firmware's memory for the screen is nobody else's, and reads or
+/// writes only as it says.
+#[test]
+fn kept_regions_are_per_function() {
+    let mut screen = rmrr(0, 0x7000_0000, 0x7FFF_FFFF);
+    screen.extend(scope(1, 0, 0, &[(2, 0)]));
+    screen[2] = 32;
+    let d = dmar_of(&[drhd(1, 0, 0, REST_UNIT), rmrr(0, 0x6000_0000, 0x6000_FFFF), screen]);
+    assert_eq!(d.unread, 0);
+    let kept = |rid| {
+        let mut got = vec![];
+        d.kept_for(rid, &bridges, &mut |r| got.push((r.base, r.len, r.read, r.write)));
+        got
+    };
+    assert_eq!((kept(0x10), kept(0x18)), (vec![(0x7000_0000, 0x1000_0000, true, true)], vec![]));
+
+    let unity = |kind, flags, a: u16, b: u16, start| {
+        let mut e = ivmd(kind, start, 0x1000);
+        e[1] = flags;
+        e[4..6].copy_from_slice(&a.to_le_bytes());
+        e[6..8].copy_from_slice(&b.to_le_bytes());
+        e
+    };
+    let mut v = Ivrs::EMPTY;
+    acpi::parse_ivrs(&ivrs_table(0, &[
+        unity(0x20, 3, 0, 0, 0x1000), unity(0x21, 7, 0x10, 0, 0x2000), unity(0x22, 5, 0x10, 0x1F, 0x3000), unity(0x20, 14, 0, 0, 0x4000), unity(0x20, 15, 0, 0, 0x5000),
+    ]), &mut v);
+    let kept = |rid| {
+        let mut got = vec![];
+        v.kept_for(rid, &mut |r| got.push((r.base, r.read, r.write)));
+        got
+    };
+    let (all, one, range) = ((0x1000, true, false), (0x2000, true, true), (0x3000, false, true));
+    assert_eq!((kept(0x10), kept(0x18), kept(0x20)), (vec![all, one, range], vec![all, range], vec![all]), "a range to keep out of is no mapping");
 }
 
 /// Canary `vtd-scope-lost`: a scope this did not keep could name any function.
@@ -562,7 +617,7 @@ fn ivrs_split(blocks: &[Vec<u8>], base: u64) -> Split {
     let mut v = Ivrs::EMPTY;
     acpi::parse_ivrs(&ivrs_table(0, blocks), &mut v);
     let mut got = vec![];
-    v.coverage(base, &mut |own, (first, last)| got.push((own, first, last))).map(|rest| (rest, got))
+    v.coverage(base, &mut |own, (first, last)| got.push((own, first, last))).map(|c| (c.rest, got))
 }
 
 /// Canary `ivhd-alias-held`: requests under another id do not meet the function's own entry.
@@ -600,6 +655,148 @@ fn unread_ivhd_covers_nothing() {
     }
     let one: &[u8] = &[2, 0x10, 0, 0];
     assert_eq!(split(&vec![one; acpi::MAX_IVHD_RANGES + 1]), None);
+}
+
+/// xorshift64: the same tables on every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % below as u64) as usize
+    }
+}
+
+/// Reads `t` as each table and holds it to what must be true of any answer: no unit has a requester another has, ranges are in
+/// order, and nothing is said of a table with a hole in it. Returns whether the DMAR and the IVRS were read whole.
+fn sound(t: &[u8]) -> (bool, bool) {
+    let mut d = Dmar::EMPTY;
+    acpi::parse_dmar(t, &mut d);
+    let mut v = Ivrs::EMPTY;
+    acpi::parse_ivrs(t, &mut v);
+    let whole = (d.unread == 0, v.unread == 0);
+    let vtd: Vec<Split> = d.segment0_units().map(|base| vtd_split(&d, base)).collect();
+    let amd: Vec<Split> = v.segment0_units().map(|(base, _)| {
+        let mut got = vec![];
+        v.coverage(base, &mut |own, (first, last)| got.push((own, first, last))).map(|c| (c.rest, got))
+    }).collect();
+    for (splits, read) in [(&vtd, whole.0), (&amd, whole.1)] {
+        assert!(splits.iter().all(|s| s.is_some() == read), "an answer from a table with a hole");
+        let splits: Vec<_> = splits.iter().flatten().collect();
+        assert!(splits.iter().flat_map(|(_, r)| r).all(|&(_, first, last)| first <= last));
+        let holds = |(rest, ranges): &(bool, Vec<(bool, u16, u16)>), rid: u16| {
+            let has = |side| ranges.iter().any(|&(own, first, last)| own == side && first <= rid && rid <= last);
+            !has(false) && (*rest || has(true))
+        };
+        for rid in [0, 0x10, 0x219, 0x300, 0xF0F8, 0xFFFF].into_iter().chain(splits.iter().flat_map(|(_, r)| r).flat_map(|r| [r.1, r.2])) {
+            let holders = splits.iter().filter(|s| holds(s, rid)).count();
+            assert!(holders <= 1, "{rid:#x} is behind {holders} units");
+        }
+    }
+    let mut n = 0;
+    d.kept_for(0x10, &bridges, &mut |r| n += usize::from(r.base.checked_add(r.len).is_some()));
+    v.kept_for(0x10, &mut |r| n += usize::from(r.base.checked_add(r.len).is_some()));
+    assert!(n <= d.rmrr().len() + v.ivmd().len());
+    whole
+}
+
+/// A length field of a table: where, of how many bytes, and whether a lie of it leaves a hole in who is behind which unit (a scope
+/// of an RMRR only loses its region).
+#[derive(Clone, Copy)]
+struct Length {
+    at: usize,
+    bytes: usize,
+    hole: bool,
+}
+
+/// A DMAR and an IVRS with every kind of entry, and their length fields.
+fn tables_and_lengths() -> [(Vec<u8>, Vec<Length>); 2] {
+    let mut screen = rmrr(0, 0x7000_0000, 0x7FFF_FFFF);
+    screen.extend(scope(1, 0, 0, &[(2, 0)]));
+    screen[2] = 32;
+    let dmar = dmar_table(38, 1, &[
+        drhd_with(0, &[scope(1, 0, 0, &[(2, 0)]), scope(2, 0, 0, &[(1, 0)]), scope(3, 8, 0xF0, &[(0x1F, 0)]), scope(1, 0, 0, &[(1, 0), (0, 0), (3, 1)])]),
+        drhd(1, 0, 0, REST_UNIT), screen, vec![2, 0, 8, 0, 0, 0, 0, 0],
+    ]);
+    let ivrs = ivrs_table(0, &[
+        ivhd_with(0x10, 0xFEB8_0000, &[&[1, 0, 0, 0]]),
+        ivhd_with(0x11, 0xFEB8_0000, &[&[2, 0x10, 0, 0], &[3, 0, 1, 0], &[4, 0xFF, 1, 0], &[0x42, 0, 4, 0, 0, 0, 4, 0],
+            &[0xF0, 0x98, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, b'0', b'1']]),
+        ivhd_with(0x11, 0xFEB9_0000, &[&[2, 0, 0x40, 0]]), ivmd(0x20, 0x7000_0000, 0x4000),
+    ]);
+    // Both tables have their entries from byte 48, a 16-bit length at 2; a scope's length is at 1.
+    let mut both = [(dmar, vec![]), (ivrs, vec![])];
+    for (which, (t, at)) in both.iter_mut().enumerate() {
+        let mut o = 48;
+        while o < t.len() {
+            at.push(Length { at: o + 2, bytes: 2, hole: true });
+            let end = o + u16::from_le_bytes([t[o + 2], t[o + 3]]) as usize;
+            let mut s = match (which, t[o]) {
+                (0, 0) => o + 16,
+                (0, 1) => o + 24,
+                _ => end,
+            };
+            while s < end {
+                at.push(Length { at: s + 1, bytes: 1, hole: t[o] == 0 });
+                s += t[s + 1] as usize;
+            }
+            o = end;
+        }
+    }
+    both
+}
+
+/// Every table cut at every byte, and every length field telling every lie of its size: an answer is right or is none.
+#[test]
+fn cut_lying_tables_are_sound() {
+    for (which, (t, lengths)) in tables_and_lengths().into_iter().enumerate() {
+        let read = |t: &[u8]| if which == 0 { sound(t).0 } else { sound(t).1 };
+        assert!(read(&t), "the table itself reads whole");
+        assert!(lengths.len() >= 4);
+        for cut in 0..t.len() {
+            sound(&t[..cut]);
+        }
+        for &Length { at, bytes, hole } in &lengths {
+            for lie in 0..=(if bytes == 1 { 0xFFu16 } else { t.len() as u16 + 64 }) {
+                let mut bad = t.clone();
+                bad[at..at + bytes].copy_from_slice(&lie.to_le_bytes()[..bytes]);
+                sound(&bad);
+            }
+            // The largest, and one byte past the end of what is there.
+            let mut bad = t.clone();
+            bad[at..at + bytes].fill(0xFF);
+            assert!(!hole || !read(&bad), "a length past the table at byte {at}");
+        }
+    }
+}
+
+/// Several bytes changed at once, in either table, and cut after.
+#[test]
+fn shuffled_tables_are_sound() {
+    let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
+    let both = tables_and_lengths();
+    let mut whole = 0;
+    for _ in 0..40_000 {
+        let (t, lengths) = &both[dice.roll(2)];
+        let mut bad = t.clone();
+        for _ in 0..1 + dice.roll(6) {
+            // Half of the changes go to a length field.
+            let at = if dice.roll(2) == 0 { lengths[dice.roll(lengths.len())].at } else { 36 + dice.roll(bad.len() - 36) };
+            bad[at] = match dice.roll(3) {
+                0 => dice.roll(256) as u8,
+                1 => bad[at].wrapping_add(1),
+                _ => bad[at].wrapping_sub(1),
+            };
+        }
+        if dice.roll(4) == 0 {
+            bad.truncate(dice.roll(bad.len() + 1));
+        }
+        let (d, v) = sound(&bad);
+        whole += usize::from(d || v);
+    }
+    assert!(whole > 1000, "too few tables read to prove anything: {whole}");
 }
 
 #[test]
@@ -683,6 +880,79 @@ fn platform_blocks_are_listed() {
     a.dmar = None;
     a.bad_tables = 1;
     assert!(!list(&a).0, "a table that did not read");
+}
+
+/// What each table says of its own block: a unit's size, the whole page set of an AMD unit, a segment that starts past bus 0.
+#[test]
+fn core_blocks_are_the_tables() {
+    use acpi::CoreBlock::{Interrupts, Iommu, PciConfig, Timer};
+    let mut a = Box::new(acpi::AcpiInfo::EMPTY);
+    a.hpet = Some(acpi::Hpet { addr: 0xFED0_1000, number: 0, min_tick: 0 });
+    a.dmar = Some(dmar_of(&[drhd(0, 1, 0, 0xFED9_0000)]));
+    let mut v = Ivrs::EMPTY;
+    acpi::parse_ivrs(&ivrs_table(0, &[ivhd(0x10, 2, 0xFEB8_0000, 0, 0)]), &mut v);
+    a.ivrs = Some(v);
+    a.mcfg[0] = acpi::McfgEntry { base: 0xB000_0000, segment: 0, bus_start: 1, bus_end: 2 };
+    a.n_mcfg = 1;
+    let mut got = Vec::new();
+    assert!(a.for_each_core_block(|what, base, size| got.push((base, size, what))));
+    assert_eq!(got[1..], [
+        (0xFED9_0000, 0x2000, Iommu),
+        (0xFEB8_0000, 0x8_0000, Iommu),
+        (0xFED0_1000, 0x1000, Timer),
+        (0xB010_0000, 0x20_0000, PciConfig),
+    ]);
+    assert_eq!(got[0].2, Interrupts);
+}
+
+#[test]
+fn fadt_names_the_facs() {
+    let mut t = sdt(b"FACP", &vec![0; 244 - 36]);
+    t[36..40].copy_from_slice(&0x7F00_0000u32.to_le_bytes());
+    assert_eq!(acpi::parse_fadt(&t).unwrap().facs, [0x7F00_0000, 0]);
+    t[132..140].copy_from_slice(&0x1_7F00_0000u64.to_le_bytes());
+    assert_eq!(acpi::parse_fadt(&t).unwrap().facs, [0x7F00_0000, 0x1_7F00_0000], "a wake may go through either");
+}
+
+/// Memory the tables name and somebody trusts: the DSDT, the TPM's log, the records of an error. AML does not get to write it.
+#[test]
+fn records_of_tables_are_kept() {
+    let mut tpm2 = vec![0u8; 40];
+    tpm2[28..32].copy_from_slice(&0x1_0000u32.to_le_bytes());
+    tpm2[32..40].copy_from_slice(&0x7F20_0000u64.to_le_bytes());
+    let mut client = vec![0u8; 14];
+    client[2..6].copy_from_slice(&0x800u32.to_le_bytes());
+    client[6..14].copy_from_slice(&0x7F30_0000u64.to_le_bytes());
+    let mut server = vec![1u8, 0, 0, 0];
+    server.extend(0x900u64.to_le_bytes());
+    server.extend(0x7F40_0000u64.to_le_bytes());
+    let mut bert = 0x1000u32.to_le_bytes().to_vec();
+    bert.extend(0x7F50_0000u64.to_le_bytes());
+    // Two registers of one page, one of ports, and an entry past the count.
+    let entry = |space: u8, addr: u64| {
+        let mut e = vec![0u8; 32];
+        e[4] = space;
+        e[8..16].copy_from_slice(&addr.to_le_bytes());
+        e
+    };
+    let mut erst = vec![0u8; 12];
+    erst[8] = 3;
+    for e in [entry(0, 0x7F60_0010), entry(0, 0x7F60_0018), entry(1, 0xB2), entry(0, 0x7F70_0000)] {
+        erst.extend(e);
+    }
+    let mut fadt = vec![0u8; 244 - 36];
+    fadt[4..8].copy_from_slice(&0x9000u32.to_le_bytes());
+    let tables = [
+        (0x3000, sdt(b"TPM2", &tpm2)), (0x3400, sdt(b"TCPA", &client)), (0x3800, sdt(b"TCPA", &server)),
+        (0x3C00, sdt(b"BERT", &bert)), (0x4000, sdt(b"ERST", &erst)), (0x4400, sdt(b"FACP", &fadt)), (0x4800, sdt(b"TPM2", &tpm2[..20])),
+    ];
+    let mut a = Box::new(acpi::AcpiInfo::EMPTY);
+    acpi::parse(&machine(&tables), 0x1000, &mut a).unwrap();
+    assert_eq!(a.kept().unwrap(), [
+        (0x7F20_0000, 0x1_0000), (0x7F30_0000, 0x800), (0x7F40_0000, 0x900), (0x7F50_0000, 0x1000), (0x7F60_0000, 0x1000), (0x9000, 36),
+    ]);
+    a.tables_over = 1;
+    assert!(a.kept().is_none(), "a table nobody listed may name anything");
 }
 
 fn mem_affinity(domain: u32, base: u64, len: u64, flags: u32) -> Vec<u8> {
@@ -776,6 +1046,20 @@ fn slit_reads_the_matrix() {
     assert_eq!((s.n, s.localities), (3, 3));
     assert_eq!((s.distance(0, 2), s.distance(2, 1), s.distance(1, 1)), (Some(30), Some(15), Some(10)));
     assert_eq!(s.distance(3, 0), None);
+}
+
+/// Zeros, a copy of the local distance everywhere, and one bad cell are what firmware that did not fill the table leaves.
+#[test]
+fn slit_off_scale_refused() {
+    let mut s = acpi::Slit::EMPTY;
+    for bad in [[0; 4], [10; 4], [10, 21, 21, 0], [11, 21, 21, 10], [10, 9, 21, 10], [10, 21, 10, 10]] {
+        assert!(!acpi::parse_slit(&slit_table(2, &bad), &mut s), "{bad:?}");
+        assert_eq!(s.n, 0, "{bad:?}");
+    }
+    // The way back may be longer, and 255 is a locality that cannot be reached: both are the firmware's to say.
+    assert!(acpi::parse_slit(&slit_table(2, &[10, 21, 31, 10]), &mut s));
+    assert!(acpi::parse_slit(&slit_table(2, &[10, 255, 255, 10]), &mut s));
+    assert_eq!(s.distance(0, 1), Some(255));
 }
 
 #[test]

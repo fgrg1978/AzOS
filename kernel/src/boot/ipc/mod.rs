@@ -103,6 +103,41 @@ fn sweep_socket_handles(index: u32) {
     }
 }
 
+/// Asked with the socket table locked: it reads the task table and takes no lock.
+fn task_ended(tid: u32) -> bool {
+    azos_sched::live_idx_for_tid(tid).is_none()
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    // Runtime canary `socket-owner-probe-unset`: the probe is not installed, and the ended task gets a socket.
+    fn ended_task_gets_no_socket() {
+        use azos_abi::net::SocketKind;
+        use azos_net::{socket_close, socket_create_owned};
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static TID: AtomicU32 = AtomicU32::new(0);
+        fn exits(_: usize) {
+            TID.store(azos_sched::current_task_tid(), Ordering::Release);
+            azos_sched::task_exit();
+        }
+        let alive = socket_create_owned(SocketKind::UDP4, azos_sched::current_task_tid());
+        if alive < 0 {
+            return Err("a live task got no socket");
+        }
+        socket_close(alive);
+        azos_sched::task_create_affinity("socket-ended", exits, 0, azos_limits::KTEST_LATE_PRIORITY as u32, -1);
+        crate::ktest::wait("the task never ran", || TID.load(Ordering::Acquire) != 0)?;
+        let tid = TID.load(Ordering::Acquire);
+        crate::ktest::wait("the task never ended", || azos_sched::idx_for_tid(tid).is_none())?;
+        let ended = socket_create_owned(SocketKind::UDP4, tid);
+        if ended >= 0 {
+            socket_close(ended);
+            return Err("a task that ended was given a socket");
+        }
+        Ok(())
+    }
+}
+
 #[inline(always)]
 pub(super) fn install_memobj_hooks() {
     // Before the first user task. The take clears a leaf under the object table and shoots it down after.
@@ -119,6 +154,11 @@ pub(super) fn install_memobj_hooks() {
     azos_caps::cap_store::set_move_claim_hook(azos_syscall::handlers::move_claim);
     azos_caps::cap_store::set_swept_hook(share_swept);
     azos_net::socket::set_sweep_hook(sweep_socket_handles);
+    if !canary!("socket-owner-probe-unset") {
+        azos_net::socket::set_owner_ended_probe(task_ended);
+    }
+    azos_ipc::cap_seed::set_nic_generation(azos_net::ip::iface_generation);
     azos_caps::cap_store::set_lease_hook(lease_swept);
+    azos_caps::cap_store::set_end_hook(&azos_syscall::ending::END);
     azos_mm::pager::set_private_lease_hook(azos_syscall::file_map::private_lease);
 }

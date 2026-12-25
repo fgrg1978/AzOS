@@ -102,7 +102,7 @@ fn read_row(r: &Reader<'_>, id: NodeId, note: &mut dyn FnMut(&[u8], &[u8])) -> R
     let mut start = u64_in(r, id, "start")? == Some(1);
     let modules = read_modules(r, id)?.unwrap_or_else(|| {
         if start {
-            note(image.as_bytes(), b"module list longer than LX_MODULES_PER_SERVER: not started");
+            note(image.as_bytes(), b"module list longer than a server is handed: not started");
         }
         start = false;
         Args::EMPTY
@@ -113,7 +113,7 @@ fn read_row(r: &Reader<'_>, id: NodeId, note: &mut dyn FnMut(&[u8], &[u8])) -> R
 }
 
 /// Module list of the component at `row`, or `None` when it is longer than a
-/// server is handed (Kconfig `LX_MODULES_PER_SERVER`). That row is not started.
+/// server is handed ([`MODULES_MAX`]). That row is not started.
 /// Starting it with part of the list would be the wrong server.
 fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
     let mut a = Args::EMPTY;
@@ -124,13 +124,15 @@ fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
         let m = m.as_bytes();
         let sep = usize::from(a.n != 0);
         count += 1;
-        fits &= count <= MODULES_MAX && a.n + sep + m.len() <= ARGS_MAX;
-        if fits {
-            if sep == 1 {
-                a.b[a.n] = b' ';
+        fits &= (1..=MODULES_MAX).contains(&count);
+        let end = a.n + sep + m.len();
+        match a.b.get_mut(a.n..end) {
+            Some(at) if fits => {
+                at[..sep].fill(b' ');
+                at[sep..].copy_from_slice(m);
+                a.n = end;
             }
-            a.b[a.n + sep..a.n + sep + m.len()].copy_from_slice(m);
-            a.n += sep + m.len();
+            _ => fits = false,
         }
     })?;
     Ok(fits.then_some(a))

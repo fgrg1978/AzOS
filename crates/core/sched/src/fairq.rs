@@ -890,12 +890,26 @@ static ISOLATED: azos_percpu::AtomicCpuMask = azos_percpu::AtomicCpuMask::new();
 
 /// The topology's `isolcpus`: bit n is CPU n. After the topology is installed, before the first balancing pass.
 /// Returns the bits of CPUs this kernel cannot have, which isolate nothing: the caller says so.
+/// Called once at boot with or without a topology (0: none), since RCU_NOCBS_CPUS alone may name every CPU.
 pub fn set_isolated_cpus(mask: u64) -> u64 {
+    let kept = keep_one_cpu(mask);
+    azos_sync::qsbr::keep_for_system(kept);
+    let mask = kept.map_or(mask, |c| mask & !(1u64 << c));
     let cpus = Mask::from_low(mask);
     ISOLATED.store(&cpus);
     // Kconfig NOHZ_FULL: the same CPUs may stop their tick.
     crate::scheduler::nohz_publish(&cpus);
     mask & !cpus.low_word()
+}
+
+/// Kconfig SCHED_ALL_RT_REFUSE: when RCU_NOCBS_CPUS and `isolcpus` name every possible CPU, the lowest one
+/// leaves them, so the system's own tasks and fair balancing have a CPU. Every boot that does this says so.
+fn keep_one_cpu(isolcpus: u64) -> Option<usize> {
+    let rt = azos_sync::qsbr::NOCBS_CPUS | isolcpus as usize;
+    let azos_sync::qsbr_core::AllRtPlan::Kept(kept) = azos_sync::qsbr::all_rt_plan(rt) else { return None };
+    azos_records::kwarn!("[SCHED] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): CPU {} kept for the \
+                          system (SCHED_ALL_RT_REFUSE)", azos_sync::qsbr::NOCBS_CPUS, isolcpus, kept);
+    Some(kept)
 }
 
 /// Energy-aware wake placement leaves them out, and hotplug refuses to take one offline.

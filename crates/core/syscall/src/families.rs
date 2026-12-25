@@ -192,6 +192,7 @@ fn bind_rows(key: domain::Key, rows: &[&str]) {
     }
     domain::set_security_boundary(key, any(|r| r.security_boundary));
     domain::set_export_decisions(key, rows.iter().all(|r| task_row(r).is_some_and(|r| r.export_decisions)));
+    domain::set_sees_origin(key, rows.iter().all(|r| task_row(r).is_some_and(|r| r.sees_origin)));
     if let Some(r) = rows.iter().find_map(|r| task_row(r)) {
         domain::set_trust(key, r.trust_class);
     }

@@ -180,6 +180,8 @@ Attributes on a method:
 | `#[unstable]` | none | the op is outside what the interface's level promises ([op numbers](#op-numbers)) |
 | `#[op = N]` | a `u16` constant expression | the op number, instead of the method's position ([op numbers](#op-numbers)) |
 
+`#[dry(..)]`, what a method does in a rehearsal, is a reserved name: the macro refuses it.
+
 At most one of the three delivery attributes per method; each of `on_failure`,
 `deadline_ns`, `budget_us`, `effect`, `unstable` and `op` at most once; `N` of
 `deadline_ns` and `budget_us` is a non-zero literal (zero "declares nothing").
@@ -300,7 +302,7 @@ The kernel-hosted and driver interfaces are listed in the registry
 `parse_target`, `by_name` and `by_key` look entries up. The registry holds
 `entropy`, `linkkey`, `power`, `flight`, `behavior`, `config`, `ota`, `gpio`,
 `i2c`, `pwm`, `motor`, `sensor`, `time`, `block`, `clock`, `spi`, `can`, `uart`,
-`adc`, `vm`, `vcpu`, `net`, `display`, `memctl`, `keys`, `sound`, `volume` and `frame`. Interfaces that are served only by ring-3 services
+`adc`, `vm`, `vcpu`, `net`, `display`, `memctl`, `keys`, `sound`, `volume`, `frame` and `energypolicy`. Interfaces that are served only by ring-3 services
 (for example `Decisions`, id `0x4445_4349`, in `userspace/lib/decisions`) declare
 their id with the macro and are not in the registry.
 

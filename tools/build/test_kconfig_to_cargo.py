@@ -21,6 +21,7 @@ Or via pytest:
     python3 -m pytest tools/build/test_kconfig_to_cargo.py -v
 """
 
+import json
 import os
 import re
 import sys
@@ -988,6 +989,14 @@ def test_isa_level_and_require_reach_the_codegen() -> None:
         _expand(["CONFIG_ARCH_RISCV64=y", NO_SLIDE, "CONFIG_RV_ZBB_REQUIRE=y", "CONFIG_RV_ZICBOZ_REQUIRE=y"], t, "rvb.config")
         assert _isa(t / "rvb.config", "--rustflags", "--skip-base") == "-C target-feature=+zbb"
         assert "require=zaamo,zalrsc,zbb" in _isa(t / "rvb.config", "--target-features")
+        for level in ("RVA22S64", "RVA23S64"):
+            _expand(["CONFIG_ARCH_RISCV64=y", NO_SLIDE, f"CONFIG_RISCV64_LEVEL_{level}=y"], t, "rva.config")
+            assert _isa(t / "rva.config", "--rustflags", "--skip-base") == "-C target-feature=+zba,+zbb,+zbs"
+            text = (t / "rva.config").read_text()
+            for ext in ("ZICBOM", "ZICBOZ", "ZIHINTPAUSE", "SVPBMT", "SVINVAL"):
+                assert f"CONFIG_RV_{ext}_REQUIRE=y" in text, (level, ext)
+            for ext in ("V", "ZAWRS", "SVNAPOT", "SSTC", "SSCOFPMF"):
+                assert (f"CONFIG_RV_{ext}_REQUIRE=y" in text) == (level == "RVA23S64"), (level, ext)
         _expand((DEFCONFIGS_DIR / "robot-sbc-riscv64+k1.config").read_text().splitlines(), t, "k1.config")
         # A product config (not BUILD_TYPE_DEV) slides its kernel: the PIE link
         # flags follow the target features (test_kaslr_links_position_independent).
@@ -1170,6 +1179,25 @@ def test_kaslr_links_position_independent() -> None:
             assert "relocation-model" not in _isa(t / "lh.config", "--rustflags"), extra
 
 
+def test_used_disk_rule_follows_the_level() -> None:
+    """BLK_INSTALL_USED: its default comes from SECURITY, a value set by hand wins, and one weaker than the default is marked."""
+    import tempfile
+
+    values = ["SEPARATE", "ONE_YES", "NEVER"]
+    with tempfile.TemporaryDirectory() as td:
+        t = Path(td)
+        for level, default in (("GENERAL", "SEPARATE"), ("HARDENED", "SEPARATE"), ("SEPARATION_STATIC", "NEVER")):
+            for by_hand in [None, *values]:
+                lines = [f"CONFIG_SECURITY_{level}=y", "CONFIG_BLK_INSTALL_TARGET=y"]
+                lines += [f"CONFIG_BLK_INSTALL_USED_{by_hand}=y"] if by_hand else []
+                got = _expand(lines, t, "u.config")
+                want = by_hand or default
+                for v in values:
+                    assert (f"CONFIG_BLK_INSTALL_USED_{v}=y" in got) == (v == want), f"{level}, by hand {by_hand}: {v}"
+                weaker = ["ONE_YES", "SEPARATE", "NEVER"].index(want) < ["ONE_YES", "SEPARATE", "NEVER"].index(default)
+                assert ("CONFIG_BLK_INSTALL_USED_WEAKER=y" in got) == weaker, f"{level}, by hand {by_hand}: weaker"
+
+
 def test_x86_user_guards_default_to_require_on_the_strict_postures() -> None:
     """SMEP is `require` everywhere; SMAP and UMIP are `require` on Hardened and Separation and `probe` on
     General, and an explicit choice still wins on a strict posture (the boot refusal itself is a host test of
@@ -1206,6 +1234,13 @@ def test_page_size_reaches_the_build() -> None:
             _t, feats = parse_output(run_bridge(t / name))
             pages = [f for f in feats if f.startswith("page-")]
             assert pages == ([feat] if feat else []), f"{gran}: got {pages}"
+        for lines, want in ((["CONFIG_A64_VA_48=y"], ["va-48"]), ([], []),
+                            (["CONFIG_AARCH64_PAGE_64K=y", "CONFIG_A64_VA_48=y"], []),
+                            (["CONFIG_A64_VA_48=y", "CONFIG_VIRT_SPLIT=y"], [])):
+            _expand(["CONFIG_ARCH_AARCH64=y", *lines], t, "va.config")
+            _t, feats = parse_output(run_bridge(t / "va.config"))
+            if "hyp-monitor" in feats or "CONFIG_VIRT_SPLIT=y" not in lines:
+                assert [f for f in feats if f == "va-48"] == want, f"{lines}: got {feats}"
         out = _expand(["CONFIG_AARCH64_PAGE_16K=y"], t, "rv.config")
         assert "CONFIG_PAGE_SHIFT=12" in out, "riscv64 must stay at a 4 KiB base page"
         _t, feats = parse_output(run_bridge(t / "rv.config"))
@@ -2084,6 +2119,18 @@ def test_a_non_dev_image_carries_no_demo_grants() -> None:
             assert sel(t / "d.config", feature).returncode == 0, feature
 
 
+def test_a53_target_only_where_asked() -> None:
+    """The kernel's own aarch64 target is the built-in one plus one feature, and only A64_ERRATUM_835769 selects it."""
+    import kconfig_to_cargo as k2c
+    spec = json.loads((TOOLS_DIR.parent.parent / k2c.A53_835769_TARGET).read_text())
+    assert spec["features"] == "+v8a,+strict-align,-neon,+fix-cortex-a53-835769" and spec["abi"] == "softfloat"
+    assert Path(k2c.A53_835769_TARGET).stem == k2c.ARCH_TO_TARGET["CONFIG_ARCH_AARCH64"], "another name is another output directory"
+    a64 = {"CONFIG_ARCH_AARCH64": "y"}
+    assert k2c.target_args(a64) == "--target aarch64-unknown-none-softfloat"
+    assert k2c.target_args({**a64, "CONFIG_A64_ERRATUM_835769": "y"}).endswith(f"--target {k2c.A53_835769_TARGET}")
+    assert k2c.target_args({"CONFIG_ARCH_RISCV64": "y", "CONFIG_A64_ERRATUM_835769": "y"}) == "--target riscv64imac-unknown-none-elf"
+
+
 def test_defconfig_features_match_the_golden_file() -> None:
     """What each defconfig builds, in one reviewed file: a Kconfig change that
     moves a defconfig's cargo features shows up as a diff of
@@ -2129,6 +2176,7 @@ def _run_all_tests() -> int:
         test_no_phantom_features,
         test_all_emitted_features_are_valid,
         test_target_triples_are_valid,
+        test_a53_target_only_where_asked,
         test_expected_features_present_and_absent,
         test_missing_dot_config_emits_nothing,
         test_aarch64_target_selection,

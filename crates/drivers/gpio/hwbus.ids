@@ -23,6 +23,15 @@ gpio             dt:starfive,jh7110-sys-pinctrl   boot   if=SOC_STARFIVE
 
 gpio             dt:spacemit,k1-gpio   boot   if=SOC_SPACEMIT
 
+# ARM PrimeCell PL061 (`arm,pl061`; QEMU aarch64 `virt` has one at 0x09030000,
+# its power key on line 3): the next GPIO controller (crates/drivers/gpio/src/
+# pl061.rs; Kconfig GPIO_PL061), or the power key alone when the tree's
+# `gpio-keys` puts it there (GPIO_POWER_KEY, kernel/src/entry/aarch64/ext/
+# power_key.rs), or both. `boot`: the kernel owns the window, so ring 3 cannot
+# mask the key. Without GPIO_PL061 a controller that has no key stays unbound.
+
+gpio-pl061       dt:arm,pl061   boot   if=GPIO_PL061|GPIO_POWER_KEY
+
 # The soft expander of development kernels (Kconfig GPIO_SOFT_EXPANDER,
 # crates/drivers/gpio/src/expander.rs): a device the kernel adds to the bus
 # itself, the next GPIO controller, probed, unbound and bound again through its

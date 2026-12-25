@@ -610,6 +610,20 @@ mod server {
         assert_eq!(l.svc.borrow().windows(), quota as u32 + 1);
     }
 
+    /// A program that reads the status in a loop does not see the frames another one's keys cause.
+    #[test]
+    fn plain_caller_counts_no_frames() {
+        let w = Fake::default();
+        let l = lp(&w, Some((64, 48)));
+        l.svc.borrow_mut().counters = Counters { presents: 9, rects: 12, chords: 1 };
+        for (badge, frames) in [(0, (0, 0)), (window_badge(1), (0, 0)), (SAFETY_BADGE, (9, 12))] {
+            *l.badge.borrow_mut() = badge;
+            let st = CompositorClient::new(&l).status().unwrap().value;
+            assert_eq!((st.presents, st.rects), frames, "badge {badge:#x}");
+            assert_eq!(st.chords, 1);
+        }
+    }
+
     /// A safety window attached first stays above plain windows that cover it. One attached after them is above them too.
     /// **Canary.** Do not put the safety windows back above a new plain window: the plain windows' colour is on screen over the safety display and the first assertion goes red.
     #[test]

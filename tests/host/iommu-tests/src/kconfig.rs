@@ -68,6 +68,18 @@ fn opt_outs_general_only() {
     }
 }
 
+/// The security level sets where it starts, and a value set by hand wins.
+///
+/// **Mutation.** `iova-alloc-level`: the default ignores the level.
+#[test]
+fn own_addresses_follow_level() {
+    let on = "CONFIG_IOMMU_IOVA_ALLOC=y";
+    for p in POSTURES {
+        assert_eq!(has(&resolve(p, &[]), on), p != "GENERAL", "{p}");
+        assert_eq!((has(&resolve(p, &["IOMMU_IOVA_ALLOC=y"]), on), has(&resolve(p, &["IOMMU_IOVA_ALLOC=n"]), on)), (true, false), "{p}");
+    }
+}
+
 /// With a unit that blocks, a storage controller handed physical addresses is a disk missing at boot: the option cannot go off
 /// but under IOMMU_BYPASS, and a configuration that asks is refused by name, not mended in silence.
 ///

@@ -206,11 +206,11 @@ fn hook_buf_pin(owner: u32, cap: u64, offset: u32, len: u32) -> Result<PinnedBuf
     }
     let r = BUF_NEXT.fetch_add(1, AOrd::SeqCst);
     BUF_PINS.lock().unwrap_or_else(|e| e.into_inner()).push(r);
-    Ok(PinnedBuf { r, kva: arena() + offset as usize })
+    Ok(PinnedBuf { r, holder: !r, kva: arena() + offset as usize })
 }
-fn hook_buf_unpin(r: u32) {
+fn hook_buf_unpin(r: u32, holder: u32) {
     let mut v = BUF_PINS.lock().unwrap_or_else(|e| e.into_inner());
-    let at = v.iter().position(|&x| x == r).expect("a pin given back twice, or never taken");
+    let at = v.iter().position(|&x| x == r && holder == !r).expect("a pin given back twice, never taken, or for another Domain");
     v.remove(at);
 }
 /// The owner released or moved the object: no use of any pin is allowed.
@@ -359,6 +359,8 @@ fn hook_block_io(badge: u32, write: bool, sector: u64, b: SharedWindow<'_>) -> O
 static BLOCK_MODE: AtomicU32 = AtomicU32::new(0);
 /// The device fails every request it completes.
 static BLOCK_FAILS: AtomicBool = AtomicBool::new(false);
+/// The start-by time of a failed request went by: it never started.
+static BLOCK_LATE: AtomicBool = AtomicBool::new(false);
 /// The device holds every request: `block_service` completes none.
 static BLOCK_HOLD: AtomicBool = AtomicBool::new(false);
 static BLOCK_NEXT: AtomicU32 = AtomicU32::new(1);
@@ -416,7 +418,8 @@ fn hook_block_poll(token: u32, out: SharedWindow<'_>) -> Option<i32> {
         }
         _ => {
             q.remove(i);
-            Some(azos_abi::error::Status::Io.to_syscall_ret() as i32)
+            let why = if BLOCK_LATE.load(AOrd::SeqCst) { azos_abi::error::Status::Deadline } else { azos_abi::error::Status::Io };
+            Some(why.to_syscall_ret() as i32)
         }
     }
 }
@@ -578,6 +581,8 @@ fn reset_hooks() {
     BLOCK_MODE.store(0, AOrd::SeqCst);
     BLOCK_FAILS.store(false, AOrd::SeqCst);
     BLOCK_HOLD.store(false, AOrd::SeqCst);
+    BLOCK_LATE.store(false, AOrd::SeqCst);
+    BLOCK_DUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     BLOCK_NEXT.store(1, AOrd::SeqCst);
     BLOCK_SERVICED.store(0, AOrd::SeqCst);
     BLOCK_REQS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -3059,6 +3064,29 @@ fn create_rollback_spares_wrapped_ring() {
     assert_eq!(io_ring_destroy_mapped_created(r, epoch, OWNER, unmap), Err(STALE));
     assert_eq!(io_ring_ref(0), Some(theirs), "the other task's ring survived");
     assert_eq!(io_ring_destroy_mapped_created(theirs, epoch.wrapping_add(1), OTHER, unmap), Ok(()), "its own epoch destroys it");
+}
+
+/// **A create is undone under a pass that holds the ring.** The worker, woken for the slot's last ring, holds the new one while
+/// its create fails: the page leaves the creator's space at once and is freed as that pass ends.
+/// Mutant `ring-undo-refused-busy`: the undo is refused, and the ring stays until its owner exits.
+#[test]
+fn held_ring_is_undone() {
+    static UNMAPPED: AtomicUsize = AtomicUsize::new(0);
+    fn unmap(va: usize, _phys: usize, _pages: usize) {
+        UNMAPPED.store(va, AOrd::SeqCst);
+    }
+    const VA: usize = 0x4000_0000;
+    let _g = setup_gen();
+    let (r, phys, epoch) = io_ring_create_unnamed(OWNER, &RING_GEOMETRY).expect("create");
+    let i = LAYOUT.idx(r);
+    assert_eq!(io_ring_record_user_va(r, OWNER, VA), Ok(()));
+    assert!(claim_ring(i).is_some(), "the worker holds it");
+    assert_eq!(io_ring_destroy_mapped_created(r, epoch, OWNER, unmap), Ok(()));
+    assert_eq!(UNMAPPED.load(AOrd::SeqCst), VA, "the page left the address space");
+    assert_eq!(azos_mm::shim_free_count(phys as usize), 0, "freed under the pass");
+    release_ring(i);
+    assert_eq!(azos_mm::shim_free_count(phys as usize), 1, "the ring stayed after the pass");
+    assert_eq!(io_ring_ref(i), None);
 }
 
 /// The rollback still frees the ring when nothing intervened.

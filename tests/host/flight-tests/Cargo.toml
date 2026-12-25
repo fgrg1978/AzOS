@@ -15,6 +15,8 @@ description = "Host-side tests for the RRT* planner, the failsafes, the attitude
 handoff-disarm-canary = []
 handoff-poshold-canary = []
 rc-restamp-canary = []
+rc-handover-canary = []
+handback-prior-canary = []
 
 [dependencies]
 # `path3d.rs` names exactly one external crate — `azos_sync::kmutex` —

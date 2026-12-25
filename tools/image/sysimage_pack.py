@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""The packer of the sealed system image (Kconfig SHARED_SYSIMAGE).
+"""The packer of the sealed system images (Kconfig SHARED_SYSIMAGE): SYSIMG.ELF for the
+programs on the leaf crates, STDIMG.ELF for the ones on `std`, in one format.
 
-Every client of one build was linked with the same image prefix at the window
+Every client of one image was linked with the same image prefix at the window
 (tools/build/sysimage_link.py). This module:
 
   * compares that prefix across the clients byte for byte, and the image's data
     template in each client's data block (its upcall table excepted): any
     difference fails the build, it never ships a wrong image;
-  * writes SYSIMG.ELF: the window's read-only and read-execute bytes as two
+  * writes the image: the window's read-only and read-execute bytes as two
     `PT_LOAD` segments at the window, read-only and read-execute whatever the
     link said, nothing writable;
   * packs each client: the two window segments leave the file, the dynamic
@@ -28,6 +29,7 @@ import struct
 PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_PHDR, PT_GNU_STACK = 1, 2, 4, 6, 0x6474E551
 PF_X, PF_W, PF_R = 1, 2, 4
 DT_NULL, DT_RELA, DT_RELASZ, DT_RELACOUNT = 0, 7, 8, 0x6FFFFFF9
+DT_RELRSZ, DT_RELR = 35, 36
 SYSIMAGE_NOTE_TYPE = 3
 NOTE_NAME = b"AZOS\0"
 EHDR, PHDR, SHDR = "<16sHHIQQQIHHHHHH", "<IIQQQQQQ", "<IIQQQQIIQQ"
@@ -108,7 +110,7 @@ def compare(clients, slots):
 
 
 def sysimage_bytes(elf, page):
-    """SYSIMG.ELF from one linked client: a header page, then the window."""
+    """The image's file from one linked client: a header page, then the window."""
     base, t_at, t_end, d_at = window_of(elf)
     ro_at, ro_len, ro = elf.section(".sysimg.rodata")
     _, t_len, text = elf.section(".sysimg.text")
@@ -145,6 +147,55 @@ def note_bytes(digest, base, length):
     return struct.pack("<III", len(NOTE_NAME), len(desc), SYSIMAGE_NOTE_TYPE) + NOTE_NAME + b"\0" * 3 + desc
 
 
+def relr_places(table):
+    """The addresses a `DT_RELR` table names, in its order."""
+    out, at = [], None
+    for (e,) in struct.iter_unpack("<Q", table):
+        if not e & 1:
+            out.append(e)
+            at = e + 8
+        elif at is None:
+            raise PackError("a relative relocation bitmap comes before any address")
+        else:
+            out += [at + 8 * i for i in range(63) if e >> (i + 1) & 1]
+            at += 8 * 63
+    return out
+
+
+def relr_encode(places):
+    """The `DT_RELR` table of ascending 8-byte aligned addresses."""
+    out, i = bytearray(), 0
+    while i < len(places):
+        out += struct.pack("<Q", places[i])
+        at = places[i] + 8
+        i += 1
+        while True:
+            bits = 0
+            while i < len(places) and places[i] < at + 8 * 63:
+                bits |= 2 << (places[i] - at) // 8
+                i += 1
+            if not bits:
+                break
+            out += struct.pack("<Q", bits | 1)
+            at += 8 * 63
+    return bytes(out)
+
+
+def own_pages(elf, page):
+    """The pages of a file's own segments: what a process of it maps besides a shared image."""
+    pages = set()
+    for p in elf.ph:
+        if p[0] == PT_LOAD and p[6]:
+            pages.update(range(p[3] // page, (p[3] + p[6] + page - 1) // page))
+    return len(pages)
+
+
+def names_image(elf):
+    """Whether this file is a packed client: it carries the note of [`note_bytes`]."""
+    head = note_bytes(bytes(32), 0, 0)[:20]
+    return any(p[0] == PT_NOTE and elf.d[p[2]:p[2] + 20] == head for p in elf.ph)
+
+
 def pack(elf, digest, base, length, page):
     """The shipped file of one linked client."""
     lo, hi = base, base + length
@@ -165,12 +216,21 @@ def pack(elf, digest, base, length, page):
             struct.pack_into("<Q", d, tags[DT_RELASZ][0] + 8, 24 * len(keep))
             if DT_RELACOUNT in tags:
                 struct.pack_into("<Q", d, tags[DT_RELACOUNT][0] + 8, len(keep))
+        if DT_RELR in tags and DT_RELRSZ in tags:
+            at, size = elf.file_off(tags[DT_RELR][1]), tags[DT_RELRSZ][1]
+            keep = relr_encode([a for a in relr_places(d[at:at + size]) if not lo <= a < hi])
+            if len(keep) > size:
+                raise PackError("the packed relative relocations outgrow the linked table")
+            d[at:at + size] = keep + bytes(size - len(keep))
+            struct.pack_into("<Q", d, tags[DT_RELRSZ][0] + 8, len(keep))
     loads = [p for p in elf.ph if p[0] == PT_LOAD]
     if any(p[3] < hi and p[3] + p[6] > lo and not (lo <= p[3] and p[3] + p[6] <= hi) for p in loads):
         raise PackError("a program segment overlaps the window")
     kept = [p for p in loads if not lo <= p[3] < hi]
+    note = note_bytes(digest, base, length)
     out = bytearray()
     moved = []
+    note_at = None
     for p in kept:
         off = len(out) if p[2] else 0
         if p[2]:
@@ -182,9 +242,10 @@ def pack(elf, digest, base, length, page):
         else:
             out += body
         moved.append((p, off))
-    note_at = (len(out) + 3) & ~3
-    note = note_bytes(digest, base, length)
-    out += bytes(note_at - len(out)) + note
+        # Beside the headers: the kernel judges a large image from the start of its file, before it reads the rest.
+        if note_at is None:
+            note_at = (len(out) + 3) & ~3
+            out += bytes(note_at - len(out)) + note
 
     def delta(p):
         for q, off in moved:

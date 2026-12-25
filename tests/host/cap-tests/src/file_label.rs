@@ -132,7 +132,8 @@ fn file_copy_refused_at_move() {
     assert!(log().is_empty(), "a copy reserved a label: {:?}", log());
 }
 
-/// A directory tree names no descriptor: nothing to reserve.
+/// A directory tree names no descriptor: nothing to reserve, neither for the kernel's move at a spawn, which carries one, nor
+/// for a message's, which never does.
 #[test]
 fn tree_move_reserves_nothing() {
     let _g = wguard();
@@ -140,7 +141,10 @@ fn tree_move_reserves_nothing() {
     let (a, b) = (wtask(44), wtask(45));
     let tree: Cap<File> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, crate::file_cap::TREE_RESOURCE_BASE).unwrap();
     let mut out = [azos_abi::cap::CAP_NULL];
-    assert_eq!(cap_store::move_caps(a.tid, b.tid, &[CapXfer::new(tree.raw(), false)], false, &mut out), Ok(1));
+    let xs = [CapXfer::new(tree.raw(), false)];
+    assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, true, &mut out), Err(CapError::MissingPerms), "a message carried a directory");
+    assert_eq!((cap_store::occupied(a.tid), cap_store::occupied(b.tid)), (1, 0));
+    assert_eq!(cap_store::move_kernel(a.tid, b.tid, &xs, &mut out), Ok(1));
     assert!(log().iter().all(|(_, c)| !matches!(c, MoveClaim::Reserve | MoveClaim::ReserveKernel)), "{:?}", log());
 }
 

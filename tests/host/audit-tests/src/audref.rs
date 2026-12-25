@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 const HZ: u64 = 1000;
 const LOG: usize = 64;
-const CFG: Config = Config { hz: HZ, seal_s: 60, urgent_s: 5, urgent_per_day: 3, declaration_per_day: 2 };
+const CFG: Config = Config { hz: HZ, seal_s: 60, urgent_s: 5, waiting_s: 300, urgent_per_day: 3, declaration_per_day: 2 };
 const KEEP: u8 = 4;
 const LIMIT: u64 = 64 * 1024;
 

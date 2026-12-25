@@ -11,17 +11,23 @@ EMBED_IMAGE_ID = $(PYTHON) tools/sign/image_id.py --embed
 # configured system"). The ISA's expanded configuration is made by a make of
 # its own first: the images' codegen flags are read from it when the makefiles
 # are (AARCH64_USER_ISA), so it must exist before the make that
-# builds them starts.
-.PHONY: kernel-riscv64 kernel-aarch64 kernel-x86_64
+# builds them starts. What is built is a target of its own: make expands a whole recipe before its first line runs, so in
+# one recipe the names that depend on the configuration (a signed volume) would be read from the one before it, or none.
+.PHONY: kernel-riscv64 kernel-aarch64 kernel-x86_64 build-configured
 build: $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG) $(TEST_PRIV_KEY) $(TEST_PUB_KEY) $(TEST_MODULE_PUB_KEY)
 	@$(MAKE) --no-print-directory $(SYSTEM_KCONFIG)
+	@$(MAKE) --no-print-directory build-configured
+
+build-configured:
 	@$(MAKE) --no-print-directory sdk
 	@$(MAKE) --no-print-directory $(SYSTEM_KERNEL) $(SYSTEM_VOLUME) $(SDK_TEST_ELFS)
 	@$(if $(and $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(filter y,$(call QEMU_CONFIG,BOOT_SLOTS))),$(MAKE) --no-print-directory efi-slot-a,:)
+	@$(if $(filter y,$(call QEMU_CONFIG,KEYSTORE_TPM_NV_AUTHORIZE)),$(MAKE) --no-print-directory tpm-approval,:)
+	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(MAKE) --no-print-directory efi-disk,$(if $(PKG_VOLUME_ON),$(MAKE) --no-print-directory system-disk,:))
 	@$(MAKE) --no-print-directory prune
 	@echo "[BUILD] $(KCONFIG_ISA), from $(KCONFIG_CONFIG) ($(SYSTEM_KCONFIG)):"
 	@echo "  kernel  $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(X86_EFI_IMG),$(KERNEL_IMAGE))"
-	@echo "  volume  $(SYSTEM_VOLUME)"
+	@echo "  volume  $(QEMU_MEDIUM)"
 	@echo "  SDK     $(SDK_DIR_$(KCONFIG_ISA)); a std program: $(SDK_BUILD) --manifest-path <crate>/Cargo.toml"
 	@echo "  boot    make qemu"
 
@@ -35,6 +41,44 @@ efi-slot-a:
 	$(if $(SECBOOT_SUFFIX),python3 tools/sign/sign_ota.py $(X86_EFI_PAYLOAD) --fw-version 1 --priv $(TEST_PRIV_KEY) --out $(X86_EFI_PAYLOAD).sig)
 	$(if $(SECBOOT_SUFFIX),mcopy -o -i $(SYSTEM_VOLUME) $(X86_EFI_PAYLOAD).sig ::KERN_A.SIG)
 
+# The release key's approval of the kernel and its loaders, as slot A's KERN_A.TPL (Kconfig KEYSTORE_TPM_NV_AUTHORIZE).
+# The TEST key signs a development image whose configuration names it; any other key signs away from this tree and
+# TPM_APPROVAL=<file> brings the result (Documentation/update.md, "The release's TPM approval").
+# TPM_LOADERS: EFI applications the firmware starts before this build's own, such as a shim.
+TPM_APPROVAL ?=
+TPM_LOADERS ?=
+TPM_LOADER_x86_64  = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(X86_EFI_IMG))
+TPM_LOADER_aarch64 = $(if $(filter y,$(call QEMU_CONFIG,A64_EFI_ENTRY)),$(A64_EFI_IMG))
+TPM_LOADER_riscv64 = $(if $(filter y,$(call QEMU_CONFIG,RV_EFI_ENTRY)),$(RV_EFI_ESP)/EFI/BOOT/BOOTRISCV64.EFI)
+TPM_LOADERS_ALL    = $(strip $(TPM_LOADERS) $(TPM_LOADER_$(KCONFIG_ISA)))
+.PHONY: tpm-approval
+tpm-approval:
+	$(PYTHON) tools/sign/tpm_approval.py build --kconfig $(SYSTEM_KCONFIG) --elf $(KERNEL_ELF) \
+	    $(if $(TPM_LOADERS_ALL),$(addprefix --loader ,$(TPM_LOADERS_ALL)),--no-loader) \
+	    --approval '$(TPM_APPROVAL)' --request $(OUT_BUILD)/tpm-approval -o $(OUT_BUILD)/KERN_A.TPL
+	@mdel -i $(SYSTEM_VOLUME) ::KERN_A.TPL 2>/dev/null || :
+	@if [ -f $(OUT_BUILD)/KERN_A.TPL ]; then mcopy -o -i $(SYSTEM_VOLUME) $(OUT_BUILD)/KERN_A.TPL ::KERN_A.TPL; fi
+
+# The disk a UEFI machine boots: one GPT, whose EFI system partition is the system volume with the application on it.
+# The kernel mounts the partition its loader was read from and no other, so the files it needs have to be there.
+.PHONY: efi-disk
+efi-disk: $(if $(PKG_VOLUME_ON),pkg-volume)
+	cp $(SYSTEM_VOLUME) $(X86_EFI_DISK).vol
+	mmd -i $(X86_EFI_DISK).vol ::EFI ::EFI/BOOT
+	mcopy -i $(X86_EFI_DISK).vol $(X86_EFI_IMG) ::EFI/BOOT/BOOTX64.EFI || \
+	    { echo "[EFI] BOOTX64.EFI does not fit on $(SYSTEM_VOLUME) (X86_SYS_KIB, mk/system.mk)" >&2; exit 1; }
+	python3 tools/image/make_parted_disk.py --gpt --esp $(X86_EFI_SECOND) $(PKG_VOLUME_ARGS) $(X86_EFI_DISK).vol $(X86_EFI_DISK)
+
+# The disk of a system with a package volume (Kconfig PKG_VOLUME) that no firmware boots: the system volume and that one.
+.PHONY: system-disk pkg-volume
+system-disk: pkg-volume
+	python3 tools/image/make_parted_disk.py --gpt $(PKG_VOLUME_ARGS) $(SYSTEM_VOLUME) $(SYSTEM_DISK)
+
+# Empty but for the package source, when there is one: the installer and the kernel make the rest.
+pkg-volume:
+	$(if $(PKG_SOURCE),mkdir -p $(PKG_VOLUME_IMG).root && cp "$(PKG_SOURCE)" $(PKG_VOLUME_IMG).root/SOURCE.CFG)
+	python3 tools/image/mkazvol.py create $(PKG_VOLUME_IMG) --size $(call QEMU_CONFIG,PKG_VOLUME_MIB)M --label packages $(if $(PKG_SOURCE),--root $(PKG_VOLUME_IMG).root)
+
 # The riscv64 kernel of $(QEMU_DEV_KCONFIG): `make build` with a riscv64
 # configuration.
 kernel-riscv64: $(IMAGE_HASHES) $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG)
@@ -43,6 +87,12 @@ kernel-riscv64: $(IMAGE_HASHES) $(KCONFIG_CONFIG) $(QEMU_DEV_KCONFIG)
 		$${isa:+--config "$$isa"} \
 		$$args
 	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
+	@if grep -qsx 'CONFIG_RV_EFI_ENTRY=y' $(QEMU_DEV_KCONFIG:.config=-sel.config); then \
+	    mkdir -p $(RV_EFI_ESP)/EFI/BOOT && \
+	    CARGO='$(CARGO)' $(BUILDQ_BIN) bash arch/uefi/boot/build_riscv64.sh $(RISCV64_KERNEL_ELF) \
+	        $(QEMU_DEV_KCONFIG:.config=-sel.config) $(OUT_TARGET)/efi-riscv64 $(RV_EFI_ESP)/EFI/BOOT/BOOTRISCV64.EFI && \
+	    echo "[RISCV64] Built $(RV_EFI_ESP)/EFI/BOOT/BOOTRISCV64.EFI"; \
+	fi
 
 # Cargo never deletes an artifact: every feature set leaves another copy of
 # every crate in deps/. `prune` drops crates this tree no longer has and build
@@ -352,8 +402,21 @@ $(QEMU_DEV_KCONFIG): $(KCONFIG_CONFIG) FORCE
 	@grep -qx '$(QEMU_LEVEL_LINE)' $@.new || { echo "could not set $(QEMU_LEVEL_LINE) in $@" >&2; exit 1; }
 	@if cmp -s $@.new $@; then rm -f $@.new; else mv $@.new $@; fi
 
-$(RV_USER_ELFS): | $(RV_USER_KCONFIG)
-$(AARCH64_USER_ELFS): | $(AARCH64_USER_KCONFIG)
+# What an image is compiled for: its target and the codegen flags of its configuration. The file is rewritten
+# only when they change, so another baseline or calling convention rebuilds the images and nothing else in the
+# configuration does.
+define user_isa_stamp
+$(1): $(2) FORCE
+	@mkdir -p $$(@D)
+	@flags="$(3) $$$$($(PYTHON) tools/build/kconfig_to_cargo.py --user-rustflags $(2))" || exit 1; \
+	    printf '%s\n' "$$$$flags" | cmp -s - $$@ || printf '%s\n' "$$$$flags" >$$@
+endef
+$(eval $(call user_isa_stamp,$(OUT_BUILD)/user-isa.flags,$(RV_USER_KCONFIG),$$(TARGET_RISCV64_USER)))
+$(eval $(call user_isa_stamp,$(AARCH64_DIR)/user-isa.flags,$(AARCH64_USER_KCONFIG),$(TARGET_AARCH64)))
+$(eval $(call user_isa_stamp,$(X86_64_DIR)/user-isa.flags,$(X86_64_KCONFIG),$(TARGET_X86_64)))
+$(RV_USER_ELFS): $(OUT_BUILD)/user-isa.flags
+$(AARCH64_USER_ELFS): $(AARCH64_DIR)/user-isa.flags
+$(IMAGE_ELF_PATHS_X86_64): $(X86_64_DIR)/user-isa.flags
 
 # The riscv64 user images' configuration when .config selects another ISA
 # (`make check ARCH=riscv64`): the shipped default, as the other ISAs'.
@@ -442,9 +505,23 @@ kernel-aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
 	    RUSTFLAGS="-C link-arg=-T$(AARCH64_LINKER) $$(python3 tools/build/kconfig_to_cargo.py --rustflags $(AARCH64_KCONFIG))" \
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel $$args
 	@mkdir -p $(OUT_BUILD)
+	$(PYTHON) tools/lint/a53_843419.py $(AARCH64_ELF)
+	@! grep -qsx 'CONFIG_A64_ERRATUM_835769=y' $(AARCH64_KCONFIG:.config=-sel.config) || $(PYTHON) tools/lint/a53_835769.py $(AARCH64_ELF)
 	$(EMBED_IMAGE_ID) $(AARCH64_ELF)
 	"$(AARCH64_OBJCOPY)" -O binary $(AARCH64_ELF) $(AARCH64_IMG)
 	@echo "[AARCH64] Built $(AARCH64_IMG)"
+	@if grep -qsx 'CONFIG_A64_EFI_ENTRY=y' $(AARCH64_KCONFIG:.config=-sel.config); then \
+	    feats=aarch64-app; \
+	    ! grep -qx 'CONFIG_KASLR_PHYSICAL=y' $(AARCH64_KCONFIG:.config=-sel.config) || feats="$$feats,place-random"; \
+	    ! grep -qx 'CONFIG_KASLR_REQUIRE=y' $(AARCH64_KCONFIG:.config=-sel.config) || feats="$$feats,seed-required"; \
+	    python3 arch/uefi/boot/payload_digest.py $(AARCH64_IMG) && \
+	    env -u CARGO_BUILD_RUSTFLAGS RUSTFLAGS='-C debuginfo=0 -C link-arg=/fixed:no' AZOS_EFI_PAYLOAD='$(abspath $(AARCH64_IMG))' \
+	        CARGO_TARGET_DIR='$(A64_EFI_TARGET_DIR)' $(BUILDQ_BIN) $(CARGO) build --release \
+	        -p azos_uefi --bin azos-efi-aarch64 --features "$$feats" --target aarch64-unknown-uefi && \
+	    cp $(A64_EFI_TARGET_DIR)/aarch64-unknown-uefi/release/azos-efi-aarch64.efi $(A64_EFI_IMG) && \
+	    mkdir -p $(A64_EFI_ESP)/EFI/BOOT && cp $(A64_EFI_IMG) $(A64_EFI_ESP)/EFI/BOOT/BOOTAA64.EFI && \
+	    echo "[AARCH64] Built $(A64_EFI_IMG)"; \
+	fi
 	@$(MAKE) --no-print-directory prune
 
 # ── Raspberry Pi 5 (aarch64) ───────────────────────────────────────
@@ -454,6 +531,8 @@ kernel-aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
 # to the SD card's FAT boot partition next to config.txt and the BCM2712 DTB.
 # The firmware always loads that one file: put the same image there as KERN_A.BIN and `azos.slot=a` in cmdline.txt,
 # or a build that is not a development one does not know its slot (Documentation/update.md, "The slot that ran").
+# Nothing here writes a card, so the boot partition is not named: on a GPT card, `azos.part=<GUID of that partition>` in
+# cmdline.txt names it (Documentation/storage.md, "The boot partition").
 # Every board fact comes from that DTB at boot, so the image holds none. Like
 # every board target it needs the fleet's public key (TOPOLOGY_PUBKEY_PATH)
 # and refuses the test key; the check runs first, before any user image is
@@ -502,6 +581,7 @@ rpi5-image: $(IMAGE_HASHES_AARCH64)
 	    $(BUILDQ_BIN) $(CARGO) build --release -p azos_kernel \
 	    $$(python3 tools/build/kconfig_to_cargo.py $(KCONFIG_CONFIG) | tr -s ' ')
 	@mkdir -p $(dir $(RPI5_IMG))
+	$(PYTHON) tools/lint/a53_843419.py $(AARCH64_ELF)
 	$(EMBED_IMAGE_ID) $(AARCH64_ELF)
 	"$(AARCH64_OBJCOPY)" -O binary $(AARCH64_ELF) $(RPI5_IMG)
 	@echo "[RPI5] Built $(RPI5_IMG)"
@@ -522,15 +602,18 @@ rpi5-image: $(IMAGE_HASHES_AARCH64)
 #   make micro-qemu       run the image on QEMU virt rv32 (PMP on)
 #
 # The image verifies its topology against the TEST key (cargo feature
-# dev-key) in a BUILD_TYPE_DEV configuration only, which the defconfig is; a
-# fleet key is TOPOLOGY_PUBKEY_PATH with MICRO_PRIV the matching
-# private key. The rv32 target is built from source (`-Zbuild-std`, cargo
+# dev-key) in a BUILD_TYPE_DEV configuration built for QEMU's rv32 virt only:
+# MICRO_BOARD=qemu, the default and the one `micro-qemu` runs. For any other
+# MICRO_BOARD the fleet key is TOPOLOGY_PUBKEY_PATH and MICRO_PRIV the
+# matching private key, both named, and the test key is refused. The rv32 target is built from source (`-Zbuild-std`, cargo
 # config in micro/.cargo), so no rustup target is needed.
 MICRO_CONFIG   := $(OUT_BUILD)/micro.config
 MICRO_TOPO_DIR := $(OUT_BUILD)/micro/topology
 MICRO_ELF      := $(OUT_BUILD)/micro/azos-micro.elf
-MICRO_FEATURES ?= $(if $(call image_test_key,$(MICRO_CONFIG)),dev-key)
-MICRO_PRIV     ?= $(TEST_PRIV_KEY)
+MICRO_BOARD    ?= qemu
+MICRO_QEMU_DEV  = $(if $(filter qemu,$(MICRO_BOARD)),$(shell grep -qsx 'CONFIG_BUILD_TYPE_DEV=y' '$(MICRO_CONFIG)' && echo y))
+MICRO_FEATURES ?= $(if $(call image_test_key,$(MICRO_CONFIG),,$(MICRO_QEMU_DEV)),dev-key)
+MICRO_PRIV     ?= $(if $(MICRO_QEMU_DEV),$(TEST_PRIV_KEY))
 MICRO_ENV       = KCONFIG_CONFIG="$(abspath $(MICRO_CONFIG))" MICRO_TOPOLOGY_DIR="$(abspath $(MICRO_TOPO_DIR))"
 
 .PHONY: micro-config micro-topology micro-check libsys-rv32-check micro micro-test micro-qemu
@@ -544,7 +627,8 @@ $(MICRO_CONFIG): config/defconfigs/generic-embedded-riscv64-dev+board-generic+mi
 	@echo "[CONFIG] micro = config/defconfigs/generic-embedded-riscv64-dev+board-generic+micro.config"
 
 micro-topology: $(MICRO_TOPO_DIR)/CAPS.SIG
-$(MICRO_TOPO_DIR)/CAPS.SIG: micro/topology/CAPS.in micro/topology/SCHED.TOM tools/build/micro_topology.py tools/sign/gen_config_sig.py $(MICRO_PRIV)
+$(MICRO_TOPO_DIR)/CAPS.SIG: micro/topology/CAPS.in micro/topology/SCHED.TOM tools/build/micro_topology.py tools/sign/gen_config_sig.py $(MICRO_PRIV) | $(MICRO_CONFIG)
+	$(call require_named_priv,MICRO,$(MICRO_PRIV),$(MICRO_QEMU_DEV),MICRO_PRIV)
 	python3 tools/build/micro_topology.py $(MICRO_TOPO_DIR) --priv $(MICRO_PRIV)
 
 micro-check: $(MICRO_CONFIG) $(MICRO_TOPO_DIR)/CAPS.SIG

@@ -116,7 +116,8 @@ impl Policy {
 /// Who is asking: the caller's Domain owner, and its image measurement (zeros if the loader did not measure it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Principal {
-    pub owner_root: u32,
+    /// The principal: the account whose session the Domain is of, 0 the system. Opaque, compared for equality only.
+    pub owner_root: u64,
     pub measurement: [u8; 32],
 }
 
@@ -187,7 +188,7 @@ impl Drop for Admit {
 struct Slot {
     /// Generation of the occupant, 1..=0xFF_FFFF; 0 when the slot is free.
     gen: u32,
-    owner: u32,
+    owner: u64,
     measurement: [u8; 32],
     policy: Policy,
     name: [u8; NAME_LEN],
@@ -272,7 +273,7 @@ impl<const N: usize> Keystore<N> {
         }
     }
 
-    pub fn count_of(&self, owner: u32) -> usize {
+    pub fn count_of(&self, owner: u64) -> usize {
         self.slots.iter().filter(|s| !s.is_free() && !s.expired && s.owner == owner).count()
     }
 
@@ -425,16 +426,26 @@ pub fn derive_persistent<R: RootKdf + ?Sized>(
     if policy.backend == Backend::Volatile || !root.is_set() {
         return None;
     }
-    let mut info = [0u8; 4 + 1 + 1 + 32 + NAME_LEN];
-    info[..4].copy_from_slice(&who.owner_root.to_be_bytes());
-    info[4] = policy.purpose;
-    info[5] = policy.envelope as u8;
+    let mut info = [0u8; 8 + 1 + 1 + 32 + NAME_LEN];
+    let (n, rest) = put_owner(&mut info, who.owner_root);
+    rest[0] = policy.purpose;
+    rest[1] = policy.envelope as u8;
     if policy.envelope == Envelope::Image {
-        info[6..38].copy_from_slice(&who.measurement);
+        rest[2..34].copy_from_slice(&who.measurement);
     }
-    info[38..].copy_from_slice(name);
+    rest[34..34 + NAME_LEN].copy_from_slice(name);
     let mut out = [0u8; KEY_LEN];
-    root.kdf(ROOT_INFO, &info, &mut out).then_some(out)
+    root.kdf(ROOT_INFO, &info[..n + 34 + NAME_LEN], &mut out).then_some(out)
+}
+
+/// `owner` at the start of a derivation's info, big-endian: 4 bytes when it fits them, else 8. What follows has one length for each
+/// use, so no two owners give the same info. Answers how many, and the bytes after.
+fn put_owner(info: &mut [u8], owner: u64) -> (usize, &mut [u8]) {
+    let bytes = owner.to_be_bytes();
+    let bytes = if owner >> 32 == 0 { &bytes[4..] } else { &bytes[..] };
+    let (head, rest) = info.split_at_mut(bytes.len());
+    head.copy_from_slice(bytes);
+    (bytes.len(), rest)
 }
 
 const ACCOUNT_INFO: &[u8] = b"azos account key v1";
@@ -472,20 +483,20 @@ const LOGIN_SEED_LABEL: &[u8] = b"azos console login seed v1";
 /// The board secret sits under the credential, so a guess cannot be checked alone. Neither key is kept. `None` if the root is all zeros.
 pub fn login_public<R: RootKdf + ?Sized>(
     root: &R,
-    owner_root: u32,
+    owner_root: u64,
     name: &[u8; NAME_LEN],
     credential: &[u8; KEY_LEN],
 ) -> Option<[u8; 32]> {
     if !root.is_set() {
         return None;
     }
-    let mut info = [0u8; 4 + NAME_LEN];
-    info[..4].copy_from_slice(&owner_root.to_be_bytes());
-    info[4..].copy_from_slice(name);
+    let mut info = [0u8; 8 + NAME_LEN];
+    let (n, rest) = put_owner(&mut info, owner_root);
+    rest[..NAME_LEN].copy_from_slice(name);
     let mut record = [0u8; KEY_LEN];
     let mut seed = [0u8; KEY_LEN];
     // 32 bytes is far below the HKDF limit: only a root that refuses can fail.
-    if !root.kdf(LOGIN_USER_LABEL, &info, &mut record) {
+    if !root.kdf(LOGIN_USER_LABEL, &info[..n + NAME_LEN], &mut record) {
         secure_zero(&mut record);
         return None;
     }
@@ -500,6 +511,8 @@ pub fn login_public<R: RootKdf + ?Sized>(
 const FIRST_USER_LABEL: &[u8] = b"azos first user v1";
 /// [`first_user_key`]: what seals the record of the first user.
 pub const FIRST_USER_SEAL: &[u8] = b"seal";
+/// Seals which files of its medium an installed machine took over.
+pub const ADOPTED_SEAL: &[u8] = b"adopted";
 const FIRST_USER_CODE: &[u8] = b"code";
 /// Bits of the device's code: twelve characters of five.
 pub const FIRST_USER_CODE_BITS: u32 = 60;
@@ -518,6 +531,15 @@ pub fn first_user_code<R: RootKdf + ?Sized>(root: &R) -> Option<u64> {
     top.copy_from_slice(&key[..8]);
     secure_zero(&mut key);
     Some(u64::from_be_bytes(top) >> (64 - FIRST_USER_CODE_BITS))
+}
+
+/// `code` as a person reads and types it: `XXXX-XXXX-XXXX`, in Crockford's base 32.
+pub fn first_user_code_text(code: u64) -> [u8; 14] {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    core::array::from_fn(|i| match i {
+        4 | 9 => b'-',
+        _ => ALPHABET[(code >> (55 - 5 * (i - i / 5)) & 31) as usize],
+    })
 }
 
 /// Child policy when `req` may derive from `parent` (`parent_left_s` 0: no expiry).

@@ -9,6 +9,7 @@
 config DRV_PCI
     # cargo-feature: pci
     bool "PCI bus: ECAM enumeration, MSI-X, virtio-pci transport"
+    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
     default n
     depends on BOARD_QEMU || SOC_STARFIVE || BOARD_RPI5
     help
@@ -19,7 +20,9 @@ config DRV_PCI
       else the legacy 0xCF8/0xCFC port pair; MSI
       and MSI-X go straight to the local APIC on a vector from the
       MSI block above the IOAPIC lines (X86_MSI_VECTORS). Built and
-      booted by the gate's PCI rows. n: the PCI code is not compiled.
+      booted by the gate's PCI rows. On by default in the desktop, laptop,
+      server and ia presets, with the NVMe, AHCI and PCIe NIC drivers and the IOMMU
+      (DMA_MASTER_NEEDS_IOMMU). n: the PCI code is not compiled.
 
 config PCI_ACS_OVERRIDE
     bool "Take every PCIe port and multi-function device as isolating (ACS override)" if SECURITY_GENERAL
@@ -58,6 +61,67 @@ config PCI_MAX_FUNCTIONS
       Not under DRV_PCI: `make qemu-pci` and the gate's ad-hoc PCI kernels
       build the cargo feature `pci` on a config without it, and the
       enumeration reads this constant.
+
+config PCIE_ERRORS
+    bool "PCI Express: watch what functions report as errors (AER)"
+    default y if HWCLASS_SERVER
+    depends on DRV_PCI
+    help
+      A failing link or card says so before it stops: each PCI Express
+      function with the Advanced Error Reporting capability keeps what went
+      wrong in its configuration space. y: the kernel turns the reports on
+      after the drivers settled. A root port with an MSI interrupts when a
+      function below it reports one, and the `pcie-errors` task asks that
+      function at once; it sleeps until then. What is below no such port (a
+      function of the root complex, a port with MSI-X only, or one in an
+      isolation group behind an Arm or RISC-V IOMMU) is looked at every
+      PCIE_ERRORS_POLL_MS. An error that was not mended is a line and a
+      `pcie-error` record (non-fatal or fatal, with the status bits); one
+      the link mended is counted, a line for the first and then every
+      hundredth look. Its driver recovers the function, not this task.
+      Where ACPI has a say, the kernel takes only what the firmware gives:
+      ACPID.ELF (X86_ACPI_SERVICE) asks each root bridge (`_OSC`), and what
+      the table of error sources (HEST) says the firmware takes first stays
+      its own whatever the answer. Without an answer a root port the
+      firmware left raising system errors is its own too. The kernel changes
+      nothing there and says how many functions it left. It needs the
+      memory-mapped configuration space. n: nobody looks.
+
+config PCIE_ERRORS_POLL_MS
+    int "PCI Express: how often the error reports are read (milliseconds; with PCIE_ERRORS)"
+    range 100 60000
+    default 1000
+    help
+      For the functions below no root port that interrupts: two reads of
+      configuration space each time, and a wake of the CPU. An error there
+      waits at most this long to be seen. Below a port that interrupts the
+      first error is seen at once and the port is heard again after this
+      long, so a link that keeps failing does not take the CPU.
+
+config PCIE_ERRORS_FIRMWARE_WAIT_MS
+    int "PCI Express: longest wait for the firmware to say whose the errors are (milliseconds; with PCIE_ERRORS)"
+    range 100 600000
+    default 30000
+    help
+      Only with X86_ACPI_SERVICE: the kernel touches no error report before
+      ACPID.ELF has asked the firmware, or this long after the tasks start.
+      Then it goes by the registers alone, as on a machine with nobody to
+      ask. Until the answer an error is kept by the function that found it.
+
+config PCI_STOP_WAIT_MS
+    int "PCI: longest wait for a dead driver's device to finish its transactions (milliseconds)"
+    range 1 1000
+    default 10
+    help
+      crates/drivers/pci/src/master.rs, stop_function. When a ring-3 driver
+      ends and no IOMMU confines its PCI function, the kernel turns the
+      function's bus mastering off and waits this long for it to say that
+      no transaction of its own is pending, then resets it (Function Level
+      Reset, 100 ms), so that it forgets the queues it was given. A function
+      that offers no such reset, or was not shown stopped, keeps the memory it was given out of the allocator for the
+      life of the kernel, and its device is not given to a new driver. The
+      wait is spent by the task that ends the driver. Cost: none until then.
+      Not under DRV_PCI, for the reason PCI_MAX_FUNCTIONS gives.
 
 config PCI_SOC_HOST
     # cargo-feature: pci-soc-host

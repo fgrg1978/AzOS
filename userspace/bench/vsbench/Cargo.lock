@@ -143,6 +143,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "vsbench"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_libsys",
  "azos_limits_core",
  "azos_lx_sys",

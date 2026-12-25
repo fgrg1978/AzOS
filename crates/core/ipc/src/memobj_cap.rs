@@ -12,6 +12,9 @@ impl Host for Up {
     fn domain_of(&self, tid: u32) -> Option<u32> {
         azos_sched::tid_domain(tid)
     }
+    fn objects_of(&self, key: u32) -> u64 {
+        azos_sched::domain::objects_of(key)
+    }
     fn charge(&self, key: u32, pages: u32) -> bool {
         azos_sched::mm_charge_domain(key, pages)
     }
@@ -27,6 +30,12 @@ impl Host for Up {
     fn charge_restore(&self, key: u32) {
         azos_sched::mm_charge_restore_domain(key)
     }
+    fn borrow(&self, key: u32, pages: u32) -> bool {
+        azos_sched::domain::borrow(key, pages)
+    }
+    fn borrow_end(&self, key: u32, pages: u32) {
+        azos_sched::domain::borrow_end(key, pages)
+    }
     fn task_charge(&self, pages: u32) -> bool {
         azos_sched::mm_charge(pages)
     }
@@ -35,6 +44,9 @@ impl Host for Up {
     }
     fn domain_shared(&self, tid: u32) -> bool {
         azos_sched::domain_shared(tid)
+    }
+    fn domain_live(&self, key: u32) -> bool {
+        azos_sched::domain::live(key) != 0
     }
     fn space_root(&self, tid: u32) -> usize {
         azos_sched::task_space_root(tid)
@@ -95,9 +107,9 @@ pub fn memobj_resolve_map(
 }
 
 /// The object half of a capability MOVE: [`crate::cap_store::MoveHook`] for `Cap<Shm>`.
-pub fn memobj_moved(entries: &[(CapType, u32)], from_tid: u32, to_tid: u32) -> Result<(), CapError> {
+pub fn memobj_moved(entries: &[(CapType, u32)], from_tid: u32, to_tid: u32, asked: bool) -> Result<(), CapError> {
     let objects = entries.iter().filter_map(|&(kind, r)| (kind == crate::cap::ty::SHM).then_some(r));
-    memobj_moved_shm(objects, from_tid, to_tid)
+    memobj_moved_shm(objects, from_tid, to_tid, asked)
 }
 
 fn cap_perms_for(perms: MemPerms) -> crate::cap::CapPerms {

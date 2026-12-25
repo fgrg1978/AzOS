@@ -11,7 +11,6 @@ const EP: u32 = 0x0007_0003;
 
 static HEARD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static HOOKS: std::sync::Once = std::sync::Once::new();
-static SERIAL: Mutex<()> = Mutex::new(());
 
 // The hook is the crate's, so it also hears the endpoints of tests that run at the same time.
 fn heard_gone(resource: u32) -> bool {
@@ -25,7 +24,8 @@ fn no_flush() {}
 
 /// The hooks recorded for this test alone, the list empty.
 fn hooked() -> MutexGuard<'static, ()> {
-    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // A revoke here is one the sweeps of the other tests would count.
+    let g = wguard();
     HOOKS.call_once(|| crate::cap::serving::set_hooks(heard_gone, no_flush));
     HEARD.lock().unwrap_or_else(|e| e.into_inner()).clear();
     g

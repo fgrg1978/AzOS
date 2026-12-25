@@ -3,7 +3,10 @@
 //! Steps `kernel_main` calls, in order. Each is `#[inline(always)]` so the boot stays one frame on the boot stack.
 
 mod early;
+pub(crate) mod dt_ram;
+pub(crate) mod dt_source;
 mod dtb_placement;
+pub(crate) mod placement;
 pub(crate) mod caches;
 pub(crate) mod isa;
 pub(crate) mod spin_patch;
@@ -13,7 +16,9 @@ pub(crate) use early::early_main;
 mod devices;
 pub(crate) use devices::bring_up_devices;
 mod boot_disk;
+mod boot_part;
 pub(crate) use boot_disk::install_boot_disk;
+mod identity;
 mod persist;
 pub(crate) mod qos;
 pub(crate) use persist::recover_persistent_state;
@@ -26,12 +31,13 @@ pub(crate) mod tpm;
 pub(crate) mod rtc;
 #[cfg(feature = "can-mcp2515")]
 pub(crate) mod can;
-#[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc"))]
+#[cfg(any(feature = "usb-hc", feature = "can-mcp2515", feature = "soc", feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "gpio-power-key"))]
 pub(crate) mod dt_tree;
 mod config_auth;
 pub(crate) use config_auth::*;
 pub(crate) mod entropy_pool;
 mod accounts;
+mod record_pair;
 mod weaker;
 mod safety_authority;
 pub(crate) use safety_authority::install_safety_authority;
@@ -42,6 +48,7 @@ pub(crate) use topology::*;
 mod sysimage;
 #[cfg(feature = "sysimage")]
 pub(crate) use sysimage::install_sysimage;
+mod refusal_codes;
 #[cfg(feature = "energy")]
 mod energy;
 #[cfg(feature = "energy")]
@@ -103,8 +110,10 @@ pub(crate) mod irq_host;
 mod ahci;
 #[cfg(all(feature = "ahci", feature = "boot-selftests"))]
 pub(crate) use ahci::*;
-#[cfg(feature = "usb-host")]
+#[cfg(any(feature = "usb-host", feature = "pci"))]
 pub(crate) mod usb;
+mod trusted_screen;
+mod install_target;
 #[cfg(feature = "usb-hid")]
 mod usb_hid;
 #[cfg(feature = "usb-ring3")]
@@ -113,6 +122,8 @@ mod usb_ring3;
 mod input_irq;
 #[cfg(feature = "virtio-input")]
 pub(crate) use input_irq::*;
+#[cfg(feature = "fb-generic")]
+pub(crate) mod gpu_irq;
 #[cfg(feature = "virtio-snd")]
 pub(crate) mod snd_irq;
 #[cfg(feature = "pci")]
@@ -175,6 +186,10 @@ pub(crate) mod pkg_boot;
 compile_error!("Kconfig PKG_BOOT_APPLY needs BOOT_SLOTS: its trial reads the boot counter, its floor rises at a confirmed boot");
 #[cfg(feature = "pci")]
 pub(crate) mod pci;
+#[cfg(feature = "pci")]
+mod pci_msi;
+#[cfg(feature = "pci")]
+pub(crate) mod pci_errors;
 pub(crate) mod dma;
 pub(crate) use dma::*;
 mod fd_claim;
@@ -200,10 +215,13 @@ mod qos_ktests;
 mod contain_ktests;
 #[cfg(all(feature = "ktest", not(feature = "use-robot")))]
 mod effect_ktests;
+#[cfg(feature = "ktest")]
+mod stop_ktests;
 mod board;
 pub(crate) use board::*;
 mod robot;
 pub(crate) use robot::*;
+pub(crate) mod sensors;
 #[cfg(feature = "boot-slots")]
 mod ota;
 #[cfg(feature = "boot-slots")]
@@ -217,6 +235,14 @@ mod seal;
 pub(crate) use seal::seal_ro_after_init;
 #[cfg(any(feature = "pt-protection", feature = "pt-protection-asked"))]
 pub(crate) use seal::lock_pt_pool;
+
+/// The registers of the device window at `base`, which [`map_mmio_region`] mapped before the first access: a driver names only
+/// offsets inside it.
+#[cfg(any(feature = "usb-hc", feature = "pci", feature = "gpio-power-key"))]
+pub(crate) fn registers(base: usize) -> azos_drvkit::Window {
+    // SAFETY: as the doc says.
+    unsafe { azos_drvkit::Window::new(base) }
+}
 
 /// `false` when refused. The first full record is printed. Later ones are only counted. A page that could not be mapped leaves the window unusable.
 pub(crate) fn map_mmio_region(base: usize, size: usize) -> bool {

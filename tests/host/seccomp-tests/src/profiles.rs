@@ -56,9 +56,8 @@ fn no_role_profile_grants_a_cap_typed_syscall() {
 /// it (the kernel's lend is the authority), its 611 a `kill` of its own
 /// descendants (the same ancestry `SYS_STOP` checks).
 ///
-/// Plan item 7: `IPCTEST.ELF` lists 611 too, for phase K, which
-/// force-kills its own fork children blocked in the waits it exercises
-/// (the same ancestry check `SYS_STOP` makes of the shell). A QEMU
+/// `IPCTEST.ELF` starts copies of itself and lists both; phase K
+/// force-kills its own children blocked in the waits it exercises. A QEMU
 /// test image with an enforced row, like `VSBENCH.ELF`'s 608; the widest
 /// row (`ABITEST.ELF`) has no room for those waits.
 ///
@@ -87,7 +86,7 @@ fn only_the_shell_profile_lists_the_shell_calls() {
                 // LXHELLO.ELF: the ring-3 runtime's `execve` starts the image with it
                 // (a Linux row's `execve` reaches it, still behind `Cap<Launch>` `EXEC`).
                 // SDKTEST.ELF: the std port's own test starts a child through `std::process`.
-                SYS_SPAWN_EX => &["SDKTEST.ELF", "SH.ELF", "VSBENCH.ELF", "ABICHILD.ELF", "STRESS.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF", "LXHELLO.ELF", "NTEST.ELF"],
+                SYS_SPAWN_EX => &["SDKTEST.ELF", "SH.ELF", "VSBENCH.ELF", "ABICHILD.ELF", "STRESS.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF", "LXHELLO.ELF", "NTEST.ELF", "IPCTEST.ELF"],
                 _ => &["SDKTEST.ELF", "SH.ELF", "LXHELLO.ELF", "IPCTEST.ELF", "STRESS.ELF", "COMPMGR.ELF", "SSHD.ELF", "LOGIND.ELF", "PRESSD.ELF", "NTEST.ELF"],
             };
         let n = n as u16;
@@ -105,7 +104,7 @@ fn only_the_shell_profile_lists_the_shell_calls() {
     }
 }
 
-/// The `power` interface is `POWER.ELF`'s alone, and that
+/// The `power` and `energypolicy` interfaces are `POWER.ELF`'s alone, and that
 /// profile holds no shell call (no exec, kill, spawn or file open).
 ///
 /// **Canary.** Add `azos_devif::key::POWER` to `SH.ELF`'s row: red, naming
@@ -113,10 +112,11 @@ fn only_the_shell_profile_lists_the_shell_calls() {
 #[test]
 fn only_the_power_tool_lists_the_power_interface() {
     use azos_abi::syscall_nr as nr;
-    let key = azos_devif::key::POWER;
-    for ip in IMAGE_PROFILES {
-        assert_eq!(image_filter(ip).iface_listed(key), ip.image == "POWER.ELF",
-                   "image profile {} and interface {key}: only POWER.ELF may list it", ip.image);
+    for key in [azos_devif::key::POWER, azos_devif::key::ENERGY_POLICY] {
+        for ip in IMAGE_PROFILES {
+            assert_eq!(image_filter(ip).iface_listed(key), ip.image == "POWER.ELF",
+                       "image profile {} and interface {key}: only POWER.ELF may list it", ip.image);
+        }
     }
     let pw = row("POWER.ELF");
     let f = image_filter(pw);

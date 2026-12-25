@@ -6,26 +6,32 @@
 //! NMEA parser over UART (`$GPGGA`, `$GPRMC`), integer only.
 //! With `simulated-fix` a fixed position is published at init. Otherwise nothing until a sentence parses.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[cfg(all(feature = "simulated-fix", not(feature = "qemu")))]
+compile_error!("a simulated position in an image that is not QEMU's: a board flies by what its receiver says or by none");
+
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use azos_channel::Channel;
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
 mod nmea;
-pub use nmea::GpsPosition;
+mod pulse;
+pub use nmea::{Budget, GpsPosition};
+pub use pulse::Pulse;
+use nmea::Utc;
 
 pub static CH_GPS: Channel<GpsPosition> = Channel::new(GpsPosition::new());
 
-static GPS_UART_BUS: AtomicU8 = AtomicU8::new(0);
 static GPS_READY: AtomicBool = AtomicBool::new(false);
+/// A receiver feeds the parser: from then on a position is what it says, never the simulated one.
+static RECEIVER: AtomicBool = AtomicBool::new(false);
+/// Ticks of the last `ZDA` whose time was taken, 0 before one: with it, a date with two digits of a year is not needed.
+static LAST_ZDA: AtomicU64 = AtomicU64::new(0);
+/// Seconds a `ZDA` stands for, and seconds a fix vouches for the time beside it.
+const ZDA_S: u64 = 10;
+const FIX_S: u64 = 2;
 
-/// NMEA sentence accumulator: the bytes of the sentence being received.
-const NMEA_BUF_CAP: usize = 128;
-struct Nmea {
-    buf: [u8; NMEA_BUF_CAP],
-    pos: usize,
-}
-static NMEA: SpinLock<Nmea> = SpinLock::new(Nmea { buf: [0u8; NMEA_BUF_CAP], pos: 0 });
+static NMEA: SpinLock<nmea::Line> = SpinLock::new(nmea::Line::new());
 
 /// Last position and when its sentence completed, published together so a reader never pairs a fix with another sentence's time.
 #[derive(Clone, Copy)]
@@ -44,11 +50,8 @@ fn last_publish(p: Parsed) {
     LAST.publish(&mut LAST_TX.lock(), p);
 }
 
-/// Bind the receiver to `uart_bus`.
 /// With `simulated-fix` a fixed position is a fix at once. Otherwise [`gps_read`] stays `None` until a sentence parses, so a board never fences on a position nobody measured.
-pub fn gps_init(uart_bus: u8, _baud: u32) -> bool {
-    GPS_UART_BUS.store(uart_bus, Ordering::Relaxed);
-
+pub fn gps_init() {
     #[cfg(feature = "simulated-fix")]
     {
         last_publish(Parsed {
@@ -65,11 +68,19 @@ pub fn gps_init(uart_bus: u8, _baud: u32) -> bool {
             acq: 0,
         });
         GPS_READY.store(true, Ordering::Release);
-        azos_records::kprintln!("[GPS] Initialized on UART bus {} (simulated)", uart_bus);
+        azos_records::kprintln!("[GPS] simulated position, until a receiver is attached");
     }
-    #[cfg(not(feature = "simulated-fix"))]
-    azos_records::kprintln!("[GPS] Initialized on UART bus {} (no position until a sentence parses)", uart_bus);
-    true
+}
+
+/// A receiver's line feeds [`gps_receive`]: what was simulated is no position any more.
+pub fn gps_receiver_attached() {
+    if !RECEIVER.swap(true, Ordering::AcqRel) {
+        GPS_READY.store(false, Ordering::Release);
+    }
+}
+
+fn simulated() -> bool {
+    cfg!(feature = "simulated-fix") && !RECEIVER.load(Ordering::Acquire)
 }
 
 pub fn gps_read() -> Option<GpsPosition> {
@@ -86,20 +97,19 @@ pub struct StampedFix {
 }
 
 /// [`gps_read`] plus when the fix was acquired. A silent receiver leaves its last fix, so the stamp is the parse and the geofence's two-second staleness bound can see it age.
-/// With `simulated-fix` every read is a fresh emission, stamped now and marked synthetic.
+/// With `simulated-fix` the stamp is the simulated receiver's last sentence, one a second, and the fix is marked synthetic.
 pub fn gps_read_stamped() -> Option<StampedFix> {
     if !GPS_READY.load(Ordering::Acquire) {
         return None;
     }
     let (_, last) = LAST.latest();
-    let (acq, synthetic) = if cfg!(feature = "simulated-fix") {
-        (azos_time::now(), true)
-    } else {
-        (last.acq, false)
-    };
-    Some(StampedFix { pos: last.pos, acq, synthetic })
+    let synthetic = simulated();
+    #[cfg(feature = "simulated-fix")]
+    let last = if synthetic { Parsed { acq: nmea::last_sentence(azos_time::now(), azos_time::freq()), ..last } } else { last };
+    Some(StampedFix { pos: last.pos, acq: last.acq, synthetic })
 }
 
+/// The receiver's state. Never the position: a console and its log outlive the moment.
 pub fn gps_info() {
     if !GPS_READY.load(Ordering::Acquire) {
         azos_records::kconsoleln!("[GPS] Not initialized");
@@ -116,53 +126,54 @@ pub fn gps_info() {
     };
     azos_records::kconsoleln!("[GPS] Fix: {} ({} sats, HDOP {}.{:02})",
         fix_str, pos.sats, pos.hdop / 100, pos.hdop % 100);
-
-    let (lat_sign, lat_abs) = if pos.lat_deg7 < 0 { ("S", (-pos.lat_deg7) as u32) } else { ("N", pos.lat_deg7 as u32) };
-    let (lon_sign, lon_abs) = if pos.lon_deg7 < 0 { ("W", (-pos.lon_deg7) as u32) } else { ("E", pos.lon_deg7 as u32) };
-    azos_records::kconsoleln!("[GPS] Lat: {}{}.{:07}  Lon: {}{}.{:07}",
-        lat_sign, lat_abs / 10_000_000, lat_abs % 10_000_000,
-        lon_sign, lon_abs / 10_000_000, lon_abs % 10_000_000);
-
-    let alt_sign = if pos.alt_mm < 0 { "-" } else { "" };
-    let alt_abs = pos.alt_mm.unsigned_abs();
-    azos_records::kconsoleln!("[GPS] Alt: {}{}.{:03} m  Speed: {}.{:02} m/s  Course: {}.{:02} deg",
-        alt_sign, alt_abs / 1000, alt_abs % 1000,
-        pos.speed_cms / 100, pos.speed_cms % 100,
-        pos.course_cdeg / 100, pos.course_cdeg % 100);
 }
 
 /// Feed one UART byte. On `\n`, parse the sentence. `true` when that parse updated the position.
 pub fn gps_feed_byte(b: u8) -> bool {
+    feed(b, parse_sentence).unwrap_or(false)
+}
+
+/// Bytes the receiver sent, arrived at `now` ticks. The time the last sentence among them names, unix milliseconds, when the
+/// receiver has a fix to know it by.
+pub fn gps_receive(bytes: &[u8], now: u64) -> Option<u64> {
+    let mut last = None;
+    for &b in bytes {
+        last = feed(b, |sentence| {
+            parse_sentence(sentence);
+            time_of(sentence, now)
+        })
+        .flatten()
+        .or(last);
+    }
+    last
+}
+
+fn time_of(sentence: &[u8], now: u64) -> Option<u64> {
+    let within = |at: u64, s: u64| at != 0 && now.saturating_sub(at) < s * azos_time::freq();
+    match nmea::utc(sentence)? {
+        Utc::Zda(ms) => {
+            let (_, last) = LAST.latest();
+            let known = last.pos.has_fix() && within(last.acq, FIX_S);
+            known.then(|| {
+                LAST_ZDA.store(now.max(1), Ordering::Relaxed);
+                ms
+            })
+        }
+        Utc::Rmc(ms) => (!within(LAST_ZDA.load(Ordering::Relaxed), ZDA_S)).then_some(ms),
+    }
+}
+
+/// `f` of the sentence `b` ends, if it ends one.
+fn feed<R>(b: u8, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     // Copied out and parsed with the accumulator lock released: the parse publishes under `LAST_TX`.
-    let mut line = [0u8; NMEA_BUF_CAP];
+    let mut line = [0u8; nmea::LINE_CAP];
     let len = {
         let mut n = NMEA.lock();
-        match b {
-            b'$' => {
-                n.buf[0] = b;
-                n.pos = 1;
-                return false;
-            }
-            b'\n' | b'\r' => {
-                let len = n.pos;
-                n.pos = 0;
-                if len <= 6 {
-                    return false;
-                }
-                line[..len].copy_from_slice(&n.buf[..len]);
-                len
-            }
-            _ => {
-                if n.pos < NMEA_BUF_CAP {
-                    let at = n.pos;
-                    n.buf[at] = b;
-                    n.pos += 1;
-                }
-                return false;
-            }
-        }
+        let s = n.push(b)?;
+        line[..s.len()].copy_from_slice(s);
+        s.len()
     };
-    parse_sentence(&line[..len])
+    Some(f(&line[..len]))
 }
 
 fn parse_sentence(sentence: &[u8]) -> bool {

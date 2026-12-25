@@ -12,8 +12,10 @@ pub const STOP_STATE_COPIES: u8 = 2;
 const STATE_MAGIC: &[u8; 4] = b"AZSS";
 const STATE_VERSION: u16 = 1;
 const PIN_AT: usize = 26;
+/// The sequence of the change that brought the pinned key, 24 bits.
+const PIN_SEQ_AT: usize = PIN_AT + OPERATOR_KEY_FP_BYTES;
 const CRC_AT: usize = STOP_STATE_BYTES - 4;
-const _: () = assert!(PIN_AT + OPERATOR_KEY_FP_BYTES <= CRC_AT);
+const _: () = assert!(PIN_SEQ_AT + 3 <= CRC_AT);
 
 /// What a boot needs of the last session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +23,7 @@ pub struct StopState {
     /// The action code of the stop that is still latched.
     pub latch: Option<u8>,
     pub nonce: u64,
-    pub pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>,
+    pub pin: Option<OperatorPin>,
     /// One past the highest serial the recorder opened or is about to open.
     pub next_serial: u32,
 }
@@ -38,9 +40,10 @@ impl StopState {
         out[8..12].copy_from_slice(&seq.to_le_bytes());
         out[12..16].copy_from_slice(&self.next_serial.to_le_bytes());
         out[16..24].copy_from_slice(&self.nonce.to_le_bytes());
-        if let Some(fp) = &self.pin {
+        if let Some(pin) = &self.pin {
             out[24] = 1;
-            out[PIN_AT..PIN_AT + OPERATOR_KEY_FP_BYTES].copy_from_slice(fp);
+            out[PIN_AT..PIN_SEQ_AT].copy_from_slice(&pin.fp);
+            out[PIN_SEQ_AT..PIN_SEQ_AT + 3].copy_from_slice(&pin.sequence.to_le_bytes()[..3]);
         }
         let crc = azos_common::crc32c::crc32c(&out[..CRC_AT]);
         out[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
@@ -66,8 +69,8 @@ impl StopState {
         let latch = flag(raw[6])?.then_some(raw[7]);
         let pin = flag(raw[24])?.then(|| {
             let mut fp = [0u8; OPERATOR_KEY_FP_BYTES];
-            fp.copy_from_slice(&raw[PIN_AT..PIN_AT + OPERATOR_KEY_FP_BYTES]);
-            fp
+            fp.copy_from_slice(&raw[PIN_AT..PIN_SEQ_AT]);
+            OperatorPin { fp, sequence: u32::from_le_bytes([raw[PIN_SEQ_AT], raw[PIN_SEQ_AT + 1], raw[PIN_SEQ_AT + 2], 0]) }
         });
         let state = StopState {
             latch,

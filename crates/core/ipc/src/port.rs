@@ -43,7 +43,7 @@ use table::SourceTable;
 // endpoint's no-senders and call notices, a source that is gone, a
 // Domain's change of memory pressure.
 pub use azos_abi::syscall_nr::{
-    PORT_EVENT_CALLS, PORT_EVENT_CALL_NOTICE, PORT_EVENT_DOORBELL, PORT_EVENT_FRAME, PORT_EVENT_IRQ, PORT_EVENT_NO_SENDERS,
+    PORT_EVENT_CALLS, PORT_EVENT_CALL_NOTICE, PORT_EVENT_DOORBELL, PORT_EVENT_FRAME, PORT_EVENT_IRQ, PORT_EVENT_OBJECT, PORT_EVENT_NO_SENDERS,
     PORT_EVENT_LAZY, PORT_EVENT_OVERFLOW, PORT_EVENT_PRESSURE, PORT_EVENT_RING, PORT_EVENT_SOURCE_GONE, PORT_EVENT_TIMER,
     PORT_EVENT_TIMER_CANCELLED,
 };
@@ -94,6 +94,8 @@ pub enum PortSourceKind {
     Vm(u32),
     /// The display's frame events.
     Vsync,
+    /// A memory object's losses, by its packed reference ([`port_object_lost`]).
+    Object(u32),
 }
 
 impl PortSourceKind {
@@ -112,6 +114,7 @@ impl PortSourceKind {
             PortSourceKind::Lazy => PORT_EVENT_LAZY,
             PortSourceKind::Vm(_) => PORT_EVENT_RING,
             PortSourceKind::Vsync => PORT_EVENT_FRAME,
+            PortSourceKind::Object(_) => PORT_EVENT_OBJECT,
         }
     }
 }
@@ -1293,7 +1296,7 @@ pub fn port_cap_event(e: crate::cap_store::CapEvent) {
             match (self, k) {
                 (Object::Ring(r), PortSourceKind::Ring(x)) => r == x,
                 (Object::Endpoint(r), PortSourceKind::Endpoint(x) | PortSourceKind::Calls(x)) => r == x,
-                (Object::Region(r), PortSourceKind::Doorbell { obj, .. }) => r == obj,
+                (Object::Region(r), PortSourceKind::Doorbell { obj, .. } | PortSourceKind::Object(obj)) => r == obj,
                 (Object::Domain(k), PortSourceKind::Domain(x)) => k == x,
                 _ => false,
             }
@@ -1962,6 +1965,30 @@ pub fn port_ring_doorbell(obj: u32, offset: u32) {
             (LAYOUT.pack(i as u32, t.generation), detach_waiters_locked(&mut t, WaiterState::Woken))
         };
         woken.wake_handing(r, hand);
+    }
+}
+
+/// Contents of the memory object `obj` (its packed reference) are lost: tell every port that watches it. Any context that holds
+/// no port lock. Rare, so it looks at every port with a source. Canary `port-object-silent-canary`: nobody is told.
+pub fn port_object_lost(obj: u32) {
+    if cfg!(feature = "port-object-silent-canary") {
+        return;
+    }
+    for i in 0..MAX_PORTS {
+        if SLOTS[i].hints.load(Ordering::Acquire) & HINT_SOURCES == 0 {
+            continue;
+        }
+        let (r, woken) = {
+            let mut t = lock_slot(i);
+            if !t.active {
+                continue;
+            }
+            let Some(s) = t.sources.position(|src| src.kind == PortSourceKind::Object(obj) && src.gone == 0) else { continue };
+            t.sources.edit(s, |x| x.count = x.count.saturating_add(1));
+            ready_push(&mut t, s);
+            (LAYOUT.pack(i as u32, t.generation), detach_waiters_locked(&mut t, WaiterState::Woken))
+        };
+        woken.wake(r);
     }
 }
 

@@ -34,6 +34,13 @@ class Judge(unittest.TestCase):
     def test_equal_slides_prove_nothing(self):
         self.assertIn("same base", judge(ID, [boot(), boot()]))
 
+    def test_self_judges_the_read_back_of_any_measurement(self):
+        other = "c3" * 32
+        self.assertIsNone(judge(None, [boot(slide=None, measured=other,
+                                            back=hashlib.sha256(bytes(32) + bytes.fromhex(other)).hexdigest())]))
+        self.assertIn("read-back", judge(None, [boot(slide=None, measured=other)]))
+        self.assertIn("no kernel measurement", judge(None, ["[TPM] PCR8 read-back " + BACK + "\n"]))
+
 
 if __name__ == "__main__":
     unittest.main()

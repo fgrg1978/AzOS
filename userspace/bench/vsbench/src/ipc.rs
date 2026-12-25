@@ -25,7 +25,7 @@ pub(crate) fn ipc_roundtrip(abi: &(impl Abi + Ipc), floor_ns: u64) -> Option<u64
         Some(Role::Server) => abi.serve(N_IPC_TOTAL),
         Some(Role::Client(p)) => p,
         None => {
-            abi.write(b"[VSBENCH] ipc-roundtrip: fork failed, skipped\n");
+            fail_line(abi, b"ipc-roundtrip: the server did not start", -1);
             return None;
         }
     };
@@ -37,7 +37,7 @@ pub(crate) fn ipc_roundtrip(abi: &(impl Abi + Ipc), floor_ns: u64) -> Option<u64
         abi.yield_now();
     }
     if !up {
-        abi.write(b"[VSBENCH] ipc-roundtrip: peer never answered, no number\n");
+        fail_line(abi, b"ipc-roundtrip: the server never answered", -1);
         return None;
     }
 
@@ -45,11 +45,7 @@ pub(crate) fn ipc_roundtrip(abi: &(impl Abi + Ipc), floor_ns: u64) -> Option<u64
     let mut spurious = 0u64;
     for i in 0..N_IPC_WARM {
         if let Err(code) = rt_retry(abi, peer, i, &mut spurious) {
-            abi.write(b"[VSBENCH] ipc-roundtrip: warm-up exhausted retries at i=");
-            put_u(abi, i);
-            abi.write(b" rc=");
-            put_i(abi, code);
-            abi.write(b", no number reported\n");
+            fail_line(abi, b"ipc-roundtrip: warm-up exhausted its retries", code);
             return None;
         }
     }
@@ -74,9 +70,7 @@ pub(crate) fn ipc_roundtrip(abi: &(impl Abi + Ipc), floor_ns: u64) -> Option<u64
     // Peer stays up for the ring lanes. [`release_peer`] stops it later.
 
     if gave_up != 0 {
-        abi.write(b"[VSBENCH] ipc-roundtrip: retry budget exhausted rc=");
-        put_i(abi, gave_up);
-        abi.write(b", no number\n");
+        fail_line(abi, b"ipc-roundtrip: retry budget exhausted", gave_up);
     } else {
         report(abi, b"ipc-roundtrip", ticks, N_IPC, floor_ns);
         match (ipc_sw_before, abi.ctx_switches()) {
@@ -412,7 +406,7 @@ pub(crate) fn frame_report(abi: &impl Abi, t: u64, run: &FrameRun, floor_ns: u64
 pub(crate) fn frame_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     use crate::ipc_proto::frame::*;
     use azos_libsys as sys;
-    let pages = FRAME_RING_BYTES.div_ceil(sys::PAGE_SIZE) as u64;
+    let pages = FRAME_RING_BYTES.div_ceil(sys::page_size()) as u64;
     let cap = sys::call_error::word_of(sys::mem::create(pages, sys::SHM_RW));
     if cap <= 0 { fail_line(abi, b"frame shm_create", cap as i64); return; }
     let va = sys::call_error::word_of(sys::mem::map(cap as azos_libsys::HandleWord));

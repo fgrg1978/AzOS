@@ -5,7 +5,7 @@
 
 The kernel reads the board seed from
 a reserved sector past the end of the FAT32 volume (`kernel/src/reserved_tail.rs`:
-the last TAIL_SECTORS = 8 sectors of the medium, or the AzOS records partition
+the last TAIL_SECTORS sectors of the medium, or the AzOS records partition
 of a GPT medium, `tools/image/azos_records.py`; `LINK_KEY` = 0 is the sector this
 tool touches), which the USB mass-storage export cannot address:
 
@@ -40,11 +40,10 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402,F401  (every tools/ module directory on sys.path)
-from azos_records import SECTOR, records_start  # noqa: E402
+from azos_records import DEVICE_COPIES, SECTOR, change_pair, records_start  # noqa: E402
 
 LINK_KEY_SECTOR = 0
-# The device sector (`device_provision.py`) and the first user's record in it (`crates/core/topology/src/first_user.rs`).
-DEVICE_SECTOR = 2
+# The first user's record in the device sector (`crates/core/topology/src/first_user.rs`).
 FIRST_USER_AT = 128
 MAGIC = b"KLNK"
 VERSION = 1
@@ -113,8 +112,9 @@ def main() -> int:
     with open(a.image, "r+b") as f:
         f.seek(lba * SECTOR)
         f.write(record(key).ljust(SECTOR, b"\0"))
-        f.seek((lba - LINK_KEY_SECTOR + DEVICE_SECTOR) * SECTOR + FIRST_USER_AT)
-        f.write(nobody_record(key))
+        nobody = nobody_record(key)
+        change_pair(f, lba - LINK_KEY_SECTOR, DEVICE_COPIES,
+                    lambda s: s[:FIRST_USER_AT] + nobody + s[FIRST_USER_AT + len(nobody):])
     if a.user_code_out == "-":
         print(user_code(key))
     elif a.user_code_out:

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use azos_crypto::dice::MeasureEvent;
-use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after};
+use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, pcr_closed};
 
 mod common;
 use common::hex;
@@ -29,6 +29,13 @@ const PCR: [&str; 3] = [
     "e6f319593e3a3b072a91bc1c7b6777b3bf264d1fe6cb8e37c99f5279b816cf20",
 ];
 
+/// `PCR`, each extended with SHA-256 of the four zero bytes of the TCG separator (Python hashlib).
+const CLOSED: [&str; 3] = [
+    "39b3caa1018e35f6b49891a50617892f7f6391add7fbdc307ef84dbb7516997e",
+    "8bf3faf440ed863002adc2088927efc83d588f606efb51aabbae5ffcc858b4b5",
+    "27770a035bf37fd7d9993ea87faf43d42a2c27e8bd55582fff6b6e2c67cdbbb4",
+];
+
 #[test]
 fn log_digest_matches_the_reference() {
     assert_eq!(hex(&log_digest(&EVENTS)), LOG);
@@ -40,6 +47,7 @@ fn extended_and_pcr_match_reference() {
     for (i, e) in EVENTS.iter().enumerate() {
         assert_eq!(hex(&extended(e)), EXTENDED[i], "stage {}", e.stage);
         assert_eq!(hex(&pcr_after(&extended(e))), PCR[i], "stage {}", e.stage);
+        assert_eq!(hex(&pcr_closed(&pcr_after(&extended(e)))), CLOSED[i], "stage {}", e.stage);
     }
 }
 

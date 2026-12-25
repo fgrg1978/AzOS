@@ -179,10 +179,45 @@ impl<const N: usize> Paths<N> {
         Ok(())
     }
 
+    /// Keep the name in buffer `i` (not 0) for [`recall`](Self::recall), so another can be copied.
+    pub fn put_by(&mut self, i: usize) -> Result<(), i64> {
+        let n = self.len[0];
+        self.write_with(i, n, |name, out| {
+            out[..n].copy_from_slice(name);
+            Ok(n)
+        })
+    }
+
+    /// The name [`put_by`](Self::put_by) kept in buffer `i` is the name again.
+    pub fn recall(&mut self, i: usize) {
+        self.wipe(0);
+        let n = self.len[i];
+        match &mut self.units {
+            Some(units) if self.spilled[i] => units.copy_back(i, 0, n),
+            _ => {
+                let (head, tail) = self.small.split_at_mut(i);
+                head[0][..n].copy_from_slice(&tail[0][..n]);
+                self.dirty[0] = n;
+            }
+        }
+        (self.len[0], self.spilled[0]) = (n, self.spilled[i]);
+    }
+
     /// Join the name to `root` into buffer `i`. The name stays beneath: `Invalid` for an escape, `NameTooLong` past `PATH_MAX_BYTES`.
     pub fn join(&mut self, i: usize, root: &[u8]) -> Result<(), i64> {
         let room = root.len() + 1 + self.len[0];
         self.write_with(i, room, |name, out| join_status(azos_common::path::join_beneath(root, name, out)))
+    }
+
+    /// [`Self::join`] to the directory a call holds, and how many bytes of the result are its path. `CapStale` when it is no more.
+    pub fn join_held(&mut self, i: usize, dir: &azos_caps::file_cap::Pin) -> Result<usize, i64> {
+        let gone = Status::CapStale.to_syscall_ret();
+        let len = dir.with_path(<[u8]>::len).ok_or(gone)?;
+        let room = len + 1 + self.len[0];
+        self.write_with(i, room, |name, out| {
+            dir.with_path(|root| join_status(azos_common::path::join_beneath(root, name, out))).unwrap_or(Err(gone))
+        })?;
+        Ok(len)
     }
 
     /// The name as an absolute path, normal, into buffer `i`; a relative one starts at `/`. The refusals of [`Self::join`], and

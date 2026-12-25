@@ -339,9 +339,11 @@ config ALLOC_RANDOM
 
       Default n when BUILD_TYPE_CERTIFIABLE or SECURITY_SEPARATION_STATIC
       (the industrial and automotive presets): there the same inputs must
-      give the same addresses and the same latency on every boot, and
-      randomized placement is the one thing here that breaks it. y
-      everywhere else. The seed for the page allocator's placement bits
+      give the same frames and the same latency on every boot. KASLR stays
+      required there and does not break that: the image moves in 2 MiB steps,
+      so its cache colours, its page-table shape and its TLB entries are those
+      of every other boot, and only the base differs. Placement here changes
+      which frames are used, and with them the cache sets. y everywhere else. The seed for the page allocator's placement bits
       rides on slab page creation.
       Cost: a few instructions per slab page created and per buddy push;
       the order of free lists after reclaim differs from boot to boot.
@@ -376,7 +378,8 @@ choice
       kernel pointer then no longer says where the rest of the image is, and a
       fixed-address gadget or a fixed-address data target is gone.
 
-      What moves and what does not: only the image. The map of RAM keeps its
+      What moves and what does not: the image, and with KASLR_KSTACK and
+      KASLR_MODULE the kernel stacks and the module pool. The map of RAM keeps its
       address (`phys_to_virt` stays one add or one OR: aarch64's linear map,
       x86_64's direct map, riscv64's identity) and the image window does not
       overlap it, so a slid image is a second mapping of its own frames; the
@@ -435,11 +438,56 @@ choice
 
     config KASLR_NEVER
         bool "n: link address = run address"
+        # RAM mapped above the user half leaves the image no address of its own there.
+        depends on !RV_LINEAR_HIGH
     config KASLR_PROBE
         bool "probe: slide when the boot finds a seed, else run at the link address"
     config KASLR_REQUIRE
         bool "require: refuse to boot without a seed"
 endchoice
+
+config KASLR_KSTACK
+    bool "Randomize where the kernel stacks lie"
+    depends on KASLR_AVAILABLE && !KASLR_NEVER
+    default y
+    help
+      The guarded slots of the task stacks start at a random stride inside
+      their window instead of at its first one (about 15 bits with 16 KiB
+      stacks), so a task number no longer gives its stack's address. All
+      slots move together; the guards and the overflow check are unchanged.
+      The word is HKDF of the seed the image slide used, under a label of
+      its own. A boot with no seed (KASLR probe) leaves the area in place
+      and says so. The frames keep their address in the map of RAM, which
+      does not move: this hides a stack from a leaked pointer, not from an
+      attacker who already reads physical memory. Cost: one load where a
+      stack is created or freed.
+
+config KASLR_MODULE
+    bool "Randomize where the ring-0 module pool lies"
+    depends on AZ_MODULES_KERNEL && KASLR_AVAILABLE && !KASLR_NEVER
+    default y
+    help
+      The pool's frames are drawn from every free run that can hold it
+      instead of taken from the first, and the map of RAM is its only
+      mapping, so the address of a module moves with them. Same seed and
+      derivation as KASLR_KSTACK. Cost: one walk of a free list at boot.
+
+config KASLR_PHYSICAL
+    bool "Randomize the frames the kernel image is loaded into (UEFI application)"
+    depends on A64_EFI_ENTRY && KASLR_AVAILABLE && !KASLR_NEVER
+    default y
+    help
+      BOOTAA64.EFI (A64_EFI_ENTRY) copies the Image to one of every free
+      2 MiB step of the first gigabyte of RAM that holds it, instead of the
+      lowest (up to 9 bits, fewer the larger the image). The word is HKDF of
+      the firmware's EFI_RNG_PROTOCOL numbers and of the kaslr-seed in its
+      device tree, under a label of its own; the kernel gets another word as
+      its /chosen/kaslr-seed. With neither source the image goes to the
+      lowest place and the application says so, or with KASLR require the
+      application refuses to boot. Only this entry chooses frames: on every
+      other boot path, x86_64's UEFI application included (its image is
+      linked for one physical address), the loader or the link places them.
+      Cost: none after the boot.
 
 config KASLR_PRINT_SLIDE
     bool "KASLR: print the address the image was slid to"

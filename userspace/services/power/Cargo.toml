@@ -27,6 +27,8 @@ pw-nomodel-canary = []
 pw-budget-canary = []
 pw-degrade-canary = []
 pw-monitor-canary = []
+# pw-devices, one device a class is managed, as a fixed list of names does.
+pw-devices-canary = []
 # pw-levels, every degrade level asks the same 50 % of the power whatever the
 # topology's rows and the kernel's reserve say.
 pw-levels-canary = []

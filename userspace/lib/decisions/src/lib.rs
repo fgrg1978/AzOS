@@ -18,13 +18,12 @@ pub const DECISIONS_ID: u32 = 0x4445_4349;
 pub const QUERY_IDS: usize = 6;
 /// Words in one reply: the status takes the eighth.
 pub const REPLY_WORDS: usize = 7;
-/// First part carries seven record words; two more parts carry six each plus the ID.
-/// A twentieth record word would require a fourth part.
-pub const PARTS: u32 = 3;
+/// The first part carries seven record words, the others six each plus the ID; the last one is not full.
+pub const PARTS: u32 = 4;
 pub const ENDPOINT: &str = "endpoint.decisions";
 
 const _: () = assert!(REPLY_WORDS == 1 + QUERY_IDS);
-const _: () = assert!(PROVENANCE_WORDS == REPLY_WORDS + (PARTS as usize - 1) * (REPLY_WORDS - 1));
+const _: () = assert!((PROVENANCE_WORDS - REPLY_WORDS).div_ceil(REPLY_WORDS - 1) == PARTS as usize - 1);
 
 /// The Decisions interface. A server holds the records; every op reads.
 #[azos_interface(id = 0x4445_4349, level = 1, words = 8)]
@@ -169,7 +168,8 @@ pub fn pack_part(p: &ProvenanceRecord, part: u32) -> Option<[u64; REPLY_WORDS]> 
         k if k < PARTS => {
             let from = REPLY_WORDS + (k as usize - 1) * (REPLY_WORDS - 1);
             out[0] = p.seq;
-            out[1..].copy_from_slice(&w[from..from + REPLY_WORDS - 1]);
+            let here = &w[from..PROVENANCE_WORDS.min(from + REPLY_WORDS - 1)];
+            out[1..=here.len()].copy_from_slice(here);
         }
         _ => return None,
     }
@@ -186,7 +186,8 @@ pub fn join_parts(parts: &[[u64; REPLY_WORDS]; PARTS as usize]) -> Option<Proven
     w[..REPLY_WORDS].copy_from_slice(&parts[0]);
     for (k, q) in parts[1..].iter().enumerate() {
         let from = REPLY_WORDS + k * (REPLY_WORDS - 1);
-        w[from..from + REPLY_WORDS - 1].copy_from_slice(&q[1..]);
+        let here = &mut w[from..PROVENANCE_WORDS.min(from + REPLY_WORDS - 1)];
+        here.copy_from_slice(&q[1..=here.len()]);
     }
     Some(ProvenanceRecord::from_words(&w))
 }

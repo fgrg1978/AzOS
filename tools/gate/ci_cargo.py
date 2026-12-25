@@ -260,6 +260,19 @@ def route_cell(tokens):
             os.environ["KCONFIG_CONFIG"] = pairs[cfg]
 
 
+FAST_HOOK = "image-digest-skip-canary"
+
+
+def fast_features(feats):
+    """The features of a fast repeat's kernel (CI_FAST): one that starts a program its table does not
+    know under the row of its name. Only a QEMU kernel with the test keys has that feature."""
+    if not {"qemu", "qemu-dev-keys"} <= set(feats.split(",")):
+        sys.stderr.write("ci_cargo: CI_FAST=1 cannot build this kernel: it is no QEMU build with the test keys, and it "
+                         "checks the digest of every program; run its row without CI_FAST\n")
+        sys.exit(2)
+    return feats + "," + FAST_HOOK
+
+
 def with_kconfig_features(argv):
     """argv with the kernel's features: those of the configuration the build
     reads (KCONFIG_CONFIG, else the workspace .config), with the row's
@@ -315,6 +328,8 @@ def with_kconfig_features(argv):
                          "(tools/build/kconfig_to_cargo.py), never --features; not in its configuration: %s\n"
                          % ",".join(extra))
         sys.exit(2)
+    if os.environ.get("CI_FAST") == "1":
+        feats = ["--features", fast_features(feats[1] if feats else "")]
     if "--" in argv:
         at = argv.index("--")
         return argv[:at] + feats + argv[at:]

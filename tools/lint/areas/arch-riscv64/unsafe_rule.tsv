@@ -4,4 +4,4 @@
 # and unsafe fns of unchecked crates with no unsafe block. Rows only go down:
 # python3 tools/lint/unsafe_rule.py --update
 # area	undoc	bare
-arch-riscv64	55	9
+arch-riscv64	53	9

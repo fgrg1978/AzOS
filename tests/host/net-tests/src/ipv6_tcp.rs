@@ -19,7 +19,7 @@
 //! and the checker agree.
 
 use super::tcp_rx::{self, begin as v4_begin, OUR_MAC};
-use super::{inbound, ipv6, raw, tcp};
+use super::{inbound, ip, ipv6, raw, tcp};
 use std::sync::Mutex;
 
 const SYN: u8 = 0x02;
@@ -570,6 +570,24 @@ fn assert_unsolicited_na(out: &[Sent], addr: [u8; 16]) {
     assert_eq!(ref_checksum(&f.src, &f.dst, 58, &f.payload), 0);
 }
 
+/// A Router Solicitation the NIC refused at init is sent by the first tick the link takes it on, once.
+/// Canary `link-refused-forgotten-canary`: it never leaves.
+#[test]
+fn refused_solicitation_is_sent_again() {
+    let _g = v4_begin();
+    inbound::reset();
+    raw::reset();
+    raw::REFUSE.store(2, std::sync::atomic::Ordering::SeqCst);
+    ipv6::ipv6_init(&OUR_MAC);
+    ipv6::ipv6_tick();
+    assert_eq!(raw::count(), 0, "the link is still down");
+    ipv6::ipv6_tick();
+    ipv6::ipv6_tick();
+    let sent = raw::all();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(Sent::parse(&sent[0]).expect("an IPv6 frame").payload[0], 133);
+}
+
 #[test]
 fn init_solicits_routers_and_an_advertisement_configures_a_global_address() {
     let _g = v4_begin();
@@ -595,7 +613,7 @@ fn init_solicits_routers_and_an_advertisement_configures_a_global_address() {
     let far = addr(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 9);
     assert_eq!(ipv6::ipv6_source_for(&far), None);
     assert!(tcp::TcpHandle::connect(far, 80, 0).is_none(), "no global address, no connection");
-    assert!(!ipv6::udpv6_send(&far, 1000, 2000, b"x"));
+    assert_eq!(ipv6::udpv6_send(&far, 1000, 2000, b"x"), -1);
     assert_eq!(raw::count(), 1, "only the Router Solicitation is on the wire");
     let before = our_ll();
     assert!(!ipv6::is_our_addr(&our_global()));
@@ -1565,21 +1583,37 @@ fn an_outbound_v6_row_drops_or_rejects_what_the_stack_sends() {
     let sent = || raw::all().iter().filter_map(|f| Sent::parse(f)).filter(|s| s.next == 17).count();
 
     raw::reset();
-    assert!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), "mirror: no filter");
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), 0, "mirror: no filter");
     assert_eq!(sent(), 1);
 
     let _fw = firewall(Verdict::Accept, &[rule6(Hook::Egress, 17, 53, fe80, 10, Verdict::Drop)]);
     raw::reset();
-    assert!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), "a drop reads as sent");
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), 0, "a drop reads as sent");
     assert_eq!(sent(), 0, "egress_dropped");
 
     let _fw = firewall(Verdict::Accept, &[rule6(Hook::Egress, 17, 53, fe80, 10, Verdict::Reject)]);
     raw::reset();
-    assert!(!ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), "a reject is the caller's error");
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), -1, "a reject is the caller's error");
     assert_eq!(sent(), 0, "egress_rejected");
     // Another port is not the row's.
-    assert!(ipv6::udpv6_send(&FE80_PEER, 5000, 54, b"q"));
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 54, b"q"), 0);
     assert_eq!(sent(), 1);
+}
+
+/// A datagram the NIC has no room for is told apart from one it cannot send, over IPv6 as over IPv4 (`full_ring_says_again`).
+#[test]
+fn full_ring_says_again_v6() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _g = begin();
+    raw::reset();
+    raw::FULL.store(true, SeqCst);
+    raw::REFUSE.store(1, SeqCst);
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), ip::SEND_FULL);
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), 0);
+    raw::FULL.store(false, SeqCst);
+    raw::REFUSE.store(1, SeqCst);
+    assert_eq!(ipv6::udpv6_send(&FE80_PEER, 5000, 53, b"q"), -1);
+    raw::reset();
 }
 
 /// The valid lifetime of the global address ends while the machine is live. The address stays and another prefix does not replace it; after the stop it goes, and the routers are asked for the next.

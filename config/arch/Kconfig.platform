@@ -75,7 +75,7 @@ choice
         bool "Generic / custom (manually specify all addresses)"
         help
           For board bring-up or platforms not in this list.
-          Fill in TIMER_FREQ and RAM_SIZE (UART_BASE/PLIC_BASE/RAM_BASE are removed; crates/drivers/base/src/platform.rs is the source of truth for those)
+          Fill in RV_TIMEBASE_HZ (riscv64) and RAM_SIZE (UART_BASE/PLIC_BASE/RAM_BASE are removed; crates/drivers/base/src/platform.rs is the source of truth for those)
           manually in the options below.
 
 endchoice
@@ -131,6 +131,49 @@ config PLIC_MAX_SOURCES
       on the K1) is a ceiling no table can be sized from at run time.
       Costs a bit per source per table.
 
+config DTB_IMAGE_FILE
+    string "Device tree carried in the kernel image (path of a .dtb in the tree)"
+    depends on FW_DEVICE_TREE
+    default ""
+    help
+      The board's compiled device tree, relative to the root of the source
+      tree. It becomes part of the kernel image, which the boot chain
+      verifies, and DTB_FROM_IMAGE makes the kernel run on it. Its `/memory`
+      is the largest RAM the board may have: the firmware says how much of it
+      there is. A network device takes the MAC the firmware found only if its
+      node has a `local-mac-address`. One file per board model.
+
+choice DTB_SOURCE
+    prompt "Whose device tree the kernel runs on"
+    depends on FW_DEVICE_TREE
+    default DTB_FROM_IMAGE if DTB_IMAGE_FILE != "" && !SECURITY_GENERAL
+    default DTB_FROM_FIRMWARE
+    help
+      The device tree says which devices exist, where their registers and
+      interrupt lines are, and how much voltage a rail may carry. What writes
+      it decides all of that.
+
+    config DTB_FROM_IMAGE
+        # cargo-feature: dtb-from-image
+        bool "The image's"
+        depends on DTB_IMAGE_FILE != ""
+        help
+          The tree of DTB_IMAGE_FILE. From the firmware's only this is taken,
+          each within a bound: the RAM (inside the image's `/memory`) and what
+          of it is kept, which of the image's CPUs are there, the MAC of a
+          device the image names, and up to 64 bytes of seed. A fact out of
+          its bound stops the boot. The firmware's command line is not read.
+    config DTB_FROM_FIRMWARE
+        bool "The firmware's"
+        help
+          The tree as handed over. A digest of the hardware it describes is
+          recorded, so a tree that changed shows. Above the General security
+          posture the boot warns that the firmware is trusted for it.
+endchoice
+
+config DTB_FIRMWARE_TRUST_TOLD
+    def_bool DTB_FROM_FIRMWARE && !SECURITY_GENERAL
+
 config FW_DEVICE_TREE
     # cargo-feature: fw-device-tree
     def_bool !ARCH_X86_64
@@ -153,27 +196,33 @@ config FW_DEVICE_TREE
 # ---------------------------------------------------------------------------
 
 config TIMER_FREQ
-    int "Timer frequency (Hz)"
-    # aarch64: a unit, as on x86_64: `now_ticks` scales CNTVCT_EL0 from the
-    # CNTFRQ_EL0 it finds at boot (arch/aarch64/src/timer.rs). A board's real rate
-    # here only skips the multiplication.
+    int "Kernel clock rate (Hz)"
+    # The Pi 5's own counter rate: the clock is then the counter, with no multiplication.
     default 54000000 if BOARD_RPI5
-    default 1000000000 if ARCH_AARCH64
-    # x86_64: a unit, not a hardware rate: `now_ticks` scales the TSC, rated
-    # at boot, to it (arch/x86_64/src/timer.rs).
-    default 1000000000 if ARCH_X86_64
-    default 10000000 if BOARD_QEMU
-    default 4000000  if BOARD_VF2
-    default 24000000 if BOARD_K1
-    default 10000000
+    default 1000000000
     range 1000000 2000000000
     help
-      Frequency of the hardware timer counter used by the scheduler
-      (CLINT mtime on RISC-V, generic timer on Aarch64, the scaled TSC on
-      x86_64).  This is NOT
-      the CPU clock — it is the timer increment rate.
-      QEMU virt: 10 MHz.  JH7110 (VF2): 4 MHz.  K1: 24 MHz.
-      Must match hardware to get correct tick math.
+      Ticks per second of the kernel's clock, a unit rather than a hardware
+      rate: `now_ticks` scales the counter it finds at boot to it (riscv64
+      `time` at the device tree's `timebase-frequency` or the ACPI RHCT's,
+      aarch64 CNTVCT_EL0 at CNTFRQ_EL0, x86_64 the calibrated TSC). Every
+      timeout in the kernel is counted in it. Setting it to the machine's
+      counter rate saves the multiplication at each clock read; any other
+      value keeps the right time.
+
+config RV_TIMEBASE_HZ
+    int "riscv64: counter rate when the firmware gives none (Hz)"
+    depends on ARCH_RISCV64
+    default 4000000 if BOARD_VF2
+    default 24000000 if BOARD_K1
+    default 10000000
+    range 1000 2000000000
+    help
+      Rate of the `time` CSR, taken only when the kernel boots with no device
+      tree or with one that has no `timebase-frequency`, and said on the
+      console. A tree that gives a rate outside 1 kHz to 10 GHz, or another
+      one per hart, stops the boot. QEMU virt: 10 MHz. JH7110: 4 MHz. K1:
+      24 MHz.
 
 # ---------------------------------------------------------------------------
 # RAM base and size
@@ -192,6 +241,31 @@ config RISCV_DRAM_BASE
       once the image runs; the link address is fixed before. QEMU virt and
       the K1/VF2 boards differ (0x80000000, 0x0, 0x40000000), so an image
       runs on the boards that share this value.
+
+config RV_LINEAR_HIGH
+    bool "riscv64: map RAM above the user half" if RISCV_DRAM_BASE != 0x0
+    depends on ARCH_RISCV64 && KASLR_AVAILABLE
+    default y if RISCV_DRAM_BASE = 0x0
+    default n
+    help
+      By default the kernel shares the low half of Sv39 with user programs: it
+      maps RAM at its own physical address, so programs live below the
+      start of RAM (USER_STACK_TOP). With RAM at 0 (the K1) there is nothing
+      below: every program's address is the kernel's, and no program starts.
+
+      y maps RAM at the start of the upper half (KERNEL_PHYS_TO_VIRT_OFFSET,
+      as aarch64 and x86_64 do), so the low half has programs, the device
+      windows at their own addresses and, at its top, the kernel stacks. The
+      image then has no place of its own at its load address and always runs
+      in the upper half, in the 64 GiB above the map of RAM (15 bits of
+      slide instead of 17): KASLR cannot be n, and with probe and no seed the
+      image goes to the window's first slot (the boot reports 0 bits). RAM
+      is used up to 191 GiB.
+
+      Always y where RAM starts at 0. Elsewhere it is there to run the K1's
+      layout under QEMU, whose RAM cannot start at 0.
+
+      Cost: an add per physical-to-virtual conversion.
 
 config RAM_SIZE
     int "RAM size (MiB)"
@@ -216,6 +290,27 @@ config RAM_SIZE
 
       On all three ISAs the memory manager sizes its frame metadata from the
       RAM present and reserves it just above the kernel image at boot.
+
+config BOOT_RAM_FALLBACK
+    bool "Boot on RAM_SIZE when the firmware names no RAM"
+    # Every x86_64 boot protocol carries a memory map.
+    depends on !ARCH_X86_64
+    default y if BOARD_QEMU && SECURITY_GENERAL
+    default n
+    help
+      What the kernel does when there is no device tree, or a tree with no
+      `/memory` node. n: it stops with a message. y: it takes RAM_SIZE MiB
+      from the base the board's RAM starts at, says so, and checks the range
+      against the kernel image and the device windows whatever FW_MEM_VET
+      says. The range is a guess: memory the firmware keeps for itself and
+      did not report is handed out as free, and a machine with less RAM than
+      RAM_SIZE faults on the first missing frame.
+
+      Default y on QEMU with SECURITY_GENERAL, where RAM_SIZE is what
+      `make qemu` passes as -m and an ELF handed to -kernel gets no tree on
+      aarch64. n on every board and under every other posture.
+
+      Cost: none; one branch at boot.
 
 config QEMU_SMP
     int "Virtual CPUs of `make qemu`"
@@ -747,14 +842,16 @@ config X86_HPET
 config X86_IMAGE_MAX_MIB
     int "Largest kernel image the boot maps (MiB)"
     range 4 512
+    default 64 if HWCLASS_SERVER
     default 32
     help
       The boot map of the kernel image (the Limine entry's, and every
       secondary CPU's) names the image's frames one 4 KiB page at a time,
       because the loader puts the image at a physical address of its own
       choosing; it costs one page table per 2 MiB of image, in .bss
-      (X86_IMAGE_MAX_MIB / 2 + 1 pages, 68 KiB at the default). An image
-      larger than this is refused at boot with a message. The kernel's own
+      (X86_IMAGE_MAX_MIB / 2 + 1 pages, 68 KiB at 32). The image counts
+      its .bss: a server's tables alone pass 40 MiB. A larger image does
+      not link. The kernel's own
       tables map the image with large pages where its virtual and physical
       addresses agree modulo 2 MiB.
 
@@ -888,6 +985,19 @@ config X86_AP_TRAMPOLINE_PA
       tables) occupies; a fixed address is used only if it passes the
       same checks. One page of low memory, never freed.
 
+config X86_TLB_ACK_TIMEOUT_MS
+    int "Longest wait for a CPU to answer a TLB shootdown (ms)"
+    range 100 60000
+    default 10000 if BOARD_QEMU
+    default 1000
+    help
+      A shootdown waits for every CPU it names, and the next one waits for
+      it. A CPU that never answers would stop the machine one CPU at a time
+      and say nothing: past this wait the kernel panics and names it. Only
+      time the waiting CPU ran counts, so a paused virtual machine does not
+      use it up. Lower it to find a CPU that keeps its interrupts off for
+      long; it is not a latency setting.
+
 config X86_AP_INIT_DELAY_US
     int "Wait after INIT before the first STARTUP IPI (us)"
     range 0 100000
@@ -895,7 +1005,8 @@ config X86_AP_INIT_DELAY_US
     help
       Intel's MP protocol waits 10 ms after INIT; CPUs since the Pentium
       4 and every hypervisor need none (Linux's init_udelay=0 on modern
-      parts). Boot time per secondary CPU; 0 is fine on QEMU and recent
+      parts). Spent once at boot for all the secondary CPUs together, and
+      once for each CPU brought back online; 0 is fine on QEMU and recent
       hardware.
 
 config X86_AP_SIPI_DELAY_US

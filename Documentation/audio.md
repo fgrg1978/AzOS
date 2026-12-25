@@ -41,7 +41,7 @@ first channel first; formats `S16`, `S24` (low bytes of a 32-bit word), `S32`,
   resampled: a cost nobody could see would land on the client that did not cause
   it. A different value is `UNSUPPORTED`.
 * The mix is a saturating sum at a gain that depends on the number of live
-  streams. A stream's underrun is its own: silence for the rest of the pass and
+  streams, and moves over one period when it changes. A stream's underrun is its own: silence for the rest of the pass and
   `PERIOD_XRUN` on its next returned period.
 * A running stream that feeds nothing for `STALL_NS` is closed; an idle one for
   `IDLE_NS`.

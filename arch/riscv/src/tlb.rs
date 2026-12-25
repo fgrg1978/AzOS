@@ -9,7 +9,9 @@
 //! `TLB_RETAIN` off: every `satp` write is followed by `sfence.vma`, so a
 //! hart holds exactly the root it publishes in [`AZOS_HART_SATP`] *before*
 //! the `csrw`. `TLB_RETAIN` on: a hart that switched away may still hold
-//! entries; it is marked stale and flushes at its next user switch.
+//! entries; it is marked stale and flushes at its next user switch. A switch
+//! that keeps the TLB has no `sfence.vma` after the `csrw`: a hart's first
+//! entry to a space runs one for its ASID before it (`order_root_walks_local`).
 //!
 //! Ordering, fenced on both sides:
 //! shooter:  store PTE; fence rw,rw; load AZOS_HART_SATP[h]
@@ -19,7 +21,7 @@
 //! switched is in the switch path (no user access) and flushes before it
 //! runs anything else.
 //!
-//! The remote fence is SBI `remote_sfence_vma`. OpenSBI waits for every
+//! The remote fence is SBI `remote_sfence_vma`, or an IPI by IMSIC store (`crate::ipi`, Kconfig `RV_IPI_IMSIC`). OpenSBI waits for every
 //! target; the spec does not require that. Targets fence in M-mode, so
 //! `SIE` does not delay them. There is no TLB broadcast: at most two RFENCE
 //! calls (recorded ASID, then the rest). Svinval (`RV_SVINVAL`), from
@@ -337,6 +339,33 @@ pub fn settle_remote_fence(first: isize, retry: impl FnOnce() -> isize) -> Resul
     }
 }
 
+/// Invalidate `[va, va + len)` of the space rooted at `root_phys` on this hart, interrupts masked. Scoped to `asid`
+/// (0: unknown) only when the hart runs the space under it: a hart not on the root may hold the space's entries under
+/// any older ASID.
+#[cfg(target_arch = "riscv64")]
+pub fn flush_here(root_phys: usize, va: usize, len: usize, asid: u16) {
+    let live = crate::cpu::read_satp();
+    let local_asid = if asid != 0
+        && (live & SATP_PPN_MASK) == ((root_phys >> 12) & SATP_PPN_MASK)
+        && ((live >> SATP_ASID_SHIFT) & 0xFFFF) as u16 == asid
+    {
+        asid as usize
+    } else {
+        0
+    };
+    let a = va & !0xfff;
+    let end = va.saturating_add(len);
+    let pages = if end > a { (end - a).div_ceil(0x1000) } else { 0 };
+    // Above `TLB_FLUSH_CEILING_PAGES` the range is one full flush: the page loop
+    // runs with interrupts masked, and its length is the caller's (a munmap of a
+    // gigabyte).
+    if len == ALL || pages > azos_limits::TLB_FLUSH_CEILING_PAGES as usize {
+        if local_asid != 0 { crate::cpu::sfence_vma_asid(local_asid) } else { crate::cpu::sfence_vma() }
+    } else {
+        flush_local_pages(a, pages, local_asid);
+    }
+}
+
 /// Invalidate `[va, va + len)` (or everything, `len == ALL`) for the address
 /// space rooted at `root_phys`, on this hart and on every hart that may hold
 /// it. Returns the number of remote harts signalled (0: no IPI was sent).
@@ -352,40 +381,17 @@ pub fn shootdown(root_phys: usize, va: usize, len: usize) -> usize {
     } else {
         0
     };
-    // Local part first: this hart may be running the address space. Scoped
-    // only when it runs it under the recorded ASID; a hart not on the root
-    // may hold the space's entries under any older ASID.
+    // Local part first.
     //
-    // One masked window from the `satp` read through the hart id: the flush is
+    // One masked window from the flush through the hart id: the flush is
     // the executing hart's, and `me` below is left out of the remote part as
     // the hart that has flushed. A tick between the flush and the id read (a
     // task context) would move the task, name a hart that has not flushed,
     // and leave it out of the remote part with its stale entries. The remote
-    // part runs unmasked (SBI waits for the acks) and uses this `me` whatever
-    // hart the task is on by then: `me` did flush.
+    // part uses this `me` whatever hart the task is on by then: `me` did flush.
     use azos_arch_api::Interrupts as _;
     let irq = crate::api_impl::Riscv64.disable_all();
-    let live = crate::cpu::read_satp();
-    let local_asid = if asid != 0
-        && (live & SATP_PPN_MASK) == ((root_phys >> 12) & SATP_PPN_MASK)
-        && ((live >> SATP_ASID_SHIFT) & 0xFFFF) as u16 == asid
-    {
-        asid as usize
-    } else {
-        0
-    };
-    let a = va & !0xfff;
-    let end = va.saturating_add(len);
-    let pages = if end > a { (end - a).div_ceil(0x1000) } else { 0 };
-    // Above `TLB_FLUSH_CEILING_PAGES` the range is one full flush (ASID-scoped
-    // when this hart runs the space under its recorded ASID): the page loop
-    // runs with interrupts masked now, and its length is the caller's (a
-    // munmap of a gigabyte).
-    if len == ALL || pages > azos_limits::TLB_FLUSH_CEILING_PAGES as usize {
-        if local_asid != 0 { crate::cpu::sfence_vma_asid(local_asid) } else { crate::cpu::sfence_vma() }
-    } else {
-        flush_local_pages(a, pages, local_asid);
-    }
+    flush_here(root_phys, va, len, asid);
     let me = crate::cpu::hart_id();
     crate::api_impl::Riscv64.restore(irq);
     // A hart that ran this space and switched away keeps its entries under
@@ -406,7 +412,13 @@ pub fn shootdown(root_phys: usize, va: usize, len: usize) -> usize {
     // the probe can still print who SHOULD have been signalled) and drops the
     // remote fence, which must make the stale-access probe read stale data.
     #[cfg(not(feature = "tlb-local-only"))]
-    {
+    if crate::ipi::on() {
+        let mut cpus = full;
+        cpus.or_assign(&scoped);
+        if signalled != 0 {
+            crate::ipi::request(&cpus, crate::ipi::Remote::Space { root: root_phys, va, len, asid });
+        }
+    } else {
         let (start, size) = if len == ALL { (0, usize::MAX) } else { (va & !0xfff, len) };
         let mut rc = 0;
         if !scoped.is_empty() {

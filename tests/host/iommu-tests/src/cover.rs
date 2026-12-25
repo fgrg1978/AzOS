@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One unit driven among several: what it can say of a function behind another.
 
-use azos_iommu::cover::{Behind, Covers};
+use azos_iommu::cover::Covers;
+use azos_iommu::idmap::{Behind, Route};
 use azos_iommu::pgtable::{PtFormat, PtKind};
 use azos_iommu::{attach_noting, AttachLog, DmaFault, DomainMode, Flavour, IntrMsi, IommuError, IommuUnit, UnitHandle};
 use std::sync::Mutex;
@@ -48,7 +49,7 @@ impl IommuUnit for Willing {
     }
 }
 
-struct Handle(Mutex<Behind<Willing>>);
+struct Handle(Mutex<Behind<Willing, Covers>>);
 
 impl UnitHandle for Handle {
     fn attach(&self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
@@ -76,16 +77,27 @@ fn other_unit_not_held() {
     // Two units that claim one function: neither is believed.
     let mut c = catch_all();
     c.add(true, (0, 0x1f));
-    assert_eq!([c.holds(GRAPHICS), c.holds(0x11)], [false, true]);
-    assert!(!c.holds(0x1_0000 | NIC), "no requester id of this segment");
+    assert_eq!([c.route(GRAPHICS), c.route(0x11)], [Route::Direct, Route::Unit(0x11)]);
+    assert_eq!(c.route(0x1_0000 | NIC), Route::Direct, "no requester id of this segment");
 }
 
 #[test]
 fn only_named_functions_without_rest() {
     let mut c = Covers::NONE;
-    assert!(!c.holds(NIC));
+    assert_eq!(c.route(NIC), Route::Direct);
     c.add(true, (0x300, 0x3ff));
-    assert_eq!([0x2ff, 0x300, 0x3ff, 0x400].map(|rid| c.holds(rid)), [false, true, true, false]);
+    assert_eq!([c.route(0x2ff), c.route(0x300), c.route(0x3ff), c.route(0x400)], [Route::Direct, Route::Unit(0x300), Route::Unit(0x3ff), Route::Direct]);
+}
+
+/// A scope of another unit leads through a bridge that is not there: a function that comes later may be the one it names.
+#[test]
+fn later_function_not_held() {
+    let mut c = Covers::NONE;
+    c.add(false, (GRAPHICS as u16, GRAPHICS as u16));
+    c.add(true, (0x500, 0x5ff));
+    let c = c.or_known([0u32, 8, 9, 10, GRAPHICS, NIC, 0x510].into_iter());
+    assert_eq!([0, 8, 10, NIC, 0x5ff].map(|r| c.holds(r)), [true; 5]);
+    assert_eq!([1, 7, 11, GRAPHICS, 0x301].map(|r| c.holds(r)), [false; 5]);
 }
 
 /// Canary `iommu-cover-overflow`: the range that did not fit may be the other unit's.
@@ -98,7 +110,7 @@ fn range_too_many_holds_nothing() {
         }
         let mut c = c.or_rest(true);
         c.add(true, (NIC as u16, NIC as u16));
-        assert_eq!([c.holds(NIC), c.holds(0x1000)], [false; 2]);
+        assert_eq!([c.route(NIC), c.route(0x1000)], [Route::Direct; 2]);
     }
 }
 

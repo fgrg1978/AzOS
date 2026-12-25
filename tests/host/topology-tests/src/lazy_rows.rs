@@ -128,7 +128,7 @@ fn lazy_refusal_names_its_rule() {
     if !azos_limits::LAZY_START {
         return;
     }
-    let (mut t, _) = parse(&format!("[task.PLAIN.ELF]\nstart = true\n{SERVES}[task.IDLE.ELF]\nstart = true\ncaps = []\n[task.OFF.ELF]\n{SERVES}[task.PKG.ELF]\nstart = true\ncaps = [ {{ kind = \"endpoint\", target = \"endpoint.packages\", perm = \"r\" }} ]\n"));
+    let (mut t, _) = parse(&format!("[task.PLAIN.ELF]\nstart = true\n{SERVES}[task.IDLE.ELF]\nstart = true\ncaps = []\n[task.OFF.ELF]\n{SERVES}[task.AZPKG.ELF]\nstart = true\ncaps = [ {{ kind = \"endpoint\", target = \"endpoint.packages\", perm = \"r\" }} ]\n"));
     let why = |t: &Topology<'_>, i: usize| t.lazy_refusal(&t.tasks()[i]);
     assert_eq!(why(&t, 0), None);
     assert_eq!(why(&t, 1), Some(LazyRefusal::NoEndpoint));

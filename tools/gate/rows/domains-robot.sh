@@ -6,6 +6,8 @@ gate_rows_flight_handoff_disarms_canary() {
 host_job host_canary_row "flight: handoff disarms canary" flight-tests handoff-disarm-canary a_lost_link_holds_then_lands_and_never_disarms
 host_job host_canary_row "flight: stale target keeps the hold canary" flight-tests handoff-poshold-canary a_stale_target_does_not_keep_the_handoff_from_landing
 host_job host_canary_row "flight: restamped link canary" flight-tests rc-restamp-canary silent_receiver_ages_to_rtl
+host_job host_canary_row "flight: handback prior canary" flight-tests handback-prior-canary handback_is_a_stick_mode
+host_job host_canary_row "flight: handover anywhere canary" flight-tests rc-handover-canary handover_needs_centred_sticks
 } # gate rows
 
 # gate-slot: host_cfg_row 185

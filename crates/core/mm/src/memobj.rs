@@ -17,13 +17,16 @@ pub use holder::{memobj_paged_frame_mapped_ref, memobj_publish_leaf_ref, memobj_
 use holder::{end_write_mapping_locked, mark_ended_locked, note_mapping_locked, take_ended_locked, take_mapping_locked, take_mapping_root_locked, take_mapping_written_locked};
 #[path = "memobj/containment.rs"]
 mod containment;
+#[path = "memobj/lost.rs"]
+mod lost;
+pub use lost::{memobj_holding_frame, LOST_MAX};
 pub use containment::memobj_contain_writable_shared;
 #[path = "memobj/dirty.rs"]
 mod dirty;
 pub use dirty::{set_dirty_hook, DirtyHook};
 #[path = "memobj/table.rs"]
 mod table;
-use table::{disown, grow, owned_by, set_owner, taken, Objects};
+use table::{disown, grow, owned_in, set_owner, taken, Objects};
 #[path = "memobj/page_map.rs"]
 mod page_map;
 use page_map::{heap_bytes, runs, Mark, PageMap, Spare, Tail, RUN};
@@ -45,6 +48,9 @@ pub use release::*;
 #[path = "memobj/share.rs"]
 mod share;
 pub use share::*;
+#[path = "memobj/payer.rs"]
+mod payer;
+pub use payer::memobj_loan_pages;
 #[path = "memobj/transfer.rs"]
 mod transfer;
 pub use transfer::*;
@@ -198,11 +204,18 @@ pub struct MemHolder {
     pub building: bool,
     /// The leaves in flight are writable.
     pub build_write: bool,
+    /// The object counts in this Domain's account of borrowed memory ([`payer`]).
+    pub borrows: bool,
+    /// The reference came by a MOVE from the owner: the Domain owns the object once it takes it.
+    pub gift: bool,
+    /// References of the buffers this Domain registered with a ring ([`memobj_buffer_pin`]). They stay when it unmaps, releases or
+    /// moves the object, and what it pays or borrows stays with them.
+    pub kept: u32,
 }
 
 impl MemHolder {
     pub const fn empty() -> Self {
-        Self { key: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, map_lease: NO_LEASE, ends: 0, building: false, build_write: false }
+        Self { key: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, map_lease: NO_LEASE, ends: 0, building: false, build_write: false, borrows: false, gift: false, kept: 0 }
     }
 
     /// Does this holder have more than `kept` allows: a reference without `READ`,
@@ -257,6 +270,12 @@ impl MemHolder {
             self.building = false;
             self.pinned = true;
         }
+    }
+
+    /// References that go only with the Domain, or with the ring they are for.
+    #[inline]
+    fn stays(&self) -> u32 {
+        u32::from(self.pinned) + self.kept
     }
 
     #[inline]
@@ -330,13 +349,14 @@ pub struct MemObj {
     pub attrs: u8,
     /// Contig: a device may be given this memory.
     pub device_visible: bool,
-    /// Domain the frames are charged to, 0 for a kernel-owned object (the kernel
-    /// reserve). The last reference returns them here; a MOVE of the owner changes it.
+    /// Domain the frames are charged to, the one that made the object: 0 for a kernel-owned object (the kernel
+    /// reserve), and once that Domain ended or a receiver took the object ([`payer`]). The last reference returns them here.
     pub charge_key: u32,
-    /// Domain the metadata ([`meta_bytes`]) is charged to, for the object's
-    /// whole life. A MOVE changes `charge_key` and not this, so the charge moves
-    /// outside the table lock (a refusal writes a decision record).
+    /// Domain the metadata ([`meta_bytes`]) is charged to: `charge_key`, but for an object whose frames were purged.
     pub meta_key: u32,
+    /// The last Domain that borrowed the object, which gave its reference away: the loan is its until somebody takes the
+    /// object. 0: none.
+    giver: u32,
     /// A kernel view: the object whose frames these are. The view owns none; it holds a
     /// kernel reference on that object, given back with the view's last one. `0`: owns its frames.
     view_of: u32,
@@ -423,6 +443,7 @@ impl MemObj {
             device_visible: false,
             charge_key: 0,
             meta_key: 0,
+            giver: 0,
             view_of: 0,
             ident: 0,
             paged: None,
@@ -457,14 +478,14 @@ struct MemObjTable {
     /// Containment is on: a shared file mapping books and faults read-only, and a writable one
     /// is being brought down ([`memobj_contain_writable_shared`]). Read in the section that books or publishes.
     contained: bool,
-    /// File windows each Domain maps, counted in its share beside the objects it owns.
+    /// File windows each share maps, counted beside the objects it owns.
     windows: [WindowShare; azos_limits::MAX_TASKS as usize],
 }
 
 /// A free row has `count` 0.
 #[derive(Clone, Copy)]
 struct WindowShare {
-    key: u32,
+    share: u64,
     count: u16,
 }
 
@@ -544,7 +565,7 @@ static MEMOBJS: MemObjCell = MemObjCell(SpinLock::new(MemObjTable {
     resolved: [[ResolveEntry::EMPTY; 2]; RESOLVE_WAYS],
     map_epoch: 0,
     contained: false,
-    windows: [WindowShare { key: 0, count: 0 }; azos_limits::MAX_TASKS as usize],
+    windows: [WindowShare { share: 0, count: 0 }; azos_limits::MAX_TASKS as usize],
 }));
 
 /// Slots there are headers for now. One made later holds nothing the caller has to see.
@@ -579,9 +600,13 @@ pub fn table_complete() -> bool {
 pub trait Host: Sync {
     /// The Domain `tid` charges, `None` for a TID that names no live task.
     fn domain_of(&self, tid: u32) -> Option<u32>;
+    /// The number of the share of objects `key` counts in: one for a program and the copies its forks made.
+    fn objects_of(&self, key: u32) -> u64;
     /// Does the Domain of `tid` have a member besides it? Its references go with
     /// the last one.
     fn domain_shared(&self, tid: u32) -> bool;
+    /// Has the Domain `key` a member?
+    fn domain_live(&self, key: u32) -> bool;
     /// Page-table root of `tid`'s address space, 0 for none.
     fn space_root(&self, tid: u32) -> usize;
     /// `tid`'s exit ends its address space (last thread of the process).
@@ -601,6 +626,9 @@ pub trait Host: Sync {
     fn sweep_slot(&self, slot: u32);
     /// Charge a restored page. Never refused: the page is already in memory.
     fn charge_restore(&self, key: u32);
+    /// Count `pages` of other Domains' memory in the account of borrowed memory of Domain `key`: all or nothing.
+    fn borrow(&self, key: u32, pages: u32) -> bool;
+    fn borrow_end(&self, key: u32, pages: u32);
     /// A live task of Domain `key` that reclaim leaves alone (`mem = "locked"`, or
     /// real-time). Asked of the holder, so a pin outlives the thread that took it.
     fn pins_memory(&self, key: u32) -> Option<u32>;
@@ -1000,37 +1028,60 @@ fn make_room(owner_key: u32) -> Result<(), MemObjError> {
     Err(refused(MemObjError::Full))
 }
 
-/// Under [`MAX_MEMOBJS_PER_DOMAIN`] with `pending` more objects, windows included. The kernel owner has no quota.
-fn has_owner_capacity(regions: &MemObjTable, owner_key: u32, pending: usize) -> bool {
+/// Under [`MAX_MEMOBJS_PER_DOMAIN`] with `more` objects besides, windows included. A Domain and the copies its forks made count
+/// as one, or a program would get a share per fork. The kernel owner has no quota.
+fn has_owner_capacity(regions: &MemObjTable, owner_key: u32, more: usize) -> bool {
     if owner_key == MEMOBJ_KERNEL_OWNER {
         return true;
     }
-    let owned = owned_by(owner_key);
+    share_has_room(regions, share_of(owner_key), more)
+}
+
+fn share_has_room(regions: &MemObjTable, share: u64, more: usize) -> bool {
     // Canary `memobj-share-split-canary`: windows and objects each get a whole share.
-    let windows = if cfg!(feature = "memobj-share-split-canary") { 0 } else { windows_of(regions, owner_key) };
-    owned + windows + pending < MAX_MEMOBJS_PER_DOMAIN
+    let windows = if cfg!(feature = "memobj-share-split-canary") { 0 } else { windows_in(regions, share) };
+    owned_in(share) + windows + more < MAX_MEMOBJS_PER_DOMAIN
 }
 
-fn windows_of(regions: &MemObjTable, key: u32) -> usize {
-    regions.windows.iter().find(|w| w.count != 0 && w.key == key).map_or(0, |w| usize::from(w.count))
+/// The share an object of `key` counts in from the day it is its: kept with the object, which may outlive the Domain.
+fn share_of(key: u32) -> u64 {
+    if key == MEMOBJ_KERNEL_OWNER { u64::MAX } else { host().objects_of(key) }
 }
 
-/// Domain `key` maps one more file window. `false`: its share ([`MAX_MEMOBJS_PER_DOMAIN`]) is spent.
-pub fn memobj_window_charge(key: u32) -> bool {
+/// The share the file windows of Domain `key` count in from now on ([`memobj_window_charge`]).
+pub fn memobj_share_of(key: u32) -> u64 {
+    share_of(key)
+}
+
+/// Domain `key` counts in another share: what it owns and nobody else holds goes with it. The rest stays in the share of who may
+/// keep it, or a copy that makes an object, forks and execs would take it out of there.
+pub fn memobj_share_moved(key: u32) {
+    let regions = MEMOBJS.lock();
+    let share = share_of(key);
+    let alone = |o: &&MemObj| o.holders.iter().all(|h| h.refs == 0 || h.key == key);
+    regions.iter().filter(|o| o.active && o.owner_key == key).filter(alone).for_each(|o| table::tag(o.ident, share));
+}
+
+fn windows_in(regions: &MemObjTable, share: u64) -> usize {
+    regions.windows.iter().find(|w| w.count != 0 && w.share == share).map_or(0, |w| usize::from(w.count))
+}
+
+/// `share` maps one more file window. `false`: it ([`MAX_MEMOBJS_PER_DOMAIN`]) is spent.
+pub fn memobj_window_charge(share: u64) -> bool {
     let mut regions = MEMOBJS.lock();
-    if !has_owner_capacity(&regions, key, 0) {
+    if !share_has_room(&regions, share, 0) {
         return false;
     }
     let windows = &mut regions.windows;
-    let row = windows.iter().position(|w| w.count != 0 && w.key == key).or_else(|| windows.iter().position(|w| w.count == 0));
+    let row = windows.iter().position(|w| w.count != 0 && w.share == share).or_else(|| windows.iter().position(|w| w.count == 0));
     let Some(i) = row else { return false };
-    windows[i] = WindowShare { key, count: windows[i].count + 1 };
+    windows[i] = WindowShare { share, count: windows[i].count + 1 };
     true
 }
 
 /// Give back one [`memobj_window_charge`].
-pub fn memobj_window_uncharge(key: u32) {
-    if let Some(w) = MEMOBJS.lock().windows.iter_mut().find(|w| w.count != 0 && w.key == key) {
+pub fn memobj_window_uncharge(share: u64) {
+    if let Some(w) = MEMOBJS.lock().windows.iter_mut().find(|w| w.count != 0 && w.share == share) {
         w.count -= 1;
     }
 }
@@ -1141,13 +1192,31 @@ fn holder_slot(region: &MemObj, key: u32) -> Option<(usize, bool)> {
     free.map(|i| (i, false))
 }
 
-/// Take a reference for `tid`. Returns `(page_count, perms)`.
-/// `Stale` if `r` does not name the live region; `Closed` if the holder table is full.
+/// Take a reference for `tid`, which chooses to use the object. Returns `(page_count, perms)`.
+/// `Stale` if `r` does not name the live region; `Closed` if the holder table is full; `Quota` if another Domain made the
+/// object and the account of borrowed memory has no room for it ([`payer`]).
 pub fn memobj_acquire_ref(tid: u32, r: u32) -> Result<(usize, MemPerms), MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
-    acquire_locked(&mut regions[i], key).ok_or(MemObjError::Closed)
+    let got = acquire_locked(&mut regions[i], key).ok_or(MemObjError::Closed)?;
+    match payer::take_locked(&mut regions, i, key) {
+        Ok(stored) => {
+            drop(regions);
+            if stored {
+                payer::settle_stored(r);
+            }
+            Ok(got)
+        }
+        Err(e) => {
+            let freed = holder_index(&regions[i], key).map(|hi| drop_refs_locked(&mut regions[i], hi, 1));
+            drop(regions);
+            if let Some(f) = freed {
+                f.free();
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Acquire body. Caller holds the table lock; `region` is active. A file object has a row per mapping: one Domain maps

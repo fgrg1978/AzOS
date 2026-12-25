@@ -410,7 +410,7 @@ fn map_after_revoke_frees_group() {
 fn try_fork_to(parent: &Task, child: &Task) -> bool {
     enter(parent);
     azos_sched::shim_set_other_task(child.tid, child.pt, 0);
-    crate::handlers::fork_regions_to_child(child.tid)
+    crate::handlers::fork_regions_to_child(&azos_sched::group::mm_lock(), child.tid)
 }
 
 fn fork_to(parent: &Task, child: &Task) {
@@ -511,7 +511,7 @@ fn refused_fork_keeps_parent_group() {
     let fa = open_as(&a, b'A', READ_WRITE);
     let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, PRIVATE);
     shim_inject(Some(Inject::PoolShare));
-    let r = azos_mm::pager::fork_clone(azos_sched::shim_space(a.pt), azos_sched::shim_space(c.pt));
+    let r = azos_mm::pager::fork_clone(&azos_sched::group::mm_lock(), azos_sched::shim_space(a.pt), azos_sched::shim_space(c.pt));
     shim_inject(None);
     assert!(r.is_err(), "the clone was not refused");
     assert_eq!(demand_page(&a, va), Ok(()), "the parent's mapping still reads under its group");

@@ -5,8 +5,8 @@
 
 The image tables the build writes (`$AZOS_OUT/build/image_hashes*.rs` and `build/board/`,
 userspace/image_hashes.py) name every image of the configured set with the SHA-256 the kernel
-binds. Each listed ELF whose bytes still have that digest, and SYSIMG.ELF when a table binds
-one, is disassembled with llvm-objdump; an executable section's instruction that is a trap
+binds. Each listed ELF whose bytes still have that digest, and SYSIMG.ELF and STDIMG.ELF when a
+table binds them, is disassembled with llvm-objdump; an executable section's instruction that is a trap
 fails: riscv64 `ecall`, aarch64 `svc`, x86_64 `syscall`, `sysenter`, `int $0x80`, matched by
 mnemonic and by the encoding of the decoded instruction (bytes inside another one never count).
 
@@ -51,7 +51,8 @@ EXEMPT = {
 }
 ROW_PATH = re.compile(r"^\s+// (.+)$")
 ROW = re.compile(r'\("([A-Z0-9_]+\.ELF)", \[([^\]]*)\]\)')
-SYSIMAGE = re.compile(r"SYSIMAGE_SHA256: Option<\[u8; 32\]> = Some\(\[([^\]]*)\]\)")
+SYSIMAGES = {"SYSIMAGE": "SYSIMG.ELF", "STDIMAGE": "STDIMG.ELF"}
+SYSIMAGE = re.compile(r"(SYSIMAGE|STDIMAGE)_SHA256: Option<\[u8; 32\]> = Some\(\[([^\]]*)\]\)")
 HEX = re.compile(r"[0-9a-f]+")
 X86_PREFIX = set(range(0x40, 0x50)) | {0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3}
 X86_TRAPS = (b"\x0f\x05", b"\x0f\x34", b"\xcd\x80")
@@ -74,8 +75,8 @@ def digest(body):
 
 
 def read_table(path):
-    """`([(name, elf path, digest)], SYSIMG digest or None)` of an image table."""
-    rows, last, sysd = [], None, None
+    """`([(name, elf path, digest)], {system image: digest})` of an image table."""
+    rows, last, shared = [], None, {}
     with open(path, encoding="utf-8") as f:
         for line in f:
             m = ROW_PATH.match(line)
@@ -88,8 +89,8 @@ def read_table(path):
                 last = None
             m = SYSIMAGE.search(line)
             if m:
-                sysd = digest(m.group(1))
-    return rows, sysd
+                shared[SYSIMAGES[m.group(1)]] = digest(m.group(2))
+    return rows, shared
 
 
 def collect(build):
@@ -97,14 +98,15 @@ def collect(build):
     tables = sorted(glob.glob(os.path.join(build, "image_hashes*.rs")) + glob.glob(os.path.join(build, "board", "image_hashes*.rs")))
     images, seen, skips, exempt = [], set(), [], 0
     for t in tables:
-        rows, sysd = read_table(t)
-        if sysd:
-            near = sorted({os.path.join(os.path.dirname(p), "SYSIMG.ELF") for _, p, _ in rows})
-            hit = next((p for p in near if os.path.isfile(p) and sha256(p) == sysd), None)
+        rows, shared = read_table(t)
+        dirs = sorted({os.path.dirname(p) for _, p, _ in rows})
+        for image, want in shared.items():
+            near = [os.path.join(d, image) for d in dirs]
+            hit = next((p for p in near if os.path.isfile(p) and sha256(p) == want), None)
             if hit:
-                rows.append(("SYSIMG.ELF", hit, sysd))
+                rows.append((image, hit, want))
             else:
-                skips.append(f"SKIP {t}: binds a SYSIMG.ELF that is not beside its images (rebuild)")
+                skips.append(f"SKIP {t}: binds a {image} that is not beside its images (rebuild)")
         for name, path, want in rows:
             if name in EXEMPT:
                 exempt += 1
@@ -251,13 +253,13 @@ def tiny_elf(machine, code, flags=6):
         + struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, names_off, len(names), 0, 0, 1, 0)
 
 
-def write_table(build, isa, rows, sysimage=None):
+def write_table(build, isa, rows, shared=()):
     lines = ["pub const IMAGE_SHA256: &[(&str, [u8; 32])] = &["]
     for name, path in rows:
         lines += [f"    // {path}", f'    ("{name}", [{", ".join(f"0x{b:02x}" for b in sha256(path))}]),']
     lines.append("];")
-    if sysimage:
-        lines.append(f"pub const SYSIMAGE_SHA256: Option<[u8; 32]> = Some([{', '.join(f'0x{b:02x}' for b in sha256(sysimage))}]);")
+    for symbol, path in shared:
+        lines.append(f"pub const {symbol}_SHA256: Option<[u8; 32]> = Some([{', '.join(f'0x{b:02x}' for b in sha256(path))}]);")
     with open(os.path.join(build, f"image_hashes_{isa}.rs"), "w") as f:
         f.write("\n".join(lines) + "\n")
 
@@ -321,13 +323,15 @@ def self_test(objdump):
                 with open(p, "wb") as f:
                     f.write(tiny_elf(machine, code))
                 elfs[isa, kind] = p
-        sysimg = os.path.join(t, "SYSIMG.ELF")
-        shutil.copy(elfs["x86_64", "clean"], sysimg)
+        shared = [(symbol, os.path.join(t, name)) for symbol, name in SYSIMAGES.items()]
+        for _, path in shared:
+            shutil.copy(elfs["x86_64", "clean"], path)
         for isa in ISAS.values():
             write_table(build, isa, [("CLEAN.ELF", elfs[isa, "clean"]), ("VSBENCH.ELF", elfs[isa, "trap"])],
-                        sysimg if isa == "x86_64" else None)
+                        shared if isa == "x86_64" else ())
         tables, images, skips, exempt = collect(build)
-        if len(tables) != 3 or len(images) != 4 or exempt != 3 or skips or ("SYSIMG.ELF", sysimg) not in images:
+        if len(tables) != 3 or len(images) != 5 or exempt != 3 or skips \
+                or not {(os.path.basename(path), path) for _, path in shared} <= set(images):
             return fail(f"the tables read {len(tables)} tables, {images}, {exempt} exempt, {skips}")
         if quiet_run(build, None) != SKIP:
             return fail("no llvm-objdump did not SKIP")

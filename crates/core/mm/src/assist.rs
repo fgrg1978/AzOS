@@ -105,6 +105,12 @@ pub fn hold_off(kicked: bool, freed: usize, free_before: usize, free_after: usiz
     kicked && freed == 0 && waiting == 0
 }
 
+/// Is this round one for upkeep (the swap file's idle tail, compaction)? The machine has memory and the pass took nothing. Not "no Domain
+/// is over its watermark": one that stands over its own with nothing to give would put the upkeep off for good.
+pub fn upkeep_due(system_low: bool, freed: usize) -> bool {
+    !system_low && freed == 0
+}
+
 /// How many times an allocation has gone to sleep for reclaim since boot.
 pub fn sleeps() -> u32 {
     SLEEPS.load(Ordering::Relaxed)

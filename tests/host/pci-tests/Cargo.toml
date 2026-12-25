@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for crates/drivers/pci (ECAM math, cap walk, BAR sizing, MSI/MSI-X parse) and for crates/drivers/virtio/src/virtio/pci.rs, pulled in via #[path] against a fake ConfigSpace/Mmio. Excluded from the workspace like the other *-tests crates."
+description = "Host-side tests for crates/drivers/pci (ECAM math, cap walk, BAR sizing, MSI/MSI-X parse) and for crates/drivers/virtio-pci/src/transport.rs, pulled in via #[path] against a fake ConfigSpace/Mmio. Excluded from the workspace like the other *-tests crates."
 
 # Run with:  cd tests/host/pci-tests && cargo test --release
 
@@ -12,20 +12,26 @@ description = "Host-side tests for crates/drivers/pci (ECAM math, cap walk, BAR 
 azos_pci = { path = "../../../crates/drivers/pci" }
 # The BAR windows: azos_drvkit::Mmio, and its register file for the fakes.
 azos_drvkit = { path = "../../../crates/drivers/kit", features = ["fake"] }
-# virtio/pci.rs (pulled in by #[path]) orders the ring before the doorbell
+# transport.rs (pulled in by #[path]) orders the ring before the doorbell
 # with azos_dma::order::io_wmb.
 azos_dma = { path = "../../../crates/drivers/dma" }
-# The wire constants virtio/mod.rs and virtio/pci.rs (pulled in by #[path]) compile.
+# The wire constants transport.rs (pulled in by #[path]) compile.
 azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }
 
 [features]
+bridge-nearest-canary = ["azos_pci/bridge-nearest-canary"]
 # Mirrors azos_pci's gate canary so the host tests can show it bites.
 msix-enable-canary = ["azos_pci/msix-enable-canary"]
+msix-armed-masked-canary = ["azos_pci/msix-armed-masked-canary"]
 function-is-dev0-canary = ["azos_pci/function-is-dev0-canary"]
 master-left-on-canary = ["azos_pci/master-left-on-canary"]
+live-bar-undecoded-canary = ["azos_pci/live-bar-undecoded-canary"]
 unit-fails-open-canary = ["azos_pci/unit-fails-open-canary"]
+stop-no-pending-wait-canary = ["azos_pci/stop-no-pending-wait-canary"]
+config-view-message-canary = ["azos_pci/config-view-message-canary"]
+config-live-message-canary = ["azos_pci/config-live-message-canary"]
 command-rmw-direct-canary = ["azos_pci/command-rmw-direct-canary"]
-# virtio/pci.rs is pulled in by #[path]: the feature is this crate's too.
+# transport.rs is pulled in by #[path]: the feature is this crate's too.
 virtio-cap-bounds-canary = []
 virtio-64-whole-canary = []
 virtio-reset-nowait-canary = []

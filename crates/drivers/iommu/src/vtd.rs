@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{fence, Ordering};
 
-use crate::pgtable::{PtFormat, PtKind};
+use crate::pgtable::{Perm, PtFormat, PtKind};
 use crate::vtd_ir as ir;
 use crate::{
     rd64, wait_for, wr64, DmaFault, DomainMode, FaultKind, Flavour, IntrMsi, IommuError, IommuUnit, TableMem, Tags, POLL,
@@ -40,6 +40,8 @@ pub const IOTLB_DRAIN_W: u64 = 1 << 48;
 
 pub const ECAP_PT: u64 = 1 << 6;
 pub const CAP_RWBF: u64 = 1 << 4;
+/// `CAP.SLLPS` bit 1: second-level tables take 1 GiB leaves.
+pub const CAP_SLLPS_1G: u64 = 1 << 35;
 
 /// `ECAP.IRO * 16` is the IOTLB-invalidate block; the register is 8 bytes into it.
 pub const fn iotlb_reg(ecap: u64) -> usize {
@@ -153,10 +155,14 @@ pub fn classify(r: &FaultRecord) -> DmaFault {
     DmaFault { device_id: r.source_id as u32, fault_addr: r.page_addr, kind }
 }
 
-/// Domain id of every pass-through device. The IOTLB is not used for them.
+/// Domain id of every passed-through device: all of them use the pass-through type, or all of them the one identity table.
 const DID_BYPASS: u16 = 1;
 /// First domain id of a translating device. 0 is reserved in caching mode; 1 is [`DID_BYPASS`].
 const DID_FIRST: u16 = 2;
+
+const GIB: u64 = 1 << 30;
+/// What one table of 1 GiB leaves spans.
+const LEAF_TABLE_SPAN: u64 = 512 * GIB;
 
 /// The invalidation queue every cache flush goes through once it is on: one page of 128-bit descriptors, each followed by a wait
 /// descriptor whose status write says the unit got there.
@@ -189,6 +195,10 @@ pub struct Vtd<M: Mmio> {
     tags: Tags,
     queue: Option<Queue>,
     ir: Option<IrTable>,
+    /// Without `ECAP.PT`, what a passed-through function reaches: `[0, open_below)` mapped to itself.
+    open_below: u64,
+    /// Root and address width of that table, made for the first function that needs it.
+    identity: Option<(u64, u8)>,
 }
 
 impl<M: Mmio> Vtd<M> {
@@ -206,7 +216,7 @@ impl<M: Mmio> Vtd<M> {
         } else {
             return Err(IommuError::Unsupported("vt-d: neither 39-bit nor 48-bit second-level tables"));
         };
-        if ecap & ECAP_PT == 0 {
+        if ecap & ECAP_PT == 0 && cfg!(feature = "vtd-needs-pt-canary") {
             return Err(IommuError::Unsupported("vt-d: no pass-through translation type"));
         }
         let root = mem.alloc_page().ok_or(IommuError::NoMemory)?;
@@ -228,6 +238,8 @@ impl<M: Mmio> Vtd<M> {
             tags: Tags::new(DID_FIRST, slots),
             queue: None,
             ir: None,
+            open_below: 0,
+            identity: None,
         };
         unit.write_buffer_flush()?;
         // Root table pointer, legacy mode (TTM = 0).
@@ -237,6 +249,55 @@ impl<M: Mmio> Vtd<M> {
         unit.gcmd |= GCMD_TE;
         unit.command(0, GSTS_TES)?;
         Ok(unit)
+    }
+
+    /// Let a unit without the pass-through type serve [`DomainMode::Bypass`] with a table mapping `[0, top)` to itself.
+    /// Without this call such a unit refuses it, and the function stays blocked.
+    pub fn with_identity_below(mut self, top: u64) -> Self {
+        self.open_below = top;
+        self
+    }
+
+    /// The unit has the pass-through translation type.
+    pub fn passes_through(&self) -> bool {
+        self.ecap & ECAP_PT != 0 || cfg!(feature = "vtd-pt-assumed-canary")
+    }
+
+    fn identity_table(&mut self) -> Result<(u64, u8), IommuError> {
+        if let Some(t) = self.identity {
+            return Ok(t);
+        }
+        if self.open_below == 0 {
+            return Err(IommuError::Unsupported("vt-d: no pass-through translation type"));
+        }
+        if self.cap & CAP_SLLPS_1G == 0 {
+            return Err(IommuError::Unsupported("vt-d: no pass-through type and no 1 GiB pages"));
+        }
+        let gib = self.open_below.div_ceil(GIB);
+        let tables = gib.div_ceil(512);
+        let (levels, aw) = match sagaw(self.cap) {
+            s if s & 0b010 != 0 && tables == 1 => (3, 1),
+            s if s & 0b100 != 0 && tables <= 512 => (4, 2),
+            _ => return Err(IommuError::Unsupported("vt-d: memory past the identity table's reach")),
+        };
+        let fmt = PtFormat::new(PtKind::Vtd, levels);
+        let top = if levels == 4 { Some(self.mem.alloc_page().ok_or(IommuError::NoMemory)?) } else { None };
+        let mut root = top;
+        for t in 0..tables {
+            let table = self.mem.alloc_page().ok_or(IommuError::NoMemory)?;
+            for i in 0..(gib - t * 512).min(512) {
+                wr64(self.mem, table, i as usize, fmt.upper_leaf_entry(t * LEAF_TABLE_SPAN + i * GIB, Perm::RW));
+            }
+            self.mem.clean(table, 4096);
+            match top {
+                Some(top) => wr64(self.mem, top, t as usize, fmt.table_entry(table, 2)),
+                None => root = Some(table),
+            }
+        }
+        let root = root.ok_or(IommuError::NoMemory)?;
+        self.mem.clean(root, 4096);
+        self.identity = Some((root, aw));
+        Ok((root, aw))
     }
 
     /// Write `GCMD` (enabled bits plus one-shot `extra`) and wait until `GSTS` shows `status`.
@@ -412,6 +473,13 @@ impl<M: Mmio + Send> IommuUnit for Vtd<M> {
     }
 
     fn attach(&mut self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
+        let (entry, aw) = match mode {
+            DomainMode::Bypass if !self.passes_through() => {
+                let (root_pa, aw) = self.identity_table()?;
+                (DomainMode::Translate { root_pa }, aw)
+            }
+            _ => (mode, self.aw),
+        };
         let slot = self.context_slot(dev)?;
         let did = match mode {
             DomainMode::Translate { .. } => {
@@ -419,7 +487,7 @@ impl<M: Mmio + Send> IommuUnit for Vtd<M> {
             }
             _ => DID_BYPASS,
         };
-        let e = context_entry(mode, self.aw, did);
+        let e = context_entry(entry, aw, did);
         // Not present first, so the unit never sees a half-written entry.
         wr64(self.mem, slot, 0, 0);
         wr64(self.mem, slot, 1, e[1]);
@@ -440,7 +508,8 @@ impl<M: Mmio + Send> IommuUnit for Vtd<M> {
         self.invalidate_all()
     }
 
-    fn intr_remap_enable(&mut self, x2apic: bool) -> Result<(), IommuError> {
+    fn intr_remap_enable(&mut self, ids: crate::ApicIds) -> Result<(), IommuError> {
+        let x2apic = ids.x2apic;
         self.enable_intr_remap(8, x2apic)
     }
 
@@ -448,11 +517,13 @@ impl<M: Mmio + Send> IommuUnit for Vtd<M> {
         self.seal_intr_remap()
     }
 
+    /// An entry compares the 16 bits of a bus, device and function: a function of another PCI segment would share it with its namesake here.
     fn intr_route(&mut self, rid: u32, vector: u8, dest: u32) -> Result<IntrMsi, IommuError> {
+        let rid = u16::try_from(rid).map_err(|_| IommuError::Unsupported("vt-d: the requester is on a PCI segment above 0"))?;
         let t = self.ir.as_mut().ok_or(IommuError::Unsupported("vt-d: interrupt remapping is off"))?;
         let index = (0..t.entries).find(|&i| t.used[i / 64] >> (i % 64) & 1 == 0).ok_or(IommuError::Unsupported("vt-d: out of interrupt entries"))?;
         let d = ir::Delivery { vector, dest, mode: 0, logical: false, level: false };
-        let e = ir::irte(d, rid as u16, t.x2apic);
+        let e = ir::irte(d, rid, t.x2apic);
         t.used[index / 64] |= 1 << (index % 64);
         if let Err(err) = self.set_irte(index, e) {
             if let Some(t) = self.ir.as_mut() {

@@ -115,32 +115,47 @@ fn note_image(pre: bool) -> [u8; 152] {
     b
 }
 
+/// How a spawn of `img` was refused, `None` if it was prepared.
+fn spawn_refusal(img: &[u8]) -> Option<azos_sched::spawn::SpawnError> {
+    let mem = azos_sched::process::MemSpec {
+        limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0, wide_va: false,
+    };
+    azos_sched::spawn::spawn_prepare(
+        azos_sched::spawn::ElfImage::Bytes(img),
+        azos_sched::filter::SyscallFilter::disabled(),
+        "ABIPRE.ELF",
+        None,
+        mem,
+        azos_abi::personality::PersonalityId::NATIVE,
+        false,
+        -1,
+        false,
+    )
+    .err()
+}
+
+// RVE on riscv64, an undefined bit elsewhere: no machine of ours runs it.
+azos_ktest::ktest_late! {
+    fn image_for_another_isa_refused() {
+        let mut img = note_image(false);
+        img[48] = 8;
+        match spawn_refusal(&img) {
+            Some(e) if azos_syscall::spawn::refusal(e) == azos_abi::error::Status::IsaFeature.to_syscall_ret() => Ok(()),
+            Some(_) => Err("refused, but not as IsaFeature"),
+            None => Err("an image compiled for another ISA was prepared"),
+        }
+    }
+}
+
 azos_ktest::ktest_late! {
     fn a_pre_freeze_image_is_refused_at_spawn() {
-        let spawn = |img: &[u8]| {
-            let mem = azos_sched::process::MemSpec {
-                limit: 0, locked: false, row: 0, instances: 0, huge_mib: 0, kmem_kib: 0, partition: 0, ceiling: 0,
-            };
-            azos_sched::spawn::spawn_prepare(
-                azos_sched::spawn::ElfImage::Bytes(img),
-                azos_sched::filter::SyscallFilter::disabled(),
-                "ABIPRE.ELF",
-                None,
-                mem,
-                azos_abi::personality::PersonalityId::NATIVE,
-                false,
-                -1,
-                false,
-            )
-            .err()
-        };
-        match spawn(&note_image(true)) {
+        match spawn_refusal(&note_image(true)) {
             Some(e) if azos_syscall::spawn::refusal(e) == azos_abi::error::Status::AbiVersion.to_syscall_ret() => {}
             Some(_) => return Err("a pre-freeze image was refused, but not as AbiVersion"),
             None => return Err("a pre-freeze image was prepared"),
         }
         // This ABI's note passes the note and fails with no segment to load, not as an ABI refusal.
-        if spawn(&note_image(false)) == Some(azos_sched::spawn::SpawnError::Abi) {
+        if spawn_refusal(&note_image(false)) == Some(azos_sched::spawn::SpawnError::Abi) {
             return Err("an image of this ABI was refused as another ABI's");
         }
         Ok(())

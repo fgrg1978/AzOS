@@ -49,6 +49,14 @@ operator-unsigned-key-canary = []
 operator-unsigned-key-silent-canary = []
 # operator_key.rs: a pinned signed key, or a refused signed topology, does not bar the volume's unsigned key.
 operator-volume-key-unbarred-canary = []
+# operator_rotation.rs: a handover the old key did not sign is accepted; a change is not compared with the last sequence; the new key is
+# installed though its record could not be stored; a new key that did not sign the change is accepted.
+operator-handover-unsigned-canary = []
+operator-handover-replay-canary = []
+operator-rotation-unstored-canary = []
+operator-key-unaccepted-canary = []
+# operator_rotation.rs: with the key unchanged, a number nobody signed enters the pin.
+operator-sequence-unsigned-canary = []
 # payload.rs: the panic-path payload stop takes the GPIO lock like the normal one.
 payload-panic-lock-canary = []
 # payload.rs: a refused pump stop reads as done; a refused pump write still moves the state.
@@ -99,6 +107,10 @@ estop-stop-unfenced-canary = []
 isr-latch-skipped-canary = []
 isr-latch-keeps-number-canary = []
 stop-holds-kept-canary = []
+land-taken-no-clock-canary = []
+land-cancel-uncalm-canary = []
+land-cancel-no-hold-canary = []
+land-cancel-uncentred-canary = []
 ground-hold-skipped-canary = []
 stall-record-in-tick-canary = []
 # estop.rs: the hooks an interrupt latch left pending never run.
@@ -108,6 +120,8 @@ fatal-stop-order-canary = []
 # estop.rs: a stack-canary pass latches again while the latch holds.
 stack-latch-once-canary = []
 cleared-at-canary = []
+# motor_cmd.rs: sticks held through a stop and its release drive at once.
+rc-stop-ignored-canary = []
 # motor_cmd.rs: a command granted at an earlier arming still reads as the command.
 stale-arming-canary = []
 # azos_common order.rs: the write is never looked at again after the device fence.
@@ -174,6 +188,8 @@ rx-silence-canary = []
 handoff-poshold-canary = []
 handoff-disarm-canary = []
 rc-restamp-canary = []
+rc-handover-canary = []
+handback-prior-canary = []
 # `safety.rs`'s E03 section is the `geofence` feature and `rc_link.rs`
 # exists only under `rc-input` in the real crate; on here so the suite tests
 # both (the files are pulled in by `#[path]`).

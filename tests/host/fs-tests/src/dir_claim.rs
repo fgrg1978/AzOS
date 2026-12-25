@@ -51,7 +51,7 @@ fn hook() {
     }
 }
 
-fn race<RA: Send + 'static, RB: Send + 'static>(
+pub(crate) fn race<RA: Send + 'static, RB: Send + 'static>(
     park_on_pending: bool,
     a: impl FnOnce() -> RA + Send + 'static,
     b: impl FnOnce() -> RB + Send + 'static,

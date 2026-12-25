@@ -590,6 +590,7 @@ azos_ktest::ktest_late! {
 // reads the source for it).
 static DB_REF: azos_sync::SpinLock<[[u8; 512]; 2]> = azos_sync::SpinLock::new([[0; 512]; 2]);
 static DB_SECTOR_B: AtomicU32 = AtomicU32::new(0);
+static DB_BADGE: AtomicU32 = AtomicU32::new(0);
 static DB_BAD: AtomicU32 = AtomicU32::new(0);
 static DB_READS: AtomicU32 = AtomicU32::new(0);
 static DB_DONE: AtomicU32 = AtomicU32::new(0);
@@ -597,9 +598,10 @@ const DB_ROUNDS: u32 = 48;
 
 fn db_reader(which: usize) {
     let sector = if which == 0 { 0 } else { DB_SECTOR_B.load(Ordering::SeqCst) as u64 };
+    let badge = DB_BADGE.load(Ordering::SeqCst);
     let mut buf = [0u8; 512];
     for _ in 0..DB_ROUNDS {
-        if azos_syscall::block_host::block_io(1, false, sector, buf.as_mut_slice().into()).is_err() {
+        if azos_syscall::block_host::block_io(badge, false, sector, buf.as_mut_slice().into()).is_err() {
             DB_BAD.fetch_add(1, Ordering::SeqCst);
             break;
         }
@@ -624,18 +626,19 @@ azos_ktest::ktest_late! {
             return Ok(());
         }
         // Two sectors with different bytes, as the device holds them.
-        // Partition 0 (badge 1), sectors named relative to it.
-        let Some((start, plen)) = azos_drv_block::partition::partition(0) else {
+        // The first partition of a GPT, sectors named relative to it.
+        let (Some((start, plen)), Some(guid)) = (azos_drv_block::partition::partition(0), azos_drv_block::partition::guid(0)) else {
             return Ok(());
         };
+        DB_BADGE.store(azos_devif::block::badge_of_guid(&guid), Ordering::SeqCst);
         let mut a = [0u8; 512];
-        if azos_drv_block::blkdev::read_raw(start, 1, &mut a).is_err() {
+        if azos_drv_block::blkdev::read_raw(azos_drv_block::registry::Disk::Boot, start, 1, &mut a).is_err() {
             return Err("the partition's first sector could not be read");
         }
         let mut b = [0u8; 512];
         let mut found = 0u32;
         for sec in 1u64..256.min(plen) {
-            if azos_drv_block::blkdev::read_raw(start + sec, 1, &mut b).is_err() {
+            if azos_drv_block::blkdev::read_raw(azos_drv_block::registry::Disk::Boot, start + sec, 1, &mut b).is_err() {
                 return Err("a sector could not be read");
             }
             if b != a {

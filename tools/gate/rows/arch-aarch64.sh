@@ -131,6 +131,8 @@ aarch64_kernel_row() { # aarch64_kernel_row <label> <machine-extra> <expected en
     # GICv2 boot prints in their place (`irqchip_probe`/`irqchip_init`/
     # `irq_routing_init` in kernel/src/entry/aarch64/boot_hooks.rs).
     local gicm=("[GIC] MMIO mapped: GICD=0x8000000 GICR=0x80a0000")
+    local gicd="${gicm[0]#*GICD=}"
+    gicm+=("[GIC] device tree names a GICv3: GICD=${gicd%% *}")
     if [ "$gic" = 2 ]; then
         gicm=("[GIC] device tree names a GICv2: GICD=0x8000000 (+0x10000) GICC=0x8010000 (+0x10000)" \
               "[GIC] GICv2 MMIO mapped: GICD=0x8000000 GICC=0x8010000, GICD_PIDR2 architecture revision 2" \
@@ -281,6 +283,7 @@ par "aarch64 kernel boots (EL2)"        aarch64_kernel_row "aarch64 kernel boots
 
 # gate-slot: aarch64_kernel_boots_gicv2 10
 gate_rows_aarch64_kernel_boots_gicv2() {
+
 # ── GICv2 (Cortex-A15 GIC): the same kernel on QEMU `virt,gic-version=2` ──
 #
 # The Raspberry Pi 5's controller is a GIC-400 (GICv2: MMIO distributor and CPU
@@ -315,7 +318,75 @@ par "aarch64 kernel boots (GICv2)" aarch64_kernel_row "aarch64 kernel boots (GIC
 # kernel return after a syscall fail; both stop the boot or the user rows long
 # before this marker. `CONFIG_A64_PAUTH_PROC_KEYS=n` reads proc-keys=false and
 # this row goes red on the marker. Needs booting (not run when written).
+# The same machine with no ITS: its window is a hole of the map there, so a kernel that takes the ITS address as a
+# constant faults on the first register instead of reading the tree.
+par "aarch64: no ITS in the tree" aarch64_kernel_row "aarch64: no ITS in the tree" ",its=off" 1 2 "max,pauth=on" "[ITS] none: the device tree names no ITS"
 par "aarch64 pac: per-process keys" aarch64_kernel_row "aarch64 pac: per-process keys" "" 1 4 "max,pauth=on" "[CFI] aarch64 pac-ret=true proc-keys=true"
+# The same Image as BOOTAA64.EFI (Kconfig A64_EFI_ENTRY, arch/uefi), from an ESP under edk2. `tree`: acpi=off, so the
+# firmware publishes its device tree. `acpi`: the firmware gives ACPI tables only and the application makes the tree.
+# Either way the kernel must reach the scheduler; from ACPI, with both CPUs and the host bridge the tree describes.
+# `moves`: the application built with KASLR_PHYSICAL draws the frames; two of at most four boots must differ in where
+# the kernel says its image lies.
+A64_EFI_SMP=2
+a64_efi_boot() { # a64_efi_boot <machine> <firmware> <log>
+    local pid i=0
+    "$QEMU_A64" -M "$1" -cpu max,pauth=on -smp "$A64_EFI_SMP" -m 1G -nographic -net none \
+        -drive "if=pflash,format=raw,readonly=on,file=$2" -device virtio-rng-pci \
+        -drive "if=none,id=esp,format=raw,file=fat:rw:$ROW_DIR/esp" -device virtio-blk-pci,drive=esp </dev/null >"$3" 2>&1 &
+    pid=$!
+    while [ "$i" -lt 240 ] && kill -0 "$pid" 2>/dev/null; do
+        grep -aqE 'Starting scheduler on boot CPU|\[EFI\] refusing to boot|KERNEL PANIC|\[FATAL\]' "$3" && break
+        i=$((i + 1)); sleep 0.5
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+}
+a64_efi_started() { # a64_efi_started <EL> <log>
+    grep -aqF '[EFI] AzOS: leaving the firmware' "$2" && grep -aqF "[BOOT] Entered at: EL$1" "$2" \
+        && grep -aqF 'Starting scheduler on boot CPU' "$2" && ! grep -aqE 'FAILED:|KERNEL PANIC|\[FATAL\]' "$2"
+}
+a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|moves>
+    local label="$1" el="$2" mode="$3" mach="virt,gic-version=3" out log i first="" at code feats=aarch64-app
+    printf "  %-26s" "${label}..."
+    a64_kernel_check || return
+    code="$(make -s print-A64_EFI_CODE)"
+    if [ ! -f "$code" ]; then skip_row; echo "skipped (no edk2-aarch64-code.fd beside QEMU: set A64_EFI_CODE)"; return; fi
+    [ "$mode" = moves ] && feats="$feats,place-random,seed-required"
+    log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; mkdir -p "$CI_LOG_DIR" "$ROW_DIR/esp/EFI/BOOT"; rm -f "$log"
+    cp "$A64_IMG" "$ROW_DIR/Image" && python3 "$REPO_ROOT/arch/uefi/boot/payload_digest.py" "$ROW_DIR/Image" || { bad; echo "      not built: $A64_IMG"; return; }
+    if ! out="$(cd "$REPO_ROOT" && env -u CARGO_BUILD_RUSTFLAGS RUSTFLAGS='-C debuginfo=0 -C link-arg=/fixed:no' \
+            AZOS_EFI_PAYLOAD="$ROW_DIR/Image" CARGO_TARGET_DIR="$ROW_DIR/target" \
+            "$CARGO" build --release -p azos_uefi --bin azos-efi-aarch64 --features "$feats" --target aarch64-unknown-uefi 2>&1)" \
+       || ! cp "$ROW_DIR/target/aarch64-unknown-uefi/release/azos-efi-aarch64.efi" "$ROW_DIR/esp/EFI/BOOT/BOOTAA64.EFI"; then
+        bad; printf '%s\n' "$out" | tail -20 | sed 's/^/      /'; return
+    fi
+    [ "$mode" = acpi ] || mach="$mach,acpi=off"
+    [ "$el" = 2 ] && mach="$mach,virtualization=on"
+    par_ready
+    if [ "$mode" = moves ]; then
+        for i in 1 2 3 4; do
+            a64_efi_boot "$mach" "$code" "$log"
+            if ! a64_efi_started "$el" "$log"; then
+                bad; echo "      boot $i did not reach the scheduler from UEFI; log kept: $log"; return
+            fi
+            at="$(sed -n 's/.*\[MM\] Kernel image mapped at 0x[0-9a-f]* onto \(0x[0-9a-f]*\).*/\1/p' "$log" | sed -n 1p)"
+            if [ -z "$at" ]; then bad; echo "      the kernel did not say where its image lies; log kept: $log"; return; fi
+            if [ -n "$first" ] && [ "$at" != "$first" ]; then ok; echo "      image at $first, then $at"; rm -f "${log:?}"; return; fi
+            first="${first:-$at}"
+        done
+        bad; echo "      four boots put the image at $first; log kept: $log"; return
+    fi
+    a64_efi_boot "$mach" "$code" "$log"
+    if [ "$mode" = acpi ] && { ! grep -aqF '[EFI] no device tree: the kernel gets one made from the ACPI tables' "$log" \
+            || ! grep -aqE "\[DTB\] Parsed FDT.*\($A64_EFI_SMP CPUs\)" "$log" || ! grep -aqE '\[PCI\] host bridge: ECAM 0x[0-9a-f]+ \(dtb\)' "$log"; }; then
+        bad; echo "      the tree made from ACPI lacks the CPUs or the host bridge; log kept: $log"
+    elif a64_efi_started "$el" "$log"; then
+        ok; rm -f "$log"
+    else bad; echo "      the kernel did not reach the scheduler from UEFI; log kept: $log"; fi
+}
+par "aarch64: UEFI boot (EL1)" a64_efi_row "aarch64: UEFI boot (EL1)" 1 tree
+par "aarch64: UEFI boot (EL2)" a64_efi_row "aarch64: UEFI boot (EL2)" 2 tree
+par "aarch64: UEFI random frames" a64_efi_row "aarch64: UEFI random frames" 1 moves
+par "aarch64: UEFI boot (ACPI)" a64_efi_row "aarch64: UEFI boot (ACPI)" 1 acpi
 } # gate rows
 
 # gate-slot: sysimage_row 30
@@ -615,16 +686,11 @@ records_logd_row() { # records_logd_row <riscv64|aarch64> <pass|stale>
     if [ "$isa" = riscv64 ]; then
         if ! kbuild "qemu,captest-row"; then bad; echo "      riscv64 kernel (--features qemu,captest-row) did not build"; return; fi
         cp "$KERNEL" "$kernel"
-        rm -f $AZOS_OUT/build/disk-captest.img
-        make_disk $AZOS_OUT/build/disk-captest.img
-        cp $AZOS_OUT/build/disk-captest.img "$disk"
+        row_disk $AZOS_OUT/build/disk-captest.img "$disk"
     else
         if ! a64_kbuild "qemu,captest-row"; then bad; echo "      aarch64 kernel (--features qemu,captest-row) did not build"; return; fi
         cp "$A64_IMG" "$kernel"
-        if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
+        row_disk $AZOS_OUT/build/disk-aarch64-captest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return; }
     fi
     par_ready
     OTAE2E_APPEND="canary=record-telemetry-event"; [ "$mode" = stale ] && OTAE2E_APPEND="canary=record-stale,record-telemetry-event"
@@ -743,24 +809,33 @@ pkgup_tool() {
     py="$(sh tools/build/pick_python.sh "${AZOS_PYTHON:-}" "$AZOS_OUT/venv/build/bin/python")"
     "$py" "$@" || { echo "$1 ${2:-} failed ($py)" >&2; return 1; }
 }
-pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
-    local isa="$1" mode="$2" label feats="qemu"
+# remove: the package installed, `azpkg list` names it as its signed metadata says, `azpkg remove ID` unstages it, the
+# list is empty, and the next boot applies nothing and starts no PKGHELLO.ELF. keep, its control: the same without the
+# remove, so the package is applied and its program starts.
+pkgup_row() { # pkgup_row <riscv64|aarch64|x86_64> <upgrade|floor|control|remove|keep>
+    local isa="$1" mode="$2" label feats="qemu,CONFIG_PKG_VOLUME=y"
     case "$mode" in
-        upgrade) label="$isa: pkg outdated and upgrade" ;;
-        floor)   label="$isa: package below its floor refused"; feats="qemu,CONFIG_PKG_SEC_FLOOR_ENFORCE=y" ;;
+        upgrade) label="$isa: azpkg outdated and upgrade" ;;
+        floor)   label="$isa: package below its floor refused"; feats="$feats,CONFIG_PKG_SEC_FLOOR_ENFORCE=y" ;;
+        remove)  label="$isa: package removed from the shell" ;;
+        keep)    label="$isa: package removed from the shell, control" ;;
         *)       label="$isa: below-floor control" ;;
     esac
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
-    local work="$CI_LOG_DIR/pkgup-$isa-$mode" kimg disk fifo log1 log2
+    local work="$CI_LOG_DIR/pkgup-$isa-$mode" kimg disk fifo log1 log2 id
     rm -rf "$work"; mkdir -p "$work/tftp"
     kimg="$work/kernel"; disk="$work/disk.img"; fifo="$work/in.fifo"; log1="$work/boot1.log"; log2="$work/boot2.log"
     if [ "$isa" = riscv64 ]; then
         kbuild "$feats" || { bad; echo "      riscv64 kernel ($feats) did not build"; return; }
-        cp "$KERNEL" "$kimg"; rm -f $AZOS_OUT/build/disk-sh.img; make_disk $AZOS_OUT/build/disk-sh.img; cp $AZOS_OUT/build/disk-sh.img "$disk"
+        cp "$KERNEL" "$kimg"; row_disk $AZOS_OUT/build/disk-sh.img "$disk"
+    elif [ "$isa" = x86_64 ]; then
+        local xfeats="${feats#qemu}"
+        x86_kbuild "${xfeats#,}" "$kimg" || { bad; echo "      x86_64 kernel ($feats) did not build"; return; }
+        row_disk "$AZOS_OUT/build/disk-x86_64.img" "$disk"
     else
         a64_kbuild "$feats" || { bad; echo "      aarch64 kernel ($feats) did not build"; return; }
-        cp "$A64_IMG" "$kimg"; rm -f $AZOS_OUT/build/disk-aarch64-sh.img; make_disk $AZOS_OUT/build/disk-aarch64-sh.img; cp $AZOS_OUT/build/disk-aarch64-sh.img "$disk"
+        cp "$A64_IMG" "$kimg"; row_disk $AZOS_OUT/build/disk-aarch64-sh.img "$disk"
     fi
     PKGUP_SELECT="${feats#qemu}"; PKGUP_SELECT="${PKGUP_SELECT#,}"
     if ! pkgup_volume "$isa" "$disk" "$work" >"$work/prepare.log" 2>&1; then
@@ -769,26 +844,30 @@ pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
     mkfifo "$fifo" || { bad; echo "      mkfifo failed"; return; }
     par_ready
     OTABUN_LOG="$log1"
-    # Boot 1: install the old build; `pkg outdated`; upgrade it (upgrade mode).
+    # Boot 1: install the old build; `azpkg outdated`; upgrade it (upgrade mode).
     otabun_qemu "$isa" "$kimg" "$disk" "$log1" "$fifo" "$work/tftp" || { bad; echo "      QEMU did not start (log: $log1)"; return; }
     exec 9>"$fifo"
     if ! otae2e_wait "$log1" 'azos\$ ' 150 || ! otae2e_wait "$log1" '\[pkgd\] AzOS package installer' 90; then
         exec 9>&-; otae2e_stop; bad; echo "      boot 1: the shell or the installer never came up (log: $log1)"; return
     fi
-    otabun_cmd "pkg fetch" 'installed: package|refused: ' 60
+    otabun_cmd "azpkg fetch" 'installed: package|refused: ' 60
     if ! grep -aq 'installed: package' "$log1"; then
         exec 9>&-; otae2e_stop; bad; echo "      the old build was not installed: $(grep -a 'refused: ' "$log1" | tr -d '\r' | sed -n '$p') (log: $log1)"; return
     fi
-    otabun_cmd "pkg outdated" '[0-9]+ behind, [0-9]+ below' 60
+    if [ "$mode" = remove ] || [ "$mode" = keep ]; then
+        pkgup_remove_row "$isa" "$mode" "$kimg" "$disk" "$fifo" "$work" "$log1" "$log2"
+        return
+    fi
+    otabun_cmd "azpkg outdated" '[0-9]+ behind, [0-9]+ below' 60
     if ! grep -aqE 'pkg-hello +1\.0\.0 +2\.0\.0 +behind; below security floor 1\.5\.0' "$log1" \
        || ! grep -aqE '1 behind, 1 below their security floor' "$log1"; then
-        exec 9>&-; otae2e_stop; bad; echo "      pkg outdated did not report the package behind and below its floor:"
+        exec 9>&-; otae2e_stop; bad; echo "      azpkg outdated did not report the package behind and below its floor:"
         grep -a 'pkg-hello\|behind\|refused' "$log1" | tr -d '\r' | sed -n '1,6p' | sed 's/^/        /'; echo "      log kept: $log1"; return
     fi
     if [ "$mode" = upgrade ]; then
-        otabun_cmd "pkg upgrade --all" 'upgraded pkg-hello|refused pkg-hello' 90
+        otabun_cmd "azpkg upgrade --all" 'upgraded pkg-hello|refused pkg-hello' 90
         if ! grep -aqE 'upgraded pkg-hello 1\.0\.0 -> 2\.0\.0' "$log1"; then
-            exec 9>&-; otae2e_stop; bad; echo "      pkg upgrade --all did not upgrade the package (log: $log1)"; return
+            exec 9>&-; otae2e_stop; bad; echo "      azpkg upgrade --all did not upgrade the package (log: $log1)"; return
         fi
     fi
     exec 9>&-; otae2e_stop
@@ -804,7 +883,7 @@ pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
     case "$mode" in
         upgrade)
             # The new build runs, is not below its floor, and the report says current.
-            otabun_cmd "pkg outdated" '[0-9]+ behind, [0-9]+ below' 60
+            otabun_cmd "azpkg outdated" '[0-9]+ behind, [0-9]+ below' 60
             if grep -aq 'below its security floor' "$log2" || ! grep -aq '\[compmgr\] start PKGHELLO.ELF' "$log2" \
                || ! grep -aqE '0 behind, 0 below their security floor' "$log2"; then
                 exec 9>&-; otae2e_stop; bad; echo "      the upgraded package did not start current (log: $log2)"; return
@@ -819,9 +898,61 @@ pkgup_row() { # pkgup_row <riscv64|aarch64> <upgrade|floor|control>
         *)
             if grep -aq 'security floor' "$log2" || ! grep -aq '\[compmgr\] start PKGHELLO.ELF' "$log2"; then
                 exec 9>&-; otae2e_stop; bad; echo "      with the option off the program did not start (log: $log2)"; return
+            fi
+            # The installer removes what it staged, and says so.
+            otabun_cmd "azpkg list" '[0-9a-f]{64}' 60
+            id="$(grep -aoE '[0-9a-f]{64}' "$log2" | sed -n '$p')"
+            otabun_cmd "azpkg remove $id" 'removed: package|refused: |failed' 60
+            if [ -z "$id" ] || ! grep -aqE "removed: package $(printf '%s' "$id" | cut -c1-16)" "$log2"; then
+                exec 9>&-; otae2e_stop; bad; echo "      pkg remove did not remove the package (log: $log2)"; return
             fi ;;
     esac
     exec 9>&-; otae2e_stop
+    ok; rm -rf "$work"
+}
+# The rest of `pkgup_row` for remove and keep, after boot 1 installed the old build. The id is the host's reading of the
+# signed file QEMU's TFTP server gave (`azpkg.py inspect`).
+pkgup_remove_row() { # <isa> <remove|keep> <kernel> <disk> <fifo> <work> <log1> <log2>
+    local isa="$1" mode="$2" kimg="$3" disk="$4" fifo="$5" work="$6" log1="$7" log2="$8" id listed
+    id="$(pkgup_tool tools/image/azpkg.py inspect "$work/tftp/ACMEV1.PKG" | sed -n 's/^id  *\([0-9a-f]\{64\}\)$/\1/p')"
+    if [ -z "$id" ]; then
+        exec 9>&-; otae2e_stop; bad; echo "      azpkg.py inspect gave no id for ACMEV1.PKG"; return
+    fi
+    listed="pkg-hello +1\.0\.0 +$id"
+    if ! otabun_cmd "azpkg list" "$listed" 60; then
+        exec 9>&-; otae2e_stop; bad; echo "      azpkg list did not name pkg-hello 1.0.0 by its signed metadata (log: $log1)"; return
+    fi
+    if [ "$mode" = remove ] && ! { otabun_cmd "azpkg remove $id" 'removed: package|refused: ' 60 && grep -aq 'removed: package' "$log1"; }; then
+        exec 9>&-; otae2e_stop; bad; echo "      azpkg remove did not unstage it: $(grep -a 'refused: ' "$log1" | tr -d '\r' | sed -n '$p') (log: $log1)"; return
+    fi
+    otabun_type "azpkg list" 2>/dev/null
+    otabun_cmd 'echo listed-$?' 'listed-[0-9]' 60
+    local want=2; [ "$mode" = remove ] && want=1
+    if [ "$(grep -acE "$listed" "$log1")" != "$want" ]; then
+        exec 9>&-; otae2e_stop; bad; echo "      the second azpkg list does not show what the remove left (log: $log1)"; return
+    fi
+    exec 9>&-; otae2e_stop
+    # Boot 2: what is staged is applied, and nothing is when the remove ran.
+    OTABUN_LOG="$log2"
+    mkfifo "$fifo.2" 2>/dev/null
+    otabun_qemu "$isa" "$kimg" "$disk" "$log2" "$fifo.2" "$work/tftp" || { bad; echo "      QEMU did not start (log: $log2)"; return; }
+    exec 9>"$fifo.2"
+    otae2e_wait "$log2" 'azos\$ ' 150
+    otabun_cmd 'echo booted-$?' 'booted-[0-9]' 30
+    sleep 5
+    local applied=0 started=0
+    grep -aq '\[PKG\] 1 package(s) applied' "$log2" && applied=1
+    grep -aq '\[compmgr\] start PKGHELLO.ELF' "$log2" && started=1
+    exec 9>&-; otae2e_stop
+    if otae2e_trap "$log2"; then
+        bad; echo "      boot 2 trapped (log: $log2)"; return
+    fi
+    if [ "$mode" = remove ] && [ "$applied$started" != 00 ]; then
+        bad; echo "      the removed package was applied ($applied) or its program started ($started) (logs: $log1 $log2)"; return
+    fi
+    if [ "$mode" = keep ] && [ "$applied$started" != 11 ]; then
+        bad; echo "      without the remove the package was not applied ($applied) or did not start ($started) (log: $log2)"; return
+    fi
     ok; rm -rf "$work"
 }
 } # gate rows
@@ -839,9 +970,7 @@ aarch64_sdktest_row() { # aarch64_sdktest_row <label> <PASS|CANARY|PROCESS>
     rm -f "$log"
     a64_kbuild "$feats" || return
     a64_kernel_check || return
-    rm -f $AZOS_OUT/build/disk-aarch64-sdktest.img
-    make_disk $AZOS_OUT/build/disk-aarch64-sdktest.img
-    cp "$A64_IMG" "$img"; cp $AZOS_OUT/build/disk-aarch64-sdktest.img "$dimg"
+    cp "$A64_IMG" "$img"; row_disk $AZOS_OUT/build/disk-aarch64-sdktest.img "$dimg"
     par_ready
     while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
     # A std program draws on the entropy pool (`HashMap`'s keys); the device
@@ -907,6 +1036,50 @@ par_row wait_handle_row "aarch64 wait: by handle"          arm qemu ok
 
 # gate-slot: aarch64_ota_bad_update_rolls_back 20
 gate_rows_aarch64_records_read_back_from_logd() {
+# ── A bus error under a ring-3 driver ends that driver ──────────────────────
+#
+# captest holds fw_cfg's window. The row boots it with QEMU's own device
+# tree, fw_cfg moved to 0x0b000000, where the machine decodes nothing: the
+# load takes a synchronous external abort (ESR FSC 0x10). captest alone ends,
+# with `HardwareError`, and logd goes on writing. With fw_cfg in its place
+# the same load reads its signature, in every captest boot. TCG: the abort
+# is the emulator's. Mutation: name FSC 0x10 `Access` (arch/aarch64/src/trap.rs).
+bus_error_row() {
+    printf "  %-26s" "aarch64: a bus error ends its task..."
+    mkdir -p "$CI_LOG_DIR"
+    local work="$CI_LOG_DIR/bus-error" log dtb node=/fw-cfg@9020000
+    rm -rf "${work:?}"; mkdir -p "$work"; log="$work/boot.log"; dtb="$work/hole.dtb"
+    if ! a64_kbuild "qemu,captest-row"; then bad; echo "      aarch64 kernel (--features qemu,captest-row) did not build"; return; fi
+    cp "$A64_IMG" "$work/kernel"
+    if ! row_disk $AZOS_OUT/build/disk-aarch64-captest.img "$work/disk.img"; then
+        bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
+    fi
+    "$QEMU_A64" --tcg -M "virt,gic-version=3,dumpdtb=$dtb" -cpu max,pauth=on -smp 4 -nographic >/dev/null 2>&1
+    if ! fdtget "$dtb" "$node" compatible 2>/dev/null | grep -q fw-cfg || ! fdtput -t x "$dtb" "$node" reg 0 b000000 0 18; then
+        bad; echo "      QEMU's device tree has no $node"; return
+    fi
+    par_ready
+    "$QEMU_A64" --tcg -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$work/kernel" -dtb "$dtb" -no-reboot \
+        -global virtio-mmio.force-legacy=false \
+        -drive file="$work/disk.img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+    OTAE2E_PID=$!
+    local why=""
+    if ! otae2e_wait "$log" "\[TRAP\] Killing user task '[^']*' \(tid [0-9]+\): |the read-only device answers" 240; then
+        why="captest never read the window"
+    elif ! grep -aqE '\[TRAP\] Killing user task .*: HardwareError' "$log"; then
+        why="the load did not end captest with HardwareError"
+    elif ! otae2e_wait "$log" '\[logd\] two periods on the volume' 180; then
+        why="logd stopped writing: the bus error was not captest's alone"
+    fi
+    otae2e_stop
+    otae2e_trap "$log" && why="the bus error stopped the kernel"
+    if [ -n "$why" ]; then
+        bad; echo "      $why:"; grep -aE 'CAPTEST\] reading|answers|TRAP\]|FATAL|PANIC' "$log" | tr -d '\r' | sed -n '1,8s|^|        |p'
+        echo "      log kept: $log"; return
+    fi
+    ok; rm -rf "${work:?}"
+}
+par "aarch64: a bus error ends its task" bus_error_row
 par "aarch64: records read back from logd" records_logd_row aarch64 pass
 par "aarch64: records logd drops a stale sequence" records_logd_row aarch64 stale
 par "aarch64: sealed security log verified" seclog_row aarch64 pass
@@ -920,7 +1093,7 @@ par "aarch64: reference auditor off" audref_row aarch64 off
 
 # gate-slot: aarch64_pkg_outdated_and_upgrade 10
 gate_rows_aarch64_pkg_outdated_and_upgrade() {
-    par "aarch64: pkg outdated and upgrade" pkgup_row aarch64 upgrade
+    par "aarch64: azpkg outdated and upgrade" pkgup_row aarch64 upgrade
 } # gate rows
 
 # gate-slot: aarch64_package_below_its_floor_refused 10
@@ -931,6 +1104,12 @@ gate_rows_aarch64_package_below_its_floor_refused() {
 # gate-slot: aarch64_below_floor_control 10
 gate_rows_aarch64_below_floor_control() {
     par "aarch64: below-floor control" pkgup_row aarch64 control
+} # gate rows
+
+# gate-slot: aarch64_package_removed_from_the_shell 10
+gate_rows_aarch64_package_removed_from_the_shell() {
+    par "aarch64: package removed from the shell" pkgup_row aarch64 remove
+    par "aarch64: package removed from the shell, control" pkgup_row aarch64 keep
 } # gate rows
 
 # gate-slot: aarch64_watchdog_wired 50
@@ -975,6 +1154,9 @@ hyp_bhb_row() {
         grep -E 'FAIL|error' <<<"$out" | sed -n '1,8s/^/      /p'; fi
 }
 host_job hyp_bhb_row "hyp: BHB no indirect branch at EL2 (build)"
+# A device window takes any leaf already at its address, RAM included.
+host_job host_canary_row "mmio: window over other memory canary" syscall-tests mmio-any-leaf-canary \
+    a_device_window_over_another_frame_is_refused_whole
 host_job mutant_row "hv (arm): block address from the linear map canary" a64-hv-block-pa-linear
 host_job mutant_row "hv (arm): MMU-off word read stale canary" a64-hv-mmuoff-stale-read
 host_job mutant_row "hv (arm): MMU-off words share a line canary" a64-hv-mmuoff-shared-granule
@@ -1172,6 +1354,7 @@ gate_rows_ktest_hotplug_arm() {
     par "ktest hotplug coming back canary (arm)" ktest_row_hotplug "ktest hotplug coming back canary (arm)" arm "" "hotplug_cpu_coming_back_is_waited_for" "canary=rcu-back-unseen"
     par "ktest hotplug stop window wake canary (arm)" ktest_row_hotplug "ktest hotplug stop window wake canary (arm)" arm "" "hotplug_deferred_wake_in_the_stop_window_runs" "canary=hotplug-wake-list-skip"
     par "ktest hotplug timer canary (arm)" ktest_row_hotplug "ktest hotplug timer canary (arm)" arm "" "hotplug_deadline_outlives_its_cpu" "canary=hotplug-timers-stay"
+    par "ktest hotplug second stop watcher canary (arm)" ktest_row_hotplug "ktest hotplug second stop watcher canary (arm)" arm "" "hotplug_second_stop_watcher_comes_back" "canary=stop-peer-blind"
 } # gate rows
 
 # gate-slot: pi_heap_hold_row 30
@@ -1236,12 +1419,9 @@ gate_rows_a64clk_cntvoff_row() {
         if ! a64_kbuild "qemu,a64clk-cntvoff-canary,captest-row"; then
             bad; echo "      the aarch64 kernel (--features qemu,a64clk-cntvoff-canary) did not build"; return
         fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
-        fi
         local log="$CI_LOG_DIR/a64clk-cntvoff.log"; rm -f "$log"
         local kimg="$CI_LOG_DIR/a64clk-cntvoff.img" disk="$CI_LOG_DIR/a64clk-cntvoff-disk.img"
-        cp "$A64_IMG" "$kimg"; cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
+        cp "$A64_IMG" "$kimg"; row_disk $AZOS_OUT/build/disk-aarch64-captest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return; }
         # `virtualization=on`: the kernel enters at EL2 and `_azos_drop_to_el1`
         # is what leaves CNTVOFF_EL2 nonzero under the canary feature.
         par_ready
@@ -1347,8 +1527,9 @@ gate_rows_iommu_a_second_nvme_is_blocked_aarch64() {
 
 # gate-slot: iommu_net_row_aarch64 31
 gate_rows_iommu_pool_row_aarch64() {
-    iommu_pool_row_aarch64() { # iommu_pool_row_aarch64 <label> <PASS|CANARY>
-        local label="$1" expect="$2" feats="qemu,pci,dhcp-smoke" cfg
+    iommu_pool_row_aarch64() { # iommu_pool_row_aarch64 <label> <PASS|CANARY> [virtio: a virtio-iommu, not the SMMU]
+        local label="$1" expect="$2" feats="qemu,pci,dhcp-smoke" cfg machine=iommu=smmuv3 flavour=smmuv3 UNIT_DEV=""
+        [ "${3:-}" != virtio ] || { machine=highmem=on; flavour=virtio-iommu; UNIT_DEV=virtio-iommu-pci; feats="$feats,iommu-virtio"; }
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         cfg="$(gate_config_plus a64 iommu-pool-aarch64-$expect CONFIG_DEVICE_FAIL_CLOSED=y CONFIG_IOMMU_DOMAINS=1)" \
@@ -1356,11 +1537,12 @@ gate_rows_iommu_pool_row_aarch64() {
         local AARCH64_CONFIG="$cfg"
         a64_kbuild "$feats" || { bad; echo "      $feats aarch64 kernel ($cfg) did NOT build (row not run)"; return; }
         a64_kernel_check || return
-        local log="$CI_LOG_DIR/iommu-pool-aarch64-$expect.log" SECOND_NIC=1 BOOT_CANARY=""
+        local log="$CI_LOG_DIR/iommu-pool-aarch64-$flavour-$expect.log" SECOND_NIC=1 BOOT_CANARY=""
         [ "$expect" = CANARY ] && BOOT_CANARY=iommu-fail-open
-        pci_net_dhcp_boot_aarch64 "$log" iommu=smmuv3
-        iommu_pool_verdict "$log" smmuv3 "$expect" "AARCH64-TRAP\] unhandled"
+        pci_net_dhcp_boot_aarch64 "$log" "$machine"
+        iommu_pool_verdict "$log" "$flavour" "$expect" "AARCH64-TRAP\] unhandled"
     }
+    par "aarch64 iommu: virtio-iommu confines" iommu_pool_row_aarch64 "aarch64 iommu: virtio-iommu confines" PASS virtio
     par "aarch64 iommu: a function past the domain pool is blocked" iommu_pool_row_aarch64 "aarch64 iommu: a function past the domain pool is blocked" PASS
     par "aarch64 iommu: domain pool fail open canary" iommu_pool_row_aarch64 "aarch64 iommu: domain pool fail open canary" CANARY
 } # gate rows
@@ -1375,4 +1557,64 @@ gate_rows_ram_sweep_aarch64() {
     for ram_mib in min 128 512 1024 3072 4096 6144 16384 below-min; do
         par -s "ram sweep: aarch64 $ram_mib" preset_boot_row generic aarch64 tcg "" "$ram_mib"
     done
+} # gate rows
+
+# gate-slot: aarch64_kernel_build 10
+gate_rows_aarch64_kernel_build() {
+if ci_row_begin "aarch64 kernel (build)"; then
+printf "  %-26s" "aarch64 kernel (build)..."
+# `env -u RUSTFLAGS`, NOT `RUSTFLAGS=""` like the arch-crate row above: cargo
+# gives an environment RUSTFLAGS — even an empty one — precedence over
+# `build.rustflags`, so `RUSTFLAGS=""` silently drops the linker script and the
+# link fails on `undefined symbol: _stack_end`. (Written that way first, 21 Sep.)
+local a64k_out a64k_diagnostic a64k_rc=0
+a64k_out="$(env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$AARCH64_CONFIG" "$CARGO" build --release --target aarch64-unknown-none-softfloat \
+        -p azos_kernel \
+        --config 'build.rustflags=["-C","link-arg=-Tarch/aarch64/boot/linker-aarch64.ld"]' 2>&1)" || a64k_rc=$?
+a64k_diagnostic="$(a64_first_diagnostic "$a64k_out")"
+if [ "$a64k_rc" -eq 0 ] && [ -z "$a64k_diagnostic" ] && [ -f "$A64_KERNEL" ]; then
+    # ── ELF → arm64 Image (task 1) ──────────────────────────────────────────
+    # `boot.S`'s `_start` opens with the 64-byte arm64 Linux boot-protocol
+    # header (Documentation/arch/arm64/booting.rst); a flat `objcopy -O
+    # binary` of the ELF reproduces that header at file offset 0, which is
+    # what QEMU's `-kernel` loader and U-Boot `booti` both recognise as an
+    # Image (as opposed to a bare ELF `-kernel` load, where x0 is always 0 —
+    # established empirically this task, not assumed).
+    A64_OBJCOPY="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
+    if [ -x "$A64_OBJCOPY" ] && python3 tools/lint/a53_843419.py --quiet "$A64_KERNEL" \
+       && "$A64_OBJCOPY" -O binary "$A64_KERNEL" "$A64_IMG" 2>/dev/null \
+       && [ -f "$A64_IMG" ]; then
+        # No --features: an empty `.features`, as `kbuild ""` writes.
+        builtin printf '\n' >"${A64_IMG}.features"
+        # Header sanity, independent of a QEMU boot: magic, code0, image_size
+        # and text_offset against the ELF (tools/gate/image_header.py; riscv64's
+        # twin is `image_header_row`).
+        if a64_hdr="$(python3 tools/gate/image_header.py arm "$A64_KERNEL" "$A64_IMG" 2>&1)"; then
+            ok
+        else
+            bad; printf '%s\n' "$a64_hdr" | sed 's|^|      |'
+        fi
+    else
+        bad; echo "      llvm-objcopy not found or ELF -> .img failed: $A64_OBJCOPY"
+    fi
+else
+    bad; echo "      the aarch64 kernel did NOT build"
+    printf '%s\n' "${a64k_diagnostic:-$a64k_out}"
+fi
+else
+    # Skipped (CI_TIER=rows): the rows below still boot this kernel, the
+    # default feature set. A deferred build of the same set, made only if one
+    # of them is kept (see ci_kb_defer).
+    a64_kbuild "" || true
+fi; ci_row_end
+} # gate rows
+
+# gate-slot: ktest_row_kasan 10
+gate_rows_ktest_row_kasan_arch_aarch64() {
+    # Kconfig A64_VA_48: the whole run on a kernel that walks four levels.
+    ktest_row_va48() { KCFG_TAG=va48 KCFG_LINE="CONFIG_A64_VA_48=y" KCFG_GREP="CONFIG_A64_VA_48=y" ktest_row_cfgline "$@"; }
+    par "ktest 48-bit addresses (arm)" ktest_row_va48 "ktest 48-bit addresses (arm)" arm "" "" "" ""
+    # Kconfig RAS_USER_COPY: the kernel's read of a page no memory answers for fails, and the kernel goes on.
+    ktest_row_ras_copy() { KCFG_TAG=rascopy KCFG_LINE="CONFIG_RAS_USER_COPY=y" KCFG_GREP="CONFIG_RAS_USER_COPY=y" ktest_row_cfgline "$@"; }
+    par "ktest user copy given up (arm)" ktest_row_ras_copy "ktest user copy given up (arm)" arm "" "" "" '^ok [0-9]+ - ras_user_copy_is_given_up$'
 } # gate rows

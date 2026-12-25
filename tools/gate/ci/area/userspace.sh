@@ -31,7 +31,7 @@ a64_hello_reaped() { # <log>: HELLO's own task was reaped
 # device-name and device-handle fixes from this task (ISA-neutral
 # munmap-refused check: GICD/GICR/UART, not CLINT/PLIC/UART; the MMIO section
 # maps the hardware-bus devices the topology grants by selector, the PL031 RTC
-# and the PL061 GPIO, found by their identity in the introspection tree's `devices/`), plus
+# and QEMU's fw_cfg, found by their identity in the introspection tree's `devices/`), plus
 # `install_board_hw`'s GPIO/PWM/I2C + motor-binding boot step. Full parity:
 # ALL PASSED, same as riscv64 — no known gap on this one.
 aarch64_captest_row() {
@@ -47,13 +47,13 @@ aarch64_captest_row() {
     if ! a64_kbuild "qemu,captest-row"; then
         bad; echo "      aarch64 kernel (--features qemu,captest-row) did not build"; return
     fi
-    if ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
+    if ! try_disk $AZOS_OUT/build/disk-aarch64-captest.img; then
         bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-captest.img"; return
     fi
     local img_copy="$ROW_DIR/kernel.img"
     local disk_copy="$ROW_DIR/disk.img"
     cp "$A64_IMG" "$img_copy" || { bad; echo "      could not copy the kernel image"; return; }
-    cp "$AZOS_OUT/build/disk-aarch64-captest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
+    row_disk "$AZOS_OUT/build/disk-aarch64-captest.img" "$disk_copy" || { bad; echo "      could not copy the disk image"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
         -kernel "$img_copy" \

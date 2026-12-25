@@ -84,6 +84,7 @@ crate::use window::{Placement, Window, WindowError}
 encode::use crate::aarch64::encode as aarch64	
 encode::use crate::riscv64::encode as riscv64	
 ~aarch64::encode::fn adr	fn adr(insn: u32, imm21: i64) -> u32
+~aarch64::encode::fn adrp	fn adrp(insn: u32, p: u64, v: u64) -> Option<u32>
 ~aarch64::encode::fn imm12	fn imm12(insn: u32, imm: u64) -> u32
 ~aarch64::encode::fn imm14	fn imm14(insn: u32, off: i64) -> u32
 ~aarch64::encode::fn imm16	fn imm16(insn: u32, v: u64) -> u32

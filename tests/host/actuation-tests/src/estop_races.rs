@@ -161,6 +161,50 @@ fn landing_keeps_its_holds() {
     assert_eq!(LIFTED.load(SeqCst), 1, "nobody wants the holds and they stay");
 }
 
+/// Canary `land-taken-no-clock-canary`: a request taken after the landing was cleared is no landing, and no calm counts in it.
+#[test]
+fn taken_land_has_a_clock() {
+    let _g = fresh();
+    estop::request_land();
+    estop::land_clear();
+    assert!(!estop::landing());
+    assert!(estop::take_land_request());
+    assert!(estop::landing(), "a taken request left no landing");
+    beh_test_drivers::clint::set_test_time(5_000);
+    estop::stall_found(0, 0);
+    beh_test_drivers::clint::clear_test_time();
+    assert_eq!(estop::ground_calm_since(), Some(5_000), "the calm of a taken landing never began");
+}
+
+/// The calm after a stall counts from the first tick that neither watcher sees one, and only inside a landing; a new stall starts it over.
+#[test]
+fn calm_from_last_stall() {
+    let _g = fresh();
+    estop::stall_found(0, 0);
+    assert_eq!(estop::ground_calm_since(), None, "calm counted with no landing");
+    beh_test_drivers::clint::set_test_time(1_000);
+    estop::request_land();
+    estop::stall_found(0, estop::STALL_GROUND);
+    estop::stall_found(1, estop::STALL_GROUND);
+    beh_test_drivers::clint::set_test_time(2_000);
+    estop::stall_found(0, 0);
+    assert_eq!(estop::ground_calm_since(), None, "calm began while the other watcher still saw the stall");
+    beh_test_drivers::clint::set_test_time(3_000);
+    estop::stall_found(1, 0);
+    beh_test_drivers::clint::set_test_time(4_000);
+    estop::stall_found(0, 0);
+    assert_eq!(estop::ground_calm_since(), Some(3_000), "calm did not start at the first tick with no stall");
+    estop::stall_found(0, estop::STALL_GROUND);
+    assert_eq!(estop::ground_calm_since(), None, "a new stall did not end the calm");
+    beh_test_drivers::clint::set_test_time(5_000);
+    estop::stall_found(0, 0);
+    estop::stall_found(1, 0);
+    assert_eq!(estop::ground_calm_since(), Some(5_000));
+    estop::land_clear();
+    beh_test_drivers::clint::clear_test_time();
+    assert_eq!(estop::ground_calm_since(), None, "a cleared landing kept its calm");
+}
+
 static GROUND_HELD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 fn hold_ground_probe() {
@@ -206,4 +250,139 @@ fn isr_latch_hooks_at_release() {
     assert_eq!(HOOKS.load(SeqCst), 1, "the hooks never ran for the interrupt's latch");
     estop::estop_release(ReleaseAuthority::for_test());
     assert_eq!(HOOKS.load(SeqCst), 1, "and they ran once");
+}
+
+/// A stop and one writer on two threads, the stop landing in each window of the write: before it, between it and its look, and inside the stop between the latch and the provider's own write.
+mod late_write {
+    use super::*;
+    use azos_common::order::{write_fenced, Drive, Permit};
+    use std::sync::atomic::{AtomicU32, AtomicU8};
+    use std::time::{Duration, Instant};
+
+    /// The output as its device holds it: 1 driven, 0 safe.
+    static OUTPUT: AtomicU32 = AtomicU32::new(0);
+    static STEP: AtomicU32 = AtomicU32::new(IDLE);
+    static WINDOW: AtomicU8 = AtomicU8::new(NO_WINDOW);
+
+    const IDLE: u32 = 0;
+    const PERMIT_TAKEN: u32 = 1;
+    const STOP_NOW: u32 = 2;
+    const STOPPED: u32 = 3;
+    const WRITE_NOW: u32 = 4;
+    const WRITTEN: u32 = 5;
+    const WRITER_DONE: u32 = 6;
+    const NO_WINDOW: u8 = u8::MAX;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Window {
+        BeforeWrite,
+        BeforeLook,
+        InsideStop,
+    }
+
+    fn until(steps: &[u32]) -> u32 {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = STEP.load(SeqCst);
+            if steps.contains(&now) {
+                return now;
+            }
+            assert!(Instant::now() < end, "the other thread never reached {steps:?}, at {now}");
+            std::hint::spin_loop();
+        }
+    }
+
+    fn hand(ask: u32, done: u32) {
+        STEP.store(ask, SeqCst);
+        until(&[done]);
+    }
+
+    fn stop_output() {
+        OUTPUT.store(0, SeqCst);
+        if WINDOW.load(SeqCst) == Window::InsideStop as u8 {
+            hand(WRITE_NOW, WRITTEN);
+        }
+    }
+
+    static OUTPUTS: Manifest = Manifest {
+        name: "late-write",
+        api_level: API_LEVEL,
+        providers: &[Provider { name: "late-write", kinds: &[], stop: stop_output, panic_stop: || {}, on_latch: None, ready: None }],
+        hooks: &[],
+    };
+
+    /// The writer's permit is taken before the stop, as an entry point takes it before it decides.
+    fn writer(w: Window) -> bool {
+        let permit = Permit::at(estop::estop_arming());
+        if w == Window::InsideStop {
+            hand(PERMIT_TAKEN, WRITE_NOW);
+        } else {
+            STEP.store(PERMIT_TAKEN, SeqCst);
+        }
+        let first_look = std::cell::Cell::new(true);
+        let (_, stands) = write_fenced(
+            permit,
+            || {
+                if w == Window::BeforeLook && first_look.replace(false) {
+                    hand(STOP_NOW, STOPPED);
+                }
+                estop::estop_arming()
+            },
+            || !estop::estop_is_active(),
+            |d| {
+                if d == Drive::Asked && w == Window::BeforeWrite {
+                    hand(STOP_NOW, STOPPED);
+                }
+                OUTPUT.store((d == Drive::Asked) as u32, SeqCst);
+            },
+        );
+        STEP.store(if w == Window::InsideStop { WRITTEN } else { WRITER_DONE }, SeqCst);
+        stands
+    }
+
+    /// What the output holds once both threads are done, and whether the writer was told its write stood.
+    fn race(w: Window) -> (u32, bool) {
+        let _g = fresh();
+        install(&OUTPUTS);
+        OUTPUT.store(0, SeqCst);
+        STEP.store(IDLE, SeqCst);
+        WINDOW.store(w as u8, SeqCst);
+        let stands = std::thread::scope(|s| {
+            let writer = s.spawn(move || writer(w));
+            if w == Window::InsideStop {
+                until(&[PERMIT_TAKEN]);
+                estop::latch_and_stop();
+            } else {
+                let seen = until(&[STOP_NOW, WRITER_DONE]);
+                estop::latch_and_stop();
+                if seen == STOP_NOW {
+                    STEP.store(STOPPED, SeqCst);
+                }
+            }
+            writer.join().expect("the writer panicked")
+        });
+        WINDOW.store(NO_WINDOW, SeqCst);
+        estop::estop_release(ReleaseAuthority::for_test());
+        (OUTPUT.load(SeqCst), stands)
+    }
+
+    /// Canary `stop-look-skipped-canary`: the writer never looks again, so a write that lands after the stop stays.
+    #[test]
+    fn stop_before_the_write() {
+        assert_eq!(race(Window::BeforeWrite), (0, false), "a write that landed after the stop stayed on the output");
+    }
+
+    /// Canary `stop-look-skipped-canary`: the stop's own write lands last, but the writer is told its write stood.
+    #[test]
+    fn stop_between_write_and_look() {
+        assert_eq!(race(Window::BeforeLook), (0, false), "the writer was told a write the stop overwrote stood");
+    }
+
+    /// The latch is up before the provider writes: a writer that runs whole inside the stop sees it.
+    ///
+    /// Mutant `stop-writes-before-latch`.
+    #[test]
+    fn write_inside_the_stop() {
+        assert_eq!(race(Window::InsideStop), (0, false), "a write between the provider's stop and the latch stayed");
+    }
 }

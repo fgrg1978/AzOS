@@ -5,6 +5,7 @@
 
 # This file holds the includes and the top-level targets. The rest is in mk/:
 #   vars.mk       variables (read first; it defines no rule)
+#   lock.mk       no make beside a gate in one output directory
 #   userspace.mk  ring-3 ELFs, SDK, Linux personality binaries, relibc
 #   images.mk     image-hash tables, disk images, fixtures, board volumes, topology files
 #   system.mk     the images the .config enables and the system volume of each ISA
@@ -43,6 +44,7 @@ export KCONFIG_WARN_UNDEF := y
 export PYTHONPATH := $(CURDIR)/third_party/kconfiglib$(if $(PYTHONPATH),:$(PYTHONPATH))
 
 include mk/vars.mk
+include mk/lock.mk
 
 .PHONY: regen check0 check0-nocompanion check1 check-compile check-crate check-contracts check-presets check-neverallow check-kconfig-cost check-fast prune all build build-rvv build-fleet clean qemu qemu-smp qemu-full-smp qemu-net-pair \
         qemu-rvv qemu-full-smp-rvv qemu-systest qemu-dhcp-smoke userspace userspace-aarch64 syscall-test make-gguf \
@@ -54,6 +56,7 @@ include mk/userspace.mk
 include mk/images.mk
 include mk/system.mk
 include mk/firmware.mk
+include mk/sign.mk
 include mk/kernel.mk
 include mk/host.mk
 include mk/qemu.mk

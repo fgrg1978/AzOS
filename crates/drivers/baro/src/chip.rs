@@ -20,12 +20,12 @@ const REG_STATUS: u8 = 0xF3; // bit 3 = "measuring", bit 0 = "im_update"
 const CTRL_MEAS_FORCED: u8 = 0x55;
 
 /// Poll ceiling for a forced conversion (worst case ~40ms at osrs_t=x2 + osrs_p=x16), not a timed guarantee.
-/// If "measuring" never clears (disconnected, wedged), the caller handles the stale or garbage read that follows.
+/// If "measuring" never clears (wedged), the read fails: the registers hold the conversion before it.
 pub const MEASURING_POLL_MAX_ITERS: u32 = 1000;
 
 pub const BURST_LEN: usize = 6;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaroData {
     /// Pressure in Pascals (e.g. 101325 = 1013.25 hPa = standard atmosphere).
     pub pressure_pa: u32,
@@ -58,7 +58,8 @@ impl Calib {
         dig_p6: 0, dig_p7: 0, dig_p8: 0, dig_p9: 0,
     };
 
-    fn from_nvm(cal: &[u8; 26]) -> Calib {
+    /// The 26 bytes from register `0x88`.
+    pub fn from_nvm(cal: &[u8; 26]) -> Calib {
         let u16le = |i: usize| -> u16 { cal[i] as u16 | (cal[i + 1] as u16) << 8 };
         let i16le = |i: usize| -> i16 { u16le(i) as i16 };
         Calib {
@@ -119,14 +120,20 @@ impl<B: I2cCall> Bmp280<B> {
     }
 
     /// Forced measurement, then the data burst. A failed trigger leaves the previous
-    /// conversion in the registers, so the error is that transfer's outcome code.
+    /// conversion in the registers, so the error is that transfer's outcome code; so does a
+    /// measurement that never ends, which is a `FAULT`.
     pub fn read_raw(&mut self) -> Result<[u8; BURST_LEN], u32> {
         write_bytes(&mut self.bus, &[REG_CTRL_MEAS, CTRL_MEAS_FORCED])?;
         let mut status = [0u8; 1];
-        for _ in 0..MEASURING_POLL_MAX_ITERS {
+        let mut polls = 0;
+        loop {
             read_regs(&mut self.bus, REG_STATUS, &mut status)?;
             if status[0] & 0x08 == 0 {
                 break;
+            }
+            polls += 1;
+            if polls == MEASURING_POLL_MAX_ITERS {
+                return Err(azos_devif::outcome::FAULT);
             }
         }
         let mut raw = [0u8; BURST_LEN];
@@ -135,8 +142,20 @@ impl<B: I2cCall> Bmp280<B> {
     }
 }
 
+/// The pressures the part measures: 300 to 1100 hPa.
+pub const PRESSURE_PA: core::ops::RangeInclusive<u32> = 30_000..=110_000;
+
+/// Why a conversion is not a reading.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    /// The compensation has no answer: the coefficients are not a BMP280's.
+    Calibration,
+    /// The pressure, in pascals, is outside [`PRESSURE_PA`].
+    OutOfRange(i64),
+}
+
 /// Integer compensation from the BMP280 datasheet (section 4.2.3).
-pub fn compensate(cal: &Calib, raw: &[u8; BURST_LEN]) -> BaroData {
+pub fn compensate(cal: &Calib, raw: &[u8; BURST_LEN]) -> Result<BaroData, Fault> {
     let adc_p = ((raw[0] as i32) << 12) | ((raw[1] as i32) << 4) | ((raw[2] as i32) >> 4);
     let adc_t = ((raw[3] as i32) << 12) | ((raw[4] as i32) << 4) | ((raw[5] as i32) >> 4);
 
@@ -148,26 +167,36 @@ pub fn compensate(cal: &Calib, raw: &[u8; BURST_LEN]) -> BaroData {
     let t_fine = var1 + var2;
     let temp_cdeg = ((t_fine * 5 + 128) >> 8) as i32; // in 0.01 C
 
-    let mut var1_p = (t_fine as i64) - 128000;
-    let mut var2_p = var1_p * var1_p * (cal.dig_p6 as i64);
-    var2_p = var2_p + ((var1_p * (cal.dig_p5 as i64)) << 17);
-    var2_p = var2_p + ((cal.dig_p4 as i64) << 35);
-    var1_p = ((var1_p * var1_p * (cal.dig_p3 as i64)) >> 8) +
-             ((var1_p * (cal.dig_p2 as i64)) << 12);
-    var1_p = ((1i64 << 47) + var1_p) * (cal.dig_p1 as i64) >> 33;
+    let pa = pressure_q24_8(cal, adc_p, t_fine).ok_or(Fault::Calibration)? / 256;
+    match u32::try_from(pa) {
+        Ok(pressure_pa) if PRESSURE_PA.contains(&pressure_pa) => Ok(BaroData { pressure_pa, temp_cdeg }),
+        _ => Err(Fault::OutOfRange(pa)),
+    }
+}
 
-    let pressure_pa = if var1_p == 0 {
-        0u32
-    } else {
-        let mut p: i64 = 1048576 - adc_p as i64;
-        p = (((p << 31) - var2_p) * 3125) / var1_p;
-        let v1 = ((cal.dig_p9 as i64) * (p >> 13) * (p >> 13)) >> 25;
-        let v2 = ((cal.dig_p8 as i64) * p) >> 19;
-        let p_with_p7 = ((p + v1 + v2) >> 8) + ((cal.dig_p7 as i64) << 4);
-        // Clamp before the u32 cast: a negative compensated pressure would wrap to a ~16.7 MPa reading and publish a grotesque altitude.
-        let p_clamped = if p_with_p7 < 0 { 0 } else { p_with_p7 };
-        (p_clamped as u32) / 256 // Pa with Q24.8 → integer Pa
-    };
+/// Pa x 256 (datasheet 4.2.3, 64-bit). `None` for a zero divisor or a step past `i64`, which only a corrupt
+/// calibration reaches.
+fn pressure_q24_8(cal: &Calib, adc_p: i32, t_fine: i32) -> Option<i64> {
+    // |t_fine| < 2^22.1 for any calibration, so each step not taken through `mul` stays under 2^61.
+    let v = i64::from(t_fine) - 128000;
+    let var2 = v * v * i64::from(cal.dig_p6) + ((v * i64::from(cal.dig_p5)) << 17) + (i64::from(cal.dig_p4) << 35);
+    let var1 = ((v * v * i64::from(cal.dig_p3)) >> 8) + ((v * i64::from(cal.dig_p2)) << 12);
+    let var1 = mul((1i64 << 47) + var1, i64::from(cal.dig_p1))? >> 33;
+    if var1 == 0 {
+        return None;
+    }
+    let p = (1_048_576 - i64::from(adc_p)) << 31;
+    let p = mul(p - var2, 3125)?.checked_div(var1)?;
+    let v1 = mul(mul(i64::from(cal.dig_p9), p >> 13)?, p >> 13)? >> 25;
+    let v2 = mul(i64::from(cal.dig_p8), p)? >> 19;
+    Some((p.checked_add(v1)?.checked_add(v2)? >> 8) + (i64::from(cal.dig_p7) << 4))
+}
 
-    BaroData { pressure_pa, temp_cdeg }
+#[cfg(not(feature = "bmp280-unchecked-canary"))]
+fn mul(a: i64, b: i64) -> Option<i64> {
+    a.checked_mul(b)
+}
+#[cfg(feature = "bmp280-unchecked-canary")]
+fn mul(a: i64, b: i64) -> Option<i64> {
+    Some(a * b)
 }

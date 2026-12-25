@@ -44,6 +44,7 @@ const CAP_STALE: u16 = Status::CapStale as u16;
 const CAP_KIND: u16 = Status::CapKind as u16;
 const CAP_PERMS: u16 = Status::CapPerms as u16;
 const TABLE_FULL: u16 = Status::TableFull as u16;
+const TOO_DEEP: u16 = Status::TooDeep as u16;
 const CONTAINED: u16 = Status::Contained as u16;
 
 /// Is the word a call answered a failure: a negative status,
@@ -72,6 +73,7 @@ const fn cap_error(e: u16) -> Option<CapError> {
         CAP_KIND => Some(CapError::WrongKind),
         CAP_PERMS => Some(CapError::MissingPerms),
         TABLE_FULL => Some(CapError::NoSpace),
+        TOO_DEEP => Some(CapError::TooDeep),
         CONTAINED => Some(CapError::Contained),
         _ => None,
     }
@@ -85,6 +87,7 @@ const fn cap_status(c: CapError) -> u16 {
         CapError::WrongKind => CAP_KIND,
         CapError::MissingPerms => CAP_PERMS,
         CapError::NoSpace => TABLE_FULL,
+        CapError::TooDeep => TOO_DEEP,
         CapError::Contained => CONTAINED,
         CapError::Spent | CapError::OverQuota => Status::Quota as u16,
     }
@@ -312,6 +315,9 @@ family! {
         /// The image was built for an ABI this kernel does not serve: another
         /// major, a newer minor, or before the freeze (`AbiVersion`).
         Abi = AbiVersion,
+        /// The image was compiled for ISA features this machine does not give
+        /// ring 3: floats in registers on a hart without F and D (`IsaFeature`).
+        Isa = IsaFeature,
     }
 }
 

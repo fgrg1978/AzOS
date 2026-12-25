@@ -44,12 +44,16 @@ impl Riscv64 {
 
 impl Cpu for Riscv64 {
     fn clock_calibrated(&self) -> bool {
-        true
+        crate::timer::clock_calibrated()
     }
 
     #[inline]
     fn timer_freq(&self) -> u64 {
-        azos_limits::TIMER_FREQ as u64
+        crate::timer::TICK_HZ
+    }
+
+    fn counter_freq(&self) -> u64 {
+        crate::timer::counter_hz()
     }
 
     #[inline]
@@ -73,7 +77,7 @@ impl Cpu for Riscv64 {
         if !slept {
             crate::cpu::wfi();
         }
-        azos_arch_api::ticks_to_us(self.now_ticks().wrapping_sub(t0), azos_limits::TIMER_FREQ as u64)
+        azos_arch_api::ticks_to_us(self.now_ticks().wrapping_sub(t0), crate::timer::TICK_HZ)
     }
 
     /// `wrs.nto` on the word's reservation. A firmware suspend drops the reservation, so only the shallow state watches.
@@ -98,10 +102,7 @@ impl Cpu for Riscv64 {
 
     #[inline]
     fn now_ticks(&self) -> u64 {
-        // `rdtime`, not the CLINT MMIO and not a driver crate: arch is below them.
-        let t: u64;
-        unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
-        t
+        crate::timer::now_ticks()
     }
 
     #[inline(always)]
@@ -197,7 +198,7 @@ impl Interrupts for Riscv64 {
     #[inline]
     fn set_timer_deadline(&self, deadline_ticks: u64) {
         // Sstc `stimecmp` or SBI `set_timer`. Both are per hart; the id is unused.
-        crate::irq::clint::set_timer(0, deadline_ticks);
+        crate::irq::clint::set_timer(0, crate::timer::ticks_to_counter(deadline_ticks));
     }
 
     #[inline]
@@ -213,18 +214,14 @@ impl Mmu for Riscv64 {
     const PAGE_SIZE: usize = crate::mmu::PAGE_SIZE;
 
     #[inline]
-    fn levels(&self) -> usize { 3 }
+    fn levels(&self) -> usize { crate::mmu::satp::active().levels() }
 
     #[inline]
     fn entries_per_table(&self) -> usize { crate::mmu::PT_ENTRIES }
 
     #[inline]
     fn vpn(&self, va: usize, level: usize) -> usize {
-        match level {
-            0 => crate::mmu::vpn0(va),
-            1 => crate::mmu::vpn1(va),
-            _ => crate::mmu::vpn2(va),
-        }
+        crate::mmu::vpn(va, level)
     }
 
     /// No break-before-make: no TLB conflict abort. `sfence.vma` after the store is enough.
@@ -246,7 +243,7 @@ impl Mmu for Riscv64 {
         if run_pa & (crate::ext::napot::NAPOT_SIZE - 1) != 0 {
             return Err(MmuError::NotAligned);
         }
-        Ok(crate::ext::napot::make_64k(run_pa, riscv_leaf_flags(perms)))
+        Ok(crate::ext::napot::make_64k(run_pa, riscv_leaf_flags(perms)?))
     }
 
     #[inline]
@@ -297,7 +294,7 @@ impl Mmu for Riscv64 {
         if pa & (Self::PAGE_SIZE - 1) != 0 {
             return Err(MmuError::NotAligned);
         }
-        Ok(crate::mmu::Pte::new(pa, riscv_leaf_flags(perms)).0)
+        Ok(crate::mmu::Pte::new(pa, riscv_leaf_flags(perms)?).0)
     }
 
     #[inline]
@@ -316,6 +313,7 @@ impl Mmu for Riscv64 {
             mem: mem_of(f),
             accessed: f.contains(crate::mmu::PteFlags::ACCESSED),
             dirty:    f.contains(crate::mmu::PteFlags::DIRTY),
+            guarded:  false,
         }
     }
 
@@ -392,10 +390,10 @@ impl Mmu for Riscv64 {
         crate::cpu::read_satp() >> 60 != 0
     }
 
-    /// The kernel reads its page tables through the identity map.
+    /// The kernel reads its page tables through its map of RAM.
     #[inline]
     fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 {
-        pa as *const core::sync::atomic::AtomicU64
+        (pa + crate::mmu::kaslr::LINEAR_OFFSET as usize) as *const core::sync::atomic::AtomicU64
     }
 
     #[inline]
@@ -468,9 +466,12 @@ fn riscv_leaf_flags_no_valid(perms: PagePerms) -> u64 {
 }
 
 #[inline]
-fn riscv_leaf_flags(perms: PagePerms) -> crate::mmu::PteFlags {
-    crate::mmu::PteFlags::VALID
-        | crate::mmu::PteFlags::from_bits_truncate(riscv_leaf_flags_no_valid(perms))
+fn riscv_leaf_flags(perms: PagePerms) -> Result<crate::mmu::PteFlags, MmuError> {
+    let flags = crate::mmu::PteFlags::from_bits_truncate(riscv_leaf_flags_no_valid(perms));
+    if !crate::mmu::is_leaf_shape(flags) {
+        return Err(MmuError::UnrepresentablePerms);
+    }
+    Ok(crate::mmu::PteFlags::VALID | flags)
 }
 
 impl Boot for Riscv64 {

@@ -573,6 +573,13 @@ impl I2c for Bus {
     fn detect(&mut self) -> Out<u32> {
         Out::ok(1)
     }
+    fn transfer(&mut self, _: u32, _: u32, _: azos_devif::Cap<azos_devif::i2c::TransferBuf>) -> Out<u32> {
+        Out::err(outcome::UNSUPPORTED)
+    }
+
+    fn row(&mut self) -> Out<azos_devif::i2c::Row> {
+        Out::err(outcome::NO_RESOURCE)
+    }
 }
 
 /// A chip just powered on: `VL` set, stopped (`STOP`).
@@ -676,6 +683,12 @@ fn pcf8563_no_server_is_bus() {
             Err(IdlError::NoConnection)
         }
         fn detect(&mut self) -> Result<Out<u32>, IdlError> {
+            Err(IdlError::NoConnection)
+        }
+        fn transfer(&mut self, _: u32, _: u32, _: azos_devif::Cap<azos_devif::i2c::TransferBuf>) -> Result<Out<u32>, IdlError> {
+            Err(IdlError::NoConnection)
+        }
+        fn row(&mut self) -> Result<Out<azos_devif::i2c::Row>, IdlError> {
             Err(IdlError::NoConnection)
         }
     }

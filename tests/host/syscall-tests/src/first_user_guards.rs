@@ -3,19 +3,30 @@
 // The first user of a device whose topology lists none (crates/core/syscall/src/first_user.rs).
 
 use super::*;
-use azos_topology::first_user::{nobody, FirstUser, Record, LEN};
+use azos_topology::first_user::{nobody, FirstUser, Made, Record, LEN};
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 /// What reached the medium.
 static KEPT: Mutex<Option<(Accounts, [u8; LEN])>> = Mutex::new(None);
-static FAILS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FAILS: AtomicBool = AtomicBool::new(false);
+/// The medium cannot confirm the flush.
+static UNSURE: AtomicBool = AtomicBool::new(false);
+/// Another writer holds the records.
+static HELD: AtomicBool = AtomicBool::new(false);
 
-fn keep(a: &Accounts, record: &[u8; LEN]) -> bool {
-    if FAILS.load(Ordering::SeqCst) {
-        return false;
+/// The medium as `azos_topology::first_user::make` sees it (tested there with a sector pair).
+fn keep(add: &mut dyn FnMut(&mut Accounts) -> Option<[u8; LEN]>) -> Made {
+    if HELD.load(Ordering::SeqCst) {
+        return Made::Busy;
     }
-    *KEPT.lock().unwrap() = Some((a.clone(), *record));
-    true
+    let mut held = KEPT.lock().unwrap().as_ref().map_or_else(Accounts::new, |k| k.0.clone());
+    let Some(record) = add(&mut held) else { return Made::Not };
+    if FAILS.load(Ordering::SeqCst) {
+        return Made::Not;
+    }
+    *KEPT.lock().unwrap() = Some((held.clone(), record));
+    if UNSURE.load(Ordering::SeqCst) { Made::NextBoot } else { Made::Now(held) }
 }
 
 fn seal() -> [u8; 32] {
@@ -29,6 +40,8 @@ fn fresh() -> Holder {
     crate::first_user::install(nobody(&seal()), keep);
     *KEPT.lock().unwrap() = None;
     FAILS.store(false, Ordering::SeqCst);
+    UNSURE.store(false, Ordering::SeqCst);
+    HELD.store(false, Ordering::SeqCst);
     Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0)
 }
 
@@ -36,12 +49,12 @@ fn code() -> u64 {
     ks::first_user_code(&boot_root()).unwrap()
 }
 
-fn first(asked: bool, tid: u32, who: &[u8], cred: &[u8; 32], code: u64) -> Out<u32> {
+fn first(asked: bool, tid: u32, who: &[u8], cred: &[u8; 32], code: u64) -> Out<u64> {
     azos_sched::set_current_task_tid(tid);
     crate::first_user::first_in(asked, Some(&[]), tid, &name(who), cred, code)
 }
 
-fn login_asked(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], cred: &[u8; 32]) -> Out<u32> {
+fn login_asked(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], cred: &[u8; 32]) -> Out<u64> {
     azos_sched::set_current_task_tid(tid);
     crate::keys::login_under(true, Some(rows), tid, &name(who), cred)
 }
@@ -179,6 +192,51 @@ fn first_user_needs_a_root() {
     crate::first_user::install(nobody(&seal()), keep);
     crate::link_key::set_link_key_read_hook(no_seed_hook);
     assert_eq!(first(true, h.tid, b"alice", &cred, code()), Out::err(outcome::NOT_READY), "no root, no code");
+    at_second(0);
+    tidy();
+}
+
+/// **A first user written with a flush the medium cannot confirm logs in from the next boot, not at this one, and no second
+/// user is made meanwhile.**
+///
+/// Mutant `first-user-unconfirmed-used`.
+#[test]
+fn unconfirmed_first_user_waits() {
+    let _g = serial();
+    let h = fresh();
+    at_second(100);
+    UNSURE.store(true, Ordering::SeqCst);
+    assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::err(outcome::NOT_READY));
+    assert_eq!(crate::keys::take_login_grant(h.tid), None);
+    assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA1)), Out::err(outcome::DENIED), "keyed before it is durable");
+    assert_eq!(first(true, h.tid, b"bob", &credential(0xB2), code()), Out::err(outcome::NOT_READY), "a second user");
+    let (accounts, record) = KEPT.lock().unwrap().clone().unwrap();
+    assert!(accounts.secret(2).is_none(), "bob reached the medium");
+    crate::keys::__keys_clear_for_tests();
+    crate::keys::install_accounts(accounts);
+    crate::first_user::install(record, keep);
+    assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA1)), Out::ok(1), "the next boot");
+    at_second(0);
+    tidy();
+}
+
+/// **While another writer holds the records the person is told busy, nothing is made and no code is counted; the next try makes
+/// the user.**
+///
+/// Mutant `first-user-busy-not-said`.
+#[test]
+fn held_records_say_busy() {
+    let _g = serial();
+    let h = fresh();
+    at_second(100);
+    HELD.store(true, Ordering::SeqCst);
+    for _ in 0..azos_limits::LOGIN_MAX_FAILURES {
+        assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::err(outcome::BUSY));
+    }
+    assert!(KEPT.lock().unwrap().is_none() && crate::keys::take_login_grant(h.tid).is_none(), "made while busy");
+    HELD.store(false, Ordering::SeqCst);
+    assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::ok(1), "the next try");
+    assert_eq!(crate::keys::take_login_grant(h.tid), Some(1));
     at_second(0);
     tidy();
 }

@@ -651,9 +651,82 @@ fn interleaved_sources_keep_their_count() {
 fn pinned_label_own_source() {
     let off = 10 * 365 * 86_400 * SEC;
     let mut d = bounded(86_400, 86_400, 0);
-    assert_eq!(source::MAX, source::PTP_PINNED);
+    assert!(source::PTP_PINNED != source::PTP && source::PTP_PINNED <= source::MAX);
     assert!(d.trust(source::PTP_PINNED) && d.is_trusted(source::PTP_PINNED));
     assert!(!d.is_trusted(source::PTP) && !d.is_trusted(source::NTP));
     assert!(matches!(d.sample(SEC as u64, WALL, off, 100_000, source::PTP), Verdict::Refused { .. }));
     assert_eq!(d.sample(2 * SEC as u64, WALL, off, 100_000, source::PTP_PINNED), Verdict::Stepped { delta_ns: off, limit_ns: 0 });
+}
+
+/// A receiver's time is up to a second late.
+const LATE: u64 = SEC as u64;
+
+/// Two samples of a receiver 64 s apart, both `off` from our clock.
+fn heard(d: &mut Discipline, t: i64, wall: u64, off: i64) -> Verdict {
+    d.sample((t * SEC) as u64, wall + (t * SEC) as u64, off, LATE, source::GNSS);
+    d.sample(((t + 64) * SEC) as u64, wall + ((t + 64) * SEC) as u64, off, LATE, source::GNSS)
+}
+
+/// Anyone in range can forge the signal, so the receiver never says what day it is by itself, whatever the build's budget.
+/// **Mutant** `gnss-sets-clock`: an unset clock takes its first time from a receiver.
+#[test]
+fn receiver_never_sets_a_clock() {
+    let mut d = Discipline::new(Params { step_budget_ns: u64::MAX, ..Params::DEFAULT });
+    let off = 20 * 365 * 86_400 * SEC;
+    assert_eq!(heard(&mut d, 1, 0, off), Verdict::Refused { delta_ns: off, limit_ns: 0 });
+    assert_eq!((d.state(), d.cause()), (State::Unset, Cause::Alone));
+    assert!(!d.trust(source::GNSS), "nor can a topology trust it");
+}
+
+/// It corrects a clock the RTC or a network source set, within the window's budget like any untrusted source.
+#[test]
+fn receiver_corrects_a_set_clock() {
+    let mut d = bounded(600, 3_600, 0);
+    assert!(d.seed());
+    assert_eq!(heard(&mut d, 1, WALL, 90 * SEC), Verdict::Stepped { delta_ns: 90 * SEC, limit_ns: 0 });
+    let mut d = bounded(60, 3_600, 0);
+    assert!(d.seed());
+    assert_eq!(heard(&mut d, 1, WALL, 90 * SEC), Verdict::Refused { delta_ns: 90 * SEC, limit_ns: 60 * SEC });
+    assert_eq!(d.cause(), Cause::Window);
+}
+
+/// Steps under the limit do not add up to more than it: the distance is from where another source left the clock.
+/// **Mutant** `gnss-walks-away`: each step is measured from the last.
+#[test]
+fn receiver_cannot_walk_away() {
+    let mut d = Discipline::new(Params { step_budget_ns: u64::MAX, ..Params::DEFAULT });
+    assert!(d.seed());
+    let step = 600 * SEC;
+    assert_eq!(heard(&mut d, 1, WALL, step), Verdict::Stepped { delta_ns: step, limit_ns: 0 });
+    let wall = WALL + step as u64;
+    assert_eq!(heard(&mut d, 200, wall, step), Verdict::Refused { delta_ns: step, limit_ns: 1_000 * SEC });
+    assert_eq!(d.cause(), Cause::Alone);
+    assert!(matches!(heard(&mut d, 400, wall, -step), Verdict::Stepped { .. }), "back is not away");
+    // Another source at 1100 s from the seed: from there the receiver may correct again.
+    let now = 600 * SEC as u64;
+    assert_eq!(d.operator_step(now, 1_100 * SEC), Verdict::Stepped { delta_ns: 1_100 * SEC, limit_ns: 0 });
+    assert!(matches!(heard(&mut d, 700, WALL + 1_100 * SEC as u64, step), Verdict::Stepped { .. }));
+}
+
+/// The network's samples are better than a sentence's label while they come, and a receiver's delay never judges them.
+/// **Mutant** `gnss-delay-remembered`: a precise receiver drops every network sample and is left alone with the clock.
+#[test]
+fn receiver_yields_to_network() {
+    let mut d = Discipline::new(Params { delay_floor_ns: 0, ..Params::DEVELOPMENT });
+    let ms5 = 5 * MS as u64;
+    let at = |s: i64| ((s * SEC) as u64, WALL + (s * SEC) as u64);
+    let (t, w) = at(1);
+    assert!(matches!(d.sample(t, w, 0, ms5, source::NTP), Verdict::Stepped { .. }));
+    let (t, w) = at(2);
+    assert_eq!(d.sample(t, w, 2 * SEC, LATE, source::GNSS), Verdict::Filtered, "a label against an exchange");
+    for s in 3..20 {
+        let (t, w) = at(s);
+        assert_eq!(d.sample(t, w, 10_000, 1_000, source::GNSS), Verdict::Slewed, "with an edge it is the better one");
+    }
+    let (t, w) = at(20);
+    assert_eq!(d.sample(t, w, 0, ms5, source::NTP), Verdict::Slewed, "and the exchange still counts");
+    // An hour after the last exchange the label is all there is.
+    let t = 20 + 3_600;
+    assert!(matches!(heard(&mut d, t, WALL, 2 * SEC), Verdict::Stepped { .. }));
+    assert_eq!(heard(&mut d, t + 200, WALL + 2 * SEC as u64, 900 * MS), Verdict::Filtered, "inside its own lateness it says nothing");
 }

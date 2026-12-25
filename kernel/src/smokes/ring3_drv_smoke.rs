@@ -85,9 +85,9 @@ fn buzzer() -> Result<(u64, u64), &'static str> {
 
 const CHARGE_WINDOW_MS: u64 = 3_000;
 
-/// `Ok((mV, mA, %, us, reads, charge %, window ms, samples))`. `us` is the answered read, as for [`buzzer`].
+/// `Ok((mV, mA, mAh, us, reads, charge %, window ms, samples))`. `us` is the answered read, as for [`buzzer`].
 /// Charge % is the integrated charge over the simulated current times this task's measured window, and `samples` is what the driver published in it.
-fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
+fn ina219() -> Result<(u32, i32, i32, u64, u32, u64, u64, u32), &'static str> {
     use azos_drv_bus::i2c::ina219_sim;
     use azos_drv_sensor::ina219::{ina219_read_power, POWER_DATA_SIZE};
     let mut b = [0u8; POWER_DATA_SIZE];
@@ -99,22 +99,22 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
         let call_us = us(now() - t0);
         if n == POWER_DATA_SIZE { break call_us; }
         if attempts >= POWER_READ_ATTEMPTS {
-            return Err("SENSOR_TYPE_POWER record was not 12 bytes in 30 reads");
+            return Err("SENSOR_INSTANCE_POWER record was not whole in 30 reads");
         }
         sleep_ms(100);
     };
-    let mv = u16::from_le_bytes([b[0], b[1]]);
-    let ma = u16::from_le_bytes([b[2], b[3]]);
-    let (pct, sag, failsafe) = (b[8], b[9], b[10]);
-    if mv as u32 != (ina219_sim::BUS_VOLTAGE_RAW as u32 >> 3) * 4 {
+    let Some(rec) = azos_devif::powermon::Record::decode(&b) else {
+        return Err("the power record does not decode");
+    };
+    let (mv, ma, mah) = (rec.voltage_mv, rec.current_ma, rec.charge_mah);
+    if mv != (ina219_sim::BUS_VOLTAGE_RAW as u32 >> 3) * 4 {
         return Err("bus voltage is not the simulated 7400 mV");
     }
-    if ma as u32 != ina219_sim::CURRENT_RAW as u32 / 10 {
+    if ma != ina219_sim::CURRENT_RAW as i32 / 10 {
         return Err("current is not the simulated 1500 mA (calibration not written?)");
     }
-    if !(90..=100).contains(&pct) { return Err("capacity outside 90..=100% after seconds of 1.5 A"); }
-    if sag != 0 { return Err("sag reported on a constant voltage"); }
-    if failsafe != 0 { return Err("failsafe level raised on a full battery"); }
+    if rec.overrange { return Err("over the range at 1.5 A"); }
+    if !(0..=360).contains(&mah) { return Err("charge outside 0..=360 mAh after seconds of 1.5 A into the load"); }
     // The record through `PowerMon::read` carries when the driver's register reads behind it completed, on the vDSO clock (the driver reads it in ring 3; the kernel converts its own counter the same way).
     // The driver samples at 10 Hz, so a stamp is never ahead of this read and never a second old.
     {
@@ -123,7 +123,7 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
         let mut b2 = [0u8; POWER_DATA_SIZE];
         let (n, acq) = ina219_read_power_stamped(&mut b2);
         let after = ns(now());
-        if n != POWER_DATA_SIZE { return Err("the stamped power record (READ_TS) was not 12 bytes"); }
+        if n != POWER_DATA_SIZE { return Err("the stamped power record (READ_TS) was not whole"); }
         if acq == 0 || acq > after || after - acq >= 1_000_000_000 {
             kprintln!("[DRV1] ina219 stamp: acq_ns={} read at {} ns", acq, after);
             return Err("the power sample's acquisition stamp is 0, ahead of the read, or a second old");
@@ -144,11 +144,11 @@ fn ina219() -> Result<(u16, u16, u8, u64, u32, u64, u64, u32), &'static str> {
     let samples = p1.samples.wrapping_sub(s0);
     let window_us = us(now() - t0);
     let expect = ma as u64 * window_us;
-    let charge_pct = q1.saturating_sub(q0).saturating_mul(100) / expect.max(1);
+    let charge_pct = (q1.saturating_sub(q0).max(0) as u64).saturating_mul(100) / expect.max(1);
     if !(50..=150).contains(&charge_pct) {
         return Err("charge over the window is not the current times the measured time (outside 50..=150%)");
     }
-    Ok((mv, ma, pct, call_us, attempts, charge_pct, window_us / 1000, samples))
+    Ok((mv, ma, mah, call_us, attempts, charge_pct, window_us / 1000, samples))
 }
 
 const LATENCY_CALLS: usize = 16;
@@ -342,10 +342,10 @@ pub fn task(_: usize) {
         None => kprintln!("[DRV1] ina219 FAIL: no {} host of the PowerMon interface in {} ms",
             placement, REGISTER_WAIT_MS),
         Some(tid) => match ina219().and_then(|v| idle_check().map(|()| v)) {
-            Ok((mv, ma, pct, call_us, reads, charge_pct, window_ms, window_samples)) => {
+            Ok((mv, ma, mah, call_us, reads, charge_pct, window_ms, window_samples)) => {
                 let st = azos_drv_sensor::ina219::ina219_stats().unwrap_or_default();
-                kprintln!("[DRV1] ina219 PASS {} mV {} mA {}% ({} tid={} prio={} samples={} failures={} call={} us reads={} charge={}% of {} mA x {} ms over {} samples)",
-                    mv, ma, pct, placement, tid, azos_sched::task_priority(tid).unwrap_or(u32::MAX), st.samples, st.failures, call_us,
+                kprintln!("[DRV1] ina219 PASS {} mV {} mA {} mAh ({} tid={} prio={} samples={} failures={} call={} us reads={} charge={}% of {} mA x {} ms over {} samples)",
+                    mv, ma, mah, placement, tid, azos_sched::task_priority(tid).unwrap_or(u32::MAX), st.samples, st.failures, call_us,
                     reads, charge_pct, ma, window_ms, window_samples)
             }
             Err(e) => kprintln!("[DRV1] ina219 FAIL: {}", e),

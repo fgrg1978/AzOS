@@ -70,28 +70,25 @@ class Ready(unittest.TestCase):
             calls = Path(d, "calls")
             calls.touch()
             Path(d, "build").mkdir()  # out-dir-lint: ok
-            old = Path(d, "build/disk-x86_64-relibc.img.pristine")  # out-dir-lint: ok
-            old.touch()
             env = {**os.environ, "AZOS_OUT": d, "CI_LOG_DIR": f"{d}/logs", "CALLS": str(calls), "MAKE_FAILS": fails,
                    "PRIMARY_CONFIG": "rv.config", "AARCH64_CONFIG": "arm.config", "GATE_LX_DEFC_X86": "x86-cell", "GATE_CELLS": "/cells"}
             run = subprocess.run(["bash", "-c", f'set -u\n{self.lib}\nrelibc_ready {isa}; echo "$RELIBC_STATE"'],
                                  env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            return run.stdout.strip(), calls.read_text().replace(d, "OUT"), old.exists()
+            return run.stdout.strip(), calls.read_text().replace(d, "OUT")
 
     def test_the_hello_is_built_from_the_gates_cell(self):
         for isa, cell in (("rv", "RELIBC_KCONFIG_riscv64=rv.config"), ("arm", "RELIBC_KCONFIG_aarch64=arm.config"),
                           ("x86", "X86_64_DEFCONFIG=/cells/x86-cell.config X86_64_KCONFIG=OUT/build/x86_64-x86-cell.config")):
-            state, calls, _ = self.ready(isa)
+            state, calls = self.ready(isa)
             self.assertEqual(state, "yes")
             (one,) = [x for x in calls.splitlines() if "relibc-one" in x]
             self.assertIn(f"ISA={ROW_ISA[isa]} ", one)
             self.assertIn(cell, one)
 
-    def test_an_older_volume_is_not_booted(self):
+    def test_the_volume_is_made_with_the_hello_but_on_x86_64_by_its_row(self):
         self.assertIn("disk OUT/build/disk-relibc.img", self.ready("rv")[1])
         self.assertIn("disk OUT/build/disk-aarch64-relibc.img", self.ready("arm")[1])
-        _, calls, stays = self.ready("x86")
-        self.assertFalse(stays)
+        _, calls = self.ready("x86")
         self.assertNotIn("disk ", calls.replace("disk-", ""), "its row makes it, after the kernel")
 
     def test_a_failed_build_is_not_a_skip(self):

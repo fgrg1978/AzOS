@@ -56,7 +56,8 @@ pub(crate) unsafe fn mmap(
 
 pub(crate) unsafe fn munmap(addr: *mut c_void, len: usize) -> Result<()> {
     let at = core::ptr::NonNull::new(addr.cast::<u8>()).ok_or(Errno(EINVAL))?;
-    azos_libsys::mem::unmap_anon(at, len).map_err(errno_of)
+    // SAFETY: the caller of munmap is responsible for ending all uses.
+    unsafe { azos_libsys::mem::unmap_anon(at, len) }.map_err(errno_of)
 }
 
 pub(crate) unsafe fn mprotect(_addr: *mut c_void, _len: usize, _prot: c_int) -> Result<()> {

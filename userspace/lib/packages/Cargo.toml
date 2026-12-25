@@ -18,7 +18,7 @@ azos_crypto = { path = "../../../crates/core/crypto", optional = true }
 
 [features]
 # The installer's pure half (`service`): the verification, the admission and
-# the volume it runs over. The client (`pkg`) needs only the interface and the
+# the volume it runs over. The client (`azpkg`) needs only the interface and the
 # command line, and so links none of the topology, whose build wants a key.
 service = ["azos_limits", "dep:azos_pkg", "dep:azos_topology", "dep:azos_decision", "dep:azos_crypto"]
 
@@ -72,6 +72,8 @@ update-canary-header-malformed = []
 update-canary-proof-accepted = []
 update-canary-meta-refused-open = []
 update-canary-bootmeta-unknown-key = []
+update-canary-kept-dropped = []
+update-canary-kept-overflow = []
 update-canary-proof-head = []
 update-canary-refused-floors = []
 update-canary-refused-slot = []

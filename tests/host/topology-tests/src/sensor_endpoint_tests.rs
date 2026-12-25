@@ -43,23 +43,24 @@ fn the_topology_seeds_every_sensor_type_at_its_own_badge() {
     // WRITE would be authority the interface never asks for.
     let writable = (0u32..=9).filter(|&ty| holds(tid, ty, CapPerms::WRITE)).count();
     assert_eq!(writable, 0, "sensor endpoints must be READ-only");
-    assert!(!holds(tid, 10, CapPerms::READ), "there is no sensor type 10");
+    assert!(!holds(tid, 10, CapPerms::READ), "the row grants no sensor 10");
 }
 
 /// A sensor type the kernel does not serve, or a spelling that is not a
 /// type, cannot be minted.
 ///
-/// The bound is the interface's own (`azos_devif::sensor::TYPES`): the
-/// server refuses a badge past it, and the seed refuses it earlier, so the
-/// cap table describes only grantable objects.
+/// The bound is the interface's own (`azos_devif::sensor::INSTANCES_MAX`). An
+/// instance past what the image keeps (Kconfig `SENSOR_INSTANCES`) is refused
+/// by the server. The temperature sensors follow the board's own numbers.
 #[test]
 fn a_sensor_type_the_kernel_does_not_serve_cannot_be_minted() {
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let tid = fresh_tid();
-    assert!(seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, "sensor.9").is_some(),
-            "9 is SENSOR_TYPE_POWER, the highest the kernel serves");
-    for bad in ["sensor.10", "sensor.11", "sensor.255", "sensor.4294967295", "sensor.imu", "sensor"] {
+    for good in ["sensor.9", "sensor.11", "sensor.254"] {
+        assert!(seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, good).is_some(), "{good}");
+    }
+    for bad in ["sensor.255", "sensor.256", "sensor.4294967295", "sensor.imu", "sensor"] {
         assert!(
             seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, bad).is_none(),
             "{bad} must not be mintable"

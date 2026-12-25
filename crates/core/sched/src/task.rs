@@ -1248,10 +1248,11 @@ impl Task {
         self.tid_word.store(tid, core::sync::atomic::Ordering::Release)
     }
 
-    /// Clear the TID of a slot whose publication is ordered by the caller's fence.
+    /// Clear the TID of a slot (0 never matches a lookup). Relaxed: the caller's fence orders it. A live TID is
+    /// only ever stored by [`Self::publish_tid`], which releases.
     #[inline(always)]
-    pub fn set_tid(&self, tid: u32) {
-        self.tid_word.store(tid, core::sync::atomic::Ordering::Relaxed)
+    pub fn clear_tid(&self) {
+        self.tid_word.store(0, core::sync::atomic::Ordering::Relaxed)
     }
 
     /// The pinned CPU, one load.

@@ -14,6 +14,7 @@ crates/net/stack/src/socket.rs	EGRESS_EXEMPT	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_GATE	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	EGRESS_LEVEL	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	GAP_SEAM	-	const	host tests only: what another CPU does between a look and the act
+crates/net/stack/src/socket.rs	OWNER_ENDED	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	SWEEP_HOOK	-	trait-pending	NetQueue contract
 crates/net/stack/src/socket.rs	set_sweep_hook	kernel/src/boot/ipc/mod.rs	trait-pending	NetQueue contract
 crates/net/stack/src/tcp.rs	TIMER_KICK	-	trait-pending	NetQueue contract

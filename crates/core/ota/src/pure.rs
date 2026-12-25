@@ -202,17 +202,21 @@ pub fn ota_encode_header(h: &OtaHeader, out: &mut [u8]) {
 pub const MOD_FLOORS_MAX: usize = 8;
 /// Longest module name a floor is kept for: an 8.3 stem.
 pub const MOD_FLOOR_NAME_MAX: usize = 8;
-/// Largest BOOTMETA record: 640 bytes of fields plus one line per module floor.
-pub const META_RECORD_MAX_BYTES: usize = 640 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX);
+/// Room for the lines of a record this build does not know: a rewrite keeps them, and a record with more is refused.
+pub const META_KEPT_MAX: usize = 256;
+/// Largest BOOTMETA record: 640 bytes of fields, one line per module floor and the kept lines.
+pub const META_RECORD_MAX_BYTES: usize =
+    640 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX) + META_KEPT_MAX;
 
-/// Longest record [`serialize_boot_meta_record`] writes: every number at ten digits, every floor, the `crc=` line.
+/// Longest record [`serialize_boot_meta_record`] writes: every number at ten digits, every floor, the kept lines and the
+/// `crc=` line.
 pub const META_RECORD_WORST_LEN: usize = {
-    const ONE_CHAR: [&str; 4] = ["format=", "active_slot=", "last_good=", "bad_slots="];
-    const NUMBERS: [&str; 21] = [
+    const ONE_CHAR: [&str; 5] = ["format=", "active_slot=", "last_good=", "bad_slots=", "pkg_out="];
+    const NUMBERS: [&str; 23] = [
         "seq=", "boot_count=", "good=", "fw_version_a=", "fw_version_b=", "fw_version_r=", "image_size_a=", "image_size_b=",
         "image_size_r=", "image_crc_a=", "image_crc_b=", "image_crc_r=", "min_fw_version=", "auth_fw_version_a=",
         "auth_fw_version_b=", "sec_epoch_a=", "sec_epoch_b=", "min_sec_epoch=", "min_key_epoch=", "min_key_seq=",
-        "min_issued=",
+        "min_issued=", "packages=", "pkg_log=",
     ];
     let mut n = "min_mod_key_epoch=".len() + 11 + "crc=0x00000000\n".len();
     let mut i = 0;
@@ -225,9 +229,10 @@ pub const META_RECORD_WORST_LEN: usize = {
         n += NUMBERS[i].len() + 11;
         i += 1;
     }
-    n + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX)
+    n + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX) + META_KEPT_MAX
 };
-const _: () = assert!(META_RECORD_WORST_LEN <= META_RECORD_MAX_BYTES);
+// Less than, so a file that fills a read buffer is longer than any record this build writes.
+const _: () = assert!(META_RECORD_WORST_LEN < META_RECORD_MAX_BYTES);
 
 /// Rollback floor of one native module: the highest epoch that ran under its name. An empty name is free.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +344,12 @@ pub struct BootMeta {
     pub boot_count:   u32,
     /// Number of recorded boots confirmed by the watchdog.
     pub good: u32,
+    /// Packages of the last confirmed boot that ran with all of them.
+    pub packages: u32,
+    /// Records the installer's journal held at that boot: a removal after them explains a smaller number.
+    pub pkg_log: u32,
+    /// The last confirmed boot ran with none of them.
+    pub pkg_out: bool,
     pub last_good:    u8,
     pub fw_version_a: u32,
     pub fw_version_b: u32,
@@ -386,6 +397,9 @@ impl BootMeta {
             active_slot:  SLOT_A,
             boot_count:   0,
             good: 0,
+            packages: 0,
+            pkg_log: 0,
+            pkg_out: false,
             last_good:    SLOT_A,
             fw_version_a: 0,
             fw_version_b: 0,
@@ -464,6 +478,20 @@ impl BootMeta {
         let free = self.mod_floors.iter_mut().find(|f| f.name().is_empty()).ok_or(ModFloorsFull)?;
         *free = ModFloor { name: n, epoch };
         Ok(true)
+    }
+
+    /// Hold the floor of this name at least at `to`. A name this build has no floor for changes nothing, and a module past
+    /// the table has no floor that can be stored ([`BootMeta::mod_floor`] is `None`), so it is refused.
+    pub fn lift_floor(&mut self, name: &[u8], to: u32) {
+        match name {
+            b"min_fw_version" => self.min_fw_version = self.min_fw_version.max(to),
+            b"min_issued" => self.min_issued = self.min_issued.max(to),
+            _ => {
+                if let Some(module) = name.strip_prefix(b"azfloor.") {
+                    let _ = self.raise_mod_floor(module, to);
+                }
+            }
+        }
     }
 
     /// Is any floor here above the one in `stored`?
@@ -623,6 +651,49 @@ fn validate_with_fallback(meta: &mut BootMeta, max_attempts: u32, available: imp
 pub struct BootHold<'a> {
     pub component: &'a str,
     pub why: &'a str,
+}
+
+/// What this boot knows of the packages it runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackagesRun {
+    /// Nobody asked the volume.
+    Unasked,
+    /// All there are, and the journal's length then.
+    Whole { count: u32, log: u32 },
+    /// Some are gone that nobody removed; `any` runs.
+    Lacking { any: bool },
+}
+
+/// What a confirmation records of the packages. The number stays while some are lacking, so the next boot misses them too.
+pub fn ota_record_packages_pure(meta: &mut BootMeta, run: PackagesRun) {
+    match run {
+        PackagesRun::Unasked => {}
+        PackagesRun::Whole { count, log } => (meta.packages, meta.pkg_log, meta.pkg_out) = (count, log, false),
+        PackagesRun::Lacking { any } => meta.pkg_out = !any && meta.packages != 0,
+    }
+}
+
+/// A boot whose package volume gives nothing, against what the last confirmed one ran with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackagesGone {
+    /// There were none to miss.
+    No,
+    /// No other slot has them either: the boot says it and is judged without them.
+    Said,
+    /// The slot is on trial and the last confirmed boot had them running: it is not confirmed, and the rollback returns to that one.
+    Held,
+}
+
+/// `on_trial`: the slot that runs is not the record's `last_good`.
+#[must_use]
+pub const fn ota_packages_gone_pure(meta: &BootMeta, on_trial: bool) -> PackagesGone {
+    if meta.packages == 0 {
+        PackagesGone::No
+    } else if on_trial && !meta.pkg_out {
+        PackagesGone::Held
+    } else {
+        PackagesGone::Said
+    }
 }
 
 /// Remembers the last [`BootHold`] announced, so a wait that lasts is said once and a changed reason again.
@@ -1241,7 +1312,8 @@ pub enum MetaFile {
     Unusable,
     /// A record of this build's format.
     Record(BootMetaRecord),
-    /// CRC holds, but the `format=` is not [`BOOTMETA_FORMAT`]. Never overwritten and never read for floors.
+    /// A record this build cannot rewrite whole: another `format=` than [`BOOTMETA_FORMAT`], more unknown lines than
+    /// [`META_KEPT_MAX`], or a longer file than it reads. Never overwritten and never read for floors.
     Refused,
 }
 
@@ -1266,14 +1338,19 @@ pub fn boot_meta_file(read: FileRead, buf: &[u8]) -> MetaFile {
     }
 }
 
-/// Read one BOOTMETA record file.
+/// Read one BOOTMETA record file. **Canary:** `update-canary-kept-overflow` takes a record with too many unknown lines.
 #[must_use]
 pub fn read_boot_meta_file(data: &[u8]) -> MetaFile {
-    match crc_checked_prefix(data) {
-        None => MetaFile::Unusable,
-        Some(prefix) if !boot_meta_format_ok(prefix, false) => MetaFile::Refused,
-        Some(prefix) => MetaFile::Record(BootMetaRecord { meta: parse_boot_meta(prefix), seq: parse_seq_line(prefix) }),
+    let Some(prefix) = crc_checked_prefix(data) else {
+        return if data.len() >= META_RECORD_MAX_BYTES { MetaFile::Refused } else { MetaFile::Unusable };
+    };
+    let mut kept = 0;
+    let meta = read_meta_lines(prefix, |key, val| kept += key.len() + val.len() + "=\n".len());
+    let fits = kept <= META_KEPT_MAX || cfg!(feature = "update-canary-kept-overflow");
+    if !boot_meta_format_ok(prefix, false) || !fits {
+        return MetaFile::Refused;
     }
+    MetaFile::Record(BootMetaRecord { meta, seq: parse_seq_line(prefix) })
 }
 
 /// What the two record files hold together.
@@ -1315,6 +1392,8 @@ pub enum MetaLoss {
     Unreadable = 2,
     /// No record on a volume that is not a new one: deleted, or damaged past its CRC.
     Gone = 3,
+    /// The TPM's anchor vouches for floors no file on the volume holds: replaced, deleted or damaged.
+    Floors = 4,
 }
 
 /// The boot record to go by. `new_volume` is asked only when neither file holds a record or failed to read.
@@ -1380,11 +1459,14 @@ fn crc_checked_prefix(data: &[u8]) -> Option<&[u8]> {
 }
 
 /// Serialize a record with its CRC line. The `crc=` covers every preceding byte, so a torn write fails the check.
-pub fn serialize_boot_meta_record(rec: &BootMetaRecord, buf: &mut [u8]) -> usize {
+/// `current` is the file of the record it replaces, empty when there is none: the lines there that this build does not
+/// know go into the new one, so an older slot erases no floor a newer one added.
+pub fn serialize_boot_meta_record(rec: &BootMetaRecord, current: &[u8], buf: &mut [u8]) -> usize {
     let mut pos = 0;
     pos += write_kv_u32(buf, pos, b"format=", BOOTMETA_FORMAT);
     pos += write_kv_u32(buf, pos, b"seq=", rec.seq);
     pos += serialize_boot_meta_fields(&rec.meta, &mut buf[pos..]);
+    pos += write_kept_lines(current, &mut buf[pos..]);
 
     let prefix_crc = crc32(&buf[..pos]);
 
@@ -1533,6 +1615,11 @@ impl Crc32State {
 /// Boot metadata from INI text. Unknown keys are skipped. Missing keys stay 0.
 #[must_use]
 pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
+    read_meta_lines(data, |_, _| {})
+}
+
+/// [`parse_boot_meta`], handing `unknown` the key and value of every line this build has no field for.
+fn read_meta_lines(data: &[u8], mut unknown: impl FnMut(&[u8], &[u8])) -> BootMeta {
     let mut meta = BootMeta::default();
 
     let mut i = 0;
@@ -1557,70 +1644,89 @@ pub fn parse_boot_meta(data: &[u8]) -> BootMeta {
         while i < data.len() && data[i] != b'\n' && data[i] != b'\r' { i += 1; }
         let val = &data[val_start..i];
 
-        if key == b"active_slot" {
-            meta.active_slot = parse_slot_char(val);
-        } else if key == b"good" {
-            meta.good = parse_u32_simple(val);
-        } else if key == b"boot_count" {
-            meta.boot_count = parse_u32_simple(val);
-        } else if key == b"last_good" {
-            meta.last_good = parse_slot_char(val);
-        } else if key == b"fw_version_a" {
-            meta.fw_version_a = parse_u32_simple(val);
-        } else if key == b"fw_version_b" {
-            meta.fw_version_b = parse_u32_simple(val);
-        } else if key == b"fw_version_r" {
-            meta.fw_version_r = parse_u32_simple(val);
-        } else if key == b"image_size_a" {
-            meta.image_size_a = parse_u32_simple(val);
-        } else if key == b"image_size_b" {
-            meta.image_size_b = parse_u32_simple(val);
-        } else if key == b"image_size_r" {
-            meta.image_size_r = parse_u32_simple(val);
-        } else if key == b"image_crc_a" {
-            meta.image_crc_a = parse_u32_simple(val);
-        } else if key == b"image_crc_b" {
-            meta.image_crc_b = parse_u32_simple(val);
-        } else if key == b"image_crc_r" {
-            meta.image_crc_r = parse_u32_simple(val);
-        } else if key == b"min_fw_version" {
-            meta.min_fw_version = parse_u32_simple(val);
-        } else if key == b"auth_fw_version_a" {
-            meta.authenticated_fw_version_a = parse_u32_simple(val);
-        } else if key == b"auth_fw_version_b" {
-            meta.authenticated_fw_version_b = parse_u32_simple(val);
-        } else if key == b"sec_epoch_a" {
-            meta.sec_epoch_a = parse_u32_simple(val);
-        } else if key == b"sec_epoch_b" {
-            meta.sec_epoch_b = parse_u32_simple(val);
-        } else if key == b"min_sec_epoch" {
-            meta.min_sec_epoch = parse_u32_simple(val);
-        } else if key == b"min_key_epoch" {
-            meta.min_key_epoch = parse_u32_simple(val);
-        } else if key == b"min_key_seq" {
-            meta.min_key_seq = parse_u32_simple(val);
-        } else if key == b"min_issued" {
-            meta.min_issued = parse_u32_simple(val);
-        } else if key == b"min_mod_key_epoch" {
-            meta.min_mod_key_epoch = parse_u32_simple(val);
-        } else if let Some(name) = key.strip_prefix(b"azfloor.") {
-            let _ = meta.raise_mod_floor(name, parse_u32_simple(val));
-        } else if cfg!(feature = "update-canary-bootmeta-unknown-key") && !matches!(key, b"format" | b"seq" | b"bad_slots") {
-            meta.boot_count = u32::MAX;
-        } else if key == b"bad_slots" {
-            // Mask to the three slot bits. Saturating parse plus `as u8` would keep 255, which nothing clears.
-            const ALL_SLOT_BITS: u32 = (1 << SLOT_A) | (1 << SLOT_B) | (1 << SLOT_R);
-            meta.bad_slots = (parse_u32_simple(val) & ALL_SLOT_BITS) as u8;
+        if !take_meta_line(&mut meta, key, val) {
+            unknown(key, val);
         }
     }
 
     meta
 }
 
-/// INI text, `format=` first. Bytes written. A short buffer writes nothing for the field that did not fit.
-pub fn serialize_boot_meta(meta: &BootMeta, buf: &mut [u8]) -> usize {
-    let pos = write_kv_u32(buf, 0, b"format=", BOOTMETA_FORMAT);
-    pos + serialize_boot_meta_fields(meta, &mut buf[pos..])
+/// Store one line in `meta`. `false` when this build keeps nothing of it: an unknown key, or a module floor past
+/// [`MOD_FLOORS_MAX`].
+fn take_meta_line(meta: &mut BootMeta, key: &[u8], val: &[u8]) -> bool {
+    match key {
+        b"active_slot" => meta.active_slot = parse_slot_char(val),
+        b"good" => meta.good = parse_u32_simple(val),
+        b"packages" => meta.packages = parse_u32_simple(val),
+        b"pkg_log" => meta.pkg_log = parse_u32_simple(val),
+        b"pkg_out" => meta.pkg_out = parse_u32_simple(val) != 0,
+        b"boot_count" => meta.boot_count = parse_u32_simple(val),
+        b"last_good" => meta.last_good = parse_slot_char(val),
+        b"fw_version_a" => meta.fw_version_a = parse_u32_simple(val),
+        b"fw_version_b" => meta.fw_version_b = parse_u32_simple(val),
+        b"fw_version_r" => meta.fw_version_r = parse_u32_simple(val),
+        b"image_size_a" => meta.image_size_a = parse_u32_simple(val),
+        b"image_size_b" => meta.image_size_b = parse_u32_simple(val),
+        b"image_size_r" => meta.image_size_r = parse_u32_simple(val),
+        b"image_crc_a" => meta.image_crc_a = parse_u32_simple(val),
+        b"image_crc_b" => meta.image_crc_b = parse_u32_simple(val),
+        b"image_crc_r" => meta.image_crc_r = parse_u32_simple(val),
+        b"min_fw_version" => meta.min_fw_version = parse_u32_simple(val),
+        b"auth_fw_version_a" => meta.authenticated_fw_version_a = parse_u32_simple(val),
+        b"auth_fw_version_b" => meta.authenticated_fw_version_b = parse_u32_simple(val),
+        b"sec_epoch_a" => meta.sec_epoch_a = parse_u32_simple(val),
+        b"sec_epoch_b" => meta.sec_epoch_b = parse_u32_simple(val),
+        b"min_sec_epoch" => meta.min_sec_epoch = parse_u32_simple(val),
+        b"min_key_epoch" => meta.min_key_epoch = parse_u32_simple(val),
+        b"min_key_seq" => meta.min_key_seq = parse_u32_simple(val),
+        b"min_issued" => meta.min_issued = parse_u32_simple(val),
+        b"min_mod_key_epoch" => meta.min_mod_key_epoch = parse_u32_simple(val),
+        b"bad_slots" => {
+            // Mask to the three slot bits. Saturating parse plus `as u8` would keep 255, which nothing clears.
+            const ALL_SLOT_BITS: u32 = (1 << SLOT_A) | (1 << SLOT_B) | (1 << SLOT_R);
+            meta.bad_slots = (parse_u32_simple(val) & ALL_SLOT_BITS) as u8;
+        }
+        // Read elsewhere, and never copied: a second `crc=` breaks the record, and `factory=1` in a projection makes a
+        // used volume look new.
+        b"format" | b"seq" | b"crc" | b"factory" => {}
+        _ => {
+            if let Some(name) = key.strip_prefix(b"azfloor.") {
+                return meta.raise_mod_floor(name, parse_u32_simple(val)).is_ok();
+            }
+            if cfg!(feature = "update-canary-bootmeta-unknown-key") {
+                meta.boot_count = u32::MAX;
+            }
+            return false;
+        }
+    }
+    true
+}
+
+/// Copy into `buf` the lines of the record file `current` that this build does not know. Only what its CRC covers.
+/// **Canary:** `update-canary-kept-dropped` copies none.
+fn write_kept_lines(current: &[u8], buf: &mut [u8]) -> usize {
+    let mut pos = 0;
+    let covered = crc_checked_prefix(current).filter(|_| !cfg!(feature = "update-canary-kept-dropped"));
+    read_meta_lines(covered.unwrap_or_default(), |key, val| {
+        let len = key.len() + "=".len() + val.len() + "\n".len();
+        if let Some(line) = buf.get_mut(pos..pos + len) {
+            line[..key.len()].copy_from_slice(key);
+            line[key.len()] = b'=';
+            line[key.len() + 1..len - 1].copy_from_slice(val);
+            line[len - 1] = b'\n';
+            pos += len;
+        }
+    });
+    pos
+}
+
+/// The plain projection: INI text, `format=` first, with the unknown lines of `current` as
+/// [`serialize_boot_meta_record`] keeps them. Bytes written. A short buffer writes nothing for the field that did not fit.
+pub fn serialize_boot_meta(meta: &BootMeta, current: &[u8], buf: &mut [u8]) -> usize {
+    let mut pos = write_kv_u32(buf, 0, b"format=", BOOTMETA_FORMAT);
+    pos += serialize_boot_meta_fields(meta, &mut buf[pos..]);
+    pos + write_kept_lines(current, &mut buf[pos..])
 }
 
 fn serialize_boot_meta_fields(meta: &BootMeta, buf: &mut [u8]) -> usize {
@@ -1629,6 +1735,14 @@ fn serialize_boot_meta_fields(meta: &BootMeta, buf: &mut [u8]) -> usize {
     pos += write_kv(buf, pos, b"active_slot=", slot_char(meta.active_slot));
     pos += write_kv_u32(buf, pos, b"boot_count=", meta.boot_count);
     pos += write_kv_u32(buf, pos, b"good=", meta.good);
+    if meta.packages != 0 {
+        pos += write_kv_u32(buf, pos, b"packages=", meta.packages);
+        pos += write_kv_u32(buf, pos, b"pkg_out=", u32::from(meta.pkg_out));
+    }
+    // Without packages too: the last removal leaves the journal its length, and a record that does not read back is refused.
+    if meta.pkg_log != 0 {
+        pos += write_kv_u32(buf, pos, b"pkg_log=", meta.pkg_log);
+    }
     pos += write_kv(buf, pos, b"last_good=", slot_char(meta.last_good));
     pos += write_kv_u32(buf, pos, b"fw_version_a=", meta.fw_version_a);
     pos += write_kv_u32(buf, pos, b"fw_version_b=", meta.fw_version_b);
@@ -1714,7 +1828,7 @@ fn write_kv(buf: &mut [u8], pos: usize, key: &[u8], val: &[u8]) -> usize {
     needed
 }
 
-fn write_kv_u32(buf: &mut [u8], pos: usize, key: &[u8], val: u32) -> usize {
+pub(crate) fn write_kv_u32(buf: &mut [u8], pos: usize, key: &[u8], val: u32) -> usize {
     let mut num_buf = [0u8; 10];
     let num_len = fmt_u32_to_buf(val, &mut num_buf);
     write_kv(buf, pos, key, &num_buf[..num_len])
@@ -1738,7 +1852,7 @@ fn fmt_u32_to_buf(mut val: u32, buf: &mut [u8; 10]) -> usize {
     len
 }
 
-fn parse_u32_simple(s: &[u8]) -> u32 {
+pub(crate) fn parse_u32_simple(s: &[u8]) -> u32 {
     let mut v = 0u32;
     for &b in s {
         if !b.is_ascii_digit() { break; }

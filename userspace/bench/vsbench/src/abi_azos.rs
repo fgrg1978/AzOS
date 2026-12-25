@@ -17,10 +17,14 @@ impl super::bench_core::Threads for AzosAbi {
     const AGAIN: i64 = sys::Status::Again.to_syscall_ret();
     fn thread_spawn(entry: extern "C" fn() -> !, stack_top: usize, ctid: &'static core::sync::atomic::AtomicU32) -> i64 {
         ctid.store(u32::MAX, core::sync::atomic::Ordering::Release);
-        // The native entry is called with `(0, stack, arg)`. A body that takes nothing ignores them. The C ABI passes them in registers.
-        let entry: sys::ThreadEntry = unsafe { core::mem::transmute(entry) };
-        // The handle is dropped at once. The lane joins through `ctid`.
-        match sys::thread::create(entry, stack_top, 0, ctid.as_ptr()) {
+        // SAFETY: the native entry is called with `(0, stack, arg)`, in registers: a body that takes nothing ignores them. The lane
+        // gives the thread a stack of its own until it joins through `ctid`, a static.
+        let made = unsafe {
+            let entry: sys::ThreadEntry = core::mem::transmute(entry);
+            sys::thread::create_with_tls(entry, stack_top, 0, ctid.as_ptr(), 0)
+        };
+        // The handle is dropped at once.
+        match made {
             Ok(_) => 1,
             Err(e) => -i64::from(e.code()),
         }
@@ -232,7 +236,8 @@ impl Mem for AzosAbi {
 
     fn unmap(&self, base: u64, len: u64) -> Result<(), i64> {
         let at = core::ptr::NonNull::new(base as usize as *mut u8).ok_or(sys::call_error::MemError::Invalid.word() as i64)?;
-        sys::mem::unmap_anon(at, len as usize).map_err(|e| e.word() as i64)
+        // SAFETY: the benchmark returns the range it mapped after the last access.
+        unsafe { sys::mem::unmap_anon(at, len as usize) }.map_err(|e| e.word() as i64)
     }
 }
 
@@ -712,6 +717,25 @@ static NET: DatagramSlot = DatagramSlot(core::cell::UnsafeCell::new(None));
 static EGRESS: DatagramSlot = DatagramSlot(core::cell::UnsafeCell::new(None));
 struct NetSlot(core::cell::UnsafeCell<Option<sys::HandleWord>>);
 unsafe impl Sync for NetSlot {}
+
+/// The `nicq` lanes' queue (`nicq_open`).
+struct Queue {
+    rings: sys::device::NicRings,
+    tx: sys::BytesProducer,
+    /// A push since the last flush found nobody draining the ring.
+    wake: bool,
+}
+struct QueueSlot(core::cell::UnsafeCell<Option<Queue>>);
+// SAFETY: only the thread that runs the lanes touches the slot.
+unsafe impl Sync for QueueSlot {}
+static QUEUE: QueueSlot = QueueSlot(core::cell::UnsafeCell::new(None));
+
+/// Single-threaded: the only reference while a lane calls.
+#[allow(clippy::mut_from_ref)]
+fn queue() -> Option<&'static mut Queue> {
+    // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
+    unsafe { (*QUEUE.0.get()).as_mut() }
+}
 /// The TCP bulk lanes' stream (`tcp_open`).
 static TCP: NetSlot = NetSlot(core::cell::UnsafeCell::new(None));
 /// Sends the current TCP bulk stream answered with a refusal. See `tcp_send`.
@@ -767,6 +791,60 @@ impl Net for AzosAbi {
         let Some((fd, peer)) = (unsafe { *EGRESS.0.get() }) else { return false };
         let out = [0x5Au8; NET_PAYLOAD];
         sys::call_error::word_of(sys::net::send_to(fd, &out, &peer)) == NET_PAYLOAD as isize
+    }
+
+    #[inline(always)]
+    fn egress_send_len(&self, len: usize) -> bool {
+        // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
+        let Some((fd, peer)) = (unsafe { *EGRESS.0.get() }) else { return false };
+        sys::call_error::word_of(sys::net::send_to(fd, &super::bench_core::PPS_DATA[..len], &peer)) == len as isize
+    }
+
+    /// `eth1`, which the bench topology grants (`nicq.eth1.0`): the primary interface is never handed over.
+    fn nicq_open(&self) -> Result<[u8; 6], i64> {
+        use azos_abi::nic_queue as nq;
+        use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
+        let cap = sys::device::nicq(nq::resource(2, 0)).map_err(|_| -1i64)?;
+        let bytes = nq::ring_bytes(super::bench_core::NICQ_SLOTS as u32).next_multiple_of(sys::page_size());
+        let region = || {
+            let kind = sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT;
+            sys::mem::create((bytes / sys::page_size()) as u64, kind).map_err(|_| -2000i64)
+        };
+        let rings = sys::device::nicq_attach(cap, region()?, region()?, bytes).map_err(|_| -3000i64)?;
+        let mac = rings.mac();
+        // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
+        unsafe { *QUEUE.0.get() = Some(Queue { tx: sys::BytesProducer::attach(rings.tx()), rings, wake: false }) };
+        Ok(mac)
+    }
+
+    #[inline(always)]
+    fn nicq_push(&self, frame: &[u8]) -> bool {
+        use azos_abi::nic_queue::{Desc, DESC_TX};
+        let Some(q) = queue() else { return false };
+        // Asked first: the ring counts a push it drops.
+        if q.tx.is_full() { return false; }
+        q.wake |= q.tx.push_parts(0, &Desc { kind: DESC_TX, ..Desc::default() }.encode(), frame) == sys::Publish::Wake;
+        true
+    }
+
+    #[inline(always)]
+    fn nicq_flush(&self) {
+        let Some(q) = queue() else { return };
+        let pushed = if core::mem::take(&mut q.wake) { sys::Publish::Wake } else { sys::Publish::Done };
+        let _ = sys::device::nicq_publish(&q.rings, pushed);
+    }
+
+    #[inline(always)]
+    fn nicq_all_sent(&self) -> bool {
+        queue().is_some_and(|q| q.tx.ring().is_empty())
+    }
+
+    #[inline(always)]
+    fn nicq_pop(&self, buf: &mut [u8; super::bench_core::NICQ_BUF]) -> Option<(usize, usize)> {
+        use azos_abi::nic_queue::DESC_BYTES;
+        let (step, info) = queue()?.rings.rx().try_pop(buf);
+        if step == sys::RingStep::Blocked { return None; }
+        Some((DESC_BYTES, (info.len as usize).min(buf.len()).saturating_sub(DESC_BYTES)))
     }
 
     /// `/fat/VSBTCP.TXT`: the port, in decimal. Only the TCP pass's disk

@@ -46,6 +46,8 @@ struct Sim {
     phy: RefCell<[u16; 32]>,
     partner: Cell<Option<Partner>>,
     link_ok: Cell<bool>,
+    /// With no cable negotiation never ends.
+    cable: Cell<bool>,
     reset_stuck: Cell<bool>,
     mdio_stuck: Cell<bool>,
     phy_reset_stuck: Cell<bool>,
@@ -68,6 +70,7 @@ impl Sim {
             phy: RefCell::new([0; 32]),
             partner: Cell::new(partner),
             link_ok: Cell::new(false),
+            cable: Cell::new(true),
             reset_stuck: Cell::new(false),
             mdio_stuck: Cell::new(false),
             phy_reset_stuck: Cell::new(false),
@@ -138,7 +141,7 @@ impl Sim {
                     self.bmcr_reset_left.set(3);
                 }
                 if data & phy::BMCR_ANRESTART != 0 && self.partner.get().is_some() {
-                    self.link_ok.set(true);
+                    self.link_ok.set(self.cable.get());
                 }
             }
             p[ra] = data;
@@ -293,8 +296,11 @@ impl DmaOps for &'static Sim {
 }
 
 fn cfg() -> Config {
-    Config { link_wait_us: 2_000, ..Config::JH7110_GMAC0 }
+    Config::JH7110_GMAC0
 }
+
+/// What the board gives when the firmware left no station address.
+const STATION: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x66];
 
 fn mem() -> *mut DmaMem {
     Box::leak(Box::new(DmaMem::new()))
@@ -307,7 +313,7 @@ fn bring_up(partner: Option<Partner>) -> (Nic, &'static Sim) {
     // The firmware left a station address behind.
     s.set(reg::MAC_ADDRESS0_HIGH, 0x8000_0000 | 0x5544);
     s.set(reg::MAC_ADDRESS0_LOW, 0x2211_00AA);
-    (Nic::init(s, s, s, cfg(), mem()).expect("bring-up"), s)
+    (Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).expect("bring-up"), s)
 }
 
 fn frame(tag: u8, len: usize) -> Vec<u8> {
@@ -404,7 +410,7 @@ mod bring_up_sequence {
     fn a_foreign_core_is_refused_untouched() {
         let s = Sim::new(Some(GIGABIT));
         s.set(reg::MAC_VERSION, 0x0000_0716);
-        assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::UnsupportedCore(0x716)));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).err(), Some(Error::UnsupportedCore(0x716)));
         assert!(s.log.borrow().is_empty(), "wrote to a window that is not this IP");
     }
 
@@ -412,7 +418,7 @@ mod bring_up_sequence {
     fn a_reset_that_never_finishes_is_an_error() {
         let s = Sim::new(Some(GIGABIT));
         s.reset_stuck.set(true);
-        assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::ResetTimeout));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).err(), Some(Error::ResetTimeout));
     }
 
     /// Starting a channel on a ring base of zero makes the device fetch descriptors from address 0.
@@ -460,7 +466,7 @@ mod bring_up_sequence {
         assert_eq!(descs, RX_N - 1);
     }
 
-    /// Reset clears the station address, so a firmware value has to be saved. With none, the configured address is used.
+    /// Reset clears the station address, so a firmware value has to be saved. With none, the address the board gives is used.
     #[test]
     fn the_station_address_survives_the_reset() {
         let (nic, s) = bring_up(Some(GIGABIT));
@@ -469,13 +475,24 @@ mod bring_up_sequence {
         assert_eq!(s.reg(reg::MAC_ADDRESS0_HIGH), 0x8000_5544);
 
         let s = Sim::new(Some(GIGABIT));
-        let nic = Nic::init(s, s, s, cfg(), mem()).unwrap();
-        assert_eq!(nic.mac(), Config::JH7110_GMAC0.fallback_mac);
+        let nic = Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).unwrap();
+        assert_eq!(nic.mac(), STATION);
         // A multicast address in the registers is no station address either.
         let s = Sim::new(Some(GIGABIT));
         s.set(reg::MAC_ADDRESS0_LOW, 0x0000_0001);
-        let nic = Nic::init(s, s, s, cfg(), mem()).unwrap();
-        assert_eq!(nic.mac(), Config::JH7110_GMAC0.fallback_mac);
+        let nic = Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).unwrap();
+        assert_eq!(nic.mac(), STATION);
+    }
+
+    /// No address of its own and none given: the MAC is not brought up under an invented one. With its own, nobody is asked.
+    #[test]
+    fn no_station_no_dwmac() {
+        let s = Sim::new(Some(GIGABIT));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || None).err(), Some(Error::NoMac));
+        let s = Sim::new(Some(GIGABIT));
+        s.set(reg::MAC_ADDRESS0_HIGH, 0x8000_5544);
+        s.set(reg::MAC_ADDRESS0_LOW, 0x2211_00AA);
+        assert!(Nic::init(s, s, s, cfg(), mem(), || panic!("the firmware's address is used")).is_ok());
     }
 
     #[test]
@@ -529,7 +546,7 @@ mod mdio_and_phy {
     fn a_stuck_mdio_bus_is_a_timeout_not_a_hang() {
         let s = Sim::new(Some(GIGABIT));
         s.mdio_stuck.set(true);
-        assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::MdioTimeout));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).err(), Some(Error::MdioTimeout));
     }
 
     /// All-ones is no PHY. Any other ID is reported and left unwritten.
@@ -537,7 +554,7 @@ mod mdio_and_phy {
     fn the_phy_is_identified_before_it_is_touched() {
         let s = Sim::new(Some(GIGABIT));
         s.phy.borrow_mut()[phy::PHYSID1 as usize] = 0xFFFF;
-        assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::NoPhy));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).err(), Some(Error::NoPhy));
 
         let s = Sim::new(Some(GIGABIT));
         {
@@ -545,7 +562,7 @@ mod mdio_and_phy {
             p[phy::PHYSID1 as usize] = 0x0022;
             p[phy::PHYSID2 as usize] = 0x1622;
         }
-        assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::UnknownPhy(0x0022_1622)));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).err(), Some(Error::UnknownPhy(0x0022_1622)));
         assert!(s.phy.borrow()[phy::BMCR as usize] == 0, "an unknown PHY was written to");
     }
 
@@ -553,7 +570,24 @@ mod mdio_and_phy {
     fn a_phy_that_never_leaves_reset_is_an_error() {
         let s = Sim::new(Some(GIGABIT));
         s.phy_reset_stuck.set(true);
-        assert_eq!(Nic::init(s, s, s, cfg(), mem()).err(), Some(Error::PhyResetTimeout));
+        assert_eq!(Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).err(), Some(Error::PhyResetTimeout));
+    }
+
+    /// Bring-up with no cable does not wait for one, and the poller is told when to look until the link comes.
+    /// Canary `dwmac-link-wait-canary`: bring-up waits for the link.
+    #[test]
+    fn dwmac_bring_up_without_link() {
+        let s = Sim::new(Some(GIGABIT));
+        s.cable.set(false);
+        let t0 = s.t.get();
+        let mut nic = Nic::init(s, s, s, cfg(), mem(), || Some(STATION)).expect("bring-up");
+        assert!(s.t.get() - t0 < LINK_POLL_US, "bring-up took {} us", s.t.get() - t0);
+        assert_eq!(nic.send(&frame(1, 60)), Err(NetError::NotReady));
+        assert_eq!(nic.link_look(), Some(LINK_POLL_US));
+        s.link_ok.set(true);
+        s.t.set(s.t.get() + LINK_POLL_US);
+        assert_eq!(nic.link_look(), None, "the link is up: nothing to look for");
+        assert!(nic.send(&frame(1, 60)).is_ok());
     }
 
     /// The poll rate limit is on the clock: a poll inside the interval does not touch the PHY.
@@ -603,9 +637,9 @@ mod transmit {
     fn bad_lengths_are_refused() {
         let (mut nic, s) = bring_up(Some(GIGABIT));
         assert_eq!(nic.send(&[]), Err(NetError::BadLength));
-        assert_eq!(nic.send(&vec![0; 1515]), Err(NetError::BadLength));
+        assert_eq!(nic.send(&vec![0; 1519]), Err(NetError::BadLength));
         assert!(s.wire.borrow().is_empty());
-        assert_eq!(nic.send(&vec![0; 1514]), Ok(1514));
+        assert_eq!(nic.send(&vec![0; 1518]), Ok(1518), "a full frame with a VLAN tag");
     }
 
     /// A full ring puts the producer on the device's consumer index, which reads as nothing to do, so only `TX_N - 1` frames fit.

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A port is `(root port, route)`, independent of slot. Each failure backs off ([`BACKOFF_US`], doubled). The [`BUDGET`]th in a row ignores the port for [`BAN_US`].
-//! A device that comes up clears its failures. A class-driver give-up ([`PortBudget::strike`]) survives replug: the [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
+//! A device that comes up clears its failures. One its driver gave up on is reset fewer than [`STRIKES`] times within [`STRIKE_MEMORY_US`] ([`PortBudget::may_renew`]).
+//! A class-driver give-up ([`PortBudget::strike`]) survives replug: the [`STRIKES`]th within [`STRIKE_MEMORY_US`] bans the same way.
 
 pub const BUDGET: u8 = 3;
 /// Delay after the first failure. Each further failure doubles it.
@@ -22,7 +23,16 @@ struct Entry {
     until_us: u64,
     strikes: u8,
     last_strike_us: u64,
+    /// Resets of a device whose driver gave up on it.
+    renewals: u8,
+    last_renewal_us: u64,
     used: bool,
+}
+
+impl Entry {
+    const fn new(key: u64, used: bool) -> Entry {
+        Entry { key, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, renewals: 0, last_renewal_us: 0, used }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +55,7 @@ pub const fn key(root_port: u8, route: u32) -> u64 {
 
 impl PortBudget {
     pub const fn new() -> Self {
-        Self { entries: [Entry { key: 0, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, used: false }; ENTRIES], next: 0, fault_ban: azos_limits::USB_FAULT_BAN }
+        Self { entries: [Entry::new(0, false); ENTRIES], next: 0, fault_ban: azos_limits::USB_FAULT_BAN }
     }
 
     fn find(&mut self, key: u64) -> Option<&mut Entry> {
@@ -71,7 +81,7 @@ impl PortBudget {
             Some(i) => i,
             None => {
                 let i = self.entries.iter().position(|e| !e.used).unwrap_or_else(|| self.victim());
-                self.entries[i] = Entry { key, failures: 0, until_us: 0, strikes: 0, last_strike_us: 0, used: true };
+                self.entries[i] = Entry::new(key, true);
                 i
             }
         }
@@ -136,10 +146,25 @@ impl PortBudget {
         }
     }
 
+    /// Whether a device whose driver gave up on it may be reset once more, which is counted.
+    pub fn may_renew(&mut self, key: u64, now_us: u64) -> bool {
+        let at = self.entry_for(key);
+        let e = &mut self.entries[at];
+        if now_us.saturating_sub(e.last_renewal_us) > STRIKE_MEMORY_US {
+            e.renewals = 0;
+        }
+        if e.renewals.saturating_add(1) >= STRIKES {
+            return false;
+        }
+        e.renewals += 1;
+        e.last_renewal_us = now_us;
+        true
+    }
+
     pub fn succeeded(&mut self, key: u64) {
         let keep_strikes = !cfg!(feature = "canary-strike-cleared-on-success");
         if let Some(e) = self.find(key) {
-            if keep_strikes && e.strikes > 0 {
+            if keep_strikes && (e.strikes > 0 || e.renewals > 0) {
                 e.failures = 0;
                 e.until_us = 0;
             } else {

@@ -14,6 +14,7 @@ pub use hv::HvImpl;
 pub mod fork_regs;
 /// Restore on the way to ring 3. There is no #NM trap.
 pub mod fp;
+pub mod user_copy;
 pub mod user_fp;
 pub mod mmu;
 pub mod pmu;
@@ -53,7 +54,7 @@ mod platform_impl;
 mod lines;
 
 pub use azos_arch_api::{
-    ArchEntry, ArchPlatform, FirmwareMemory, Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu,
+    ArchEntry, ArchPlatform, FirmwareMemory, MemorySource, Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu,
     MmuError, PagePerms, ThreadPointer, Vector, PAGE_SHIFT, PAGE_SIZE,
 };
 pub use azos_arch_api::{CasOrder, SpinWait};

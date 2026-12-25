@@ -54,9 +54,7 @@ fn now_ns() -> u64 {
     sys::vdso_now_ns()
 }
 
-#[repr(C, align(16))]
-struct Stack([u8; 8192]);
-static mut CLOCK_STACK: Stack = Stack([0; 8192]);
+static CLOCK_STACK: sys::Claim<sys::thread::Stack<8192>> = sys::Claim::new(sys::thread::Stack::new());
 
 /// Longest sleep of the idle clock with nothing timed.
 const IDLE_PARK_MS: u64 = 1_000;
@@ -99,10 +97,8 @@ fn serve() -> ! {
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     let quota = sys::dev::power::runtime::Quota::new(azos_limits::DEVICE_WAKELOCKS as u32, azos_limits::DEVICE_WAKELOCK_TTL_MAX_MS as u32);
-    *SHARED.lock() = Some(State { pm: Pm::new(quota, now_ns()), gate: Gate { gated: false } });
-    // The stack is the clock thread's alone, and its top is 16-aligned.
-    let top = core::ptr::addr_of_mut!(CLOCK_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(clock_thread, top, 0, core::ptr::null_mut()).is_err() {
+    *SHARED.lock() = Some(State { pm: Pm::new(quota, now_ns()).named("gpio"), gate: Gate { gated: false } });
+    if CLOCK_STACK.take().is_none_or(|s| sys::thread::create(clock_thread, s, 0).is_err()) {
         sys::println(b"[gpio_drv] no thread for the idle clock; the driver never autosuspends");
     }
     sys::println(b"[gpio_drv] serving DevicePower");

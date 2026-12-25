@@ -96,6 +96,25 @@ fn port_kind<C: ConfigSpace>(cfg: &C, bdf: Bdf, pcie_at: u16) -> u8 {
     (cfg.read16(bdf, pcie_at + 2) >> 4 & 0xf) as u8
 }
 
+/// A port of the root complex, with a PCI Express link below it.
+pub(crate) fn is_root_port<C: ConfigSpace>(cfg: &C, bdf: Bdf) -> bool {
+    walk_capabilities(cfg, bdf).find(CAP_ID_PCI_EXPRESS).is_some_and(|c| port_kind(cfg, bdf, c.offset) == ROOT_PORT)
+}
+
+pub(crate) fn is_conventional_bridge<C: ConfigSpace>(cfg: &C, bdf: Bdf) -> bool {
+    walk_capabilities(cfg, bdf).find(CAP_ID_PCI_EXPRESS).is_some_and(|c| port_kind(cfg, bdf, c.offset) == PCIE_TO_PCI)
+}
+
+/// The root bus above `bus`: where the bridge above it starts. `bridges` are those of the machine, each with its own bus and the buses behind it.
+pub fn root_bus(bus: u8, bridges: impl Iterator<Item = (u8, (u8, u8))> + Clone) -> u8 {
+    let mut at = bus;
+    // Always to a lower bus, so a bridge numbered wrong does not lead back.
+    while let Some((own, _)) = bridges.clone().find(|&(own, (first, last))| own < first && (first..=last).contains(&at)) {
+        at = own;
+    }
+    at
+}
+
 pub(crate) fn is_bridge<C: ConfigSpace>(cfg: &C, f: &FunctionInfo) -> bool {
     cfg.read8(f.bdf, OFF_HEADER_TYPE) & HEADER_TYPE_MASK == HEADER_TYPE_BRIDGE
 }

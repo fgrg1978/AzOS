@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The capabilities a topology row gives the task that runs it, minted before the task's first instruction. A spawn, the
-//! autorun loader and a Linux `execve` seed through here. For want of room the walk stops, and the image does not run.
+//! autorun loader and a Linux `execve` seed through here, and a fork's child mints each grant through `mint_row_grant`.
+//! For want of room the walk stops, and the image does not run.
 
 use azos_abi::cap::{CapKind, CapPerms};
 #[cfg(any(test, feature = "personality-linux"))]
@@ -85,12 +86,12 @@ fn withheld_by_profile(spec: &CapSpec, ifaces: &[u16]) -> bool {
 }
 
 /// Is `cap` left out of every seed: a login right with no gated console, a launch right this boot withholds?
-fn grant_withheld(topo: &Topology<'_>, cap: &CapSpec<'_>) -> bool {
+pub(crate) fn grant_withheld(topo: &Topology<'_>, cap: &CapSpec<'_>) -> bool {
     login_call_withheld(cap, topo.logins().len()) || launch_grant_withheld(topo, cap)
 }
 
 /// Mint one grant of `task`, the topology's row `row`, with the badge the row carries to that server.
-fn mint_row_grant(topo: &Topology<'_>, task: &TaskSpec<'_>, tid: u32, row: usize, cap: &CapSpec<'_>) -> SeedOutcome {
+pub(crate) fn mint_row_grant(topo: &Topology<'_>, task: &TaskSpec<'_>, tid: u32, row: usize, cap: &CapSpec<'_>) -> SeedOutcome {
     let (target, perms): (&str, CapPerms) = (cap.target.as_str(), cap.grant_perms());
     if cap_seed::is_packages_call(cap.kind, target, cap.perms) {
         // The installer asks the `ota` envelope of the row that called it:

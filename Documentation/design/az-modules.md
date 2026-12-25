@@ -87,7 +87,7 @@ does, and the contract lints check both backends.
   `azos_drvkit::module`): the same traits over the imported kit functions,
   which a ring-3 host or the kernel (`kernel/src/az_ring0.rs`) serves.
 - **Import table** (`azos_drvkit::az::SYMBOLS`), versioned `ABI_MAJOR`.
-  `ABI_MINOR` (`0.1`), a surface of its own outside the ABI v1 freeze. A
+  `ABI_MINOR` (`0.2`), a surface of its own outside the ABI v1 freeze. A
   symbol is only added, with the minor that added it; changing one is a new
   major. A module has stubs for the symbols of its own minor only
   (`azos_azmod::admit`), so a symbol a later minor adds changes neither its
@@ -97,6 +97,7 @@ does, and the contract lints check both backends.
 |---|---|---|
 | `azk_i2c_write` | `(dev: u32, data: *const u8, len: usize) -> bool` | `I2C` |
 | `azk_i2c_read` | `(dev: u32, reg: u8, buf: *mut u8, len: usize) -> bool` | `I2C` |
+| `azk_i2c_row` (0.2) | `(dev: u32, out: *mut u32) -> bool`: the device's `[sensor.NAME]` row, the three words of `azos_devif::i2c::Row` | `I2C` |
 | `azk_now_us` | `() -> u64` | none |
 | `azk_log` | `(msg: *const u8, len: usize)` | none |
 | `azk_abort` | `(code: u32) -> !` | none |

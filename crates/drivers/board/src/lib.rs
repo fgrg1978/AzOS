@@ -53,6 +53,27 @@ pub struct Console {
     pub kind: ConsoleKind,
 }
 
+/// Where a part the boot needs is: its console, its interrupt controller, its transports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice<T> {
+    /// The one the firmware names.
+    Found(T),
+    /// Where the machine the build is configured for has it: nothing describes this one.
+    Configured,
+    /// Nowhere: no register is touched.
+    Absent,
+}
+
+/// `found` is the part the firmware names and the kernel drives, `described` whether there is a description at all,
+/// `configured` whether the build is for a machine whose layout is known without one.
+pub fn choose<T>(found: Option<T>, described: bool, configured: bool) -> Choice<T> {
+    match found {
+        Some(c) => Choice::Found(c),
+        None if configured && !described => Choice::Configured,
+        None => Choice::Absent,
+    }
+}
+
 /// The RISC-V PLIC: where it is, how many sources it has, and each hart's supervisor context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plic {

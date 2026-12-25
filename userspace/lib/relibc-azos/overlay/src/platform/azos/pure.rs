@@ -81,13 +81,14 @@ pub fn normalize(base: &[u8], path: &[u8], max: usize) -> Result<Vec<u8>, PathEr
     Ok(out)
 }
 
-/// POSIX wait status for native exit note `code`. `Exited`, and any note with
-/// no name here, is `WIFEXITED` with the low 8 bits. A stop or a fault is
-/// `WIFSIGNALED`. The numbers match `azos_linux_abi::exit_status`, which this
+/// POSIX wait status for native exit note `code`. `Exited` is `WIFEXITED`
+/// with the low 8 bits, and everything else `WIFSIGNALED`, a note with no
+/// name here too. The numbers match `azos_linux_abi::exit_status`, which this
 /// crate does not link: a forced stop is `SIGKILL`, a request is `SIGTERM`
 /// unless the tag names another signal, and each fault kind has its own.
 pub fn wait_status(code: i32) -> i32 {
-    use azos_abi::exit_note::{ExitNote, FaultKind};
+    use azos_abi::exit_note::{fault_class, ExitNote, FaultClass, FaultKind};
+    let unnamed_fault = |detail: u8| if fault_class(detail) == FaultClass::Hardware { 7 } else { 11 };
     let sig = match ExitNote::from_code(code) {
         ExitNote::Exited(c) => return ((c & 0xff) as i32) << 8,
         ExitNote::Stopped { forced, reason } => match reason.tag() {
@@ -95,15 +96,19 @@ pub fn wait_status(code: i32) -> i32 {
             0 => 15,
             t => t as i32,
         },
-        ExitNote::Faulted(FaultKind::Access) => 11,
-        ExitNote::Faulted(FaultKind::Instruction) => 4,
+        ExitNote::Faulted(FaultKind::Access | FaultKind::TagCheck | FaultKind::ShadowStack) => 11,
+        // As in Linux, the ISA's own signal.
+        ExitNote::Faulted(FaultKind::LandingPad) => if cfg!(target_arch = "aarch64") { 4 } else { 11 },
+        ExitNote::Faulted(FaultKind::Arithmetic) => 8,
+        ExitNote::Faulted(FaultKind::Instruction | FaultKind::PointerAuth) => 4,
         ExitNote::Faulted(FaultKind::Debug) => 5,
-        ExitNote::Faulted(FaultKind::Alignment) => 7,
+        ExitNote::Faulted(FaultKind::Alignment | FaultKind::HardwareError) => 7,
         ExitNote::Faulted(FaultKind::Kernel) => 6,
         ExitNote::Breach { .. } => 31,
         ExitNote::Limit(_) => 9,
-        // An unnamed note is reported as a normal exit.
-        _ => return (code & 0xff) << 8,
+        ExitNote::Faulted(k) => unnamed_fault(k as u8),
+        ExitNote::Other(w) if w >> 28 == 2 => unnamed_fault((w >> 16) as u8),
+        _ => 9,
     };
     sig & 0x7f
 }

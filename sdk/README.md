@@ -48,8 +48,9 @@ returns errno values, numbers its startup handles 0..=7 and has `dup2`, and
   startup block of `SYS_SPAWN_EX` gives `std::env::args`, the environment and the
   working directory. fds 0..2 are the block's handles, or the console.
   A program that also names `azos_libsys` holds a second copy of the runtime
-  crates with its own statics: the entry gives the vDSO base to that copy too
-  (`crates/core/rt-core/src/program.rs`).
+  crates: the entry gives the vDSO base to that copy too
+  (`crates/core/rt-core/src/program.rs`). Both copies use one startup role
+  state and one pipe table, including adopted pipe ends and lent-file cursors.
 - **Memory.** `std::alloc::System` is `azos_ualloc`'s engine (size classes,
   checksummed headers, quarantine, guard pages, randomized placement) over
   `SYS_MO_MAP`, keyed by the process generator. Its knobs are Kconfig `USER_ALLOC_*`.

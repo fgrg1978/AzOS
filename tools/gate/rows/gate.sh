@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: ktest_row 46
+gate_rows_riscv64_user_isa_gate() {
+    host_job tools_test_row "userspace: ISA flags rebuild the images" test_user_isa_stamp.py
+} # gate rows
+
 # gate-slot: primary_config_applied 10
 gate_rows_primary_config_applied() {
 primary_config_applied() {
@@ -53,6 +59,7 @@ gate_rows_gate_rows_manifest() {
 # its features, the files that print its markers): a row whose deps missed
 # its source was never picked for a change to it (the bench row and
 # crates/lib/bench). The row runs the tool's canaries first.
+if ci_row_begin "gate rows manifest"; then
 printf "  %-26s" "gate rows manifest..."
 if grm_out="$(python3 "${REPO_ROOT}/tools/gate/gate_rows.py" --self-test 2>&1)" \
    && grm_out="$(python3 "${REPO_ROOT}/tools/gate/gate_rows.py" --check 2>&1)"; then
@@ -60,6 +67,7 @@ if grm_out="$(python3 "${REPO_ROOT}/tools/gate/gate_rows.py" --self-test 2>&1)" 
 else
     bad; printf '%s\n' "$grm_out" | sed -n 1,10p | sed 's/^/      /'
 fi
+fi; ci_row_end
 } # gate rows
 
 # gate-slot: micro_libsys_typed_on_rv32 10
@@ -193,6 +201,34 @@ native_not_unix_row() {
 ci_row "native: not unix" native_not_unix_row
 } # gate rows
 
+# gate-slot: size_microvm_row 20
+gate_rows_size_programs_row() {
+# What each ring-3 program takes at launch, against tools/lint/size_programs.tsv, and no static over
+# 64 KiB without its reason. The canary is the self-test's program with a 1 MiB static.
+size_programs_row() { # size_programs_row <isa>
+    local out cfg
+    printf "  %-26s" "program memory: $1..."
+    if ! out="$(python3 "${REPO_ROOT}/tools/lint/size_budget.py" --self-test 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,6p | sed 's/^/      /'; return
+    fi
+    if [ "$1" = x86_64 ]; then
+        # The generic cell's x86_64 configuration, as `x86_kbuild` expands it.
+        cfg="$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
+        logged make -s X86_64_DEFCONFIG="$GATE_CELLS/$GATE_DEFC_X86.config" X86_64_KCONFIG="$cfg" "$cfg" \
+            || { bad; echo "      no x86_64 configuration ($cfg)"; return; }
+    fi
+    if out="$(make -s "size-check-programs-$1" 2>&1)"; then
+        ok
+    else
+        bad; printf '%s\n' "$out" | grep -E "^FAIL|^size_budget|^error|\*\*\*" | sed -n 1,20p | sed 's/^/      /'
+        echo "      a lower number: KCONFIG_CONFIG=$KCONFIG_CONFIG make size-update-programs-$1"
+    fi
+}
+ci_row "program memory: riscv64" size_programs_row riscv64
+ci_row "program memory: aarch64" size_programs_row aarch64
+ci_row "program memory: x86_64" size_programs_row x86_64
+} # gate rows
+
 # gate-slot: default_qemu 10
 gate_rows_default_qemu() {
 build       "default (QEMU)"      --release
@@ -294,56 +330,6 @@ if aarch_out="$(RUSTFLAGS="" KCONFIG_CONFIG="$AARCH64_CONFIG" "$CARGO" build --r
 else
     bad; printf '%s\n' "$aarch_out" | grep -E "^(error|warning)" | head -5
 fi
-fi; ci_row_end
-} # gate rows
-
-# gate-slot: aarch64_kernel_build 10
-gate_rows_aarch64_kernel_build() {
-if ci_row_begin "aarch64 kernel (build)"; then
-printf "  %-26s" "aarch64 kernel (build)..."
-# `env -u RUSTFLAGS`, NOT `RUSTFLAGS=""` like the arch-crate row above: cargo
-# gives an environment RUSTFLAGS — even an empty one — precedence over
-# `build.rustflags`, so `RUSTFLAGS=""` silently drops the linker script and the
-# link fails on `undefined symbol: _stack_end`. (Written that way first, 21 Sep.)
-local a64k_out a64k_diagnostic a64k_rc=0
-a64k_out="$(env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS KCONFIG_CONFIG="$AARCH64_CONFIG" "$CARGO" build --release --target aarch64-unknown-none-softfloat \
-        -p azos_kernel \
-        --config 'build.rustflags=["-C","link-arg=-Tarch/aarch64/boot/linker-aarch64.ld"]' 2>&1)" || a64k_rc=$?
-a64k_diagnostic="$(a64_first_diagnostic "$a64k_out")"
-if [ "$a64k_rc" -eq 0 ] && [ -z "$a64k_diagnostic" ] && [ -f "$A64_KERNEL" ]; then
-    # ── ELF → arm64 Image (task 1) ──────────────────────────────────────────
-    # `boot.S`'s `_start` opens with the 64-byte arm64 Linux boot-protocol
-    # header (Documentation/arch/arm64/booting.rst); a flat `objcopy -O
-    # binary` of the ELF reproduces that header at file offset 0, which is
-    # what QEMU's `-kernel` loader and U-Boot `booti` both recognise as an
-    # Image (as opposed to a bare ELF `-kernel` load, where x0 is always 0 —
-    # established empirically this task, not assumed).
-    A64_OBJCOPY="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
-    if [ -x "$A64_OBJCOPY" ] \
-       && "$A64_OBJCOPY" -O binary "$A64_KERNEL" "$A64_IMG" 2>/dev/null \
-       && [ -f "$A64_IMG" ]; then
-        # No --features: an empty `.features`, as `kbuild ""` writes.
-        builtin printf '\n' >"${A64_IMG}.features"
-        # Header sanity, independent of a QEMU boot: magic, code0, image_size
-        # and text_offset against the ELF (tools/gate/image_header.py; riscv64's
-        # twin is `image_header_row`).
-        if a64_hdr="$(python3 tools/gate/image_header.py arm "$A64_KERNEL" "$A64_IMG" 2>&1)"; then
-            ok
-        else
-            bad; printf '%s\n' "$a64_hdr" | sed 's|^|      |'
-        fi
-    else
-        bad; echo "      llvm-objcopy not found or ELF -> .img failed: $A64_OBJCOPY"
-    fi
-else
-    bad; echo "      the aarch64 kernel did NOT build"
-    printf '%s\n' "${a64k_diagnostic:-$a64k_out}"
-fi
-else
-    # Skipped (CI_TIER=rows): the rows below still boot this kernel, the
-    # default feature set. A deferred build of the same set, made only if one
-    # of them is kept (see ci_kb_defer).
-    a64_kbuild "" || true
 fi; ci_row_end
 } # gate rows
 
@@ -463,9 +449,12 @@ gate_rows_sysimage_row() {
 # sealed, two clients reading back the same frames at the window, no program
 # fault and the user shell; `tampered` flips a byte of SYSIMG.ELF on a copy of
 # the volume and wants it refused by its digest and a client refused by name.
+# `std` wants two programs on std over one STDIMG.ELF and says how many pages each
+# keeps of its own against its static build; `std-tampered` flips a byte of that file:
+# its clients are refused and the programs of the other image run.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded>
+sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered>
     local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out append="" want=0
     [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
     printf "  %-26s" "${label}..."
@@ -475,21 +464,34 @@ sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unreco
         bad; echo "      the $isa system did not build: log kept: $out.build"; return
     fi
     par_ready
-    SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
+    SYSIMG_CLIENTS="$AZOS_OUT/sysimg-system-$isa/build/sysimg/$isa/clients.tsv" \
+        SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
     local rc=$?
     if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
     if [ "$want" = 1 ] && ! grep -q 'left no decision record' "$out"; then
         bad; echo "      canary did not bite: a refusal with no record passed"; return
     fi
-    ok; rm -f "$out" "$out.build"
+    ok; grep 'pages of its own' "$out" | sed 's/^/      /'
+    rm -f "$out" "$out.build"
 }
 par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
 par "sysimage: tampered boot (riscv64)" sysimage_row riscv64 tampered
 par "sysimage: unrecorded refusal canary (riscv64)" sysimage_row riscv64 unrecorded
 par "sysimage: shared boot (aarch64)" sysimage_row aarch64 shared
 par "sysimage: tampered boot (aarch64)" sysimage_row aarch64 tampered
+par "sysimage: std boot (aarch64)" sysimage_row aarch64 std
+par "sysimage: std-tampered boot (aarch64)" sysimage_row aarch64 std-tampered
+par "sysimage: std boot (riscv64)" sysimage_row riscv64 std
 par "sysimage: shared boot (x86_64)" sysimage_row x86_64 shared
+par "sysimage: std boot (x86_64)" sysimage_row x86_64 std
 par "sysimage: tampered boot (x86_64)" sysimage_row x86_64 tampered
+} # gate rows
+
+# gate-slot: host_cfg_row 31
+gate_rows_sysimage_pick_canaries() {
+# After the slot that defines mutant_row.
+host_job mutant_row "sysimage: first image served canary" sysimage-first-served
+host_job mutant_row "sysimage: other image lent canary" sysimage-other-lent
 } # gate rows
 
 # gate-slot: hyp_f11_lanes_split_fgt_arm 20
@@ -1060,39 +1062,25 @@ tlc_models_row() {
     fi
 }
 ci_row "gate: TLC runner verdicts" tlc_models_row
-# Two gates on one AZOS_OUT build the images one at a time, a killed holder's lock is
-# taken at once, and a failed image make prints its log (tools/gate/ci/disk.sh); the
-# canary (lock off) must fail on the overlap.
+# One gate per AZOS_OUT; the volumes rows share are made, put back and copied under one lock
+# (tools/gate/gate_out.py): two rows that take one volume at once each get it whole, and a
+# killed holder's lock is taken at once. The canary (lock off) must fail on the overlap.
 disk_lock_row() {
     printf "  %-26s" "gate: disk image make locked..."
     local out cout
-    if ! out="$(bash "${REPO_ROOT}/tools/gate/disk_lock_selftest.sh" 2>&1)"; then
-        bad; printf '%s\n' "$out" | sed -n 1,3p | sed 's/^/      /'; return
+    if ! out="$(bash "${REPO_ROOT}/tools/gate/disk_lock_selftest.sh" 2>&1 \
+              && python3 -BI "${REPO_ROOT}/tests/host/gate-tools-tests/test_gate_out.py" 2>&1)"; then
+        bad; printf '%s\n' "$out" | sed -n 1,20p | sed 's/^/      /'; return
     fi
     if cout="$(CI_DISK_LOCK_CANARY=1 bash "${REPO_ROOT}/tools/gate/disk_lock_selftest.sh" 2>&1)"; then
-        bad; echo "      canary passed: the self-test does not see two contenders overlap"
-    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: the contenders overlapped"; then
+        bad; echo "      canary passed: the self-test does not see two rows overlap"
+    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: the two rows overlapped"; then
         bad; printf '%s\n' "$cout" | sed -n 1,3p | sed 's/^/      canary: /'
     else
         ok
     fi
 }
 ci_row "gate: disk image make locked" disk_lock_row
-volume_stale_row() {
-    printf "  %-26s" "gate: stale volume remade..."
-    local out cout
-    if ! out="$(bash "${REPO_ROOT}/tools/gate/volume_stale_selftest.sh" 2>&1)"; then
-        bad; printf '%s\n' "$out" | sed -n 1,3p | sed 's/^/      /'; return
-    fi
-    if cout="$(VOLUME_STALE_CANARY=1 bash "${REPO_ROOT}/tools/gate/volume_stale_selftest.sh" 2>&1)"; then
-        bad; echo "      canary passed: the self-test does not see a volume older than an image"
-    elif ! printf '%s\n' "$cout" | qgrep -q "^FAIL: an image rebuilt after the volume was made"; then
-        bad; printf '%s\n' "$cout" | sed -n 1,3p | sed 's/^/      canary: /'
-    else
-        ok
-    fi
-}
-ci_row "gate: stale volume remade" volume_stale_row
 } # gate rows
 
 # gate-slot: user_stacks_row 50
@@ -1311,7 +1299,7 @@ gate_rows_nvme_dma_row() {
         local disk="$CI_LOG_DIR/nvme-dma-$isa.img" out="$CI_LOG_DIR/nvme-dma-$isa.out" kimg feats=qemu,pci,nvme
         kimg="$(nvme_boot_prepare "$isa" "$feats")" || return
         cp "$kimg" "$CI_LOG_DIR/kernel-nvme-dma-$isa"; kimg="$CI_LOG_DIR/kernel-nvme-dma-$isa"
-        rm -f "$disk"; make_disk "$AZOS_OUT/build/disk.img"; cp "$AZOS_OUT/build/disk.img" "$disk"
+        rm -f "$disk"; row_disk "$AZOS_OUT/build/disk.img" "$disk"
         par_ready
         if "$REPO_ROOT/tools/gate/nvme_dma_mask_row.sh" "$isa" "$kimg" "$disk" >"$out" 2>&1; then
             ok; rm -f "$disk" "$out" "$kimg"
@@ -1506,6 +1494,19 @@ gate_rows_debug_dbg_isa() {
     par -s "debug: $dbg_isa" debug_row "$dbg_isa"
 } # gate rows
 
+# gate-slot: core_tier_rows_ran 10
+gate_rows_core_tier_rows_ran() {
+# The core tier is green only when every row it lists ran: a skip, whatever its reason, is a failure here.
+if [ -n "$CI_CORE" ]; then
+    printf "  %-26s" "core tier: every row ran..."
+    if core_out="$(python3 "$REPO_ROOT/tools/gate/core_rows.py" ran "$CI_CORE" "$CI_LEDGER" "$CI_ROWS_TSV" 2>&1)"; then
+        ok; printf '%s\n' "$core_out" | sed 's/^/      /'
+    else
+        bad; printf '%s\n' "$core_out" | sed 's/^/      /'
+    fi
+fi
+} # gate rows
+
 # gate-slot: executed_rows_ledger 10
 gate_rows_executed_rows_ledger() {
 # Every row the run expected (taken before its first row) ran once and printed its verdicts.
@@ -1563,7 +1564,7 @@ pkg_base_row() { # <label> <isa>
     printf "  %-26s" "$1..."
     if logged make "test-pkg-base-$2"; then ok; else bad; fi
 }
-host_job pkg_base_row "pkg: base admits package (riscv64)" riscv64
-host_job pkg_base_row "pkg: base admits package (aarch64)" aarch64
-host_job pkg_base_row "pkg: base admits package (x86_64)" x86_64
+host_job pkg_base_row "azpkg: base admits package (riscv64)" riscv64
+host_job pkg_base_row "azpkg: base admits package (aarch64)" aarch64
+host_job pkg_base_row "azpkg: base admits package (x86_64)" x86_64
 } # gate rows

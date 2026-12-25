@@ -118,12 +118,12 @@ gate_rows_fork_stale_canary_row() {
 # inherits its parent's descriptors and is seeded from its own row; every
 # other parent handle (a port, an unmapped region, an io_ring) is installed as
 # a placeholder while the table is built and removed at the end, so it is
-# stale in the child. ipctest's phase C forks a stranger that sweeps the
-# parent's own port, region and ring handles and must get `-ECAPSTALE` from
-# each (the pass half is `userspace: IPC` and `aarch64 ipctest`). Canary
+# stale in the child. abichild's `foreign-fork` mode copies itself and tries
+# its parent's port and region in the copy, which must get `-ECAPSTALE` from
+# each (the pass half is the abitest rows). Canary
 # `native-fork-copy-canary` keeps the placeholders, as the reverted
-# earlier copy kept the parent's table: the stranger resolves them, and
-# this row requires ipctest's own failure line for it. (The hosted runtime's
+# earlier copy kept the parent's table: the copy resolves them, and
+# this row requires abitest's own failure lines for it. (The hosted runtime's
 # lxhello cannot see this: its parent holds only its row and descriptors, so
 # no placeholder is left to keep.)
 fork_stale_canary_row() { # <label> <isa: rv|arm>
@@ -136,9 +136,7 @@ fork_stale_canary_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "qemu,native-fork-copy-canary"; then bad; echo "      riscv64 kernel (native-fork-copy-canary) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-ipctest.img
-        make_disk $AZOS_OUT/build/disk-ipctest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-ipctest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy" || { bad; echo "      the riscv64 volume did not build"; return; }
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -146,23 +144,19 @@ fork_stale_canary_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu,native-fork-copy-canary"; then bad; echo "      aarch64 kernel (native-fork-copy-canary) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      the aarch64 volume did not build"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     fi
-    # The sweep's verdicts come after the guesser posts (or after ipctest
-    # stops waiting for it: a wait on a resolved port can block), then the
-    # owner's checks; the row stops at the owner's first one.
-    local pid=$! i=0 want='\[IPCTEST\]  FAIL  C/(stranger resolved no|guesser reported) '
-    while [ "$i" -lt 240 ]; do
-        grep -aqF "C/owner port_poll_typed still resolves" "$log" 2>/dev/null && break
-        grep -aqE "IPCTEST\] (ALL PASSED|FAILED)" "$log" 2>/dev/null && break
+    # The row stops at the probe's last line, which comes after the two it reads.
+    local pid=$! i=0 port='[ABITEST]  FAIL  fork: a port of the parent is stale in its copy' \
+        region='[ABITEST]  FAIL  fork: an unmapped region of the parent is stale in its copy'
+    while [ "$i" -lt 300 ]; do
+        grep -aqF "fork: the parent's port still answers" "$log" 2>/dev/null && break
+        grep -aqE "ABITEST\] [0-9]+ check\(s\) run" "$log" 2>/dev/null && break
         grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         i=$((i + 1)); sleep 1
@@ -174,11 +168,11 @@ fork_stale_canary_row() { # <label> <isa: rv|arm>
         grep -aiE -m3 "panic|\[FATAL\]|AARCH64-TRAP" "$log" | tr -d '\r' | sed 's|^|        |'
         echo "      log kept: $log"; return
     fi
-    if grep -aqE "$want" "$log" 2>/dev/null; then
+    if grep -aqF "$port" "$log" 2>/dev/null && grep -aqF "$region" "$log" 2>/dev/null; then
         ok; rm -f "$log"; return
     fi
-    bad; echo "      the stranger resolved none of its parent's handles: the row does not discriminate"
-    grep -aE "C/(stranger|guesser)" "$log" | tr -d '\r' | sed -n '1,3p' | sed 's|^|        |'
+    bad; echo "      the copy did not resolve both of its parent's handles: the row does not discriminate"
+    grep -aF "] " "$log" | grep -aF " fork: " | tr -d '\r' | sed -n '1,3p' | sed 's|^|        |'
     echo "      log kept: $log"
 }
 par "fork: stale parent handles canary (rv)"  fork_stale_canary_row "fork: stale parent handles canary (rv)"  rv
@@ -210,9 +204,7 @@ wx_row() { # <label> <isa: rv|arm> <features> <ok>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -220,10 +212,7 @@ wx_row() { # <label> <isa: rv|arm> <features> <ok>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -283,9 +272,7 @@ mprot_row() { # <label> <isa: rv|arm> <features> <ok|canary>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -293,10 +280,7 @@ mprot_row() { # <label> <isa: rv|arm> <features> <ok|canary>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -506,7 +490,7 @@ gate_rows_aarch64_granule_row() {
 #   - as many abitest checks as `abitest_verdict` states, none failed;
 #   - `map granted N of N pages` with N = 1 MiB / page (64, 16): the budget,
 #     converted from 4 KiB topology pages to frames, does not bind real work,
-#     and abitest counted in this granule's pages (libsys::PAGE_SIZE);
+#     and abitest counted in this granule's pages (libsys::page_size);
 #   - no page-table root still live at teardown, no unhandled trap.
 # The 16 KiB row also proves the two routes agree: `cargo check` with the
 # 16 KiB `.config` and NO `page-16k` feature must stop at the kernel's
@@ -530,11 +514,10 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     if ! printf '%s' ",$feats," | qgrep -q ",page-${g}k,"; then
         bad; echo "      tools/build/kconfig_to_cargo.py did not emit page-${g}k for $cfg (got: $feats)"; return
     fi
-    if ! make AARCH64_PAGE_SIZE="$bytes" "$AZOS_OUT/build/image_hashes_aarch64_${g}k.rs" \
-            "$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img" >"$log.make" 2>&1; then
-        bad; echo "      make AARCH64_PAGE_SIZE=$bytes failed — log kept: $log.make"; return
+    if ! try_disk AARCH64_PAGE_SIZE="$bytes" "$AZOS_OUT/build/image_hashes_aarch64_${g}k.rs" \
+            "$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img"; then
+        bad; echo "      make AARCH64_PAGE_SIZE=$bytes failed"; return
     fi
-    rm -f "$log.make"
     # No image of this granule maps read-only data executable or shares a
     # page between segments mapped differently, at the granule's own page
     # size (`lxhello` linked `--no-rosegment` did both checks' worth).
@@ -553,7 +536,7 @@ aarch64_granule_row() { # aarch64_granule_row <16|64>
     local a64_objcopy img="$CI_LOG_DIR/kernel-aarch64-${g}k.img" disk="$CI_LOG_DIR/disk-aarch64-${g}k-run.img"
     a64_objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
     "$a64_objcopy" -O binary "$kelf" "$img" 2>/dev/null || { bad; echo "      objcopy failed"; return; }
-    cp "$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img" "$disk"
+    row_disk "$AZOS_OUT/build/disk-aarch64-${g}k-abitest.img" "$disk" AARCH64_PAGE_SIZE="$bytes" || { bad; return; }
     par_ready
     "$QEMU_A64" --tcg -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
         -kernel "$img" -global virtio-mmio.force-legacy=false \
@@ -626,9 +609,7 @@ par "aarch64 granule 64 KiB" aarch64_granule_row 64
         rm -f "${log:?}"
         a64_kbuild "$feats" || return
         a64_kernel_check || return
-        rm -f "${AZOS_OUT:?}/build/disk-aarch64-uhello.img"
-        make_disk "$AZOS_OUT/build/disk-aarch64-uhello.img"
-        cp "$A64_IMG" "$img"; cp "$AZOS_OUT/build/disk-aarch64-uhello.img" "$dimg"
+        cp "$A64_IMG" "$img"; row_disk "$AZOS_OUT/build/disk-aarch64-uhello.img" "$dimg"
         par_ready
         while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
@@ -697,6 +678,18 @@ host_job host_canary_row "mm: ualloc fixed maps canary" ualloc-tests ualloc-fixe
 host_job host_canary_row "mm: ualloc cache double free canary" ualloc-tests ualloc-tcache-no-check-canary cache_double_free_faults
 host_job host_canary_row "mm: ualloc cache exit check canary" ualloc-tests ualloc-tcache-exit-canary cache_header_fault
 host_job host_value_row "mm: bad free halts (PMM_BAD_FREE_HALT=y)" mm-tests PMM_BAD_FREE_HALT=y
+host_job host_value_row "vmm: refused teardown free (PMM_BAD_FREE_HALT=y)" syscall-tests PMM_BAD_FREE_HALT=y
+# The robot cell has the halt off: with PMM_BAD_FREE_END_DOMAIN alone the program at fault still ends.
+host_job host_value_row "mm: bad free ends the Domain (PMM_BAD_FREE_END_DOMAIN=y)" mm-tests PMM_BAD_FREE_END_DOMAIN=y
+host_job host_value_row "mm: bad free level ignored canary" mm-tests PMM_BAD_FREE_END_DOMAIN=y \
+    bad-free-level-ignored-canary bad_free_level_ends_domain
+local halt_cfg="$AZOS_OUT/build/bad-free-halt.config"
+mkdir -p "${halt_cfg%/*}"
+{ grep -v "^CONFIG_PMM_BAD_FREE_HALT=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_PMM_BAD_FREE_HALT=y"; } >"$halt_cfg"
+KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "mm: refused free of a program halts canary" bad-free-program-halts
+KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused teardown free names nobody canary" teardown-names-nobody
+KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused munmap free names nobody canary" munmap-names-nobody
+KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused module free names nobody canary" abort-names-nobody
 host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
 host_job host_feature_row "mm: free keeps last owner" mm-tests page-owner free_keeps_last_owner
 host_job host_feature_row "mm: sites resolve" mm-tests page-owner sites_resolve_and_differ
@@ -723,6 +716,7 @@ host_job host_feature_row "mm: retires stop at cap" mm-tests "" retires_stop_at_
 host_job host_feature_row "mm: patrol reads each frame once" mm-tests "" patrol_reads_each_frame_once
 host_job host_feature_row "mm: immutable mismatch retires" mm-tests "" immutable_mismatch_retires
 host_job host_canary_row "mm: retire ignored canary" mm-tests retire-ignored-canary retired_frame_stays_out
+host_job host_canary_row "mm: deferred retire lost canary" mm-tests retire-defer-lost-canary deferred_report_retires_later
 host_job host_canary_row "mm: merge held late store canary" mm-tests merge-held-late-store-canary merge_claims_before_it_frees
 host_job host_canary_row "mm: retire no cap canary" mm-tests retire-no-cap-canary retires_stop_at_cap
 host_job host_canary_row "mm: scrub skip canary" mm-tests scrub-skip-canary immutable_mismatch_retires
@@ -731,6 +725,8 @@ host_job host_feature_row "mm: changed kept frame drops image" syscall-tests "" 
 host_job mutant_row "mm: kept image unwatched canary" kept-image-unwatched
 host_job mutant_row "mm: changed kept image served canary" kept-image-changed-served
 host_job mutant_row "mm: dropped image still watched canary" kept-image-still-watched
+host_job host_feature_row "mm: kept image names its window" syscall-tests sealed kept_image_names_its_window
+host_job mutant_row "mm: kept image window lost canary" kept-image-window-lost
 host_job mutant_row "mm: scrub reads unheld canary" scrub-reads-unheld
 host_job mutant_row "mm: new frames leak canary" new-frames-leak
 host_job mutant_row "mm: new frames kept owned canary" new-frames-kept-owned
@@ -739,6 +735,8 @@ host_job mutant_row "mm: leaked bytes kept canary" leaked-bytes-kept
 host_job mutant_row "mm: frame words any address canary" frame-words-any-address
 host_job mutant_row "mm: peek past frame canary" peek-past-frame
 host_job mutant_row "mm: cut frees twice canary" cut-frees-twice
+host_job mutant_row "mm: fork twin kept canary" fork-twin-kept
+host_job mutant_row "mm: object quota one over canary" memobj-quota-one-over
 # Two write-backs at once: the second sees the page the first took from the leaf still in flight, until the first has written it.
 host_job host_feature_row "mm: second msync sees page in flight" ipc-tests "" second_msync_not_early
 host_job host_canary_row "mm: scan unmarked canary" ipc-tests scan-unmarked-canary second_msync_not_early
@@ -945,6 +943,35 @@ age_table_host_row() { # <label>
 # gate-slot: age_table_host_row 20
 gate_rows_age_table_host_suite() {
 host_job age_table_host_row "age table: host suite, compression on"
+# A fault on a swapped page with no room for its segment (syscall-tests swap_no_room.rs), on a cell that swaps; a skip is refused.
+swap_host_cfg() { # <file>
+    zpool_host_cfg "$1" && printf 'CONFIG_MM_SWAP_BACKEND_PARTITION=y\n' >>"$1" &&
+        (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_MM_SWAP_BACKEND=y$' "$1"
+}
+swap_fault_host_row() { # <label>
+    local out cfg="$AZOS_OUT/build/swap-fault-host.config"
+    ci_tier_skips "$1" && return 0
+    printf "  %-26s" "${1}..."
+    swap_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_SWAP_BACKEND"; return; }
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-swap-fault" \
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- --nocapture swap_no_room
+    if echo "$out" | qgrep -q "NOT RUN"; then
+        bad; echo "      the test skipped itself: the cell lost MM_SWAP_BACKEND"
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job swap_fault_host_row "swap: page read with no room"
+# swap-fault-dies-when-full-canary: the fault fails, which ends the program.
+swap_fault_canary_row() { # <label> <feature> <test fn>
+    local cfg="$AZOS_OUT/build/swap-fault-canary.config"
+    ci_tier_skips "$1" && return 0
+    swap_host_cfg "$cfg" || { printf "  %-26s" "${1}..."; bad; echo "      $cfg lost MM_SWAP_BACKEND"; return; }
+    KCONFIG_CONFIG="$cfg" host_canary_row "$1" syscall-tests "$2" "$3"
+}
+host_job swap_fault_canary_row "swap: page read with no room canary" swap-fault-dies-when-full-canary \
+    fault_reads_page_with_no_room
 } # gate rows
 
 # gate-slot: domain_host_row 305
@@ -1031,6 +1058,8 @@ host_job host_canary_row "mm: swap Busy spins the fault canary" mm-tests swap-bu
 gate_rows_mm_storm_cut_short_stops_canary() {
 host_job host_canary_row "mm: storm cut short stops canary" mm-tests storm-no-resume-canary \
     a_storm_cut_short_by_a_full_pool_goes_on_below_high
+host_job host_canary_row "mm: reclaim dry ignored canary" mm-tests reclaim-dry-ignored-canary \
+    dry_domain_waits_for_change
 host_job host_canary_row "mm: reclaim kick ignored canary" mm-tests reclaim-kick-ignored-canary \
     low_free_raises_kick_once
 host_job host_canary_row "mm: storm own limit only canary" mm-tests storm-own-limit-only-canary \
@@ -1067,6 +1096,8 @@ host_job host_canary_row "mm: compact moves pinned canary" mm-tests compact-move
     pinned_frame_never_moved
 host_job host_canary_row "mm: compact copy first canary" mm-tests compact-copy-first-canary \
     migration_shoots_before_copy
+host_job host_canary_row "mm: swap writes another disk canary" mm-tests swap-other-disk-canary \
+    extents_of_another_disk_refused
 host_job host_canary_row "mm: swap path attach canary" mm-tests swap-path-attach-canary \
     swap_needs_the_capability
 host_job host_canary_row "mm: swap extent unchecked canary" mm-tests swap-extent-unchecked-canary \
@@ -1215,6 +1246,26 @@ gate_rows_ktest_row_huge() {
     par "ktest locked region admission canary (rv)" ktest_row_huge "ktest locked region admission canary (rv)" rv "" "locked_region_is_not_zeroed_by_admission" "canary=arena-zero-early"
 } # gate rows
 
+# gate-slot: ktest_heap_guard_rv 25
+gate_rows_ktest_row_objects() {
+    # The desktop cells' object ceiling (MAX_MEMOBJS 512) on the gate's ktest cell: one Domain's 200 objects grow the
+    # table past its boot segment, and a released object's reference never resolves again. The canary keeps the table at
+    # its boot segment.
+    KTEST_OBJECTS_RE='^ok [0-9]+ - two_hundred_objects_grow_the_table$'
+    ktest_row_objects() { KCFG_TAG=objects KCFG_LINE="CONFIG_MAX_MEMOBJS=512" KCFG_GREP="CONFIG_MAX_MEMOBJS=512" ktest_row_cfgline "$@"; }
+    par "ktest 200 objects (rv)" ktest_row_objects "ktest 200 objects (rv)" rv "" "" "" "$KTEST_OBJECTS_RE"
+    par "ktest 200 objects (arm)" ktest_row_objects "ktest 200 objects (arm)" arm "" "" "" "$KTEST_OBJECTS_RE"
+    par "ktest 200 objects, fixed table canary (arm)" ktest_row_objects "ktest 200 objects, fixed table canary (arm)" arm \
+        ",memobj-table-fixed-canary" "+two_hundred_objects_grow_the_table"
+} # gate rows
+
+# gate-slot: x86_ktest_row_guardoff 45
+gate_rows_ktest_objects_x86() {
+    x86_ktest_row_objects() { KCFG_TAG=objects KCFG_LINE="CONFIG_MAX_MEMOBJS=512" x86_ktest_row_cfgline "$@"; }
+    par "ktest 200 objects (x86)" x86_ktest_row_objects "ktest 200 objects (x86)" "" "" "" "" \
+        '^ok [0-9]+ - two_hundred_objects_grow_the_table$'
+} # gate rows
+
 # gate-slot: ktest_heap_guard_rv 20
 gate_rows_ktest_row_guardoff() {
     ktest_row_guardoff() { KCFG_TAG=guardoff KCFG_LINE="CONFIG_KHEAP_GUARD_N=y" KCFG_GREP="CONFIG_KHEAP_GUARD_N=y" ktest_row_cfgline "$@"; }
@@ -1356,7 +1407,7 @@ gate_rows_dma_contig_row() {
             if ! topo_prep "$isa" "$img"; then bad; echo "      make topo-volume failed"; rm -f "$kimg"; return; fi
         else
             base=$AZOS_OUT/build/disk.img; [ "$isa" = arm ] && base=$AZOS_OUT/build/disk-aarch64.img
-            make_disk "$base"; cp "$base" "$img"
+            row_disk "$base" "$img"
         fi
         if [ "$mode" = signed ]; then
             topo_boot "$isa" "$kimg" "$img" "$CI_LOG_DIR/${slug}.log"
@@ -1632,6 +1683,67 @@ host_row_reclaim_judge() {
 }
 par "reclaim: the row's judge" host_row_reclaim_judge
 par -s "reclaim: aarch64 compaction clears a block" reclaim_row aarch64 compact "reclaim: aarch64 compaction clears a block"
+par -s "reclaim: aarch64 compaction canary" reclaim_row aarch64 compact-canary "reclaim: aarch64 compaction canary"
+} # gate rows
+
+# gate-slot: reclaim_row 20
+gate_rows_numa_boot_row() {
+# ── Memory nodes from the device tree ──
+#
+# `numa_boot_row` boots the plain kernel on a QEMU machine of two `-numa` nodes, one CPU and half the RAM each: the
+# boot says it read two nodes from the device tree, every CPU is placed, and it reaches the scheduler. `one`: the same
+# kernel on a machine with no `-numa`, which says nothing of nodes (the row's control: a kernel that printed the line
+# whatever the tree said would fail it).
+numa_boot_row() { # numa_boot_row <label> <rv|arm> <two|one>
+    local label="$1" isa="$2" mode="$3" kimg log pid i why="" mib=512 node
+    printf "  %-26s" "${label}..."
+    mkdir -p "$ROW_DIR"
+    kimg="$ROW_DIR/numa-$isa-$mode.kernel"; log="$ROW_DIR/numa-$isa-$mode.log"
+    if [ "$isa" = arm ]; then
+        a64_kbuild "qemu" || { bad; echo "      aarch64 kernel (--features qemu) did not build"; return; }
+        cp "$A64_IMG" "$kimg"; mib=1024
+    else
+        kbuild "qemu" || { bad; echo "      riscv64 kernel (--features qemu) did not build"; return; }
+        cp "$KERNEL" "$kimg"
+    fi
+    node=$((mib / 2))
+    local -a nodes=()
+    [ "$mode" = two ] && nodes=(-object "memory-backend-ram,id=m0,size=${node}M" -object "memory-backend-ram,id=m1,size=${node}M"
+        -numa node,nodeid=0,cpus=0,memdev=m0 -numa node,nodeid=1,cpus=1,memdev=m1)
+    par_ready
+    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    if [ "$isa" = arm ]; then
+        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -m "${mib}M" -nographic -kernel "$kimg" \
+            ${nodes[@]+"${nodes[@]}"} </dev/null >"$log" 2>&1 &
+    else
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 -m "${mib}M" \
+            ${nodes[@]+"${nodes[@]}"} </dev/null >"$log" 2>&1 &
+    fi
+    pid=$!
+    for ((i = 0; i < 120; i++)); do
+        grep -aqF 'Starting scheduler on boot CPU' "$log" 2>/dev/null && break
+        grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+    done
+    sleep 1
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "$kimg"
+    grep -aqF 'Starting scheduler on boot CPU' "$log" || why="the boot did not reach the scheduler"
+    grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" && why="kernel panic or fatal exception"
+    if [ "$mode" = two ]; then
+        grep -aqF '[MM] NUMA: 2 node(s) from the device tree' "$log" || why="no '[MM] NUMA: 2 node(s) from the device tree'"
+        grep -aqF 'some ranges had no room' "$log" && why="a node's memory range found no room"
+        grep -aqF 'CPU(s) the firmware does not place' "$log" && why="a CPU the tree places was left on node 0"
+    else
+        grep -aqF '[MM] NUMA:' "$log" && why="a machine with no nodes said: $(grep -a -m1 -F '[MM] NUMA:' "$log" | tr -d '\r')"
+    fi
+    if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+    bad; echo "      $why"; echo "      log kept: $log"
+}
+par "mm: two -numa nodes from the device tree (arm)" numa_boot_row "mm: two -numa nodes from the device tree (arm)" arm two
+par "mm: no -numa, no nodes said (arm)" numa_boot_row "mm: no -numa, no nodes said (arm)" arm one
+par "mm: two -numa nodes from the device tree (rv)" numa_boot_row "mm: two -numa nodes from the device tree (rv)" rv two
 } # gate rows
 
 # gate-slot: reclaim_rc_isa_past_ram_swap_purge_pressure 10

@@ -44,7 +44,21 @@ config PTPD_NIC_QUEUE
       nothing: eth0 is the primary interface, which is never handed over. A
       queue the kernel refuses (no NIC there, or the route to the link peer
       leaves by it) leaves the daemon on UDP, and it says so. A signed
-      topology grants its own.
+      topology grants its own. Which NIC ethN is follows the order they came
+      up in, so with NET_NICQ_ETH_NAMES=n (the default above the General
+      security level) the build refuses it: name the NIC with PTPD_NIC_PATH.
+
+config PTPD_NIC_PATH
+    string "PCI place of the NIC whose queue PTPD.ELF runs on (empty: PTPD_NIC_QUEUE)"
+    default ""
+    help
+      The device and function, in hex, of each step from bus 0 to the NIC:
+      `02.0` for a NIC on the root bus, `1c.0/00.0` for one behind the
+      bridge at 1c.0. The kernel prints it when the NIC comes up ("at
+      pci@1c.0/00.0"). The built-in topology then grants `nicq.pci@PATH.0`
+      instead of `nicq.ethN.0`; a NIC that fails or a card added elsewhere
+      does not move it to another NIC. A path with no NIC grants nothing,
+      and the daemon runs over UDP.
 
 config PTPD_RING_SLOTS
     int "Frames each of PTPD.ELF's two NIC-queue rings holds"

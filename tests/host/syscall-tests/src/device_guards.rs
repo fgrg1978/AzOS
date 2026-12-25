@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Which class each op demands, which resource the badge names, and that a wheel's pin is refused. The driver probe is the admission.
 
-use super::harness::serial;
+use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::i2c::{self, Bytes};
 use azos_devif::{gpio, key, outcome, Gpio, GpioIdl, I2c, Out, Pwm};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
-use azos_drv_bus::i2c::{set_i2c_detect_probe, set_i2c_read_probe, set_i2c_write_probe};
+use azos_drv_bus::i2c::{set_i2c_detect_probe, set_i2c_read_probe, set_i2c_transfer_probe, set_i2c_write_probe};
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
 use azos_idl::{header, MsgDesc, Writer, MSG_VERSION};
 use crate::devices::{GpioServer, I2cServer, PwmServer};
@@ -119,6 +119,18 @@ fn i2c_detect_probe(bus: u8, addr: u8) -> bool {
     addr == 0x68
 }
 
+/// Answers every byte with the first one sent plus its place, or a NACK after half of them.
+fn i2c_transfer_probe(bus: u8, addr: u8, wr: &[u8], rd: &mut [u8]) -> Out<u32> {
+    note("i2c.transfer", i2c::badge(bus, addr), (wr.len() << 16 | rd.len()) as u32);
+    let first = wr.first().copied().unwrap_or(0);
+    let failed = RC.load(SeqCst) < 0;
+    let moved = if failed { rd.len() / 2 } else { rd.len() };
+    for (i, b) in rd[..moved].iter_mut().enumerate() {
+        *b = first.wrapping_add(i as u8);
+    }
+    if failed { Out::new(outcome::FAULT, i2c::fault::NO_ACK) } else { Out::ok(rd.len() as u32) }
+}
+
 fn typed_recorder(kind_code: u8, reason_code: u32) {
     DENIALS.lock().unwrap_or_else(|e| e.into_inner()).push((kind_code, reason_code));
 }
@@ -144,6 +156,7 @@ impl Drop for Scene {
         set_i2c_read_probe(None);
         set_i2c_write_probe(None);
         set_i2c_detect_probe(None);
+        set_i2c_transfer_probe(None);
         azos_caps::cap::degraded_set(false);
         azos_robot::motor::shim_clear_motor_channels();
         azos_robot::motor::shim_clear_motor_pins();
@@ -164,6 +177,7 @@ fn scene(rc: i32) -> Scene {
     set_i2c_read_probe(Some(i2c_read_probe));
     set_i2c_write_probe(Some(i2c_write_probe));
     set_i2c_detect_probe(Some(i2c_detect_probe));
+    set_i2c_transfer_probe(Some(i2c_transfer_probe));
     azos_robot::motor::shim_clear_motor_channels();
     azos_robot::motor::shim_clear_motor_pins();
     let tid = fresh_tid();
@@ -330,6 +344,10 @@ impl azos_drv_gpio::chips::GpioChip for Expander {
         note("x.dir", pin, dir as u32);
         Ok(())
     }
+    fn write_lines(&self, first: u32, n: u32, levels: u32) -> Result<(), azos_drv_gpio::chips::Fault> {
+        note("x.lines", first << 8 | n, levels);
+        Ok(())
+    }
     fn may_sleep(&self) -> bool {
         false
     }
@@ -407,6 +425,25 @@ fn a_motor_pin_number_on_another_controller_is_not_the_motors() {
     let mut x = GpioServer(caller(&s, gpio::badge(1, 2), CapPerms::RW));
     assert_eq!(x.write(1), Out::ok(()));
     assert_eq!(calls(), vec![("x.write", 2, 1)]);
+}
+
+
+/// One held line keeps the whole range: the levels of a range change together or not at all.
+#[test]
+fn range_with_motor_pin_refused() {
+    let _g = serial();
+    let s = scene(0);
+    let _x = expander();
+    azos_robot::motor::shim_bind_motor_pin(2);
+    let range = |t: &str| GpioServer(caller(&s, azos_devif::parse_target(t).unwrap().1, CapPerms::RW));
+    let mut board = range("gpio.0-3");
+    assert_eq!(board.write(0), Out::err(outcome::REFUSED));
+    assert_eq!(board.set_dir(gpio::DIR_OUTPUT), Out::err(outcome::REFUSED));
+    let mut x = range("gpio.1.0-3");
+    assert_eq!(x.write(0b1001), Out::ok(()));
+    assert_eq!(x.write(0b1_0000), Out::err(outcome::BAD_ARGUMENT));
+    assert_eq!(range("gpio.1.13-16").write(0), Out::err(outcome::BAD_ARGUMENT));
+    assert_eq!(calls(), vec![("x.lines", 4, 0b1001)]);
 }
 
 
@@ -521,6 +558,21 @@ fn i2c_classes_and_argument_bounds() {
     assert_eq!(calls(), vec![("i2c.write", i2c::badge(0, 0x68), 3)]);
 }
 
+/// The driver of a device reads its row through the device it holds, and only that device's.
+/// **Mutant** `i2c-row-of-any`: the first row answers for every device.
+#[test]
+fn i2c_row_of_held_device() {
+    let _g = serial();
+    super::subtree_policy::topology();
+    let s = scene(0);
+    let row = |badge, rights| I2cServer(caller(&s, badge, rights)).row();
+    let power = i2c::Row { chip: i2c::chip::INA219, shunt_uohm: 10_000, max_current_ma: 32_000 };
+    assert_eq!(row(i2c::badge(1, 0x40), CapPerms::READ), Out::ok(power));
+    assert_eq!(row(i2c::badge(0, 0x40), CapPerms::READ).code, outcome::NO_RESOURCE);
+    assert_eq!(row(i2c::badge(1, 0x40), CapPerms::WRITE).code, outcome::DENIED);
+    assert!(calls().is_empty(), "the bus is not touched");
+}
+
 /// A bus fault is `FAULT`; a short answer from the driver is a short answer
 /// (the count says how much is meaningful), never padded with garbage.
 #[test]
@@ -530,6 +582,103 @@ fn an_i2c_bus_fault_is_fault() {
     let mut d = I2cServer(caller(&s, i2c::badge(0, 0x68), CapPerms::RW));
     assert_eq!(d.read(0, 2).code, outcome::FAULT);
     assert_eq!(d.write(Bytes::from_slice(&[1])).code, outcome::FAULT);
+}
+
+/// A one-page read-write memory object of the scene's task, in a Domain of its own.
+struct Page {
+    tid: u32,
+    dom: azos_sched::domain::Key,
+    cap: azos_abi::cap::HandleWord,
+}
+
+impl Page {
+    fn new(s: &Scene) -> Page {
+        use azos_ipc::memobj::{memobj_create_cap, MemPerms, MemSpec};
+        let dom = azos_sched::domain::create().expect("a free Domain slot");
+        azos_sched::shim_bind_domain(s.tid, dom);
+        let cap = memobj_create_cap(s.tid, 1, &MemSpec::anon(MemPerms::ReadWrite)).expect("a buffer").raw().user_word(s.tid) as usize;
+        Page { tid: s.tid, dom, cap }
+    }
+
+    fn wire(&self) -> azos_devif::Cap<i2c::TransferBuf> {
+        azos_devif::Cap::from_raw(self.cap)
+    }
+
+    /// Copy `new` over its start, and read `len` bytes back.
+    fn swap(&self, new: &[u8], len: usize) -> Vec<u8> {
+        let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(table_handle(self.tid, self.cap as u64)));
+        let region = named.flatten().unwrap().2;
+        let mut out = vec![0; len];
+        let done = azos_ipc::memobj::memobj_with_span_ref(region, len.max(new.len()), |base| {
+            // SAFETY: `base` addresses that many bytes of the object, held under the table's lock.
+            unsafe {
+                core::ptr::copy_nonoverlapping(new.as_ptr(), base as *mut u8, new.len());
+                core::ptr::copy_nonoverlapping(base as *const u8, out.as_mut_ptr(), len);
+            }
+        });
+        assert_eq!(done.unwrap(), Some(()));
+        out
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        azos_ipc::memobj::memobj_release_all(self.tid);
+        azos_sched::shim_unbind_domains();
+        azos_sched::domain::leave(self.dom);
+    }
+}
+
+const LONGEST: u32 = azos_limits::I2C_TRANSFER_BYTES as u32;
+
+/// The bytes sent come from the buffer and the answer goes over them, in one driver call whatever the length.
+#[test]
+fn i2c_transfer_uses_the_buffer() {
+    let _g = serial();
+    let s = scene(0);
+    let page = Page::new(&s);
+    let mut d = I2cServer(caller(&s, i2c::badge(1, 0x50), CapPerms::RW));
+    page.swap(&[0x40, 0x10], 0);
+    assert_eq!(d.transfer(2, 100, page.wire()), Out::ok(100));
+    assert_eq!(page.swap(&[], 100), (0..100).map(|i| 0x40 + i).collect::<Vec<u8>>());
+    assert_eq!(d.transfer(3, 0, page.wire()), Out::ok(0));
+    assert_eq!(calls(), vec![("i2c.transfer", i2c::badge(1, 0x50), 2 << 16 | 100), ("i2c.transfer", i2c::badge(1, 0x50), 3 << 16)]);
+}
+
+/// Every refusal comes before the bus moves, and sending is a write even when it only sets a register.
+#[test]
+fn i2c_transfer_refused_untouched() {
+    let _g = serial();
+    let s = scene(0);
+    let page = Page::new(&s);
+    let at = i2c::badge(0, 0x68);
+    let mut ro = I2cServer(caller(&s, at, CapPerms::READ));
+    assert_eq!(ro.transfer(1, 4, page.wire()).code, outcome::DENIED);
+    let mut wo = I2cServer(caller(&s, at, CapPerms::WRITE));
+    assert_eq!(wo.transfer(1, 4, page.wire()).code, outcome::DENIED);
+    let mut d = I2cServer(caller(&s, at, CapPerms::RW));
+    for (send, len) in [(0, 0), (LONGEST + 1, 0), (0, LONGEST + 1), (1, LONGEST), (u32::MAX, 2), (2, u32::MAX)] {
+        assert_eq!(d.transfer(send, len, page.wire()).code, outcome::BAD_ARGUMENT, "{send} + {len}");
+    }
+    assert_eq!(d.transfer(0, 4, azos_devif::Cap::from_raw(0)).code, outcome::BAD_ARGUMENT, "no buffer");
+    azos_caps::cap::degraded_set(true);
+    let contained = d.transfer(1, 0, page.wire()).code;
+    azos_caps::cap::degraded_set(false);
+    assert_eq!(contained, outcome::DENIED);
+    assert_eq!(calls(), vec![]);
+    assert!(ro.transfer(0, 4, page.wire()).is_ok() && d.transfer(1, LONGEST - 1, page.wire()).is_ok());
+}
+
+/// A bus that fails half way says how, and the caller's buffer keeps what it had.
+#[test]
+fn i2c_transfer_fault_keeps_buffer() {
+    let _g = serial();
+    let s = scene(-1);
+    let page = Page::new(&s);
+    page.swap(&[9; 8], 0);
+    let mut d = I2cServer(caller(&s, i2c::badge(0, 0x68), CapPerms::RW));
+    assert_eq!(d.transfer(1, 8, page.wire()), Out::new(outcome::FAULT, i2c::fault::NO_ACK));
+    assert_eq!(page.swap(&[], 8), [9; 8]);
 }
 
 /// Containment refuses the write and leaves the read and the probe live.

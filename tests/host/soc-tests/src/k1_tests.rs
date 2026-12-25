@@ -147,6 +147,12 @@ impl I2cCall for P1Chip {
     fn detect(&mut self) -> core::result::Result<Out<u32>, IdlError> {
         Ok(Out::ok(u32::from(self.check().is_ok())))
     }
+    fn transfer(&mut self, _: u32, _: u32, _: azos_devif::Cap<azos_devif::i2c::TransferBuf>) -> core::result::Result<Out<u32>, IdlError> {
+        Ok(Out::err(outcome::UNSUPPORTED))
+    }
+    fn row(&mut self) -> core::result::Result<Out<azos_devif::i2c::Row>, IdlError> {
+        Ok(Out::err(outcome::NO_RESOURCE))
+    }
 }
 
 fn cpu_core(fdt: &Fdt<'_>, soc: &Soc<'_>, cpu: usize) -> Clk {
@@ -881,6 +887,12 @@ fn a_rail_read_through_a_dead_call_a_nak_or_no_master_is_no_voltage() {
             Err(IdlError::NoConnection)
         }
         fn detect(&mut self) -> core::result::Result<Out<u32>, IdlError> {
+            Err(IdlError::NoConnection)
+        }
+        fn transfer(&mut self, _: u32, _: u32, _: azos_devif::Cap<azos_devif::i2c::TransferBuf>) -> core::result::Result<Out<u32>, IdlError> {
+            Err(IdlError::NoConnection)
+        }
+        fn row(&mut self) -> core::result::Result<Out<azos_devif::i2c::Row>, IdlError> {
             Err(IdlError::NoConnection)
         }
     }

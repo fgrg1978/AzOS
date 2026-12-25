@@ -5,8 +5,8 @@
 //!
 //! * `pcr_*`: measured boot submits one event per stage. The TPM hashes it for each allocated bank.
 //! * The kernel's three NV index kinds ([`Bound`]) are the anti-rollback floor (the highest set bit
-//!   of a `TPM_NT_BITS` index: the TPM only lets it gain bits, so it only rises, by any jump in one
-//!   command, up to [`FLOOR_MAX`]), the sealed security log's anchor (an extend index) and its
+//!   of a `TPM_NT_BITS` index: the TPM only lets it gain bits, so it only rises, and further indexes
+//!   continue one that is full, up to [`FLOOR_MAX`]), the sealed security log's anchor (an extend index) and its
 //!   counter. Each is defined in the owner hierarchy with an empty auth value and a policy that
 //!   allows its one write command (`PolicyCommandCode`) once the board PCRs of a
 //!   [`crate::root::Binding`] hold their values (`PolicyPCR`): software that can only send commands
@@ -35,8 +35,27 @@ pub const DIGEST_BYTES: usize = 32;
 pub const AUTH_MAX: usize = 32;
 pub const NV_MAX: usize = 128;
 pub const FLOOR_BYTES: u16 = 8;
-/// Floor `n` is bit `n - 1`.
-pub const FLOOR_MAX: u32 = 64;
+/// What one index holds: floor `n` is bit `n - 1`.
+pub const FLOOR_BITS: u32 = 64;
+/// The highest floor of a bound floor index and the banks after it ([`floor_bank`]).
+pub const FLOOR_MAX: u32 = 253;
+pub const FLOOR_BANKS: u32 = 4;
+const _: () = assert!(bank_base(FLOOR_BANKS) == FLOOR_MAX && FLOOR_BANKS <= 16);
+
+/// The lowest bit of a bank after the first says the bank was opened: it is set before the bank below fills up. One that
+/// somebody undefined and defined again lacks it, and only the bound PCRs' session can set it.
+pub(crate) const BANK_OPENED: u32 = 1;
+
+/// The floor when every bank before `bank` is full: the first holds 64 levels, the others 63 beside their mark.
+pub(crate) const fn bank_base(bank: u32) -> u32 {
+    if bank == 0 { 0 } else { FLOOR_BITS + (bank - 1) * (FLOOR_BITS - BANK_OPENED) }
+}
+
+/// The index that continues floor `index` after `bank` full ones; bank 0 is `index` itself.
+/// Floors are numbered below 0x10, so no bank meets another index of ours.
+pub const fn floor_bank(index: u32, bank: u32) -> u32 {
+    if bank == 0 { index } else { index & !0xF | (index & 0xF) << 4 | bank }
+}
 /// In the owner range (`0x01000000..=0x01BFFFFF`), a number of our own.
 pub const FLOOR_INDEX: u32 = 0x0150_0001;
 /// `AUTHWRITE | AUTHREAD | NO_DA`: the dictionary-attack lockout must not be able to freeze
@@ -61,6 +80,12 @@ pub const COUNTER_BYTES: u16 = 8;
 pub const COUNTER_INDEX: u32 = 0x0150_0004;
 /// The key set's floors (update key epoch, module key epoch, record sequence), one floor-type index each.
 pub const KEY_FLOOR_INDEX: [u32; 3] = [0x0150_0005, 0x0150_0006, 0x0150_0007];
+/// The [`Bound::Chain`] index that vouches for the OTA floors kept in files.
+pub const FLOOR_ANCHOR_INDEX: u32 = 0x0150_0008;
+/// Where a floor index is kept while it is defined again ([`crate::salted::Sealed::floor_carry`]).
+pub const fn floor_spare(index: u32) -> u32 {
+    index | 0x100
+}
 /// Only `NV_UndefineSpaceSpecial`, under the index's policy, deletes it.
 pub const NV_POLICY_DELETE: u32 = 1 << 10;
 /// The owner hierarchy's `NV_UndefineSpace` and `Clear` cannot remove it.
@@ -130,7 +155,7 @@ pub(crate) const fn nv_state(attrs: u32) -> u32 {
 pub enum Bound {
     /// `NV_SetBits`: the anti-rollback floor and the key set's floors.
     Floor,
-    /// `NV_Extend`: the security log's anchor.
+    /// `NV_Extend`: the security log's anchor and the OTA floors'.
     Chain,
     /// `NV_Increment`: the security log's counter.
     Counter,
@@ -502,6 +527,20 @@ impl<T: Transport> Tpm<T> {
         wire::session_params(body).map(|_| ())
     }
 
+    /// Delete an owner-hierarchy index. The TPM refuses a platform one.
+    pub(crate) fn nv_undefine(&mut self, owner_auth: &[u8], index: u32) -> Result<(), Error> {
+        if owner_auth.len() > AUTH_MAX {
+            return Err(Error::BadArgument);
+        }
+        let mut c = Cmd::new(wire::ST_SESSIONS, wire::CC_NV_UNDEFINE_SPACE);
+        c.u32(wire::RH_OWNER);
+        c.u32(index);
+        c.pw_auth(owner_auth);
+        let mut out = [0u8; RESP_MAX];
+        let body = self.run(c.finish()?, Duration::Long, wire::ST_SESSIONS, &mut out)?;
+        wire::session_params(body).map(|_| ())
+    }
+
     /// The kernel does not call this; it is the platform-hierarchy form that board provisioning and the tests use.
     ///
     /// The undeletable variant in the platform hierarchy (empty platform password): no policy
@@ -673,9 +712,9 @@ impl<T: Transport> Tpm<T> {
     }
 
     /// Raise to `to` if higher; returns the floor in force. A lower value is not sent, and one
-    /// above [`FLOOR_MAX`] has no bit: `BadArgument`.
+    /// above [`FLOOR_BITS`] has no bit: `BadArgument`.
     pub fn floor_raise(&mut self, index: u32, auth: &[u8], to: u32) -> Result<u32, Error> {
-        if to > FLOOR_MAX {
+        if to > FLOOR_BITS {
             return Err(Error::BadArgument);
         }
         let cur = self.floor_read(index, auth)?;

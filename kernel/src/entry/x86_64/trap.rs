@@ -19,6 +19,10 @@ pub static NMIS: AtomicU64 = AtomicU64::new(0);
 /// `int3` taken in ring 0 (the boot self-test's); each one returns.
 pub static KERNEL_BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
+/// #DB taken in ring 0; each one returns. And every breakpoint slot that caused one, or'ed.
+pub static KERNEL_DEBUG_TRAPS: AtomicU64 = AtomicU64::new(0);
+pub static KERNEL_DEBUG_SLOTS: AtomicU64 = AtomicU64::new(0);
+
 /// #PF error code bit 1: the access was a write.
 const PF_WRITE: u64 = 1 << 1;
 /// #PF error code bit 4: the access was an instruction fetch.
@@ -71,20 +75,15 @@ impl Frame for TrapFrame {
         self.error_code & PF_FETCH != 0
     }
 
+    /// #MC has its own handler (`machine_check`), which calls `fault::hw_error` for each bank.
+    fn hw_error(&self) -> Option<azos_arch_api::ras::HwError> {
+        None
+    }
+
     /// A ring-3 fault is the task's, whichever vector, except #DF and #MC:
     /// those are the machine's.
-    fn user_kill_status(&self) -> Option<i32> {
-        use azos_abi::exit_note::code as es;
-        let v = self.vector as usize;
-        if v == idt::DF || v == idt::MC {
-            return None;
-        }
-        Some(match v {
-            idt::BP | idt::DB => es::FAULT_DEBUG,
-            idt::AC => es::FAULT_ALIGNMENT,
-            idt::GP | idt::SS | idt::NP => es::FAULT_ACCESS,
-            _ => es::FAULT_INSTRUCTION,
-        })
+    fn user_kill_status(&self) -> Option<azos_abi::exit_note::FaultKind> {
+        idt::fault_kind(self.vector as usize, self.error_code)
     }
 }
 
@@ -199,9 +198,15 @@ impl ArchFrame for TrapFrame {
     fn deliver_work(&mut self, _from_syscall: bool) {}
 
     /// The TLB probe's one load (`smokes/tlb_probe.rs`) faulted in the kernel.
-    #[cfg(all(feature = "qemu", any(feature = "tlb-smoke", feature = "ktest")))]
     fn arch_page_fault(&mut self) -> bool {
-        !self.came_from_user() && tlb_probe_fixup(self)
+        #[cfg(all(feature = "qemu", any(feature = "tlb-smoke", feature = "ktest")))]
+        {
+            !self.came_from_user() && tlb_probe_fixup(self)
+        }
+        #[cfg(not(all(feature = "qemu", any(feature = "tlb-smoke", feature = "ktest"))))]
+        {
+            false
+        }
     }
 
     /// Vectors 0..31 other than #PF and NMI (counted in `x86_64_trap_entry`
@@ -276,6 +281,15 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
     }
     if frame.vector as usize == idt::MC {
         machine_check(frame);
+        return 0;
+    }
+    if frame.vector as usize == idt::DB {
+        if !frame.came_from_user() {
+            kernel_debug(frame);
+            return 0;
+        }
+        // The cause would otherwise still be there at the next one.
+        cpu::debug::take_cause();
     }
     // Masked-window tracer (`lat-trace`): a trap from a context with `IF`
     // set opens a window. The interrupt path closes it in
@@ -315,12 +329,42 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
     }
 }
 
-/// The NMI's whole work: one atomic add. With PT_PROTECTION the pool is locked
+/// #DB in ring 0, on its own IST stack: ring 3's breakpoint, held back by `mov ss` or on a user page the kernel copies. Like an NMI it can sit
+/// before `syscall_entry`'s `swapgs` or inside any lock, so it is counted and nothing else. Disarmed first: a second one would overwrite this frame.
+#[inline(always)]
+fn kernel_debug(frame: &mut TrapFrame) {
+    let armed = cpu::debug::quiet();
+    #[cfg(feature = "pt-protection")]
+    let window = pool_window_shut();
+    let cause = cpu::debug::take_cause();
+    KERNEL_DEBUG_SLOTS.fetch_or(cause & cpu::debug::DR6_SLOTS, Ordering::Relaxed);
+    KERNEL_DEBUG_TRAPS.fetch_add(1, Ordering::Release);
+    frame.rflags = cpu::debug::resume_flags(frame.rflags);
+    #[cfg(feature = "pt-protection")]
+    if let Some(token) = window {
+        azos_arch::ArchPlatform::pt_window_close(&azos_arch::ARCH, token);
+    }
+    cpu::debug::resume(armed);
+}
+
+/// Execution breakpoints on this CPU at the two places a #DB finds ring 3's state under ring 0's CS: `syscall_entry` before its `swapgs`
+/// (ring 3's RSP too), and the `int3` stub. Slots 0 and 1; `false` clears them.
+#[cfg(feature = "ktest")]
+pub(crate) fn watch_entries(on: bool) {
+    if on {
+        cpu::debug::load(&cpu::debug::Plan::kernel_execute(cpu::rdmsr(cpu::IA32_LSTAR), super::ext::cpu_init::vector_stub(idt::BP)));
+    } else {
+        cpu::debug::reset_this_cpu();
+    }
+}
+
+/// The NMI's whole work: one atomic add, with ring 3's breakpoints off (a #DB here would `iretq` and unmask NMIs). With PT_PROTECTION the pool is locked
 /// around it, so an NMI that lands inside a page-table write window does not run
 /// with the window open; that is two MSR accesses on a CPU that has the MSR
 /// (`engaged`), which take no exception.
 #[inline(always)]
 fn count_nmi() {
+    let armed = cpu::debug::quiet();
     #[cfg(feature = "pt-protection")]
     let window = pool_window_shut();
     NMIS.fetch_add(1, Ordering::Relaxed);
@@ -328,6 +372,7 @@ fn count_nmi() {
     if let Some(token) = window {
         azos_arch::ArchPlatform::pt_window_close(&azos_arch::ARCH, token);
     }
+    cpu::debug::resume(armed);
 }
 
 /// PT_PROTECTION: deny writes to the pool on this CPU for an exception that
@@ -338,21 +383,48 @@ fn pool_window_shut() -> Option<u64> {
     azos_mm::ptprot::keyed().then(|| azos_arch::ArchPlatform::pt_window_shut(&azos_arch::ARCH))
 }
 
-/// #MC, on its own IST stack through `ist_common` and, like an NMI, possibly
-/// inside code that holds any lock or sits before `syscall_entry`'s `swapgs`.
-/// So before any guard, decode or lock: the actuators are stopped (the panicked
-/// flag, then the providers' lock-free stops), the check is recorded in `azos_arch::ext::mce::RECORD`
-/// (atomics), and the fatal tail runs, which claims the console instead of
-/// waiting for it. Nothing here returns: a machine check does not resume,
-/// and bank decoding, CMCI and page retirement are not done. Gate canary
-/// `mce-record-canary`: the record is not written; `mce-stop-canary`: the
-/// stop comes only with the fatal tail, after the record.
+/// #MC. From ring 0 it is on its own IST stack through `ist_common` and, like an NMI, possibly inside code that holds any lock
+/// or sits before `syscall_entry`'s `swapgs`: no guard, no lock. From ring 3 it is on the task's stack (`off_ist_entry`).
+/// `ext::mca::check` reads the banks; what it returns to resume or to end a task is dealt with here, and anything else halts.
 #[cold]
 #[inline(never)]
-fn machine_check(frame: &TrapFrame) -> ! {
-    use azos_syscall_api::services::FaultServices;
+fn machine_check(frame: &mut TrapFrame) {
+    let armed = cpu::debug::quiet();
     #[cfg(feature = "pt-protection")]
-    let _ = pool_window_shut();
+    let window = pool_window_shut();
+    use azos_syscall_api::services::FaultServices;
+    use super::ext::mca::{check, finished, started, Then};
+    let cpu = <Kernel as FaultServices<TrapFrame>>::cpu();
+    let status = azos_arch::ext::mce::mcg_status();
+    let (on, then) = match started(frame, cpu) {
+        Ok(on) => (on, check(frame, cpu, status)),
+        Err(then) => (None, then),
+    };
+    match then {
+        Then::Halt(why, bank, bank_status) => halt_on_check(frame, cpu as u64, status, why, bank, bank_status),
+        Then::Resume => {
+            finished(cpu, on);
+            #[cfg(feature = "pt-protection")]
+            if let Some(token) = window {
+                azos_arch::ArchPlatform::pt_window_close(&azos_arch::ARCH, token);
+            }
+            cpu::debug::resume(armed);
+        }
+        Then::EndTask(e) => {
+            cpu::debug::resume(armed);
+            // The guards of any other ring-3 exception: the task's end takes locks and schedules.
+            let _rcu = azos_sync::qsbr::TrapBoundary::exception(|| true);
+            let _ld = azos_sync::lockdep::UserReturn::arm(|| true);
+            azos_syscall::trap::fault::hw_error::<Kernel, TrapFrame>(frame, e);
+        }
+    }
+}
+
+/// The actuators are stopped (the panicked flag, then the providers' lock-free stops), the check is recorded in
+/// `azos_arch::ext::mce::RECORD` (atomics), and the fatal tail runs, which claims the console instead of waiting for it. Gate canary
+/// `mce-record-canary`: the record is not written; `mce-stop-canary`: the stop comes only with the fatal tail, after the record.
+fn halt_on_check(frame: &TrapFrame, cpu: u64, status: u64, why: &str, bank: u32, bank_status: u64) -> ! {
+    use azos_syscall_api::services::FaultServices;
     if !cfg!(feature = "mce-stop-canary") {
         <Kernel as FaultServices<TrapFrame>>::stop_actuators();
     }
@@ -360,16 +432,14 @@ fn machine_check(frame: &TrapFrame) -> ! {
     let stop = azos_robot::motor_cmd_is_valid();
     #[cfg(not(feature = "use-robot"))]
     let stop = false;
-    let cpu = <Kernel as FaultServices<TrapFrame>>::cpu() as u64;
-    let status = azos_arch::ext::mce::mcg_status();
     let n = if cfg!(feature = "mce-record-canary") {
         0
     } else {
         azos_arch::ext::mce::RECORD.note(cpu, frame.rip, frame.cs, frame.rflags, status)
     };
     azos_syscall::trap::fault::fatal_note::<Kernel, TrapFrame>(format_args!(
-        "[MCE] machine check on cpu {}: rip={:#x} cs={:#x} rflags={:#x} mcg_status={:#x} count={} motor_stop={}; halting",
-        cpu, frame.rip, frame.cs, frame.rflags, status, n, stop))
+        "[MCE] machine check on cpu {}: {}: rip={:#x} cs={:#x} rflags={:#x} mcg_status={:#x} bank={} status={:#x} count={} motor_stop={}; halting",
+        cpu, why, frame.rip, frame.cs, frame.rflags, status, bank, bank_status, n, stop))
 }
 
 /// The lean `syscall` entry's ordinary target (trap_entry.S, `syscall_entry`,
@@ -542,7 +612,7 @@ fn tlb_probe_fixup(frame: &mut TrapFrame) -> bool {
 /// (development kernels), else warns and clears the detection bit on this CPU
 /// so the faulting access retries.
 fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
-    use azos_abi::exit_note::code as es;
+    use azos_abi::exit_note::{ExitNote, FaultKind};
     let cpu = azos_sched::smp::current_cpu_id() as u64;
     if frame.came_from_user() {
         let tid = azos_sched::current_task_tid();
@@ -552,7 +622,7 @@ fn split_lock_fault(frame: &mut TrapFrame) -> Disposition {
             azos_records::kwarn!("[SPLIT-LOCK] task '{}' (tid {}) split-locked an atomic at rip {:#x} on cpu {}: killed",
                 azos_sched::current_task_name(), tid, frame.rip, cpu);
         }
-        return Disposition::Kill(es::FAULT_ALIGNMENT);
+        return Disposition::Kill(ExitNote::Faulted(FaultKind::Alignment));
     }
     if azos_limits::X86_SPLIT_LOCK_KERNEL_PANIC {
         panic!("[SPLIT-LOCK] the kernel split-locked an atomic at rip {:#x} on cpu {}", frame.rip, cpu);

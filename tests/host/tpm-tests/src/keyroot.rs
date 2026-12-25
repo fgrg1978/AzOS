@@ -3,7 +3,7 @@
 
 use crate::model::{cfb, h256, kdfa, NvIdx, Sim, SHA1, SHA256, SHA384};
 use crate::{fake::h, rig, Kind};
-use azos_tpm::approval::{Approval, BYTES, NO_EPOCH};
+use azos_tpm::approval::{Approval, BOOT_CODE_MAX, BOOT_CODE_REF, HEAD_BYTES, MAX_BYTES, NO_EPOCH};
 use azos_tpm::{policy, tpm, Error};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -113,25 +113,88 @@ fn floor_names_match_nv_area() {
 
 #[test]
 fn approval_needs_framing_and_floor() {
-    let approval = Approval { epoch: tpm::FLOOR_MAX, image_id: [0xa1; 32], signature: [0x58; 64] };
-    let bytes = approval.to_bytes();
-    assert_eq!(&bytes[..12], b"TPOL\x01\x00\x00\x00\x40\x00\x00\x00");
+    let loader = h256(&[b"loader"]);
+    let mut approval = Approval::new(tpm::FLOOR_BITS, [0xa1; 32], &[loader]).unwrap();
+    approval.signature = [0x58; 64];
+    approval.boot_code_signature = [0x59; 64];
+    let full = approval.to_bytes();
+    let bytes = &full[..approval.wire_len()];
+    assert_eq!(bytes.len(), HEAD_BYTES + 32);
+    assert_eq!(&bytes[..12], b"TPOL\x02\x00\x01\x00\x40\x00\x00\x00");
     assert_eq!(&bytes[12..44], &approval.image_id);
-    assert_eq!(&bytes[44..], &approval.signature);
-    assert_eq!(Approval::parse(&bytes), Ok(approval));
+    assert_eq!(&bytes[44..108], &approval.signature);
+    assert_eq!(&bytes[108..172], &approval.boot_code_signature);
+    assert_eq!(&bytes[172..], &loader);
+    assert_eq!(Approval::parse(bytes), Ok(approval));
     assert_eq!(approval.floor_epoch(), Some(64));
-    let without_floor = Approval { epoch: NO_EPOCH, ..approval };
-    assert_eq!(Approval::parse(&without_floor.to_bytes()).unwrap().floor_epoch(), None);
+    let mut without_floor = approval;
+    without_floor.epoch = NO_EPOCH;
+    assert_eq!(Approval::parse(&without_floor.to_bytes()[..without_floor.wire_len()]).unwrap().floor_epoch(), None);
     for offset in [0, 4, 6, 7] {
-        let mut bad = bytes;
+        let mut bad = bytes.to_vec();
         bad[offset] ^= 1;
-        assert_eq!(Approval::parse(&bad), Err(Error::Malformed));
+        assert_eq!(Approval::parse(&bad), Err(Error::Malformed), "offset {offset}");
     }
-    assert_eq!(Approval::parse(&bytes[..BYTES - 1]), Err(Error::Malformed));
-    assert_eq!(Approval::parse(&[&bytes[..], &[0]].concat()), Err(Error::Malformed));
-    let invalid = Approval { epoch: tpm::FLOOR_MAX + 1, ..approval };
-    assert_eq!(Approval::parse(&invalid.to_bytes()), Err(Error::BadApproval));
+    assert_eq!(Approval::parse(&bytes[..bytes.len() - 1]), Err(Error::Malformed));
+    assert_eq!(Approval::parse(&[bytes, &[0]].concat()), Err(Error::Malformed));
+    let mut invalid = approval;
+    invalid.epoch = tpm::FLOOR_BITS + 1;
+    assert_eq!(Approval::parse(&invalid.to_bytes()[..invalid.wire_len()]), Err(Error::BadApproval));
     assert_eq!(policy::approved(8, &invalid.image_id, invalid.floor_epoch(), &[0; 34]), Err(Error::BadApproval));
+    assert_eq!(Approval::new(NO_EPOCH, [0; 32], &[]), Err(Error::BadArgument));
+    assert_eq!(Approval::new(NO_EPOCH, [0; 32], &[loader; BOOT_CODE_MAX + 1]), Err(Error::BadArgument));
+    let most = Approval::new(NO_EPOCH, [0; 32], &[loader; BOOT_CODE_MAX]).unwrap();
+    assert_eq!(most.wire_len(), MAX_BYTES);
+    assert_eq!(Approval::parse(&most.to_bytes()), Ok(most));
+}
+
+/// A v1 record (fixed 108 bytes, no loader list) is refused, also when padded to a v2 length.
+#[test]
+fn approval_v1_is_refused() {
+    let mut v1 = [0u8; 108];
+    v1[..8].copy_from_slice(b"TPOL\x01\x00\x00\x00");
+    v1[8..12].copy_from_slice(&NO_EPOCH.to_le_bytes());
+    assert_eq!(Approval::parse(&v1), Err(Error::Malformed));
+    let mut padded = [0u8; HEAD_BYTES + 32];
+    padded[..8].copy_from_slice(b"TPOL\x01\x00\x01\x00");
+    assert_eq!(Approval::parse(&padded), Err(Error::Malformed));
+}
+
+#[test]
+fn boot_code_needs_every_digest_signed() {
+    use azos_tpm::eventlog::boot_code_markers;
+    let (shim, grub, hostile) = (h256(&[b"shim"]), h256(&[b"grub"]), h256(&[b"hostile"]));
+    let a = Approval::new(NO_EPOCH, [0xa1; 32], &[shim, grub]).unwrap();
+    let [calling, returning, separator, seabios] = boot_code_markers();
+    assert_eq!(separator, h256(&[&[0; 4]]));
+    assert_eq!(seabios, h256(&[&[0xff; 4]]));
+    assert_eq!(calling, h256(&[b"Calling EFI Application from Boot Option"]));
+    assert!(a.admits_boot_code(&[calling, separator, shim, grub, returning]));
+    assert!(a.admits_boot_code(&[seabios, grub]));
+    assert!(!a.admits_boot_code(&[]), "an empty PCR 4 names no signed loader");
+    assert!(!a.admits_boot_code(&[calling, separator]), "markers alone name no loader");
+    assert!(!a.admits_boot_code(&[calling, hostile, shim]), "a loader that extends the signed digest after its own");
+    assert!(!a.admits_boot_code(&[shim, hostile]), "an unknown digest after the signed one");
+}
+
+/// The list's signature covers the epoch and the image: the same list under another release signs other bytes.
+#[test]
+fn boot_code_message_binds_release() {
+    let loader = h256(&[b"loader"]);
+    let a = Approval::new(3, [0xa1; 32], &[loader]).unwrap();
+    let (m, n) = a.boot_code_message();
+    let parts: [&[u8]; 5] = [BOOT_CODE_REF, &3u32.to_le_bytes(), &[0xa1; 32], &1u16.to_le_bytes(), &loader];
+    let expect = parts.concat();
+    assert_eq!(&m[..n], &expect[..]);
+    assert_eq!(a.boot_code_digest(), h256(&[&expect]));
+    for other in [Approval::new(4, [0xa1; 32], &[loader]), Approval::new(3, [0xa2; 32], &[loader]),
+                  Approval::new(3, [0xa1; 32], &[loader, loader])] {
+        assert_ne!(other.unwrap().boot_code_digest(), a.boot_code_digest());
+    }
+    let mut unsigned = a;
+    unsigned.signature = [1; 64];
+    unsigned.boot_code_signature = [2; 64];
+    assert_eq!(unsigned.boot_code_digest(), a.boot_code_digest(), "the signatures are not signed");
 }
 
 #[test]

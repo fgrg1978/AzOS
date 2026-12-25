@@ -1502,6 +1502,28 @@ fn a_doorbell_reaches_the_ports_bound_to_its_word() {
     assert_eq!(port_poll_ref(a).map(|e| e.key), Ok(0xB0), "the other port still hears it");
 }
 
+/// A lost page is one event of the object's own source, on every port that watches it, and the watch goes with the capability
+/// that made it. **Canary** `port-object-silent-canary`: nobody is told.
+#[test]
+fn lost_page_told_to_watchers() {
+    let _g = setup();
+    let (a, b) = (port_create_ref(1).unwrap(), port_create_ref(2).unwrap());
+    let obj = 0x0055;
+    let watch = |r, h, key, binder| port_bind_object_as(r, PortSourceKind::Object(obj), h, key, binder).unwrap();
+    watch(a, 3, 0xC0, Some(4));
+    watch(b, 5, 0xC1, None);
+    port_object_lost(obj + 1);
+    assert_eq!(port_poll_ref(a), Err(PortCapError::Empty), "another object's loss");
+    port_object_lost(obj);
+    port_object_lost(obj);
+    let e = port_poll_ref(a).expect("the watcher is told");
+    assert_eq!((e.source_type, e.key, e.source_id, e.code), (PORT_EVENT_OBJECT, 0xC0, 3, 2), "two pages, one event");
+    assert_eq!(port_poll_ref(b).map(|e| e.key), Ok(0xC1));
+    port_cap_event(crate::cap_store::CapEvent::Revoked { slot: 4, kind: ty::SHM, perms: CapPerms::READ, resource: obj });
+    port_object_lost(obj);
+    assert_eq!(port_poll_ref(a), Err(PortCapError::Empty), "the capability is gone, and its watch with it");
+}
+
 /// Every way a doorbell source goes (unbind, the port's destroy, its
 /// capability's revoke) takes its count out of the filter, so a wake of
 /// that region takes no lock again. **Canary** `port-bell-leak-canary`:

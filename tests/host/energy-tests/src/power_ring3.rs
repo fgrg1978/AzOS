@@ -146,9 +146,9 @@ fn a_power_cap_below_the_slowest_opp_or_on_nothing_is_refused() {
 fn parking_applies_and_unparking_is_always_allowed() {
     let (m, p) = (machine(), fresh());
     let none = [0u32; 32];
-    assert_eq!(p.set_parked(&m, 0b1010, &none), Ok(()), "one CPU of each domain");
+    assert_eq!(p.set_parked(&m, 0, 0b1010, &none), Ok(()), "one CPU of each domain");
     assert_eq!(p.parked(), 0b1010);
-    assert_eq!(p.set_parked(&m, 0, &[900_000; 32]), Ok(()), "unparking is allowed even with work admitted");
+    assert_eq!(p.set_parked(&m, 0, 0, &[900_000; 32]), Ok(()), "unparking is allowed even with work admitted");
     assert_eq!(p.parked(), 0);
 }
 
@@ -156,12 +156,12 @@ fn parking_applies_and_unparking_is_always_allowed() {
 fn parking_refuses_cpu_zero_unknown_cpus_and_a_whole_domain() {
     let (m, p) = (machine(), fresh());
     let none = [0u32; 32];
-    assert_eq!(p.set_parked(&m, 0b0001, &none), Err(Refusal::Park), "CPU 0 keeps the watchdog");
-    assert_eq!(p.set_parked(&m, 0b1_0000, &none), Err(Refusal::Park), "a CPU the model does not cover");
-    assert_eq!(p.set_parked(&m, 0b1100, &none), Err(Refusal::Park), "both CPUs of `big`");
-    assert_eq!(p.set_parked(&m, 0b0010, &none), Ok(()), "CPU 1: `little` keeps CPU 0");
+    assert_eq!(p.set_parked(&m, 0, 0b0001, &none), Err(Refusal::Park), "CPU 0 keeps the watchdog");
+    assert_eq!(p.set_parked(&m, 0, 0b1_0000, &none), Err(Refusal::Park), "a CPU the model does not cover");
+    assert_eq!(p.set_parked(&m, 0, 0b1100, &none), Err(Refusal::Park), "both CPUs of `big`");
+    assert_eq!(p.set_parked(&m, 0, 0b0010, &none), Ok(()), "CPU 1: `little` keeps CPU 0");
     assert_eq!(p.parked(), 0b0010);
-    assert_eq!(p.set_parked(&EnergyModel::NONE, 0b1000, &none), Err(Refusal::NoModel));
+    assert_eq!(p.set_parked(&EnergyModel::NONE, 0, 0b1000, &none), Err(Refusal::NoModel));
 }
 
 #[test]
@@ -169,9 +169,9 @@ fn limits_parking_a_cpu_with_admitted_real_time_work_is_refused() {
     let (m, p) = (machine(), fresh());
     let mut ppm = [0u32; 32];
     ppm[3] = 200_000;
-    assert_eq!(p.set_parked(&m, 0b1000, &ppm), Err(Refusal::DeadlineFloor));
+    assert_eq!(p.set_parked(&m, 0, 0b1000, &ppm), Err(Refusal::DeadlineFloor));
     assert_eq!(p.parked(), 0, "a refusal changes nothing");
-    assert_eq!(p.set_parked(&m, 0b0100, &ppm), Ok(()), "the other CPU of `big` is free");
+    assert_eq!(p.set_parked(&m, 0, 0b0100, &ppm), Ok(()), "the other CPU of `big` is free");
 }
 
 const DEFAULT: u32 = 0;
@@ -183,34 +183,34 @@ const BACKGROUND: u32 = 3;
 fn qos_classes_start_everywhere_and_can_be_confined() {
     let (m, p) = (machine(), fresh());
     for c in 0..4 {
-        assert_eq!(p.qos_domains(c), 0xFF, "class {c}");
+        assert_eq!(p.qos_domains(c), u32::MAX, "class {c}");
     }
-    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0b01), Ok(()), "background on `little` only");
-    assert_eq!(p.set_qos_domains(&m, THROUGHPUT, 0b11), Ok(()));
+    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0, 0b01), Ok(()), "background on `little` only");
+    assert_eq!(p.set_qos_domains(&m, THROUGHPUT, 0, 0b11), Ok(()));
     assert_eq!(p.qos_domains(BACKGROUND as usize), 0b01);
     assert_eq!(p.qos_domains(THROUGHPUT as usize), 0b11);
-    assert_eq!(p.qos_domains(DEFAULT as usize), 0xFF, "the others are untouched");
+    assert_eq!(p.qos_domains(DEFAULT as usize), u32::MAX, "the others are untouched");
 }
 
 #[test]
 fn qos_refuses_what_has_no_meaning() {
     let (m, p) = (machine(), fresh());
-    assert_eq!(p.set_qos_domains(&m, 4, 0b11), Err(Refusal::Qos), "not a class");
-    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0), Err(Refusal::Qos), "nowhere to run");
-    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0b100), Err(Refusal::Qos), "a domain the model does not have");
-    assert_eq!(p.set_qos_domains(&EnergyModel::NONE, BACKGROUND, 1), Err(Refusal::NoModel));
-    assert_eq!(p.qos_domains(BACKGROUND as usize), 0xFF);
+    assert_eq!(p.set_qos_domains(&m, 4, 0, 0b11), Err(Refusal::Qos), "not a class");
+    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0, 0), Err(Refusal::Qos), "nowhere to run");
+    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0, 0b100), Err(Refusal::Qos), "a domain the model does not have");
+    assert_eq!(p.set_qos_domains(&EnergyModel::NONE, BACKGROUND, 0, 1), Err(Refusal::NoModel));
+    assert_eq!(p.qos_domains(BACKGROUND as usize), u32::MAX);
 }
 
 #[test]
 fn limits_the_default_and_latency_classes_keep_the_fastest_domain() {
     let (m, p) = (machine(), fresh());
     // `big` (domain 1) is the fastest.
-    assert_eq!(p.set_qos_domains(&m, LATENCY, 0b01), Err(Refusal::Qos));
-    assert_eq!(p.set_qos_domains(&m, DEFAULT, 0b01), Err(Refusal::Qos));
-    assert_eq!(p.set_qos_domains(&m, LATENCY, 0b10), Ok(()), "the fastest alone is fine");
-    assert_eq!(p.set_qos_domains(&m, DEFAULT, 0b11), Ok(()));
-    assert_eq!(p.set_qos_domains(&m, THROUGHPUT, 0b01), Ok(()), "throughput may be exiled");
+    assert_eq!(p.set_qos_domains(&m, LATENCY, 0, 0b01), Err(Refusal::Qos));
+    assert_eq!(p.set_qos_domains(&m, DEFAULT, 0, 0b01), Err(Refusal::Qos));
+    assert_eq!(p.set_qos_domains(&m, LATENCY, 0, 0b10), Ok(()), "the fastest alone is fine");
+    assert_eq!(p.set_qos_domains(&m, DEFAULT, 0, 0b11), Ok(()));
+    assert_eq!(p.set_qos_domains(&m, THROUGHPUT, 0, 0b01), Ok(()), "throughput may be exiled");
 }
 
 fn rows() -> [DegradeRow; 3] {
@@ -322,7 +322,11 @@ fn reserve_takes_every_domain_to_its_lowest_legal_opp_whatever_the_policy_asked(
 }
 
 fn word(p: &Policy, m: &EnergyModel, sel: u64) -> Option<u64> {
-    p.state_word(m, EnergyMode::Balanced, |_| 255, sel)
+    p.state_word(m, EnergyMode::Balanced, |_| 255, sel as u32)
+}
+
+fn numbered(p: &Policy, m: &EnergyModel, kind: u32, unit: u32, index: u32) -> Option<u64> {
+    p.state_word(m, EnergyMode::Balanced, |_| 255, policy_sel(kind, unit, index))
 }
 
 #[test]
@@ -330,27 +334,27 @@ fn the_state_words_describe_the_machine_and_the_new_limits() {
     let (m, p) = (machine(), with_rows());
     assert_eq!(word(&p, &m, POLICY_STATE_MODE), Some(1));
     assert_eq!(word(&p, &m, POLICY_STATE_DOMAINS), Some(2));
-    assert_eq!(word(&p, &m, POLICY_STATE_CPUS_BASE), Some(0b0011));
-    assert_eq!(word(&p, &m, POLICY_STATE_CPUS_BASE + 1), Some(0b1100));
-    assert_eq!(word(&p, &m, POLICY_STATE_CPUS_BASE + 2), None, "no third domain");
+    assert_eq!(numbered(&p, &m, POLICY_SEL_CPUS, 0, 0), Some(0b0011));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_CPUS, 1, 0), Some(0b1100));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_CPUS, 2, 0), None, "no third domain");
     // OPP 3 of `big`: 1800 mW, capacity 1024.
-    assert_eq!(word(&p, &m, POLICY_STATE_OPP_BASE + POLICY_STATE_OPP_STRIDE + 3), Some(1_800 | 1_024 << 32));
-    assert_eq!(word(&p, &m, POLICY_STATE_OPP_BASE + 4), None, "`little` has four OPPs");
+    assert_eq!(numbered(&p, &m, POLICY_SEL_OPP, 1, 3), Some(1_800 | 1_024 << 32));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_OPP, 0, 4), None, "`little` has four OPPs");
     assert_eq!(p.set_power_cap(&m, 1, 1_000, 0), Ok(()));
-    assert_eq!(word(&p, &m, POLICY_STATE_POWER_CAP_BASE + 1), Some(1_000));
-    assert_eq!(p.set_parked(&m, 0b1000, &[0; 32]), Ok(()));
-    assert_eq!(word(&p, &m, POLICY_STATE_PARKED), Some(0b1000));
-    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0b01), Ok(()));
-    assert_eq!(word(&p, &m, POLICY_STATE_QOS_BASE + BACKGROUND as u64), Some(0b01));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_POWER_CAP, 1, 0), Some(1_000));
+    assert_eq!(p.set_parked(&m, 0, 0b1000, &[0; 32]), Ok(()));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_PARKED, 0, 0), Some(0b1000));
+    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 0, 0b01), Ok(()));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_QOS, BACKGROUND, 0), Some(0b01));
 }
 
 #[test]
 fn the_battery_words_carry_the_rows_the_charge_and_the_level() {
     let (m, p) = (machine(), with_rows());
     // Rows: level | battery_pct << 8 | clear_pct << 16.
-    assert_eq!(word(&p, &m, POLICY_STATE_BATTERY_ROW_BASE), Some(1 | 30 << 8 | 35 << 16));
-    assert_eq!(word(&p, &m, POLICY_STATE_BATTERY_ROW_BASE + 2), Some(3 | 12 << 8 | 15 << 16));
-    assert_eq!(word(&p, &m, POLICY_STATE_BATTERY_ROW_BASE + 3), None);
+    assert_eq!(numbered(&p, &m, POLICY_SEL_BATTERY_ROW, 0, 0), Some(1 | 30 << 8 | 35 << 16));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_BATTERY_ROW, 2, 0), Some(3 | 12 << 8 | 15 << 16));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_BATTERY_ROW, 3, 0), None);
     // Before the first report: charge unknown, level 0, 3 rows.
     assert_eq!(word(&p, &m, POLICY_STATE_BATTERY), Some(255 | 3 << 24 | 10 << 40));
     p.report_battery(25, 1).unwrap();
@@ -490,16 +494,16 @@ fn a_new_refusal_is_recorded() {
     let (m, p) = (machine(), with_rows());
     let rec = |p: &Policy| {
         let r = p.refusal(0);
-        (r >> 56, (r >> 48) & 0xFF, r & 0xFFFF_FFFF)
+        (r >> 56, (r >> 48) & 0xFF, r & 0xFFFF_FFFF, p.refusal_rest(0))
     };
     assert_eq!(p.set_power_cap(&m, 1, 99, 0), Err(Refusal::Range));
-    assert_eq!(rec(&p), (POWER_OP_POLICY_POWER_CAP, POLICY_REFUSED_RANGE as u64, 1 | 99 << 8), "domain 1, 99 mW");
-    assert_eq!(p.set_parked(&m, 0b1_0000, &[0; 32]), Err(Refusal::Park));
-    assert_eq!(rec(&p), (POWER_OP_POLICY_PARK, POLICY_REFUSED_PARK as u64, 0b1_0000));
-    assert_eq!(p.set_qos_domains(&m, 4, 0b11), Err(Refusal::Qos));
-    assert_eq!(rec(&p), (POWER_OP_POLICY_QOS_DOMAINS, POLICY_REFUSED_QOS as u64, 4 | 0b11 << 8));
+    assert_eq!(rec(&p), (POLICY_SETTER_POWER_CAP, POLICY_REFUSED_RANGE as u64, 1, 99), "domain 1, 99 mW");
+    assert_eq!(p.set_parked(&m, 0, 0b1_0000, &[0; 32]), Err(Refusal::Park));
+    assert_eq!(rec(&p), (POLICY_SETTER_PARK, POLICY_REFUSED_PARK as u64, 0, 0b1_0000));
+    assert_eq!(p.set_qos_domains(&m, 4, 0, 0b11), Err(Refusal::Qos));
+    assert_eq!(rec(&p), (POLICY_SETTER_QOS_DOMAINS, POLICY_REFUSED_QOS as u64, 4, 0b11));
     assert_eq!(p.report_battery(101, 0), Err(Refusal::Battery));
-    assert_eq!(rec(&p), (POWER_OP_POLICY_BATTERY, POLICY_REFUSED_BATTERY as u64, 101));
+    assert_eq!(rec(&p), (POLICY_SETTER_BATTERY, POLICY_REFUSED_BATTERY as u64, 101, 0));
     assert_eq!(p.refused(), 4);
     for reason in [POLICY_REFUSED_RANGE, POLICY_REFUSED_PARK, POLICY_REFUSED_QOS, POLICY_REFUSED_BATTERY] {
         assert_eq!(p.refused_by(reason as usize), 1, "reason {reason}");
@@ -514,5 +518,45 @@ fn refusal_codes_of_the_new_setters_are_distinct_and_in_range() {
         for b in &new[i + 1..] {
             assert_ne!(a.code(), b.code());
         }
+    }
+}
+
+/// A set of CPUs is `POWER_CPU_WORDS` words. The model's CPUs are in the first: a CPU past it is refused, not taken for
+/// one of the first 64, and an empty word asks for nothing.
+/// Canary `energy-park-word-ignored`: the word is not read.
+#[test]
+fn cpu_64_not_cpu_0() {
+    let (m, p) = (machine(), fresh());
+    assert_eq!(p.set_parked(&m, 0, 0b1000, &[0; 32]), Ok(()));
+    assert_eq!(p.set_parked(&m, 1, 0b0100, &[0; 32]), Err(Refusal::Park), "CPU 66");
+    assert_eq!((p.refusal(0) & 0xFFFF_FFFF, p.refusal_rest(0)), (1, 0b0100), "the record names the word and its bits");
+    assert_eq!(p.set_parked(&m, 1, 0, &[0; 32]), Ok(()));
+    assert_eq!(p.parked(), 0b1000, "the first word is as it was");
+    assert_eq!(numbered(&p, &m, POLICY_SEL_PARKED, 0, 1), Some(0));
+    assert_eq!(numbered(&p, &m, POLICY_SEL_PARKED, 0, POWER_CPU_WORDS), None);
+    assert_eq!(p.set_qos_domains(&m, BACKGROUND, 1, 1), Err(Refusal::Qos), "domain 64");
+}
+
+/// No two words of the state share a selector, whatever the number of domains: with flat bases, domain 17's CPUs were
+/// domain 1's OPPs. Canary `energy-sel-unit-dropped`: the unit is left out.
+#[test]
+fn selectors_never_meet() {
+    let mut seen = std::collections::HashSet::new();
+    for scalar in 0..=POLICY_STATE_POWER_KEY {
+        assert!(seen.insert(scalar as u32));
+    }
+    for kind in POLICY_SEL_DOMAIN..=POLICY_SEL_PARKED {
+        for unit in [0, 1, 15, 16, 17, 255, 256, 1023] {
+            for index in [0, 1, 16, 255] {
+                let sel = policy_sel(kind, unit, index);
+                assert_eq!(policy_sel_parts(sel), (kind, unit, index));
+                assert!(seen.insert(sel), "{kind} {unit} {index}");
+            }
+        }
+    }
+    let (m, p) = (machine(), fresh());
+    assert_eq!(numbered(&p, &m, POLICY_SEL_CPUS, 17, 0), None, "a domain the model lacks is no other's");
+    for (unit, index) in [(0x1_0000, 0), (0, 256)] {
+        assert_eq!(numbered(&p, &m, POLICY_SEL_CPUS, unit, index), None, "a number that does not fit names no word");
     }
 }

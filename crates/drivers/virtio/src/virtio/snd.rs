@@ -1512,7 +1512,7 @@ where
     R: super::pci::msix_selftest::MsiRoute,
 {
     use super::pci::msix_selftest::{settle, Lease};
-    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(disarm);
+    let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(&disarm);
     let r = init_pci_on(&DEVICE, cfg, info, window, &mut lease);
     settle(&mut lease, cfg, info, r.is_ok());
     if let Err(e) = r {
@@ -1535,7 +1535,7 @@ where
 {
     use super::pci::msix_selftest::{kernel_bar, map_bars};
     use super::pci::{
-        common_cfg_bar, find_virtio_caps, Mmio, VirtioPciDevice, VIRTIO_F_ACCESS_PLATFORM_HI_BIT, VIRTIO_PCI_NO_VECTOR,
+        common_cfg_bar, find_virtio_caps, Mmio, VirtioPciDevice, VIRTIO_PCI_NO_VECTOR,
     };
 
     if dev.ctl.lock().t.is_some() {
@@ -1560,9 +1560,8 @@ where
                 return Err(InitError::Pci("msi-x table bar unmapped"));
             }
             let table = kernel_bar(table_base);
-            let (addr, data) = route.target(0);
-            // The message is a DMA write to the doorbell: a translating domain must let it through.
-            dma.allow_msi(addr).map_err(|_| InitError::Dma)?;
+            // The message is a DMA write: a translating domain has its say in it.
+            let (addr, data) = dma.message(route.target(0)).map_err(|_| InitError::Dma)?;
             azos_pci::program_msix_entry(&table, &m, 0, addr, data, false);
             let _ = Mmio::read32(&table, m.table_offset as usize);
             azos_pci::msix_set_enable(cfg, info.bdf, &m, true);
@@ -1577,7 +1576,7 @@ where
             pdev.give_up(cfg, info, &azos_time::Timebase);
             return Err(InitError::Pci("device config too small"));
         }
-        pdev.begin(&azos_time::Timebase, 0, VIRTIO_F_ACCESS_PLATFORM_HI_BIT).map_err(|_| InitError::Features)?;
+        pdev.begin(&azos_time::Timebase, 0, dma.translated()).map_err(|_| InitError::Features)?;
         pdev.set_msix_config_vector(VIRTIO_PCI_NO_VECTOR);
 
         let vector = if irq { 0 } else { VIRTIO_PCI_NO_VECTOR };

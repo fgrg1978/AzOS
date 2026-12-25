@@ -24,6 +24,8 @@ pub mod version;
 pub mod cap;
 #[path = "../../../../crates/core/abi/src/registry.rs"]
 pub mod registry;
+// The class words `registry` names.
+pub use azos_abi::invoke;
 #[cfg(test)]
 mod b4;
 #[cfg(test)]

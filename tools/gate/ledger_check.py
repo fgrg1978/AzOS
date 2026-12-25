@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".")
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(HERE, "rows")
 MULTI = os.path.join(HERE, "ledger_multi.tsv")
+FAST = "# FAST"  # the first line of the ledger of a fast repeat (tools/gate/ci/fast.sh)
 
 
 def manifest_keys(directory):
@@ -42,6 +43,10 @@ def read_ledger(path):
     ran = {}
     if os.path.exists(path):
         for n, line in enumerate(open(path, encoding="utf-8").read().splitlines(), 1):
+            if line == FAST:
+                if os.environ.get("CI_FAST") != "1":
+                    raise ValueError(f"{path}: the ledger of a fast repeat (CI_FAST), no evidence that a row passed")
+                continue
             cols = line.split("\t")
             if len(cols) != 3 or not cols[0].strip() or not all(c.isascii() and c.isdigit() for c in cols[1:]):
                 raise ValueError(f"{path}:{n}: expected a row key and two nonnegative counts")

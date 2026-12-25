@@ -353,6 +353,14 @@ impl SpillLease {
         u.used = u.used.max(len);
         (&head[from].buf, &mut u.buf[..len])
     }
+
+    /// The first `len` bytes of the later unit `from` into the earlier unit `to`.
+    pub fn copy_back(&mut self, from: usize, to: usize, len: usize) {
+        let (head, tail) = self.held.split_at_mut(from);
+        let (u, len) = (&mut head[to], len.min(SPILL_BYTES));
+        u.used = u.used.max(len);
+        u.buf[..len].copy_from_slice(&tail[0].buf[..len]);
+    }
 }
 
 /// One path of one call, outside the reserve and charged to its Domain by its length. A task has the paths of the one call it is

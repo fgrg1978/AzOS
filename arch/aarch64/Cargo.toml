@@ -54,6 +54,8 @@ switch-fp-words-canary = []
 # `cargo build -p azos_kernel --features its-skip-mapti` to reach it —
 # not added here, see A2-ci_check.diff.
 its-skip-mapti = []
+# Host canary (arch-api-tests): `msi_map_device` sends every function to the first ITS.
+its-first-only-canary = []
 its-baser-no-readback-canary = []
 its-devid-skip-canary = []
 its-free-before-sync-canary = []

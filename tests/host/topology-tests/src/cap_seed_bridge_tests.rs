@@ -241,11 +241,21 @@ fn unminted_kinds_and_unparseable_targets_are_skipped() {
 #[test]
 fn a_nic_queue_row_mints_its_interface_and_queue_and_nothing_else() {
     let tid = fresh_tid();
-    let h = crate::cap_seed::seed_one_cap(tid, CapKind::Device, CapPerms::RW, "nicq.eth1.0").expect("eth1 queue 0 mints");
-    assert_eq!(
-        cap_store::get(tid, Cap::<targets::NicQueue>::from_raw(h), CapPerms::RW),
-        Ok(azos_abi::nic_queue::resource(2, 0))
-    );
+    if !azos_limits::NET_NICQ_ETH_NAMES {
+        assert!(crate::cap_seed::seed_one_cap(tid, CapKind::Device, CapPerms::RW, "nicq.eth1.0").is_none(), "this level takes no order");
+        return;
+    }
+    let filter = 1u64 << azos_abi::registry::op_class::queue::FILTER_STEER;
+    let ops = 1 << azos_abi::invoke::CLASS_DRIVER | filter;
+    let crate::cap_seed::SeedOutcome::Minted(h) = crate::cap_seed::seed_one_cap_ops(tid, CapKind::Device, CapPerms::RW, "nicq.eth1.0", ops) else {
+        panic!("eth1 queue 0 mints");
+    };
+    use azos_abi::invoke::{op, QUEUE_NICQ_ATTACH, QUEUE_NICQ_FILTER};
+    let resolve = |op| cap_store::with_table(tid, |t| t.get_op(Cap::<targets::NicQueue>::from_raw(h), CapPerms::RW, op)).expect("a table");
+    assert_eq!(resolve(QUEUE_NICQ_ATTACH), Ok(azos_abi::nic_queue::resource(2, 0)));
+    assert_eq!(resolve(QUEUE_NICQ_FILTER), Ok(azos_abi::nic_queue::resource(2, 0)), "the row names the filter");
+    let promisc = op(azos_abi::cap::CapKind::Queue, azos_abi::registry::op_class::queue::PROMISC, 8);
+    assert!(resolve(promisc).is_err(), "and nothing wider");
     let last = azos_limits::NET_MAX_INTERFACES - 1;
     let past = format!("nicq.eth{}.0", last + 1);
     assert!(crate::cap_seed::seed_one_cap(tid, CapKind::Device, CapPerms::RW, &past).is_none(), "past NET_MAX_INTERFACES");
@@ -255,6 +265,31 @@ fn a_nic_queue_row_mints_its_interface_and_queue_and_nothing_else() {
     }
     assert!(crate::cap_seed::seed_one_cap(tid, CapKind::Device, CapPerms::READ, "nicq.eth1.0").is_none(), "READ alone takes no queue");
     assert!(crate::cap_seed::seed_one_cap(tid, CapKind::Device, CapPerms::RW.union(CapPerms::DUP), "nicq.eth1.0").is_none(), "no DUP");
+}
+
+/// A row names a NIC by where it sits, whatever number it came up with; the queue is what follows the last dot. No NIC there, no grant.
+#[test]
+fn nic_place_names_its_interface() {
+    crate::cap_seed::set_nic_by_place(|nic| (nic == "pci@1c.0/00.0").then_some(3));
+    // Interface 3 has had five NICs before this one.
+    crate::cap_seed::set_nic_generation(|ifindex| if ifindex == 3 { 5 } else { 0 });
+    let tid = fresh_tid();
+    let seed = |target: &str, perms| crate::cap_seed::seed_one_cap(tid, CapKind::Device, perms, target);
+    let h = seed("nicq.pci@1c.0/00.0.0", CapPerms::RW).expect("the NIC at 1c.0/00.0 mints");
+    let attach = |t: &crate::cap::CapTable| t.get_op(Cap::<targets::NicQueue>::from_raw(h), CapPerms::RW, azos_abi::invoke::QUEUE_NICQ_ATTACH);
+    let of_this_nic = azos_abi::nic_queue::at_generation(azos_abi::nic_queue::resource(3, 0), 5);
+    assert_eq!(cap_store::with_table(tid, attach), Some(Ok(of_this_nic)));
+    assert!(seed("nicq.pci@1d.0.0", CapPerms::RW).is_none(), "no NIC there");
+    assert!(seed("nicq.pci@1c.0/00.0", CapPerms::RW).is_none(), "no queue: the last dot is the path's");
+    assert!(seed("nicq.pci@1c.0/00.0.0", CapPerms::READ).is_none());
+}
+
+/// Kconfig `NET_NICQ_ETH_NAMES` off: `eth<N>`, which follows the order the NICs came up in, names nothing.
+/// Canary `nicq-eth-always-canary`.
+#[test]
+fn eth_names_follow_kconfig() {
+    assert_eq!(crate::cap_seed::nic_ifindex("eth1", true), Some(2));
+    assert_eq!(crate::cap_seed::nic_ifindex("eth1", false), None);
 }
 
 /// The negative half of part B's validation requirement: without

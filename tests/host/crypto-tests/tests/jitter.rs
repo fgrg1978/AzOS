@@ -37,7 +37,7 @@ fn deadline_cuts_a_jitter_batch() {
         tick += 1;
         assert!(tick <= 21, "sampler continued past the deadline");
         tick
-    }, true, Some(21));
+    }, || 0, true, Some(21));
     assert_eq!((tick, credit), (21, 0));
 }
 
@@ -65,6 +65,15 @@ fn smooth_timings_earn_nothing() {
         assert_eq!(digest, sha256(&raw), "degree {power}");
         assert_eq!(credit, 0, "degree {power}");
     }
+}
+
+// A clock of a few MHz: every window is the same 32 ticks and one step.
+#[test]
+fn slow_clock_credits_core_cycles() {
+    let credit = |cycles: &mut dyn FnMut() -> u64| azos_crypto::jitter::batch_until(clock(|_| 32), cycles, true, None).1;
+    assert_eq!(credit(&mut || 7), 0, "a core with no counter adds nothing");
+    let mut core = noise();
+    assert!(credit(&mut core) >= 16);
 }
 
 #[test]

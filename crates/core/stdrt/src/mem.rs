@@ -5,9 +5,8 @@
 use crate::sys::syscall6;
 use azos_abi::syscall_nr::{SYS_MO_MAP, SYS_MO_UNMAP};
 
-pub use crate::config::PAGE_SIZE;
-
 use azos_abi::mem::Prot;
+use azos_rt_core::page;
 
 const ATTEMPTS: usize = 4;
 
@@ -22,18 +21,20 @@ fn raw_unmap(base: usize, len: usize) {
     unsafe { syscall6(SYS_MO_UNMAP, 0, base as u64, len as u64, 0, 0, 0) };
 }
 
-pub const fn page_up(n: usize) -> usize {
-    (n + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
+/// `n` rounded up to pages, `None` past the address space.
+pub fn page_up(n: usize) -> Option<usize> {
+    n.checked_next_multiple_of(page::size())
 }
 
 /// `len` bytes, a multiple of the page size, zeroed and read-write, with one reserved page on each side. `None` if that layout cannot be placed.
 pub fn map(len: usize) -> Option<usize> {
+    let page = page::size();
     for _ in 0..ATTEMPTS {
-        let before = raw_map(PAGE_SIZE, Prot::NONE);
+        let before = raw_map(page, Prot::NONE);
         let body = raw_map(len, Prot::READ_WRITE);
-        let after = raw_map(PAGE_SIZE, Prot::NONE);
+        let after = raw_map(page, Prot::NONE);
         match (before, body, after) {
-            (Some(g0), Some(b), Some(g1)) if b == g0 + PAGE_SIZE && g1 == b + len => return Some(b),
+            (Some(g0), Some(b), Some(g1)) if b == g0 + page && g1 == b + len => return Some(b),
             (_, Some(b), _) => raw_unmap(b, len),
             _ => return None,
         }
@@ -42,6 +43,9 @@ pub fn map(len: usize) -> Option<usize> {
 }
 
 /// Return what [`map`] gave back. Guards hold no page, so only the body is unmapped.
-pub fn unmap(base: usize, len: usize) {
+///
+/// # Safety
+/// No thread may still use the body, directly or through references.
+pub unsafe fn unmap(base: usize, len: usize) {
     raw_unmap(base, len);
 }

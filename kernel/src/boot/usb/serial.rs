@@ -10,15 +10,15 @@ use azos_devif::{Cap, Out};
 use azos_sync::kmutex::Mutex;
 use azos_syscall::devices::SerialLine;
 use azos_usb::class::cdc::CdcAcm;
-use azos_usb::class::{Match, UsbClass, UsbDevice as _};
-use azos_usb::hw::{Clock, Memory, Regs};
-use azos_usb::usbcore::Usb;
+use azos_usb::class::{Controllers, Match, UsbClass};
+use azos_usb::confirm::Subject;
+use azos_usb::hw::{Clock, Memory};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum Event {
     None,
     /// Came up: offer it to the `Uart` table.
-    Up,
+    Up(Subject),
     /// Went away or failed: withdraw it.
     Down,
 }
@@ -47,31 +47,44 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbSerial<'q, M, C> {
     }
 
     /// After the core's turn. Open the pipes the core handed over.
-    pub(super) fn drive<R: Regs, M2: Memory, C2: Clock>(&self, usb: &mut Usb<'_, R, M2, C2>) -> Event {
+    pub(super) fn drive(&self, usb: &mut dyn Controllers) -> Event {
         let ready = {
             let mut c = self.acm.lock();
             while let Some(claim) = c.session_wanted() {
-                let mut session = usb.session(claim);
-                c.open(&mut session);
+                if !usb.with(claim, &mut |dev| c.open(dev)) {
+                    break;
+                }
             }
             c.service();
             if let Some(claim) = c.strike_owed() {
-                let _ = usb.session(claim).misbehaved();
+                usb.start_over(claim);
             }
-            c.is_ready()
+            c.is_ready().then(|| c.data()).flatten()
         };
-        match (ready, self.up.swap(ready, Ordering::AcqRel)) {
-            (true, false) => Event::Up,
-            (false, true) => Event::Down,
+        let who = ready.and_then(|(claim, vid_pid)| {
+            let f = usb.facts(claim, |_| false)?;
+            let mut triple = 0;
+            usb.with(claim, &mut |dev| triple = dev.info(1).value as u32);
+            Some(Subject { claim, root_port: f.root_port, vid_pid, triple, before: f.before, named: f.named })
+        });
+        match (who, self.up.swap(who.is_some(), Ordering::AcqRel)) {
+            (Some(who), false) => Event::Up(who),
+            (None, true) => Event::Down,
             _ => Event::None,
         }
     }
 
+    /// [`CdcAcm::at_rest`].
+    pub(super) fn at_rest(&self) -> bool {
+        self.acm.lock().at_rest()
+    }
+
+    /// What `f` asked for, a line setting too, is the next turn's: wake the task for it.
     fn with<T>(&self, f: impl FnOnce(&mut CdcAcm<'q, M, C>) -> T) -> T {
         let (r, submitted) = {
             let mut c = self.acm.lock();
             let r = f(&mut c);
-            (r, c.take_submitted())
+            (r, c.take_submitted() || !c.at_rest())
         };
         if submitted {
             (self.kick)();

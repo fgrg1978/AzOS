@@ -34,6 +34,8 @@ mod inputd {
         /// A real ring in memory, read through the server's own `Stream`; the queue above is unused while set.
         wire: Option<Stream>,
         stream_drops: u32,
+        /// Every event read is followed by another.
+        endless: bool,
         now: u64,
         rings: Vec<FakeRing>,
         ring_cap: usize,
@@ -61,7 +63,12 @@ mod inputd {
             let w = &mut *guard;
             match w.wire.as_mut() {
                 Some(s) => s.pop(),
-                None => w.stream.pop_front(),
+                None => {
+                    if w.endless {
+                        w.stream.push_back(pack(EV_REL, REL_Y, 1));
+                    }
+                    w.stream.pop_front()
+                }
             }
         }
         fn stream_drops(&mut self) -> u32 {
@@ -92,6 +99,9 @@ mod inputd {
             }
             r.words.push(word);
             true
+        }
+        fn note_loss(&mut self, ring: &Ring) {
+            self.0.borrow_mut().rings[(ring.handle - RING_HANDLE0) as usize].drops += 1;
         }
         fn close_ring(&mut self, ring: &Ring) {
             self.0.borrow_mut().rings[(ring.handle - RING_HANDLE0) as usize].closed = true;
@@ -183,6 +193,14 @@ mod inputd {
         Loop { svc: RefCell::new(Service::new(w.clone(), gated, hold_ms)), badge: RefCell::new(3), last: RefCell::new(MsgDesc::default()) }
     }
 
+    /// The status as the trusted surface reads it.
+    fn seen(l: &Loop) -> Status {
+        let was = l.badge.replace(TRUSTED_BADGE);
+        let st = InputClient::new(l).status().unwrap().value;
+        l.badge.replace(was);
+        st
+    }
+
     fn pump(l: &Loop) {
         while l.svc.borrow_mut().pump() {}
     }
@@ -232,7 +250,7 @@ mod inputd {
         w.send(&[(EV_REL, REL_X, 7), A, (EV_KEY, KEY_A, 0), (EV_ABS, ABS_X, 100)]);
         pump(&l);
         assert_eq!(w.ring(0), [(EV_REL, REL_X, 7), A, (EV_KEY, KEY_A, 0), (EV_ABS, ABS_X, 100)]);
-        assert_eq!(c.status().unwrap().value.events, 6);
+        assert_eq!(seen(&l).events, 6);
     }
 
     /// **Canaries.** Skip `host.revoke` in `drop_holder`: the revoked list goes red. Keep delivering to the old ring: the fake host panics on a write to a closed ring.
@@ -299,7 +317,7 @@ mod inputd {
             assert_eq!(c.release().unwrap().code, outcome::DENIED, "badge {badge:#x}");
             assert_eq!(l.svc.borrow().holder(), 2);
         }
-        assert_eq!(c.status().unwrap().value.refused, 5);
+        assert_eq!(seen(&l).refused, 5);
         *l.badge.borrow_mut() = warrant_badge(2);
         assert!(c.release().unwrap().is_ok());
         assert_eq!(l.svc.borrow().holder(), 0);
@@ -377,7 +395,7 @@ mod inputd {
                 let wd = w.0.borrow();
                 assert_eq!((wd.rings.len(), wd.warrants.len(), wd.revoked.len()), (rings, warrants, revoked));
             }
-            assert_eq!(c.status().unwrap().value.refused, expected_refused);
+            assert_eq!(seen(&l).refused, expected_refused);
             let newest = *l.svc.borrow().records().next().unwrap();
             assert_eq!((newest.reason, newest.from, newest.to), (reason::NO_GRANT, 0, 0), "recorded as a refusal, not a move");
             *l.badge.borrow_mut() = TRUSTED_BADGE;
@@ -465,7 +483,7 @@ mod inputd {
             w.send(&[(EV_KEY, KEY_DELETE, 0), (EV_KEY, KEY_LEFTALT, 0), (EV_KEY, KEY_LEFTCTRL, 0)]);
             pump(&l);
         }
-        assert_eq!(c.status().unwrap().value.refused, 0);
+        assert_eq!(seen(&l).refused, 0);
         assert_eq!(c.status().unwrap().value.pending, 0, "no trusted surface, no gate to be pending");
     }
 
@@ -544,11 +562,12 @@ mod inputd {
             w.ring(0),
             [(EV_KEY, KEY_LEFTSHIFT, 1), (EV_KEY, BTN_RIGHT, 1), (EV_REL, REL_Y, 1), (EV_KEY, KEY_LEFTSHIFT, 0), (EV_KEY, BTN_RIGHT, 0)]
         );
-        assert_eq!(c.status().unwrap().value.lost, 3);
+        assert_eq!(seen(&l).lost, 3);
+        assert_eq!(w.0.borrow().rings[0].drops, 1, "the holder is told: a key it holds may have come up");
         c.take_focus().unwrap();
         assert_eq!(w.ring(1), []);
         pump(&l);
-        assert_eq!(c.status().unwrap().value.lost, 3);
+        assert_eq!(seen(&l).lost, 3);
     }
 
     /// **Canaries.** Ignore `push`'s `false` in `deliver`: the `lost` assertion goes red. Overwrite instead of refusing in the fake ring (the drop-oldest policy): the ring-content assertion goes red.
@@ -565,7 +584,70 @@ mod inputd {
         pump(&l);
         assert_eq!(w.ring(0), [(EV_REL, REL_X, 0), (EV_REL, REL_X, 1), (EV_REL, REL_X, 2)]);
         assert_eq!(w.0.borrow().rings[0].drops, 2);
-        assert_eq!(c.status().unwrap().value.lost, 2);
+        assert_eq!(seen(&l).lost, 2);
+    }
+
+    /// A program that reads the status in a loop learns nothing of what is typed for another one.
+    #[test]
+    fn plain_caller_counts_no_keys() {
+        let w = Fake::default();
+        let l = lp(&w);
+        let g = InputClient::new(&l).take_focus().unwrap().value.generation;
+        let before = InputClient::new(&l).status().unwrap().value;
+        w.0.borrow_mut().stream_drops = 2;
+        w.send(&[A, (EV_KEY, KEY_A, 0)]);
+        pump(&l);
+        assert_eq!(InputClient::new(&l).status().unwrap().value, before, "nothing moved for a plain caller");
+        for (badge, sees) in [(TRUSTED_BADGE, true), (warrant_badge(g), true), (warrant_badge(g + 1), false), (0, false)] {
+            l.badge.replace(badge);
+            let st = InputClient::new(&l).status().unwrap().value;
+            assert_eq!((st.events, st.lost), if sees { (2, 2) } else { (0, 0) }, "badge {badge:#x}");
+        }
+    }
+
+    /// Nor when the user moves from one program to another. The holder reads its own grant, everybody the chord.
+    #[test]
+    fn plain_caller_sees_no_moves() {
+        let w = Fake::default();
+        let l = lp(&w);
+        let read = |badge| {
+            l.badge.replace(badge);
+            InputClient::new(&l).status().unwrap().value
+        };
+        let before = read(3);
+        assert_eq!(before, Status::default());
+        for g in 1..=3 {
+            l.badge.replace(4);
+            assert_eq!(InputClient::new(&l).take_focus().unwrap().value.generation, g);
+            assert_eq!(InputClient::new(&l).release().unwrap().code, outcome::DENIED);
+            assert_eq!(read(3), before);
+            assert_eq!(read(warrant_badge(g + 1)), before, "a warrant that is not the holder's");
+            for badge in [warrant_badge(g), TRUSTED_BADGE] {
+                let st = read(badge);
+                assert_eq!((st.holder, st.grants, st.refused), (g, g, g), "badge {badge:#x}");
+            }
+        }
+        w.send(&[CTRL, ALT, DEL]);
+        pump(&l);
+        assert_eq!(read(3), Status { sak: 1, pending: 1, ..Status::default() });
+    }
+
+    /// A device that is read no faster than it sends does not hold the caller, and what was queued at the call is still the
+    /// old holder's.
+    #[test]
+    fn busy_stream_ends_the_drain() {
+        let w = Fake::default();
+        let l = lp(&w);
+        w.0.borrow_mut().ring_cap = 4 * STREAM_CAP as usize;
+        let mut c = InputClient::new(&l);
+        c.take_focus().unwrap();
+        w.0.borrow_mut().endless = true;
+        let queued: Vec<_> = (0..STREAM_CAP).map(|i| (EV_REL, REL_X, i)).collect();
+        w.send(&queued);
+        assert!(c.take_focus().unwrap().is_ok());
+        w.0.borrow_mut().endless = false;
+        assert_eq!(w.ring(0)[..queued.len()], queued[..]);
+        assert!(w.ring(0).len() <= queued.len() + 2 * BATCH);
     }
 
     /// **Canary.** Lend the page with `WRITE`: the rights assertion goes red.
@@ -608,11 +690,11 @@ mod inputd {
         pump(&l);
         // Ring 0 is the reserve `attach` made; ring 1 is the holder's.
         assert_eq!(w.ring(1), []);
-        assert_eq!(InputClient::new(&l).status().unwrap().value.lost, 0);
+        assert_eq!(seen(&l).lost, 0);
     }
 
     /// The close word and the drop counter share the head line and must not collide.
-    /// **Canaries.** Give `CLOSED_OFF` the value of `DROPS_OFF`: the "a drop is not a close" assertion goes red. Give `SAK_AT_OFF` the value of `SAK_COUNT_OFF`: the count/time assertion goes red.
+    /// Mutant `input-closed-reason-open`. **Canaries.** Give `CLOSED_OFF` the value of `DROPS_OFF`: the "a drop is not a close" assertion goes red. Give `SAK_AT_OFF` the value of `SAK_COUNT_OFF`: the count/time assertion goes red.
     #[test]
     fn the_ring_and_page_words_read_back() {
         #[repr(align(64))]
@@ -627,6 +709,11 @@ mod inputd {
         EventRing::close(base);
         assert!(EventRing::closed(base));
         assert_eq!(EventRing::drops(base), 2);
+        use azos_abi::reserved::{CLOSED_EXPIRED, CLOSED_LINK_CUT, CLOSED_WITHDRAWN};
+        for why in [CLOSED_LINK_CUT, CLOSED_WITHDRAWN, CLOSED_EXPIRED] {
+            p.0[8..12].copy_from_slice(&why.to_le_bytes());
+            assert!(EventRing::closed(base), "closed, reason {why}");
+        }
         assert_eq!(TrustedPage::count(base), 0);
         TrustedPage::record(base, 77);
         TrustedPage::record(base, 99);

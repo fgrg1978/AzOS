@@ -1,23 +1,87 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! USB host wiring (Kconfig `USB_HOST`, `USB_XHCI`, `USB_DWC2`). The host itself is `azos_usb`.
-//! One controller is driven, the first the bus binds. The pipe rings and the device table are not per controller yet.
+//! A kernel with PCI and no host still takes every xHCI from the firmware ([`quiesce_xhci`]).
+//! Up to `USB_HC_MAX` controllers, each with its own device table, pipe rings and DMA reach, served in turn by one task. A class driver takes devices of any of them ([`Controllers`](azos_usb::class::Controllers)).
 
 #[cfg(feature = "usb-hc")]
 pub(crate) use host::*;
+
+/// The controllers' interrupts.
+#[cfg(feature = "usb-xhci")]
+pub(crate) mod irq;
 
 /// The serial function as a `Uart` port (Kconfig `USB_CDC`).
 #[cfg(feature = "usb-cdc")]
 mod serial;
 
+/// The code a device that can type is asked for (Kconfig `USB_HID_CONFIRM`).
+#[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
+pub(crate) mod gate;
+
 /// The console over the serial function (Kconfig `USB_CDC_CONSOLE`).
 #[cfg(feature = "usb-cdc-console")]
 mod console;
 
+/// The console over an xHCI's Debug Capability (Kconfig `USB_XHCI_DBC`).
+#[cfg(feature = "usb-xhci-dbc")]
+mod dbc;
+
+/// Everything the console says, for the lines of this module that carry it.
+#[cfg(any(feature = "usb-cdc-console", feature = "usb-xhci-dbc"))]
+fn tap(bytes: &[u8]) {
+    #[cfg(feature = "usb-cdc-console")]
+    console::tee(bytes);
+    #[cfg(feature = "usb-xhci-dbc")]
+    dbc::tee(bytes);
+}
+
+/// Listen to the console from now on. Before the boot seals the hooks.
+#[cfg(any(feature = "usb-cdc-console", feature = "usb-xhci-dbc"))]
+fn listen() {
+    static ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if ON.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    azos_console::uart::set_console_tee(tap);
+    #[cfg(feature = "usb-xhci-dbc")]
+    azos_console::uart::set_console_halt_tee(dbc::last_words);
+}
+
 /// Lister rows. The spinlock covers an attach, a detach, or a read.
-#[cfg(any(feature = "usb-hc", feature = "inspect"))]
+#[cfg(any(feature = "usb-hc", all(feature = "usb-host", feature = "inspect")))]
 static LISTER: azos_sync::SpinLock<azos_usb::listing::Lister> =
     azos_sync::SpinLock::new(azos_usb::listing::Lister::new());
+
+#[cfg(any(feature = "usb-hc", feature = "pci"))]
+use crate::boot::registers as kregs;
+
+/// The arch counter. A wait of a millisecond or more sleeps. A shorter one spins. Before the scheduler exists, sleep spins anyway.
+#[cfg(any(feature = "usb-hc", feature = "pci"))]
+pub(crate) struct KClock;
+
+#[cfg(any(feature = "usb-hc", feature = "pci"))]
+impl azos_usb::hw::Clock for KClock {
+    fn now_us(&self) -> u64 {
+        azos_time::now().saturating_mul(1_000_000) / azos_time::TIMER_FREQ
+    }
+    fn delay_us(&self, us: u32) {
+        if us >= 1_000 {
+            azos_syscall::sleep::sleep_ms(us.div_ceil(1_000) as u64);
+        } else {
+            let until = self.now_us() + us as u64;
+            while self.now_us() < until {
+                core::hint::spin_loop();
+            }
+        }
+    }
+}
+
+/// Take the xHCI whose registers are mapped at `base` from the firmware and halt it (`azos_usb::xhci::quiesce`).
+#[cfg(feature = "pci")]
+pub(crate) fn quiesce_xhci(base: usize, window: usize) -> Result<bool, azos_usb::xhci::Error> {
+    azos_usb::xhci::quiesce(&kregs(base), &KClock, window)
+}
 
 /// The controller: the traits, the probe, the `usb` task.
 #[cfg(feature = "usb-hc")]
@@ -28,8 +92,12 @@ mod host {
     use azos_syscall::sleep;
     use azos_syscall_api::KernelSleep;
     use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
-    use azos_usb::hw::{Clock, DmaBuf, Memory};
-    use super::LISTER;
+    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
+    use azos_usb::class::{Claim, Controllers, DeviceFacts, UsbDevice};
+    use azos_usb::hw::{Clock as _, DmaBuf, Memory};
+    #[cfg(feature = "usb-xhci")]
+    use super::irq;
+    use super::{kregs, KClock, LISTER};
     use azos_usb::listing::Lister;
     #[cfg(feature = "usb-storage")]
     use azos_usb_msc::{Event, UsbDisk};
@@ -51,113 +119,107 @@ mod host {
     use azos_syscall::frame_host::{Pool, POOL};
     use azos_usb::usbcore::pipe::PipeRings;
     use azos_usb::usbcore::Usb;
-    use azos_usb::{EventKind, UsbEvent, EVENT_DEPTH, MAX_PIPES};
+    use azos_usb::rest::Rest;
+    use azos_usb::seats::Seats;
+    use azos_usb::{EventKind, UsbEvent, EVENT_DEPTH, HC_MAX, MAX_PIPES};
 
     use crate::kprintln;
+    use azos_mm::dma_pages::DmaPages;
 
     /// The controller's register window, mapped.
     pub(crate) type KRegs = azos_drvkit::Window;
 
-    /// Registers at `base`, mapped by the attach before the first access. Offsets come from the capability registers.
-    fn kregs(base: usize) -> KRegs {
-        // SAFETY: as the doc says.
-        unsafe { azos_drvkit::Window::new(base) }
-    }
-
-    /// Runs of contiguous frames for [`azos_dma::alloc_below`]. The driver counts 4 KiB pages. The allocator counts the kernel granule, so a request rounds up.
-    struct Pmm;
-
-    fn frames(len: usize) -> usize {
-        len.div_ceil(azos_arch_api::PAGE_SIZE)
-    }
-
-    impl azos_dma::PageSource for Pmm {
-        fn alloc(&self, len: usize) -> Option<u64> {
-            azos_mm::pmm::alloc_contiguous(frames(len)).ok().map(|p| p.0 as u64)
-        }
-        fn alloc_within(&self, len: usize, top: u64) -> Option<Option<u64>> {
-            Some(azos_mm::pmm::alloc_contiguous_below(frames(len), top).ok().map(|p| p.0 as u64))
-        }
-        fn free(&self, pa: u64, len: usize) {
-            for i in 0..frames(len) {
-                let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa as usize + i * azos_arch_api::PAGE_SIZE));
-            }
-        }
-    }
-
-    /// Controller memory: pages under the device's DMA limit, mapped for it.
-    pub(crate) struct KMem {
+    /// The memory one controller's DMA reaches. Kept when the controller is gone: a class driver may still hold a buffer of it.
+    pub(crate) struct Reach {
         domain: &'static dyn DmaDomain,
+        /// The controller went dead without proof that it stopped ([`Memory::quarantine`]).
+        quarantined: core::sync::atomic::AtomicBool,
+        leaked: core::sync::atomic::AtomicU32,
     }
 
-    /// The controller went dead without proof that it stopped ([`Memory::quarantine`]).
-    static QUARANTINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    static LEAKED_REGIONS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    /// The controllers that run, by index, each with the highest bus address it can use. A class driver's memory is one of these ([`Memory::aim`]).
+    static REACHES: azos_sync::SpinLock<[Option<(&'static Reach, u64)>; HC_MAX]> = azos_sync::SpinLock::new([None; HC_MAX]);
+
+    /// Pages under one controller's DMA limit, mapped for it. `None` reaches nothing: a class driver before its first device.
+    pub(crate) struct KMem(Option<&'static Reach>);
 
     impl Memory for KMem {
+        fn aim(&mut self, index: u8) -> Option<u64> {
+            let (reach, mask) = REACHES.lock_irqsave().get(index as usize).copied().flatten()?;
+            self.0 = Some(reach);
+            Some(mask)
+        }
+
         fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
+            let domain = self.0?.domain;
             // `mask` is the bus reach. The domain maps that onto CPU addresses.
-            let pa = azos_dma::alloc_below(&Pmm, self.domain.cpu_limit(mask), len).ok()?;
+            let pa = azos_dma::alloc_below(&DmaPages, domain.cpu_limit(mask), len).ok()?;
             if pa % align as u64 != 0 {
-                azos_dma::PageSource::free(&Pmm, pa, len);
+                azos_dma::PageSource::free(&DmaPages, pa, len);
                 return None;
             }
-            let bus = match self.domain.map(pa, len, Direction::Bidirectional) {
+            let bus = match domain.map(pa, len, Direction::Bidirectional) {
                 Ok(b) if b.0.checked_add(len as u64 - 1).is_some_and(|e| e <= mask) => b.0,
                 Ok(b) => {
-                    let _ = azos_dma::unmap_and_free(self.domain, &Pmm, pa, b, len);
+                    let _ = azos_dma::unmap_and_free(domain, &DmaPages, pa, b, len);
                     return None;
                 }
                 Err(e) => {
-                    azos_dma::free_after_failed_map(&Pmm, pa, len, e);
+                    azos_dma::free_after_failed_map(&DmaPages, pa, len, e);
                     return None;
                 }
             };
             let cpu = azos_mm::addr::phys_to_virt(pa as usize) as *mut u8;
             // Zeroed through the CPU caches. A controller that does not snoop them would otherwise see stale RAM, or have its writes overwritten by a dirty eviction.
             // SAFETY: `len` bytes of the direct map at `pa`, ours until freed.
-            unsafe { azos_dma::cache::sync_for_device(self.domain, cpu as usize, len, Direction::Bidirectional) };
+            unsafe { azos_dma::cache::sync_for_device(domain, cpu as usize, len, Direction::Bidirectional) };
             // SAFETY: as above.
             Some(unsafe { DmaBuf::new(cpu, bus, len) })
         }
 
         fn quarantine(&self) {
-            QUARANTINE.store(true, core::sync::atomic::Ordering::Release);
+            if let Some(r) = self.0 {
+                r.quarantined.store(true, core::sync::atomic::Ordering::Release);
+            }
         }
 
         fn free_region(&self, b: DmaBuf) {
             use core::sync::atomic::Ordering;
-            if QUARANTINE.load(Ordering::Acquire) {
-                let n = LEAKED_REGIONS.fetch_add(1, Ordering::Relaxed) + 1;
+            let Some(r) = self.0 else { return };
+            if r.quarantined.load(Ordering::Acquire) {
+                let n = r.leaked.fetch_add(1, Ordering::Relaxed) + 1;
                 azos_records::kwarn!("[USB] {} bytes kept from the dead controller ({} regions so far)", b.len(), n);
                 return;
             }
             let pa = azos_mm::addr::virt_to_phys(b.cpu() as usize) as u64;
-            if let Err(e) = azos_dma::unmap_and_free(self.domain, &Pmm, pa, azos_dma::DmaAddr(b.bus()), b.len()) {
+            if let Err(e) = azos_dma::unmap_and_free(r.domain, &DmaPages, pa, azos_dma::DmaAddr(b.bus()), b.len()) {
                 azos_records::kerr!("[USB] {} bytes at {:#x} stay allocated, the unmap failed: {:?}", b.len(), pa, e);
             }
         }
 
         fn enable(&self) -> bool {
-            self.domain.enable().is_ok()
+            self.0.is_some_and(|r| r.domain.enable().is_ok())
         }
 
         fn to_device(&self, cpu: *const u8, len: usize) {
+            let Some(r) = self.0 else { return };
             // SAFETY: a range of a region `alloc_region` handed out.
-            unsafe { azos_dma::cache::sync_for_device(self.domain, cpu as usize, len, Direction::Bidirectional) }
+            unsafe { azos_dma::cache::sync_for_device(r.domain, cpu as usize, len, Direction::Bidirectional) }
         }
 
         fn from_device(&self, cpu: *const u8, len: usize) {
+            let Some(r) = self.0 else { return };
             // SAFETY: as for `to_device`.
-            unsafe { azos_dma::cache::sync_for_cpu(self.domain, cpu as usize, len, Direction::Bidirectional) }
+            unsafe { azos_dma::cache::sync_for_cpu(r.domain, cpu as usize, len, Direction::Bidirectional) }
         }
 
         /// Direct map of a buffer whose bus address is `phys_of` arithmetic, and RAM the kernel manages. DWC2 copies a short IN through it. An IOMMU domain returns `None`.
         fn cpu_of(&self, bus: u64, len: usize) -> Option<*mut u8> {
-            if len == 0 || !matches!(self.domain.kind(), DomainKind::Identity | DomainKind::Soft) {
+            let domain = self.0?.domain;
+            if len == 0 || !matches!(domain.kind(), DomainKind::Identity | DomainKind::Soft) {
                 return None;
             }
-            let start = usize::try_from(self.domain.phys_of(bus)).ok()?;
+            let start = usize::try_from(domain.phys_of(bus)).ok()?;
             let end = start.checked_add(len - 1)?;
             // `frame_index` wants the frame's own address. A byte inside the frame is not one.
             let page = azos_arch_api::PAGE_SIZE - 1;
@@ -166,9 +228,6 @@ mod host {
             Some(azos_mm::addr::phys_to_virt(start) as *mut u8)
         }
     }
-
-    /// The arch counter. A wait of a millisecond or more sleeps. A shorter one spins. Before the scheduler exists, sleep spins anyway.
-    pub(crate) struct KClock;
 
     impl KernelSleep for KClock {
         fn sleep_ms(ms: u64) {
@@ -180,40 +239,106 @@ mod host {
         }
     }
 
-    impl Clock for KClock {
-        fn now_us(&self) -> u64 {
-            azos_time::now().saturating_mul(1_000_000) / azos_time::TIMER_FREQ
-        }
-        fn delay_us(&self, us: u32) {
-            if us >= 1_000 {
-                azos_syscall::sleep::sleep_ms(us.div_ceil(1_000) as u64);
-            } else {
-                let until = self.now_us() + us as u64;
-                while self.now_us() < until {
-                    core::hint::spin_loop();
-                }
-            }
-        }
-    }
-
     type Host = Usb<'static, KRegs, KMem, KClock>;
 
-    pub(crate) static RINGS: [PipeRings; MAX_PIPES] = [const { PipeRings::new() }; MAX_PIPES];
-    static EVENTS: Queue<UsbEvent, EVENT_DEPTH> = Queue::new(Full::Backpressure);
+    /// Every controller's pipe rings, by pipe number.
+    pub(crate) static RINGS: [PipeRings; HC_MAX * MAX_PIPES] = [const { PipeRings::new() }; HC_MAX * MAX_PIPES];
+    static EVENTS: [Queue<UsbEvent, EVENT_DEPTH>; HC_MAX] = [const { Queue::new(Full::Backpressure) }; HC_MAX];
+    static SEATS: azos_sync::SpinLock<Seats> = azos_sync::SpinLock::new(Seats::new());
 
     struct State {
         usb: alloc::boxed::Box<Host>,
         events: Consumer<'static, UsbEvent, EVENT_DEPTH>,
-        /// What the controller's DMA reaches, for the class drivers' buffers.
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
-        dma: (&'static dyn DmaDomain, u64),
+        /// Refusals told on the console.
+        refused_seen: u32,
+        #[cfg(feature = "usb-xhci")]
+        watch: azos_usb::xhci::vector::Watch,
+        /// Where it is, as a `[usb.NAME]` row says it.
+        at: At,
+    }
+
+    impl State {
+        /// Its interrupts work.
+        fn announces(&self) -> bool {
+            #[cfg(feature = "usb-xhci")]
+            {
+                self.watch.works()
+            }
+            #[cfg(not(feature = "usb-xhci"))]
+            {
+                false
+            }
+        }
+    }
+
+    /// A controller's place, in the spelling of [`azos_topology::usb_controller_ok`]. Empty when it has none that lasts: no row names it.
+    #[derive(Clone, Copy)]
+    struct At {
+        text: [u8; azos_topology::USB_CONTROLLER_MAX],
+        len: usize,
+    }
+
+    impl At {
+        fn new(place: core::fmt::Arguments<'_>) -> At {
+            let mut at = At { text: [0; azos_topology::USB_CONTROLLER_MAX], len: 0 };
+            if core::fmt::Write::write_fmt(&mut at, place).is_err() {
+                at.len = 0;
+            }
+            at
+        }
+
+        fn as_bytes(&self) -> &[u8] {
+            &self.text[..self.len]
+        }
+    }
+
+    impl core::fmt::Write for At {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = self.len + s.len();
+            self.text.get_mut(self.len..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+
+    /// The controllers that run, by index.
+    type Running = [Option<State>; HC_MAX];
+
+    /// Lends a class driver the controller its claim is on.
+    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
+    struct Every<'a>(&'a mut Running);
+
+    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
+    impl Every<'_> {
+        fn of(&mut self, claim: Claim) -> Option<&mut Host> {
+            self.0.iter_mut().flatten().map(|s| &mut *s.usb).find(|u| u.drives(claim))
+        }
+    }
+
+    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
+    impl Controllers for Every<'_> {
+        fn with(&mut self, claim: Claim, f: &mut dyn FnMut(&mut dyn UsbDevice)) -> bool {
+            self.of(claim).is_some_and(|u| u.with(claim, f))
+        }
+        fn start_over(&mut self, claim: Claim) -> bool {
+            self.of(claim).is_some_and(|u| u.start_over(claim))
+        }
+        fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts> {
+            let host = self.0.iter().flatten().find(|s| s.usb.drives(claim))?;
+            Controllers::facts(&*host.usb, claim, conflicting)
+        }
+        fn mem(&self, claim: Claim) -> Option<&dyn Memory> {
+            self.0.iter().flatten().find_map(|s| Controllers::mem(&*s.usb, claim))
+        }
     }
 
     /// Leaked. The block layer holds it as `&'static dyn HwQueue`.
     #[cfg(feature = "usb-storage")]
     type Disk = UsbDisk<'static, KMem, KClock>;
     #[cfg(feature = "usb-storage")]
-    static DISK: azos_sync::SpinLock<Option<&'static Disk>> = azos_sync::SpinLock::new(None);
+    const DISKS_MAX: usize = azos_limits::USB_MSC_MAX as usize;
+    #[cfg(feature = "usb-storage")]
+    static DISKS: azos_sync::SpinLock<[Option<&'static Disk>; DISKS_MAX]> = azos_sync::SpinLock::new([None; DISKS_MAX]);
     /// Leaked. The device table holds one as `&'static dyn NetQueue`. CDC-ECM/NCM, and the Pi 3 B's LAN95xx.
     #[cfg(feature = "usb-cdc")]
     type Nic = UsbNic<CdcNet<'static, KMem, KClock>>;
@@ -254,14 +379,12 @@ mod host {
     /// The state the last status line was printed for.
     #[cfg(feature = "usb-uvc")]
     static CAMERA_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(u8::MAX);
-    /// The `usb` task, for [`usb_kick`].
-    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
+    /// The `usb` task, for [`usb_kick`]. 0: not started.
     static USB_TID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     /// Held across a service call, which sleeps in enumeration. A sleeping mutex, not a spinlock.
-    static STATE: Mutex<Option<State>> = Mutex::new(None);
-    /// Refusals the console has been told about, and how many lines it gets.
-    static REFUSED_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static STATE: Mutex<Running> = Mutex::new([const { None }; HC_MAX]);
+    /// Refusals of one controller the console tells one by one.
     const REFUSED_LOGGED_MAX: u32 = 8;
 
     /// Class driver that takes `LISTER`'s lock per call. The registry holds that lock across a service call, which sleeps.
@@ -296,11 +419,11 @@ mod host {
         }
     }
 
-    /// Which controller a window holds. An xHCI carries the window's length in bytes: its capability offsets are checked against it.
+    /// Which controller a window holds. An xHCI carries the window's length in bytes, because its capability offsets are checked against it, and its interrupt. Without one it is polled.
     #[derive(Clone, Copy)]
     enum Kind {
         #[cfg(feature = "usb-xhci")]
-        Xhci(usize),
+        Xhci(usize, Option<azos_usb::xhci::vector::Message>),
         #[cfg(feature = "usb-dwc2")]
         Dwc2,
     }
@@ -311,56 +434,99 @@ mod host {
     }
 
     /// Start the controller whose registers are at `base` and publish the host.
-    fn bring_up(base: usize, domain: &'static dyn DmaDomain, dma_mask: u64, what: impl core::fmt::Display, kind: Kind) -> Result<(), ()> {
-        if STATE.lock().is_some() {
-            kprintln!("[USB] {}: a controller is driven already; this one is left alone", what);
+    fn bring_up(base: usize, domain: &'static dyn DmaDomain, dma_mask: u64, what: impl core::fmt::Display, at: At, kind: Kind) -> Result<(), ()> {
+        let Some((index, generation)) = SEATS.lock_irqsave().take() else {
+            azos_records::kwarn!("[USB] {}: {} controllers are driven already (USB_HC_MAX); this one is left alone", what, HC_MAX);
             return Err(());
+        };
+        let started = start_at((index, generation), base, domain, dma_mask, (&what, at), kind);
+        if started.is_err() {
+            SEATS.lock_irqsave().leave(index);
         }
-        let (Some(producer), Some(events)) = (EVENTS.producer(), EVENTS.consumer()) else { return Err(()) };
+        started
+    }
+
+    fn start_at((index, generation): (u8, u8), base: usize, domain: &'static dyn DmaDomain, dma_mask: u64, (what, at): (&dyn core::fmt::Display, At), kind: Kind) -> Result<(), ()> {
+        let k = index as usize;
+        let (Some(producer), Some(events)) = (EVENTS[k].producer(), EVENTS[k].consumer()) else { return Err(()) };
+        let Some(rings) = RINGS.as_chunks::<MAX_PIPES>().0.get(k) else { return Err(()) };
         // Built in the box (`Usb::init_controller`). The core is tens of KB, and `tools/lint/stack_frames.py` holds a non-boot function to 8 KiB.
         let mut slot = alloc::boxed::Box::<Host>::new_uninit();
-        let (regs, mem) = (kregs(base), KMem { domain });
+        let reach: &'static Reach = alloc::boxed::Box::leak(alloc::boxed::Box::new(Reach {
+            domain,
+            quarantined: core::sync::atomic::AtomicBool::new(false),
+            leaked: core::sync::atomic::AtomicU32::new(0),
+        }));
+        let (regs, mem) = (kregs(base), KMem(Some(reach)));
+        // Before the controller starts: its first command already interrupts.
+        #[cfg(feature = "usb-xhci")]
+        if let Kind::Xhci(_, Some(m)) = kind {
+            irq::arm(k, m);
+        }
         let started = match kind {
             #[cfg(feature = "usb-xhci")]
-            Kind::Xhci(window) => Usb::init_controller(&mut slot, regs, window, mem, KClock, dma_mask, false, &RINGS, producer),
+            Kind::Xhci(window, message) => Usb::init_controller(&mut slot, regs, window, mem, KClock, dma_mask, message.is_some(), rings, producer),
             #[cfg(feature = "usb-dwc2")]
-            Kind::Dwc2 => Usb::init_dwc2(&mut slot, regs, mem, KClock, dma_mask, &RINGS, producer),
+            Kind::Dwc2 => Usb::init_dwc2(&mut slot, regs, mem, KClock, dma_mask, rings, producer),
         };
         let usb = match started {
             Ok(u) => u,
             Err(e) => {
+                #[cfg(feature = "usb-xhci")]
+                irq::disarm(k);
                 azos_records::kwarn!("[USB] {}: the controller did not start: {:?}", what, e);
                 return Err(());
             }
         };
+        usb.place(index, generation);
         let hc = usb.controller();
         if let Some(x) = hc.as_xhci() {
+            #[cfg(feature = "usb-xhci")]
+            if x.irq_mode() {
+                irq::started(k, base + x.iman_at());
+            }
             kprintln!(
-                "[USB] xHCI {}: {} ports, {} slots, {} DMA, {}-byte contexts; polled every {} ms",
+                "[USB] xHCI {}: {} ports, {} slots, {} DMA, {}-byte contexts; {} every {} ms",
                 what, x.ports(), x.max_slots(), if x.caps().ac64 { "64-bit" } else { "32-bit" },
-                x.caps().ctx_size(), azos_limits::USB_POLL_MS);
+                x.caps().ctx_size(), if x.irq_mode() { "interrupts, looked at" } else { "polled" }, azos_limits::USB_POLL_MS);
+        }
+        #[cfg(feature = "usb-xhci-dbc")]
+        if let Kind::Xhci(window, _) = kind {
+            super::listen();
+            super::dbc::offer(kregs(base), window, KMem(Some(reach)), dma_mask, what);
         }
         #[cfg(feature = "usb-dwc2")]
         if let Some(d) = hc.as_dwc2() {
             kprintln!("[USB] DWC2 {}: 1 port, {} host channels, 32-bit DMA; polled every {} ms",
                 what, d.channels(), azos_limits::USB_POLL_MS);
         }
+        if !at.as_bytes().is_empty() {
+            kprintln!("[USB] {}: controller {} for a [usb.*] row is hc = \"{}\"", what, index, core::str::from_utf8(at.as_bytes()).unwrap_or("?"));
+        }
         // Class-driver buffers stay under the controller's reach, which can be less than the bus (xHCI without AC64, a DWC2).
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
-        let reach = hc.dma_mask();
+        REACHES.lock_irqsave()[k] = Some((reach, hc.dma_mask()));
         // SAFETY: the controller started: every field is written.
         let usb = unsafe { slot.assume_init() };
-        *STATE.lock() = Some(State {
+        #[cfg(feature = "usb-smsc95xx")]
+        {
+            PLACES.lock_irqsave()[k] = Some(at);
+        }
+        #[cfg(feature = "usb-xhci")]
+        let watch = azos_usb::xhci::vector::Watch::new(usb.controller().as_xhci().is_some_and(|x| x.irq_mode()));
+        STATE.lock()[k] = Some(State {
             usb,
             events,
-            #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
-            dma: (domain, reach),
+            refused_seen: 0,
+            #[cfg(feature = "usb-xhci")]
+            watch,
+            at,
         });
         Ok(())
     }
 
-    /// The signed topology's `[usb.*]` rows. No verified topology means no rows, and the build default applies.
-    fn admission() -> azos_usb::admit::Admission {
+    /// The signed topology's `[usb.*]` rows, as controller `index` reads them. No verified topology means no rows, and the build default applies.
+    fn admission(index: usize, at: &At) -> azos_usb::admit::Admission {
+        use azos_usb::admit::On;
         let mut a = azos_usb::admit::Admission::build();
         for r in azos_topology::get().map_or(&[][..], |t| t.usb_rules()) {
             a.push(azos_usb::admit::Row {
@@ -369,20 +535,28 @@ mod host {
                 pid: r.pid,
                 class: r.class,
                 allow: r.authorize == azos_topology::UsbAuthorize::Allow,
+                on: match r.hc.as_bytes() {
+                    [] => On::Any,
+                    hc if hc == at.as_bytes() => On::This,
+                    _ => On::Other,
+                },
+                bulk_only: r.bulk_only,
             });
         }
-        a
+        if index == 0 { a } else { a.beyond_first() }
     }
 
-    /// Attach the xHCI function `f`. `dma_mask` is how high the host bridge lets it DMA.
+    /// Attach the xHCI function `f`. `dma_mask` is how high the host bridge lets it DMA. `route` delivers its interrupt.
     #[cfg(all(feature = "pci", feature = "usb-xhci"))]
-    pub(crate) fn attach_pci<C: azos_pci::ConfigSpace>(
+    pub(crate) fn attach_pci<C: azos_pci::ConfigSpace, R: azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute>(
         cfg: &mut C,
         f: &azos_pci::FunctionInfo,
         window: &mut azos_pci::BarWindow,
         dma_mask: u64,
+        route: &mut R,
     ) -> Result<(), ()> {
-        let bars = azos_drv_virtio::virtio::pci::msix_selftest::map_bars(cfg, f, window).map_err(|e| {
+        use azos_drv_virtio::virtio::pci::msix_selftest::{map_bars, settle, Lease};
+        let bars = map_bars(cfg, f, window).map_err(|e| {
             azos_records::kwarn!("[USB] xHCI {}: BARs not mapped: {:?}", f.bdf, e);
         })?;
         if bars[0] == 0 {
@@ -392,7 +566,21 @@ mod host {
         let rid = (f.bdf.bus as u32) << 8 | (f.bdf.device as u32) << 3 | f.bdf.function as u32;
         let domain = azos_dma::registry::domain_for(Some(rid));
         let window = f.bars.iter().flatten().find(|b| b.index == 0).map_or(0, |b| usize::try_from(b.size).unwrap_or(usize::MAX));
-        bring_up(bars[0], domain, dma_mask, f.bdf, Kind::Xhci(window))
+        let at = azos_pci::path_to(cfg, f.bdf).map_or(At::new(format_args!("")), |p| At::new(format_args!("pci:{p}")));
+        let mut lease = Lease::new(route, R::release_quiesced);
+        let message = irq::message(cfg, f, &bars, domain, &mut *lease);
+        let token = message.as_ref().map(|m| m.token);
+        if let Some(token) = token {
+            // Before the controller starts: its first event may already raise it.
+            crate::boot::line_handlers::bind_vector(token, irq::msi);
+            lease.running();
+        }
+        let up = bring_up(bars[0], domain, dma_mask, f.bdf, at, Kind::Xhci(window, message));
+        if let (Err(()), Some(token)) = (up, token) {
+            crate::boot::line_handlers::unbind(crate::boot::line_handlers::vector_hwirq(token));
+        }
+        settle(&mut lease, cfg, f, up.is_ok());
+        up
     }
 
     /// Device tree physical address, or 0. The probes read one property from it.
@@ -447,7 +635,7 @@ mod host {
             azos_usb::dwc3::set_host_mode(&kregs(dev.base as usize));
         }
         let domain = azos_dma::registry::domain_for_mmio(dev.base);
-        bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Xhci(dev.size as usize)).map_err(|_| ProbeError::Failed)
+        bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), At::new(format_args!("mmio:{:#x}", dev.base)), Kind::Xhci(dev.size as usize, None)).map_err(|_| ProbeError::Failed)
     }
 
     /// A DesignWare USB 2.0 core (`brcm,bcm2835-usb`, `brcm,bcm2708-usb`, `snps,dwc2`) as a host, unless `dr_mode` makes it a gadget (`azos_usb::dwc2::may_host`).
@@ -476,7 +664,7 @@ mod host {
             }
         }
         let domain = azos_dma::registry::domain_for_mmio(dev.base);
-        bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), Kind::Dwc2).map_err(|_| ProbeError::Failed)
+        bring_up(dev.base as usize, domain, bus_reach(dev), dev.name.as_str(), At::new(format_args!("mmio:{:#x}", dev.base)), Kind::Dwc2).map_err(|_| ProbeError::Failed)
     }
 
     /// Switch on each `power-domains` entry that `raspberrypi,bcm2835-power` provides, before the registers are touched. The Pi's USB host is off until then.
@@ -532,44 +720,65 @@ mod host {
         true
     }
 
+    /// Registry id of the first disk. The others follow.
+    #[cfg(feature = "usb-storage")]
+    const MSC_ID: u8 = 16;
+
     /// Start the `usb` task once the scheduler exists. A no-op without a controller.
     pub(crate) fn start_usb_task() {
         // The signed topology is installed after the controller starts and before this task. Enumeration happens only here.
-        if let Some(st) = STATE.lock().as_mut() {
-            st.usb.set_admission(admission());
+        for (k, st) in STATE.lock().iter_mut().enumerate() {
+            if let Some(st) = st {
+                st.usb.set_admission(admission(k, &st.at));
+            }
         }
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
-        let Some((domain, mask)) = STATE.lock().as_ref().map(|s| s.dma) else { return };
+        if STATE.lock().iter().all(|s| s.is_none()) {
+            return;
+        }
+        #[cfg(feature = "usb-xhci-dbc")]
+        super::dbc::start();
         #[cfg(feature = "usb-hid-ring3")]
-        crate::boot::usb_hid::arm(domain, mask);
+        {
+            let reaches = *REACHES.lock_irqsave();
+            for (k, r) in reaches.iter().enumerate() {
+                if let Some((reach, mask)) = r {
+                    crate::boot::usb_hid::arm(k, reach.domain, *mask);
+                }
+            }
+        }
         #[cfg(feature = "usb-storage")]
         {
-            let msc = Msc::new(KMem { domain }, KClock, mask, &RINGS[..]);
-            // Built in the box. The request queue is too big for a frame (`tools/lint/stack_frames.py`).
-            let mut slot = alloc::boxed::Box::<Disk>::new_uninit();
-            Disk::init(&mut slot, msc);
-            // SAFETY: `init` wrote every field.
-            let disk: &'static Disk = alloc::boxed::Box::leak(unsafe { slot.assume_init() });
             azos_usb_msc::enable_sleep(usb_kick);
-            *DISK.lock_irqsave() = Some(disk);
-            #[cfg(feature = "usb-storage-volume")]
+            for i in 0..DISKS_MAX {
+                let msc = Msc::new(KMem(None), KClock, &RINGS[..]);
+                // Built in the box. The request queue is too big for a frame (`tools/lint/stack_frames.py`).
+                let mut slot = alloc::boxed::Box::<Disk>::new_uninit();
+                Disk::init(&mut slot, msc);
+                // SAFETY: `init` wrote every field.
+                let disk: &'static Disk = alloc::boxed::Box::leak(unsafe { slot.assume_init() });
+                DISKS.lock_irqsave()[i] = Some(disk);
+            }
             stick::start();
         }
         #[cfg(feature = "usb-cdc")]
         {
-            let cdc = CdcNet::new(KMem { domain }, KClock, mask, &RINGS[..]);
+            let cdc = CdcNet::new(KMem(None), KClock, &RINGS[..]);
             let nic: &'static Nic = alloc::boxed::Box::leak(alloc::boxed::Box::new(UsbNic::new(cdc, usb_kick)));
             *NIC.lock_irqsave() = Some(nic);
-            let acm = CdcAcm::new(KMem { domain }, KClock, mask, &RINGS[..]);
+            let acm = CdcAcm::new(KMem(None), KClock, &RINGS[..]);
             let serial: &'static Serial = alloc::boxed::Box::leak(alloc::boxed::Box::new(UsbSerial::new(acm, usb_kick)));
             *SERIAL.lock_irqsave() = Some(serial);
-            // Once, before the boot seals the hooks. It does nothing until a serial function is the console.
+            // It does nothing until a serial function is the console.
             #[cfg(feature = "usb-cdc-console")]
-            azos_console::uart::set_console_tee(super::console::tee);
+            super::listen();
         }
         #[cfg(feature = "usb-smsc95xx")]
         {
-            let f = Smsc95xx::new(KMem { domain }, KClock, mask, &RINGS[..], smsc_mac());
+            let f = Smsc95xx::new(KMem(None), KClock, &RINGS[..], nic_address);
+            if azos_limits::NET_MAC_DEVICE {
+                // Read here: it is on the boot disk, which the `usb` task must not wait for.
+                *NIC_KEY.lock_irqsave() = azos_syscall::link_key::seed_key(azos_syscall::link_key::Use::NicMac);
+            }
             let nic: &'static SmscNic = alloc::boxed::Box::leak(alloc::boxed::Box::new(UsbNic::new(f, usb_kick)));
             *SMSC.lock_irqsave() = Some(nic);
         }
@@ -583,18 +792,20 @@ mod host {
                 max_frame: Pool::slot_size(),
                 max_jpeg: Pool::slot_size(),
             };
-            let cam = Uvc::new(KMem { domain }, KClock, mask, &RINGS[..], &POOL, want, camera_stamp);
+            let cam = Uvc::new(KMem(None), KClock, &RINGS[..], &POOL, want, camera_stamp);
             *CAMERA.lock() = Some(cam);
-        }
-        #[cfg(not(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3")))]
-        if STATE.lock().is_none() {
-            return;
         }
         azos_sched::task_create("usb", usb_task, 0, azos_sched::DEFAULT_PRIORITY);
     }
 
+    /// There is a `usb` task to wake.
+    #[cfg(all(feature = "usb-xhci", feature = "pci"))]
+    pub(crate) fn usb_started() -> bool {
+        USB_TID.load(core::sync::atomic::Ordering::Acquire) != 0
+    }
+
     /// Wake the `usb` task. A queued transfer moves to the controller on its next turn.
-    #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
+    #[cfg(any(feature = "usb-xhci", feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     pub(crate) fn usb_kick() {
         let tid = USB_TID.load(core::sync::atomic::Ordering::Acquire);
         if tid != 0 {
@@ -603,113 +814,178 @@ mod host {
     }
 
     fn usb_task(_arg: usize) {
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
         USB_TID.store(azos_sync::waitqueue::caller_tid(), core::sync::atomic::Ordering::Release);
+        #[cfg(feature = "usb-storage")]
+        azos_usb_msc::serve_here();
+        let mut ran_out = false;
         loop {
-            service_once();
-            nap();
-        }
-    }
-
-    /// Sleep until the next turn, or until a class driver kicks the task.
-    fn nap() {
-        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
-        {
-            let ticks = KClock::ms_to_ticks(nap_ms());
-            if crate::boot::blk_block_until(azos_time::now().saturating_add(ticks)) {
-                return;
+            let mut rest = service_once(ran_out);
+            // What the drivers queued goes to the controller now, and not after a sleep. A few turns at most: other tasks of this priority run too.
+            for _ in 1..TURNS_MAX {
+                if !rest.wants_more() {
+                    break;
+                }
+                rest = service_once(false);
             }
+            ran_out = nap(&rest);
         }
-        KClock::sleep_ms(nap_ms());
     }
 
-    /// `USB_POLL_MS`, or 1 ms while a camera streams. An isochronous camera needs a transfer per service interval, and the queued descriptors last `USB_PIPE_DEPTH` intervals.
-    fn nap_ms() -> u64 {
+    /// Turns without a sleep between them.
+    const TURNS_MAX: u32 = 8;
+
+    /// Sleep until the next turn, or until an interrupt or a class driver kicks the task. `true`: nobody did.
+    fn nap(rest: &Rest) -> bool {
+        let ms = nap_ms(rest);
+        let until = azos_time::now().saturating_add(KClock::ms_to_ticks(ms));
+        if !crate::boot::blk_block_until(until) {
+            KClock::sleep_ms(ms);
+        }
+        azos_time::now() >= until
+    }
+
+    /// `USB_WATCHDOG_MS` while nothing is under way and every controller interrupts, otherwise `USB_POLL_MS`, less while a device is being enumerated ([`Usb::next_deadline_us`]), or 1 ms while a camera streams. An isochronous camera needs a transfer per service interval, and the queued descriptors last `USB_PIPE_DEPTH` intervals.
+    fn nap_ms(rest: &Rest) -> u64 {
         #[cfg(feature = "usb-uvc")]
         if CAMERA_BUSY.load(core::sync::atomic::Ordering::Relaxed) {
             return 1;
         }
-        azos_limits::USB_POLL_MS as u64
+        rest.nap_ms(KClock.now_us(), azos_limits::USB_POLL_MS as u64, azos_limits::USB_WATCHDOG_MS as u64)
     }
 
-    /// Read sector 0 through the request queue. A task of its own: the `usb` task runs the transfers this one waits for.
-    #[cfg(all(feature = "usb-storage", not(feature = "usb-storage-volume")))]
-    fn sector0_task(_arg: usize) {
-        let Some(disk) = *DISK.lock_irqsave() else { return };
-        let mut sector = [0u8; 512];
-        match disk.read(azos_devif::block::OWNER_KERNEL, 0, 1, &mut sector) {
-            Ok(()) => crate::kprintln!(
-                "[USB] mass storage sector 0 read: {}",
-                if sector[510] == 0x55 && sector[511] == 0xaa { "boot signature present" } else { "no boot signature" }
-            ),
-            Err(e) => crate::kprintln!("[USB] mass storage sector 0 read failed: {:?}", e),
-        }
-    }
-
-    /// Eject the stick's volume, or SYNCHRONIZE CACHE a ready disk. Bounded by `USB_MSC_TIMEOUT_MS`. Runs on the task that asked, never on the `usb` task.
+    /// Eject the mounted volume, and SYNCHRONIZE CACHE every other ready disk. All of it takes `USB_MSC_POWEROFF_MS` at most: a disk that does not answer is named and left. Runs on the task that asked, never on the `usb` task.
     #[cfg(feature = "usb-storage")]
     pub(crate) fn storage_shutdown() {
+        let disks = *DISKS.lock_irqsave();
+        for disk in disks.iter().flatten() {
+            azos_drv_api::block::HwQueue::last_call(*disk);
+        }
         #[cfg(feature = "usb-storage-volume")]
-        match azos_fs::usbvol::eject() {
-            Some(Ok(azos_fs::usbvol::Ejected::Clean)) => {
-                crate::kprintln!("[ORDERLY] usb volume: written back, marked clean, synchronize cache ok");
-                return;
-            }
-            Some(Ok(azos_fs::usbvol::Ejected::Dirty)) => {
-                crate::kprintln!("[ORDERLY] usb volume: written back, left dirty (lost clusters), synchronize cache ok");
-                return;
-            }
-            Some(Err(())) => {
-                azos_records::kwarn!("[ORDERLY] usb volume: eject FAILED (the stick may be left dirty)");
-                return;
-            }
-            None => {}
+        let holder = stick::mounted_disk();
+        #[cfg(not(feature = "usb-storage-volume"))]
+        let holder: Option<usize> = None;
+        // A data disk's flush was the request layer's. Side by side: a disk that says nothing takes no time from the others.
+        let mut flushes = [None; DISKS_MAX];
+        for (i, disk) in disks.iter().enumerate() {
+            flushes[i] = disk.filter(|d| holder != Some(i) && !stick::is_data(i) && d.ready()).map(|d| d.start_flush(azos_devif::block::OWNER_KERNEL));
         }
-        let Some(disk) = *DISK.lock_irqsave() else { return };
-        if !disk.ready() {
-            return;
-        }
-        match disk.flush(azos_devif::block::OWNER_KERNEL) {
-            Ok(()) => crate::kprintln!("[ORDERLY] usb disk: synchronize cache ok"),
-            Err(e) => azos_records::kwarn!("[ORDERLY] usb disk: synchronize cache FAILED ({:?})", e),
+        #[cfg(feature = "usb-storage-volume")]
+        stick::eject();
+        for (i, disk) in disks.iter().enumerate() {
+            let Some(disk) = disk else { continue };
+            let done = flushes[i].map(|t| t.and_then(|t| disk.flushed(t)));
+            if let Some(id) = disk.unanswered() {
+                azos_records::kwarn!(
+                    "[ORDERLY] usb disk {} ({:04x}:{:04x} {} {}) did not answer in {} ms: its last writes may be lost",
+                    i, id.vid_pid >> 16, id.vid_pid & 0xffff, azos_usb_msc::text(&id.inquiry.vendor), azos_usb_msc::text(&id.inquiry.product),
+                    azos_limits::USB_MSC_POWEROFF_MS
+                );
+                continue;
+            }
+            match done {
+                Some(Ok(())) => crate::kprintln!("[ORDERLY] usb disk {}: synchronize cache ok", i),
+                Some(Err(e)) => azos_records::kwarn!("[ORDERLY] usb disk {}: synchronize cache FAILED ({:?})", i, e),
+                None => {}
+            }
         }
     }
 
-    /// FAT32 at [`azos_topology::USB_VOLUME_PATH`], mounted when the disk is ready and retired when it goes.
-    /// Its own task: mount and unmount take locks a reader may hold while the `usb` task serves that I/O, so the `usb` task only notes the event.
-    #[cfg(feature = "usb-storage-volume")]
+    /// What a disk is used for. One request queue has it, because two would take each other's answers: the block layer's, when it is a data disk, and its own otherwise.
+    /// FAT32 at [`azos_topology::USB_VOLUME_PATH`] is the first disk's that has one ([`usbvol::Holder`]), until that disk goes. A disk whose table names its partitions, or with nothing on it, is a data disk of the block layer too, and the volume is then a partition of it that no signed row uses.
+    /// Its own task: this waits for the disk and takes locks a reader may hold while the `usb` task serves that I/O, so the `usb` task only notes the event.
+    #[cfg(feature = "usb-storage")]
     pub(crate) mod stick {
-        use core::sync::atomic::{AtomicU8, Ordering};
+        #[cfg(feature = "usb-storage-volume")]
+        use core::sync::atomic::AtomicUsize;
+        use core::sync::atomic::{AtomicU32, Ordering};
 
-        use azos_drv_api::block::{DeviceWait, FlushError};
+        use azos_drv_api::block::DeviceWait;
+        #[cfg(feature = "usb-storage-volume")]
+        use azos_drv_api::block::{BlockDev as _, FlushError, SECTOR};
+        use azos_drv_block::queue::Bound;
+        #[cfg(feature = "usb-storage-volume")]
         use azos_drv_block::queue::{Failure, HwQueue, Outcome};
+        #[cfg(feature = "usb-storage-volume")]
+        use azos_drv_block::blkdev;
+        use azos_drv_block::data_disks;
+        #[cfg(feature = "usb-storage-volume")]
         use azos_fs::usbvol;
+        use azos_usb::class::msc::Holder;
 
-        use super::{Disk, DISK};
+        use super::{Disk, DISKS, DISKS_MAX};
 
         /// The disk became ready.
-        pub(crate) const READY: u8 = 1;
+        pub(crate) const READY: u32 = 1;
         /// The disk went away.
-        pub(crate) const GONE: u8 = 2;
-        static PENDING: AtomicU8 = AtomicU8::new(0);
+        pub(crate) const GONE: u32 = 1 << 16;
+        const _: () = assert!(DISKS_MAX <= 16);
+        /// [`READY`] and [`GONE`], shifted by the disk's index.
+        static PENDING: AtomicU32 = AtomicU32::new(0);
+        /// The disks the block layer has, one bit each.
+        static DATA: AtomicU32 = AtomicU32::new(0);
+        /// [`Holder::disk`], or `usize::MAX`.
+        #[cfg(feature = "usb-storage-volume")]
+        static HOLDER: AtomicUsize = AtomicUsize::new(usize::MAX);
         static WAITER: DeviceWait = DeviceWait::new();
 
         /// Kernel requests (`OWNER_KERNEL`) through the disk's queue.
-        struct Volume(&'static Disk);
+        #[cfg(feature = "usb-storage-volume")]
+        struct Volume {
+            disk: &'static Disk,
+            /// The data disk it is, if the block layer has it.
+            data: azos_sync::SpinLock<Option<blkdev::Medium>>,
+        }
 
+        #[cfg(feature = "usb-storage-volume")]
+        impl Volume {
+            fn data(&self) -> Option<blkdev::Medium> {
+                *self.data.lock()
+            }
+        }
+
+        /// Disk `i` as its volume sees it. Made once: a descriptor may outlive a mount.
+        #[cfg(feature = "usb-storage-volume")]
+        fn volume(i: usize, disk: &'static Disk) -> &'static Volume {
+            static VOLUMES: azos_sync::SpinLock<[Option<&'static Volume>; DISKS_MAX]> = azos_sync::SpinLock::new([None; DISKS_MAX]);
+            if let Some(v) = VOLUMES.lock()[i] {
+                return v;
+            }
+            let v: &'static Volume = alloc::boxed::Box::leak(alloc::boxed::Box::new(Volume { disk, data: azos_sync::SpinLock::new(None) }));
+            VOLUMES.lock()[i] = Some(v);
+            v
+        }
+
+        #[cfg(feature = "usb-storage-volume")]
         impl usbvol::Disk for Volume {
             fn sectors(&self) -> u64 {
-                HwQueue::caps(self.0).sectors
+                HwQueue::caps(self.disk).sectors
+            }
+            fn block_shift(&self) -> u8 {
+                HwQueue::caps(self.disk).block_shift
             }
             fn read(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
-                self.0.read(azos_devif::block::OWNER_KERNEL, sector, count, buf).map_err(|_| ())
+                if let Some(mut m) = self.data() {
+                    let bytes = buf.get_mut(..count as usize * SECTOR).ok_or(())?;
+                    return m.read(sector, bytes).map_err(|_| ());
+                }
+                self.disk.read(azos_devif::block::OWNER_KERNEL, sector, count, buf).map_err(|_| ())
             }
             fn write(&self, sector: u64, count: u32, buf: &[u8], preflush: bool) -> Result<(), ()> {
                 let flags = if preflush { azos_devif::block::FLAG_PREFLUSH } else { 0 };
-                self.0.write(azos_devif::block::OWNER_KERNEL, sector, count, flags, buf).map_err(|_| ())
+                if let Some(mut m) = self.data() {
+                    let bytes = buf.get(..count as usize * SECTOR).ok_or(())?;
+                    return m.write_flagged(sector, bytes, flags).map_err(|_| ());
+                }
+                self.disk.write(azos_devif::block::OWNER_KERNEL, sector, count, flags, buf).map_err(|_| ())
+            }
+            fn is_taken(&self, guid: &[u8; 16]) -> bool {
+                azos_topology::get().is_some_and(|t| t.uses_partition(guid))
             }
             fn flush(&self) -> Result<(), FlushError> {
-                match self.0.flush(azos_devif::block::OWNER_KERNEL) {
+                if let Some(mut m) = self.data() {
+                    return m.flush().map_err(FlushError::from);
+                }
+                match self.disk.flush(azos_devif::block::OWNER_KERNEL) {
                     Ok(()) => Ok(()),
                     Err(Failure::Ended(Outcome::Unsupported)) => Err(FlushError::Unsupported),
                     Err(_) => Err(FlushError::Io),
@@ -717,15 +993,37 @@ mod host {
             }
         }
 
-        /// Start the `usb-vol` task: once, with the disk.
+        /// The block layer has disk `i`.
+        pub(crate) fn is_data(i: usize) -> bool {
+            DATA.load(Ordering::Acquire) & 1 << i != 0
+        }
+
+        /// Start the `usb-vol` task: once, with the disks.
         pub(crate) fn start() {
             azos_sched::task_create("usb-vol", task, 0, azos_sched::DEFAULT_PRIORITY);
         }
 
-        /// The `usb` task saw `what` ([`READY`], [`GONE`]) happen to the disk.
-        pub(crate) fn note(what: u8) {
+        /// The disk [`eject`] writes back and flushes.
+        #[cfg(feature = "usb-storage-volume")]
+        pub(crate) fn mounted_disk() -> Option<usize> {
+            Some(HOLDER.load(Ordering::Acquire)).filter(|_| usbvol::mounted())
+        }
+
+        /// Eject the mounted volume.
+        #[cfg(feature = "usb-storage-volume")]
+        pub(crate) fn eject() {
+            match usbvol::eject() {
+                Some(Ok(usbvol::Ejected::Clean)) => crate::kprintln!("[ORDERLY] usb volume: written back, marked clean, synchronize cache ok"),
+                Some(Ok(usbvol::Ejected::Dirty)) => crate::kprintln!("[ORDERLY] usb volume: written back, left dirty (lost clusters), synchronize cache ok"),
+                Some(Err(())) => azos_records::kwarn!("[ORDERLY] usb volume: eject FAILED (the stick may be left dirty)"),
+                None => {}
+            }
+        }
+
+        /// The `usb` task saw `what` ([`READY`], [`GONE`]) happen to disk `i`.
+        pub(crate) fn note(i: usize, what: u32) {
             // The event first, then who is listed (`DeviceWait`).
-            PENDING.fetch_or(what, Ordering::SeqCst);
+            PENDING.fetch_or(what << i, Ordering::SeqCst);
             let tid = WAITER.sleeper();
             if tid != 0 {
                 crate::boot::blk_wake(tid);
@@ -733,20 +1031,32 @@ mod host {
         }
 
         fn task(_arg: usize) {
-            let Some(disk) = *DISK.lock_irqsave() else { return };
-            let vol: &'static Volume = alloc::boxed::Box::leak(alloc::boxed::Box::new(Volume(disk)));
+            let disks = *DISKS.lock_irqsave();
+            let mut holder = Holder::new();
             let tid = azos_sync::waitqueue::caller_tid();
             loop {
                 let what = PENDING.swap(0, Ordering::SeqCst);
                 // An unplug and a plug in the same look: the old stick goes first.
-                if what & GONE != 0 && usbvol::mounted() {
-                    usbvol::unplugged();
-                    crate::kprintln!("[USB] volume at {} retired: the stick is gone",
-                        core::str::from_utf8(azos_topology::USB_VOLUME_PATH).unwrap_or("?"));
-                    forget_trust();
+                let (gone, ready) = (what >> 16, what & 0xffff);
+                for (i, disk) in disks.iter().enumerate().filter(|(i, _)| gone & 1 << i != 0 && is_data(*i)) {
+                    if let Some(disk) = disk {
+                        data_disks::device_gone(Bound::Usb(*disk));
+                    }
+                    DATA.fetch_and(!(1 << i), Ordering::AcqRel);
                 }
-                if what & READY != 0 {
-                    mount(vol);
+                let mut usable = 0;
+                for (i, disk) in disks.iter().enumerate().filter(|(i, _)| ready & 1 << i != 0) {
+                    let Some(disk) = disk.filter(|d| settled(i, d)) else { continue };
+                    usable |= 1 << i;
+                    if data_disks::room() && data_disks::add(Bound::Usb(disk)).is_ok() {
+                        DATA.fetch_or(1 << i, Ordering::AcqRel);
+                    }
+                }
+                holder.turn(gone, usable, retire, |i| disks.get(i).copied().flatten().is_some_and(|d| mount(i, d)));
+                #[cfg(feature = "usb-storage-volume")]
+                HOLDER.store(holder.disk().unwrap_or(usize::MAX), Ordering::Release);
+                for i in (0..DISKS_MAX).filter(|&i| usable & 1 << i != 0 && !is_data(i) && holder.disk() != Some(i)) {
+                    crate::kprintln!("[USB] disk {} is not used: {} is in use or not on it, and no partition has a name", i, at());
                 }
                 if what == 0 {
                     // Until the `usb` task notes something. The re-check after listing keeps a note made just before from being slept through.
@@ -757,17 +1067,56 @@ mod host {
             }
         }
 
+        /// The commands of the stick that was there before have their answers. Another queue over the disk would take them.
+        fn settled(i: usize, disk: &Disk) -> bool {
+            const LOOKS: u32 = 200;
+            for _ in 0..LOOKS {
+                if disk.is_quiet() {
+                    return true;
+                }
+                azos_syscall::sleep::sleep_ms(10);
+            }
+            azos_records::kwarn!("[USB] disk {} is not used: a command of the last one there was never collected", i);
+            false
+        }
+
+        fn at() -> &'static str {
+            core::str::from_utf8(azos_topology::USB_VOLUME_PATH).unwrap_or("?")
+        }
+
+        #[cfg(feature = "usb-storage-volume")]
+        fn retire() {
+            // Not mounted any more when the shutdown ejected it.
+            if usbvol::mounted() {
+                usbvol::unplugged();
+                crate::kprintln!("[USB] volume at {} retired: the stick is gone", at());
+                forget_trust();
+            }
+        }
+
         /// The medium is gone or changed. A digest or image from it does not stand for a later volume at the same path.
+        #[cfg(feature = "usb-storage-volume")]
         fn forget_trust() {
             let gone = azos_syscall::image_cache::forget_fs(azos_syscall::file_ops::STAMP_FS_REMOVABLE);
             use azos_decision::numbers::{record_purge, PurgeWhy, Purged};
             record_purge(0, Purged::RemovableImages, gone as u64, PurgeWhy::MediumChanged);
         }
 
-        fn mount(vol: &'static Volume) {
-            let at = azos_topology::USB_VOLUME_PATH;
-            let at_s = core::str::from_utf8(at).unwrap_or("?");
-            match usbvol::mount(vol, at) {
+        #[cfg(feature = "usb-storage-volume")]
+        fn mount(i: usize, disk: &'static Disk) -> bool {
+            let vol = volume(i, disk);
+            let data = match data_disks::disk_of(Bound::Usb(disk)).map(blkdev::Medium::of) {
+                // A data disk nobody may have now: an installer is erasing it.
+                Some(None) => {
+                    crate::kprintln!("[USB] volume not mounted at {}: the disk is being erased", at());
+                    return false;
+                }
+                medium => medium.flatten(),
+            };
+            *vol.data.lock() = data;
+            let at_s = at();
+            let mounted = usbvol::mount(vol, azos_topology::USB_VOLUME_PATH);
+            match mounted {
                 Ok(m) if m.partitions == 0 => {
                     crate::kprintln!("[USB] volume mounted at {}: FAT32 on the whole medium", at_s)
                 }
@@ -776,12 +1125,34 @@ mod host {
                 ),
                 Err(why) => crate::kprintln!("[USB] volume not mounted at {}: {:?}", at_s, why),
             }
+            mounted.is_ok()
+        }
+
+        #[cfg(not(feature = "usb-storage-volume"))]
+        fn retire() {}
+
+        /// Nothing mounts a stick in this build. The read shows that the disk works.
+        #[cfg(not(feature = "usb-storage-volume"))]
+        fn mount(i: usize, disk: &'static Disk) -> bool {
+            if is_data(i) {
+                return false;
+            }
+            let mut sector = [0u8; 512];
+            match disk.read(azos_devif::block::OWNER_KERNEL, 0, 1, &mut sector) {
+                Ok(()) => crate::kprintln!(
+                    "[USB] mass storage sector 0 read: {}",
+                    if sector[510] == 0x55 && sector[511] == 0xaa { "boot signature present" } else { "no boot signature" }
+                ),
+                Err(e) => crate::kprintln!("[USB] mass storage sector 0 read failed: {:?}", e),
+            }
+            false
         }
     }
 
     /// What one turn did to the network and serial functions, applied after the host lock is dropped.
     #[derive(Default)]
     struct Turn {
+        rest: Rest,
         #[cfg(feature = "usb-cdc")]
         nic: Option<NicEvent>,
         #[cfg(feature = "usb-cdc")]
@@ -790,8 +1161,14 @@ mod host {
         smsc: Option<NicEvent>,
     }
 
-    fn service_once() {
-        let turn = service_core();
+    /// A monotonic clock, in milliseconds.
+    #[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
+    pub(crate) fn now_ms() -> u64 {
+        azos_time::now().saturating_mul(1000) / azos_time::TIMER_FREQ
+    }
+
+    fn service_once(ran_out: bool) -> Rest {
+        let turn = service_core(ran_out);
         #[cfg(feature = "usb-cdc")]
         {
             if let (Some(nic), Some(t)) = (*NIC.lock_irqsave(), turn.nic) {
@@ -805,7 +1182,15 @@ mod host {
         if let (Some(nic), Some(t)) = (*SMSC.lock_irqsave(), turn.smsc) {
             nic_turn(nic, t, NIC_SMSC);
         }
-        let _ = turn;
+        #[cfg(feature = "usb-cdc-console")]
+        super::console::hear();
+        #[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
+        let nobody_asked = super::gate::turn(now_ms());
+        #[cfg(not(any(feature = "usb-hid", feature = "usb-cdc-console")))]
+        let nobody_asked = true;
+        let mut rest = turn.rest;
+        rest.and(nobody_asked);
+        rest
     }
 
     /// Offer the serial function to the `Uart` table when it comes up, and withdraw it when it goes. `USB_CDC_CONSOLE` then puts the console on it.
@@ -814,15 +1199,20 @@ mod host {
         use azos_syscall::devices::{plug_line, unplug_line};
         let Some(line) = *SERIAL.lock_irqsave() else { return };
         match turn {
-            SerialEvent::Up => {
+            SerialEvent::Up(who) => {
                 let Some(port) = plug_line(line) else {
                     azos_records::kwarn!("[USB-CDC] a serial function is up, but the Uart table has no port for it");
                     return;
                 };
                 SERIAL_PORT.store(port, core::sync::atomic::Ordering::Release);
                 kprintln!("[USB-CDC] serial function up: uart.{}", port);
+                #[cfg(feature = "use-robot")]
+                if crate::tasks::gnss::line_up(line, port) {
+                    return;
+                }
                 #[cfg(feature = "usb-cdc-console")]
-                bind_console(line, port);
+                bind_console(line, port, &who);
+                let _ = who;
             }
             SerialEvent::Down => {
                 #[cfg(feature = "usb-cdc-console")]
@@ -839,11 +1229,11 @@ mod host {
 
     /// Put the console on the serial function that just came up as `port`.
     #[cfg(feature = "usb-cdc-console")]
-    fn bind_console(line: &'static Serial, port: u32) {
+    fn bind_console(line: &'static Serial, port: u32, who: &azos_usb::confirm::Subject) {
         use azos_syscall::devices::{attach_client, SerialLine};
         // A CDC gadget ignores the line coding. An ACM USB-UART uses it. No line coding answers `UNSUPPORTED` and is used as it is.
         let _ = line.configure(azos_limits::USB_CDC_CONSOLE_BAUD as u32, 8, azos_devif::uart::PARITY_NONE, 1);
-        super::console::bind();
+        super::console::bind(who);
         let r = attach_client(port, &super::console::CONSOLE);
         if r.code == azos_devif::outcome::OK {
             // After the bind: this line is the first the device shows.
@@ -887,7 +1277,10 @@ mod host {
             }
             NicEvent::Down => {
                 if NIC_HOLDER.compare_exchange(who, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    azos_drv_net::net_queue::unregister_usb();
+                    // A ring-3 program that held its queue does not hold the next NIC's.
+                    if let Some(ifindex) = azos_drv_net::net_queue::unregister_usb().and_then(azos_net::net_nic_removed) {
+                        azos_syscall::nicq::nic_gone(ifindex);
+                    }
                     kprintln!("[USB-NET] network function removed");
                 }
             }
@@ -904,35 +1297,48 @@ mod host {
     }
 
     /// `local-mac-address` or `mac-address` of the `usb424,ec00` node, filled by the Pi firmware from OTP.
-    /// Else a local address from the entropy pool (these chips have no EEPROM).
+    /// Else the one of this board and port, or one drawn now ([`azos_crypto::nic_mac`]): these chips have no EEPROM. `None`: neither a seed nor entropy.
     #[cfg(feature = "usb-smsc95xx")]
-    fn smsc_mac() -> [u8; 6] {
+    fn nic_address(controller: u8, port_path: u64) -> Option<[u8; 6]> {
         let from_tree = dt_blob(|fdt| {
             let n = ["usb424,ec00", "usb424,ec01", "usb424,9500", "usb424,9e00"].iter().find_map(|c| fdt.find_compatible(c))?;
             let v = fdt.prop(n, "local-mac-address").or_else(|| fdt.prop(n, "mac-address"))?;
-            let m: [u8; 6] = v.get(..6)?.try_into().ok()?;
-            // Not all-zero (a tree the firmware did not fill in), not multicast.
-            (m != [0; 6] && m[0] & 1 == 0).then_some(m)
+            v.get(..6)?.try_into().ok()
         })
         .flatten();
-        if let Some(m) = from_tree {
-            return m;
-        }
-        let mut m = [0u8; 6];
-        // Not a secret, so an unseeded pool's draw is good enough.
-        azos_crypto::rng::fill_any(&mut m);
-        // Locally administered, unicast.
-        m[0] = (m[0] & !1) | 2;
-        m
+        azos_usb::class::net::address(from_tree, || {
+            use azos_crypto::nic_mac::{station, usb_place, Source};
+            let at = PLACES.lock_irqsave().get(controller as usize).copied().flatten();
+            let place = at.and_then(|at| usb_place(at.as_bytes(), port_path as u8, (port_path >> 8) as u32));
+            let key = *NIC_KEY.lock_irqsave();
+            let (key, (place, n)) = match place {
+                Some(p) => (key, p),
+                // An address of no known place would be the same in two of them.
+                None => (None, ([0; azos_crypto::nic_mac::USB_AT_MAX + 6], 0)),
+            };
+            let (source, mac) = station(key.as_ref(), &place[..n], |m| azos_crypto::rng::fill(m))?;
+            if source == Source::Random && azos_limits::NET_MAC_DEVICE {
+                azos_records::kwarn!("[USB-NET] no board seed: the adapter's address is another one at the next boot");
+            }
+            Some(mac)
+        })
     }
+
+    /// The board's key for [`nic_address`]. `None`: no seed, or `NET_MAC_DEVICE` is off.
+    #[cfg(feature = "usb-smsc95xx")]
+    static NIC_KEY: azos_sync::SpinLock<Option<[u8; azos_crypto::board_seed::SEED_LEN]>> = azos_sync::SpinLock::new(None);
+
+    /// Where each controller is, by index: [`State::at`] for who cannot take the controllers' lock.
+    #[cfg(feature = "usb-smsc95xx")]
+    static PLACES: azos_sync::SpinLock<[Option<At>; HC_MAX]> = azos_sync::SpinLock::new([None; HC_MAX]);
 
     /// The camera's steps and stream, with its claim's session, after the core's turn.
     #[cfg(feature = "usb-uvc")]
-    fn camera_turn(usb: &mut Host) {
+    fn camera_turn(every: &mut Every<'_>) {
         use core::sync::atomic::Ordering::Relaxed;
         let mut g = CAMERA.lock();
         let Some(cam) = g.as_mut() else { return };
-        let mut session = cam.claim().map(|c| usb.session(c));
+        let mut session = cam.claim().and_then(|c| every.of(c).map(|u| u.session(c)));
         cam.service(session.as_mut().map(|s| s as &mut dyn azos_usb::UsbDevice));
         let st = cam.state();
         CAMERA_SOURCE.store(
@@ -1001,16 +1407,66 @@ mod host {
         }
     }
 
-    fn service_core() -> Turn {
+    fn tell_refusals(st: &mut State) {
+        // A refusal is a decision record. The console says one was made.
+        let refused = st.usb.stats().refused;
+        let seen = core::mem::replace(&mut st.refused_seen, refused);
+        if refused > seen && seen < REFUSED_LOGGED_MAX {
+            match st.usb.last_refusal() {
+                Some(r) => kprintln!(
+                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: no [usb.*] row admits it (decision record usb-authorize{})",
+                    r.vid_pid >> 16,
+                    r.vid_pid & 0xffff,
+                    r.triple >> 16,
+                    (r.triple >> 8) & 0xff,
+                    r.triple & 0xff,
+                    r.root_port,
+                    if r.receipt == 0 { ", not stored" } else { "" }
+                ),
+                None => kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)"),
+            }
+        }
+    }
+
+    fn tell_events(k: usize, st: &mut State) {
+        let on = Beyond(k);
+        while let Some(ev) = st.events.pop() {
+            match ev.kind {
+                EventKind::Attached => kprintln!(
+                    "[USB] slot {} on root port {}{}: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} attached",
+                    ev.slot, ev.root_port, on, ev.vid_pid >> 16, ev.vid_pid & 0xffff,
+                    ev.class >> 16, (ev.class >> 8) & 0xff, ev.class & 0xff),
+                EventKind::Detached => kprintln!(
+                    "[USB] slot {}{} ({:04x}:{:04x}) removed", ev.slot, on, ev.vid_pid >> 16, ev.vid_pid & 0xffff),
+            }
+        }
+    }
+
+    /// ` of controller K`, and nothing for the first.
+    struct Beyond(usize);
+
+    impl core::fmt::Display for Beyond {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            if self.0 == 0 { Ok(()) } else { write!(f, " of controller {}", self.0) }
+        }
+    }
+
+    /// Controller `index` runs.
+    #[cfg(feature = "inspect")]
+    pub(crate) fn controller_runs(index: u8) -> bool {
+        REACHES.lock_irqsave().get(index as usize).is_some_and(|r| r.is_some())
+    }
+
+    /// `ran_out`: nobody woke the task for this turn.
+    fn service_core(ran_out: bool) -> Turn {
         let mut g = STATE.lock();
-        let Some(st) = g.as_mut() else { return Turn::default() };
         let mut lister = UsbClassDirect(SharedLister);
         #[cfg(feature = "usb-hid")]
         let mut hid = crate::boot::usb_hid::HID.lock();
         #[cfg(feature = "usb-storage")]
-        let disk = *DISK.lock_irqsave();
+        let disks = *DISKS.lock_irqsave();
         #[cfg(feature = "usb-storage")]
-        let mut storage = disk.map(|d| UsbClassDirect(d.class()));
+        let mut storage = disks.map(|d| d.map(|d| UsbClassDirect(d.class())));
         #[cfg(feature = "usb-cdc")]
         let nic = *NIC.lock_irqsave();
         #[cfg(feature = "usb-cdc")]
@@ -1036,8 +1492,9 @@ mod host {
         #[cfg(feature = "usb-hid")]
         let _ = reg.register(1, azos_usb_hid::HidClass::rule(), &mut hid.class);
         #[cfg(feature = "usb-storage")]
-        if let Some(s) = storage.as_mut() {
-            let _ = reg.register(2, Disk::rule(), s);
+        for (i, s) in storage.iter_mut().flatten().enumerate() {
+            // A stick is offered to each until one is free.
+            let _ = reg.register(MSC_ID + i as u8, Disk::rule(), s);
         }
         #[cfg(feature = "usb-cdc")]
         {
@@ -1064,85 +1521,110 @@ mod host {
         if let Some(c) = smsc_class.as_mut() {
             let _ = reg.register(8, Smsc95xx::<'static, KMem, KClock>::rule(), c);
         }
-        st.usb.service(&mut reg);
+        for (k, st) in g.iter_mut().enumerate() {
+            let Some(st) = st else { continue };
+            #[cfg(not(feature = "usb-xhci"))]
+            let _ = (k, ran_out);
+            #[cfg(feature = "usb-xhci")]
+            let seen = irq::turn(k);
+            st.usb.service(&mut reg);
+            #[cfg(feature = "usb-xhci")]
+            irq::judge(k, &mut st.watch, &mut st.usb, seen, ran_out);
+        }
         drop(reg);
-        // A refusal is a decision record. The console says one was made.
-        let refused = st.usb.stats().refused;
-        let seen = REFUSED_SEEN.swap(refused, core::sync::atomic::Ordering::Relaxed);
-        if refused > seen && seen < REFUSED_LOGGED_MAX {
-            match st.usb.last_refusal() {
-                Some(r) => kprintln!(
-                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: no [usb.*] row admits it (decision record usb-authorize{})",
-                    r.vid_pid >> 16,
-                    r.vid_pid & 0xffff,
-                    r.triple >> 16,
-                    (r.triple >> 8) & 0xff,
-                    r.triple & 0xff,
-                    r.root_port,
-                    if r.receipt == 0 { ", not stored" } else { "" }
-                ),
-                None => kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)"),
-            }
+        for st in g.iter_mut().flatten() {
+            tell_refusals(st);
         }
         // What needs the core, after its turn.
+        #[cfg(all(feature = "usb-hid", not(feature = "usb-hid-ring3")))]
+        for st in g.iter_mut().flatten() {
+            hid.poll(&mut st.usb);
+        }
+        #[cfg(feature = "usb-hid-ring3")]
+        hid.poll(&mut Every(&mut g));
+        #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc"))]
+        let mut every = Every(&mut g);
         #[cfg(feature = "usb-uvc")]
-        camera_turn(&mut st.usb);
-        #[cfg(feature = "usb-hid")]
-        hid.poll(&mut st.usb);
+        camera_turn(&mut every);
         #[cfg(feature = "usb-storage")]
-        match disk.map_or(Event::None, |d| d.drive(&mut st.usb)) {
-            #[cfg(not(feature = "usb-storage-volume"))]
-            Event::Ready | Event::Swapped => {
-                if azos_sched::task_create_if_room("usb-msc", sector0_task, 0, azos_sched::DEFAULT_PRIORITY, -1).is_none() {
-                    azos_records::kwarn!("[USB] no room for the task that reads the new disk's first sector");
-                }
+        for (i, disk) in disks.iter().flatten().enumerate() {
+            match disk.drive(&mut every) {
+                Event::Ready => stick::note(i, stick::READY),
+                Event::Gone => stick::note(i, stick::GONE),
+                Event::Swapped => stick::note(i, stick::GONE | stick::READY),
+                Event::None => {}
             }
-            #[cfg(feature = "usb-storage-volume")]
-            Event::Ready => stick::note(stick::READY),
-            #[cfg(feature = "usb-storage-volume")]
-            Event::Gone => stick::note(stick::GONE),
-            #[cfg(feature = "usb-storage-volume")]
-            Event::Swapped => stick::note(stick::GONE | stick::READY),
-            _ => {}
         }
-        let turn = Turn {
+        let mut turn = Turn {
+            rest: Rest::new(),
             #[cfg(feature = "usb-cdc")]
-            nic: nic.map(|n| n.drive(&mut st.usb)),
+            nic: nic.map(|n| n.drive(&mut every)),
             #[cfg(feature = "usb-cdc")]
-            serial: serial.map(|p| p.drive(&mut st.usb)),
+            serial: serial.map(|p| p.drive(&mut every)),
             #[cfg(feature = "usb-smsc95xx")]
-            smsc: smsc.map(|n| n.drive(&mut st.usb)),
+            smsc: smsc.map(|n| n.drive(&mut every)),
         };
-        while let Some(ev) = st.events.pop() {
-            match ev.kind {
-                EventKind::Attached => kprintln!(
-                    "[USB] slot {} on root port {}: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} attached",
-                    ev.slot, ev.root_port, ev.vid_pid >> 16, ev.vid_pid & 0xffff,
-                    ev.class >> 16, (ev.class >> 8) & 0xff, ev.class & 0xff),
-                EventKind::Detached => kprintln!(
-                    "[USB] slot {} ({:04x}:{:04x}) removed", ev.slot, ev.vid_pid >> 16, ev.vid_pid & 0xffff),
+        // A further unit found is a disk from the next turn on.
+        #[cfg(feature = "usb-storage")]
+        turn.rest.more(azos_usb_msc::share(&disks));
+        for (k, st) in g.iter_mut().enumerate() {
+            if let Some(st) = st {
+                tell_events(k, st);
             }
         }
+        let rest = &mut turn.rest;
+        for st in g.iter().flatten() {
+            rest.due(st.usb.next_deadline_us());
+            rest.more(st.usb.submissions_wait());
+            rest.and(st.usb.at_rest());
+            rest.and_until(Some(st.usb.power_due_us().unwrap_or(u64::MAX)));
+            // A polled controller announces nothing.
+            rest.and(st.announces());
+        }
+        // The driver in ring 3 keeps its own time and says nothing of it.
+        #[cfg(feature = "usb-hid-ring3")]
+        rest.and(false);
+        #[cfg(all(feature = "usb-hid", not(feature = "usb-hid-ring3")))]
+        rest.and(hid.class.0.at_rest());
+        #[cfg(feature = "usb-uvc")]
+        rest.and(CAMERA.lock().as_ref().is_none_or(|c| c.at_rest()));
+        #[cfg(feature = "usb-storage")]
+        for disk in disks.iter().flatten() {
+            rest.and_until(disk.rests_until_us());
+        }
+        #[cfg(feature = "usb-cdc")]
+        {
+            rest.and(nic.is_none_or(|n| n.inspect(|f| f.at_rest())));
+            rest.and(serial.is_none_or(|p| p.at_rest()));
+        }
+        #[cfg(feature = "usb-smsc95xx")]
+        rest.and(smsc.is_none_or(|n| n.inspect(|f| f.at_rest())));
         turn
     }
 }
 
-#[cfg(feature = "inspect")]
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
 static TREE: azos_sync::SpinLock<Option<azos_usb::listing::Ids>> = azos_sync::SpinLock::new(None);
 
+/// No controller driver in this build.
+#[cfg(all(feature = "usb-host", feature = "inspect", not(feature = "usb-hc")))]
+fn controller_runs(_index: u8) -> bool {
+    false
+}
+
 /// Add the `usb` subtree to the public tree.
-#[cfg(feature = "inspect")]
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
 pub(crate) fn inspect_build(
     b: &mut azos_inspect::Builder<'_, '_>,
     parent: azos_inspect::NodeId,
 ) -> Result<(), azos_inspect::Error> {
-    let ids = azos_usb::listing::build(b, parent)?;
+    let ids = azos_usb::listing::build(b, parent, controller_runs)?;
     *TREE.lock_irqsave() = Some(ids);
     Ok(())
 }
 
 /// Rewrite the `usb` values from the lister's rows. Values that were not published.
-#[cfg(feature = "inspect")]
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
 pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     if canary!("usb-refresh-tail-guard") && REFRESH_CANARY_ARMED.load(core::sync::atomic::Ordering::Relaxed) {
         return inspect_refresh_tail_guard(w);
@@ -1157,16 +1639,16 @@ pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
 /// Set only around the ktest's own refresh, under inspect's `STATE` mutex, so
 /// the periodic pass never takes the canary's path and the row fails by that
 /// test's name alone.
-#[cfg(feature = "inspect")]
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
 static REFRESH_CANARY_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(feature = "inspect", feature = "ktest"))]
+#[cfg(all(feature = "usb-host", feature = "inspect", feature = "ktest"))]
 pub(crate) fn arm_refresh_canary(armed: bool) {
     REFRESH_CANARY_ARMED.store(armed, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Runtime canary `usb-refresh-tail-guard`: the lister guard as a tail temporary.
-#[cfg(feature = "inspect")]
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
 fn inspect_refresh_tail_guard(w: &azos_inspect::Writer<'_>) -> u32 {
     let g = TREE.lock_irqsave();
     let Some(ids) = g.as_ref() else { return 0 };

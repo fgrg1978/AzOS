@@ -4,7 +4,7 @@
 mod bridge;
 mod layout;
 mod port;
-mod wire;
+pub mod wire;
 
 pub use bridge::{Bridge, Pump, Window, MAX_HELD};
 pub use layout::{DoorSleep, Layout, View, ALIGN, MAGIC, VERSION};

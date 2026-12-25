@@ -498,7 +498,7 @@ struct Rig {
 fn rig(m: EnergyModel, cpu: Cpu, perf: Perf) -> Rig {
     let dt = package_zone(&m, 75, 85, 100, 1000).unwrap();
     let h = hw(perf);
-    let (rt, report) = Runtime::from_dt(&dt, &m, |d| boot_khz(h, &m, d));
+    let (rt, report) = Runtime::from_dt(&dt, &m, &crate::BOUNDS, |d| boot_khz(h, &m, d));
     assert_eq!((report.zones, report.zones_dropped, report.coolers_dropped), (1, 0, 0));
     let st = X86Pstate::new(h, &m);
     Rig { rt, st, cpu, status: Cell::new(0), m }

@@ -26,6 +26,9 @@ pub mod file_ops;
 pub mod file_map;
 pub mod file_lease;
 pub mod name_lease;
+mod dir_gate;
+mod folder_ops;
+pub mod ending;
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 mod fork_regions;
 pub mod numbers;
@@ -54,6 +57,7 @@ pub mod named_cap;
 pub(crate) mod net_cap;
 pub mod victim_cap;
 pub mod image_cache;
+pub mod image_by_name;
 pub mod seed_row;
 pub mod row_seed;
 /// What the child of a `SYS_FOREIGN_FORK` holds (descriptors, its row's capabilities).
@@ -102,6 +106,7 @@ pub mod memory;
 pub mod caps;
 // The power family's typed call (614).
 pub mod power;
+pub mod suspend_notice;
 pub mod power_assert;
 pub use azos_devhost::devices;
 // The `QUEUE_NICQ_*` ops: a NIC queue run from ring 3 on a pair of rings.
@@ -122,6 +127,7 @@ pub mod ipc_v2;
 pub mod lazy_call;
 /// The deadline a v2 call carries, checked before it is queued.
 pub mod ipc_deadline;
+mod acting_for;
 /// Which descriptor-form calls go straight to a parked server.
 pub mod ipc_fast_gate;
 /// How many calls took the fast path and how many the ordinary one.

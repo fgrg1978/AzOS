@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-use azos_abi::sensor_sample::instance;
+use azos_devif::sensor::instance;
 use azos_drv_base::sensors::{self, value, Sensor};
 use azos_robot_sensors as robot;
 use std::panic::catch_unwind;
@@ -42,7 +42,7 @@ fn a_missing_range_is_no_sample_and_a_simulated_one_is_flagged() {
     use azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as SYN;
     assert_eq!(robot::range_sample(None, Some(800), 5), None);
     let s = robot::range_sample(Some(1500), None, 5).unwrap();
-    assert_eq!(s.flags, SYN as u32);
+    assert_eq!(s.flags, SYN);
     assert_eq!(value(robot::RANGE_SENSOR.channels(), &s, 0), Some(1500));
     assert_eq!(value(robot::RANGE_SENSOR.channels(), &s, 1), Some(0), "no right reading is 0");
     assert_eq!(s.acq_ns, 5);
@@ -86,8 +86,8 @@ fn dead_reckoning_is_flagged_synthetic() {
     use azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as SYN;
     let o = robot::odom_sample(1200, -450, 7);
     let e = robot::encoder_sample(30, -30, 7);
-    assert_eq!(o.flags, SYN as u32);
-    assert_eq!(e.flags, SYN as u32);
+    assert_eq!(o.flags, SYN);
+    assert_eq!(e.flags, SYN);
     assert_eq!(value(robot::ODOM_SENSOR.channels(), &o, 1), Some(-450));
     assert_eq!(value(robot::ENCODER_SENSOR.channels(), &e, 0), Some(30));
     assert_eq!((o.acq_ns, e.acq_ns), (7, 7));

@@ -6,4 +6,4 @@
 # file	over
 crates/drivers/net/src/e1000e.rs	9
 crates/drivers/net/src/igc.rs	18
-crates/drivers/net/src/net_queue.rs	5
+crates/drivers/net/src/net_queue.rs	1

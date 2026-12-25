@@ -131,12 +131,16 @@ struct Bench {
 
 impl Bench {
     fn with(chip: Chip) -> Bench {
+        Bench::on(1, chip, |_, _| Some(MAC))
+    }
+
+    fn on(port: usize, chip: Chip, address: azos_usb::class::net::AddressOf) -> Bench {
         let chip = Rc::new(RefCell::new(chip));
         let mut rig = Rig::new();
         rig.usb.set_fault_ban(true);
-        let net = RefCell::new(Smsc95xx::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..], MAC));
+        let net = RefCell::new(Smsc95xx::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..], address));
         let dev = lan9514(&chip);
-        rig.hw.attach_root(1, dev.clone());
+        rig.hw.attach_root(port, dev.clone());
         let mut b = Bench { rig, net, dev, chip };
         b.until(|b| !matches!(b.state(), State::Idle | State::Claimed | State::Setup), 3000);
         b
@@ -281,10 +285,39 @@ fn a_lan95xx_given_up_on_is_charged_to_its_port() {
     assert_eq!(b.rig.usb.stats().misbehaved, 1, "once, not once per turn");
 }
 
+/// The kernel is told where the adapter is, and what it answers goes to the chip.
+#[test]
+fn address_is_asked_by_port() {
+    for port in [1, 2] {
+        let b = Bench::on(port, Chip::default(), |controller, path| Some([2, 7, 7, controller, path as u8, (path >> 8) as u8]));
+        assert_eq!(NetFunction::mac(&*b.net.borrow()), [2, 7, 7, 0, port as u8, 0]);
+        assert_eq!(b.reg(ADDRH), u16::from_le_bytes([port as u8, 0]) as u32);
+    }
+}
+
+#[test]
+fn tree_address_wins() {
+    use azos_usb::class::net::address;
+    let own = [0xfe; 6];
+    assert_eq!(address(Some(MAC), || panic!("the tree has one")), Some(MAC));
+    for unusable in [None, Some([0; 6]), Some([1, 2, 3, 4, 5, 6])] {
+        assert_eq!(address(unusable, || Some(own)), Some(own));
+    }
+    assert_eq!(address(None, || None), None);
+}
+
+/// An address is never made up here: the adapter stays down.
+#[test]
+fn no_address_no_adapter() {
+    let b = Bench::on(1, Chip::default(), |_, _| None);
+    assert_eq!(b.state(), State::Failed(Fail::NoAddress));
+    assert!(!NetFunction::is_ready(&*b.net.borrow()));
+}
+
 #[test]
 fn a_vendor_interface_of_another_chip_is_not_taken() {
     let rig = Rig::new();
-    let mut s = Smsc95xx::new(rig.hw.mem(), rig.hw.clock(), u64::MAX, &rig.rings[..], MAC);
+    let mut s = Smsc95xx::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..], |_, _| Some(MAC));
     let claim = azos_usb::Claim::new(1, 0, 1).0;
     assert_eq!(s.attach(claim, 0x0bda_8153, 0xff_00_00, 3 << 8 | 1).code, UNSUPPORTED, "a Realtek r8153");
     assert_eq!(s.attach(claim, (VID_SMSC as u32) << 16 | 0xec00, 0xff_00_ff, 3 << 8 | 1).code, OK);
@@ -391,7 +424,7 @@ fn the_adapter_makes_the_function_a_nic() {
     let chip = Rc::new(RefCell::new(Chip::default()));
     let mut rig = Rig::new();
     let nic = UsbNic::new(
-        Smsc95xx::new(crate::nic::SendMem(rig.hw.mem()), crate::nic::SendClock(rig.hw.clock()), u64::MAX, &rig.rings[..], MAC),
+        Smsc95xx::new(crate::nic::SendMem(rig.hw.mem()), crate::nic::SendClock(rig.hw.clock()), &rig.rings[..], |_, _| Some(MAC)),
         kick,
     );
     let dev = lan9514(&chip);

@@ -77,7 +77,7 @@ fn default_rows_resolve_to_the_documented_class_and_priority() {
     // Gate-only rows: the servers of `autorun`, one above it.
     #[cfg(feature = "ipc-endpoint-canary")]
     {
-        for (image, enabled) in [(b"VSSRV.ELF", azos_limits::USERSPACE_VSSRV), (b"EPSRV.ELF", azos_limits::USERSPACE_EPSRV)] {
+        for (image, enabled) in [(b"VSSRV.ELF", azos_topology::builder::VSSRV_ROW), (b"EPSRV.ELF", azos_limits::USERSPACE_EPSRV)] {
             if enabled { assert_eq!(applied(&t, image), ("soft_rt".into(), 16, 16)); }
             else { assert_eq!(t.row_sched(image), RowSched::NoRow); }
         }

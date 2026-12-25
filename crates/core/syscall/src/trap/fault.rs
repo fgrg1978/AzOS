@@ -6,9 +6,10 @@
 use azos_abi::fault::Access;
 use core::fmt;
 
-use azos_abi::exit_note::code as es;
+use azos_abi::exit_note::{fault_class, ExitNote, FaultClass, FaultKind, LimitKind};
 
 use super::Frame;
+use azos_arch_api::ras::{Action, HwError};
 use azos_syscall_api::services::{Cow, Demand, Disposition, FaultServices, KernelFault};
 
 /// Armed, the first kernel fault in the `SPAN` bytes before `resume` steps there. Anywhere else stays fatal.
@@ -81,12 +82,17 @@ fn report_user_fault<S: FaultServices<F>, F: Frame>(frame: &F, va: u64, write: b
     S::warn(format_args!("[PAGE FAULT] Killing user task"));
 }
 
-fn kill_user<S: FaultServices<F>, F: Frame>(frame: &F, status: i32) -> ! {
+fn kill_user<S: FaultServices<F>, F: Frame>(frame: &F, note: ExitNote) -> ! {
     // A split lock in a syscall arrives on the kernel's frame. Dump only what ring 3 did.
     if frame.came_from_user() {
-        S::crashdump(frame, status);
+        if let ExitNote::Faulted(kind) = note {
+            if fault_class(kind as u8) == FaultClass::Integrity {
+                S::integrity_fault(kind, frame.pc(), frame.fault_cause());
+            }
+        }
+        S::crashdump(frame, note.code());
     }
-    S::kill(status)
+    S::kill(note.code())
 }
 
 /// `set_panicked` first: every other CPU's timer then parks without feeding the watchdog.
@@ -139,7 +145,7 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
                     // Its own page after its own fork, and an empty allocator. The task still dies. A trap has nothing to hand back to ring 3. The log does not blame a pointer.
                     Cow::OutOfMemory => {
                         S::cow_oom(va);
-                        kill_user::<S, F>(frame, es::LIMIT_PAGES);
+                        kill_user::<S, F>(frame, ExitNote::Limit(LimitKind::Pages));
                     }
                     Cow::No => {}
                 }
@@ -153,12 +159,12 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             };
             match S::demand(space, va, access) {
                 Demand::Resolved => return,
-                // At its Domain's limit, not a bad pointer. The note is `Limit(Pages)`. Canary `mm-quota-as-segv-canary`: a `Faulted(Access)` death.
-                Demand::QuotaRefused if !cfg!(feature = "mm-quota-as-segv-canary") => {
-                    S::mm_quota(va);
-                    kill_user::<S, F>(frame, es::LIMIT_PAGES);
+                // Canary `demand-oom-as-segv-canary`: a `Faulted(Access)` death, as if the pointer were bad.
+                Demand::OutOfMemory if !cfg!(feature = "demand-oom-as-segv-canary") => {
+                    S::demand_oom(va);
+                    kill_user::<S, F>(frame, ExitNote::Limit(LimitKind::Pages));
                 }
-                Demand::QuotaRefused | Demand::No => {}
+                Demand::OutOfMemory | Demand::No => {}
             }
             // A write to a leaf the write-back cleaned, where the CPU keeps no dirty state: set it and retry.
             if write && S::dirty(space, va) {
@@ -170,7 +176,7 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             }
         }
         report_user_fault::<S, F>(frame, va, write);
-        kill_user::<S, F>(frame, es::FAULT_ACCESS);
+        kill_user::<S, F>(frame, ExitNote::Faulted(FaultKind::Access));
     }
     #[cfg(feature = "ktest")]
     if expected::take(frame) {
@@ -193,21 +199,56 @@ pub fn exception<S: FaultServices<F>, F: Frame>(frame: &mut F) {
     if expected::take(frame) {
         return;
     }
+    if let Some(e) = frame.hw_error() {
+        let e = give_up_copy::<S, F>(frame, e);
+        return hw_error::<S, F>(frame, e);
+    }
     match S::arch_exception(frame) {
         Disposition::Resume => return,
-        Disposition::Kill(status) => kill_user::<S, F>(frame, status),
+        Disposition::Kill(note) => kill_user::<S, F>(frame, note),
         Disposition::Fatal => fatal::<S, F>(frame, "unhandled trap", None),
         Disposition::Default => {}
     }
     if frame.came_from_user() {
-        if let Some(status) = frame.user_kill_status() {
-            // Kill that task only. No motor stop. The control loop is still running and did not ask for one.
-            if S::user_fault_report() {
-                S::print(frame, "user fault");
-                S::warn(format_args!("[TRAP] Killing user task '{}' (tid {})", S::task_name(), S::tid()));
-            }
-            kill_user::<S, F>(frame, status);
+        if let Some(kind) = frame.user_kill_status() {
+            end_task::<S, F>(frame, kind);
         }
     }
     fatal::<S, F>(frame, "unhandled trap", None)
+}
+
+/// Kill that task only. No motor stop. The control loop is still running and did not ask for one.
+fn end_task<S: FaultServices<F>, F: Frame>(frame: &F, kind: FaultKind) -> ! {
+    if S::user_fault_report() {
+        S::print(frame, "user fault");
+        S::warn(format_args!("[TRAP] Killing user task '{}' (tid {}): {:?}", S::task_name(), S::tid(), kind));
+    }
+    kill_user::<S, F>(frame, ExitNote::Faulted(kind))
+}
+
+/// An error met by the kernel's read of a task's memory is the task's loss, not the kernel's: the copy answers that it failed.
+#[cold]
+fn give_up_copy<S: FaultServices<F>, F: Frame>(frame: &mut F, e: HwError) -> HwError {
+    let Some(given_up) = e.give_up_copy() else { return e };
+    let Some(at) = S::user_copy_recovery(frame.pc()) else { return e };
+    frame.set_pc(at);
+    given_up
+}
+
+/// What every ISA does about one report ([`HwError::action`]). Returns when the interrupted code may go on. The frame is retired
+/// before the task ends: its memory goes back to the allocator then, and must not be handed out again.
+///
+/// Public for an ISA whose report has an entry of its own (x86_64's #MC). A report that ends the task must come on that task's
+/// kernel stack, with the machine-check state already cleared: this does not return, and schedules.
+#[cold]
+#[inline(never)]
+pub fn hw_error<S: FaultServices<F>, F: Frame>(frame: &F, e: HwError) {
+    let action = e.action();
+    if action == Action::Halt {
+        fatal::<S, F>(frame, "hardware error", None);
+    }
+    S::hw_error(frame.fault_cause(), &e);
+    if action == Action::EndTask {
+        end_task::<S, F>(frame, FaultKind::HardwareError);
+    }
 }

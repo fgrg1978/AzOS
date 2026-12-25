@@ -1,0 +1,18 @@
+[package]
+name = "azos_aml"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The ACPI namespace and an AML interpreter for the ring-3 ACPI service: a table is firmware code nobody checked, so every evaluation has a budget of steps, depth, memory and waiting, and reaches the machine only through a trait. no_std; tested on the host (tests/host/aml-tests). Standalone, not a member of the root workspace."
+
+[features]
+# A region access is not checked against the region's length: `region_bounds_hold` must fail.
+aml-region-unbounded-canary = []
+# No step budget: `endless_loop_runs_out` never ends (its watchdog fails it).
+aml-no-step-budget-canary = []
+
+[dependencies]
+
+# Standalone, like the userspace images (see Cargo.toml's exclude list).
+[workspace]

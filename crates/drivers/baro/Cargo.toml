@@ -5,7 +5,13 @@ edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
+[features]
+# Gate canary (drivers-tests' baro tests): the pressure steps multiply unchecked
+# again, so a corrupt calibration panics instead of reading 0 Pa.
+bmp280-unchecked-canary = []
+
 [dependencies]
+azos_decision = { workspace = true }
 azos_records = { workspace = true }
 azos_time = { workspace = true }
 azos_drv_bus = { workspace = true }

@@ -4,7 +4,7 @@
 
 use super::*;
 use azos_tpm::root::Binding;
-use azos_tpm::tpm::{Bound, CHAIN_BYTES, CHAIN_INDEX, COUNTER_BYTES, COUNTER_INDEX, FLOOR_ATTRS};
+use azos_tpm::tpm::{Bound, CHAIN_BYTES, CHAIN_INDEX, COUNTER_BYTES, COUNTER_INDEX, FLOOR_ANCHOR_INDEX, FLOOR_ATTRS, FLOOR_BANKS, FLOOR_MAX, KEY_FLOOR_INDEX, floor_bank, floor_spare};
 
 const LOADER_PCR: u8 = 4;
 const MASK: u32 = 1 << LOADER_PCR | 1 << FIRMWARE_PCR;
@@ -28,13 +28,13 @@ fn derived_auth(tag: &[u8], index: u32) -> Digest {
     sha(&[tag, &index.to_be_bytes()])
 }
 
-fn operate(t: &mut Tpm<Socket>) -> Result<(u32, u64, Digest), Error> {
+fn operate(t: &mut Tpm<Socket>, b: &Binding) -> Result<(u32, u64, Digest), Error> {
     t.with_nv(&mut seeded(), |s| {
         assert_eq!((s.floor_read(FLOOR_INDEX)?, s.counter_read(COUNTER_INDEX)?), (0, 0));
         assert_eq!(s.chain_read(CHAIN_INDEX)?, [0; 32]);
-        assert_eq!(s.floor_raise(FLOOR_INDEX, MASK, 3)?, 3);
-        assert_eq!(s.floor_raise(FLOOR_INDEX, MASK, 2)?, 3);
-        assert_eq!(s.floor_raise(FLOOR_INDEX, MASK, 5)?, 5);
+        assert_eq!(s.floor_raise(FLOOR_INDEX, b, 3)?, 3);
+        assert_eq!(s.floor_raise(FLOOR_INDEX, b, 2)?, 3);
+        assert_eq!(s.floor_raise(FLOOR_INDEX, b, 5)?, 5);
         let first = s.counter_increment(COUNTER_INDEX, MASK)?;
         assert_eq!(s.counter_increment(COUNTER_INDEX, MASK)?, first + 1);
         s.chain_extend(CHAIN_INDEX, MASK, BUS_MARKER)?;
@@ -53,7 +53,7 @@ fn sealed_nv_ops_are_authenticated() {
     provision(t, &b);
     let chain = sha(&[&[0; 32], BUS_MARKER]);
     t.transport().watch = chain.to_vec();
-    let (floor, counter, anchor) = operate(t).unwrap();
+    let (floor, counter, anchor) = operate(t, &b).unwrap();
     assert_eq!((floor, anchor), (5, chain));
     assert_eq!(t.counter_read(COUNTER_INDEX, &[]), Ok(counter));
     let tap = t.transport();
@@ -79,7 +79,7 @@ fn old_derived_auth_is_refused() {
     assert_eq!(t.floor_read(FLOOR_INDEX, &[]), Ok(0));
     assert_eq!(t.chain_read(CHAIN_INDEX, &[]), Ok([0; 32]));
     assert_eq!(t.counter_read(COUNTER_INDEX, &[]), Ok(0));
-    assert_eq!(operate(t).map(|(f, ..)| f), Ok(5));
+    assert_eq!(operate(t, &b).map(|(f, ..)| f), Ok(5));
 }
 
 #[test]
@@ -111,9 +111,9 @@ fn changed_pcr_freezes_the_indexes() {
     let t = &mut sw.tpm;
     let b = binding(t);
     provision(t, &b);
-    operate(t).unwrap();
+    operate(t, &b).unwrap();
     t.pcr_extend(LOADER_PCR, &[0x78; 32]).unwrap();
-    let result = t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, MASK, 6));
+    let result = t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 6));
     assert_eq!(result.map(|_| ()), Err(RC_POLICY_FAIL));
     let result = t.with_nv(&mut seeded(), |s| s.chain_extend(CHAIN_INDEX, MASK, BUS_MARKER));
     assert_eq!(result.map(|_| ()), Err(RC_POLICY_FAIL));
@@ -124,6 +124,280 @@ fn changed_pcr_freezes_the_indexes() {
         assert!(!b.rebound(t, index, kind), "the binding it was made at is not a changed one");
     }
     assert_eq!(t.floor_read(FLOOR_INDEX, &[]), Ok(5));
+}
+
+/// The OTA floors' anchor is its own index: it starts at zeros, each extend is over what it held, the security log's
+/// extends do not move it, and other PCRs freeze it.
+#[test]
+fn floor_anchor_stands_alone() {
+    let Some(mut sw) = Swtpm::start("nv-floor-anchor") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    provision(t, &b);
+    assert_eq!(b.provision(t, FLOOR_ANCHOR_INDEX, Bound::Chain), Ok(Adopted::Owner));
+    let (one, two) = ([0x11; 32], [0x22; 32]);
+    let anchors = t.with_nv(&mut seeded(), |s| {
+        let (fresh, _) = s.chain_read_adopted(FLOOR_ANCHOR_INDEX, &b)?;
+        s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, &one)?;
+        s.chain_extend(CHAIN_INDEX, MASK, BUS_MARKER)?;
+        s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, &two)?;
+        Ok((fresh, s.chain_read(FLOOR_ANCHOR_INDEX)?))
+    });
+    let after = sha(&[&sha(&[&[0; 32], &one]), &two]);
+    assert_eq!(anchors.map(|(v, _)| v), Ok(([0; 32], after)));
+    t.pcr_extend(LOADER_PCR, &[0x78; 32]).unwrap();
+    let moved = t.with_nv(&mut seeded(), |s| s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, &one));
+    assert_eq!(moved.map(|_| ()), Err(RC_POLICY_FAIL));
+    assert_eq!(t.chain_read(FLOOR_ANCHOR_INDEX, &[]), Ok(after));
+}
+
+/// `TPM2_NV_UndefineSpace` with the owner's empty password: anyone who can send TPM commands can.
+fn owner_undefines(t: &mut Tpm<Socket>, index: u32) {
+    let cmd = [&[0x80, 2, 0, 0, 0, 31, 0, 0, 1, 0x22, 0x40, 0, 0, 1][..], &index.to_be_bytes(),
+        &[0, 0, 0, 9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0]].concat();
+    let mut rsp = [0; 64];
+    let n = t.transport().transmit(&cmd, &mut rsp, Duration::Medium).unwrap();
+    assert_eq!(rsp[6..10], [0; 4], "undefine {index:#x}: {:x?}", &rsp[..n]);
+}
+
+/// A floor goes on past the 64 levels of one index: the next one is defined before the first fills, and the level never
+/// goes back. A full index whose continuation somebody undefined, or undefined and defined again exactly as it was, is
+/// refused instead of read as the lower floor.
+#[test]
+fn floor_rises_past_one_index() {
+    let Some(mut sw) = Swtpm::start("nv-floor-banks") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    provision(t, &b);
+    let raise = |t: &mut Tpm<Socket>, to| t.with_nv(&mut seeded(), |s| {
+        s.floor_raise(FLOOR_INDEX, &b, to)?;
+        s.floor_read_adopted(FLOOR_INDEX, &b)
+    }).map(|(v, _)| v);
+    assert_eq!(raise(t, 63), Ok((63, Adopted::Owner)));
+    let second = floor_bank(FLOOR_INDEX, 1);
+    assert!(t.nv_read_public(second).is_err(), "defined only when it is needed");
+    let read = |t: &mut Tpm<Socket>| t.with_nv(&mut seeded(), |s| s.floor_read_adopted(FLOOR_INDEX, &b)).map(|(v, _)| v.0);
+    let lost = |t: &mut Tpm<Socket>| {
+        owner_undefines(t, second);
+        assert_eq!(read(t), Err(Error::Integrity), "undefined");
+        assert_eq!(b.provision(t, second, Bound::Floor), Ok(Adopted::Owner));
+        assert_eq!(read(t), Err(Error::Integrity), "defined again as it was");
+        assert_eq!(raise(t, FLOOR_MAX), Err(Error::Integrity), "and a raise does not heal it");
+    };
+    for (to, now) in [(64, 64), (65, 65), (10, 65), (126, 126), (127, 127), (128, 128), (200, 200), (FLOOR_MAX, FLOOR_MAX)] {
+        assert_eq!(raise(t, to), Ok((now, Adopted::Owner)), "raise to {to}");
+    }
+    assert_eq!(raise(t, FLOOR_MAX + 1), Err(Error::BadArgument));
+    lost(t);
+    let Some(mut sw) = Swtpm::start("nv-floor-edge") else { return };
+    let t = &mut sw.tpm;
+    binding(t);
+    provision(t, &b);
+    assert_eq!(raise(t, 64), Ok((64, Adopted::Owner)), "exactly full: the next one is open and holds nothing yet");
+    lost(t);
+}
+
+/// The level a floor index has for the boot that takes it over: `(level, moved, frozen)`.
+fn carry(t: &mut Tpm<Socket>, index: u32, b: &Binding) -> Result<Option<(u32, bool, bool)>, Error> {
+    t.with_nv(&mut seeded(), |s| s.floor_carry(index, b)).map(|(c, _)| c.map(|c| (c.level(), c.moved, c.frozen)))
+}
+
+/// The bound PCRs after an update of the loader or the kernel.
+fn updated(t: &mut Tpm<Socket>) -> Binding {
+    t.pcr_extend(LOADER_PCR, &[0x78; 32]).unwrap();
+    Binding::read(t, MASK, KERNEL_STAGES).unwrap()
+}
+
+/// A loader or kernel update moves the bound PCRs: the floor goes over to the new values at the level it held, bit for
+/// bit, and rises from there.
+/// **Mutant** `tpm-carry-drops-level`: red.
+#[test]
+fn moved_pcrs_carry_the_floor() {
+    let Some(mut sw) = Swtpm::start("nv-carry") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    assert_eq!(carry(t, FLOOR_INDEX, &b), Ok(None), "nothing to take over yet");
+    provision(t, &b);
+    operate(t, &b).unwrap();
+    assert_eq!(carry(t, FLOOR_INDEX, &b), Ok(Some((5, false, false))), "the binding did not change");
+    let moved = updated(t);
+    assert_eq!(carry(t, FLOOR_INDEX, &moved), Ok(Some((5, true, false))));
+    assert_eq!(moved.provision(t, FLOOR_INDEX, Bound::Floor), Ok(Adopted::Owner));
+    let again = updated(t);
+    let unseeded = t.with_nv(&mut |_| false, |s| s.floor_carry(FLOOR_INDEX, &again));
+    assert_eq!(unseeded.map(|_| ()), Err(Error::NoEntropy), "what the bus says without a session is not carried");
+    assert_eq!(carry(t, FLOOR_INDEX, &again), Ok(Some((5, true, false))), "and nothing was undefined for it");
+    assert!(t.nv_read_public(floor_spare(FLOOR_INDEX)).is_err(), "the spare index is gone");
+    let raised = t.with_nv(&mut seeded(), |s| {
+        assert_eq!(s.floor_read(FLOOR_INDEX)?, 5);
+        s.floor_raise(FLOOR_INDEX, &again, 6)
+    });
+    assert_eq!(raised.map(|(v, _)| v), Ok(6));
+}
+
+/// Power lost after each command that changes an index: whatever kernel starts next, the updated one, the old one or a third,
+/// the floor is the level it was, and that boot ends the move.
+/// **Mutants** `tpm-carry-undefines-first`, `tpm-carry-spare-ignored`: red.
+#[test]
+fn a_cut_keeps_the_floor() {
+    let mut cuts = 0;
+    for next in ["updated", "old", "third"] {
+        for cut in 0.. {
+            let Some(mut sw) = Swtpm::start("nv-carry-cut") else { return };
+            let b = binding(&mut sw.tpm);
+            provision(&mut sw.tpm, &b);
+            operate(&mut sw.tpm, &b).unwrap();
+            let moved = updated(&mut sw.tpm);
+            sw.tpm.transport().fault = Some(Fault::CutAfter(cut));
+            let _ = carry(&mut sw.tpm, FLOOR_INDEX, &moved);
+            let whole = sw.tpm.transport().fault.take() != Some(Fault::Cut);
+            sw.reboot();
+            let t = &mut sw.tpm;
+            let mut now = binding(t);
+            for _ in 0..["old", "updated", "third"].iter().position(|n| *n == next).unwrap() {
+                now = updated(t);
+            }
+            let case = format!("{next} kernel after {cut} commands");
+            assert_eq!(carry(t, FLOOR_INDEX, &now).unwrap().map(|(level, _, frozen)| (level, frozen)), Some((5, false)), "{case}");
+            assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_read_adopted(FLOOR_INDEX, &now)).unwrap().0.0, 5, "{case}");
+            assert!(t.nv_read_public(floor_spare(FLOOR_INDEX)).is_err(), "{case}");
+            if whole {
+                break;
+            }
+            cuts += 1;
+        }
+    }
+    assert!(cuts >= 3 * 6, "{cuts} cuts");
+}
+
+/// An index the platform made undeletable, and one whose owner has a password, still say their level: it holds, nothing
+/// raises it, and nothing is lost trying.
+/// **Mutant** `tpm-carry-fixed-lost`: red.
+#[test]
+fn fixed_floor_still_holds() {
+    for password in [false, true] {
+        let Some(mut sw) = Swtpm::start("nv-carry-fixed") else { return };
+        let t = &mut sw.tpm;
+        let b = binding(t);
+        if password {
+            provision(t, &b);
+        } else {
+            let policy = b.nv_policy(Bound::Floor).unwrap();
+            assert_eq!(t.nv_create_undeletable(FLOOR_INDEX, Bound::Floor.attrs(), FLOOR_BYTES, &[], &policy), Ok(Adopted::Undeletable));
+        }
+        t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 5)).unwrap();
+        if password {
+            t.with_nv(&mut seeded(), |s| s.owner_change_auth(Auth::Password(&[]), &[0x22; 32])).unwrap();
+        }
+        let moved = updated(t);
+        for _ in 0..2 {
+            assert_eq!(carry(t, FLOOR_INDEX, &moved), Ok(Some((5, true, true))), "password {password}");
+        }
+        assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_read(FLOOR_INDEX)).unwrap().0, 5);
+        assert!(t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &moved, 6)).is_err());
+    }
+}
+
+/// A floor of 200 is in four indexes: an update takes them all over, marks included, and power lost anywhere in it leaves a
+/// floor of 200 for the boot after.
+/// **Mutant** `tpm-carry-first-bank-only`: red.
+#[test]
+fn every_bank_is_carried() {
+    let banks = |t: &mut Tpm<Socket>, b: &Binding| t.with_nv(&mut seeded(), |s| s.floor_carry_banks(FLOOR_INDEX, b)).map(|(c, _)| c);
+    for cut in (0..=24).step_by(3) {
+        let Some(mut sw) = Swtpm::start("nv-carry-banks") else { return };
+        let b = binding(&mut sw.tpm);
+        provision(&mut sw.tpm, &b);
+        sw.tpm.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 200)).unwrap();
+        let moved = updated(&mut sw.tpm);
+        sw.tpm.transport().fault = Some(Fault::CutAfter(cut));
+        let _ = banks(&mut sw.tpm, &moved);
+        let whole = sw.tpm.transport().fault.take() != Some(Fault::Cut);
+        assert_eq!(whole, cut == 24, "six commands for each index");
+        sw.reboot();
+        let t = &mut sw.tpm;
+        binding(t);
+        let now = updated(t);
+        let c = banks(t, &now).unwrap().unwrap();
+        assert_eq!((c.level, c.whole, c.frozen), (200, true, false), "cut after {cut}");
+        assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_read_adopted(FLOOR_INDEX, &now)).unwrap().0, (200, Adopted::Owner));
+        assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &now, 201)).unwrap().0, 201);
+    }
+}
+
+/// Whichever index of a floor is undefined, the others contradict it and prove a lower bound, and the way back puts the
+/// floor in order at that level, from where it rises. A floor in one index has nothing to contradict it.
+/// **Mutants** `tpm-floor-bank-late`, `tpm-floor-bank-unread`, `tpm-floor-reopen-unfilled`: red.
+#[test]
+fn undefined_bank_has_way_back() {
+    for (floor, bank, proven) in [(200, 0, 200), (200, 1, 200), (200, 3, 190), (64, 1, 64), (100, 1, 64), (100, 0, 100)] {
+        for defined_again in [false, true] {
+            let Some(mut sw) = Swtpm::start("nv-floor-back") else { return };
+            let t = &mut sw.tpm;
+            let b = binding(t);
+            provision(t, &b);
+            t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, floor)).unwrap();
+            owner_undefines(t, floor_bank(FLOOR_INDEX, bank));
+            if defined_again || bank == 0 {
+                b.provision(t, floor_bank(FLOOR_INDEX, bank), Bound::Floor).unwrap();
+            }
+            let case = format!("{floor}, bank {bank}, {defined_again}");
+            let state = |t: &mut Tpm<Socket>| t.with_nv(&mut seeded(), |s| s.floor_state(FLOOR_INDEX, &b)).unwrap().0;
+            assert_eq!((state(t).level, state(t).whole), (proven, false), "{case}");
+            assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_reopen(FLOOR_INDEX, &b)).unwrap().0, proven, "{case}");
+            assert_eq!((state(t).level, state(t).whole), (proven, true), "{case}");
+            assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 201)).unwrap().0, 201, "{case}");
+            assert_eq!((state(t).level, state(t).whole), (201, true), "{case}");
+        }
+    }
+    let Some(mut sw) = Swtpm::start("nv-floor-two") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    provision(t, &b);
+    t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 200)).unwrap();
+    owner_undefines(t, FLOOR_INDEX);
+    owner_undefines(t, floor_bank(FLOOR_INDEX, 1));
+    b.provision(t, FLOOR_INDEX, Bound::Floor).unwrap();
+    let state = t.with_nv(&mut seeded(), |s| s.floor_state(FLOOR_INDEX, &b)).unwrap().0;
+    assert_eq!((state.level, state.whole), (200, false), "the first is empty, the second missing, the others say it");
+    assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_reopen(FLOOR_INDEX, &b)).unwrap().0, 200);
+    let Some(mut sw) = Swtpm::start("nv-floor-one") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    provision(t, &b);
+    t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 40)).unwrap();
+    owner_undefines(t, FLOOR_INDEX);
+    b.provision(t, FLOOR_INDEX, Bound::Floor).unwrap();
+    assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_read_adopted(FLOOR_INDEX, &b)).unwrap().0.0, 0, "advisory");
+}
+
+/// A raise that opened the bank after and was cut leaves a floor that is whole at the old level.
+#[test]
+fn opened_bank_alone_is_whole() {
+    let Some(mut sw) = Swtpm::start("nv-floor-cut") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    provision(t, &b);
+    t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 40)).unwrap();
+    b.provision(t, floor_bank(FLOOR_INDEX, 1), Bound::Floor).unwrap();
+    for marked in [false, true] {
+        if marked {
+            t.with_nv(&mut seeded(), |s| s.floor_raise(floor_bank(FLOOR_INDEX, 1), &b, 1)).unwrap();
+        }
+        assert_eq!(t.with_nv(&mut seeded(), |s| s.floor_read_adopted(FLOOR_INDEX, &b)).unwrap().0.0, 40, "marked {marked}");
+    }
+}
+
+#[test]
+fn floor_banks_are_all_different() {
+    let floors = [&[FLOOR_INDEX][..], &KEY_FLOOR_INDEX].concat();
+    let mut all: Vec<u32> = floors.iter().flat_map(|&i| (0..FLOOR_BANKS).map(move |n| floor_bank(i, n))).collect();
+    all.extend([SECRET_INDEX, CHAIN_INDEX, COUNTER_INDEX, FLOOR_ANCHOR_INDEX]);
+    let count = all.len();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), count);
+    assert!(all.iter().all(|i| (0x0100_0000..0x01c0_0000).contains(i)), "the owner range");
 }
 
 #[test]
@@ -146,11 +420,11 @@ fn tampered_nv_response_is_refused() {
     let t = &mut sw.tpm;
     let b = binding(t);
     provision(t, &b);
-    operate(t).unwrap();
+    operate(t, &b).unwrap();
     for (to, cc) in (6..).zip([wire::CC_NV_READ, wire::CC_NV_EXTEND]) {
         t.transport().fault = Some(Fault::Tamper(cc));
         let result = t.with_nv(&mut seeded(), |s| {
-            s.floor_raise(FLOOR_INDEX, MASK, to)?;
+            s.floor_raise(FLOOR_INDEX, &b, to)?;
             s.counter_increment(COUNTER_INDEX, MASK)?;
             s.chain_extend(CHAIN_INDEX, MASK, BUS_MARKER)?;
             s.floor_read(FLOOR_INDEX)
@@ -166,9 +440,9 @@ fn dropped_write_is_not_taken() {
     let t = &mut sw.tpm;
     let b = binding(t);
     provision(t, &b);
-    operate(t).unwrap();
+    operate(t, &b).unwrap();
     t.transport().fault = Some(Fault::Drop(wire::CC_NV_SET_BITS));
-    let raised = t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, MASK, 6));
+    let raised = t.with_nv(&mut seeded(), |s| s.floor_raise(FLOOR_INDEX, &b, 6));
     assert_eq!(raised.map(|_| ()), Err(Error::Integrity), "the answer was forged and the floor did not move");
     t.transport().fault = Some(Fault::Drop(wire::CC_NV_INCREMENT));
     let before = t.counter_read(COUNTER_INDEX, &[]).unwrap();
@@ -223,7 +497,7 @@ fn written_index_never_reads_zero() {
     let t = &mut sw.tpm;
     let b = binding(t);
     provision(t, &b);
-    operate(t).unwrap();
+    operate(t, &b).unwrap();
     t.transport().fault = Some(Fault::Unwritten);
     let result = t.with_nv(&mut seeded(), |s| s.floor_read(FLOOR_INDEX));
     assert_eq!(result, Ok((5, true)));

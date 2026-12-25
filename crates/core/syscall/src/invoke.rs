@@ -13,7 +13,7 @@ use azos_abi::invoke::{
     DOMAIN_SUP_GIVE_UP,
     DEVICE_IRQ_ACK, ENDPOINT_DERIVE, ENDPOINT_JOIN, ENDPOINT_LEAVE, EndpointDerive,
     DOMAIN_MPROTECT, DOMAIN_SET_CLEAR_TID, DOMAIN_SET_THREAD_POINTER, DOMAIN_UPTIME, DOMAIN_VDSO_MAP, DOMAIN_WAIT,
-    MEMOBJ_ACQUIRE, MEMOBJ_END_DROP, MEMOBJ_RESTORE,
+    MEMOBJ_ACQUIRE, MEMOBJ_DESCRIBE, MEMOBJ_END_DROP, MEMOBJ_RESTORE,
     PORT_BIND, PORT_DESTROY, PORT_POLL,
     DOMAIN_CREATE_ENDPOINT, DOMAIN_CREATE_PORT, DOMAIN_PLEDGE, DOMAIN_SET_FILTER,
     DOMAIN_SUBREAPER,
@@ -54,6 +54,7 @@ pub(crate) fn errno_cap(e: CapError) -> i64 {
         CapError::Contained => crate::handlers::E_CONTAINED,
         CapError::Spent | CapError::OverQuota => Status::Quota.to_syscall_ret(),
         CapError::NoSpace => Status::TableFull.to_syscall_ret(),
+        CapError::TooDeep => Status::TooDeep.to_syscall_ret(),
     }
 }
 
@@ -84,7 +85,7 @@ pub(crate) const fn class_op(t: CapType, class: u8) -> u16 {
 /// not looked at.
 #[inline(always)]
 fn desc_unused_zero(d: &MsgDesc) -> bool {
-    cfg!(feature = "invoke-desc-unused-canary") || (d.flags == 0 && d.badge == 0 && d.endpoint == 0 && d.deadline == 0 && d.clock_id == 0)
+    cfg!(feature = "invoke-desc-unused-canary") || (d.flags == 0 && d.badge == 0 && d.endpoint == 0 && d.deadline == 0 && d.clock_id == 0 && d.request == 0)
 }
 
 /// The answer to an op of the handle's kind that this kernel does not have:
@@ -338,6 +339,10 @@ fn domain_self_op(c: &mut Call) -> i64 {
             rc
         },
         azos_abi::invoke::DOMAIN_INFO => crate::domain_cap::own_info(c),
+        azos_abi::invoke::DOMAIN_MEMORY => match azos_sched::scheduler::current_domain() {
+            Some(key) => crate::domain_cap::memory(key, w),
+            None => Status::CapStale.to_syscall_ret(),
+        },
         DOMAIN_NET_GETIP => crate::handlers::sys_net_getip(),
         DOMAIN_SOCKET => crate::handlers::sys_socket_typed(w[0], w[1], w[2]),
         DOMAIN_UPTIME => {
@@ -347,7 +352,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
         }
         azos_abi::invoke::DOMAIN_LABEL => {
             let key = azos_sched::idx_for_tid(c.tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-            c.rep[0] = azos_sched::domain::label(key);
+            c.rep[0] = azos_sched::domain::launch_id(key);
             c.nrep = 1;
             0
         }
@@ -411,6 +416,7 @@ fn port_op(c: &mut Call) -> i64 {
     match c.op {
         PORT_POLL => crate::ipc_handlers::sys_port_poll_typed(h, c.w[0]),
         PORT_BIND if c.w[0] & 0xFF == azos_abi::syscall_nr::PORT_SRC_IRQ => port_bind_irq(c),
+        PORT_BIND if c.w[0] & 0xFF == azos_abi::syscall_nr::PORT_SRC_MSI => port_bind_msi(c),
         PORT_BIND => crate::ipc_handlers::sys_port_bind_typed(h, c.w[0], c.w[1], c.w[2], c.w[3]),
         PORT_DESTROY => crate::ipc_handlers::sys_port_destroy_typed(h),
         _ => UNKNOWN_OP,
@@ -428,12 +434,19 @@ fn irq_op(c: &mut Call) -> i64 {
     // An ACK is not a write to anything outside: a contained program keeps
     // its drivers' lines.
     let ack = azos_caps::cap_store::with_table(c.tid, |t| {
-        use azos_ipc::irq_bind::{irq_ack_msi, split_resource, Ack, MSI_LINE};
+        use azos_ipc::irq_bind::{irq_ack_message, irq_ack_msi, split_resource, Ack, MSI_LINE};
         // A wrap sweep must also wait for an ACK that already read its cap.
         let resource = t.get_op_uncontained(line, CapPerms::READ, c.op)?;
         let (irq, generation) = split_resource(resource);
         if irq & MSI_LINE == 0 {
             return Ok((crate::handlers::sys_irq_ack(irq, generation), Some(irq)));
+        }
+        if generation != 0 {
+            return Ok((match irq_ack_message(generation) {
+                Ok(Ack::Unmask) => 0,
+                Ok(Ack::Held) => 1,
+                Ok(Ack::NotBound) | Err(_) => Status::CapStale.to_syscall_ret(),
+            }, None));
         }
         let rc = match irq_ack_msi(irq, c.tid) {
             Ack::NotBound => Status::NotFound.to_syscall_ret(),
@@ -465,17 +478,7 @@ fn irq_op(c: &mut Call) -> i64 {
 /// `Device`), as it is for `DEVICE_IRQ_ACK`: a profile that lists `PORT_BIND`
 /// for its rings or timers does not bind interrupt lines by it.
 fn port_bind_irq(c: &mut Call) -> i64 {
-    use azos_abi::invoke::CLASS_DRIVER;
-    let kind = azos_abi::cap::CapKind::Device as u8;
-    match azos_sched::scheduler::current_op_verdict(kind, CLASS_DRIVER) {
-        azos_sched::filter::FilterVerdict::Deny | azos_sched::filter::FilterVerdict::Personality => {
-            crate::handlers::seccomp_deny_op_kill(op(azos_abi::cap::CapKind::Device, CLASS_DRIVER, 0));
-        }
-        azos_sched::filter::FilterVerdict::Audit => {
-            crate::handlers::record_seccomp_audit(azos_abi::syscall_nr::SYS_INVOKE as u16)
-        }
-        azos_sched::filter::FilterVerdict::Allow => {}
-    }
+    driver_class_gate();
     use azos_abi::syscall_nr::PORT_BIND_F_REMOVE;
     use azos_ipc::port::PortCapError;
     enum Refusal {
@@ -508,6 +511,57 @@ fn port_bind_irq(c: &mut Call) -> i64 {
         }
         Some(Ok((irq, _))) if flags != 0 => crate::handlers::sys_irq_unbind(c.tid, irq),
         Some(Ok((irq, port))) => crate::handlers::sys_irq_bind(c.tid, line.raw(), irq, port, w[2], w[3]),
+    }
+}
+
+/// The image's profile is asked for the driver class of a `Device`: a profile that lists `PORT_BIND` for its rings or timers
+/// binds no interrupt by it. A denial does not return.
+fn driver_class_gate() {
+    use azos_abi::invoke::CLASS_DRIVER;
+    let kind = azos_abi::cap::CapKind::Device as u8;
+    match azos_sched::scheduler::current_op_verdict(kind, CLASS_DRIVER) {
+        azos_sched::filter::FilterVerdict::Deny | azos_sched::filter::FilterVerdict::Personality => {
+            crate::handlers::seccomp_deny_op_kill(op(azos_abi::cap::CapKind::Device, CLASS_DRIVER, 0));
+        }
+        azos_sched::filter::FilterVerdict::Audit => {
+            crate::handlers::record_seccomp_audit(azos_abi::syscall_nr::SYS_INVOKE as u16)
+        }
+        azos_sched::filter::FilterVerdict::Allow => {}
+    }
+}
+
+/// [`PORT_BIND`] of a PCI function's message (`PORT_SRC_MSI`): `w1` the function's handle (`WRITE`), `w2` the key, `w3` the vector
+/// in the high half and the CPU in the low one. Port and function are resolved in one hold of the caller's table. The answer
+/// is the binding's handle, as a line's: no message is told.
+fn port_bind_msi(c: &mut Call) -> i64 {
+    use azos_abi::syscall_nr::PORT_BIND_F_REMOVE;
+    driver_class_gate();
+    let w = c.w;
+    let flags = w[0] & !0xFF;
+    let Some(dev) = crate::caps::open_handle(c.tid, w[1]).ok().map(Cap::<targets::Mmio>::from_raw) else {
+        return Status::Invalid.to_syscall_ret();
+    };
+    if flags & !PORT_BIND_F_REMOVE != 0 || (flags != 0 && (w[2] != 0 || w[3] as u32 != 0)) {
+        return Status::Invalid.to_syscall_ret();
+    }
+    let port: Cap<targets::Port> = Cap::from_raw(CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
+    let seed = dev.raw();
+    let resolved = azos_caps::cap_store::with_table(c.tid, |t| -> Result<(u32, u32), (CapError, bool)> {
+        let r = t.get_op(port, CapPerms::WRITE, PORT_BIND).map_err(|e| (e, false))?;
+        // A message the function sends is a write of its own: containment refuses a new one, as it does its memory.
+        let op = class_op(ty::MMIO, azos_abi::invoke::CLASS_DRIVER);
+        let d = if flags == 0 { t.get_op(dev, CapPerms::WRITE, op) } else { t.get_op_uncontained(dev, CapPerms::WRITE, op) };
+        Ok((d.map_err(|e| (e, true))?, r))
+    });
+    match resolved {
+        None => Status::CapStale.to_syscall_ret(),
+        Some(Err((e, false))) => crate::ipc_handlers::errno_for_port_err(azos_ipc::port::PortCapError::Cap(e)),
+        Some(Err((e, true))) => {
+            crate::handlers::note_typed_denial_for(c.tid, ty::MMIO, e);
+            errno_cap(e)
+        }
+        Some(Ok((dev, _))) if flags != 0 => crate::handlers::sys_msi_unbind(c.tid, dev, w[3]),
+        Some(Ok((dev, port))) => crate::handlers::sys_msi_bind(c.tid, seed, dev, port, w[2], w[3]),
     }
 }
 
@@ -622,6 +676,14 @@ fn memobj_op(c: &mut Call) -> i64 {
         MEMOBJ_ACQUIRE => crate::ipc_handlers::sys_shm_acquire_typed(h, c.w[0]),
         MEMOBJ_END_DROP => crate::ipc_handlers::sys_shm_end_drop_typed(h, c.w[0]),
         MEMOBJ_RESTORE => crate::ipc_handlers::sys_shm_restore_typed(h),
+        MEMOBJ_DESCRIBE => match crate::ipc_handlers::shm_describe(h) {
+            Ok(words) => {
+                c.rep[..words.len()].copy_from_slice(&words);
+                c.nrep = words.len();
+                0
+            }
+            Err(e) => e,
+        },
         _ => UNKNOWN_OP,
     }
 }

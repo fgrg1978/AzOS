@@ -19,7 +19,7 @@ fn race(w: &Window, op: u16, make: fn() -> i32, len: u32) -> (i32, i32) {
     let req = azos_abi::net::ConnectReq::new(to, u64::MAX).to_bytes();
     unsafe { (&mut (*ring).data_buf)[..req.len()].copy_from_slice(&req) };
     w.arm(old, make);
-    let (_, c) = unsafe { submit(cap, ring, SqEntry { param3, ..sqe(op, param0, 0, len) }) };
+    let (_, c) = unsafe { submit(cap, ring, SqEntry { param3, ..sqe(op, param0.into(), 0, len) }) };
     (done(c).0, w.taken())
 }
 

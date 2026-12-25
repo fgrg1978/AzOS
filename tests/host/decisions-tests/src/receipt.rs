@@ -31,6 +31,7 @@ fn sentinel() -> ProvenanceRecord {
     p.node_id = 0x8182_8384;
     p.signer = 0x9192;
     p.present = 0x01FF;
+    p.launch = 0xF1F2_F3F4_F5F6_F7F8;
     p.cite_count = 0xB1;
     p.site = 0xB2;
     p.cites[0] = Cite { stream: 0xC1C2, pad0: 0, generation: 0xC3C4_C5C6, seq: 0xC7C8_C9CA, pad1: 0, ts_ns: 0xCBCC_CDCE_CFD0_D1D2 };
@@ -42,8 +43,8 @@ fn sentinel() -> ProvenanceRecord {
 /// **Canary.** Swap two encoder offsets: the field the assertion names goes red.
 #[test]
 fn receipt_full_form_matches_the_design_table() {
-    assert_eq!((PROVENANCE_SIZE, PROVENANCE_WORDS, PROVENANCE_VERSION), (152, 19, 1));
-    assert_eq!(core::mem::size_of::<ProvenanceRecord>(), 152);
+    assert_eq!((PROVENANCE_SIZE, PROVENANCE_WORDS, PROVENANCE_VERSION), (160, 20, 0x11));
+    assert_eq!(core::mem::size_of::<ProvenanceRecord>(), 160);
     let b = sentinel().to_bytes();
     assert_eq!((b[0], b[1], b[2], b[3]), (0x11, 0x22, PROVENANCE_VERSION, 0x33));
     assert_eq!(le32(&b, 4), 0x3344_5566);
@@ -61,7 +62,7 @@ fn receipt_full_form_matches_the_design_table() {
     assert_eq!((le16(&b, 104), le16(&b, 106), le32(&b, 108), le32(&b, 112), le32(&b, 116)), (0xC1C2, 0, 0xC3C4_C5C6, 0xC7C8_C9CA, 0));
     assert_eq!(le64(&b, 120), 0xCBCC_CDCE_CFD0_D1D2);
     assert_eq!((le16(&b, 128), le32(&b, 132), le32(&b, 136)), (0xE1E2, 0xE3E4_E5E6, 0xE7E8_E9EA));
-    assert_eq!(le64(&b, 144), 0xEBEC_EDEE_EFF0_F1F2);
+    assert_eq!((le64(&b, 144), le64(&b, 152)), (0xEBEC_EDEE_EFF0_F1F2, 0xF1F2_F3F4_F5F6_F7F8));
     // The struct is the wire: no field moves without the table.
     assert_eq!(offset_of!(ProvenanceRecord, subject), 4);
     assert_eq!(offset_of!(ProvenanceRecord, seq), 8);
@@ -75,7 +76,7 @@ fn receipt_full_form_matches_the_design_table() {
     assert_eq!(offset_of!(ProvenanceRecord, topology_row_id), 88);
     assert_eq!(offset_of!(ProvenanceRecord, signer), 96);
     assert_eq!(offset_of!(ProvenanceRecord, present), 98);
-    assert_eq!(offset_of!(ProvenanceRecord, cites), 104);
+    assert_eq!((offset_of!(ProvenanceRecord, cites), offset_of!(ProvenanceRecord, launch)), (104, 152));
 }
 
 /// **Canary.** Order two words of `to_words` differently from the bytes: the word loop goes red.
@@ -98,7 +99,7 @@ fn receipt_decoder_refuses_another_version_and_reserved_bytes() {
     for v in [0u8, 2, 3, 255] {
         let mut b = good;
         b[2] = v;
-        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 0), record: (v & 0xF, v >> 4) }), "version {v}");
+        assert_eq!(ProvenanceRecord::from_bytes(&b), Err(ProvError::Version { form: "decision/full", reader: (1, 1), record: (v & 0xF, v >> 4) }), "version {v}");
     }
     let mut b = good;
     b[102] = origin::LAST + 1;

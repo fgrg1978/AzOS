@@ -5,7 +5,7 @@
 use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{rights::{Has, Read}, targets::{Domain, Launch}, Cap, CapRef};
-use azos_abi::invoke::{DOMAIN_INFO, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT};
+use azos_abi::invoke::{DomainMemory, DOMAIN_INFO, DOMAIN_MEMORY, DOMAIN_MEMORY_BYTES, DOMAIN_NARROW, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT};
 use azos_abi::syscall_nr::SYS_SPAWN_EX;
 use azos_abi::ushell::SpawnReq;
 use super::{invoke, syscall3};
@@ -13,11 +13,11 @@ use super::{invoke, syscall3};
 word64! {
 use azos_abi::call_error::StopError;
 use azos_abi::invoke::{DOMAIN_LABEL, DOMAIN_TASKINFO};
-use azos_abi::syscall_nr::SYS_STOP;
-use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, SPAWN_REQ_VERSION};
+use azos_abi::syscall_nr::{STOP_LOANS_LEFT, SYS_STOP};
+use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, STOP_WITHDRAW, SPAWN_REQ_VERSION};
 
-use super::caps::Names;
-use super::{has_nul, syscall5};
+use super::caps::{Names, Revoked};
+use super::{has_nul, syscall5, syscall_replies};
 }
 
 /// The kernel's name for a task. It confers nothing: stop and wait take the `Cap<Domain>`, and no call takes an id.
@@ -201,12 +201,46 @@ pub fn stop(task: impl Names<Domain>, how: Stop) -> Result<u32, StopError> {
         Err(stop_error(r))
     }
 }
+
+/// [`stop`] that also takes back all the Domain lent, once it ends: how many tasks were told, and whether all of it has ended. Ask
+/// again while it is [`Revoked::Pending`]: with nobody left to tell, the answer is 0 and what is still to end.
+#[inline(always)]
+pub fn stop_and_withdraw(task: impl Names<Domain>, how: Stop) -> Result<(u32, Revoked), StopError> {
+    let words = [task.name() as u64, how.how, u64::from(how.reason.word()), how.flags | STOP_WITHDRAW, 0, 0];
+    // SAFETY: `SYS_STOP` takes a handle and three numbers; it reads and writes no memory.
+    let (r, [owed, ..]) = unsafe { syscall_replies(SYS_STOP, words) };
+    if r < 0 {
+        return Err(stop_error(r));
+    }
+    let how_far = match owed {
+        0 => Revoked::Done,
+        STOP_LOANS_LEFT => Revoked::LoansLeft,
+        _ => Revoked::Pending,
+    };
+    Ok((r as u32, how_far))
+}
 }
 
 /// Ask the Domain `task` names (`WRITE`) to give `pages` back and keep running, and tell it it has `wait_ms` milliseconds (1 to `TRIM_WAIT_MS_MAX`). The Domain gets a `PORT_EVENT_TRIM` on the port it bound for its own pressure and sends no reply: its next pressure event shows what it released. `NotFound` when it has no such port, `Again` when that port's queue was full.
 #[inline(always)]
 pub fn trim(task: CapRef<'_, Domain>, pages: u32, wait_ms: u32) -> Result<(), DomainError> {
     let r = invoke(task.raw(), DOMAIN_TRIM, [u64::from(pages), u64::from(wait_ms), 0, 0]).0;
+    if r >= 0 {
+        Ok(())
+    } else {
+        Err(domain_error(r))
+    }
+}
+
+/// Hold the child Domain `task` names (`WRITE`) to `pages` frames of the running kernel's size, one way (`DOMAIN_NARROW`).
+/// The Domains it creates afterwards start with the same limit. `Denied` for a limit above the one in force, and nothing
+/// changes. `pages` is at least 1: the kernel reads 0 as "leave it", so 0 is refused here before the call.
+#[inline(always)]
+pub fn limit_pages(task: CapRef<'_, Domain>, pages: u32) -> Result<(), DomainError> {
+    if pages == 0 {
+        return Err(DomainError::Denied);
+    }
+    let r = invoke(task.raw(), DOMAIN_NARROW, [0, 0, u64::from(pages), 0]).0;
     if r >= 0 {
         Ok(())
     } else {
@@ -227,7 +261,7 @@ pub fn wait(task: CapRef<'_, Domain, impl Has<Read>>, timeout_ns: u64) -> Result
 
 word64! {
 /// The number that names a child's Domain in a log or a file name (`READ`), alive or ended, for as long as `task` is held.
-/// No other Domain gets it before a reboot, and no call takes it.
+/// No other Domain gets it, nor after a restart while the device keeps count of its boots, and no call takes it.
 #[inline(always)]
 pub fn label(task: CapRef<'_, Domain, impl Has<Read>>) -> Result<u64, DomainError> {
     label_of(task.raw())
@@ -279,6 +313,17 @@ pub fn own() -> Result<Own, DomainError> {
     }
     let limit = (w[1] >> 32) as u32;
     Ok(Own { members: w[0] as u32, pages_used: w[1] as u32, page_limit: (limit != 0).then_some(limit) })
+}
+
+/// What this Domain's memory is made of, in bytes ([`DomainMemory::get`]). A word this kernel does not count is not told.
+pub fn memory() -> Result<DomainMemory, DomainError> {
+    let mut told = DomainMemory::NONE;
+    let at = core::ptr::addr_of_mut!(told) as u64;
+    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_MEMORY, [at, DOMAIN_MEMORY_BYTES as u64, 0, 0]).0;
+    if r < 0 {
+        return Err(domain_error(r));
+    }
+    Ok(told)
 }
 
 /// Narrow what this Domain may ask to `mask` (pledge case and class bits), one way. Returns the mask now in force. Domains created later start narrowed.

@@ -12,6 +12,9 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_drvkit = { path = "../../../crates/drivers/kit", features = ["window"] }
 azos_virtio_rng = { path = "../../../crates/drivers/virtio-rng" }
+# Its registers behind PCI: the capabilities that name the BAR, and the device in it.
+azos_virtio_pci = { path = "../../../crates/drivers/virtio-pci" }
+azos_pci = { path = "../../../crates/drivers/pci" }
 azos_inspect_lib = { path = "../../lib/inspect" }
 
 [features]

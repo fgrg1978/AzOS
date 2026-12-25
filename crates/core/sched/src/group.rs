@@ -470,13 +470,18 @@ pub fn any_member(leader: u32, f: impl Fn(u32) -> bool) -> bool {
 /// The group slot's address-space lock: a waiter sleeps and lends its priority to the holder.
 static MM: [Mutex<()>; GROUPS_MAX] = [const { Mutex::new(()) }; GROUPS_MAX];
 
-/// Re-entrant for its holder; the outermost guard holds the slot's mutex. A task in no group takes nothing.
+/// Re-entrant for its holder; the outermost guard holds the slot's mutex, so it is the last to go: dropped before an inner one it
+/// stops the machine, or that one would stand for a lock nobody holds. A task in no group takes nothing.
 pub struct MmGuard {
     leader: u32,
     /// The holder's own slot.
     slot: usize,
     held: Option<MutexGuard<'static, ()>>,
 }
+
+// SAFETY: this guard holds the group's mutex, or one that outlives it does (`drop` checks). A task in no group shares its space
+// with nobody.
+unsafe impl azos_mm::pager::MmLock for MmGuard {}
 
 pub fn mm_lock() -> MmGuard {
     let alone = MmGuard { leader: 0, slot: 0, held: None };
@@ -522,12 +527,14 @@ fn take(m: &'static Mutex<()>) -> Option<MutexGuard<'static, ()>> {
 
 impl Drop for MmGuard {
     fn drop(&mut self) {
-        let _ = GROUPS.with(self.slot, self.leader, |_, e| {
+        let inner = GROUPS.with(self.slot, self.leader, |_, e| {
             e.mm_depth = e.mm_depth.saturating_sub(1);
             if e.mm_depth == 0 {
                 e.mm_owner = 0;
             }
+            e.mm_depth
         });
+        assert!(self.held.is_none() || inner.unwrap_or(0) == 0, "mm_lock: the outer guard is dropped before an inner one");
         let outermost = self.held.take().is_some();
         // A file's last unpin can sleep, so it runs once no mm lock is held.
         if self.leader == 0 || outermost {

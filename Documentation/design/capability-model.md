@@ -40,14 +40,16 @@ Source: `crates/core/caps/src/cap.rs`, `crates/core/ipc/src/cap_seed.rs`.
 
 ## 2. Handles, kinds and rights
 
-Across the syscall boundary a capability is a 32-bit **handle**. Zero is the
+Across the syscall boundary a capability is a 64-bit **handle**. Zero is the
 null handle and never valid. The fields tile the word exactly (a compile-time
 assertion checks the sum):
 
 ```text
-  bits 31..26  type         6 bits: kind (4) + class (2)
-  bits 25..10  generation   16 bits
-  bits  9..0   slot         10 bits
+  bit  63      zero         1 bit
+  bits 62..57  type         6 bits: kind (4) + class (2)
+  bits 56..40  check        17 bits: 0 under the mask
+  bits 39..24  generation   16 bits
+  bits 23..0   slot         24 bits
 ```
 
 The rights are the slot's (READ WRITE EXEC DUP TRANSFER MAP), not the handle's:

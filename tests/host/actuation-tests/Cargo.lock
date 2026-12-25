@@ -57,6 +57,7 @@ dependencies = [
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",

@@ -8,7 +8,7 @@
 ## Summary
 
 The flight recorder's files (`/LOG/LOGnnnnn.BIN`), the `@decision` lines
-`logd` writes, and the package journal (`/fat/PKG/JOURNAL.BIN`) are plain
+`logd` writes, and the package journal (`JOURNAL.BIN`, in `/pkg` on the package volume and in `/fat/PKG` without one) are plain
 files. Anyone who can write the volume, for example a host that mounts it over
 USB mass storage, can append a record that looks like the kernel's. The sealed
 security log (`azos_seclog`, Kconfig `SEC_LOG`) already chains the records of

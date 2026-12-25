@@ -5,3 +5,8 @@
 bench: random lane judge	n2	tools/bench/vsbench_random_gate.py
 bench: domain lane judge	n2	tools/bench/vsbench_domain_gate.py
 bench: idle wake-ups judge	n2	tools/bench/vsbench_idle_gate.py
+bench: speed alarm judge	n1	tools/bench/bench_alarm.py tools/bench/base/**
+bench: speed alarm (rv, arm)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_aarch64.sh tools/gate/qemu_rv.py
+bench: speed alarm (x86)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_x86_64.sh
+bench: speed alarm canary (rv, arm)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_aarch64.sh tools/gate/qemu_rv.py
+bench: speed alarm canary (x86)	n2	arch/** crates/** kernel/** userspace/bench/** config/** tools/bench/bench_alarm.py tools/bench/vsbench_alarm.sh tools/bench/base/** tools/bench/vsbench_x86_64.sh

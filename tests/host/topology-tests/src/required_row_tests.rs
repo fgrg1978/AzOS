@@ -237,3 +237,19 @@ fn built_in_required_rows_start() {
     let named = t.tasks().iter().any(|r| r.required && r.name.as_bytes() == b"NAMESD.ELF");
     assert_eq!(named, session);
 }
+
+/// `wide_va` is one row's, needs its minor and reaches the loader.
+#[test]
+fn wide_va_needs_minor() {
+    let minor = azos_topology::minors::Minor::TaskWideVa.number();
+    assert_eq!(minor, 27);
+    let (_, r) = parse(row(minor - 1, "wide_va = true\n"));
+    assert_eq!(r, Err(ParseError::UnknownField));
+    for (body, want) in [("wide_va = true\n", true), ("wide_va = false\n", false), ("", false)] {
+        let (t, r) = parse(row(CAPS_FORMAT_MINOR, body));
+        assert_eq!(r, Ok(()));
+        let name = t.tasks()[0].name;
+        assert_eq!(t.row_mem(name.as_bytes(), None, 1).unwrap().wide_va, want, "{body:?}");
+        assert_eq!(round_trip(&t), None);
+    }
+}

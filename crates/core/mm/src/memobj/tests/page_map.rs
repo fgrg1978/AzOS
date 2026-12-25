@@ -115,6 +115,31 @@ fn sparse_map_spans_a_gib() {
     assert!(!map.link(pages * 64, &mut Spare::take(1).expect("memory")), "a page past the map");
 }
 
+/// The payers of a large file change a few runs a hold, and every one of them in the end, the holes passed over.
+/// Mutants `cache-sweep-in-one-hold`, `cache-sweep-first-runs-only`.
+#[test]
+fn payers_change_in_steps() {
+    let _g = setup();
+    let pages = 70 * RUN;
+    let runs = [0, 1, 2, 5, 9, 63, 64, 66, 69];
+    let mut map = PageMap::new(pages);
+    for i in runs.map(|k| k * RUN + k % 7) {
+        assert!(map.link(i, &mut Spare::take(map.missing(i)).expect("memory")));
+        map.set_payer(i, 7);
+    }
+    let (mut from, mut holds) = (Some(0), Vec::new());
+    while let Some(k) = from {
+        let mut looked = 0;
+        from = map.repay(k, |row| {
+            looked += 1;
+            if row == 7 { 8 } else { row }
+        });
+        holds.push(looked / RUN);
+    }
+    assert_eq!(holds, [page_map_core::REPAY_RUNS, page_map_core::REPAY_RUNS, 1], "runs looked at in each hold");
+    assert!(runs.iter().all(|&k| map.payer(k * RUN + k % 7) == 8), "every payer");
+}
+
 /// The walks over marked pages, and a cut, against the pages themselves.
 #[test]
 fn walks_and_cuts_agree() {

@@ -244,12 +244,14 @@ fn every_multicast_refusal_maps_to_its_documented_errno() {
         McastError::SocketFull,
         McastError::TableFull,
         McastError::NotJoined,
+        McastError::Refused,
     ] {
         let want = match e {
             McastError::BadSocket => Status::CapStale,
             McastError::NotUdp | McastError::BadGroup | McastError::NotJoined => Status::Invalid,
             McastError::SocketFull => Status::Quota,
             McastError::TableFull => Status::NoSpace,
+            McastError::Refused => Status::Denied,
         };
         assert_eq!(super::errno_for_mcast_err(e), err(want), "{e:?}");
     }

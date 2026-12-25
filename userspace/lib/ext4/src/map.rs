@@ -94,7 +94,7 @@ impl<S: BlockSource> Volume<S> {
             }
             let Some(e) = hit else { return Ok(Run { start: None, len: next_start.map_or(1, |s| s - lblk) }) };
             let child = (le16(n, e + 8)? as u64) << 32 | le32(n, e + 4)? as u64;
-            crate::read_run(&mut self.src, &self.sb, child, 0, &mut node[..bs], false)?;
+            crate::read_run(&mut self.src, &self.sb, &self.replay, child, 0, &mut node[..bs], false)?;
             len = bs;
             cap = ((bs - EXT_HEADER - 4) / EXT_ENTRY) as u16;
             want_depth = Some(depth - 1);

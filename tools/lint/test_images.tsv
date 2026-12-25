@@ -13,4 +13,4 @@
 LXHELLO.ELF	linux-abi-test	linux	TASK_LXHELLO_IMAGE
 LXTHR.ELF	linux-threads-test	linux	TASK_LXTHR_IMAGE
 HELLOC.ELF	relibc-hello-test	native	TASK_HELLOC_IMAGE
-PKG.ELF	-	native	TASK_PKG_IMAGE
+AZPKG.ELF	-	native	TASK_PKG_IMAGE

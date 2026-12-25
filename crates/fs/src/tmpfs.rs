@@ -378,6 +378,7 @@ impl State {
         let kept = old_size.max(offset + n);
         e.size = kept;
         self.used_bytes = self.used_bytes - old_size + kept;
+        self.total.give(new_size - kept);
         Ok(n)
     }
 }
@@ -540,8 +541,15 @@ impl FileSystem for TmpFs {
     }
 
     fn create(&self, key: &InodeKey) -> Result<(), FsErr> {
+        match self.create_new(key) {
+            Err(FsErr::Exists) => Ok(()),
+            r => r,
+        }
+    }
+
+    fn create_new(&self, key: &InodeKey) -> Result<(), FsErr> {
         let mut st = self.state.lock();
-        if st.resolve(key).is_some() { return Ok(()); }
+        if st.resolve(key).is_some() { return Err(FsErr::Exists); }
         let (dir, leaf) = st.target(key).ok_or(FsErr::NotFound)?;
         if leaf.is_empty() || dir == ORPHAN { return Err(FsErr::NotFound); }
         let mut name = [0u8; TMPFS_NAME_LEN];

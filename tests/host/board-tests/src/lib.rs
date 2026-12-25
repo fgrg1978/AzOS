@@ -35,6 +35,20 @@ mod tests {
         assert_eq!(p.context_of(4), None);
     }
 
+    /// Canary `console-address-guessed`: a machine that describes itself and names no console is written to at another's address.
+    #[test]
+    fn unnamed_console_is_silent() {
+        use azos_board::{choose, Choice};
+        let c = probe(QEMU_RV).console;
+        for (described, configured) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(choose(c, described, configured), Choice::Found(c.unwrap()));
+        }
+        assert_eq!(choose(None::<Console>, false, true), Choice::Configured);
+        for (described, configured) in [(true, true), (true, false), (false, false)] {
+            assert_eq!(choose(None::<Console>, described, configured), Choice::Absent);
+        }
+    }
+
     const QEMU_RV_AIA: &[u8] = include_bytes!("../../dtb-tests/fixtures/qemu-riscv64-virt-aia.dtb");
 
     #[test]

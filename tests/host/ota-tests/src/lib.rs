@@ -54,6 +54,8 @@ pub mod trust;
 mod trust_tests;
 
 #[cfg(test)]
+mod kept_lines_tests;
+#[cfg(test)]
 mod mod_floors_tests;
 
 // The hardware floor backend (Kconfig OTA_FLOOR_TPM_NV): pure, same pattern.
@@ -61,6 +63,10 @@ mod mod_floors_tests;
 pub mod floor;
 #[path = "../../../../crates/core/ota/src/key_floor.rs"]
 pub mod key_floor;
+#[path = "../../../../crates/core/ota/src/floor_anchor.rs"]
+pub mod floor_anchor;
+#[cfg(test)]
+mod floor_anchor_tests;
 
 #[cfg(test)]
 mod wire;
@@ -401,6 +407,9 @@ mod tests {
             active_slot:  SLOT_B,
             boot_count:   42,
             good: 17,
+            packages: 3,
+            pkg_log: 11,
+            pkg_out: true,
             last_good:    SLOT_A,
             fw_version_a: 0x0100_0001,
             fw_version_b: 0x0100_0002,
@@ -427,7 +436,7 @@ mod tests {
         };
 
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&original, &mut buf);
+        let n = serialize_boot_meta(&original, b"", &mut buf);
         assert!(n > 0 && n <= buf.len());
 
         let parsed = parse_boot_meta(&buf[..n]);
@@ -518,7 +527,7 @@ mod tests {
 
     fn serialize(rec: &BootMetaRecord) -> ([u8; 512], usize) {
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta_record(rec, &mut buf);
+        let n = serialize_boot_meta_record(rec, b"", &mut buf);
         (buf, n)
     }
 
@@ -529,6 +538,9 @@ mod tests {
                 active_slot: SLOT_B,
                 boot_count: 5,
                 good: 12,
+                packages: 2,
+                pkg_log: 9,
+                pkg_out: true,
                 last_good: SLOT_A,
                 fw_version_a: 1, fw_version_b: 2, fw_version_r: 3,
                 image_size_a: 100, image_size_b: 200, image_size_r: 300,
@@ -588,7 +600,7 @@ mod tests {
     fn record_missing_crc_line_is_rejected() {
         let m = BootMeta { active_slot: SLOT_B, ..BootMeta::default() };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&m, &mut buf);
+        let n = serialize_boot_meta(&m, b"", &mut buf);
         assert!(parse_boot_meta_record(&buf[..n]).is_none());
     }
 
@@ -634,7 +646,7 @@ mod tests {
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.starts_with("format=1\nseq=4\n"), "{text}");
         let mut plain = [0u8; 512];
-        let m = serialize_boot_meta(&rec.meta, &mut plain);
+        let m = serialize_boot_meta(&rec.meta, b"", &mut plain);
         assert!(plain[..m].starts_with(b"format=1\n"));
         let body = &text[..text.find("crc=").unwrap()];
         assert_eq!(parse_boot_meta_record(&sealed(body)), Some(rec));
@@ -701,7 +713,7 @@ mod tests {
     fn factory_mark_makes_new_volume() {
         let new = |text: &[u8], dev| ota_new_volume_pure(FileRead::Read(text.len()), text, dev).is_some();
         let mut plain = [0u8; META_RECORD_MAX_BYTES];
-        let n = serialize_boot_meta(&BootMeta::default(), &mut plain);
+        let n = serialize_boot_meta(&BootMeta::default(), b"", &mut plain);
         for dev in [false, true] {
             assert!(new(b"format=1\nfactory=1\nactive_slot=a\n", dev));
             for other in [&plain[..n], b"", b"format=1\nfactory=0\n", b"format=2\nfactory=1\n", b"factory=1\n", b"\0\0\0"] {
@@ -773,11 +785,42 @@ mod tests {
         assert_eq!(parse_boot_meta_record(&sealed(&body)), Some(rec));
     }
 
+    /// A new system that does not open the package volume goes back to the one that did. A system confirmed before stays up and says it:
+    /// held, it would spend its attempts and end in safe mode, with no slot that has the disk.
+    #[test]
+    fn packages_gone_hold_only_a_trial() {
+        use crate::pure::{ota_packages_gone_pure, PackagesGone};
+        let gone = |packages, pkg_out, on_trial| ota_packages_gone_pure(&BootMeta { packages, pkg_out, ..BootMeta::default() }, on_trial);
+        assert_eq!(gone(0, false, true), PackagesGone::No, "a disk that never had any");
+        assert_eq!(gone(0, false, false), PackagesGone::No);
+        assert_eq!(gone(2, false, false), PackagesGone::Said);
+        assert_eq!(gone(2, false, true), PackagesGone::Held);
+    }
+
+    /// A volume that is lost for good does not stop the updates: the first new system is held and goes back, the old one is confirmed without
+    /// the packages, and from then on a new one is judged as the old one was. Packages that come back arm the hold again.
+    #[test]
+    fn volume_lost_for_good_lets_updates_through() {
+        use crate::pure::{ota_packages_gone_pure, ota_record_packages_pure, PackagesGone, PackagesRun};
+        let mut meta = BootMeta::default();
+        ota_record_packages_pure(&mut meta, PackagesRun::Whole { count: 2, log: 5 });
+        assert_eq!(ota_packages_gone_pure(&meta, true), PackagesGone::Held);
+        ota_record_packages_pure(&mut meta, PackagesRun::Lacking { any: false });
+        assert_eq!((meta.packages, meta.pkg_log), (2, 5), "still missed");
+        assert_eq!(ota_packages_gone_pure(&meta, true), PackagesGone::Said);
+        ota_record_packages_pure(&mut meta, PackagesRun::Unasked);
+        assert_eq!(ota_packages_gone_pure(&meta, true), PackagesGone::Said);
+        ota_record_packages_pure(&mut meta, PackagesRun::Whole { count: 2, log: 5 });
+        assert_eq!(ota_packages_gone_pure(&meta, true), PackagesGone::Held);
+        ota_record_packages_pure(&mut meta, PackagesRun::Lacking { any: true });
+        assert_eq!(ota_packages_gone_pure(&meta, true), PackagesGone::Held, "one of them ran");
+    }
+
     /// The longest record is the length the buffer's const assert is taken over, and round-trips.
     #[test]
     fn bootmeta_worst_length_holds() {
         let mut meta = BootMeta {
-            active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX, good: u32::MAX,
+            active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX, good: u32::MAX, packages: u32::MAX, pkg_log: u32::MAX, pkg_out: true,
             fw_version_a: u32::MAX, fw_version_b: u32::MAX, fw_version_r: u32::MAX,
             image_size_a: u32::MAX, image_size_b: u32::MAX, image_size_r: u32::MAX,
             image_crc_a: u32::MAX, image_crc_b: u32::MAX, image_crc_r: u32::MAX,
@@ -792,8 +835,9 @@ mod tests {
             assert_eq!(meta.raise_mod_floor(&name, u32::MAX), Ok(true));
         }
         let rec = BootMetaRecord { meta, seq: u32::MAX };
+        let kept = sealed(&format!("k={}\n", "7".repeat(META_KEPT_MAX - "k=\n".len())));
         let mut buf = [0u8; META_RECORD_MAX_BYTES];
-        let n = serialize_boot_meta_record(&rec, &mut buf);
+        let n = serialize_boot_meta_record(&rec, &kept, &mut buf);
         assert_eq!(n, META_RECORD_WORST_LEN);
         assert_eq!(parse_boot_meta_record(&buf[..n]), Some(rec));
     }
@@ -1005,7 +1049,7 @@ mod tests {
     fn active_slot_r_serializes_as_lowercase_r() {
         let meta = BootMeta { active_slot: SLOT_R, ..BootMeta::default() };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&meta, &mut buf);
+        let n = serialize_boot_meta(&meta, b"", &mut buf);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.contains("active_slot=r\n"),
             "expected 'active_slot=r' line, got: {text}");
@@ -1015,7 +1059,7 @@ mod tests {
     fn last_good_r_serializes_as_lowercase_r() {
         let meta = BootMeta { last_good: SLOT_R, ..BootMeta::default() };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&meta, &mut buf);
+        let n = serialize_boot_meta(&meta, b"", &mut buf);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         assert!(text.contains("last_good=r\n"),
             "expected 'last_good=r' line, got: {text}");
@@ -1058,7 +1102,7 @@ mod tests {
         original.mark_slot_bad(SLOT_B);
         original.mark_slot_bad(SLOT_R);
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&original, &mut buf);
+        let n = serialize_boot_meta(&original, b"", &mut buf);
         let parsed = parse_boot_meta(&buf[..n]);
         assert_eq!(parsed, original);
         assert!(parsed.slot_is_bad(SLOT_B));
@@ -1123,7 +1167,7 @@ mod tests {
         // The label follows the on-disk byte. The steer writes `active_slot=r`, the next boot parses it, and the console line is rendered from what was parsed.
         let steered = BootMeta { active_slot: SLOT_R, ..BootMeta::default() };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&steered, &mut buf);
+        let n = serialize_boot_meta(&steered, b"", &mut buf);
         let parsed = parse_boot_meta(&buf[..n]);
         assert_eq!(ota_slot_char(parsed.active_slot), 'R');
     }
@@ -1154,7 +1198,7 @@ mod tests {
             ..BootMeta::default()
         };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&original, &mut buf);
+        let n = serialize_boot_meta(&original, b"", &mut buf);
         let parsed = parse_boot_meta(&buf[..n]);
         assert_eq!(original, parsed);
         assert_eq!(parsed.slot_version(SLOT_R), 0x0200_0000);
@@ -1186,7 +1230,7 @@ mod tests {
         // `active_slot=r` is the byte a parser that only treats `b` as B (and everything else as A) would misread as slot A.
         let meta = BootMeta { active_slot: SLOT_R, ..BootMeta::default() };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&meta, &mut buf);
+        let n = serialize_boot_meta(&meta, b"", &mut buf);
         let text = core::str::from_utf8(&buf[..n]).unwrap();
         let line = text.lines().find(|l| l.starts_with("active_slot=")).unwrap();
         assert_eq!(line, "active_slot=r");
@@ -1200,7 +1244,7 @@ mod tests {
             ..BootMeta::default()
         };
         let mut buf = [0u8; 512];
-        let n = serialize_boot_meta(&original, &mut buf);
+        let n = serialize_boot_meta(&original, b"", &mut buf);
         let parsed = parse_boot_meta(&buf[..n]);
         assert_eq!(parsed.min_fw_version, 0xCAFEBABE);
     }

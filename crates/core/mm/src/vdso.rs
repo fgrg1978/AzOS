@@ -656,12 +656,12 @@ pub fn vdso_update(uptime_ticks: u64, uptime_ms: u64) {
 //   publisher writes only when the task running on the hart IS the owner, and
 //   a new owner of the slot gets the frame zeroed before its TID is published
 //   (`task_page_claim`), so a task never sees its predecessor's numbers.
-// * A sensor slot is published only if its bit is set in `sensor_mask`, and
-//   the only writer of that mask is `Sensor::bind_vdso`, which sets the
-//   bit for the sensor type a `sensor` endpoint with `READ` names in the
-//   caller's own table — the same check a `Sensor::read` makes. No
-//   bit, no data: the page of a task holding no sensor capability carries
-//   none.
+// * A sensor slot is published only if its bit is set in `sensor_mask`.
+//   `Sensor::bind_vdso` sets the bit for the sensor a `sensor` endpoint with
+//   `READ` names in the caller's own table — the same check a `Sensor::read`
+//   makes — and keeps the handle. Every publication asks the table for that
+//   handle again: once it is gone, the bit and the slot are cleared. No bit,
+//   no data: the page of a task holding no sensor capability carries none.
 //
 // ## Freshness
 //
@@ -671,22 +671,21 @@ pub fn vdso_update(uptime_ticks: u64, uptime_ms: u64) {
 // so the staleness bound is one tick period of its OWN run time (10 ms at the
 // default 100 Hz), plus the time since it was last switched in on a fresh
 // run. Every value is stamped (`last_sample`, per-sensor `stamp`) so a reader
-// can check. Since layout version 2 each sensor slot also carries `acq_ns`,
-// when the VALUE was acquired, which is what a staleness check needs: a
-// cached value is republished at every tick with a fresh `stamp` and its
-// original `acq_ns`.
+// can check. Each sensor slot also carries `acq_ns`, when the VALUE was
+// acquired, which is what a staleness check needs. A tick that finds the
+// sample the slot already holds leaves the slot alone.
 //
 // ## Seqlock
 //
 // One writer at a time per page: a task is current on one hart at a time,
 // and the writer claims the page with the same even→odd compare-exchange as
 // `vdso_update`, so a nested or concurrent attempt drops that tick instead of
-// interleaving. `sensor_mask` is written outside the seqlock (one atomic
-// `fetch_or` by the owner's own syscall) and read inside it.
+// interleaving. `sensor_mask` is set outside the seqlock (one atomic
+// `fetch_or` by the owner's own syscall), read and cleared inside it.
 
 use core::sync::atomic::AtomicUsize;
 
-/// Sensor slots in the page: `SENSOR_TYPE_IMU` (0) ..= `SENSOR_TYPE_POWER` (9).
+/// Sensor slots in the page: slot `i` is sensor instance `i`.
 pub const VDSO_SENSOR_SLOTS: usize = 10;
 /// Largest sensor payload a slot carries (IMU, 24 bytes, is the largest of
 /// the fixed-size types; LiDAR and camera have no slot).
@@ -697,11 +696,11 @@ pub const VDSO_TASK_MAGIC: u32 = 0x5654_534B;
 /// One sensor's latest published value.
 #[repr(C)]
 pub struct VdsoSensorSlot {
-    /// Publications of this sensor into this page; 0 = never published.
+    /// Samples of this sensor published into this page; 0 = never published.
     pub seq: AtomicU32,
     /// Valid bytes in `data`.
     pub len: AtomicU32,
-    /// Timebase counter when the value was sampled.
+    /// Timebase counter when the sample was published.
     pub stamp: AtomicU64,
     /// The payload, in the `Sensor` interface's record format for the type.
     pub data: [AtomicU64; VDSO_SENSOR_DATA_MAX / 8],
@@ -709,7 +708,24 @@ pub struct VdsoSensorSlot {
     /// stamp the `Sensor` interface reports for the same read); 0 = unknown.
     /// `stamp` above is when it was PUBLISHED.
     pub acq_ns: AtomicU64,
-    _pad: [u64; 1],
+    /// The sample's own flags (`azos_abi::sensor_sample`).
+    pub flags: AtomicU32,
+    pub instance: AtomicU32,
+}
+
+impl VdsoSensorSlot {
+    /// Back to never published, inside the page's sequence.
+    fn vacate(&self) {
+        for w in &self.data {
+            w.store(0, Ordering::Relaxed);
+        }
+        self.len.store(0, Ordering::Relaxed);
+        self.stamp.store(0, Ordering::Relaxed);
+        self.acq_ns.store(0, Ordering::Relaxed);
+        self.flags.store(0, Ordering::Relaxed);
+        self.instance.store(0, Ordering::Relaxed);
+        self.seq.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Layout of the per-task page (first 752 bytes; the rest is zero).
@@ -749,12 +765,17 @@ pub struct VdsoTaskPage {
     /// `sensor_mask`, since the refusal may be recorded for the owner by
     /// another task (a ring's poller).
     pub last_decision: AtomicU64,
-    /// The sensor count and the run-time words of the layout series: not served, 0.
-    _series: [u64; 3],
+    /// One past the last slot bound; outside the seqlock like `sensor_mask`.
+    pub sensor_count: AtomicU32,
+    _pad: u32,
+    /// The run-time words of the layout series: not served, 0.
+    _series: [u64; 2],
     /// `domain::calls` of the owner's slot at the last publication.
     pub syscalls: AtomicU64,
-    /// `azos_sched::domain::label` of the owner's Domain ([`task_page_set_label`]); outside the seqlock.
+    /// `azos_sched::domain::launch_id` of the owner's Domain ([`task_page_set_label`]); outside the seqlock.
     pub domain_label: AtomicU64,
+    /// One past the highest address the owner's Domain is given ([`task_page_set_va_top`]); outside the seqlock.
+    pub user_va_top: AtomicU64,
 }
 
 // libsys reads the page by the offsets in `azos_abi::vdso` (`VTP_*`),
@@ -778,16 +799,20 @@ const _: () = {
     assert!(offset_of!(VdsoSensorSlot, acq_ns) == a::VTP_SENSOR_ACQ_NS);
     assert!(offset_of!(VdsoTaskPage, version) == a::VTP_VERSION);
     assert!(offset_of!(VdsoTaskPage, last_decision) == a::VTP_LAST_DECISION);
-    assert!(offset_of!(VdsoTaskPage, _series) == a::VTP_SENSOR_COUNT);
+    assert!(offset_of!(VdsoTaskPage, _pad) == a::VTP_SENSOR_COUNT + 4);
+    assert!(offset_of!(VdsoTaskPage, _series) == a::VTP_RUNTIME_NS);
     assert!(offset_of!(VdsoTaskPage, syscalls) == a::VTP_SYSCALLS);
     assert!(offset_of!(VdsoTaskPage, domain_label) == a::VTP_DOMAIN_LABEL);
+    assert!(offset_of!(VdsoTaskPage, sensor_count) == a::VTP_SENSOR_COUNT);
+    assert!(offset_of!(VdsoSensorSlot, flags) == a::VTP_SENSOR_FLAGS);
+    assert!(offset_of!(VdsoSensorSlot, instance) == a::VTP_SENSOR_INSTANCE);
+    assert!(offset_of!(VdsoTaskPage, user_va_top) == a::VTP_USER_VA_TOP);
     assert!(VDSO_SENSOR_SLOTS == a::VTP_SENSOR_SLOTS);
     assert!(VDSO_SENSOR_DATA_MAX == a::VTP_SENSOR_DATA_MAX);
     assert!(VDSO_TASK_MAGIC == a::VDSO_TASK_MAGIC);
     assert!(offset_of!(VdsoSensorSlot, seq) == 0);
     assert!(offset_of!(VdsoSensorSlot, len) == 4);
     assert!(offset_of!(VdsoSensorSlot, stamp) == 8);
-    assert!(offset_of!(VdsoSensorSlot, _pad) == 56);
     assert!(core::mem::size_of::<VdsoTaskPage>() == 768);
     assert!(core::mem::size_of::<VdsoTaskPage>() <= PAGE_SIZE);
 };
@@ -800,10 +825,17 @@ struct TaskPageSlot {
     owner: AtomicU32,
     /// Where the owner mapped it; 0 = not mapped yet.
     va: AtomicUsize,
+    /// The handle word each sensor slot was bound with, asked again before every copy. Means nothing while the slot's bit
+    /// in `sensor_mask` is clear.
+    bound: [AtomicUsize; VDSO_SENSOR_SLOTS],
 }
 
-const EMPTY_SLOT: TaskPageSlot =
-    TaskPageSlot { phys: AtomicUsize::new(0), owner: AtomicU32::new(0), va: AtomicUsize::new(0) };
+const EMPTY_SLOT: TaskPageSlot = TaskPageSlot {
+    phys: AtomicUsize::new(0),
+    owner: AtomicU32::new(0),
+    va: AtomicUsize::new(0),
+    bound: [const { AtomicUsize::new(0) }; VDSO_SENSOR_SLOTS],
+};
 
 static TASK_PAGES: [TaskPageSlot; azos_limits::MAX_TASKS] =
     [EMPTY_SLOT; azos_limits::MAX_TASKS];
@@ -863,6 +895,16 @@ pub fn task_page_set_va(idx: usize, tid: u32, va: usize) {
     }
 }
 
+/// Write the user ceiling of `tid`'s Domain into its page, before the owner maps it. Ignored unless `tid` owns it.
+pub fn task_page_set_va_top(idx: usize, tid: u32, top: usize) {
+    if let Some(slot) = TASK_PAGES.get(idx) {
+        let phys = slot.phys.load(Ordering::Acquire);
+        if phys != 0 && slot.owner.load(Ordering::Acquire) == tid {
+            task_page(phys).user_va_top.store(top as u64, Ordering::Release);
+        }
+    }
+}
+
 /// Write the label of `tid`'s Domain into its page, before the owner maps it. Ignored unless `tid` owns it.
 pub fn task_page_set_label(idx: usize, tid: u32, label: u64) {
     if let Some(slot) = TASK_PAGES.get(idx) {
@@ -885,15 +927,18 @@ pub fn task_page_take_va(idx: usize, tid: u32) -> Option<(usize, usize)> {
     (va != 0).then(|| (slot.phys.load(Ordering::Acquire), va))
 }
 
-/// Set the bit for `sensor_type` in `tid`'s page. The caller has checked the
-/// capability. `false` if `tid` has no page in slot `idx` or the type has no slot.
-pub fn task_page_bind_sensor(idx: usize, tid: u32, sensor_type: u32) -> bool {
+/// Bind sensor `n` to its slot of `tid`'s page through the capability `cap`, which the caller has checked. The word goes in
+/// before the bit: a tick between the two sees no bit. `false` if `tid` has no page in slot `idx` or the sensor has no slot.
+pub fn task_page_bind_sensor(idx: usize, tid: u32, n: u32, cap: usize) -> bool {
     let Some(slot) = TASK_PAGES.get(idx) else { return false };
-    if (sensor_type as usize) >= VDSO_SENSOR_SLOTS { return false; }
+    let Some(bound) = slot.bound.get(n as usize) else { return false };
     if slot.owner.load(Ordering::Acquire) != tid { return false; }
     let phys = slot.phys.load(Ordering::Acquire);
     if phys == 0 { return false; }
-    task_page(phys).sensor_mask.fetch_or(1 << sensor_type, Ordering::AcqRel);
+    let page = task_page(phys);
+    bound.store(cap, Ordering::Release);
+    page.sensor_count.fetch_max(n + 1, Ordering::AcqRel);
+    page.sensor_mask.fetch_or(1 << n, Ordering::AcqRel);
     true
 }
 
@@ -919,17 +964,22 @@ pub struct TaskFacts {
     pub now: u64,
 }
 
+/// What a tick does with a bound sensor's slot.
+pub enum SlotUpdate {
+    /// The payload is in the buffer: its bytes, the sample's flags and when it was acquired (vDSO-clock ns, 0 = unknown).
+    Sample { len: usize, flags: u32, acq_ns: u64 },
+    /// Nothing to copy this time: the slot stays as it was.
+    Unchanged,
+    /// The capability the bind was made with is gone: the bit and the slot are cleared.
+    Revoked,
+}
+
 /// Refresh the running task's page. Called from the timer interrupt.
 ///
-/// `sample(t, buf)` fills `buf` with sensor type `t`'s current value and
-/// returns its length, or `None` when that type cannot be sampled from an
-/// interrupt (the caller decides which can); its slot then stays as it was
-/// (`seq == 0` if never published).
+/// `sample(n, cap, buf)` answers for sensor `n`, bound with the handle word `cap`, and fills `buf` for a
+/// [`SlotUpdate::Sample`].
 #[inline]
-/// `sample(t, buf)` fills `buf` with sensor `t` and answers `(bytes, acq_ns)`:
-/// the payload length and when the value was acquired (vDSO-clock ns, 0 =
-/// unknown), or `None` for a type it cannot sample here.
-pub fn task_page_publish(f: &TaskFacts, sample: &dyn Fn(u32, &mut [u8; VDSO_SENSOR_DATA_MAX]) -> Option<(usize, u64)>) {
+pub fn task_page_publish(f: &TaskFacts, sample: &dyn Fn(u32, usize, &mut [u8; VDSO_SENSOR_DATA_MAX]) -> SlotUpdate) {
     let Some(slot) = TASK_PAGES.get(f.idx) else { return };
     if f.tid == 0 || slot.owner.load(Ordering::Acquire) != f.tid { return; }
     let phys = slot.phys.load(Ordering::Acquire);
@@ -955,17 +1005,28 @@ pub fn task_page_publish(f: &TaskFacts, sample: &dyn Fn(u32, &mut [u8; VDSO_SENS
         let t = mask.trailing_zeros();
         mask &= mask - 1;
         let mut buf = [0u8; VDSO_SENSOR_DATA_MAX];
-        if let Some((n, acq_ns)) = sample(t, &mut buf) {
-            let s = &page.sensors[t as usize];
-            for (i, w) in s.data.iter().enumerate() {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&buf[i * 8..i * 8 + 8]);
-                w.store(u64::from_le_bytes(b), Ordering::Relaxed);
+        let (Some(s), Some(cap)) = (page.sensors.get(t as usize), slot.bound.get(t as usize)) else { continue };
+        match sample(t, cap.load(Ordering::Acquire), &mut buf) {
+            SlotUpdate::Unchanged => {}
+            SlotUpdate::Revoked => {
+                page.sensor_mask.fetch_and(!(1 << t), Ordering::AcqRel);
+                s.vacate();
             }
-            s.len.store(n.min(VDSO_SENSOR_DATA_MAX) as u32, Ordering::Relaxed);
-            s.stamp.store(f.now, Ordering::Relaxed);
-            s.acq_ns.store(acq_ns, Ordering::Relaxed);
-            s.seq.fetch_add(1, Ordering::Relaxed);
+            // The sample the slot holds: a producer that stopped does not look alive. Two acquisitions never share a stamp.
+            SlotUpdate::Sample { acq_ns, .. } if s.seq.load(Ordering::Relaxed) != 0 && s.acq_ns.load(Ordering::Relaxed) == acq_ns => {}
+            SlotUpdate::Sample { len, flags, acq_ns } => {
+                for (i, w) in s.data.iter().enumerate() {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&buf[i * 8..i * 8 + 8]);
+                    w.store(u64::from_le_bytes(b), Ordering::Relaxed);
+                }
+                s.len.store(len.min(VDSO_SENSOR_DATA_MAX) as u32, Ordering::Relaxed);
+                s.stamp.store(f.now, Ordering::Relaxed);
+                s.acq_ns.store(acq_ns, Ordering::Relaxed);
+                s.flags.store(flags, Ordering::Relaxed);
+                s.instance.store(t, Ordering::Relaxed);
+                s.seq.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     page.last_sample.store(f.now, Ordering::Relaxed);

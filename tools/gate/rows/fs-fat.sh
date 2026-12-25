@@ -18,8 +18,7 @@ fat_check_readonly_row() {
     local junk="$CI_LOG_DIR/fat-check-junk.bin" pid i
     rm -f "$log" "$img" "$junk"
     if ! kbuild "qemu"; then return; fi
-    make_disk $AZOS_OUT/build/disk.img || return
-    cp $AZOS_OUT/build/disk.img "$img"
+    row_disk $AZOS_OUT/build/disk.img "$img" || { bad; return; }
     python3 -c 'import sys; sys.stdout.buffer.write(b"J" * 65536)' >"$junk"
     if ! mcopy -o -i "$img" "$junk" ::JUNK.BIN || ! python3 tools/image/fat_damage_image.py "$img" JUNK.BIN >/dev/null; then
         bad; echo "      could not build the damaged image"; return

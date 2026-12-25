@@ -391,6 +391,8 @@ mod reg {
 
 /// Sensors in the block (`MAX_SENSOR_NUMBER`): 0 soc, 1 package, 2 gpu, 3 cluster 0, 4 cluster 1. That order is the binding's `#thermal-sensor-cells`.
 pub const K1_SENSORS: u8 = 5;
+/// Highest critical trip a tree may set, milli-degrees: Linux's K1 tree gives every zone 115 degrees.
+pub const CRITICAL_MAX_MDEG: i32 = 115_000;
 /// `TEMPERATURE_OFFSET`. The raw reading is degrees Celsius plus 278.
 const TEMPERATURE_OFFSET: i32 = 278;
 
@@ -491,9 +493,10 @@ pub fn sensor_of(_phandle: u32, cell: u32) -> Option<u8> {
 pub fn runtime_from_dt(
     dt: &DtThermal,
     model: &EnergyModel,
+    bounds: &dt::Bounds,
     boot_khz: impl Fn(usize) -> Option<u32>,
 ) -> (Runtime, Report) {
-    let (mut rt, report) = Runtime::from_built(dt::build(dt, model, sensor_of));
+    let (mut rt, report) = Runtime::from_built(dt::build(dt, model, bounds, sensor_of));
     rt.assume_boot(model, boot_khz);
     (rt, report)
 }

@@ -12,7 +12,7 @@
 //!
 //! Gain is Q15 ([`GAIN_UNITY`] is 1.0). The server updates it from
 //! [`headroom_gain`] as streams come and go, so the sum has room before it
-//! clips.
+//! clips. A stream that is playing gets there over one period ([`Ramp`]).
 
 /// Gain of 1.0, Q15.
 pub const GAIN_UNITY: u32 = 1 << 15;
@@ -42,6 +42,29 @@ pub fn accumulate(acc: &mut [i32], pcm: &[u8], gain: u32) {
     for (a, s) in acc.iter_mut().zip(pcm.chunks_exact(2)) {
         let v = i32::from(i16::from_le_bytes([s[0], s[1]]));
         *a += (v * g) >> 15;
+    }
+}
+
+/// A gain that moves from `from` to `to` in a straight line over `of` frames, met `at` frames into it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ramp {
+    pub from: u32,
+    pub to: u32,
+    pub at: u32,
+    pub of: u32,
+}
+
+/// [`accumulate`] of `channels`-sample frames, each frame at its gain on `ramp`. A gain that jumps between two samples is
+/// a click.
+pub fn accumulate_ramp(acc: &mut [i32], pcm: &[u8], channels: usize, ramp: Ramp) {
+    if ramp.from == ramp.to || ramp.of == 0 {
+        return accumulate(acc, pcm, ramp.to);
+    }
+    let (from, step) = (i64::from(ramp.from), i64::from(ramp.to) - i64::from(ramp.from));
+    let frames = acc.chunks_mut(channels).zip(pcm.chunks(2 * channels));
+    for (i, (a, s)) in (i64::from(ramp.at) + 1..).zip(frames) {
+        let gain = from + step * i.min(i64::from(ramp.of)) / i64::from(ramp.of);
+        accumulate(a, s, gain as u32);
     }
 }
 

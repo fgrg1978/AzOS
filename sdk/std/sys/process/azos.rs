@@ -188,15 +188,15 @@ impl Command {
         let mut directory = None;
         if let Some(dir) = &self.cwd {
             if let Some((h, rights)) = lend::directory(dir.as_encoded_bytes()).map_err(map_status)? {
-                moves.push(Move::handle(Role::Dir, h as u64).with_perms(rights));
+                moves.push(Move::handle(Role::Dir, h as u64).with_dir_rights(rights));
                 directory = Some(Directory(h));
             }
         }
 
         let mut request = vec![0u8; native::request_len(moves.len(), argv.len())];
         let child = native::start(&path, &argv, &moves, &mut request).map_err(map_status)?;
-        // The child holds these now: this process closes none of them.
-        crate::mem::forget(directory);
+        // The directory was lent, and this process closes its own handle. The files are the child's now: it closes none of them.
+        drop(directory);
         for given in [&mut self.stdin, &mut self.stdout, &mut self.stderr] {
             if matches!(given, Some(Stdio::File(_))) {
                 crate::mem::forget(given.replace(Stdio::Given));

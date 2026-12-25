@@ -64,3 +64,24 @@ pub mod spinlock {
 // The real file: atomics only (the pulled cap_store.rs makes its tables with it).
 #[path = "../../../../../../crates/core/sync/src/once_obj.rs"]
 pub mod once_obj;
+
+/// `folder.rs`, pulled with `file_cap.rs`, waits on a queue; the host yields instead of sleeping.
+pub mod waitstat {
+    #[derive(Clone, Copy)]
+    pub enum Site {
+        Claim,
+    }
+}
+pub mod waitqueue {
+    pub struct WaitQueue;
+    impl WaitQueue {
+        pub const fn new() -> Self { WaitQueue }
+        pub fn wait_or_nap(&self, _site: crate::waitstat::Site, should_sleep: impl Fn() -> bool) {
+            if should_sleep() { std::thread::yield_now(); }
+        }
+        pub fn wait_if_for_ns(&self, _site: crate::waitstat::Site, _max_ns: u64, should_sleep: impl Fn() -> bool) {
+            if should_sleep() { std::thread::yield_now(); }
+        }
+        pub fn wake_all(&self) -> usize { 0 }
+    }
+}

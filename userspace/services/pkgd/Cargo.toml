@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The AzOS package installer (ring 3, a std program): serves the Packages object (admit, install, remove, installed) on endpoint.packages. It verifies a signed application package against the signers of the device's signed topology, admits its rows as a topology delta (neverallow rules included), stages the signed package and journals the decision on the native volume the topology mounts for it (/pkg, an azvol `[volume.NAME]` row; /fat/PKG on the boot volume when there is none), the two together durable or not at all; it also stages a signed whole-system update (kernel, userspace images, topology, configuration) into the inactive boot slot's directory under /fat/PKG, on the boot volume, for the kernel-side switch; and it fetches a package from a pinned HTTPS source (azos_tls), or in a development build from a TFTP server on the development host (azos_tftp), when the operator asks (`pkg fetch`). A std program because TLS is (rustls from third_party/vendor); its row is its whole authority. Excluded from workspace; built standalone through tools/build/sdk_cargo.py --vendored."
+description = "The AzOS package installer (ring 3, a std program): serves the Packages object (admit, install, remove, installed) on endpoint.packages. It verifies a signed application package against the signers of the device's signed topology, admits its rows as a topology delta (neverallow rules included), stages the signed package and journals the decision on the native volume the topology mounts for it (/pkg, an azvol `[volume.NAME]` row; /fat/PKG on the boot volume when there is none), the two together durable or not at all; it also stages a signed whole-system update (kernel, userspace images, topology, configuration) into the inactive boot slot's directory under /fat/PKG, on the boot volume, for the kernel-side switch; and it fetches a package from a pinned HTTPS source (azos_tls), or in a development build from a TFTP server on the development host (azos_tftp), when the operator asks (`azpkg fetch`). A std program because TLS is (rustls from third_party/vendor); its row is its whole authority. Excluded from workspace; built standalone through tools/build/sdk_cargo.py --vendored."
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
@@ -21,12 +21,11 @@ azos_names = { path = "../../lib/names" }
 azos_inspect_lib = { path = "../../lib/inspect" }
 azos_decisions = { path = "../../lib/decisions" }
 azos_term = { path = "../../lib/term" }
-# The package source of `pkg fetch`: HTTPS to a pinned server (rustls, the rustls-rustcrypto provider).
+# The package source of `azpkg fetch`: HTTPS to a pinned server (rustls, the rustls-rustcrypto provider).
 azos_tls = { path = "../../lib/tls", features = ["packages"] }
-# The development package source of `pkg fetch` (Kconfig PKG_FETCH_TFTP): the TFTP protocol and its fetch loop; the UDP socket is this program's.
+# The development package source of `azpkg fetch` (Kconfig PKG_FETCH_TFTP): the TFTP protocol and its fetch loop; the UDP socket is this program's.
 azos_tftp = { path = "../../../crates/net/tftp" }
-# rand_core 0.6 (the TLS provider's keys) draws through getrandom 0.2, which has no backend for target_os = "azos": the `custom` hook is how the std port's random source (the kernel pool) reaches it (src/main.rs).
-getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+azos_random_hook = { path = "../../lib/random-hook" }
 
 [features]
 # Signed topology parser features selected from the kernel build (mk/images.mk).
@@ -55,8 +54,6 @@ rustls-rustcrypto = { path = "../../../third_party/patches/rustls-rustcrypto" }
 opt-level = "s"
 lto = true
 panic = "abort"
-# `std` brings thousands of symbols; the symbol table is not part of the image.
-strip = "symbols"
 
 # Prevents Cargo from merging this crate into the workspace above (see
 # userspace/services/reflex/Cargo.toml).

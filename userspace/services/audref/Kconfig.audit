@@ -17,7 +17,7 @@ config AUDIT
     # Third-party code runs on these, the market for a certified auditor; an
     # industrial or automotive device keeps its security evidence for long.
     default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
-    default y if PRESET_SERVER || PRESET_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
+    default y if PRESET_SERVER || USE_DESKTOP || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     help
       The platform contract a certified auditor builds against
       (userspace/lib/audit, contract version 1): the sealed log's ring alone,

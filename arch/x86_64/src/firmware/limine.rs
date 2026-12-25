@@ -34,6 +34,8 @@ pub const ID_SMBIOS: [u64; 4] = request_id(0x9e90_46f1_1e09_5391, 0xaa4a_520f_ef
 pub const ID_SMP: [u64; 4] = request_id(0x95a6_7b81_9a1b_857e, 0xa0b6_1b72_3b6a_73e0);
 pub const ID_EFI_SYSTEM_TABLE: [u64; 4] = request_id(0x5ceb_a516_3eaa_f6d6, 0x0a69_8161_0cf6_5fcc);
 pub const ID_KERNEL_ADDRESS: [u64; 4] = request_id(0x71ba_7686_3cc5_5f63, 0xb264_4a48_c516_a487);
+/// Executable-file request: the kernel's own file.
+pub const ID_EXECUTABLE_FILE: [u64; 4] = request_id(0xad97_e90e_83f1_ed67, 0x31eb_5d1c_5ff2_3b69);
 /// Module request, the files named by `module_path:` in limine.conf.
 /// Both words were checked in v10 `BOOTX64.EFI`, which compares them as immediates.
 pub const ID_MODULE: [u64; 4] = request_id(0x3e7e_2797_02be_32af, 0xca1c_4f3b_d128_0cee);
@@ -140,6 +142,8 @@ pub struct Snapshot {
     pub fb_count: u64,
     pub smp: Option<SmpInfo>,
     pub efi_seed: Option<EfiSeed>,
+    /// GPT GUIDs of the disk and the partition the kernel's file is on, as on the medium.
+    pub boot_part: Option<([u8; 16], [u8; 16])>,
     /// `(physical address, bytes)`, in the loader's order.
     pub modules: [(u64, u64); super::bootinfo::MAX_MODULES],
     pub n_modules: usize,
@@ -176,6 +180,7 @@ impl Snapshot {
         fb_count: 0,
         smp: None,
         efi_seed: None,
+        boot_part: None,
         modules: [(0, 0); super::bootinfo::MAX_MODULES],
         n_modules: 0,
         modules_dropped: 0,
@@ -310,6 +315,7 @@ pub struct Responses {
     pub kernel_address: u64,
     pub module: u64,
     pub efi_system_table: u64,
+    pub executable_file: u64,
 }
 
 fn parse_memmap<M: VirtMem>(m: &M, resp: u64, snap: &mut Snapshot) -> Result<(), Error> {
@@ -423,6 +429,14 @@ fn parse_modules<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapshot) -
     snap.n_modules = keep as usize;
     snap.modules_dropped = count - keep;
     Ok(())
+}
+
+/// `gpt_disk_uuid` and `gpt_part_uuid` of the kernel's file: response pointer at 8, then the fields at 64 and 80 of `limine_file`. Zero on a medium without a GPT.
+fn parse_boot_part<M: VirtMem>(m: &M, resp: u64) -> Option<([u8; 16], [u8; 16])> {
+    let file = u64_at(m, resp.checked_add(8)?).filter(|&p| p != 0)?;
+    let guid = |at: u64| -> Option<[u8; 16]> { m.read(file.checked_add(at)?, 16)?.try_into().ok() };
+    let (disk, part) = (guid(64)?, guid(80)?);
+    (part != [0; 16]).then_some((disk, part))
 }
 
 /// `len` bytes at physical `pa` through the loader's HHDM, only where the loader maps it.
@@ -541,6 +555,9 @@ pub fn parse_into<M: VirtMem>(m: &M, r: &Responses, link_virt: u64, snap: &mut S
             snap.n_modules = 0;
             snap.module_error = Some(why);
         }
+    }
+    if r.executable_file != 0 {
+        snap.boot_part = parse_boot_part(m, r.executable_file);
     }
     if r.efi_system_table != 0 {
         match parse_efi_seed(m, snap.memmap(), r.efi_system_table, snap.hhdm) {

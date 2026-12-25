@@ -1,6 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: aarch64_kernel_boots_gicv2 5
+gate_rows_aarch64_kernel_boots_gicv2_platform() {
+
+# A kernel for a board with a Cortex-A53 (A64_ERRATUM_835769): it builds for the kernel's own target description and holds no
+# pair of the erratum (`make` reads the ELF). The gate's plain kernel does hold some, or the check looks at nothing.
+if ci_row_begin "aarch64 kernel for a cortex-a53 (build)"; then
+    printf "  %-26s" "aarch64 kernel for a cortex-a53 (build)..."
+    a53_dir="$AZOS_OUT/build/a53-kernel"; mkdir -p "$a53_dir"
+    { cat config/defconfigs/generic-sbc-aarch64-dev+qemu.config; echo CONFIG_A64_ERRATUM_835769=y; } >"$a53_dir/a53.defconfig"
+    if [ -f "$A64_KERNEL_OUT" ] && python3 tools/lint/a53_835769.py "$A64_KERNEL_OUT" >/dev/null 2>&1; then
+        bad; echo "      the plain kernel holds no pair either: the check proves nothing"
+    elif ! make kernel-aarch64 AARCH64_DEFCONFIG="$a53_dir/a53.defconfig" AARCH64_KCONFIG="$a53_dir/a53.config" \
+            AARCH64_KTARGET_ENV="CARGO_TARGET_DIR=$a53_dir/target" AARCH64_IMG="$a53_dir/kernel.img" \
+            AARCH64_ELF="$a53_dir/target/aarch64-unknown-none-softfloat/release/kernel" >"$a53_dir/build.log" 2>&1; then
+        bad; grep -E 'error|FAIL|a53_' "$a53_dir/build.log" | sed -n '1,8s|^|      |p'; echo "      log kept: $a53_dir/build.log"
+    elif ! grep -qx 'CONFIG_A64_ERRATUM_835769=y' "$a53_dir/a53.config" || ! grep -q '^a53_835769: ok' "$a53_dir/build.log"; then
+        bad; echo "      the build did not check the kernel: A64_ERRATUM_835769 lost, or no a53_835769 line in $a53_dir/build.log"
+    else
+        ok; rm -rf "${a53_dir:?}"
+    fi
+    ci_row_end
+fi
+} # gate rows
+
+# gate-slot: ktest_row 36
+gate_rows_riscv64_uefi_boot_platform() {
+    host_job mutant_row "uefi: short tree canary" fdt-write-short-tree
+} # gate rows
+
 # gate-slot: raspi3b_row 10
 gate_rows_raspi3b_row() {
 # ── aarch64 on QEMU raspi3b: the same kernel on a Raspberry Pi 3 B ───────────
@@ -186,6 +216,109 @@ gate_rows_dtb_rng_seed_wipe_canary() {
 host_job mutant_row "dtb: rng-seed wipe canary" dt-seed-no-wipe
 host_job mutant_row "dtb: dropped hart keeps the block size canary" dtb-dropped-hart-block
 host_job mutant_row "dtb: tree past the map kept canary" dtb-keep-unmapped
+host_job mutant_row "board: console address guessed canary" console-address-guessed
+host_job mutant_row "dtb: tick line fixed canary" virt-timer-line-fixed
+host_job mutant_row "dtb: tick line names canary" virt-timer-names-ignored
+} # gate rows
+
+# gate-slot: host_cfg_row 680
+gate_rows_dtb_ram_map() {
+# Every RAM bank and every reservation of a tree, and one mutant per way to lose one (tests/host/dtb-tests, `memory_map`).
+host_job host_group_row "dtb: RAM map" dtb-tests memory_map::
+host_job mutant_row "dtb: first RAM entry only canary" dt-mem-first-entry
+host_job mutant_row "dtb: disabled RAM bank canary" dt-mem-disabled-bank
+host_job mutant_row "dtb: reservation block canary" dt-reservation-block-skip
+host_job mutant_row "dtb: no-map canary" dt-no-map-ignored
+host_job mutant_row "dtb: reservation dropped canary" dt-reservation-dropped
+host_job mutant_row "dtb: descriptors over the tree canary" dt-descriptors-over-tree
+host_job mutant_row "dtb: damaged tree canary" dt-damaged-tree-accepted
+host_job mutant_row "dtb: packed range dropped canary" dt-packed-range-dropped
+host_job mutant_row "aarch64: boot window hole canary" a64-window-hole-kept
+} # gate rows
+
+# gate-slot: host_cfg_row 685
+gate_rows_dtb_interrupt_parent() {
+# A line belongs to the controller it goes to (tests/host/dtb-tests, `interrupt_parent`), and one mutant per way to take another's.
+host_job host_group_row "dtb: interrupt parent" dtb-tests interrupt_parent::
+host_job mutant_row "dtb: interrupt parent ignored canary" dt-irq-parent-ignored
+host_job mutant_row "dtb: bus no interrupt parent canary" dt-irq-bus-not-parent
+host_job mutant_row "dtb: interrupts-extended second canary" dt-irq-extended-second
+host_job mutant_row "dtb: trigger of another parent canary" dt-irq-trigger-parent
+host_job mutant_row "dtb: CPU line of another parent canary" dt-irq-cpu-line-parent
+host_job mutant_row "dtb: Pi 3 bank as a line canary" dt-irq-bcm-bank-raw
+host_job host_group_row "dtb: structure block bound" dtb-tests structure_block_ends_where_stated
+host_job mutant_row "dtb: structure size ignored canary" dtb-struct-size-ignored
+host_job mutant_row "dtb: name prefix taken canary" dtb-name-prefix-matches
+} # gate rows
+
+# gate-slot: ktest_row 45
+gate_rows_ktest_two_ram_nodes() {
+    # Two NUMA nodes give two `/memory` nodes that touch: the boot must use both. The ceiling is off, or it cuts the second.
+    two_ram_nodes_row() { # two_ram_nodes_row <label> <rv|arm> <RAM base>
+        mkdir -p "$CI_LOG_DIR"
+        local cfg_isa="$2" cfg node_mib=2048 range
+        [ "$2" = arm ] && cfg_isa=a64
+        cfg="$(gate_config_plus "$cfg_isa" "two-ram-$2" CONFIG_FW_MEM_CEILING_MIB=0)" \
+            || { printf "  %-26s" "${1}..."; bad; echo "      could not turn the RAM ceiling off"; return; }
+        range="$(printf '0x%x - 0x%x \\(%d MiB\\)' "$3" $(( $3 + (2 * node_mib << 20) )) $(( 2 * node_mib )))"
+        local -x KTEST_QEMU_EXTRA="-m $(( 2 * node_mib ))M -object memory-backend-ram,id=m0,size=${node_mib}M -object memory-backend-ram,id=m1,size=${node_mib}M -numa node,memdev=m0 -numa node,memdev=m1"
+        if [ "$2" = arm ]; then local AARCH64_CONFIG="$cfg"; else local -x KCONFIG_CONFIG="$cfg"; fi
+        ktest_row "$1" "$2" "" "" "" "^\[MM\] RAM detected via DTB: ${range}\$"
+    }
+    par "ktest two RAM nodes (rv)" two_ram_nodes_row "ktest two RAM nodes (rv)" rv 0x80000000
+    par "ktest two RAM nodes (arm)" two_ram_nodes_row "ktest two RAM nodes (arm)" arm 0x40000000
+    # OpenSBI marks its own RAM no-map; the canary leaves it mapped.
+    par "ktest device tree RAM canary (rv)" ktest_row "ktest device tree RAM canary (rv)" rv "" "mm_fdt_ram_map" "canary=fdt-ram-map-skip"
+} # gate rows
+
+# gate-slot: host_cfg_row 686
+gate_rows_dtb_image_tree() {
+# The tree of a signed image with the firmware's bounded facts (Kconfig DTB_FROM_IMAGE), and one mutant per bound.
+host_job host_group_row "dtb: image tree" dtb-tests image_tree::
+host_job host_group_row "topology: device tree source" topology-tests tree_source_is_the_boots
+host_job mutant_row "dtb: RAM window ignored canary" dt-image-window-ignored
+host_job mutant_row "dtb: absent CPU kept canary" dt-image-cpu-kept
+host_job mutant_row "dtb: any MAC taken canary" dt-image-mac-any
+host_job mutant_row "dtb: no-map of the firmware lost canary" dt-image-no-map-lost
+host_job mutant_row "dtb: boot facts in the digest canary" dt-identity-boot-facts
+host_job mutant_row "topology: device tree source ignored canary" topo-dtb-source-ignored
+} # gate rows
+
+# gate-slot: host_cfg_row 687
+gate_rows_energy_policy_words() {
+# The words of the `power` and `energypolicy` endpoints: sets of CPUs, selectors, refusal numbers.
+host_job host_group_row "energy: a CPU of the second word" energy-tests cpu_64_not_cpu_0
+host_job host_group_row "energy: state selectors" energy-tests selectors_never_meet
+host_job mutant_row "energy: park word ignored canary" energy-park-word-ignored
+host_job mutant_row "energy: selector unit dropped canary" energy-sel-unit-dropped
+} # gate rows
+
+# gate-slot: host_cfg_row 688
+gate_rows_energy_mode() {
+# The energy mode an image runs in follows its preset: a suite on the cell of one defconfig. The other host suites run on a robot
+# cell, where the mode is performance.
+energy_cell_row() { # energy_cell_row <label> <defconfig> <test filter>
+    local label="$1" cfg="$CI_LOG_DIR/energy-cell.config" out
+    ci_tier_skips "$label" && return 0
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    cp "${REPO_ROOT}/config/defconfigs/$2.config" "$cfg"
+    if ! (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1); then
+        bad; echo "      $2: olddefconfig failed"; return
+    fi
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/energy-cell" \
+        host_cargo out "${REPO_ROOT}/tests/host/energy-tests" test --release -- "$3"
+    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    else
+        bad; echo "      energy-tests on $2: $3 did not pass"
+        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
+    fi
+}
+host_job energy_cell_row "energy: desktop runs balanced" "desktop-desktop-riscv64-dev+qemu+gui" unstated_mode_is_the_presets
+host_job host_group_row "energy: robot runs performance" energy-tests unstated_mode_is_the_presets
+host_job host_group_row "energy: topology emitted" energy-tests emitted_energy_reads_back
+host_job mutant_row "energy: mode not emitted canary" energy-mode-not-emitted
+host_job mutant_row "energy: WCET clock not emitted canary" energy-wcet-not-emitted
 } # gate rows
 
 # gate-slot: host_cfg_row 690
@@ -207,6 +340,12 @@ gate_rows_thermal_fan_curve() {
 # (no stall can be seen), the tachometer's speed and the stall. FAN off is the
 # suite's default run (`dt::without_fan_the_fan_entries_are_dropped_coolers`).
 # One canary per behaviour.
+host_job host_group_row "thermal: tree bounds" thermal-tests bounds::
+host_job mutant_row "thermal: unbounded polling canary" thermal-poll-unclamped
+host_job mutant_row "thermal: unbounded trip canary" thermal-trip-unclamped
+host_job mutant_row "thermal: missing critical trip canary" thermal-no-critical-added
+host_job mutant_row "thermal: low critical trip canary" thermal-low-critical-kept
+host_job mutant_row "thermal: sticky hysteresis canary" thermal-sticky-hysteresis-kept
 host_job host_feature_row "thermal: fan curve" thermal-tests fan the_fan_follows_the_curve_of_its_active_trips
 host_job host_feature_row "thermal: fan hysteresis" thermal-tests fan the_fan_holds_its_duty_inside_the_hysteresis_band
 host_job host_feature_row "thermal: fan supply cut" thermal-tests fan a_switched_fan_has_its_supply_cut_at_duty_zero
@@ -254,6 +393,8 @@ host_job host_canary_row "power: PM halt partition canary" power-tests pm-partit
 gate_rows_power_suspend_effect_gate_canary() {
 host_job host_canary_row "power: suspend effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_suspend
 host_job host_canary_row "power: redark effect gate canary" power-tests suspend-effect-gate-canary live_effect_refuses_redark
+host_job host_canary_row "power: device list canary" power-tests pw-devices-canary every_granted_device_is_found
+host_job host_canary_row "power: suspend skips ring 3 canary" power-tests suspend-skips-notice-canary a_busy_driver_refuses_suspend
 host_job mutant_row "power: masked wake line ignored canary" suspend-masked-line-ignored
 host_job mutant_row "power: masked line of another task canary" unacked-any-owner
 host_job mutant_row "power: armed line named as masked canary" unacked-idle-line

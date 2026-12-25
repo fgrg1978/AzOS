@@ -22,9 +22,13 @@ fn waker(obj: u32, off: u32, n: u32) -> u32 {
     1
 }
 
+/// The rings, the focus and the keys kept for a trusted code are statics: one test at a time.
+pub(super) static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The ring is one static, so the whole life of it is one test.
 #[test]
 fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
+    let _turn = TURN.lock();
     assert_eq!(publish(pack(EV_REL, 0, 1), true), Pushed::Lost, "no ring yet: the event is lost");
     assert!(console_holds(), "no region yet: the keyboard is the console's");
     // 64-byte aligned memory, as the kernel's frame is.

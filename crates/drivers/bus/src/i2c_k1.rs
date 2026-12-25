@@ -21,7 +21,7 @@
 //! it for 5 us, and does not spin). A timeout or a busy bus also clocks
 //! recovery (`RST_CYC`, `RSTREQ`) until SDA rises, nine times at most.
 
-use crate::i2c_txn::{BusTxn, I2cBus, TXN_RD_MAX};
+use crate::i2c_txn::{BusTxn, End, I2cBus, TXN_RD_MAX};
 use azos_drvkit::Mmio;
 
 // Registers (i2c-k1.c).
@@ -235,9 +235,9 @@ impl K1Master {
             Phase::Stop => {}
         }
         if a.phase == Phase::Stop && a.msd {
-            return Some(self.complete(q, r, a, true, now));
+            return Some(self.complete(q, r, a, End::Done, now));
         }
-        if now.saturating_sub(a.started) >= timeout {
+        if now.saturating_sub(a.started) >= a.txn.patience(timeout) {
             q.timeouts = q.timeouts.wrapping_add(1);
             return Some(self.fail(q, r, a, 0, true, now));
         }
@@ -292,14 +292,14 @@ impl K1Master {
         q: &mut I2cBus<D>,
         r: &R,
         a: Active,
-        ok: bool,
+        end: End,
         now: u64,
     ) -> u32 {
         r.write32(ICR, self.icr_on & !CR_IUE);
         let ticket = a.txn.ticket;
         // An `ext` transaction already wrote the caller's buffer.
         let got = if a.txn.ext.is_some() { 0 } else { a.got };
-        q.complete_now(ticket, ok, &a.rx[..got], now);
+        q.complete_now(ticket, end, &a.rx[..got], now);
         ticket
     }
 
@@ -313,17 +313,22 @@ impl K1Master {
         timed_out: bool,
         now: u64,
     ) -> u32 {
-        if !timed_out {
+        let end = if timed_out {
+            End::TimedOut
+        } else {
             q.aborts = q.aborts.wrapping_add(1);
             if isr & SR_ALD != 0 {
                 self.arb_lost = self.arb_lost.wrapping_add(1);
+                End::Lost
             } else if isr & SR_ACKNAK != 0 {
                 self.nacks = self.nacks.wrapping_add(1);
+                End::NoAck
             } else {
                 self.bus_errors = self.bus_errors.wrapping_add(1);
+                End::Lost
             }
-        }
-        let ticket = self.complete(q, r, a, false, now);
+        };
+        let ticket = self.complete(q, r, a, end, now);
         r.write32(ICR, CR_UR);
         self.recover = Some(Recover::Release { clock: timed_out, at: now });
         ticket

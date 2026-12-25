@@ -41,7 +41,7 @@ ARCHES = ("riscv64", "aarch64", "x86_64")
 # boot bench run it (through azos_robot_bench); giving every image the harness
 # would take its own Kconfig symbol, which is not decided.
 ROBOT_CRATES = ("azos_robot", "azos_behavior", "azos_safety_core", "azos_robot_drivers", "azos_robot_sensors",
-                "azos_flight", "azos_nav", "azos_gps", "azos_imu", "azos_baro", "azos_ahrs", "azos_telemetry",
+                "azos_flight", "azos_nav", "azos_gps", "azos_imu", "azos_baro", "azos_ahrs",
                 "azos_bench", "azos_robot_bench", "azos_camera")
 # name: (preset of the defconfig with the symbol on, symbol, lines dropped, crates)
 CUTS = {

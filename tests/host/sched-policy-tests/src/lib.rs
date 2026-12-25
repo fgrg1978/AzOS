@@ -88,11 +88,19 @@ mod nohz;
 #[cfg(test)]
 mod cpu_power;
 #[cfg(test)]
+mod offline_steps_tests;
+#[cfg(test)]
 mod rt_exactness;
 #[cfg(test)]
 mod rt_declared;
 #[cfg(test)]
 mod steady_tests;
+#[cfg(test)]
+mod roam_tests;
+#[cfg(test)]
+mod hung_chain_tests;
+#[cfg(test)]
+mod domain_share_rt;
 
 pub use azos_sched_core::rt_core;
 #[path = "../../../../crates/core/sched/src/rt_receipt.rs"]
@@ -394,12 +402,23 @@ mod pool_discipline {
         assert!(off < give, "the slot is free to claim while `TASK_VALID` still reads true");
     }
 
+    /// A class change and the base and bucket it goes with are one hold of the slot lock.
+    #[test]
+    fn a_class_change_is_one_slot_lock_hold() {
+        let rt = strip(include_str!("../../../../crates/core/sched/src/rt.rs"));
+        let b = body(&rt, "pub fn set_base_priority(");
+        let steps = ["c.lock()", "on_base_priority(idx, prio)", "base_priority.store(prio", "donation::settle(&c)", "c.unlock()"];
+        let at = steps.map(|s| b.find(s).unwrap_or_else(|| panic!("`{s}` left `set_base_priority`")));
+        assert!(at.is_sorted(), "the class is written outside the hold: {steps:?} at {at:?}");
+        assert_eq!(b.matches("on_base_priority(").count(), 1, "a second class write");
+    }
+
     #[test]
     fn a_claim_precedes_the_publish() {
         let p = pool_code();
         let b = body(&p, "unsafe fn alloc_slot(");
         let claim = b.find(".claim(i)").expect("`alloc_slot` does not take the slot out of the free set");
-        let reset = b.find("set_tid(0)").unwrap();
+        let reset = b.find("clear_tid()").unwrap();
         let fence = b.find("fence(Ordering::Release)").unwrap();
         let publish = b.find("TASK_VALID[i].store(true").unwrap();
         assert!(claim < reset && reset < fence && fence < publish, "claim, reset, Release fence, publish");
@@ -519,7 +538,7 @@ mod tid_lookup {
         let steps = ["TASKS.carry_filter(from, idx)", "first.lock()", "second.lock()", "asked_carry(", "forced_clear(", "record_stop_locked(idx, lead, stop)", "second.unlock()"];
         let at = steps.map(|s| b.find(s).unwrap_or_else(|| panic!("`{s}` left the exec")));
         assert!(at.is_sorted(), "the order changed: {steps:?} at {at:?}");
-        assert!(!e.contains("set_tid(") && !e.contains("publish_tid("), "an exec moves a TID");
+        assert!(!e.contains("clear_tid(") && !e.contains("publish_tid("), "an exec moves a TID");
         assert!(body(&e, "fn stop_thread(").contains("StopReason::SHUTDOWN }, false)"), "the exec's own stop would follow the process into the new image");
     }
 
@@ -1441,7 +1460,10 @@ mod sc_tests {
             .and_then(|b| b.split("\nconfig ").next())
             .expect("QOS_SLACK_DEFAULT_US is in Kconfig.sched");
         let line = block.lines().find(|l| l.trim_start().starts_with("default 50 if")).expect("a 50 us default");
-        assert!(line.contains("PRESET_SERVER") && line.contains("PRESET_DESKTOP"), "{line}");
+        assert!(line.contains("PRESET_SERVER") && line.contains("USE_DESKTOP"), "{line}");
+        let uses = include_str!("../../../../config/axes/Kconfig.use");
+        let desktop = uses.split("\nconfig USE_DESKTOP\n").nth(1).and_then(|b| b.lines().next()).expect("USE_DESKTOP is in Kconfig.use");
+        assert!(desktop.trim_start().starts_with("def_bool PRESET_DESKTOP"), "{desktop}");
         let tiers = [50, 0, 2_000, 20_000];
         assert_eq!(timer_slack_us(Class::Fair, QOS_DEFAULT, false, SlackMode::All, &tiers), 50);
         for class in [Class::Stop, Class::Dl, Class::Rt, Class::Idle] {
@@ -1962,7 +1984,7 @@ mod refusal_receipts {
         azos_decision::set_durable_sink(sink);
         GOT.lock().unwrap().clear();
         let before = azos_decision::total();
-        let res = if held_by_row(tid, ask.runtime_us, ask.period_us, ask.deadline_us) {
+        let res = if held_by_row(tid, ask.runtime_us, ask.period_us, ask.deadline_us, 0) {
             Err(Refusal::Envelope)
         } else {
             density_ppm(ask.runtime_us, ask.period_us, ask.deadline_us)
@@ -2011,13 +2033,13 @@ mod refusal_receipts {
         let _g = GUARD.lock().unwrap();
         azos_common::envelope::set_ask_gate(row_gate);
         ASKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert!(!held_by_row(HELD_TID, 0, 1_000_000, 0), "a zero runtime");
-        assert!(!held_by_row(HELD_TID, 2_000_000, 1_000_000, 0), "a runtime above the period");
+        assert!(!held_by_row(HELD_TID, 0, 1_000_000, 0, 0), "a zero runtime");
+        assert!(!held_by_row(HELD_TID, 2_000_000, 1_000_000, 0, 0), "a runtime above the period");
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), 0, "asked about a malformed shape");
-        assert!(!held_by_row(HELD_TID, 200_000, 1_000_000, 0), "exactly the cap");
-        assert!(held_by_row(HELD_TID, 200_001, 1_000_000, 0), "one ppm past the cap");
+        assert!(!held_by_row(HELD_TID, 200_000, 1_000_000, 0, 0), "exactly the cap");
+        assert!(held_by_row(HELD_TID, 200_001, 1_000_000, 0, 0), "one ppm past the cap");
         azos_common::envelope::clear_ask_gate_for_test();
-        assert!(!held_by_row(HELD_TID, 900_000, 1_000_000, 0), "no gate installed");
+        assert!(!held_by_row(HELD_TID, 900_000, 1_000_000, 0, 0), "no gate installed");
     }
 
     /// `record_refusal` for `Refusal::Envelope` writes none. The same call for another reason still writes the admission's.

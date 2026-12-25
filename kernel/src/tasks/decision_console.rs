@@ -54,7 +54,7 @@ azos_ktest::ktest! {
             ..Default::default()
         };
         let seq = writer.publish(&head, |p| {
-            for (i, word) in [42, 0, 0, 0].into_iter().enumerate() {
+            for (i, word) in [42, 0, 0, 0, 0].into_iter().enumerate() {
                 p.word(i * 8, word);
             }
             lost = drain(&mut next, writer.head(), |r| emitted = Some(r));

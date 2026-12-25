@@ -137,6 +137,11 @@ class Reader(unittest.TestCase):
     def test_a_key_no_par_call_names_has_both(self):
         self.assertEqual(self.tables("a lint"), {"rv", "arm"})
 
+    def test_a_key_no_par_call_names_has_the_table_of_the_isa_in_its_label(self):
+        self.assertEqual(self.tables("aarch64 file mapping: revoke ends it"), {"arm"})
+        self.assertEqual(self.tables("x86_64: make check"), {"x86"})
+        self.assertEqual(self.tables("vf2: aarch64 and riscv64 agree"), {"rv", "arm"})
+
     def test_undeclared_names_only_the_rows_that_build_another_isa(self):
         self.assertEqual(row_kernels.undeclared(*toy()),
                          [("bad: riscv64 kernel (arm)", "arm", "rv"), ("bad: called for rv (x86)", "x86", "rv")])

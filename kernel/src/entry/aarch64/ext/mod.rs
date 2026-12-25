@@ -10,6 +10,8 @@ pub(crate) mod hyp_monitor;
 #[cfg(feature = "pci")]
 pub(crate) mod its_route;
 pub(crate) mod pan_patch;
+#[cfg(feature = "gpio-power-key")]
+pub(crate) mod power_key;
 #[cfg(feature = "rpi-firmware")]
 pub(crate) mod rpi_mbox;
 #[cfg(feature = "wdt-bcm2835-pm")]
@@ -18,7 +20,8 @@ pub(crate) mod selftests;
 #[cfg(all(feature = "ktest", feature = "use-robot"))]
 mod txn_align;
 #[cfg(feature = "ktest")]
-mod clock_ktest;
+#[path = "../../../boot/clock_ktests.rs"]
+mod clock_ktests;
 #[cfg(feature = "ktest")]
 mod specres_ktest;
 #[cfg(feature = "ktest")]

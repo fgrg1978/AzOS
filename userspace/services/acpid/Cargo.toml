@@ -1,0 +1,36 @@
+[package]
+name = "acpid"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+description = "The ACPI service: runs the firmware's AML in ring 3 and serves the Acpi interface on endpoint.acpi. It reads the tables from MemObj acpi.tables and touches only the firmware memory, the event registers and the port ranges its row grants. Excluded from workspace; built standalone."
+
+[dependencies]
+azos_libsys = { path = "../../../crates/core/libsys" }
+azos_abi = { path = "../../../crates/core/abi" }
+azos_idl = { path = "../../../crates/core/idl" }
+azos_devif = { path = "../../../crates/core/devif" }
+azos_aml = { path = "../../lib/aml" }
+azos_srv = { path = "../../lib/srv", features = ["libsys"] }
+azos_ualloc = { path = "../../lib/ualloc" }
+
+[features]
+# Host canary (tests/host/acpid-tests), never in a real build: AML reaches any address through the first window.
+acpid-region-unbounded-canary = []
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+
+# Prevents Cargo from merging this crate into the workspace above (see
+# userspace/services/reflex/Cargo.toml).
+[workspace]
+
+# The FAT32 image this crate builds and its board-volume default
+# (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
+[package.metadata.azos]
+topology = true
+depends = "X86_ACPI_SERVICE"
+start = "X86_ACPI_SERVICE"

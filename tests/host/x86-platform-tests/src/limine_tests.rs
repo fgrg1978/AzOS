@@ -128,6 +128,7 @@ fn good() -> (Mem, Responses) {
         kernel_address: ka,
         module,
         efi_system_table: 0,
+        executable_file: 0,
     };
     (m, r)
 }
@@ -192,6 +193,24 @@ fn the_optional_responses_are_optional() {
     let s = parse(&m, &x, LINK_VIRT).unwrap();
     assert!(s.fb.is_none() && s.smp.is_none());
     assert_eq!((s.rsdp, s.smbios32, s.smbios64), (0, 0, 0));
+}
+
+/// `limine_file.gpt_disk_uuid` and `gpt_part_uuid`, at 64 and 80. Mutation: swap them.
+#[test]
+fn the_partition_of_the_kernels_file_is_kept() {
+    let (mut m, r) = good();
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, None, "not answered");
+    let (resp, file) = (B + 0x3400, B + 0x3440);
+    let r = Responses { executable_file: resp, ..r };
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, None, "a null file");
+    m.u64(resp + 8, file);
+    m.put(file + 64, &[0xD1; 16]);
+    m.put(file + 96, &[0xF5; 16]);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, None, "no GPT");
+    m.put(file + 80, &[0xAB; 16]);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, Some(([0xD1; 16], [0xAB; 16])));
+    m.u64(resp + 8, B + 0x10_0000);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, None, "a file outside the loader's memory does not stop the boot");
 }
 
 #[test]

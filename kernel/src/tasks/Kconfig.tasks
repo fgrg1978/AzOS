@@ -355,7 +355,8 @@ config TASK_IOMMU_FAULTS_PRIORITY
     default 13
     help
       The task that drains the IOMMU's fault log every IOMMU_FAULT_POLL_MS
-      (only when a unit is up). Default 13.
+      (only when a unit is up), and the one that reads the PCI Express
+      functions' errors (PCIE_ERRORS). Default 13.
 
 config TASK_SYS_WDT_PLACE
     string "sys-wdt: placement class"
@@ -415,7 +416,8 @@ choice
         bool "Restart the server (stop the task a hung caller waits on)"
         help
           A hung task is stopped on its culprit: the server a call waits for
-          or the owner of the lock, when that is a ring-3 task. The kernel
+          or the owner of the lock, or the task that one waits for in turn,
+          to the end, when that is a ring-3 task. The kernel
           wakes it out of its wait and ends it (a forced stop) at its next
           syscall or return to user mode, the supervisor respawns it per its
           topology row, and the callers get a peer-died completion. A hung

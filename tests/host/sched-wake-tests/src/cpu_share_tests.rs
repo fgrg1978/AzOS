@@ -3,13 +3,11 @@
 //! Which CPU share a Domain runs in: its own, its parent's or none, and when the slot is free again.
 
 use crate::domain::{self, cpu_share, create, create_child, leave, narrow_share, set_cpu_weight, share_of, Key};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::MutexGuard;
 
-/// The share table is one: a test that fills it must be alone with it.
-static ALONE: Mutex<()> = Mutex::new(());
-
+/// The share table is one, and so is the Domain table under it: a test that fills them must be alone with both.
 fn alone() -> Option<MutexGuard<'static, ()>> {
-    let g = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let g = super::domain_tests::serial();
     // Without the option there is no slot to test.
     (cpu_share::SLOTS != 0).then_some(g)
 }

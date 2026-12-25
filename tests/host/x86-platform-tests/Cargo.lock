@@ -7,9 +7,14 @@ name = "azos-config"
 version = "0.1.0"
 
 [[package]]
+name = "azos_abi"
+version = "1.0.0"
+
+[[package]]
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -17,6 +22,10 @@ dependencies = [
 
 [[package]]
 name = "azos_common"
+version = "0.1.0"
+
+[[package]]
+name = "azos_fdt_write"
 version = "0.1.0"
 
 [[package]]
@@ -34,10 +43,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_uefi"
+version = "0.1.0"
+dependencies = [
+ "azos_fdt_write",
+]
+
+[[package]]
 name = "azos_x86_platform_tests"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
+ "azos_uefi",
 ]

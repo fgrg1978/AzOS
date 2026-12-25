@@ -9,7 +9,7 @@ tests/host/actuation-tests/src/b4.rs	7
 tests/host/actuation-tests/src/chain_deadline.rs	1
 tests/host/actuation-tests/src/deadline.rs	9
 tests/host/actuation-tests/src/decision_sink.rs	4
-tests/host/actuation-tests/src/envelope.rs	17
+tests/host/actuation-tests/src/envelope.rs	16
 tests/host/actuation-tests/src/estop_ingress_tests.rs	63
 tests/host/actuation-tests/src/estop_refusal.rs	1
 tests/host/actuation-tests/src/ext_conformance.rs	6

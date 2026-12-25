@@ -33,36 +33,51 @@
 # driver built to exit with its second request in the device; the kernel
 # resets the device at the exit and gives the pages back, and the restarted
 # driver feeds again; no page is kept.
-rng3_config() { # rng3_config <base> <out>: virtio-rng in ring 3, the acceptance, a feed a second, Zkr probed
+rng3_config() { # rng3_config <base> <out> [suspend|pci|pci-iommu]: virtio-rng in ring 3, the acceptance, a feed a second, Zkr probed; suspend to idle too, or the device on PCI and the disk an NVMe, behind an IOMMU without the acceptance
+    local accept=y; [ "${3:-}" = pci-iommu ] && accept=n
     # Two passes: the image's symbol depends on the placement the first sets.
     { grep -vE '^(# )?CONFIG_(DRV_VIRTIO_RNG_PLACEMENT_(KERNEL|RING3)|DMA_RING3_WITHOUT_IOMMU|RV_ZKR_(NEVER|PROBE|REQUIRE)|DRV_VIRTIO_RNG_FEED_S)[= ]' "$1"
-      printf '%s\n' CONFIG_DRV_VIRTIO_RNG_PLACEMENT_RING3=y CONFIG_DMA_RING3_WITHOUT_IOMMU=y CONFIG_DRV_VIRTIO_RNG_FEED_S=1
+      printf '%s\n' CONFIG_DRV_VIRTIO_RNG_PLACEMENT_RING3=y CONFIG_DMA_RING3_WITHOUT_IOMMU=$accept CONFIG_DRV_VIRTIO_RNG_FEED_S=1
       if grep -q '^CONFIG_ARCH_RISCV64=y$' "$1"; then printf '%s\n' CONFIG_RV_ZKR_PROBE=y; fi
+      case "${3:-}" in pci*) printf '%s\n' CONFIG_DRV_PCI=y CONFIG_DRV_NVME=y CONFIG_RNGDRV_PCI=y ;; esac
+      if [ "${3:-}" = pci-iommu ]; then
+          if grep -q '^CONFIG_ARCH_RISCV64=y$' "$1"; then printf '%s\n' CONFIG_IOMMU_RISCV=y; else printf '%s\n' CONFIG_IOMMU_SMMUV3=y; fi
+      fi
+      if [ "${3:-}" = suspend ]; then printf '%s\n' CONFIG_ENERGY=y CONFIG_SYSTEM_SUSPEND=y CONFIG_SUSPEND_FREEZER=y CONFIG_SUSPEND_TO_IDLE=y; fi
     } >"$2" \
         && KCONFIG_CONFIG="$2" python3 -m olddefconfig Kconfig >/dev/null 2>&1 \
         && KCONFIG_CONFIG="$2" python3 -m olddefconfig Kconfig >/dev/null 2>&1 \
-        && grep -q '^CONFIG_DMA_RING3_WITHOUT_IOMMU=y$' "$2" \
+        && case "${3:-}" in
+               suspend) grep -q '^CONFIG_SUSPEND_TO_IDLE=y$' "$2" ;;
+               pci-iommu) grep -qE '^CONFIG_IOMMU_(RISCV|SMMUV3)=y$' "$2" && grep -q '^CONFIG_RNGDRV_PCI=y$' "$2" ;;
+               pci) grep -q '^CONFIG_RNGDRV_PCI=y$' "$2" && grep -q '^CONFIG_DRV_NVME=y$' "$2" ;;
+           esac \
+        && if [ "$accept" = y ]; then grep -q '^CONFIG_DMA_RING3_WITHOUT_IOMMU=y$' "$2"; else ! grep -q '^CONFIG_DMA_RING3_WITHOUT_IOMMU=y$' "$2"; fi \
         && grep -q '^CONFIG_DRV_VIRTIO_RNG_PLACEMENT_RING3=y$' "$2" \
         && grep -q '^CONFIG_ENTROPY_RING3_FEED_MIX=y$' "$2" \
         && grep -q '^CONFIG_ENTROPY_CPU_SOURCE_CREDIT=y$' "$2" \
         && grep -q '^CONFIG_USERSPACE_RNGDRV=y$' "$2"
 }
 
-# rng3_verdict <log> fed|silent|refused|map-refused|killed rv|a64|x86: the row's reason to fail, "" for none.
+# rng3_verdict <log> held|fed|silent|refused|map-refused|killed|suspended|unasked rv|a64|x86: the row's reason to fail, "" for none.
 rng3_verdict() {
     local log="$1" want="$2" isa="$3" why="" dev
     case "$want" in
-        fed|silent|killed)
+        fed|silent|killed|suspended|unasked)
             grep -aqF '[DMA] ring 3 may master the bus without an IOMMU (DMA_RING3_WITHOUT_IOMMU)' "$log" \
                 || why="the boot never said ring 3 masters the bus without an IOMMU" ;;
-        refused|map-refused)
+        held|refused|map-refused)
             grep -aqF '[DMA] ring 3 masters the bus only behind an IOMMU' "$log" \
                 || why="the boot never said ring 3 is refused an unconfined device" ;;
     esac
     [ -n "$why" ] && { printf '%s' "$why"; return; }
     case "$want" in
-        fed)
-            grep -aqF '[rngdrv] FAIL' "$log" && why="$(grep -aF '[rngdrv] FAIL' "$log" | tr -d '\r' | sed -n 1p)"
+        fed|held)
+            [ "$want" = held ] && ! grep -aqE '\[IOMMU\] 0x[0-9a-f]+: translating for (its|the) ring-3 driver' "$log" \
+                && why="no translating domain for the ring-3 driver"
+            [ -z "$why" ] && [ "$want" = held ] && ! grep -aqF 'queue in a DMA object, message on a port' "$log" \
+                && why="the driver got no message-signalled interrupt behind the IOMMU"
+            [ -z "$why" ] && grep -aqF '[rngdrv] FAIL' "$log" && why="$(grep -aF '[rngdrv] FAIL' "$log" | tr -d '\r' | sed -n 1p)"
             [ -z "$why" ] && ! grep -aqE '\[ENTROPY\] pool seeded: [0-9]+ bytes from ' "$log" \
                 && why="no credited source seeded the pool before the ring-3 feed"
             [ -z "$why" ] && ! grep -aqE '\[ENTROPY\] [0-9]+ bytes fed from ring 3 \(tid [0-9]+\), mixed, not credited' "$log" \
@@ -91,6 +106,17 @@ rng3_verdict() {
             [ -z "$why" ] && grep -aqF 'its registers refused to ring 3' "$log" && why="the window canary did not grant the window"
             [ -z "$why" ] && ! grep -aqF '[rngdrv] FAIL: the device may not reach the queue memory' "$log" \
                 && why="no refusal of the map" ;;
+        suspended) # a kernel task suspends the machine: the driver's device is down before the programs stop, and back after
+            grep -aqF '[NOTICE] PASS' "$log" || why="$(grep -aF '[NOTICE] FAIL' "$log" | tr -d '\r' | sed -n 1p)"
+            [ -z "$why" ] && ! grep -aqF '[NOTICE] PASS' "$log" && why="no [NOTICE] verdict"
+            [ -z "$why" ] && ! awk '/\[rngdrv\] pm: suspended/ { down = 1 }
+                                    /\[NOTICE\] programs frozen/ && down { frozen = 1 }
+                                    /\[rngdrv\] pm: resumed/ && frozen { back = 1 }
+                                    END { exit !back }' "$log" \
+                && why="the device did not go down before the freeze and come back after it" ;;
+        unasked)
+            grep -aqF '[NOTICE] FAIL: the machine slept and nobody asked the driver' "$log" \
+                || why="the canary did not fail on a driver nobody asked" ;;
         killed)
             grep -aqF 'bytes kept from the allocator' "$log" && why="$(grep -aF 'bytes kept from the allocator' "$log" | tr -d '\r' | sed -n 1p)"
             [ -z "$why" ] && ! grep -aqE '\[DMA\] device [0-9]+: the exit of tid [0-9]+ ended its binding' "$log" \

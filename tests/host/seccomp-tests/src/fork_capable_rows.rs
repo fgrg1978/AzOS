@@ -13,10 +13,10 @@ fn the_shipped_forkers_and_non_forkers() {
     for img in ["ABITEST.ELF", "CAPTEST.ELF"] {
         assert!(profile_can_fork(row(img)), "{img} forks (or is audit mode)");
     }
-    for img in ["IPCTEST.ELF", "VSBENCH.ELF"] {
+    for img in ["ABICHILD.ELF", "VSBENCH.ELF"] {
         assert_eq!(profile_can_fork(row(img)), cfg!(feature = "personality-foreign"), "{img}: it forks only with the personality");
     }
-    for img in ["GPIODRV.ELF", "REFLEX.ELF", "COMPCLI.ELF", "EPSRV.ELF", "VSSRV.ELF", "UHELLO.ELF", "NTEST.ELF"] {
+    for img in ["GPIODRV.ELF", "REFLEX.ELF", "COMPCLI.ELF", "EPSRV.ELF", "VSSRV.ELF", "UHELLO.ELF", "NTEST.ELF", "IPCTEST.ELF"] {
         assert!(!profile_can_fork(row(img)), "{img} cannot fork");
     }
     assert!(profile_named(b"NOSUCH.ELF").is_none());
@@ -35,10 +35,10 @@ fn fork_capability_is_audit_or_the_foreign_fork_call() {
 #[test]
 fn native_profiles_exclude_foreign_calls() {
     use azos_abi::syscall_nr::{SYS_FOREIGN_ENTRY, SYS_FOREIGN_FORK};
-    for img in ["IPCTEST.ELF", "VSBENCH.ELF"] {
+    for (img, calls) in [("ABICHILD.ELF", &[SYS_FOREIGN_FORK][..]), ("VSBENCH.ELF", &[SYS_FOREIGN_ENTRY, SYS_FOREIGN_FORK])] {
         let p = row(img);
-        for n in [SYS_FOREIGN_ENTRY, SYS_FOREIGN_FORK] {
-            assert!(!p.syscalls.contains(&(n as u16)), "{img} lists call {n} without the personality");
+        for n in calls {
+            assert!(!p.syscalls.contains(&(*n as u16)), "{img} lists call {n} without the personality");
         }
     }
 }

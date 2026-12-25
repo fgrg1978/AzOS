@@ -36,7 +36,7 @@ pub enum Step {
     Rows = 11,
     /// The rows and the images do not correspond one to one.
     RowsImages = 12,
-    /// A grant is outside the signer's warrant ceiling.
+    /// A grant is outside the signer's warrant ceiling, or the row's class ([`WARRANT_CLASS`]) or principal ([`WARRANT_PRINCIPAL`]) or another key ([`warrant_key`]) is.
     OutsideWarrants = 13,
     /// A row asks for real time and the signer may not.
     RealTime = 14,
@@ -70,11 +70,29 @@ pub enum Step {
     DeferredFiller = 28,
     /// An image declares a call past the ceiling of a package's program.
     Profile = 29,
+    /// A device grant is of no device the package's driver is for.
+    OutsideMatch = 30,
+}
+
+/// In place of the grant's number in the detail of [`Step::OutsideWarrants`]: the row's class is what the ceiling does not cover.
+pub const WARRANT_CLASS: u64 = 0xFFF;
+/// The same, for the row's principal.
+pub const WARRANT_PRINCIPAL: u64 = 0xFFE;
+
+/// The same, for a key that is not a package's to choose.
+pub const fn warrant_key(key: azos_topology::PackageKey) -> u64 {
+    use azos_topology::PackageKey;
+    match key {
+        PackageKey::TrustClass => 0xFFD,
+        PackageKey::Partition => 0xFFC,
+        PackageKey::CpuWeight => 0xFFB,
+        PackageKey::KernelMemory => 0xFFA,
+    }
 }
 
 impl Step {
     /// Every step in use, in number order.
-    pub const ALL: [Step; 29] = [
+    pub const ALL: [Step; 30] = [
         Step::Container,
         Step::Algorithm,
         Step::UnknownSigner,
@@ -104,6 +122,7 @@ impl Step {
         Step::Required,
         Step::DeferredFiller,
         Step::Profile,
+        Step::OutsideMatch,
     ];
 
     /// The step number, the top byte of the status word.
@@ -143,6 +162,7 @@ impl Step {
             Step::Required => "required",
             Step::DeferredFiller => "deferred filler",
             Step::Profile => "profile",
+            Step::OutsideMatch => "driver match",
         }
     }
 }

@@ -13,5 +13,5 @@
 crates/core/actuation	0	0	0	0	1	0
 crates/drivers/kill-switch	0	0	0	0	1	0
 crates/drivers/rc-esc	0	0	0	0	1	0
-userspace/services/companion_client	34	0	0	1	0	-
+userspace/services/companion_client	0	0	0	0	1	-
 userspace/services/reflex	6	0	0	1	0	-

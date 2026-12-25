@@ -389,6 +389,26 @@ config ESTOP_STALL_FLIGHT_MS
 
       Cost: none beyond ESTOP_STALL_GROUND_MS.
 
+config ESTOP_LAND_CALM_MS
+    int "Calm time before a pilot may cancel a landing (ms)"
+    range 0 60000
+    default 5000
+    help
+      No clock ends a landing: it goes on until the vehicle is disarmed or a
+      person stops it, even if the loop whose stall asked for it recovers.
+      When the wheel and enforcement loops have beaten without a stall for
+      this long, the pilot may take the vehicle back with a deliberate
+      gesture held for one second: roll full right, pitch full back and yaw
+      full left on a fresh RC link. The gesture only arms the cancel: the
+      controls change hands once the three sticks are back at centre and the
+      throttle stick is within 100 us of the landing's own throttle, and until
+      then the landing goes on. Then the flight mode before the landing
+      returns (Stabilize for a server-driven one). A new stall, or a cause
+      that still stands, starts a new landing. A landing asked for by a fault
+      of the machine cannot be cancelled. 0 turns the gesture off.
+
+      Cost: none.
+
 config ESTOP_STALL_FLIGHT_CUT
     bool "A stalled flight loop latches and cuts the ESCs"
     default y

@@ -155,10 +155,10 @@ CARGO_ELF_DEPS_userspace/drivers/hid_drv := $(wildcard \
     crates/drivers/input/wire/src/*.rs crates/drivers/input/wire/src/lib.rs crates/drivers/kit/Cargo.toml crates/drivers/kit/src/*.rs \
     crates/drivers/kit/src/lib.rs crates/drivers/scsi/Cargo.toml crates/drivers/scsi/src/*.rs crates/drivers/scsi/src/lib.rs \
     crates/drivers/usb-hid/Cargo.toml crates/drivers/usb-hid/src/*.rs crates/drivers/usb-hid/src/lib.rs crates/drivers/usb/Cargo.toml \
-    crates/drivers/usb/src/*.rs crates/drivers/usb/src/class/*.rs crates/drivers/usb/src/lib.rs crates/drivers/usb/src/ring3/*.rs \
-    crates/drivers/usb/src/usbcore/*.rs crates/drivers/usb/src/xhci/*.rs rust-toolchain.toml userspace/.cargo/config.toml \
-    userspace/drivers/hid_drv/Cargo.lock userspace/drivers/hid_drv/Cargo.toml userspace/drivers/hid_drv/build.rs userspace/drivers/hid_drv/src/*.rs \
-    userspace/drivers/hid_drv/src/main.rs \
+    crates/drivers/usb/src/*.rs crates/drivers/usb/src/class/*.rs crates/drivers/usb/src/class/msc/*.rs crates/drivers/usb/src/lib.rs \
+    crates/drivers/usb/src/ring3/*.rs crates/drivers/usb/src/usbcore/*.rs crates/drivers/usb/src/xhci/*.rs rust-toolchain.toml \
+    userspace/.cargo/config.toml userspace/drivers/hid_drv/Cargo.lock userspace/drivers/hid_drv/Cargo.toml userspace/drivers/hid_drv/build.rs \
+    userspace/drivers/hid_drv/src/*.rs userspace/drivers/hid_drv/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/drivers/ina_drv := $(wildcard \
@@ -203,7 +203,9 @@ CARGO_ELF_DEPS_userspace/drivers/rng_drv := $(wildcard \
     crates/core/percpu/src/lib.rs crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs \
     crates/core/rings/src/region/*.rs crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs \
     crates/drivers/dma/Cargo.lock crates/drivers/dma/Cargo.toml crates/drivers/dma/src/*.rs crates/drivers/dma/src/lib.rs \
-    crates/drivers/kit/Cargo.toml crates/drivers/kit/src/*.rs crates/drivers/kit/src/lib.rs crates/drivers/virtio-proto/Cargo.toml \
+    crates/drivers/kit/Cargo.toml crates/drivers/kit/src/*.rs crates/drivers/kit/src/lib.rs crates/drivers/pci/Cargo.lock \
+    crates/drivers/pci/Cargo.toml crates/drivers/pci/src/*.rs crates/drivers/pci/src/host/*.rs crates/drivers/pci/src/lib.rs \
+    crates/drivers/virtio-pci/Cargo.toml crates/drivers/virtio-pci/src/*.rs crates/drivers/virtio-pci/src/lib.rs crates/drivers/virtio-proto/Cargo.toml \
     crates/drivers/virtio-proto/src/*.rs crates/drivers/virtio-proto/src/lib.rs crates/drivers/virtio-rng/Cargo.toml crates/drivers/virtio-rng/src/*.rs \
     crates/drivers/virtio-rng/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml userspace/drivers/rng_drv/Cargo.lock \
     userspace/drivers/rng_drv/Cargo.toml userspace/drivers/rng_drv/src/*.rs userspace/drivers/rng_drv/src/main.rs userspace/lib/inspect/Cargo.lock \
@@ -242,9 +244,31 @@ CARGO_ELF_DEPS_userspace/drivers/rtc_drv := $(wildcard \
 CARGO_ELF_DEPS_userspace/lib/tls-probe := $(wildcard \
     .cargo/config.toml Cargo.toml rust-toolchain.toml third_party/patches/rustls-rustcrypto/Cargo.toml \
     third_party/patches/rustls-rustcrypto/src/*.rs third_party/patches/rustls-rustcrypto/src/aead/*.rs third_party/patches/rustls-rustcrypto/src/lib.rs third_party/patches/rustls-rustcrypto/src/sign/*.rs \
-    third_party/patches/rustls-rustcrypto/src/verify/*.rs userspace/.cargo/config.toml userspace/lib/tls-probe/Cargo.lock userspace/lib/tls-probe/Cargo.toml \
-    userspace/lib/tls-probe/src/*.rs userspace/lib/tls-probe/src/lib.rs userspace/lib/tls-probe/src/main.rs userspace/lib/tls/Cargo.lock \
-    userspace/lib/tls/Cargo.toml userspace/lib/tls/src/*.rs userspace/lib/tls/src/lib.rs \
+    third_party/patches/rustls-rustcrypto/src/verify/*.rs userspace/.cargo/config.toml userspace/lib/random-hook/Cargo.toml userspace/lib/random-hook/src/*.rs \
+    userspace/lib/random-hook/src/lib.rs userspace/lib/tls-probe/Cargo.lock userspace/lib/tls-probe/Cargo.toml userspace/lib/tls-probe/src/*.rs \
+    userspace/lib/tls-probe/src/lib.rs userspace/lib/tls-probe/src/main.rs userspace/lib/tls/Cargo.lock userspace/lib/tls/Cargo.toml \
+    userspace/lib/tls/src/*.rs userspace/lib/tls/src/lib.rs \
+)
+
+CARGO_ELF_DEPS_userspace/services/acpid := $(wildcard \
+    .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
+    crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
+    crates/core/azos-config/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
+    crates/core/crypto/crng/Cargo.toml crates/core/crypto/crng/src/*.rs crates/core/crypto/crng/src/lib.rs crates/core/devif/Cargo.toml \
+    crates/core/devif/src/*.rs crates/core/devif/src/lib.rs crates/core/idl-macros/Cargo.lock crates/core/idl-macros/Cargo.toml \
+    crates/core/idl-macros/src/*.rs crates/core/idl-macros/src/lib.rs crates/core/idl/Cargo.lock crates/core/idl/Cargo.toml \
+    crates/core/idl/src/*.rs crates/core/idl/src/lib.rs crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs \
+    crates/core/ktest/src/lib.rs crates/core/libsys-macros/Cargo.lock crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs \
+    crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs \
+    crates/core/limits/Cargo.toml crates/core/limits/build.rs crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml \
+    crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/limits/src/*.rs crates/core/limits/src/lib.rs \
+    crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
+    crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml \
+    userspace/.cargo/config.toml userspace/lib/aml/Cargo.toml userspace/lib/aml/src/*.rs userspace/lib/aml/src/lib.rs \
+    userspace/lib/srv/Cargo.lock userspace/lib/srv/Cargo.toml userspace/lib/srv/src/*.rs userspace/lib/srv/src/lib.rs \
+    userspace/lib/srv/src/sys/*.rs userspace/lib/ualloc/Cargo.lock userspace/lib/ualloc/Cargo.toml userspace/lib/ualloc/src/*.rs \
+    userspace/lib/ualloc/src/lib.rs userspace/services/acpid/Cargo.lock userspace/services/acpid/Cargo.toml userspace/services/acpid/build.rs \
+    userspace/services/acpid/src/*.rs userspace/services/acpid/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/audiod := $(wildcard \
@@ -286,6 +310,24 @@ CARGO_ELF_DEPS_userspace/services/audref := $(wildcard \
     userspace/services/audref/build.rs userspace/services/audref/src/*.rs userspace/services/audref/src/main.rs \
 )
 
+CARGO_ELF_DEPS_userspace/services/azpkg := $(wildcard \
+    .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
+    crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
+    crates/core/azos-config/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
+    crates/core/crypto/crng/Cargo.toml crates/core/crypto/crng/src/*.rs crates/core/crypto/crng/src/lib.rs crates/core/devif/Cargo.toml \
+    crates/core/devif/src/*.rs crates/core/devif/src/lib.rs crates/core/idl-macros/Cargo.lock crates/core/idl-macros/Cargo.toml \
+    crates/core/idl-macros/src/*.rs crates/core/idl-macros/src/lib.rs crates/core/idl/Cargo.lock crates/core/idl/Cargo.toml \
+    crates/core/idl/src/*.rs crates/core/idl/src/lib.rs crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs \
+    crates/core/ktest/src/lib.rs crates/core/libsys-macros/Cargo.lock crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs \
+    crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs \
+    crates/core/limits/Cargo.toml crates/core/limits/build.rs crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml \
+    crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/limits/src/*.rs crates/core/limits/src/lib.rs \
+    crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
+    crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml \
+    userspace/.cargo/config.toml userspace/lib/packages/Cargo.toml userspace/lib/packages/src/*.rs userspace/lib/packages/src/lib.rs \
+    userspace/services/azpkg/Cargo.lock userspace/services/azpkg/Cargo.toml userspace/services/azpkg/src/*.rs userspace/services/azpkg/src/main.rs \
+)
+
 CARGO_ELF_DEPS_userspace/services/companion_client := $(wildcard \
     .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
     crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
@@ -320,18 +362,19 @@ CARGO_ELF_DEPS_userspace/services/compmgr := $(wildcard \
     crates/core/libsys-macros/src/*.rs crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs \
     crates/core/libsys/src/lib.rs crates/core/limits/Cargo.toml crates/core/limits/build.rs crates/core/limits/core/../group_build.rs \
     crates/core/limits/core/Cargo.toml crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/limits/src/*.rs \
-    crates/core/limits/src/lib.rs crates/core/records/Cargo.toml crates/core/records/src/*.rs crates/core/records/src/lib.rs \
-    crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
-    crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs crates/core/seclog/Cargo.toml \
-    crates/core/seclog/src/*.rs crates/core/seclog/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml \
-    userspace/lib/audit/Cargo.toml userspace/lib/audit/src/*.rs userspace/lib/audit/src/lib.rs userspace/lib/compositor/Cargo.lock \
-    userspace/lib/compositor/Cargo.toml userspace/lib/compositor/src/*.rs userspace/lib/compositor/src/lib.rs userspace/lib/decisions/Cargo.toml \
-    userspace/lib/decisions/src/*.rs userspace/lib/decisions/src/lib.rs userspace/lib/inspect/Cargo.lock userspace/lib/inspect/Cargo.toml \
-    userspace/lib/inspect/src/*.rs userspace/lib/inspect/src/lib.rs userspace/lib/login/Cargo.toml userspace/lib/login/src/*.rs \
-    userspace/lib/login/src/lib.rs userspace/lib/names/Cargo.lock userspace/lib/names/Cargo.toml userspace/lib/names/src/*.rs \
-    userspace/lib/names/src/lib.rs userspace/lib/packages/Cargo.toml userspace/lib/packages/src/*.rs userspace/lib/packages/src/lib.rs \
-    userspace/lib/term/Cargo.lock userspace/lib/term/Cargo.toml userspace/lib/term/src/*.rs userspace/lib/term/src/lib.rs \
-    userspace/services/compmgr/Cargo.lock userspace/services/compmgr/Cargo.toml userspace/services/compmgr/src/*.rs userspace/services/compmgr/src/main.rs \
+    crates/core/limits/src/lib.rs crates/core/personality/Cargo.toml crates/core/personality/src/*.rs crates/core/personality/src/lib.rs \
+    crates/core/records/Cargo.toml crates/core/records/src/*.rs crates/core/records/src/lib.rs crates/core/rings/Cargo.toml \
+    crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs crates/core/rt-core/Cargo.toml \
+    crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs crates/core/seclog/Cargo.toml crates/core/seclog/src/*.rs \
+    crates/core/seclog/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml userspace/lib/audit/Cargo.toml \
+    userspace/lib/audit/src/*.rs userspace/lib/audit/src/lib.rs userspace/lib/compositor/Cargo.lock userspace/lib/compositor/Cargo.toml \
+    userspace/lib/compositor/src/*.rs userspace/lib/compositor/src/lib.rs userspace/lib/decisions/Cargo.toml userspace/lib/decisions/src/*.rs \
+    userspace/lib/decisions/src/lib.rs userspace/lib/inspect/Cargo.lock userspace/lib/inspect/Cargo.toml userspace/lib/inspect/src/*.rs \
+    userspace/lib/inspect/src/lib.rs userspace/lib/login/Cargo.toml userspace/lib/login/src/*.rs userspace/lib/login/src/lib.rs \
+    userspace/lib/names/Cargo.lock userspace/lib/names/Cargo.toml userspace/lib/names/src/*.rs userspace/lib/names/src/lib.rs \
+    userspace/lib/packages/Cargo.toml userspace/lib/packages/src/*.rs userspace/lib/packages/src/lib.rs userspace/lib/term/Cargo.lock \
+    userspace/lib/term/Cargo.toml userspace/lib/term/src/*.rs userspace/lib/term/src/lib.rs userspace/services/compmgr/Cargo.lock \
+    userspace/services/compmgr/Cargo.toml userspace/services/compmgr/src/*.rs userspace/services/compmgr/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/compositor := $(wildcard \
@@ -485,6 +528,27 @@ CARGO_ELF_DEPS_userspace/services/inputd := $(wildcard \
     userspace/services/inputd/src/main.rs \
 )
 
+CARGO_ELF_DEPS_userspace/services/install := $(wildcard \
+    .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
+    crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
+    crates/core/azos-config/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
+    crates/core/common/Cargo.toml crates/core/common/src/*.rs crates/core/common/src/hook/*.rs crates/core/common/src/lib.rs \
+    crates/core/crypto/Cargo.toml crates/core/crypto/crng/Cargo.toml crates/core/crypto/crng/src/*.rs crates/core/crypto/crng/src/lib.rs \
+    crates/core/crypto/src/*.rs crates/core/crypto/src/lib.rs crates/core/devif/Cargo.toml crates/core/devif/src/*.rs \
+    crates/core/devif/src/lib.rs crates/core/idl-macros/Cargo.lock crates/core/idl-macros/Cargo.toml crates/core/idl-macros/src/*.rs \
+    crates/core/idl-macros/src/lib.rs crates/core/idl/Cargo.lock crates/core/idl/Cargo.toml crates/core/idl/src/*.rs \
+    crates/core/idl/src/lib.rs crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs crates/core/ktest/src/lib.rs \
+    crates/core/libsys-macros/Cargo.lock crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs crates/core/libsys-macros/src/lib.rs \
+    crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs crates/core/limits/Cargo.toml \
+    crates/core/limits/build.rs crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml crates/core/limits/core/src/*.rs \
+    crates/core/limits/core/src/lib.rs crates/core/limits/src/*.rs crates/core/limits/src/lib.rs crates/core/rings/Cargo.toml \
+    crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs crates/core/rt-core/Cargo.toml \
+    crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs crates/drivers/api/Cargo.toml crates/drivers/api/src/*.rs \
+    crates/drivers/api/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml userspace/lib/install/Cargo.toml \
+    userspace/lib/install/src/*.rs userspace/lib/install/src/lib.rs userspace/services/install/Cargo.lock userspace/services/install/Cargo.toml \
+    userspace/services/install/src/*.rs userspace/services/install/src/main.rs \
+)
+
 CARGO_ELF_DEPS_userspace/services/logd := $(wildcard \
     .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
     crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
@@ -634,24 +698,6 @@ CARGO_ELF_DEPS_userspace/services/ntpd := $(wildcard \
     userspace/services/ntpd/src/*.rs userspace/services/ntpd/src/main.rs \
 )
 
-CARGO_ELF_DEPS_userspace/services/pkg := $(wildcard \
-    .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
-    crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
-    crates/core/azos-config/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
-    crates/core/crypto/crng/Cargo.toml crates/core/crypto/crng/src/*.rs crates/core/crypto/crng/src/lib.rs crates/core/devif/Cargo.toml \
-    crates/core/devif/src/*.rs crates/core/devif/src/lib.rs crates/core/idl-macros/Cargo.lock crates/core/idl-macros/Cargo.toml \
-    crates/core/idl-macros/src/*.rs crates/core/idl-macros/src/lib.rs crates/core/idl/Cargo.lock crates/core/idl/Cargo.toml \
-    crates/core/idl/src/*.rs crates/core/idl/src/lib.rs crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs \
-    crates/core/ktest/src/lib.rs crates/core/libsys-macros/Cargo.lock crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs \
-    crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs \
-    crates/core/limits/Cargo.toml crates/core/limits/build.rs crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml \
-    crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/limits/src/*.rs crates/core/limits/src/lib.rs \
-    crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
-    crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml \
-    userspace/.cargo/config.toml userspace/lib/packages/Cargo.toml userspace/lib/packages/src/*.rs userspace/lib/packages/src/lib.rs \
-    userspace/services/pkg/Cargo.lock userspace/services/pkg/Cargo.toml userspace/services/pkg/src/*.rs userspace/services/pkg/src/main.rs \
-)
-
 CARGO_ELF_DEPS_userspace/services/pkgd := $(wildcard \
     .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
     crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
@@ -684,10 +730,11 @@ CARGO_ELF_DEPS_userspace/services/pkgd := $(wildcard \
     userspace/lib/decisions/Cargo.toml userspace/lib/decisions/src/*.rs userspace/lib/decisions/src/lib.rs userspace/lib/inspect/Cargo.lock \
     userspace/lib/inspect/Cargo.toml userspace/lib/inspect/src/*.rs userspace/lib/inspect/src/lib.rs userspace/lib/names/Cargo.lock \
     userspace/lib/names/Cargo.toml userspace/lib/names/src/*.rs userspace/lib/names/src/lib.rs userspace/lib/packages/Cargo.toml \
-    userspace/lib/packages/src/*.rs userspace/lib/packages/src/lib.rs userspace/lib/term/Cargo.lock userspace/lib/term/Cargo.toml \
-    userspace/lib/term/src/*.rs userspace/lib/term/src/lib.rs userspace/lib/tls/Cargo.lock userspace/lib/tls/Cargo.toml \
-    userspace/lib/tls/src/*.rs userspace/lib/tls/src/lib.rs userspace/services/pkgd/Cargo.lock userspace/services/pkgd/Cargo.toml \
-    userspace/services/pkgd/build.rs userspace/services/pkgd/src/*.rs userspace/services/pkgd/src/main.rs \
+    userspace/lib/packages/src/*.rs userspace/lib/packages/src/lib.rs userspace/lib/random-hook/Cargo.toml userspace/lib/random-hook/src/*.rs \
+    userspace/lib/random-hook/src/lib.rs userspace/lib/term/Cargo.lock userspace/lib/term/Cargo.toml userspace/lib/term/src/*.rs \
+    userspace/lib/term/src/lib.rs userspace/lib/tls/Cargo.lock userspace/lib/tls/Cargo.toml userspace/lib/tls/src/*.rs \
+    userspace/lib/tls/src/lib.rs userspace/services/pkgd/Cargo.lock userspace/services/pkgd/Cargo.toml userspace/services/pkgd/build.rs \
+    userspace/services/pkgd/src/*.rs userspace/services/pkgd/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/power := $(wildcard \
@@ -778,10 +825,11 @@ CARGO_ELF_DEPS_userspace/services/rpcquic := $(wildcard \
     crates/core/limits/src/*.rs crates/core/limits/src/lib.rs rust-toolchain.toml third_party/patches/rustls-rustcrypto/Cargo.toml \
     third_party/patches/rustls-rustcrypto/src/*.rs third_party/patches/rustls-rustcrypto/src/aead/*.rs third_party/patches/rustls-rustcrypto/src/lib.rs third_party/patches/rustls-rustcrypto/src/sign/*.rs \
     third_party/patches/rustls-rustcrypto/src/verify/*.rs userspace/.cargo/config.toml userspace/lib/quic/Cargo.lock userspace/lib/quic/Cargo.toml \
-    userspace/lib/quic/src/*.rs userspace/lib/quic/src/lib.rs userspace/lib/rpc/Cargo.lock userspace/lib/rpc/Cargo.toml \
-    userspace/lib/rpc/src/*.rs userspace/lib/rpc/src/endpoint/*.rs userspace/lib/rpc/src/lib.rs userspace/lib/rpc/src/stream/*.rs \
-    userspace/lib/tls/Cargo.lock userspace/lib/tls/Cargo.toml userspace/lib/tls/src/*.rs userspace/lib/tls/src/lib.rs \
-    userspace/services/rpcquic/Cargo.lock userspace/services/rpcquic/Cargo.toml userspace/services/rpcquic/src/*.rs userspace/services/rpcquic/src/main.rs \
+    userspace/lib/quic/src/*.rs userspace/lib/quic/src/lib.rs userspace/lib/random-hook/Cargo.toml userspace/lib/random-hook/src/*.rs \
+    userspace/lib/random-hook/src/lib.rs userspace/lib/rpc/Cargo.lock userspace/lib/rpc/Cargo.toml userspace/lib/rpc/src/*.rs \
+    userspace/lib/rpc/src/endpoint/*.rs userspace/lib/rpc/src/lib.rs userspace/lib/rpc/src/stream/*.rs userspace/lib/tls/Cargo.lock \
+    userspace/lib/tls/Cargo.toml userspace/lib/tls/src/*.rs userspace/lib/tls/src/lib.rs userspace/services/rpcquic/Cargo.lock \
+    userspace/services/rpcquic/Cargo.toml userspace/services/rpcquic/src/*.rs userspace/services/rpcquic/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/rpcsrv := $(wildcard \
@@ -812,13 +860,16 @@ CARGO_ELF_DEPS_userspace/services/rpcsrv := $(wildcard \
 
 CARGO_ELF_DEPS_userspace/services/sh := $(wildcard \
     .cargo/config.toml Cargo.toml crates/core/abi/Cargo.toml crates/core/abi/src/*.rs \
-    crates/core/abi/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
+    crates/core/abi/src/lib.rs crates/core/azos-config/Cargo.lock crates/core/azos-config/Cargo.toml crates/core/azos-config/src/*.rs \
+    crates/core/azos-config/src/lib.rs crates/core/bytepipe/Cargo.toml crates/core/bytepipe/src/*.rs crates/core/bytepipe/src/lib.rs \
     crates/core/crypto/crng/Cargo.toml crates/core/crypto/crng/src/*.rs crates/core/crypto/crng/src/lib.rs crates/core/devif/Cargo.toml \
     crates/core/devif/src/*.rs crates/core/devif/src/lib.rs crates/core/idl-macros/Cargo.lock crates/core/idl-macros/Cargo.toml \
     crates/core/idl-macros/src/*.rs crates/core/idl-macros/src/lib.rs crates/core/idl/Cargo.lock crates/core/idl/Cargo.toml \
     crates/core/idl/src/*.rs crates/core/idl/src/lib.rs crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs \
     crates/core/ktest/src/lib.rs crates/core/libsys-macros/Cargo.lock crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs \
     crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs \
+    crates/core/limits/Cargo.toml crates/core/limits/build.rs crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml \
+    crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/limits/src/*.rs crates/core/limits/src/lib.rs \
     crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
     crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml \
     userspace/.cargo/config.toml userspace/lib/coreutils/Cargo.lock userspace/lib/coreutils/Cargo.toml userspace/lib/coreutils/src/*.rs \
@@ -922,9 +973,9 @@ CARGO_ELF_DEPS_userspace/services/vmmd := $(wildcard \
     crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs \
     crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
     crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs crates/drivers/virtio-proto/Cargo.toml \
-    crates/drivers/virtio-proto/src/*.rs crates/drivers/virtio-proto/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml \
-    userspace/services/vmmd/Cargo.lock userspace/services/vmmd/Cargo.toml userspace/services/vmmd/build.rs userspace/services/vmmd/src/*.rs \
-    userspace/services/vmmd/src/main.rs \
+    crates/drivers/virtio-proto/src/*.rs crates/drivers/virtio-proto/src/lib.rs crates/lib/fdt-write/Cargo.toml crates/lib/fdt-write/src/*.rs \
+    crates/lib/fdt-write/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml userspace/services/vmmd/Cargo.lock \
+    userspace/services/vmmd/Cargo.toml userspace/services/vmmd/build.rs userspace/services/vmmd/src/*.rs userspace/services/vmmd/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/why := $(wildcard \
@@ -939,8 +990,9 @@ CARGO_ELF_DEPS_userspace/services/why := $(wildcard \
     crates/core/idl/src/lib.rs crates/core/inspect/Cargo.toml crates/core/inspect/src/*.rs crates/core/inspect/src/lib.rs \
     crates/core/ktest/Cargo.toml crates/core/ktest/src/*.rs crates/core/ktest/src/lib.rs crates/core/libsys-macros/Cargo.lock \
     crates/core/libsys-macros/Cargo.toml crates/core/libsys-macros/src/*.rs crates/core/libsys-macros/src/lib.rs crates/core/libsys/Cargo.toml \
-    crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml \
-    crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs crates/core/records/Cargo.toml crates/core/records/src/*.rs \
+    crates/core/libsys/src/*.rs crates/core/libsys/src/lib.rs crates/core/limits/Cargo.toml crates/core/limits/build.rs \
+    crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs \
+    crates/core/limits/src/*.rs crates/core/limits/src/lib.rs crates/core/records/Cargo.toml crates/core/records/src/*.rs \
     crates/core/records/src/lib.rs crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs \
     crates/core/rings/src/region/*.rs crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs \
     crates/core/seclog/Cargo.toml crates/core/seclog/src/*.rs crates/core/seclog/src/lib.rs rust-toolchain.toml \
@@ -1088,8 +1140,8 @@ CARGO_ELF_DEPS_userspace/tests/ipctest := $(wildcard \
     crates/core/limits/core/../group_build.rs crates/core/limits/core/Cargo.toml crates/core/limits/core/src/*.rs crates/core/limits/core/src/lib.rs \
     crates/core/rings/Cargo.toml crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs \
     crates/core/rt-core/Cargo.toml crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs rust-toolchain.toml \
-    userspace/.cargo/config.toml userspace/lib/lx-sys/Cargo.toml userspace/lib/lx-sys/src/*.rs userspace/lib/lx-sys/src/lib.rs \
-    userspace/tests/ipctest/Cargo.lock userspace/tests/ipctest/Cargo.toml userspace/tests/ipctest/src/*.rs userspace/tests/ipctest/src/main.rs \
+    userspace/.cargo/config.toml userspace/tests/ipctest/Cargo.lock userspace/tests/ipctest/Cargo.toml userspace/tests/ipctest/src/*.rs \
+    userspace/tests/ipctest/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/tests/mempress := $(wildcard \

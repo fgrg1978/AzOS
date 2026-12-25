@@ -2,6 +2,62 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 #[derive(Clone, Copy, PartialEq)]
+pub enum FlightMode {
+    Disarmed,
+    /// Sticks go to the mixer. Rate loop only.
+    Manual,
+    /// Sticks are target angles. Angle loop over the rate loop.
+    Stabilize,
+    /// Not wired. The flight task never calls `FlightPid::update_alt`, so this mode flies like Stabilize.
+    AltHold,
+    /// Not wired. The flight task never calls `position::PositionController`, so the last roll, pitch, and throttle on `CH_FLIGHT_TARGET` is what flies.
+    PosHold,
+    Auto,
+    RTL,
+    Land,
+}
+
+impl FlightMode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            FlightMode::Disarmed  => "Disarmed",
+            FlightMode::Manual    => "Manual",
+            FlightMode::Stabilize => "Stabilize",
+            FlightMode::AltHold   => "AltHold",
+            FlightMode::PosHold   => "PosHold",
+            FlightMode::Auto      => "Auto",
+            FlightMode::RTL       => "RTL",
+            FlightMode::Land      => "Land",
+        }
+    }
+
+    pub fn from_str(s: &[u8]) -> Option<FlightMode> {
+        match s {
+            b"disarmed"  | b"off"  => Some(FlightMode::Disarmed),
+            b"manual"              => Some(FlightMode::Manual),
+            b"stabilize" | b"stab" => Some(FlightMode::Stabilize),
+            b"althold"   | b"alt"  => Some(FlightMode::AltHold),
+            b"poshold"   | b"pos"  => Some(FlightMode::PosHold),
+            b"auto"                => Some(FlightMode::Auto),
+            b"rtl"                 => Some(FlightMode::RTL),
+            b"land"                => Some(FlightMode::Land),
+            _ => None,
+        }
+    }
+}
+
+/// The mode the controls return to when the pilot ends a landing. Only a stick mode comes back: a server-driven one would fly the server's target, and RTL has no end.
+pub const fn handback_mode(prior: FlightMode) -> FlightMode {
+    if cfg!(feature = "handback-prior-canary") {
+        return prior;
+    }
+    match prior {
+        FlightMode::Manual | FlightMode::Stabilize | FlightMode::AltHold => prior,
+        _ => FlightMode::Stabilize,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub enum FailsafeAction {
     None,
     /// Server link is gone. Hold position.
@@ -61,6 +117,16 @@ pub const fn rc_link_usable(age_us: Option<u64>, limit_us: u64) -> bool {
         Some(age) => age <= limit_us,
         None => false,
     }
+}
+
+/// The pilot takes the controls from a hold only with roll, pitch and yaw sticks at centre (microseconds from it) and the throttle stick within a band of the throttle the controller holds, so the hand-over does not move the vehicle.
+pub const fn sticks_match(roll: i32, pitch: i32, yaw: i32, throttle: i32, held: i32) -> bool {
+    const CENTRE_US: i32 = 50;
+    const BAND_US: i32 = 100;
+    if cfg!(feature = "rc-handover-canary") {
+        return true;
+    }
+    roll.abs() <= CENTRE_US && pitch.abs() <= CENTRE_US && yaw.abs() <= CENTRE_US && (throttle - held).abs() <= BAND_US
 }
 
 /// The throttle stick, in microseconds above its low end, an arm accepts: a raised stick arms into a climb.

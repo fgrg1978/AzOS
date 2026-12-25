@@ -521,6 +521,18 @@ pub fn owner_write<const N: usize, L: DeferLock<N>, R: FnMut(&[u8]), K: FnMut(&[
     owner_drain(lock, kernel_wire, true)
 }
 
+/// `bytes` on `wire`, in one piece, by a caller that holds the line lock: what the kernel deferred before goes first, what
+/// it defers meanwhile after. They pass no buffer of this module and no other output: `wire` is all they are given to.
+/// `f` instead of plain bytes, so a caller may hold the console while it does something else.
+pub fn owner_alone<const N: usize, L: DeferLock<N>, K: FnMut(&[u8]), R>(lock: &L, wire: &mut K, f: impl FnOnce(&mut K) -> R) -> R {
+    if lock.with(|st| st.take()) {
+        owner_drain(lock, wire, false);
+    }
+    let r = f(wire);
+    owner_drain(lock, wire, true);
+    r
+}
+
 /// One kernel line: `kprint!`, `kprintln!`, `puts_locked`, a shell write.
 /// `emit` produces the bytes, in as many pieces as it likes, exactly once.
 /// `wire` puts them on the UART.

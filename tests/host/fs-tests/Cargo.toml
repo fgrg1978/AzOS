@@ -24,6 +24,9 @@ sync-without-flush-canary = ["azos_drv_api/sync-without-flush-canary"]
 # "fs: BLK_FUA off").
 blk-fua-off = ["azos_limits/blk-fua-off"]
 fua-silently-dropped-canary = ["azos_drv_api/fua-silently-dropped-canary"]
+# A partition table on a disk of 4 KiB logical blocks is read in 512-byte units
+# (`a_4kn_disk_has_the_partitions_of_its_own_table` goes red).
+gpt-512-on-4kn-canary = ["azos_drv_api/gpt-512-on-4kn-canary"]
 # Round 48 canary: per-descriptor offsets (see crates/fs).
 fd-private-offset-canary = []
 # Mirrors crates/fs's: a table hands out descriptors from 3
@@ -233,6 +236,8 @@ fat-no-repair-canary = []
 # USB_VOLUME_REPAIR is off (fs-tests `usb_volume`).
 fat-removable-repair-canary = []
 fat-check-no-mark-canary = []
+# A sector the device would not store stays given up: no sync moves its cluster or marks it bad.
+fat-bad-sector-stays-canary = []
 mkdir-unordered-canary = []
 replace-in-place-canary = []
 replace-no-fsync-canary = []
@@ -248,6 +253,9 @@ replace-no-fsync-canary = []
 #                                   writing (a page-cached write is lost)
 fat-check-never-fails-canary = []
 fat-hard-error-ignored-canary = []
+# Canary: the journal of a volume of 4 KiB sectors is written over its FSInfo
+# (`fat_4k`).
+fat-4k-journal-canary = []
 azvol-check-never-fails-canary = []
 azvol-unclean-unchecked-canary = []
 # azvol handle identity canaries, each must turn a fs-tests test red.

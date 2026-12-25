@@ -12,7 +12,8 @@ the target and the Kconfig values std is built with, and nothing else:
   1. the three ISAs have three keys, and the key is stable between runs;
   2. a Kconfig value that changes std's bytes (an allocator knob, the ISA level a
      program is built for) changes the key; one that does not (the log level) leaves it;
-  3. a std program refuses an SDK whose key is not the current one;
+  3. under Kconfig SHARED_SYSIMAGE the SDK holds machine code and bitcode, its
+     key says so, and a program's link is recorded; a std program refuses an SDK whose key is not the current one;
   4. with --build: `sdk_build.py` twice builds nothing the second time, and builds
      again after a symbol that changes std.
 """
@@ -71,28 +72,37 @@ def main():
     tmp = tempfile.mkdtemp(prefix="sdk-key-")
     try:
         base = {isa: expand(tmp, isa, f"{isa}.config") for isa in DEFCONFIGS}
-        keys = {isa: sdk_cargo.sdk_key(isa, base[isa], 4096) for isa in DEFCONFIGS}
+        keys = {isa: sdk_cargo.sdk_key(isa, base[isa]) for isa in DEFCONFIGS}
         check(len(set(keys.values())) == 3, "the three ISAs have three SDK keys")
-        check(keys["riscv64"] == sdk_cargo.sdk_key("riscv64", base["riscv64"], 4096), "the key is the same on a second run")
-        check(keys["aarch64"] != sdk_cargo.sdk_key("aarch64", base["aarch64"], 16384), "the aarch64 granule is in the key")
+        check(keys["riscv64"] == sdk_cargo.sdk_key("riscv64", base["riscv64"]), "the key is the same on a second run")
 
         quarantine = int(value(base["riscv64"], "USER_ALLOC_QUARANTINE_KB"))
         knob = expand(tmp, "riscv64", "knob.config", [f"CONFIG_USER_ALLOC_QUARANTINE_KB={quarantine + 64}"])
-        check(sdk_cargo.sdk_key("riscv64", knob, 4096) != keys["riscv64"], "an allocator knob std is built with changes the key")
+        check(sdk_cargo.sdk_key("riscv64", knob) != keys["riscv64"], "an allocator knob std is built with changes the key")
         strict = expand(tmp, "riscv64", "strict.config", ["CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=y"])
         permissive = expand(tmp, "riscv64", "permissive.config", ["CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=n"])
         check("AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED=1" in sdk_cargo.sdk_env(strict)
               and "AZOS_ENTROPY_UNSEEDED_FAIL_CLOSED=0" in sdk_cargo.sdk_env(permissive)
-              and sdk_cargo.sdk_key("riscv64", strict, 4096) != sdk_cargo.sdk_key("riscv64", permissive, 4096),
+              and sdk_cargo.sdk_key("riscv64", strict) != sdk_cargo.sdk_key("riscv64", permissive),
               "the HashMap fail-closed policy reaches std and changes the SDK key")
         check(any(line.startswith("AZOS_ENTROPY_UNSEEDED_WAIT_MS=") for line in sdk_cargo.sdk_env(strict)),
               "the HashMap entropy wait deadline reaches std")
+        check(sdk_cargo.sdk_key("riscv64", base["riscv64"], True) != keys["riscv64"], "a shared SDK has a key of its own")
+        record = {"AZOS_SYSIMG_RECORD": "/records"}
+        env, flags = sdk_cargo.shared_env(None, True, {})
+        check(env.get("CARGO_PROFILE_RELEASE_LTO") == "false" and flags == ["-Cembed-bitcode=yes"],
+              "a shared SDK holds machine code and bitcode")
+        env, flags = sdk_cargo.shared_env("/sdk", True, record)
+        check(env == {} and len(flags) == 1 and flags[0].endswith("/tools/build/sysimage_ld.py"),
+              "a program on a shared SDK records its link")
+        check(sdk_cargo.shared_env(None, False, record) == sdk_cargo.shared_env("/sdk", True, {}) == ({}, []),
+              "a static SDK and a static program build as before")
         level = expand(tmp, "riscv64", "level.config", ["CONFIG_LOG_LEVEL_WARN=y"])
-        check(value(level, "LOG_LEVEL_WARN") == "y" and sdk_cargo.sdk_key("riscv64", level, 4096) == keys["riscv64"],
+        check(value(level, "LOG_LEVEL_WARN") == "y" and sdk_cargo.sdk_key("riscv64", level) == keys["riscv64"],
               "the kernel log level leaves the key alone")
         isa = expand(tmp, "riscv64", "isa.config", ["CONFIG_RV_ZBB_REQUIRE=y"])
         check(sdk_cargo.user_isa_flags("riscv64", isa) != sdk_cargo.user_isa_flags("riscv64", base["riscv64"])
-              and sdk_cargo.sdk_key("riscv64", isa, 4096) != keys["riscv64"],
+              and sdk_cargo.sdk_key("riscv64", isa) != keys["riscv64"],
               "a codegen extension a program is built with (RV_ZBB_REQUIRE) changes the key")
 
         stale = os.path.join(tmp, "sdk")

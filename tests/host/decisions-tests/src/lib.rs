@@ -31,6 +31,8 @@ mod owned;
 #[cfg(test)]
 mod compat;
 #[cfg(test)]
+mod launch;
+#[cfg(test)]
 mod view;
 
 #[cfg(test)]
@@ -77,6 +79,7 @@ mod tests {
         p.cites[0] = Cite { stream: 1, pad0: 0, generation: 2, seq: 3, pad1: 0, ts_ns: 0xAAAA };
         p.cites[1] = Cite { stream: 4, pad0: 0, generation: 5, seq: 6, pad1: 0, ts_ns: 0xBBBB };
         p.set_clock(0xDDDD_EEEE);
+        p.set_launch(0xCCCC_0000_0001);
         p
     }
 
@@ -100,16 +103,15 @@ mod tests {
     }
 
     fn all_parts(p: &ProvenanceRecord) -> [[u64; REPLY_WORDS]; PARTS as usize] {
-        [pack_part(p, 0).unwrap(), pack_part(p, 1).unwrap(), pack_part(p, 2).unwrap()]
+        [0, 1, 2, 3].map(|k| pack_part(p, k).unwrap())
     }
 
-    /// Three parts carry the whole record, and no more than three. **Canary.**
-    /// Send word 18 of the record in no part (shrink `PARTS` worth of words):
-    /// the record that comes back differs in `cites[1]`.
+    /// Four parts carry the whole record, and no more than four. **Canary.**
+    /// Send word 19 of the record in no part: the record that comes back differs in `launch`.
     #[test]
-    fn three_parts_carry_every_field() {
+    fn four_parts_carry_every_field() {
         let p = full();
-        assert_eq!(PARTS, 3);
+        assert_eq!(PARTS, 4);
         assert_eq!(join_parts(&all_parts(&p)), Some(p));
         assert_eq!(pack_part(&p, PARTS), None);
     }
@@ -121,7 +123,7 @@ mod tests {
     fn parts_of_two_decisions_do_not_join() {
         let (mut p, mut q) = (full(), full());
         q.seq = p.seq + 1;
-        for bad in [1usize, 2] {
+        for bad in [1usize, 2, 3] {
             let mut parts = all_parts(&p);
             parts[bad] = pack_part(&q, bad as u32).unwrap();
             assert_eq!(join_parts(&parts), None, "part {bad} of another decision");
@@ -242,7 +244,7 @@ mod tests {
         }
         let c = Flaky(vec![rec(5, Rule::CapDenial, Verdict::Deny, 1, [1, 1, 1]), rec(6, Rule::CapDenial, Verdict::Deny, 2, [2, 2, 2])], Default::default());
         assert_eq!(fetch(&c, 5).unwrap(), None);
-        assert_eq!(c.1.get(), 6, "two tries, three parts each, then give up");
+        assert_eq!(c.1.get(), 8, "two tries, four parts each, then give up");
     }
 
     /// A slot rewritten between the second and the third part is not joined
@@ -453,6 +455,15 @@ mod tests {
         assert!(out.contains("rule      dma-gate\n") && out.contains("rejected  leave the function mastering the bus"), "{out}");
     }
 
+    /// A unit that did not start is a refusal that names the unit, not a function.
+    #[test]
+    fn unit_down_is_recorded() {
+        let _g = guard();
+        azos_decision::record_dma_gate(1, azos_decision::DmaGate::UnitDown, 2, 0);
+        let p = azos_decision::lookup(azos_decision::total()).expect("a gate is durable");
+        assert_eq!((p.rule, p.verdict, p.subject, p.n), (Rule::DmaGate as u8, Verdict::Refuse as u8, 1, [5, 2, 0]));
+    }
+
     /// A real-time task's refused block request is a Deny of its tid with its base priority, the operation and the sector, kept in the ring and not in the durable journal.
     #[cfg(feature = "ring")]
     #[test]
@@ -656,7 +667,7 @@ mod tests {
         };
         let seq = writer.publish(&head, |p| {
             assert!(matches!(azos_decision::read_ring(pending), Err(Read::Pending)));
-            for (i, word) in [42, 7, 8, 9].into_iter().enumerate() {
+            for (i, word) in [42, 7, 8, 9, 0].into_iter().enumerate() {
                 p.word(i * 8, word);
             }
         });
@@ -850,6 +861,9 @@ mod tests {
             (Rule::LastResort, 117, "last-resort"),
             (Rule::VdsoPlace, 118, "vdso-place"),
             (Rule::AslrAreas, 119, "aslr-areas"),
+            (Rule::HwIntegrity, 120, "hw-integrity"),
+            (Rule::SensorFault, 121, "sensor-fault"),
+            (Rule::PcieError, 122, "pcie-error"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Block, network, and USB host controllers share this. A command or a transmit ring that spends its budget calls [`Recovery::timed_out`]. While `DEVICE_TIMEOUT_RESETS` remain (default 1, per boot) the driver stops the device, confirms the stop, reprograms the same memory, and reports through [`Recovery::reset_done`]. Nothing is requeued. A started request is never recalled.
-//! Confirm by virtio status 0, NVMe `CSTS.RDY` clear, the AHCI or NIC reset bit clear, or xHCI halted with its reset bit clear. The timed-out command ends `block::HwStatus::Timeout`. The others end `Reset`. A NIC drops the frames still in its ring. USB devices are gone, their transfers end `Disconnected`, and they are enumerated again. A spent budget, an unconfirmed stop, a reset that does not come back, or a protocol break ([`Recovery::latch`]) latches the device dead until reboot. Staging memory stays quarantined: a device whose stop was not confirmed may still be writing it. [`set_sink`] reports `block-timeout`, `net-timeout`, or `usb-host-fault`, with `action` from [`Action`]. One reset is allowed, so a lost interrupt does not take the boot disk or the only NIC until reboot.
+//! Block, network, and USB host controllers share this. A command or a transmit ring that spends its budget calls [`Recovery::timed_out`]. While the class's rule allows one ([`Latch`]: `DEVICE_TIMEOUT_RESETS` in any `DEVICE_TIMEOUT_WINDOW_S` for the network and USB, for block devices as long as commands complete in between) the driver stops the device, confirms the stop, reprograms the same memory, and reports through [`Recovery::reset_done`]. Nothing is requeued. A started request is never recalled.
+//! Confirm by virtio status 0, NVMe `CSTS.RDY` clear, the AHCI or NIC reset bit clear, or xHCI halted with its reset bit clear. The timed-out command ends `block::HwStatus::Timeout`. The others end `Reset`. A NIC drops the frames still in its ring. USB devices are gone, their transfers end `Disconnected`, and they are enumerated again. A spent budget, an unconfirmed stop, a reset that does not come back, or a protocol break ([`Recovery::latch`]) latches the device dead until reboot. Staging memory stays quarantined: a device whose stop was not confirmed may still be writing it. [`set_sink`] reports `block-timeout`, `net-timeout`, or `usb-host-fault`, with `action` from [`Action`]. A lost interrupt so does not take the boot disk or the only NIC until reboot.
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 pub use crate::block::{StallClock, STALL_GAP_US};
 
@@ -48,6 +48,19 @@ pub fn set_sink(f: fn(Class, &'static str, Action, u64, u64)) {
     SINK.set(f);
 }
 
+/// When a device that stops answering is given up until reboot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Latch {
+    /// At the timeout that finds this many resets in the last `window_s` seconds; 0 seconds: since boot. The rule of a ring-3
+    /// driver's restarts ([`azos_common::window`]).
+    ResetsWithin { resets: u8, window_s: u32 },
+    /// When a reset fails, or at the timeout after this many resets in a row with no command completed since the first of them ([`Recovery::answered`]). A timeout that a reset cures costs its own command and no more, and a device that answers only its resets does not cost every caller its budget for ever.
+    ResetsInRow(u8),
+}
+
+/// Kconfig's bound of `DEVICE_TIMEOUT_RESETS`.
+const RESETS_MAX: usize = 3;
+
 const LIVE: u8 = 0;
 const RESETTING: u8 = 1;
 const DEAD: u8 = 2;
@@ -56,15 +69,30 @@ const DEAD: u8 = 2;
 pub struct Recovery {
     class: Class,
     name: &'static str,
-    /// Resets allowed this boot. Kconfig `DEVICE_TIMEOUT_RESETS`.
-    budget: u8,
+    latch: Latch,
     state: AtomicU8,
     resets: AtomicU8,
+    /// Resets since a command last completed. Stops at 255.
+    in_row: AtomicU8,
+    /// When the resets of the window were, in seconds, oldest first. Only the caller that has the device `RESETTING` touches it.
+    at: [AtomicU32; RESETS_MAX],
+    in_window: AtomicU8,
 }
 
 impl Recovery {
-    pub const fn new(class: Class, name: &'static str, budget: u8) -> Self {
-        Recovery { class, name, budget, state: AtomicU8::new(LIVE), resets: AtomicU8::new(0) }
+    pub const fn new(class: Class, name: &'static str, resets: u8, window_s: u32) -> Self {
+        Self::with_latch(class, name, Latch::ResetsWithin { resets, window_s })
+    }
+
+    pub const fn with_latch(class: Class, name: &'static str, latch: Latch) -> Self {
+        if let Latch::ResetsWithin { resets, .. } = latch {
+            assert!(resets as usize <= RESETS_MAX, "more resets than the window can remember");
+        }
+        Recovery {
+            class, name, latch,
+            state: AtomicU8::new(LIVE), resets: AtomicU8::new(0), in_row: AtomicU8::new(0),
+            at: [const { AtomicU32::new(0) }; RESETS_MAX], in_window: AtomicU8::new(0),
+        }
     }
 
     pub fn live(&self) -> bool {
@@ -80,23 +108,53 @@ impl Recovery {
         self.state.load(Ordering::Acquire) == DEAD
     }
 
+    /// Resets since boot. Stops at 255.
     pub fn resets(&self) -> u8 {
         self.resets.load(Ordering::Acquire)
     }
 
-    /// One caller that still sees the device live gets [`Verdict::Reset`] or [`Verdict::Latch`]. Everyone else, including a reset already in progress or a dead device, gets [`Verdict::Handled`]. `detail` and `waited_ms` go on the record.
-    pub fn timed_out(&self, detail: u64, waited_ms: u64) -> Verdict {
-        let spent = self.resets.load(Ordering::Acquire) >= self.budget;
-        let to = if spent { DEAD } else { RESETTING };
-        if self.state.compare_exchange(LIVE, to, Ordering::AcqRel, Ordering::Acquire).is_err() {
+    /// One caller that still sees the device live gets [`Verdict::Reset`] or [`Verdict::Latch`]. Everyone else, including a reset already in progress or a dead device, gets [`Verdict::Handled`]. `detail` and `waited_ms` go on the record. `now_s` is the seconds since boot.
+    pub fn timed_out(&self, detail: u64, waited_ms: u64, now_s: u32) -> Verdict {
+        if self.state.compare_exchange(LIVE, RESETTING, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Verdict::Handled;
         }
-        if spent {
+        // The state is `RESETTING`, so this caller alone decides and counts.
+        let granted = match self.latch {
+            Latch::ResetsWithin { resets, window_s } => self.charge(resets, window_s, now_s),
+            Latch::ResetsInRow(_) if cfg!(feature = "latch-after-one-canary") => self.resets() < 1,
+            Latch::ResetsInRow(most) => self.in_row.load(Ordering::Acquire) < most,
+        };
+        if !granted {
+            self.state.store(DEAD, Ordering::Release);
             report(self, Action::Latched, detail, waited_ms);
             return Verdict::Latch;
         }
-        self.resets.fetch_add(1, Ordering::AcqRel);
+        for n in [&self.resets, &self.in_row] {
+            n.store(n.load(Ordering::Acquire).saturating_add(1), Ordering::Release);
+        }
         Verdict::Reset
+    }
+
+    /// Is one more reset within the budget? Then it is in the window.
+    fn charge(&self, resets: u8, window_s: u32, now_s: u32) -> bool {
+        let mut at: [u64; RESETS_MAX] = core::array::from_fn(|i| u64::from(self.at[i].load(Ordering::Relaxed)));
+        let mut n = self.in_window.load(Ordering::Relaxed);
+        let per_boot = window_s == 0 || cfg!(feature = "recovery-per-boot-canary");
+        let interval = if per_boot { u64::MAX } else { u64::from(window_s) };
+        let granted = azos_common::window::charge(&mut at, &mut n, resets as usize, interval, u64::from(now_s)).is_some();
+        for (to, t) in self.at.iter().zip(at) {
+            to.store(t as u32, Ordering::Relaxed);
+        }
+        self.in_window.store(n, Ordering::Relaxed);
+        granted
+    }
+
+    /// A command a caller asked for has completed with success. The device's own bring-up after a reset does not count.
+    #[inline]
+    pub fn answered(&self) {
+        if self.in_row.load(Ordering::Relaxed) != 0 && !cfg!(feature = "latch-row-kept-canary") {
+            self.in_row.store(0, Ordering::Release);
+        }
     }
 
     /// The reset [`timed_out`](Self::timed_out) handed out has finished. `ok` means programmed again and back in service. Otherwise latched dead. Both outcomes are recorded.

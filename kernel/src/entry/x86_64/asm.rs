@@ -14,6 +14,7 @@ global_asm!(
     x86_efi = const cfg!(feature = "x86-efi") as u32,
     // Rust, this asm, and linker-x86_64.ld's ASSERT. A drift fails to link.
     kva = const azos_arch::mmu::KERNEL_VA_OFFSET,
+    image_max = const (azos_limits::X86_IMAGE_MAX_MIB as u64) << 20,
     // boot.S maps RAM and the page tables from here.
     dmb = const azos_arch::mmu::DIRECT_MAP_BASE,
     // One page directory per GiB.

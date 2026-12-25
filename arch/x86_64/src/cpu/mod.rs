@@ -11,6 +11,8 @@ pub mod idle;
 
 pub mod cfi;
 
+pub mod debug;
+
 pub mod pstate;
 
 pub mod ucode;

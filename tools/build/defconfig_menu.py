@@ -6,6 +6,7 @@
 Usage: python3 tools/build/defconfig_menu.py [--arch ISA] [--preset NAME]
        python3 tools/build/defconfig_menu.py --after NAME
        python3 tools/build/defconfig_menu.py --status PRESET ISA
+       python3 tools/build/defconfig_menu.py --release
        python3 tools/build/defconfig_menu.py --self-test
 
 The first form asks what --arch and --preset did not answer (on a terminal;
@@ -31,10 +32,18 @@ the gate's preset boot rows (tools/gate/ci_check.sh), which run the green cells
 and skip the experimental ones. A green line names its gate row,
 `preset boot: PRESET ISA` (row_key), which the self-test finds in
 tools/gate/rows/*.tsv.
+
+--release prints the gate rows of tools/gate/preset_release.tsv, which names, for
+each preset and ISA a release is tested on, what a person does with it; then, on
+stderr, what has no row or a row the gate skips, and exits 1 while there is any.
+The menu says which presets those are; the self-test refuses a line that names a
+row the gate does not have.
 """
 
+import glob
 import os
 import platform
+import re
 import subprocess
 import sys
 
@@ -44,6 +53,10 @@ import azos_tools  # noqa: E402
 REPO = azos_tools.ROOT
 PRESETS_DIR = os.path.join(REPO, "config", "fragments", "presets")
 GREEN_FILE = os.path.join(REPO, "tools/gate/preset_boot_green.tsv")
+RELEASE_FILE = os.path.join(REPO, "tools/gate/preset_release.tsv")
+RELEASE_TEXTS = ("README.md", "ROADMAP.md", "config/axes/Kconfig.preset")  # each says which presets a release is tested on
+PROOFS = ("preset", "other", "gap")
+ISA_TAGS = {"riscv64": ("riscv64", "(rv)"), "aarch64": ("aarch64", "(arm)"), "x86_64": ("x86",)}  # how a row's name says its ISA
 ISAS = ("riscv64", "aarch64", "x86_64")
 HOST_ISA = {"arm64": "aarch64", "aarch64": "aarch64", "x86_64": "x86_64", "amd64": "x86_64", "riscv64": "riscv64"}
 DEFAULT_PRESET = "generic"
@@ -108,13 +121,85 @@ def row_key(preset, isa):
     return f"preset boot: {preset} {isa}"
 
 
-def evidence_problems(green, rows_path=None):
-    """Each green cell's evidence names its gate row, and the gate has that row."""
+def gate_keys(rows_path=None):
+    """The names of the gate's rows."""
     if rows_path is None:
         import gate_rows
-        keys = gate_rows.read_manifest().keys()
-    else:
-        keys = {l.split("\t")[0] for l in open(rows_path, encoding="utf-8").read().splitlines()}
+        return gate_rows.read_manifest().keys()
+    return {l.split("\t")[0] for l in open(rows_path, encoding="utf-8").read().splitlines()}
+
+
+def read_release(path=RELEASE_FILE):
+    """[(preset, isa, act, proof, row, note)] of the release file, or Refused if it is malformed."""
+    out = []
+    for no, line in enumerate(open(path, encoding="utf-8").read().splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = tuple(line.split("\t"))
+        if len(f) != 6 or not all(x.strip() for x in f):
+            raise Refused(f"{path}:{no}: want preset, isa, act, proof, row and note separated by tabs")
+        preset, isa, _, proof, row, note = f
+        if preset not in presets() or isa not in ISAS or proof not in PROOFS:
+            raise Refused(f"{path}:{no}: {preset!r} {isa!r} {proof!r}: not a preset, an ISA and {'|'.join(PROOFS)}")
+        if (proof == "gap") != (row == "-") or (proof == "gap" and note == "-"):
+            raise Refused(f"{path}:{no}: a gap has no row and says why; any other line names its row")
+        out.append(f)
+    return out
+
+
+def release_cells(release):
+    """The (preset, isa) pairs a release is tested on, in the file's order."""
+    return list(dict.fromkeys(l[:2] for l in release))
+
+
+def release_words(release):
+    """`Desktop and Server presets on x86_64 and aarch64`: what every text of RELEASE_TEXTS says."""
+    names, isas = (list(dict.fromkeys(l[n] for l in release)) for n in (0, 1))
+    return f"{' and '.join(p.capitalize() for p in names)} presets on {' and '.join(isas)}"
+
+
+def release_problems(release, keys):
+    """Every row named is a row of the gate, of this ISA and no canary; a preset has the same acts on each ISA."""
+    out, acts = [], {}
+    gaps = {l[:3] for l in release if l[3] == "gap"}
+    for preset, isa, act, proof, row, _ in release:
+        acts.setdefault((preset, isa), set()).add(act)
+        where = f"{preset} on {isa}, {act!r}:"
+        if proof == "gap":
+            continue
+        if (preset, isa, act) in gaps:
+            out.append(f"{where} a gap and a row")
+        if row not in keys:
+            out.append(f"{where} the gate has no row {row!r}")
+        elif "canary" in row or any(t in row for i in ISAS if i != isa for t in ISA_TAGS[i]):
+            out.append(f"{where} {row!r} is a canary or another ISA's row")
+    for (preset, isa), have in acts.items():
+        for lost in sorted(set().union(*(a for (p, _), a in acts.items() if p == preset)) - have):
+            out.append(f"{preset} on {isa}: no line for {lost!r}, which another ISA has")
+    return out
+
+
+def opt_in_rows():
+    """{row: variable} of the rows the gate skips unless a variable asks for them (`ci_opt_in`, tools/gate/ci/layers.sh)."""
+    out = {}
+    for path in glob.glob(os.path.join(REPO, "tools/gate/ci/*.in")) + glob.glob(os.path.join(REPO, "tools/gate/rows/*.sh")):
+        for var, labels in re.findall(r'\bci_opt_in (\w+)((?: "[^"]+")+)', open(path, encoding="utf-8").read()):
+            out.update(dict.fromkeys(re.findall(r'"([^"]+)"', labels), var))
+    return out
+
+
+def release_open(release, green, opt_in):
+    """What stands between the rows and a release: each gap, and each row the gate skips."""
+    skipped = {row_key(p, i): "experimental in tools/gate/preset_boot_green.tsv"
+               for (p, i), (status, _) in green.items() if status != "green"}
+    skipped.update({row: f"only {var}=1 runs it" for row, var in opt_in.items()})
+    return ([f"{p} on {i}: {act}: no row ({note})" for p, i, act, proof, _, note in release if proof == "gap"]
+            + [f"{p} on {i}: {act}: the gate skips {row!r} ({skipped[row]})" for p, i, act, _, row, _ in release if row in skipped])
+
+
+def evidence_problems(green, rows_path=None):
+    """Each green cell's evidence names its gate row, and the gate has that row."""
+    keys = gate_keys(rows_path)
     out = []
     for (p, i), (status, evidence) in sorted(green.items()):
         if status != "green":
@@ -182,8 +267,9 @@ def choose(arch, preset, tty):
     else:
         arch = normalise_isa(arch)
     if preset is None:
-        labels = {p: green[(p, arch)][0] + ("" if green[(p, arch)][0] == "green" else " (no green boot row yet)")
-                  for p in presets()}
+        tested = release_cells(read_release())
+        labels = {p: ("in the release tests; " if (p, arch) in tested else "available; ")
+                  + ("boot row green" if green[(p, arch)][0] == "green" else "no green boot row yet") for p in presets()}
         preset = ask(f"Domain, on {arch}", presets(), DEFAULT_PRESET, labels, tty)
     else:
         preset = normalise_preset(preset)
@@ -204,6 +290,10 @@ def after(name):
         print(f"Boot row: green ({evidence}).")
     else:
         print("Boot row: experimental, no green preset boot row yet; it may not boot.")
+    if (preset, isa) in release_cells(read_release()):
+        print("Release tests: this preset on this ISA is in them (tools/gate/preset_release.tsv).")
+    else:
+        print("Release tests: not in them; this preset on this ISA is available.")
     print("Next: make build && make qemu       (make config refines it; make defconfig-<name> picks a board or an advanced combination)")
 
 
@@ -215,11 +305,11 @@ def self_test():
     import kconfig_dropped
     fails = []
 
-    def refused(text, why):
+    def refused(text, why, read=read_green):
         with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False) as t:
             t.write(text)
         try:
-            read_green(t.name)
+            read(t.name)
             fails.append(f"{why} was not refused")
         except Refused:
             pass
@@ -256,6 +346,34 @@ def self_test():
     finally:
         os.unlink(t.name)
     fails += evidence_problems(read_green())
+
+    line = "desktop\tx86_64\tlog in\t{}\t{}\t{}\n".format
+    for text, why in ((line("gap", "a row", "why"), "a gap with a row"), (line("gap", "-", "-"), "a gap with no reason"),
+                      (line("other", "-", "-"), "a proof with no row"), (line("maybe", "a row", "-"), "an unknown proof")):
+        refused(text, why, read_release)
+    d, s, x, a = "desktop", "server", "x86_64", "aarch64"
+    sound = [(d, x, "log in", "preset", "boot (x86)", "-"), (d, a, "log in", "preset", "boot (arm)", "-")]
+    keys = {"boot (x86)", "boot (arm)", "boot canary (x86)"}
+    if release_problems(sound, keys):
+        fails.append(f"a sound release file is refused: {release_problems(sound, keys)}")
+    for extra, why in (((d, x, "log in", "preset", "boot (x87)", "-"), "a row the gate does not have"),
+                       ((d, x, "log in", "preset", "boot canary (x86)", "-"), "a canary"),
+                       ((d, x, "log in", "preset", "boot (arm)", "-"), "another ISA's row"),
+                       ((d, x, "log in", "gap", "-", "why"), "a gap beside a row"),
+                       ((d, x, "print", "preset", "boot (x86)", "-"), "an act one ISA has no line for")):
+        if len(release_problems(sound + [extra], keys)) != 1:
+            fails.append(f"release file: {why} was not reported once: {release_problems(sound + [extra], keys)}")
+    waits = release_open([(s, a, "log in", "preset", row_key(s, a), "-"), (d, x, "print", "gap", "-", "why"), sound[0]],
+                         {(s, a): ("experimental", "-"), (d, x): ("green", "-")}, {"boot (x86)": "CI_X"})
+    if len(waits) != 3 or release_open(sound, {(d, x): ("green", "-")}, {}):
+        fails.append(f"a gap, a skipped boot row and an opt-in row do not each hold a release: {waits}")
+    if not opt_in_rows():
+        fails.append("no opt-in row found in the gate: the reader of `ci_opt_in` is blind")
+    release = read_release()
+    fails += release_problems(release, gate_keys())
+    for text in RELEASE_TEXTS:
+        if release_words(release) not in " ".join(open(os.path.join(REPO, text), encoding="utf-8").read().split()):
+            fails.append(f"{text} does not say that a release is tested with the {release_words(release)}")
 
     import kconfiglib
     os.chdir(REPO)
@@ -327,7 +445,7 @@ def self_test():
     for f in fails:
         print("defconfig_menu self-test: FAIL", f)
     if not fails:
-        print(f"defconfig_menu self-test: ok (7 data-file rules, CLI selection, "
+        print(f"defconfig_menu self-test: ok (7 data-file rules, 13 release-file rules, CLI selection, "
               f"{len(presets()) * len(ISAS)} native cells and {2 * len(ISAS)} explicit Linux cells)")
     return 1 if fails else 0
 
@@ -338,6 +456,13 @@ def main(argv):
     try:
         if argv[:1] == ["--self-test"]:
             return self_test()
+        if argv == ["--release"]:
+            release = read_release()
+            print("\n".join(dict.fromkeys(l[4] for l in release if l[3] != "gap")))
+            waits = release_open(release, read_green(), opt_in_rows())
+            for w in waits:
+                print(w, file=sys.stderr)
+            return 1 if waits else 0
         while i < len(argv):
             if argv[i] == "--arch" and i + 1 < len(argv):
                 arch = argv[i + 1]

@@ -80,6 +80,8 @@ pub fn kva_to_pa(va: u64) -> u64 {
     if ENABLED { kva_to_pa_for(GRANULE, va, image_bias()) } else { va & !KERNEL_VA_OFFSET }
 }
 
+pub static BOOT_SEED: azos_arch_api::kaslr::BootSeed = azos_arch_api::kaslr::BootSeed::new();
+
 /// Boot CPU only, before the first conversion of an image address.
 pub fn set_image_bias(bias: u64, bits: u32, sources: u64) {
     AZOS_IMAGE_BIAS.store(bias, Ordering::Release);

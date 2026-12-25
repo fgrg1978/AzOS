@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::swap::{
-    slots_for, swap_detach, swap_grow, swap_hold, swap_in, swap_out_storm, swap_reattach, swap_release, swap_trim, DetachError, Policy, Run, RunMap,
+    slots_for, swap_detach, swap_grow, swap_hold, swap_in, swap_out_storm, swap_read, swap_reattach, swap_release, swap_trim, DetachError, Policy, Run, RunMap,
     Stop, Swap, SwapDev, SwapError, SwapRecord, GROW_SLOTS, SECTOR, SHRINK_POLLS,
 };
 use super::swap_extents::{self, AttachError, Bounds, Extents, Grant, RunIo, RunsDev};
-use super::zpool::{Backing, Codec, Error, Packed, Pool};
+use super::zpool::{Backing, Codec, Error, Fetched, Lookup, Packed, Pool};
 use azos_arch_api::PAGE_SIZE;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -354,6 +354,44 @@ fn a_restore_never_grows_the_area() {
     rig.restore(10).unwrap();
 }
 
+/// Page `pg` of `obj` read out of its segment on the area, which stays there.
+fn read_alone(rig: &Rig<PT>, obj: u64, pg: u64) -> Result<Vec<u8>, SwapError> {
+    let sw = rig.pool.borrow().swapped(obj, pg).expect("its segment is on swap");
+    let mut bytes = vec![0u8; PAGE_SIZE];
+    let found = swap_read(&*rig.pool, &*rig.swap, &sw, |p: &PT, img: &[u8]| p.fetch_parked(&sw, img, obj, pg, None, &mut bytes))?;
+    let Some(Lookup::Page(Fetched::Blob { len, nonce }, ..)) = found else { panic!("page {pg} is not in its segment") };
+    let mut out = vec![0u8; PAGE_SIZE];
+    Codec::new(&KEY, 75).unpack(nonce, len, &mut bytes, &mut out).expect("the page's own bytes");
+    Ok(out)
+}
+
+/// **The pool and the area are both full, and a program reads its own pages again.** There is no way to bring the segment back:
+/// each page is read out of it, nothing else moves, and the area's slot is free once the last one left.
+/// Mutants `swap-read-refused-when-full`, `swap-read-wrong-page`.
+#[test]
+fn kept_pages_read_when_full() {
+    let rig = Rig::<PT>::on(Flex::new(true, 1, 1));
+    let _ = rig.swap.borrow_mut().set_reader(Some(super::zpool_rows::segment(SEG)));
+    rig.fill_one_segment(10);
+    rig.storm(1).unwrap();
+    rig.fill_one_segment(11);
+    rig.store(12, 0, 12);
+    assert_eq!((rig.segments(), rig.slots().free), (2, 0), "no room on either side");
+    let refused = rig.restore(10).unwrap_err();
+    assert_eq!(refused, SwapError::Pool(Error::Full));
+    assert!(refused.page_is_there(), "the page is not lost for that");
+    let written = rig.dev.writes.get();
+    let mut pg = 0;
+    while rig.pool.borrow().swapped(10, pg).is_some() {
+        assert_eq!((rig.segments(), rig.slots().free), (2, 0), "before page {pg}");
+        assert!(read_alone(&rig, 10, pg).unwrap() == page(pg as u32), "page {pg} is what was stored");
+        assert!(rig.pool.borrow_mut().remove(10, pg));
+        pg += 1;
+    }
+    assert!(pg > 1, "a segment holds more than one page");
+    assert_eq!((rig.segments(), rig.slots().free, rig.dev.writes.get()), (2, 1, written), "the last page freed the slot");
+}
+
 #[test]
 fn a_storm_leaves_a_free_slot_for_the_restore_that_needs_one() {
     let rig = Rig::<PF>::new(1, SWF);
@@ -486,7 +524,13 @@ fn a_segment_leaving_keeps_the_area_as_it_is() {
 /// The medium's sectors are the device's: a run's `lba` is a sector of the medium.
 struct Raw(&'static Flex);
 
+/// The number of the disk under [`Raw`].
+const DISK: u32 = 7;
+
 impl RunIo for Raw {
+    fn disk(&self) -> Option<u32> {
+        Some(DISK)
+    }
     fn write(&self, lba: u64, sectors: u32, buf: &[u8]) -> Result<(), ()> {
         assert_eq!(buf.len(), sectors as usize * SECTOR);
         self.0.write(lba, buf)
@@ -503,6 +547,7 @@ impl RunIo for Raw {
 /// The object an azvol mount hands over, with a count of the times it was given back.
 struct Object {
     volume: u8,
+    disk: u32,
     bounds: Bounds,
     runs: Vec<Run>,
 }
@@ -510,6 +555,9 @@ struct Object {
 impl Extents for Object {
     fn volume(&self) -> u8 {
         self.volume
+    }
+    fn disk(&self) -> u32 {
+        self.disk
     }
     fn bounds(&self) -> Bounds {
         self.bounds
@@ -532,7 +580,7 @@ fn bounds() -> Bounds {
 
 /// One volume (row 3) whose extents are two runs of the partition, a segment slot's worth each.
 fn object() -> Object {
-    Object { volume: 3, bounds: bounds(), runs: vec![run(PART_START + 64, SEG_SECTORS as u32 * 2), run(PART_START + 4096, SEG_SECTORS as u32 * 2)] }
+    Object { volume: 3, disk: DISK, bounds: bounds(), runs: vec![run(PART_START + 64, SEG_SECTORS as u32 * 2), run(PART_START + 4096, SEG_SECTORS as u32 * 2)] }
 }
 
 /// A medium whose first sectors the area never touches: the runs sit at `PART_START`.
@@ -560,6 +608,16 @@ fn swap_needs_the_capability() {
     assert_eq!(swap_extents::load(None, &object(), a), Err(AttachError::NoAuthority));
     assert_eq!(a.sectors(), 0, "nothing was loaded");
     assert_eq!(swap_extents::load(Some(&Grant::for_volume(3)), &object(), a), Ok(4 * SEG_SECTORS));
+}
+
+/// The extents are sectors of one disk. An area that writes another would write over whatever is there.
+/// **Canary** `swap-other-disk-canary`: nobody looks.
+#[test]
+fn extents_of_another_disk_refused() {
+    let a = area(medium());
+    let other = Object { disk: DISK + 1, ..object() };
+    assert_eq!(swap_extents::load(Some(&Grant::for_volume(3)), &other, a), Err(AttachError::OtherDisk));
+    assert_eq!(a.sectors(), 0, "nothing was loaded");
 }
 
 #[test]
@@ -808,6 +866,9 @@ struct Growing {
 }
 
 impl RunIo for Growing {
+    fn disk(&self) -> Option<u32> {
+        Some(0)
+    }
     const RESIZABLE: bool = true;
 
     fn write(&self, _lba: u64, _sectors: u32, _buf: &[u8]) -> Result<(), ()> {

@@ -170,7 +170,7 @@ pub struct BootReplay {
     pub release_nonce_floor: u64,
     /// Newest release-key fingerprint durably recorded before this boot
     /// ([`SAFETY_OPERATOR_KEY`]), or `None` when no boot ever pinned one.
-    pub operator_key_pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>,
+    pub operator_key_pin: Option<OperatorPin>,
     /// Sequence number of the stop state this came from, `0` when it came from the log files.
     pub state_seq: u32,
 }
@@ -180,7 +180,7 @@ struct FileScan {
     /// The last `SAFETY_RELEASE_NONCE` value.
     nonce: Option<u64>,
     /// The last `SAFETY_OPERATOR_KEY` fingerprint.
-    key_pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>,
+    key_pin: Option<OperatorPin>,
     /// The serial the header names (version 2).
     serial: Option<u32>,
     /// The file opens with the state it carried forward, and all of it is on the medium. Nothing in an older file can change what this one says.
@@ -214,7 +214,7 @@ pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
     let mut walked = 0u32;
     let mut latch: Option<BootLatch> = None;
     let mut nonce_floor: Option<u64> = None;
-    let mut key_pin: Option<[u8; OPERATOR_KEY_FP_BYTES]> = None;
+    let mut key_pin: Option<OperatorPin> = None;
     loop {
         walked += 1;
         match scan_open_log_file_for_boot(src, serial) {
@@ -319,7 +319,7 @@ fn scan_open_log_file_body(
                 let hi = u32::from_le_bytes(rec.payload[8..12].try_into().unwrap()) as u64;
                 scan.nonce = Some(scan.nonce.unwrap_or(0).max((hi << 32) | lo));
             } else if rec.payload[0] == SAFETY_OPERATOR_KEY {
-                scan.key_pin = Some(rec.payload[4..].try_into().unwrap());
+                scan.key_pin = Some(OperatorPin::from_payload(&rec.payload));
             }
         }
         if got < chunk.len() {

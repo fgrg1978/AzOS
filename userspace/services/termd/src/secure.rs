@@ -85,23 +85,7 @@ pub const fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-/// Overwrite `b`. The compiler must not drop these stores as dead.
-pub fn wipe(b: &mut [u8]) {
-    for x in b.iter_mut() {
-        // SAFETY: `x` is a valid, aligned byte of the slice.
-        unsafe { core::ptr::write_volatile(x, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
-
-/// [`wipe`] over words, for the credential on its way to login.
-pub fn wipe_words(w: &mut [u64]) {
-    for x in w.iter_mut() {
-        // SAFETY: `x` is a valid, aligned word of the slice.
-        unsafe { core::ptr::write_volatile(x, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
+pub use azos_crng::wipe;
 
 impl Prompt {
     pub const fn new() -> Self {

@@ -59,6 +59,10 @@ impl Source for NoBundle {
 }
 
 impl Volume for Mem {
+    type Memory = Vec<u8>;
+    fn memory(&mut self, bytes: usize) -> Option<Vec<u8>> {
+        Some(vec![0; bytes])
+    }
     type Bundle = NoBundle;
     type Reader = Mem;
     fn read_file(&mut self, path: &[u8], buf: &mut [u8]) -> Result<Read, VolErr> {
@@ -98,22 +102,9 @@ impl Volume for Mem {
     }
 }
 
-/// 1.4 MB, zeroed on the heap. `Box::new(Work::new())` builds on the stack first, and a 2 MiB test thread cannot hold that next to a TLS handshake in a debug build.
-/// The installer itself is a static in `.bss`. All-zero is `Work::new()`.
-fn zeroed_work() -> Box<Work> {
-    let layout = std::alloc::Layout::new::<Work>();
-    // SAFETY: `Work` is byte arrays and an integer, all zero in `Work::new()`;
-    // the pointer comes from the global allocator with `Work`'s own layout.
-    unsafe {
-        let p = std::alloc::alloc_zeroed(layout).cast::<Work>();
-        assert!(!p.is_null(), "allocation of the installer's buffers failed");
-        Box::from_raw(p)
-    }
-}
-
 /// Reply and the volume left. The signers' key is a stand-in: no package here gets as far as being checked against it.
 fn fetch(vol: Mem) -> ([u64; 4], Mem) {
-    let mut work = zeroed_work();
+    let mut work = Box::new(Work::new());
     let mut topo = Box::new(Topology::empty());
     let dev = Device { hwclass: HwClass::Sbc, abi: azos_abi::ABI_VERSION, epoch_floor: 0, api: &[], floor: None };
     let mut svc = Service::new(vol, HttpsRemote::new(at(NOW)), &mut work, &mut topo, [7; 32], dev);

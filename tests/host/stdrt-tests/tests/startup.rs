@@ -37,13 +37,14 @@ fn console_role_without_handle() {
 
 /// One test reads the process-wide state, so it is the only caller of `init` in this binary.
 #[test]
-fn init_publishes_the_adopted_roles() {
+fn init_publishes_adopted_roles() {
     let mut region = Box::new(Region([0; 512]));
     let base = region.0.as_ptr() as u64;
     let region_of = |slot| CapHandle::pack_checked(ty::SHM, 1, slot).unwrap().to_word();
     let roles = [
         RoleEntry::new(Role::In, region_of(5) as u64), RoleEntry::new(Role::Out, 6), RoleEntry::new(Role::Console, 0),
         RoleEntry::new(Role::Log, region_of(7) as u64),
+        RoleEntry::new(Role::Dir, CapHandle::pack_checked(ty::FILE, 1, 8).unwrap().to_word() as u64),
     ];
     let used = layout_startup(&mut region.0, base, b"prog\0arg\0", 2, b"", 0, &roles, 0x20000, 32).expect("layout");
     assert!(used <= region.0.len());
@@ -58,10 +59,16 @@ fn init_publishes_the_adopted_roles() {
     assert_eq!(unsafe { startup::init(base as usize, adopt) }, Ok(true));
     assert_eq!(offered, [(region_of(5), Role::In), (region_of(7), Role::Log)]);
     assert_eq!(startup::argc(), 2);
+    use std::sync::atomic::Ordering;
+    let input = startup::file_cursor(Role::In).unwrap();
+    input.store(12, Ordering::Relaxed);
+    assert_eq!(startup::file_cursor(Role::In).unwrap().load(Ordering::Relaxed), 12);
+    assert_eq!(startup::file_cursor(Role::Out).unwrap().load(Ordering::Relaxed), 0);
     assert_eq!(startup::arg(1), Some(&b"arg"[..]));
     assert_eq!(startup::role(Role::In).map(|l| l.what), Some(Lent::Pipe(end)));
     assert_eq!(startup::role(Role::Out).map(|l| l.what), Some(Lent::Handle(6)));
     assert_eq!(startup::role(Role::Console).map(|l| l.what), Some(Lent::Console));
+    assert!(startup::cap::<azos_abi::cap::targets::Dir>(Role::Dir).is_ok());
     assert_eq!(startup::role(Role::Log), None, "a region that is no pipe empties the role");
     std::mem::forget(region);
 }

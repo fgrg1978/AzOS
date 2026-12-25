@@ -21,6 +21,6 @@ userspace/drivers/gpio_drv/src/main.rs	1
 userspace/drivers/hid_drv/src/main.rs	2
 userspace/drivers/ina_drv/src/az.rs	19
 userspace/drivers/ina_drv/src/main.rs	2
-userspace/drivers/rng_drv/src/main.rs	4
-userspace/drivers/rtc_drv/src/main.rs	3
+userspace/drivers/rng_drv/src/main.rs	3
+userspace/drivers/rtc_drv/src/main.rs	2
 userspace/lib/srv/src/lib.rs	3

@@ -275,19 +275,29 @@ pub enum Take {
     Not,
 }
 
-/// The store of page `idx` succeeded: the pool holds the bytes, the page is
-/// out. `false` when the object is gone or is not the one the store began on:
-/// the caller drops the pool's copy.
-pub fn memobj_swap_publish(ident: u32, idx: usize) -> bool {
+/// What [`memobj_swap_publish`] found.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Published {
+    /// The page is out, and its charge is the storm's to give back.
+    Out,
+    /// The page is out. The Domain stopped paying for the object meanwhile, and its charge went then: the pool's copy is
+    /// nobody's either.
+    OutUnpaid,
+    /// The object is gone or is not the one the store began on: the caller drops the pool's copy.
+    Gone,
+}
+
+/// The store of page `idx`, for the storm of Domain `key`, succeeded: the pool holds the bytes, the page is out.
+pub fn memobj_swap_publish(ident: u32, idx: usize, key: u32) -> Published {
     let mut regions = MEMOBJS.lock();
-    let Ok(i) = live_index(&regions, ident) else { return false };
+    let Ok(i) = live_index(&regions, ident) else { return Published::Gone };
     let o = &mut regions[i];
     if !o.pages.has(Mark::Transit, idx) || o.pages.has(Mark::Out, idx) {
-        return false;
+        return Published::Gone;
     }
     o.pages.put(Mark::Transit, idx, false);
     o.pages.put(Mark::Out, idx, true);
-    true
+    if o.charge_key == key { Published::Out } else { Published::OutUnpaid }
 }
 
 /// The store of page `idx` did not happen: `frame` is the object's again. No

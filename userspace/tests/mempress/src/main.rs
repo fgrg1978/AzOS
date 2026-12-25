@@ -18,8 +18,6 @@ use azos_inspect_lib::Inspector;
 use azos_libsys as sys;
 use sys::dev::{MemCtlCall, MemCtlClient};
 
-const PAGE: usize = sys::PAGE_SIZE;
-const WORDS: usize = PAGE / 8;
 const RW: sys::Prot = sys::Prot::READ_WRITE;
 
 /// How long a step waits on the kernel before it says the kernel did not act.
@@ -27,6 +25,10 @@ const PATIENCE_MS: u64 = 60_000;
 const TICK_MS: u64 = 20;
 /// A memory object every kernel makes, whatever its `MM_MEMOBJ_MAX_PAGES`.
 const OBJECT_PAGES: usize = 64;
+
+fn page_words() -> usize {
+    sys::page_size() / 8
+}
 
 fn say(s: &[u8], nums: &[(&[u8], u64)]) {
     let mut buf = [0u8; 160];
@@ -90,9 +92,9 @@ fn incompressible(page: u64, i: usize) -> u64 {
 }
 
 /// The words of the page at `base`, which is in a mapping this program made and still has.
-fn page_at(base: usize) -> &'static [AtomicU64; WORDS] {
+fn page_at(base: usize) -> &'static [AtomicU64] {
     // SAFETY: a mapped page (above), aligned, reached only through these atomic words.
-    unsafe { &*(base as *const [AtomicU64; WORDS]) }
+    unsafe { core::slice::from_raw_parts(base as *const AtomicU64, page_words()) }
 }
 
 /// The store is the fault.
@@ -160,7 +162,7 @@ impl Pressure {
 }
 
 fn map(pages: usize) -> Option<usize> {
-    let r = map_word((pages * PAGE) as u64, RW);
+    let r = map_word((pages * sys::page_size()) as u64, RW);
     (r > 0).then_some(r as usize)
 }
 
@@ -203,7 +205,7 @@ fn fill(p: &mut Pressure, target: usize, chunk: usize) -> (usize, usize) {
         };
         waited = 0;
         for i in 0..chunk {
-            write_page(base + i * PAGE, (pages + i) as u64, compressible);
+            write_page(base + i * sys::page_size(), (pages + i) as u64, compressible);
         }
         runs()[n] = Run { base, first: pages as u64 };
         n += 1;
@@ -222,7 +224,7 @@ fn verify(n: usize, chunk: usize, rev: bool) {
         }
         let r = runs()[if rev { n - 1 - k } else { k }];
         for i in 0..chunk {
-            if let Some(w) = check_page(r.base + i * PAGE, r.first + i as u64, compressible) {
+            if let Some(w) = check_page(r.base + i * sys::page_size(), r.first + i as u64, compressible) {
                 fail(b"contents FAIL", &[(b"page", r.first + i as u64), (b"word", w as u64)]);
             }
         }
@@ -231,7 +233,7 @@ fn verify(n: usize, chunk: usize, rev: bool) {
 
 fn release(n: usize, chunk: usize) {
     for r in &runs()[..n] {
-        unmap_word(r.base as u64, (chunk * PAGE) as u64);
+        unmap_word(r.base as u64, (chunk * sys::page_size()) as u64);
     }
 }
 
@@ -245,7 +247,7 @@ fn volatile_object(pages: usize) -> (azos_abi::cap::HandleWord, usize) {
         fail(b"purge FAIL map", &[]);
     }
     for i in 0..pages {
-        write_page(va as usize + i * PAGE, i as u64, compressible);
+        write_page(va as usize + i * sys::page_size(), i as u64, compressible);
     }
     (cap as azos_abi::cap::HandleWord, va as usize)
 }
@@ -266,7 +268,7 @@ fn swappable_object(pages: usize) -> usize {
         fail(b"shared FAIL map", &[]);
     }
     for i in 0..pages {
-        write_page(va as usize + i * PAGE, SHARED_FIRST + i as u64, compressible);
+        write_page(va as usize + i * sys::page_size(), SHARED_FIRST + i as u64, compressible);
     }
     va as usize
 }
@@ -275,11 +277,70 @@ fn swappable_object(pages: usize) -> usize {
 /// went to the pool and came back through the object.
 fn verify_object(va: usize, pages: usize) {
     for i in 0..pages {
-        if let Some(w) = check_page(va + i * PAGE, SHARED_FIRST + i as u64, compressible) {
+        if let Some(w) = check_page(va + i * sys::page_size(), SHARED_FIRST + i as u64, compressible) {
             fail(b"contents FAIL shared", &[(b"page", i as u64), (b"word", w as u64)]);
         }
     }
     say(b"shared PASS", &[(b"pages", pages as u64)]);
+}
+
+/// The superpage blocks this step breaks up and the compactor puts back together.
+const BLOCK: usize = 2 * 1024 * 1024;
+/// The first page number of the pages left in the blocks, apart from the others'.
+const BLOCK_FIRST: u64 = 1 << 33;
+
+/// A mapping of one block at a block's boundary. The next mapping goes right after the last one, up or down: the space
+/// between is held while the block is asked for again.
+fn map_block() -> Option<usize> {
+    let mut pads = [(0usize, 0usize); 4];
+    let mut found = None;
+    for (step, pad) in pads.iter_mut().enumerate() {
+        let at = map(BLOCK / sys::page_size())?;
+        let off = at % BLOCK;
+        if off == 0 {
+            found = Some(at);
+            break;
+        }
+        unmap_word(at as u64, BLOCK as u64);
+        let len = if step % 2 == 0 { BLOCK - off } else { off };
+        *pad = (map(len / sys::page_size())?, len);
+    }
+    for (at, len) in pads.into_iter().filter(|p| p.1 != 0) {
+        unmap_word(at as u64, len as u64);
+    }
+    found
+}
+
+/// Leave one page in every free block of the machine, so that none is whole while most of RAM is free: the first touch of
+/// a block's mapping takes a whole run of frames for it, and all but one page go back. The compactor must then clear a
+/// block, and every page left must hold what was written. Nothing to do on a kernel that does not compact.
+fn scatter(tree: &mut Inspector<'_>, free: usize) {
+    let Ok(Some(before)) = tree.read_u64("memory/blocks_cleared") else { return };
+    let most = (free / (BLOCK / sys::page_size()) + 8).min(MAX_RUNS);
+    let mut n = 0;
+    while n < most {
+        let Some(at) = map_block() else {
+            fail(b"compaction FAIL no block mapped", &[(b"held", n as u64)]);
+        };
+        write_page(at, BLOCK_FIRST + n as u64, compressible);
+        unmap_word((at + sys::page_size()) as u64, (BLOCK - sys::page_size()) as u64);
+        runs()[n] = Run { base: at, first: BLOCK_FIRST + n as u64 };
+        n += 1;
+    }
+    let (mut waited, mut cleared) = (0, before);
+    while cleared == before && waited < PATIENCE_MS {
+        sys::sleep(TICK_MS);
+        waited += TICK_MS;
+        cleared = tree.read_u64("memory/blocks_cleared").ok().flatten().unwrap_or(before);
+    }
+    let whole = tree.read_u64("memory/blocks_free").ok().flatten().unwrap_or(0);
+    let told: [(&[u8], u64); 4] = [(b"held", n as u64), (b"whole", whole), (b"cleared", cleared - before), (b"free", free_pages(tree))];
+    if cleared == before {
+        fail(b"compaction FAIL no block cleared", &told);
+    }
+    verify(n, 1, false);
+    release(n, 1);
+    say(b"compaction PASS", &told);
 }
 
 struct MemCtl {
@@ -307,7 +368,7 @@ fn purge_control(ctl: &MemCtl) {
         fail(b"purge FAIL purged with no pressure", &[]);
     }
     for i in 0..8 {
-        if check_page(va + i * PAGE, i as u64, compressible).is_some() {
+        if check_page(va + i * sys::page_size(), i as u64, compressible).is_some() {
             fail(b"purge FAIL contents of a held object", &[(b"page", i as u64)]);
         }
     }
@@ -327,7 +388,7 @@ fn hold_incompressible(p: &mut Pressure, chunk: usize) -> usize {
             continue;
         };
         for i in 0..chunk {
-            write_page(base + i * PAGE, held + i as u64, incompressible);
+            write_page(base + i * sys::page_size(), held + i as u64, incompressible);
         }
         runs()[n] = Run { base, first: held };
         n += 1;
@@ -360,7 +421,7 @@ fn purge_round_trip(ctl: &MemCtl, p: &mut Pressure, cap: azos_abi::cap::HandleWo
     release(held, chunk);
     let (fresh, va) = volatile_object(8);
     for i in 0..8 {
-        if check_page(va + i * PAGE, i as u64, compressible).is_some() {
+        if check_page(va + i * sys::page_size(), i as u64, compressible).is_some() {
             fail(b"purge FAIL rebuilt object", &[(b"page", i as u64)]);
         }
     }
@@ -378,7 +439,7 @@ const RANGE_BYTES: usize = 4 * 1024 * 1024;
 /// when it was mapped, and the page tables the touch builds are the kernel's
 /// to take at the limit.
 fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
-    let chunk = chunk.max(RANGE_BYTES / PAGE);
+    let chunk = chunk.max(RANGE_BYTES / sys::page_size());
     let Some(far) = map(chunk) else {
         fail(b"limit FAIL the range was refused", &[]);
     };
@@ -399,10 +460,10 @@ fn run_into_the_limit(p: &mut Pressure, chunk: usize) {
     }
     say(b"pressure told at the limit", &[(b"told", p.told)]);
     for i in 0..chunk {
-        write_page(far + i * PAGE, i as u64, compressible);
+        write_page(far + i * sys::page_size(), i as u64, compressible);
     }
     for i in 0..chunk {
-        if check_page(far + i * PAGE, i as u64, compressible).is_some() {
+        if check_page(far + i * sys::page_size(), i as u64, compressible).is_some() {
             fail(b"limit FAIL contents", &[(b"page", i as u64)]);
         }
     }
@@ -414,8 +475,7 @@ fn tree() -> Inspector<'static> {
     let Ok(map) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC) else {
         fail(b"FAIL no introspection region", &[]);
     };
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
-    match unsafe { Inspector::from_mapped(map, None) } {
+    match Inspector::from_words(map, None) {
         Ok(tree) => tree,
         Err(_) => fail(b"FAIL the introspection region does not open", &[]),
     }
@@ -431,12 +491,13 @@ pub extern "C" fn _start() -> ! {
     let free = free_pages(&mut tree) as usize;
     let target = free + free / 2;
     let chunk = (free / 64).max(16);
-    say(b"start", &[(b"free", free as u64), (b"target", target as u64), (b"chunk", chunk as u64), (b"page", PAGE as u64)]);
+    say(b"start", &[(b"free", free as u64), (b"target", target as u64), (b"chunk", chunk as u64), (b"page", sys::page_size() as u64)]);
     let mut p = Pressure::bind();
     let Some(ep) = sys::dev::lookup(sys::dev::key::MEMCTL, 0) else {
         fail(b"FAIL no memctl endpoint", &[]);
     };
     let ctl = MemCtl { ep };
+    scatter(&mut tree, free);
     purge_control(&ctl);
     let (victim, _) = volatile_object(OBJECT_PAGES);
     if ctl.say(victim, true) {
@@ -479,7 +540,8 @@ fn map_word(len: u64, prot: sys::Prot) -> isize {
 /// negative status (`Invalid` for address 0, without the call).
 fn unmap_word(addr: u64, len: u64) -> isize {
     match core::ptr::NonNull::new(addr as usize as *mut u8) {
-        Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word(), |()| 0),
+        // SAFETY: the test returns its own unused mappings.
+        Some(at) => unsafe { sys::mem::unmap_anon(at, len as usize) }.map_or_else(|e| e.word(), |()| 0),
         None => sys::E_INVAL,
     }
 }

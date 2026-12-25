@@ -4,15 +4,18 @@
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::ushell::{stop_args_ok, StopReason, KILL_FORCE, KILL_SUBTREE};
+use azos_abi::syscall_nr::{CAP_REVOKE_PENDING, STOP_LOANS_LEFT};
+use azos_abi::ushell::{stop_args_ok, StopReason, KILL_FORCE, KILL_SUBTREE, STOP_WITHDRAW};
 use azos_abi::invoke::{
     CLASS_ADMIN, CLASS_CTL, DOMAIN_INFO, DOMAIN_LABEL, DOMAIN_WAIT, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
-    DOMAIN_NARROW_NO_PORTS, DOMAIN_TRIM, TRIM_WAIT_MS_MAX,
+    DOMAIN_MEMORY, DOMAIN_NARROW_NO_PORTS, DOMAIN_TRIM, TRIM_WAIT_MS_MAX,
 };
 use azos_caps::cap::{targets, Cap, CapError};
+use azos_caps::cap_store::Withdrawn;
 use azos_sched::domain::{self, Key};
 
 use crate::invoke::{class_op, errno_cap, Call};
+use crate::syscall_out::SyscallOut;
 
 /// What a parent holds over a child's Domain unless its spawn asked to lend the handle ([`handed`]).
 const HANDED: CapPerms = CapPerms::RW;
@@ -60,7 +63,7 @@ pub(crate) fn resolve(tid: u32, raw: azos_abi::cap::HandleWord, need: CapPerms, 
 
 /// The stored key, including after the Domain ended, so a reused slot is not this one.
 pub(crate) fn resolve_end(tid: u32, raw: u64, need: CapPerms, op: u16) -> Result<Key, i64> {
-    let r = match crate::caps::open_handle(tid, raw).ok() {
+    let r = match crate::caps::peek_handle(tid, raw) {
         Some(h) => {
             let cap: Cap<targets::Domain> = Cap::from_raw(h);
             azos_caps::cap_store::read_table(tid, |t| t.get_op(cap, need, op)).unwrap_or(Err(CapError::Stale))
@@ -179,32 +182,59 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
     let handle = crate::caps::open_handle(tid, handle)?;
     let need = if cfg!(feature = "alert-any-domain-canary") { CapPerms::NONE } else { CapPerms::WRITE };
     let key = resolve(tid, handle.to_word(), need, class_op(ty::DOMAIN, CLASS_CTL))?;
-    if azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) == Some(key) {
+    if own(tid, key) {
         return Err(Status::Invalid.to_syscall_ret());
     }
     Ok(key)
 }
 
+fn own(tid: u32, key: Key) -> bool {
+    azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) == Some(key)
+}
+
 /// Reason is checked before the handle, and stored on every target. Canary `stop-reason-unrecorded-canary`: every stop is recorded as `OPERATOR`.
-pub fn sys_stop(handle: u64, how: u64, reason: u64, flags: u64, a4: u64) -> i64 {
+pub fn sys_stop([handle, how, reason, flags, a4]: [u64; 5], out: &mut SyscallOut) -> i64 {
     let einval = Status::Invalid.to_syscall_ret();
     let Some(reason) = StopReason::from_word(reason) else { return einval };
     if !stop_args_ok(how, flags, a4) {
         return einval;
     }
     let me = azos_sched::current_task_tid();
-    let key = match resolve_alert(me, handle) {
+    let withdraw = flags & STOP_WITHDRAW != 0;
+    // One that asked for the loans back asks again after the end, to hear that all is over.
+    let resolved = if withdraw { resolve_end(me, handle, CapPerms::WRITE, class_op(ty::DOMAIN, CLASS_CTL)) } else { resolve_alert(me, handle) };
+    let key = match resolved {
+        Ok(k) if own(me, k) => return einval,
         Ok(k) => k,
         Err(e) => return e,
     };
     let reason = if cfg!(feature = "stop-reason-unrecorded-canary") { StopReason::OPERATOR } else { reason };
-    match azos_sched::scheduler::domain_stop(key, flags & KILL_SUBTREE != 0, how == KILL_FORCE, reason) {
-        0 => Status::NoTask.to_syscall_ret(),
-        n => {
-            crate::victim_cap::note_if_service(me);
-            n as i64
-        }
+    let subtree = flags & KILL_SUBTREE != 0;
+    if withdraw {
+        // Before the stop: an end that is quicker than this call is one too.
+        azos_caps::cap_store::withdraw_at_end(key, subtree);
     }
+    let told = azos_sched::scheduler::domain_stop(key, subtree, how == KILL_FORCE, reason);
+    // The Domain can end between two calls, and so can this one's look: its table says how it ended.
+    let over = if told == 0 && withdraw { azos_caps::cap_store::withdrawn(key) } else { None };
+    if told == 0 && over.is_none() {
+        if !domain::held(key) {
+            crate::handlers::note_typed_denial_for(me, ty::DOMAIN, CapError::Stale);
+            return Status::CapStale.to_syscall_ret();
+        }
+        return Status::NoTask.to_syscall_ret();
+    }
+    if withdraw {
+        out.set([match over {
+            Some(Withdrawn::All) => 0,
+            Some(Withdrawn::LoansLeft) => STOP_LOANS_LEFT,
+            _ => CAP_REVOKE_PENDING,
+        }, 0, 0, 0, 0, 0]);
+    }
+    if told != 0 {
+        crate::victim_cap::note_if_service(me);
+    }
+    told as i64
 }
 
 /// Closing drops port bindings with the last `READ`. It does not stop the Domain.
@@ -222,7 +252,7 @@ pub(crate) fn close(raw: CapHandle) -> i64 {
 /// holds the handle, which the sweep of a wrapped slot needs, so the answer is never the next Domain's.
 fn label(c: &mut Call) -> i64 {
     let cap: Cap<targets::Domain> = Cap::from_raw(CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
-    match azos_caps::cap_store::with_table(c.tid, |t| t.get_op(cap, CapPerms::READ, c.op).map(domain::label)).unwrap_or(Err(CapError::Stale)) {
+    match azos_caps::cap_store::with_table(c.tid, |t| t.get_op(cap, CapPerms::READ, c.op).map(domain::launch_id)).unwrap_or(Err(CapError::Stale)) {
         Ok(l) => {
             c.rep[0] = l;
             c.nrep = 1;
@@ -245,7 +275,7 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
         return Status::Unsupported.to_syscall_ret();
     }
     let need = match c.op {
-        DOMAIN_INFO => CapPerms::READ,
+        DOMAIN_INFO | DOMAIN_MEMORY => CapPerms::READ,
         DOMAIN_NARROW => CapPerms::WRITE,
         DOMAIN_TRIM if cfg!(feature = "trim-needs-read-canary") => CapPerms::READ,
         DOMAIN_TRIM => CapPerms::WRITE,
@@ -258,6 +288,9 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
     if c.op == DOMAIN_NARROW {
         return narrow(key, c.w);
     }
+    if c.op == DOMAIN_MEMORY {
+        return memory(key, c.w);
+    }
     if c.op == DOMAIN_TRIM {
         return trim(c.tid, key, c.w);
     }
@@ -268,7 +301,7 @@ pub(crate) fn domain_op(c: &mut Call) -> i64 {
         u64::from(i.live) | u64::from(i.depth) << 32,
         pages_word(used, limit),
         flags | u64::from(i.partition_id) << 32,
-        u64::from(i.owner_root),
+        i.owner_root,
     ]);
     c.nrep = 4;
     0
@@ -282,6 +315,32 @@ pub(crate) fn own_info(c: &mut Call) -> i64 {
     c.rep[..4].copy_from_slice(&[u64::from(i.live), pages_word(used, limit), 0, 0]);
     c.nrep = 4;
     0
+}
+
+/// [`DOMAIN_MEMORY`] of the Domain `key`. The words the kernel does not count yet are left out of the mask.
+pub(crate) fn memory(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
+    use azos_abi::invoke::{DomainMemory, DOMAIN_MEMORY_BYTES, MEMORY_BORROWED, MEMORY_COMMITTED, MEMORY_KERNEL, MEMORY_RESIDENT};
+    let (at, len) = (w[0], w[1].min(DOMAIN_MEMORY_BYTES as u64) as usize);
+    if at == 0 || len < core::mem::size_of::<u64>() {
+        return Status::Invalid.to_syscall_ret();
+    }
+    // The budgets count in the 4 KiB pages of a row.
+    let bytes = |frames: u32| u64::from(frames) * azos_arch::PAGE_SIZE as u64;
+    let (kernel, most, _) = domain::kmem_used_limit(key, domain::KmemClass::CapTable);
+    let (borrowed, ceiling) = domain::borrowed_limit(key);
+    let (used, limit) = domain::used_limit(key);
+    let resident = used.saturating_sub(azos_sched::domain_untouched(key));
+    let told = DomainMemory::NONE.with(MEMORY_KERNEL, kernel, most).with(MEMORY_BORROWED, bytes(borrowed), bytes(ceiling))
+        .with(MEMORY_COMMITTED, bytes(used), bytes(limit)).with(MEMORY_RESIDENT, bytes(resident), 0);
+    let mut block = [0u64; DOMAIN_MEMORY_BYTES / 8];
+    block[0] = told.told;
+    for (to, u) in block[1..].chunks_exact_mut(2).zip(told.uses) {
+        to.copy_from_slice(&[u.used, u.limit]);
+    }
+    match azos_sched::UserPtr::<[u64; DOMAIN_MEMORY_BYTES / 8]>::new(at).write_prefix(&block, len) {
+        Ok(()) => len as i64,
+        Err(_) => Status::Fault.to_syscall_ret(),
+    }
 }
 
 fn pages_word(used: u32, limit: u32) -> u64 {

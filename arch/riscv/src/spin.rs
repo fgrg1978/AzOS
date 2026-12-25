@@ -263,6 +263,13 @@ impl SpinWait for crate::api_impl::Riscv64 {
         }
     }
 
+    /// The waiter may have interrupts masked, and the hart that asks for a fence may hold what it waits for.
+    #[cfg(target_os = "none")]
+    #[inline(always)]
+    fn wait_service(&self) {
+        crate::ipi::serve_waiting();
+    }
+
     #[inline(always)]
     fn wait_hint32(&self, a: &AtomicU32, expected: u32) {
         // `lr.w` sign-extends.

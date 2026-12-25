@@ -263,7 +263,7 @@ effect; installing one on a device is not available in this release, because the
 images carry no package volume. A signed kernel livepatch redirects non-sleeping functions, bounded by
 QSBR.
 
-- Source: `crates/core/ota`, `crates/core/pkg`, `userspace/services/{pkgd,pkg}`,
+- Source: `crates/core/ota`, `crates/core/pkg`, `userspace/services/{pkgd,azpkg}`,
   `kernel/src/boot/{ota,livepatch}.rs`, `crates/core/mm/src/{text_poke,livepatch_fmt}.rs`.
 - Doc: [update.md](Documentation/update.md).
 

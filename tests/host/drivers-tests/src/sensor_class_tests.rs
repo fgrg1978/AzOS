@@ -160,7 +160,7 @@ static CENTI: Sensor = Sensor::new(&CENTI_CHANNELS, Source::Unsupported);
 /// reads as a temperature.
 #[test]
 fn the_board_block_is_reserved_and_the_thermal_sensors_follow_it() {
-    use azos_abi::sensor_sample::instance as slot;
+    use azos_devif::sensor::instance as slot;
     sensors::reserve_board_block().unwrap();
     assert_eq!(sensors::reserve_board_block(), Err(super::instances::RegisterError::Full), "reserved once");
     assert!((0..slot::COUNT as u32).all(|n| sensors::get(n).is_none()), "a number nobody produces reads nothing");
@@ -206,3 +206,15 @@ fn a_board_that_does_not_fit_takes_no_instance() {
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/gps/src/nmea.rs"]
 mod gps_nmea;
+
+/// Two steps of one quantity reach one base unit: the scale is the difference, not the number.
+#[test]
+fn units_reach_the_base_unit() {
+    let one = |unit, raw: i64| {
+        let c = Channel::new(Quantity::Temperature, unit, 4, true, 0, 0, 0).describe();
+        (c.quantity, raw * i64::from(c.num) * 1_000 / i64::from(c.den))
+    };
+    assert_eq!(one(Unit::MilliDegC, 25_300), one(Unit::CentiDegC, 2_530));
+    let g = Channel::new(Quantity::Acceleration, Unit::MilliG, 4, true, 0, 0, 0).describe();
+    assert_eq!((g.num, g.den), (980_665, 100_000_000), "1 mg is 0.00980665 m/s^2");
+}

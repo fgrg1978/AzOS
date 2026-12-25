@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Executable pages are shared as mapped. Every other page is a private template, so nothing mapped is both shared and writable.
-//! Records fill one kernel frame. [`map_into`] leaves every page present.
+//! Records fill one kernel frame. [`map_into`] leaves every kept page present.
 
 use azos_arch::ARCH;
 use azos_arch_api::{MemType, Mmu, PagePerms, PAGE_SIZE};
@@ -24,6 +24,7 @@ const MEM_SHIFT: u32 = 7;
 const MEM_MASK: u64 = 0b11 << MEM_SHIFT;
 const A: u64 = 1 << 5;
 const D: u64 = 1 << 6;
+const G: u64 = 1 << 9;
 
 fn mem_bits(m: MemType) -> u64 {
     (match m { MemType::WB => 0, MemType::WC => 1, MemType::NC => 2, MemType::Device => 3 }) << MEM_SHIFT
@@ -35,13 +36,13 @@ fn mem_from_bits(f: u64) -> MemType {
 
 fn encode(p: PagePerms) -> u64 {
     (p.read as u64) * R | (p.write as u64) * W | (p.exec as u64) * X | (p.user as u64) * U
-        | mem_bits(p.mem) | (p.accessed as u64) * A | (p.dirty as u64) * D
+        | mem_bits(p.mem) | (p.accessed as u64) * A | (p.dirty as u64) * D | (p.guarded as u64) * G
 }
 
 fn decode(f: u64) -> PagePerms {
     PagePerms {
         read: f & R != 0, write: f & W != 0, exec: f & X != 0, user: f & U != 0,
-        mem: mem_from_bits(f), accessed: f & A != 0, dirty: f & D != 0,
+        mem: mem_from_bits(f), accessed: f & A != 0, dirty: f & D != 0, guarded: f & G != 0,
     }
 }
 
@@ -53,6 +54,10 @@ pub struct KeptImage {
     pub stack: usize,
     /// The pages the loader sealed (`start`, `end`): captured read-only, sealed again at the next spawn.
     pub relro: (usize, usize),
+    /// The whole pages with no file byte: no frame is kept for them, the spawn backs them again.
+    pub zero: (usize, usize),
+    /// Whether the verified image requested wide user addresses.
+    pub wide_va: bool,
     pub aux: [u64; 5],
 }
 
@@ -61,7 +66,7 @@ pub struct ImagePages {
     meta: usize,
     n: u16,
     shared: u16,
-    sealed: u16,
+    sealed_at: Option<usize>,
 }
 
 impl ImagePages {
@@ -71,8 +76,8 @@ impl ImagePages {
     pub fn frames_held(&self) -> u32 { 1 + self.n as u32 }
     /// Every frame still holds what the verified load left (`scrub`). An image that does not is not mapped again.
     pub fn intact(&self) -> bool { crate::scrub::intact(self.meta) }
-    /// Sealed-run pages left out. The spawn maps that window itself.
-    pub fn sealed(&self) -> u32 { self.sealed as u32 }
+    /// The first sealed-run frame left out. The spawn maps the window that holds it.
+    pub fn sealed_at(&self) -> Option<usize> { self.sealed_at }
 
     /// The record frame is the image's from `capture` to `release`: its words are there.
     fn records(&self) -> impl Iterator<Item = [u64; 2]> + '_ {
@@ -96,20 +101,24 @@ fn user_leaf(user_pt: usize, va: usize) -> Option<u64> {
     Some(pte)
 }
 
-/// `None` keeps nothing: a page was not an ordinary user frame, or the image, the frame cap, or memory ran out.
-pub fn capture(user_pt: usize, lo: usize, hi: usize, max_frames: u32) -> Option<ImagePages> {
+/// The pages of `zero` are left out. `None` keeps nothing: a page was not an ordinary user frame, or the image, the frame cap, or memory ran out.
+pub fn capture(user_pt: usize, lo: usize, hi: usize, zero: (usize, usize), max_frames: u32) -> Option<ImagePages> {
     if lo & (PAGE_SIZE - 1) != 0 || hi <= lo { return None; }
-    let pages = (hi - lo) / PAGE_SIZE;
+    let pages = ((hi - lo) / PAGE_SIZE).saturating_sub(zero.1.saturating_sub(zero.0) / PAGE_SIZE);
     if pages > MAX_PAGES || (pages as u32).saturating_add(1) > max_frames { return None; }
     let meta = pmm::alloc_page().ok()?.as_usize();
-    let mut kept = ImagePages { meta, n: 0, shared: 0, sealed: 0 };
+    let mut kept = ImagePages { meta, n: 0, shared: 0, sealed_at: None };
     let mut va = lo;
     while va < hi {
+        if va == zero.0 && zero.0 < zero.1 {
+            va = zero.1;
+            continue;
+        }
         let Some(pte) = user_leaf(user_pt, va) else { va += PAGE_SIZE; continue };
         let perms = ARCH.pte_perms(pte);
         let phys = ARCH.pte_phys(pte);
         if crate::sealed::contains(phys) {
-            kept.sealed += 1;
+            kept.sealed_at.get_or_insert(phys);
             va += PAGE_SIZE;
             continue;
         }

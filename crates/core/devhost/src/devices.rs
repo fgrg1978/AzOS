@@ -70,11 +70,12 @@ pub(crate) fn gpio_pin_is_safety_line(pin: u32) -> bool {
         || azos_drv_gpio::gpio::gpio_key(pin).is_some()
 }
 
-/// The pin a `gpio` badge names, held for the op (unbind waits for it).
+/// The pin a `gpio` badge names, or the `n` neighbouring ones from it, held for the op (unbind waits for it).
 pub(crate) struct GpioPin {
     chip: Lease<'static, dyn GpioChip>,
     ctrl: u8,
     pin: u32,
+    n: u32,
 }
 
 /// Why an acting op on a pin is refused before the controller is touched.
@@ -95,36 +96,36 @@ pub(crate) enum Held {
 impl GpioPin {
     /// `NO_RESOURCE` if the controller is not registered, `BAD_ARGUMENT` for a bad badge or a pin past the last.
     pub(crate) fn of(badge: u32) -> Result<GpioPin, u32> {
-        if badge >> 16 != 0 {
-            return Err(outcome::BAD_ARGUMENT);
-        }
-        let (ctrl, pin) = azos_devif::gpio::unbadge(badge);
+        let (ctrl, pin, n) = azos_devif::gpio::lines(badge).ok_or(outcome::BAD_ARGUMENT)?;
         let chip = controller(ctrl).ok_or(outcome::NO_RESOURCE)?;
-        let pin = pin as u32;
-        if pin >= chip.pins() {
+        if pin + n > chip.pins() {
             return Err(outcome::BAD_ARGUMENT);
         }
-        Ok(GpioPin { chip, ctrl, pin })
+        Ok(GpioPin { chip, ctrl, pin, n })
     }
 
-    /// Who keeps the pin from an acting op. A safety-line refusal records `tid`'s op `op`.
+    /// Who keeps an acting op from the pin, or from any of its lines. A safety-line refusal records `tid`'s op `op`.
     pub(crate) fn held(&self, tid: u32, op: u32) -> Option<Held> {
         if self.ctrl != 0 {
             return None;
         }
-        if gpio_pin_is_motor_bound(self.pin) {
+        (self.pin..self.pin + self.n).find_map(|pin| self.line_held(pin, tid, op))
+    }
+
+    fn line_held(&self, pin: u32, tid: u32, op: u32) -> Option<Held> {
+        if gpio_pin_is_motor_bound(pin) {
             return Some(Held::Motor);
         }
-        if !cfg!(feature = "fan-claim-canary") && azos_drv_gpio::claim::claimed(self.pin) {
+        if !cfg!(feature = "fan-claim-canary") && azos_drv_gpio::claim::claimed(pin) {
             return Some(Held::Claimed);
         }
-        if !cfg!(feature = "gpio-safety-guard-canary") && gpio_pin_is_safety_line(self.pin) {
+        if !cfg!(feature = "gpio-safety-guard-canary") && gpio_pin_is_safety_line(pin) {
             azos_decision::record_keyed(
                 azos_decision::Rule::SafetyLine,
                 azos_decision::Verdict::Refuse,
                 tid,
                 crate::denial::durable_bucket(tid),
-                [self.ctrl as u64, self.pin as u64, op as u64],
+                [self.ctrl as u64, pin as u64, op as u64],
             );
             return Some(Held::Safety);
         }
@@ -132,11 +133,16 @@ impl GpioPin {
     }
 
     pub(crate) fn read(&self) -> Result<u32, Fault> {
-        self.chip.read(self.pin)
+        if self.n == 1 { self.chip.read(self.pin) } else { self.chip.read_lines(self.pin, self.n) }
+    }
+
+    /// Is `level` one bit for each line?
+    fn fits(&self, level: u32) -> bool {
+        self.n == u32::BITS || level >> self.n == 0
     }
 
     pub(crate) fn write(&self, level: u32) -> Result<(), Fault> {
-        self.chip.write(self.pin, level & 1)
+        if self.n == 1 { self.chip.write(self.pin, level & 1) } else { self.chip.write_lines(self.pin, self.n, level) }
     }
 }
 
@@ -210,7 +216,7 @@ impl azos_devif::Gpio for GpioServer {
     fn write(&mut self, level: u32) -> Out<()> {
         match self.pin(CapPerms::WRITE, GpioIdl::OP_WRITE as u32) {
             // Refused, not masked: a level 2 is not a 0.
-            Ok(_) if level > 1 => Out::err(outcome::BAD_ARGUMENT),
+            Ok(p) if !p.fits(level) => Out::err(outcome::BAD_ARGUMENT),
             Ok(p) => served(p.write(level)),
             Err(o) => o,
         }
@@ -226,7 +232,7 @@ impl azos_devif::Gpio for GpioServer {
             azos_devif::gpio::DIR_OUTPUT => GpioDir::Output,
             _ => return Out::err(outcome::BAD_ARGUMENT),
         };
-        served(p.chip.set_dir(p.pin, dir))
+        served((p.pin..p.pin + p.n).try_for_each(|pin| p.chip.set_dir(pin, dir)))
     }
 }
 
@@ -279,6 +285,55 @@ impl azos_devif::I2c for I2cServer {
         let (bus, addr) = i2c::unbadge(self.0.badge);
         Out::ok(u32::from(azos_drv_bus::i2c::i2c_detect(bus, addr)))
     }
+
+    fn transfer(&mut self, send: u32, len: u32, buf: Cap<i2c::TransferBuf>) -> Out<u32> {
+        for (bytes, class) in [(send, CapPerms::WRITE), (len, CapPerms::READ)] {
+            if bytes != 0 {
+                if let Err(o) = self.0.gate::<u32>(class) {
+                    return o;
+                }
+            }
+        }
+        let (send, len) = (send as usize, len as usize);
+        let most = i2c::TRANSFER_MAX.min(azos_limits::I2C_TRANSFER_BYTES as usize);
+        if (send == 0 && len == 0) || send > most || len > most - send {
+            return Out::err(outcome::BAD_ARGUMENT);
+        }
+        let Some(mut bytes) = crate::block_host::bounce(send + len) else { return Out::err(outcome::BUSY) };
+        let (out, back) = bytes.split_at_mut(send);
+        let need = send.max(len);
+        // A buffer too short for the answer is refused before the device is touched.
+        let ready = if send == 0 { self.0.with_buffer(buf.raw(), need, need, |_| ()) } else { self.0.copy_from_buffer(buf.raw(), need, 0, out) };
+        if let Err(code) = ready {
+            return Out::err(code);
+        }
+        let (bus, addr) = i2c::unbadge(self.0.badge);
+        let done = azos_drv_bus::i2c::i2c_transfer(bus, addr, out, back);
+        if done.is_ok() && len != 0 {
+            if let Err(code) = self.0.copy_to_buffer(buf.raw(), need, back) {
+                return Out::err(code);
+            }
+        }
+        done
+    }
+
+    fn row(&mut self) -> Out<i2c::Row> {
+        if let Err(o) = self.0.gate::<i2c::Row>(CapPerms::READ) {
+            return o;
+        }
+        let (bus, addr) = i2c::unbadge(self.0.badge);
+        match i2c_row(bus, addr) {
+            Some(row) => Out::ok(row),
+            None => Out::err(outcome::NO_RESOURCE),
+        }
+    }
+}
+
+/// The `[sensor.NAME]` row of the device at `addr` on `bus`, as its driver reads it in either ring.
+pub fn i2c_row(bus: u8, addr: u8) -> Option<i2c::Row> {
+    let row = azos_topology::get()?.sensor_on_i2c(bus, addr)?;
+    let (shunt_uohm, max_current_ma) = row.shunt.map_or((0, 0), |s| (s.uohm, s.max_current_ma));
+    Some(i2c::Row { chip: row.chip.i2c_number(), shunt_uohm, max_current_ma })
 }
 
 /// Which channels a PWM op writes. Only the op knows.
@@ -1015,7 +1070,7 @@ fn end_attachment(i: usize) {
     let _ = ended.finish();
 }
 
-/// One pass at `now_ns`: move bytes and take due ADC samples. `poll_ns` is how
+/// One pass at `now_ns`: move bytes, take due ADC samples and look at a display a server holds. `poll_ns` is how
 /// soon to look again with no interrupt; `None` when nothing is attached.
 /// No lock while an adapter works (the bridge busy-waits, a line and the
 /// converter sleep). Publish only if `gen` is unchanged; a dead queue ends it.
@@ -1054,6 +1109,9 @@ pub fn pump(now_ns: u64, poll_ns: u64) -> Option<u64> {
     }
     #[cfg(feature = "virtio-snd")]
     if let Some(t) = crate::sound_host::pump(now_ns, poll_ns) {
+        soonest(t);
+    }
+    if let Some(t) = crate::display::pump(now_ns) {
         soonest(t);
     }
     next

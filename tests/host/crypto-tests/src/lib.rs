@@ -47,6 +47,12 @@ mod link_key_tests;
 mod board_seed;
 
 #[cfg(test)]
+mod nic_mac;
+
+#[cfg(test)]
+mod placement;
+
+#[cfg(test)]
 mod sha256_tests {
     use azos_crypto::sha256::{sha256, Sha256};
 

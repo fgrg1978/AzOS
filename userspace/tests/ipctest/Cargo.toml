@@ -8,12 +8,6 @@ description = "Ring-3 IPC probe: exercises the fast-path IPC round trip, the ser
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
-azos_lx_sys = { path = "../../lib/lx-sys" }
-# Phases B and E construct the raw `CapHandle` their
-# fork-inherited endpoint capability lands at (deterministically slot 0,
-# generation 1 — see `phase_b_client`) with the real bit-packing function
-# rather than a hand-copied shift, since the module doc for `CapHandle`
-# states the field widths are free to move.
 azos_abi = { path = "../../../crates/core/abi" }
 # The IDL (L13): phase E's fast-path echo is an `#[azos_interface]`, so its
 # packing and unpacking are generated on both sides.

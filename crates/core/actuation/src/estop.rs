@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use azos_sync::SpinLock;
 use crate::liveness::Stall;
-use crate::logger::OPERATOR_KEY_FP_BYTES;
+use crate::logger::{OperatorPin, OPERATOR_KEY_FP_BYTES};
 
 /// Bit 0 is armed. The other 63 bits count armings, also while armed: a release
 /// names one arming and clears only that one. The count wraps after 2^63 armings.
@@ -190,14 +190,20 @@ pub fn stall_found(watcher: usize, bits: u32) {
     if bits != 0 {
         STALL_PENDING.fetch_or(bits, Ordering::AcqRel);
         STALLED_BY.fetch_or(me, Ordering::AcqRel);
-    } else if STALLED_BY.fetch_and(!me, Ordering::AcqRel) & me != 0 {
-        if STALLED_BY.load(Ordering::Acquire) == 0 {
-            STALL_RECORDED.store(false, Ordering::Release);
-            STALL_NOTED.store(0, Ordering::Release);
+        CALM_SINCE.store(0, Ordering::Release);
+    } else {
+        if STALLED_BY.fetch_and(!me, Ordering::AcqRel) & me != 0 {
+            if STALLED_BY.load(Ordering::Acquire) == 0 {
+                STALL_RECORDED.store(false, Ordering::Release);
+                STALL_NOTED.store(0, Ordering::Release);
+            }
+            lift_stop_holds();
+            // After the lift: the task that says the end says what is still held.
+            STALL_ENDED.store(true, Ordering::Release);
         }
-        lift_stop_holds();
-        // After the lift: the task that says the end says what is still held.
-        STALL_ENDED.store(true, Ordering::Release);
+        if STALLED_BY.load(Ordering::Acquire) == 0 && LANDING.load(Ordering::Acquire) {
+            let _ = CALM_SINCE.compare_exchange(0, azos_time::now().max(1), Ordering::AcqRel, Ordering::Relaxed);
+        }
     }
 }
 
@@ -290,6 +296,17 @@ pub fn request_land() {
     LAND_REQUEST.store(true, Ordering::Release);
 }
 
+/// Since when no watcher has seen a stall, in counter ticks, while a landing is under way; 0 = a stall now or no landing.
+static CALM_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// The flight loop: since when the loops have beaten without a stall during this landing.
+pub fn ground_calm_since() -> Option<u64> {
+    match CALM_SINCE.load(Ordering::Acquire) {
+        0 => None,
+        t => Some(t),
+    }
+}
+
 /// Whether the vehicle is coming down, whatever asked for it.
 pub fn landing() -> bool {
     LANDING.load(Ordering::Acquire)
@@ -298,6 +315,7 @@ pub fn landing() -> bool {
 /// The flight loop, once the ESCs are disarmed: the landing is over.
 pub fn land_clear() {
     LANDING.store(false, Ordering::Release);
+    CALM_SINCE.store(0, Ordering::Release);
 }
 
 azos_common::ro_hook! {
@@ -318,9 +336,14 @@ pub fn hold_ground() {
     }
 }
 
-/// The flight loop, each tick: whether a land was asked since the last call.
+/// The flight loop, each tick: whether a land was asked since the last call. A request taken is always a landing: one cleared between the request and this call begins again.
 pub fn take_land_request() -> bool {
-    LAND_REQUEST.swap(false, Ordering::AcqRel)
+    let asked = LAND_REQUEST.swap(false, Ordering::AcqRel);
+    #[cfg(not(feature = "land-taken-no-clock-canary"))]
+    if asked {
+        LANDING.store(true, Ordering::Release);
+    }
+    asked
 }
 
 // REQ: SC-ESTOP-001
@@ -852,12 +875,24 @@ pub fn operator_authority_init(pubkey: &[u8; 32]) -> bool {
     true
 }
 
-/// Fingerprint previous boots pinned (`SAFETY_OPERATOR_KEY`), or `None` if none was ever pinned.
-static OPERATOR_KEY_PIN: SpinLock<Option<[u8; OPERATOR_KEY_FP_BYTES]>> = SpinLock::new(None);
+/// The key previous boots pinned (`SAFETY_OPERATOR_KEY`), or `None` if none was ever pinned.
+static OPERATOR_KEY_PIN: SpinLock<Option<OperatorPin>> = SpinLock::new(None);
 
 /// Seed [`OPERATOR_KEY_PIN`] from the boot replay, once, before [`operator_key_pin_install`].
-pub fn operator_key_pin_seed(pin: Option<[u8; OPERATOR_KEY_FP_BYTES]>) {
+pub fn operator_key_pin_seed(pin: Option<OperatorPin>) {
     *OPERATOR_KEY_PIN.lock() = pin;
+}
+
+/// The key this robot obeys.
+pub fn operator_key_pin() -> Option<OperatorPin> {
+    *OPERATOR_KEY_PIN.lock()
+}
+
+/// Take `key` for the one with `pin`. The one caller is `operator_rotation::confirm`, with the change judged and stored.
+/// The nonce floor and the latch are not touched: a warrant spent under the old key stays spent.
+pub(crate) fn operator_key_replace(key: &[u8; 32], pin: OperatorPin) {
+    *OPERATOR_PUBKEY.lock() = Some(*key);
+    *OPERATOR_KEY_PIN.lock() = Some(pin);
 }
 
 /// Whether this robot ever pinned a signed release key.
@@ -868,10 +903,7 @@ pub fn operator_key_pinned() -> bool {
 /// Leading bytes of the key's SHA-256. The key is public, so the pin hides nothing.
 /// 128 bits fit a 20-byte record and leave a second key with the same fingerprint out of reach.
 pub fn operator_key_fp(pubkey: &[u8; 32]) -> [u8; OPERATOR_KEY_FP_BYTES] {
-    let digest = azos_crypto::sha256::sha256(pubkey);
-    let mut fp = [0u8; OPERATOR_KEY_FP_BYTES];
-    fp.copy_from_slice(&digest[..OPERATOR_KEY_FP_BYTES]);
-    fp
+    azos_crypto::key_handover::fingerprint(pubkey)
 }
 
 /// What [`operator_key_pin_install`] decided.
@@ -900,28 +932,29 @@ pub fn operator_key_pin_install(pubkey: &[u8; 32]) -> KeyPin {
     let fp = operator_key_fp(pubkey);
     let pinned = *OPERATOR_KEY_PIN.lock();
     match pinned {
-        Some(pin) if pin != fp => {
+        Some(pin) if pin.fp != fp => {
             release_refused(
                 RELEASE_CAUSE_KEY_CHANGED,
-                u64::from_le_bytes(pin[..8].try_into().unwrap()),
+                u64::from_le_bytes(pin.fp[..8].try_into().unwrap()),
                 u64::from_le_bytes(fp[..8].try_into().unwrap()),
             );
             return KeyPin::Changed;
         }
-        Some(_) => {
+        Some(pin) => {
             // Re-emit the pin: log serials wrap and overwrite the file that holds it.
             if crate::logger::logger_active() {
-                crate::logger::logger_carry_key_pin(&fp);
-                let _ = crate::logger::log_operator_key_pin_durable(&fp);
+                crate::logger::logger_carry_key_pin(&pin);
+                let _ = crate::logger::log_operator_key_pin_durable(&pin);
             }
         }
         None => {
             if crate::logger::logger_active() {
-                if crate::logger::log_operator_key_pin_durable(&fp).is_err() {
+                let pin = OperatorPin { fp, sequence: 0 };
+                if crate::logger::log_operator_key_pin_durable(&pin).is_err() {
                     release_refused(RELEASE_CAUSE_KEY_NOT_DURABLE, 0, 0);
                     return KeyPin::NotDurable;
                 }
-                *OPERATOR_KEY_PIN.lock() = Some(fp);
+                *OPERATOR_KEY_PIN.lock() = Some(pin);
             }
         }
     }

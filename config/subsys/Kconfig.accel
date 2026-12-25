@@ -4,13 +4,15 @@
 
 config ACCEL
     bool "Accelerator contract"
+    default y if PRESET_IA
     default n
     help
       The accelerator layer (Documentation/accelerators.md, crates/core/accel):
       one job-queue, admission and completion contract for every compute
       device. A client reserves device memory and a share of the device's
       time, submits jobs over shared rings and sleeps on the completion
-      doorbell. A backend below provides the device.
+      doorbell. A backend below provides the device. On by default in the
+      ia preset.
 
 config ACCEL_BACKEND_SOFT
     bool "Software backend (CPU)"

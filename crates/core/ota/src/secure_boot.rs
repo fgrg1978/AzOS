@@ -200,7 +200,11 @@ pub fn secure_boot_verify_slot_floored(
     match crate::pure::ota_boot_floor_pure(
         slot, fw, meta.slot_sec_epoch(slot), meta.min_fw_version, meta.min_sec_epoch,
     ) {
-        Ok(()) => (t, r, None),
+        Ok(()) => {
+            #[cfg(feature = "boot-slots")]
+            crate::slots::retain_verified_fw(slot, fw);
+            (t, r, None)
+        }
         Err(why) => (BootTrust::Failed, BootTrustReason::BelowFloor, Some(why)),
     }
 }

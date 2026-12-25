@@ -13,7 +13,7 @@
 
 use super::harness::{serial, table_handle, UserHandle};
 use crate::spawn_handoff::plan;
-use azos_abi::cap::{ty, CapPerms};
+use azos_abi::cap::{ty, CapPerms, DirRights};
 use azos_abi::error::Status;
 use azos_abi::fs::OpenFlags;
 use azos_abi::ushell::{Move, Role, RoleEntry};
@@ -66,6 +66,24 @@ impl crate::file_ops::FileOps for Tree {
     fn unlink(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("unlink {} {}", s(r), s(p))); FS_ANSWER }
     fn rmdir(&self, r: &[u8], p: &[u8]) -> i64 { note(format!("rmdir {} {}", s(r), s(p))); FS_ANSWER }
     fn rename(&self, r: &[u8], a: &[u8], b: &[u8]) -> i64 { note(format!("rename {} {} {}", s(r), s(a), s(b))); FS_ANSWER }
+    fn rename_as(&self, r: &[u8], a: &[u8], b: &[u8], mode: azos_abi::fs::RenameMode) -> i64 {
+        if mode == azos_abi::fs::RenameMode::Replace {
+            return self.rename(r, a, b);
+        }
+        note(format!("{mode:?} {} {} {}", s(r), s(a), s(b)));
+        FS_ANSWER
+    }
+    fn list(&self, r: &[u8], p: &[u8], _: u64, each: &mut dyn FnMut(&azos_abi::fs::DirItem<'_>) -> bool) -> Result<bool, i64> {
+        note(format!("list {} {}", s(r), s(p)));
+        if p != b"/tmp" {
+            return Err(FS_ANSWER);
+        }
+        let mut next = 0;
+        Ok([&b"KIBI"[..], b"SH", b"LXHELLO"].into_iter().all(|name| {
+            next += 1;
+            each(&azos_abi::fs::DirItem { next, size: 0, kind: azos_abi::fs::NodeKind::Dir, name })
+        }))
+    }
     fn truncate(&self, r: &[u8], p: &[u8], _: u64) -> i64 { note(format!("truncate {} {}", s(r), s(p))); FS_ANSWER }
     fn set_times(&self, r: &[u8], p: &[u8], _: Option<u64>, _: Option<u64>) -> i64 { note(format!("times {} {}", s(r), s(p))); FS_ANSWER }
     fn release_all(&self, _: u32) -> usize { unreachable!() }
@@ -124,12 +142,12 @@ fn name(page: *mut u8, n: &[u8]) -> u64 {
     SCRATCH as u64
 }
 
-fn grant(tid: u32, root: &str, perms: CapPerms) -> u64 {
-    azos_caps::file_cap::file_tree_grant_cap(tid, root, perms).expect("tree grant").raw().user_word(tid)
+fn grant(tid: u32, root: &str, rights: DirRights) -> u64 {
+    azos_caps::file_cap::file_tree_grant_cap(tid, root, rights).expect("tree grant").raw().user_word(tid)
 }
 
-fn perms_of(tid: u32, h: u64) -> Option<CapPerms> {
-    cap_store::read_table(tid, |t| t.peek_raw(table_handle(tid, h as u64)).map(|(_, p, _)| p)).flatten()
+fn perms_of(tid: u32, h: u64) -> Option<DirRights> {
+    cap_store::read_table(tid, |t| t.dir_rights(table_handle(tid, h))).flatten()
 }
 
 fn resource_of(tid: u32, h: u64) -> Option<u32> {
@@ -145,13 +163,13 @@ fn trees(tid: u32) -> usize {
 }
 
 fn path_of(tid: u32, h: u64) -> String {
-    let mut out = [0u8; azos_caps::file_cap::TREE_PATH_MAX];
+    let mut out = [0u8; azos_abi::syscall_nr::PATH_MAX_BYTES];
     let r = resource_of(tid, h).expect("held");
     let n = azos_caps::file_cap::tree_path(r, &mut out).expect("a tree");
     s(&out[..n])
 }
 
-fn sub(page: *mut u8, d: u64, n: &[u8], rights: CapPerms) -> i64 {
+fn sub(page: *mut u8, d: u64, n: &[u8], rights: DirRights) -> i64 {
     let p = name(page, n);
     sys_subdir_typed(d, p, u64::from(rights.bits()))
 }
@@ -159,7 +177,11 @@ fn sub(page: *mut u8, d: u64, n: &[u8], rights: CapPerms) -> i64 {
 /// `sub` as task `tid`, through a `/fat` of its own.
 fn sub_as(tid: u32, page: *mut u8, n: &str) -> i64 {
     azos_sched::set_current_task_tid(tid);
-    let r = sub(page, grant(tid, "/fat", CapPerms::RW), format!("{n}\0").as_bytes(), CapPerms::READ);
+    let granted = cap_store::with_table(tid, |t| {
+        t.handles_where(ty::FILE, |r, _, _| azos_caps::file_cap::is_tree_resource(r) && !azos_caps::file_cap::is_minted_resource(r)).next()
+    });
+    let fat = granted.flatten().map_or_else(|| grant(tid, "/fat", DirRights::ALL), |h| h.user_word(tid));
+    let r = sub(page, fat, format!("{n}\0").as_bytes(), LENT_VIEW);
     azos_sched::set_current_task_tid(PARENT);
     r
 }
@@ -191,8 +213,8 @@ fn subdir_needs_the_option() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    let root = grant(PARENT, "/", CapPerms::READ);
-    let r = sub(page, root, b"fat\0", CapPerms::READ);
+    let root = grant(PARENT, "/", DirRights::VIEW);
+    let r = sub(page, root, b"fat\0", DirRights::VIEW);
     if ON {
         assert!(r > 0, "minted: {r}");
     } else {
@@ -215,8 +237,8 @@ fn subdir_mints_and_opens_beneath() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let d = sub(page, fat, b"LOGS//./A\0", CapPerms::RW);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let d = sub(page, fat, b"LOGS//./A\0", DirRights::WORK);
     assert!(d > 0, "{d}");
     assert_eq!(path_of(PARENT, d as u64), "/fat/LOGS/A");
     assert_eq!(calls(), vec!["stat /fat /fat/LOGS/A".to_string()], "asked beneath the parent's root");
@@ -241,25 +263,25 @@ fn names_stay_strictly_beneath() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
     for n in [&b"..\0"[..], b"../X\0", b"A/../..\0", b"A/../../fat\0", b"/fat/X\0", b"/\0", b".\0", b"A/..\0", b"\0", b"A/B/../..\0"] {
-        assert_eq!(sub(page, fat, n, CapPerms::READ), invalid(), "{}", s(n));
+        assert_eq!(sub(page, fat, n, DirRights::VIEW), invalid(), "{}", s(n));
     }
     assert_eq!(calls(), Vec::<String>::new(), "a refused name reached the filesystem");
     assert_eq!(trees(PARENT), 1, "something was minted");
-    assert_eq!(sub(page, fat, b"MISSING\0", CapPerms::READ), Status::NotFound.to_syscall_ret());
-    assert_eq!(sub(page, fat, b"F.TXT\0", CapPerms::READ), Status::NotDir.to_syscall_ret());
+    assert_eq!(sub(page, fat, b"MISSING\0", DirRights::VIEW), Status::NotFound.to_syscall_ret());
+    assert_eq!(sub(page, fat, b"F.TXT\0", DirRights::VIEW), Status::NotDir.to_syscall_ret());
     assert_eq!(trees(PARENT), 1);
     // `a/../b` stays beneath the directory and is `/fat/b`.
-    let b = sub(page, fat, b"A/../B\0", CapPerms::READ);
+    let b = sub(page, fat, b"A/../B\0", DirRights::VIEW);
     assert!(b > 0);
     assert_eq!(path_of(PARENT, b as u64), "/fat/B");
-    // A name too long for a tree's path is `NameTooLong`, not cut.
-    let long = [b"D".repeat(30), b"/".to_vec(), b"E".repeat(30), vec![0]].concat();
-    assert_eq!(sub(page, fat, &long, CapPerms::READ), Status::NameTooLong.to_syscall_ret());
+    // A name that fits, whose join to the directory is longer than a path may be, is `NameTooLong`, not cut.
+    let long = [b"D".repeat(azos_abi::syscall_nr::PATH_MAX_BYTES - 1), vec![0]].concat();
+    assert_eq!(sub(page, fat, &long, DirRights::VIEW), Status::NameTooLong.to_syscall_ret());
     // The handle it minted cannot be climbed out of either, by a mint or an open.
-    assert_eq!(sub(page, b as u64, b"..\0", CapPerms::READ), invalid());
-    assert_eq!(sub(page, b as u64, b"../A\0", CapPerms::READ), invalid());
+    assert_eq!(sub(page, b as u64, b"..\0", DirRights::VIEW), invalid());
+    assert_eq!(sub(page, b as u64, b"../A\0", DirRights::VIEW), invalid());
     let _ = calls();
     for n in [&b"../X\0"[..], b"/fat/X\0", b"A/../../X\0"] {
         assert_eq!(open(page, b as u64, n), invalid(), "{}", s(n));
@@ -268,11 +290,11 @@ fn names_stay_strictly_beneath() {
 }
 
 /// **Rights never widen.** The minted rights are exactly the ones asked, and
-/// asking for a bit the parent lacks is `CapPerms` (not masked); `READ | WRITE`
-/// of a read-only parent, `WRITE` of it, and a grandchild wider than its parent
-/// are refused. No right beyond `READ | WRITE` can be asked (`Invalid`, with
-/// `DUP`, `TRANSFER` and an unknown bit among them), and none is `Invalid`. The
-/// minted handle carries neither `DUP` nor `TRANSFER`.
+/// asking for a class the parent lacks is `CapPerms` (not masked): a change
+/// of a read-only parent, and a grandchild wider than its parent
+/// are refused. A bit that names no class of a directory is `Invalid`
+/// (`DUP`, `MAP` and an unknown bit among them), and none is `Invalid`. The
+/// minted handle is to be lent only if that was asked.
 ///
 /// **Canary.** `subdir-rights-kept-canary`: the handle gets the parent's
 /// rights whatever was asked.
@@ -284,30 +306,30 @@ fn rights_never_widen() {
     if !ON {
         return;
     }
-    let ro = grant(PARENT, "/fat", CapPerms::READ);
-    assert_eq!(sub(page, ro, b"A\0", CapPerms::WRITE), ecapperms());
-    assert_eq!(sub(page, ro, b"A\0", CapPerms::RW), ecapperms());
+    let ro = grant(PARENT, "/fat", DirRights::VIEW);
+    assert_eq!(sub(page, ro, b"A\0", DirRights::MODIFY), ecapperms());
+    assert_eq!(sub(page, ro, b"A\0", DirRights::WORK), ecapperms());
     assert_eq!(trees(PARENT), 1, "a refusal minted");
-    let r = sub(page, ro, b"A\0", CapPerms::READ);
+    let r = sub(page, ro, b"A\0", DirRights::VIEW);
     assert!(r > 0);
-    assert_eq!(perms_of(PARENT, r as u64), Some(CapPerms::READ));
+    assert_eq!(perms_of(PARENT, r as u64), Some(DirRights::VIEW));
 
-    let rw = grant(PARENT, "/tmp", CapPerms::RW);
-    let w = sub(page, rw, b"A\0", CapPerms::WRITE);
+    let rw = grant(PARENT, "/tmp", DirRights::WORK);
+    let w = sub(page, rw, b"A\0", DirRights::MODIFY);
     assert!(w > 0);
-    assert_eq!(perms_of(PARENT, w as u64), Some(CapPerms::WRITE), "narrowed, never kept whole");
-    let both = sub(page, rw, b"B\0", CapPerms::RW);
-    assert_eq!(perms_of(PARENT, both as u64), Some(CapPerms::RW));
-    assert_eq!(sub(page, w as u64, b"X\0", CapPerms::RW), ecapperms(), "a grandchild wider than its parent");
-    assert_eq!(sub(page, r as u64, b"X\0", CapPerms::WRITE), ecapperms());
+    assert_eq!(perms_of(PARENT, w as u64), Some(DirRights::MODIFY), "narrowed, never kept whole");
+    let both = sub(page, rw, b"B\0", DirRights::WORK);
+    assert_eq!(perms_of(PARENT, both as u64), Some(DirRights::WORK));
+    assert_eq!(sub(page, w as u64, b"X\0", DirRights::WORK), ecapperms(), "a grandchild wider than its parent");
+    assert_eq!(sub(page, r as u64, b"X\0", DirRights::MODIFY), ecapperms());
 
-    for bits in [0u64, CapPerms::DUP.bits() as u64, CapPerms::TRANSFER.bits() as u64, CapPerms::ALL.bits() as u64, 0x80, 0x1_0000_0001] {
+    for bits in [0u64, u64::from(CapPerms::DUP.bits()), u64::from(CapPerms::MAP.bits()), 0x80, 0x4000, 0x1_0000_0001] {
         let p = name(page, b"Z\0");
         assert_eq!(sys_subdir_typed(rw, p, bits), invalid(), "{bits:#x}");
     }
     for h in [r, w, both] {
         let p = perms_of(PARENT, h as u64).unwrap();
-        assert!(!p.contains(CapPerms::DUP) && !p.contains(CapPerms::TRANSFER), "{p:?}");
+        assert!(!p.meets(DirRights::LEND), "{p:?}: lent only if asked");
     }
 }
 
@@ -325,9 +347,9 @@ fn minted_follows_parent_revocation() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let d = sub(page, fat, b"A\0", CapPerms::RW);
-    let g = sub(page, d as u64, b"B\0", CapPerms::READ);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let d = sub(page, fat, b"A\0", DirRights::WORK);
+    let g = sub(page, d as u64, b"B\0", DirRights::VIEW);
     assert_eq!(open(page, d as u64, b"X.TXT\0"), FS_ANSWER);
     assert_eq!(open(page, g as u64, b"X.TXT\0"), FS_ANSWER);
     let kept = cap_store::revoke_derived(PARENT, table_handle(PARENT, fat as u64)).expect("revoke");
@@ -355,20 +377,20 @@ fn minted_never_writes_installer() {
         return;
     }
     let reserved = azos_limits::FS_PKG_DIR_RESERVED;
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
     for n in [&b"PKG\0"[..], b"pkg\0", b"PKG.\0", b"Pkg/SUB\0", b"PKG/A/B\0"] {
-        let w = sub(page, fat, n, CapPerms::WRITE);
+        let w = sub(page, fat, n, DirRights::MODIFY);
         assert_eq!(w == ecapperms(), reserved, "{} -> {w}", s(n));
-        assert!(sub(page, fat, n, CapPerms::READ) > 0, "reading is not restricted: {}", s(n));
+        assert!(sub(page, fat, n, DirRights::VIEW) > 0, "reading is not restricted: {}", s(n));
     }
-    assert!(sub(page, fat, b"PKGX\0", CapPerms::WRITE) > 0, "/fat/PKGX is not under /fat/PKG");
+    assert!(sub(page, fat, b"PKGX\0", DirRights::MODIFY) > 0, "/fat/PKGX is not under /fat/PKG");
 
     // A read-write root's minted tree on the whole volume.
     ipc_task_pool::shim_bind(PARENT, SLOT_PARENT);
     cap_store::reset(PARENT);
     azos_caps::file_cap::reset_for_tests();
-    let root = grant(PARENT, "/", CapPerms::RW);
-    let vol = sub(page, root, b"fat\0", CapPerms::RW);
+    let root = grant(PARENT, "/", DirRights::ALL);
+    let vol = sub(page, root, b"fat\0", DirRights::WORK);
     assert!(vol > 0);
     // Only the minted tree is a candidate: the root's own tree is refused there
     // by the same rule, so a holder of `/` writes nothing under /fat/PKG either.
@@ -382,38 +404,36 @@ fn minted_never_writes_installer() {
     assert_eq!(r == ecapperms(), reserved, "the installer's subtree: {r}");
 }
 
-/// **A minted handle closes, a granted one does not; one path is one tree.**
+/// **A minted handle closes, a granted one does not; each mint is a tree of its own.**
 /// Closing a minted handle frees its slot and answers 0 (no descriptor is
 /// closed); a tree the row granted still answers `CapKind`. The same directory
-/// minted twice is the same tree.
+/// minted twice is two entries, so closing one says nothing about the other.
 #[test]
-fn one_path_is_one_tree() {
+fn each_mint_is_its_own() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let a = sub(page, fat, b"A\0", CapPerms::RW);
-    let b = sub(page, fat, b"A\0", CapPerms::READ);
-    assert_eq!(resource_of(PARENT, a as u64), resource_of(PARENT, b as u64), "one path, one tree");
-    assert_ne!(a, b, "two handles");
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let a = sub(page, fat, b"A\0", DirRights::WORK);
+    let b = sub(page, fat, b"A\0", DirRights::VIEW);
+    assert_ne!(resource_of(PARENT, a as u64), resource_of(PARENT, b as u64), "two mints, two entries");
     assert!(azos_caps::file_cap::is_minted_resource(resource_of(PARENT, a as u64).unwrap()));
     assert!(!azos_caps::file_cap::is_minted_resource(resource_of(PARENT, fat).unwrap()));
     assert_eq!(sys_close_typed(a as u64), 0);
     assert_eq!(perms_of(PARENT, a as u64), None, "the slot is free");
+    assert_eq!(path_of(PARENT, b as u64), "/fat/A", "the other one stays");
     assert_eq!(sys_close_typed(fat), Status::CapKind.to_syscall_ret(), "a granted tree stays");
     assert!(perms_of(PARENT, fat).is_some());
 }
 
 /// **The table of minted trees is bounded, apart from the topology's, and a
-/// slot is free once no handle names it.** `FS_SUBDIR_CAP_SLOTS` distinct
-/// directories held fill it: the next is `TableFull`, an interned one still
-/// mints (a second reference), and the topology can still intern its trees.
-/// Closing one of two handles keeps the slot; closing the last frees it for
-/// a new path. A handle lent to a child still counts, and frees its slot
-/// when the child closes it.
+/// slot is free once no handle names it.** `FS_SUBDIR_CAP_SLOTS` minted
+/// directories fill it: the next is `TableFull`, and the topology can still
+/// intern its trees. Closing the handle frees its slot. A handle lent to a
+/// child still counts, and frees its slot when the child closes it.
 ///
 /// **Canary.** `minted-tree-never-freed-canary`: a count that reaches zero
 /// frees nothing, so the new path is `TableFull`.
@@ -429,27 +449,16 @@ fn last_close_frees_the_slot() {
     let ask = |n: &str| sub_as(ASKER, page, n);
     let full = Status::TableFull.to_syscall_ret();
     assert_eq!(ask("NEW"), full, "every slot is live");
-    assert!(sub_as(PARENT, page, "D0") > 0, "a directory already held still mints");
-    assert!(azos_caps::file_cap::file_tree_grant_cap(PARENT, "/dev", CapPerms::READ).is_some(), "the topology's table is its own");
-    // Closing one of two handles keeps the entry; closing the last frees it.
+    assert_eq!(ask("D0"), full, "a directory another holds takes a slot like any");
+    assert!(azos_caps::file_cap::file_tree_grant_cap(PARENT, "/dev", DirRights::VIEW).is_some(), "the topology's table is its own");
     assert_eq!(sys_close_typed(held[0]), 0);
-    assert_eq!(ask("NEW"), full, "a handle still names D0");
-    let dup = cap_store::read_table(PARENT, |t| {
-        t.handles_where(ty::FILE, |r, _, _| azos_caps::file_cap::is_minted_resource(r)).collect::<Vec<_>>()
-    })
-    .unwrap();
-    for h in dup {
-        let w = h.user_word(PARENT);
-        if path_of(PARENT, w) == "/fat/D0" {
-            assert_eq!(sys_close_typed(w), 0);
-        }
-    }
     let new = ask("NEW");
     assert!(new > 0, "a closed mint frees its slot: {new}");
     assert_eq!(ask("NEW2"), full, "and the table is full again");
-    // A lent one lives until the child lets go.
-    let e = spawn_with(&[lend(held[1], Role::Dir, CapPerms::READ.bits() as u32)], dir_row()).expect("lent");
+    // A lent one lives until the last of the two lets go.
+    let e = spawn_with(&[lend(held[1], Role::Dir, DirRights::VIEW)], dir_row()).expect("lent");
     let lent = azos_abi::ushell::role_entry(&e, Role::Dir).unwrap().handle as u64;
+    assert_eq!(sys_close_typed(held[1]), 0);
     assert_eq!(ask("NEW2"), full, "the child's handle names it");
     azos_sched::set_current_task_tid(CHILD);
     assert_eq!(sys_close_typed(lent), 0);
@@ -473,7 +482,6 @@ fn one_domain_stops_at_share() {
     let full = Status::TableFull.to_syscall_ret();
     assert_eq!(sub_as(PARENT, page, "NEW"), full, "past the share");
     assert!(sub_as(ASKER, page, "NEW") > 0, "another Domain has its own");
-    assert!(sub_as(PARENT, page, "D0") > 0, "a directory already held takes no more of the share");
     assert_eq!(sys_close_typed(held[1] as u64), 0);
     assert!(sub_as(PARENT, page, "NEW") > 0, "a closed handle gives its part back");
 }
@@ -496,7 +504,8 @@ fn exit_frees_minted_trees() {
     }
     let held = fill(page, "D");
     let full = Status::TableFull.to_syscall_ret();
-    spawn_with(&[lend(held[0], Role::Dir, CapPerms::READ.bits() as u32)], dir_row()).expect("lent");
+    spawn_with(&[lend(held[0], Role::Dir, DirRights::VIEW)], dir_row()).expect("lent");
+    assert_eq!(sys_close_typed(held[0]), 0);
     assert_eq!(sub_as(ASKER, page, "NEW"), full, "the child's handle names D0");
     cap_store::reset(CHILD);
     assert!(sub_as(ASKER, page, "NEW") > 0, "the child's exit freed D0");
@@ -506,39 +515,6 @@ fn exit_frees_minted_trees() {
     }
     ipc_task_pool::shim_bind(PARENT, SLOT_PARENT);
     fill(page, "E");
-}
-
-/// **A covering mask's bit for a minted tree is checked again.** The mask
-/// names trees by entry index; a minted entry freed after it was taken and
-/// minted again for another path keeps the index, so the stale bit names the
-/// new tree. `still_covers` asks the entry itself: the new tree does not cover
-/// the old path, for a read or a change, and a topology tree's bit stands.
-///
-/// **Canary.** `stale-mask-canary`: the bit stands for a minted tree too.
-#[test]
-fn stale_mask_is_rechecked() {
-    let _g = serial();
-    let _u = Uninstall;
-    let page = scene();
-    if !ON {
-        return;
-    }
-    use azos_caps::file_cap::{still_covers, tree_in, trees_covering};
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let a = sub(page, fat, b"A\0", CapPerms::READ) as u64;
-    let ra = resource_of(PARENT, a).expect("minted");
-    let mask = trees_covering(b"/fat/A/x", true);
-    assert!(tree_in(ra, mask) && still_covers(ra, b"/fat/A/x", true, false));
-    assert_eq!(sys_close_typed(a), 0);
-    let c = sub(page, fat, b"C\0", CapPerms::RW) as u64;
-    let rc = resource_of(PARENT, c).expect("minted");
-    assert_eq!(rc, ra, "the freed entry is the next one minted");
-    assert!(tree_in(rc, mask), "the stale bit names the new tree");
-    assert!(!still_covers(rc, b"/fat/A/x", true, false), "a read");
-    assert!(!still_covers(rc, b"/fat/A/x", true, true), "a change");
-    assert!(still_covers(rc, b"/fat/C/x", true, true), "its own path");
-    let rfat = resource_of(PARENT, fat).expect("granted");
-    assert!(still_covers(rfat, b"/fat/A/x", true, false), "a topology tree's bit stands");
 }
 
 /// The index of the row `name` in the installed topology.
@@ -551,8 +527,11 @@ fn dir_row() -> Option<usize> {
     row(b"HODIR.ELF")
 }
 
-fn lend(h: u64, role: Role, perms: u32) -> Move {
-    Move::handle(role, h).with_perms(CapPerms::from_bits_truncate(perms as u8))
+/// To look and read, and to be lent.
+const LENT_VIEW: DirRights = DirRights::VIEW.union(DirRights::LEND);
+
+fn lend(h: u64, role: Role, rights: DirRights) -> Move {
+    Move::handle(role, h).with_dir_rights(rights)
 }
 
 /// Plan `moves` of the parent's, move what the plan moves to the child as
@@ -578,11 +557,10 @@ fn spawn_with(moves: &[Move], to: Option<usize>) -> Result<[RoleEntry; azos_limi
 /// and lends it as `Role::Dir`; the child holds that one directory and nothing
 /// else (the parent's root and `/fat` stay the parent's), reads it from its
 /// startup roles, and opens beneath it: the recorded root is `/fat/JOB`, and a
-/// `..` or an absolute name is refused. The parent's handle is gone.
+/// `..` or an absolute name is refused. The parent keeps its handle, and a revoke of
+/// it, or of what it was minted from, reaches the child's directory; closing it does not.
 ///
-/// **Canary.** `lend-seeded-dir-canary` is another row; here the canary is
-/// `subtree-root-warrant-canary`'s: the lend keeps the warrant place, so the
-/// parent's revocation reaches the child's directory.
+/// **Canary (mutant `loan-moves`).** The parent has nothing left to take the loan back with.
 #[test]
 fn child_sees_only_lent_dir() {
     let _g = serial();
@@ -591,18 +569,18 @@ fn child_sees_only_lent_dir() {
     if !ON {
         return;
     }
-    let root = grant(PARENT, "/", CapPerms::RW);
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let job = sub(page, fat, b"JOB\0", CapPerms::RW);
+    let root = grant(PARENT, "/", DirRights::ALL);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let job = sub(page, fat, b"JOB\0", DirRights::ALL);
     assert!(job > 0);
-    let roles = spawn_with(&[lend(job as u64, Role::Dir, CapPerms::RW.bits() as u32)], dir_row()).expect("lent");
+    let roles = spawn_with(&[lend(job as u64, Role::Dir, DirRights::WORK)], dir_row()).expect("lent");
 
     let e = azos_abi::ushell::role_entry(&roles, Role::Dir).expect("the role");
     assert_eq!(roles.iter().filter(|r| r.role != 0).count(), 1, "only that role");
     assert_eq!(trees(CHILD), 1, "the child holds one directory and nothing else");
     assert_eq!(path_of(CHILD, e.handle as u64), "/fat/JOB");
-    assert_eq!(perms_of(CHILD, e.handle as u64), Some(CapPerms::RW));
-    assert_eq!(perms_of(PARENT, job as u64), None, "moved, not copied");
+    assert_eq!(perms_of(CHILD, e.handle as u64), Some(DirRights::WORK));
+    assert_eq!(perms_of(PARENT, job as u64), Some(DirRights::ALL), "lent, not given");
     assert!(perms_of(PARENT, root).is_some() && perms_of(PARENT, fat).is_some());
 
     azos_sched::set_current_task_tid(CHILD);
@@ -612,12 +590,16 @@ fn child_sees_only_lent_dir() {
     for n in [&b"../X\0"[..], b"/fat/X\0", b"A/../../X\0"] {
         assert_eq!(open(page, d, n), invalid(), "{}", s(n));
     }
-    assert_eq!(sub(page, d, b"..\0", CapPerms::READ), invalid());
+    assert_eq!(sub(page, d, b"..\0", DirRights::VIEW), invalid());
     // The parent's handles name nothing in the child's table.
     for h in [fat, job as u64] {
         assert_ne!(open(page, h, b"X.TXT\0"), FS_ANSWER, "{h:#x}");
     }
-    // The warrant place travelled: the parent's revoke reaches the child's.
+    // Closed by the parent, the loan hangs where its handle did: a revoke above still reaches it.
+    azos_sched::set_current_task_tid(PARENT);
+    assert_eq!(crate::handlers::sys_close_typed(job as u64), 0);
+    azos_sched::set_current_task_tid(CHILD);
+    assert_eq!(open(page, d, b"X.TXT\0"), FS_ANSWER);
     azos_sched::set_current_task_tid(PARENT);
     let _ = cap_store::revoke_derived(PARENT, table_handle(PARENT, fat as u64)).expect("revoke");
     azos_sched::set_current_task_tid(CHILD);
@@ -640,8 +622,8 @@ fn child_without_role_gets_nothing() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let job = sub(page, fat, b"JOB\0", CapPerms::RW);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let job = sub(page, fat, b"JOB\0", DirRights::ALL);
     let p = plan(PARENT, &[]).expect("empty");
     assert_eq!(p.n, 0);
     let mut roles = [RoleEntry::default(); azos_limits::SPAWN_MOVES_MAX];
@@ -651,14 +633,14 @@ fn child_without_role_gets_nothing() {
     assert_eq!(trees(CHILD), 0);
     azos_sched::set_current_task_tid(CHILD);
     assert_ne!(open(page, job as u64, b"X.TXT\0"), FS_ANSWER);
-    assert!(sub(page, job as u64, b"A\0", CapPerms::READ) < 0, "and mints nothing");
+    assert!(sub(page, job as u64, b"A\0", DirRights::VIEW) < 0, "and mints nothing");
 }
 
 /// **Rights at the lend are kept or lowered, never raised, and a directory
-/// goes only as `Role::Dir`.** A read-write directory lent with `READ` gives
-/// the child `READ`; lent with `WRITE` it gives `WRITE`; a read-only one lent
-/// with `WRITE` is `CapPerms`; a lent directory carries no `DUP` or `TRANSFER`
-/// (asking for them is `Invalid` before any lookup, the plan never sees them);
+/// goes only as `Role::Dir`.** A read-write directory lent to look and read gives
+/// the child that; a read-only one lent
+/// to change is `CapPerms`, and so is one minted without `LEND`; `DUP` is no class
+/// of a directory (asking for it is `Invalid` before any lookup, the plan never sees it);
 /// a minted directory as any other role, and a descriptor as `Role::Dir`, are
 /// `CapKind`.
 ///
@@ -676,11 +658,11 @@ mod a_dir_move_cannot_exceed_the_spawners_rights {
         if !ON {
             return;
         }
-        let fat = grant(PARENT, "/fat", CapPerms::RW);
-        let rw = sub(page, fat, b"RW\0", CapPerms::RW) as u64;
-        let ro = sub(page, fat, b"RO\0", CapPerms::READ) as u64;
-        let read = CapPerms::READ.bits() as u32;
-        let write = CapPerms::WRITE.bits() as u32;
+        let fat = grant(PARENT, "/fat", DirRights::ALL);
+        let rw = sub(page, fat, b"RW\0", DirRights::ALL) as u64;
+        let ro = sub(page, fat, b"RO\0", LENT_VIEW) as u64;
+        let read = DirRights::VIEW;
+        let write = DirRights::MODIFY;
         assert!(matches!(plan(PARENT, &[lend(ro, Role::Dir, write)]), Err(Status::CapPerms)));
         assert!(matches!(plan(PARENT, &[lend(rw, Role::Grant(0), read)]), Err(Status::CapKind)));
         assert!(matches!(plan(PARENT, &[lend(rw, Role::In, read)]), Err(Status::CapKind)));
@@ -688,23 +670,33 @@ mod a_dir_move_cannot_exceed_the_spawners_rights {
             .expect("a descriptor")
             .raw()
             .user_word(PARENT);
-        assert!(matches!(plan(PARENT, &[lend(fd, Role::Dir, CapPerms::RW.bits() as u32)]), Err(Status::CapKind)), "a descriptor is no directory");
+        assert!(matches!(plan(PARENT, &[lend(fd, Role::Dir, DirRights::WORK)]), Err(Status::CapKind)), "a descriptor is no directory");
         let mut req = azos_abi::ushell::SpawnReq { version: azos_abi::ushell::SPAWN_REQ_VERSION, nmoves: 1, ..Default::default() };
         req.version.size += core::mem::size_of::<Move>() as u32;
-        assert!(req.check_shape(&[lend(rw, Role::Dir, CapPerms::TRANSFER.bits() as u32)], &[], &[], 1, 0).is_err());
+        assert!(req.check_shape(&[Move::handle(Role::Dir, rw).with_perms(CapPerms::DUP)], &[], &[], 1, 0).is_err());
+        let kept = sub(page, fat, b"KEPT\0", DirRights::WORK) as u64;
+        assert!(matches!(plan(PARENT, &[lend(kept, Role::Dir, read)]), Err(Status::CapPerms)), "a directory minted without LEND is handed to nobody");
+        assert!(matches!(plan(PARENT, &[lend(ro, Role::Dir, DirRights::LIST | DirRights::DELETE)]), Err(Status::CapPerms)), "each class is held or refused");
+
+        let older = |h: u64, perms: CapPerms| plan(PARENT, &[Move::handle(Role::Dir, h).with_perms(perms)]).map(|p| p.moving[0].dir);
+        assert_eq!(older(rw, CapPerms::READ), Ok(DirRights::VIEW), "a request of minor 0 lends what it did");
+        assert_eq!(older(rw, CapPerms::RW), Ok(DirRights::WORK));
+        assert_eq!(older(ro, CapPerms::RW), Err(Status::CapPerms), "and no more than is held");
+        let unlisted = sub(page, fat, b"RO\0", DirRights::READ | DirRights::LEND) as u64;
+        assert_eq!(older(unlisted, CapPerms::READ), Err(Status::CapPerms), "to read was to list");
 
         let roles = spawn_with(&[lend(rw, Role::Dir, read)], dir_row()).expect("lent");
         let e = azos_abi::ushell::role_entry(&roles, Role::Dir).unwrap();
-        assert_eq!(perms_of(CHILD, e.handle as u64), Some(CapPerms::READ), "lowered at the lend");
+        assert_eq!(perms_of(CHILD, e.handle as u64), Some(DirRights::VIEW), "lowered at the lend");
         let p = plan(PARENT, &[lend(ro, Role::Dir, read)]).expect("kept");
-        assert_eq!(p.moving[0].rights, CapPerms::READ);
+        assert_eq!(p.moving[0].dir, DirRights::VIEW);
     }
 }
 
 /// **A directory a row granted is not lent; a spawner narrows it first.** The
 /// root tree and `/fat` as `Role::Dir` are `CapPerms`, the minted
 /// subdirectory of the same is lent. A lent directory cannot be sent in a
-/// message (`MissingPerms`: no `TRANSFER`), so the lend at spawn is the one way
+/// message (`MissingPerms`, whatever classes it has), so the lend at spawn is the one way
 /// it leaves its minter.
 ///
 /// **Canary.** `lend-seeded-dir-canary`: the root tree goes to the child.
@@ -716,20 +708,20 @@ fn granted_dir_is_not_lent() {
     if !ON {
         return;
     }
-    let root = grant(PARENT, "/", CapPerms::RW);
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    assert!(matches!(plan(PARENT, &[lend(root, Role::Dir, CapPerms::RW.bits() as u32)]), Err(Status::CapPerms)));
-    assert!(matches!(plan(PARENT, &[lend(fat, Role::Dir, CapPerms::RW.bits() as u32)]), Err(Status::CapPerms)));
-    let job = sub(page, fat, b"JOB\0", CapPerms::RW) as u64;
+    let root = grant(PARENT, "/", DirRights::ALL);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    assert!(matches!(plan(PARENT, &[lend(root, Role::Dir, DirRights::WORK)]), Err(Status::CapPerms)));
+    assert!(matches!(plan(PARENT, &[lend(fat, Role::Dir, DirRights::WORK)]), Err(Status::CapPerms)));
+    let job = sub(page, fat, b"JOB\0", DirRights::ALL) as u64;
     let mut out = [azos_abi::cap::CAP_NULL; 1];
     let sent = cap_store::move_caps(PARENT, CHILD, &[CapXfer::new(table_handle(PARENT, job as u64), false)], true, &mut out);
     assert!(sent.is_err(), "a minted directory is not sendable");
     assert_eq!(trees(CHILD), 0);
-    assert!(plan(PARENT, &[lend(job, Role::Dir, CapPerms::RW.bits() as u32)]).is_ok());
+    assert!(plan(PARENT, &[lend(job, Role::Dir, DirRights::WORK)]).is_ok());
 }
 
-/// **A spawn that does not go ahead gives the directory back.** `undo` puts the
-/// moved handle back in the spawner's table.
+/// **A spawn that does not go ahead leaves no loan.** `undo` destroys the child's
+/// directory, and the spawner's is where it was, under the handle it had.
 #[test]
 fn undone_spawn_returns_the_dir() {
     let _g = serial();
@@ -738,15 +730,38 @@ fn undone_spawn_returns_the_dir() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let job = sub(page, fat, b"JOB\0", CapPerms::RW) as u64;
-    let mut p = plan(PARENT, &[lend(job, Role::Dir, CapPerms::RW.bits() as u32)]).unwrap();
-    let mut out = [azos_abi::cap::CAP_NULL; 1];
-    let x = CapXfer::new(table_handle(PARENT, job as u64), false);
-    p.moving[0].moved = cap_store::move_kernel(PARENT, CHILD, &[x], &mut out).map(|_| out[0]).unwrap();
-    assert_eq!((trees(PARENT), trees(CHILD)), (1, 1));
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let job = sub(page, fat, b"JOB\0", DirRights::ALL) as u64;
+    let mut p = plan(PARENT, &[lend(job, Role::Dir, DirRights::WORK)]).unwrap();
+    p.moving[0].moved = p.moving[0].transfer(PARENT, CHILD).expect("lent");
+    assert_eq!((trees(PARENT), trees(CHILD)), (2, 1));
     p.undo(PARENT, CHILD);
-    assert_eq!((trees(PARENT), trees(CHILD)), (2, 0), "back with the spawner");
+    assert_eq!((trees(PARENT), trees(CHILD)), (2, 0));
+    assert_eq!(perms_of(PARENT, job), Some(DirRights::ALL), "the handle the spawner had");
+}
+
+/// **One launch's loan is taken back alone.** The same folder lent through two handles to two launches: a revoke of one handle ends
+/// that launch's, its files with it, and the other goes on.
+///
+/// **Canary (mutant `loan-beside`).** The revoke of the spawner's handle does not reach the loan.
+#[test]
+fn one_loan_ends_alone() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    if !ON {
+        return;
+    }
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let hands = [(); 2].map(|_| sub(page, fat, b"JOB\0", DirRights::ALL) as u64);
+    let dirs = hands.map(|h| {
+        let roles = spawn_with(&[lend(h, Role::Dir, DirRights::WORK)], dir_row()).expect("lent");
+        azos_abi::ushell::role_entry(&roles, Role::Dir).unwrap().handle as u64
+    });
+    let mut out = crate::dispatch::SyscallOut::new();
+    assert!(crate::caps::sys_cap_revoke(hands[0], &mut out) > 0);
+    azos_sched::set_current_task_tid(CHILD);
+    assert_eq!(dirs.map(|d| open(page, d, b"X.TXT\0")), [Status::CapStale.to_syscall_ret(), FS_ANSWER]);
 }
 
 /// **A directory is lent only to a row that declares it receives one.** The row
@@ -763,13 +778,13 @@ fn lent_only_to_declaring_row() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let job = sub(page, fat, b"JOB\0", CapPerms::RW) as u64;
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let job = sub(page, fat, b"JOB\0", DirRights::ALL) as u64;
     for to in [row(b"PLAIN.ELF"), row(b"HOJOB.ELF"), None, Some(usize::MAX)] {
-        assert!(matches!(spawn_with(&[lend(job, Role::Dir, CapPerms::RW.bits() as u32)], to), Err(Status::Denied)), "{to:?}");
+        assert!(matches!(spawn_with(&[lend(job, Role::Dir, DirRights::WORK)], to), Err(Status::Denied)), "{to:?}");
     }
     assert_eq!((trees(PARENT), trees(CHILD)), (2, 0), "nothing moved");
-    assert!(spawn_with(&[lend(job, Role::Dir, CapPerms::RW.bits() as u32)], dir_row()).is_ok());
+    assert!(spawn_with(&[lend(job, Role::Dir, DirRights::WORK)], dir_row()).is_ok());
     assert_eq!(trees(CHILD), 1);
 }
 
@@ -817,13 +832,13 @@ fn lent_dir_judges_alone() {
     if !ON {
         return;
     }
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let job = sub(page, fat, b"JOB\0", CapPerms::READ) as u64;
-    let roles = spawn_with(&[lend(job, Role::Dir, CapPerms::READ.bits() as u32)], dir_row()).expect("lent");
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let job = sub(page, fat, b"JOB\0", LENT_VIEW) as u64;
+    let roles = spawn_with(&[lend(job, Role::Dir, DirRights::VIEW)], dir_row()).expect("lent");
     let lent = azos_abi::ushell::role_entry(&roles, Role::Dir).expect("the role").handle as u64;
     azos_sched::set_current_task_tid(CHILD);
-    let root = grant(CHILD, "/", CapPerms::READ);
-    let own = grant(CHILD, "/fat", CapPerms::RW);
+    let root = grant(CHILD, "/", DirRights::VIEW);
+    let own = grant(CHILD, "/fat", DirRights::WORK);
     let _ = calls();
 
     for (op, r) in changes(page, lent, "") {
@@ -834,10 +849,10 @@ fn lent_dir_judges_alone() {
     assert_eq!(open(page, lent, b"a.TXT\0"), FS_ANSWER, "it reads");
     assert_eq!(stat_rights(page, lent, b"a.TXT\0"), CapPerms::READ);
     assert_eq!(stat_rights(page, lent, b".\0"), CapPerms::READ);
-    for want in [CapPerms::WRITE, CapPerms::RW] {
+    for want in [DirRights::MODIFY, DirRights::WORK] {
         assert_eq!(sub(page, lent, b"D\0", want), ecapperms(), "no wider handle comes out of it");
     }
-    let inner = sub(page, lent, b"D\0", CapPerms::READ) as u64;
+    let inner = sub(page, lent, b"D\0", DirRights::VIEW) as u64;
     assert!(changes(page, inner, "").iter().all(|&(_, r)| r < 0 && r != FS_ANSWER), "nor out of one minted from it");
 
     for (d, at) in [(root, "fat/JOB/"), (own, "JOB/")] {
@@ -848,7 +863,7 @@ fn lent_dir_judges_alone() {
     assert_eq!(stat_rights(page, root, b"fat/JOB/a.TXT\0"), CapPerms::RW);
 
     azos_sched::set_current_task_tid(PARENT);
-    let rw = sub(page, fat, b"JOB\0", CapPerms::RW) as u64;
+    let rw = sub(page, fat, b"JOB\0", DirRights::WORK) as u64;
     for (op, r) in changes(page, rw, "") {
         assert_eq!(r, FS_ANSWER, "{op} through a directory minted with WRITE");
     }
@@ -865,18 +880,18 @@ fn row_trees_complete_the_mint() {
     if !ON {
         return;
     }
-    let root = grant(PARENT, "/", CapPerms::READ);
-    let fat = grant(PARENT, "/fat", CapPerms::RW);
-    let _ = grant(PARENT, "/mnt", CapPerms::READ);
-    let job = sub(page, root, b"fat/JOB\0", CapPerms::RW);
-    let vol = sub(page, root, b"fat\0", CapPerms::RW);
+    let root = grant(PARENT, "/", DirRights::VIEW);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let _ = grant(PARENT, "/mnt", DirRights::VIEW);
+    let job = sub(page, root, b"fat/JOB\0", DirRights::WORK);
+    let vol = sub(page, root, b"fat\0", DirRights::WORK);
     assert!(job > 0 && vol > 0, "{job} {vol}");
-    assert_eq!(perms_of(PARENT, job as u64), Some(CapPerms::RW));
+    assert_eq!(perms_of(PARENT, job as u64), Some(DirRights::WORK));
     assert!(changes(page, job as u64, "").iter().all(|&(_, r)| r == FS_ANSWER));
     for n in [&b"mnt/D\0"[..], b"D\0"] {
-        assert_eq!(sub(page, root, n, CapPerms::RW), ecapperms(), "{}", s(n));
+        assert_eq!(sub(page, root, n, DirRights::WORK), ecapperms(), "{}", s(n));
     }
-    assert_eq!(sub(page, root, b"fat/PKG\0", CapPerms::RW) == ecapperms(), azos_limits::FS_PKG_DIR_RESERVED);
+    assert_eq!(sub(page, root, b"fat/PKG\0", DirRights::WORK) == ecapperms(), azos_limits::FS_PKG_DIR_RESERVED);
 
     let _ = cap_store::revoke_derived(PARENT, table_handle(PARENT, root)).expect("revoke");
     assert_eq!(open(page, job as u64, b"X.TXT\0"), FS_ANSWER, "not the root's child");
@@ -896,15 +911,20 @@ fn root_misses_other_scratch() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    let root = grant(PARENT, "/", CapPerms::READ);
-    let _ = grant(PARENT, "/tmp/SH", CapPerms::RW);
+    let root = grant(PARENT, "/", DirRights::VIEW);
+    let _ = grant(PARENT, "/tmp/SH", DirRights::WORK);
     let _ = calls();
     let private = !azos_limits::SHARED_TMP;
     assert_eq!(open(page, root, b"tmp/KIBI/X.TXT\0"), if private { ecapperms() } else { FS_ANSWER });
-    assert_eq!(sub(page, root, b"tmp/KIBI/D\0", CapPerms::READ) < 0, true, "no handle beneath it either");
+    assert_eq!(sub(page, root, b"tmp/KIBI/D\0", DirRights::VIEW) < 0, true, "no handle beneath it either");
     assert_eq!(open(page, root, b"tmp/SH/X.TXT\0"), FS_ANSWER, "its own scratch");
     assert_eq!(open(page, root, b"fat/X.TXT\0"), FS_ANSWER, "the volume");
     if private {
         assert!(!calls().iter().any(|c| c.contains("KIBI")), "the filesystem never saw the other scratch");
     }
 }
+
+include!("dir_classes.rs");
+include!("folder_moves.rs");
+include!("made_files.rs");
+include!("late_calls.rs");

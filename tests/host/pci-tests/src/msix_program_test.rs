@@ -346,3 +346,30 @@ fn assign_bar_writes_both_halves_of_a_mem64_bar() {
 
 // Canary hook: with `msix-enable-canary` the enable request is ignored.
 // `cargo test --features msix-enable-canary` checks that the hook breaks the property.
+
+/// The kernel arms one entry of a function ring 3 drives: MSI-X goes on with every other entry masked, whatever the firmware left,
+/// and a second entry leaves the first alone. **Canary.** `msix-armed-masked-canary`: the entry stays masked.
+#[test]
+fn arming_lets_one_entry_through() {
+    let mut bus = FakeBus::new();
+    let mut f = FakeFunction::new();
+    f.set_header(0x1af4, 0x1044);
+    bus.put(0, f);
+    let bdf = Bdf::new(0, 0, 0);
+    let bar = FakeBar::new();
+    let m = msix_info(4, 0x1000, 0x2000);
+    let entry = |i: usize| [0, 4, 8, 12].map(|o| bar.read32(0x1000 + 16 * i + o));
+    assert!(arm_msix(&mut bus, &bar, bdf, &m, 2, 0x1_fee0_1000, 0x41));
+    assert!(msix_is_enabled(&bus, bdf, &m));
+    assert_eq!(entry(2), [0xfee0_1000, 1, 0x41, 0]);
+    for i in [0, 1, 3] {
+        assert_eq!(entry(i)[3], 1, "entry {i} was the firmware's");
+    }
+    assert!(arm_msix(&mut bus, &bar, bdf, &m, 0, 0xfee0_0000, 0x42));
+    assert_eq!((entry(0)[3], entry(2)[3]), (0, 0), "the first is still through");
+    mask_msix_entry(&bar, &m, 2, true);
+    assert_eq!((entry(0)[3], entry(2)[3]), (0, 1));
+    mask_msix_entry(&bar, &m, 4, true);
+    assert_eq!(bar.read32(0x1000 + 16 * 4 + 12), 0, "past the table is not ours");
+    assert!(!arm_msix(&mut bus, &bar, bdf, &m, 4, 0xfee0_0000, 0x43));
+}

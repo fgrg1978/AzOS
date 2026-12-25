@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: host_cfg_row 687
+gate_rows_energy_policy_words_sched() {
+host_job mutant_row "seccomp: one word of interfaces canary" filter-iface-one-word
+} # gate rows
+
 # gate-slot: task_place_lint_ratchet 10
 gate_rows_task_place_lint_ratchet() {
 # Kernel task placement (tools/lint/task_place_lint.py): a `task_create_affinity`
@@ -173,11 +179,13 @@ gate_rows_elfperm_row() {
 # `.rodata` or other non-code section lies in an executable segment (GR3:
 # the riscv64 assembly tests' GNU ld script put `.rodata` in RX). The
 # granule rows run it on the 16/64 KiB images at their page size.
-elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> [last [ok line [canary line]]]
-    local label="$1" isa="$2" feats="$3" want="$4"
-    local last="${5:-elfperm: a call into .rodata faults}"
-    local okline="${6:-[ABITEST]   ok   elfperm: a call into .rodata faults (fault segv)}"
-    local canline="${7:-[ABITEST] elfperm: the .rodata call child status=102}"
+# The same boots carry abitest's `check_landing_pads` (`cfi:`, before `elfperm:`): on `-cpu max` a marked program's text is
+# guarded and the child that branches beside a pad dies; <cfi> is the line that says so, or the canary's.
+elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> <cfi> [last [ok line [canary line]]]
+    local label="$1" isa="$2" feats="$3" want="$4" cfi="$5"
+    local last="${6:-elfperm: a call into .rodata faults}"
+    local okline="${7:-[ABITEST]   ok   elfperm: a call into .rodata faults (fault segv)}"
+    local canline="${8:-[ABITEST] elfperm: the .rodata call child status=102}"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local slug log kcopy dcopy
@@ -186,9 +194,7 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> [last [ok line [c
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -196,10 +202,7 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> [last [ok line [c
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -223,6 +226,9 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> [last [ok line [c
     if ! grep -aqF "$last" "$log"; then
         bad; echo "      abitest never reached its elfperm check"; echo "      log kept: $log"; return
     fi
+    if ! grep -aqF "$cfi" "$log"; then
+        bad; echo "      no '$cfi':"; grep -a "cfi:" "$log" | tr -d '\r' | sed -n '1,4s|^|        |p'; echo "      log kept: $log"; return
+    fi
     case "$want" in
     ok)
         if grep -aqF "$okline" "$log"; then
@@ -238,20 +244,20 @@ elfperm_row() { # <label> <isa: rv|arm> <features> <ok|canary> [last [ok line [c
     grep -a "${last%%:*}:" "$log" | tr -d '\r' | sed -n '1,4s|^|        |p'
     echo "      log kept: $log"
 }
-par_row elfperm_row "elf: .rodata not executable"         rv  qemu ok
-par_row elfperm_row "aarch64 elf: .rodata not executable" arm qemu ok
-par_row elfperm_row "elf: rodata-exec canary"             rv  qemu,rodata-exec-canary canary
-par_row elfperm_row "aarch64 elf: rodata-exec canary"     arm qemu,rodata-exec-canary canary
+par_row elfperm_row "elf: .rodata not executable"         rv  qemu ok "[ABITEST]   ok   cfi:"
+par_row elfperm_row "aarch64 elf: .rodata not executable" arm qemu ok "[ABITEST] cfi: guarded text, child status=541065216"
+par_row elfperm_row "elf: rodata-exec canary"             rv  qemu,rodata-exec-canary canary "[ABITEST]   ok   cfi:"
+par_row elfperm_row "aarch64 elf: rodata-exec canary"     arm qemu,rodata-exec-canary,user-bti-unguarded-canary canary "[ABITEST] cfi: guarded text, child status=102"
 # A native image's RELRO is sealed by the loader (`pager::seal_range`): abitest's `check_relro_sealed` finds
 # mprotect, PROT_NONE and munmap of its RELRO page refused and a child's store to its own faulting.
 # Canary `relro-writable-canary`: the loader seals nothing and the child's store goes through (status 0x77).
-par_row elfperm_row "loader: RELRO is read-only"            rv  qemu ok "relro: a store to the RELRO page faults" \
+par_row elfperm_row "loader: RELRO is read-only"            rv  qemu ok "[ABITEST]   ok   cfi:" "relro: a store to the RELRO page faults" \
     "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
-par_row elfperm_row "aarch64 loader: RELRO is read-only"    arm qemu ok "relro: a store to the RELRO page faults" \
+par_row elfperm_row "aarch64 loader: RELRO is read-only"    arm qemu ok "[ABITEST] cfi: guarded text, child status=541065216" "relro: a store to the RELRO page faults" \
     "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
-par_row elfperm_row "loader: RELRO writable canary"         rv  qemu,relro-writable-canary canary "relro: a store to the RELRO page faults" \
+par_row elfperm_row "loader: RELRO writable canary"         rv  qemu,relro-writable-canary canary "[ABITEST]   ok   cfi:" "relro: a store to the RELRO page faults" \
     "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
-par_row elfperm_row "aarch64 loader: RELRO writable canary" arm qemu,relro-writable-canary canary "relro: a store to the RELRO page faults" \
+par_row elfperm_row "aarch64 loader: RELRO writable canary" arm qemu,relro-writable-canary canary "[ABITEST] cfi: guarded text, child status=541065216" "relro: a store to the RELRO page faults" \
     "[ABITEST]   ok   relro: a store to the RELRO page faults (fault segv)" "[ABITEST] relro: the store child status=119"
 } # gate rows
 
@@ -409,17 +415,7 @@ drvcontain_row() { # drvcontain_row <label> <isa: rv|arm> [features] [PASS|FAIL-
         fi
         cp "$A64_IMG" "$kimg"
     fi
-    # The kernel above bound the images its build found; a volume left by an
-    # earlier batch or configuration holds other bytes and every spawn is refused.
-    local image_dir="$AZOS_OUT/build" base_disk="$AZOS_OUT/build/disk-drvbase.img"
-    [ "$isa" = arm ] && { image_dir="$AZOS_OUT/build/aarch64"; base_disk="$AZOS_OUT/build/disk-aarch64-drvbase.img"; }
-    if volume_stale "$src_disk" "$image_dir"; then
-        rm -f "$base_disk" "$src_disk"
-        if ! logged make "$src_disk"; then
-            bad; echo "      make $src_disk failed"; return
-        fi
-    fi
-    cp "$src_disk" "$disk"
+    row_disk "$src_disk" "$disk" || { bad; echo "      make $src_disk failed"; return; }
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
@@ -649,10 +645,7 @@ cpuid_probe_row() { # <label> <isa: rv|arm> <smp>
         if ! kbuild "qemu,cpuid-probe"; then
             bad; echo "      riscv64 kernel (qemu,cpuid-probe) did not build"; return
         fi
-        if ! logged make $AZOS_OUT/build/disk-ipctest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-ipctest.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-ipctest.img "$disk"
+        row_disk $AZOS_OUT/build/disk-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-ipctest.img"; return; }
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -smp "$smp" \
             -global virtio-mmio.force-legacy=false \
@@ -662,10 +655,7 @@ cpuid_probe_row() { # <label> <isa: rv|arm> <smp>
         if ! a64_kbuild "qemu,cpuid-probe"; then
             bad; echo "      aarch64 kernel (qemu,cpuid-probe) did not build"; return
         fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-        fi
-        cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+        row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
         img_copy="$CI_LOG_DIR/$tag-kernel.img"
         cp "$A64_IMG" "$img_copy"
         par_ready
@@ -1175,6 +1165,9 @@ gate_rows_elf_mixed_page_canary_host() {
 # sched-wake-tests (`elf_bounds_tests`) must fail.
 host_job host_canary_row "elf: mixed-page canary (host)" sched-wake-tests elf-mixed-page-canary \
     elf_bounds_tests::a_page_shared_by_segments_mapped_differently_is_refused
+# `elf-under-aligned-canary` loads an image linked for a smaller page than the kernel's.
+host_job host_canary_row "elf: under-aligned canary (host)" sched-wake-tests elf-under-aligned-canary \
+    elf_walk::smaller_page_link_refused
 # The header walk the loader and the ELF fuzz target share (`elf_bounds`,
 # tests in sched-wake-tests `elf_walk`, run for the three ISAs' machine types):
 # `elf-machine-canary` takes an image of any machine, `elf-entry-align-canary`
@@ -1260,6 +1253,7 @@ host_job host_canary_row "sched: fair tree augmentation canary (host)" sched-pol
     the_tree_picks_what_the_list_picks_over_random_sequences
 host_job host_canary_row "sched: tid lookup confirm canary (host)" sched-policy-tests tid-noconfirm-canary \
     a_reallocated_slot_never_matches
+host_job mutant_row "sched: reused slot live canary" tid-live-without-second-look
 # An exec by a thread: the leader runs the image (exec_turn.rs), with the thread's signals.
 host_job mutant_row "cpu sets: CPUs past 63 dropped canary" cpumask-one-word
 host_job mutant_row "cpu sets: complement keeps padding canary" cpumask-not-padding
@@ -1554,11 +1548,13 @@ gate_rows_ktest_17cpu_row() {
 # gate-slot: ktest_cap_generation_canary_rv 40
 gate_rows_ktest_17_cpus_canary_rv() {
     par "ktest 17 cpus canary (rv)" ktest_17cpu_row "ktest 17 cpus canary (rv)" rv "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
+    par "ktest tick rate canary (rv)" ktest_row "ktest tick rate canary (rv)" rv "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_cap_generation_canary_rv 60
 gate_rows_ktest_17_cpus_canary_arm() {
     par "ktest 17 cpus canary (arm)" ktest_17cpu_row "ktest 17 cpus canary (arm)" arm "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
+    par "ktest tick rate canary (arm)" ktest_row "ktest tick rate canary (arm)" arm "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_row_coreoff 150
@@ -1690,6 +1686,7 @@ gate_rows_asym_late_row() {
 # gate-slot: asym_y_without_energy_x86 140
 gate_rows_ktest_17_cpus_canary_x86() {
     par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
+    par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_leak_note_rv 50
@@ -1910,19 +1907,17 @@ gate_rows_rvv_vector_path_runs() {
         -smp 4 -cpu rv64,v=true,vlen=256,elen=64
 
     # ── rvv: vector state isolated across tasks ─────────────────
-    # rvv_ctx_save/restore indexed VEC_STATES[] by Task+120 = ctx.tp (the hart
-    # id), not Task.tid (offset 128); every context switch under `rvv` handed
-    # one task's v0-v31 to another. Fixed by threading offset_of!(Task, tid)
-    # through global_asm!. VecState was also sized for VLEN=128 while the K1
-    # (X60) is 256: now sized by vlenb at boot, refused when wider. The probe
-    # (`rvv-isolation-probe`): two kernel tasks pinned to hart 0 fill v0-v31
-    # with distinct patterns, yield 8 times, and check; OK only if both survive.
-    # Runs at vlen=256 like the row above; the old sizing page-faults there.
+    # The switch keys each task's vector area by Task.stack_idx and tags it
+    # with Task.tid; the area is sized by vlenb. The probe
+    # (`rvv-isolation-probe`): two kernel tasks pinned to hart 0. Task 0 holds
+    # its v0-v31 pattern across a thousand yields; task 1 first finds the
+    # registers zero with no area of its own, then holds its own pattern.
     # Each probe task starts with VS Off (the switch keeps every task's own
     # VS/FS, Off outside a region) and holds one fp::VectorAccess across its
     # yields. The row fails with `[FATAL]` (illegal instruction) if a vector
     # instruction runs outside the guard, and with ISOLATION FAILED if the
-    # switch does not save and restore a region's Dirty registers.
+    # switch does not save and restore a region's Dirty registers or leaves
+    # them for a task with nothing to restore.
     QEMU_FAIL_RE="$QEMU_FAIL_RE|RVV\] ISOLATION FAILED" \
         par "rvv: vector state isolated" kq "qemu,CONFIG_RV_V_PROBE=y,rvv-isolation-probe" "rvv: vector state isolated" "RVV] ISOLATION OK" 60 \
             -smp 4 -cpu rv64,v=true,vlen=256,elen=64
@@ -2337,7 +2332,7 @@ gate_rows_sched_rt_row() {
         local label="$1" expect="$2" feats="$3" img="$AZOS_OUT/build/disk-x86_64-ipctest.img" log disk kimg
         printf "  %-26s" "${label}..."
         log="$ROW_DIR/console.log"; disk="$ROW_DIR/disk.img"; kimg="$ROW_DIR/kernel.x86"
-        fresh_disk "$img" && cp "$img" "$disk" || { bad; echo "      disk image $img did not build"; return; }
+        row_disk "$img" "$disk" || { bad; echo "      disk image $img did not build"; return; }
         x86_kbuild "$feats" "$kimg" || { bad; echo "      the x86_64 kernel (--features $feats) did not build"; return; }
         X86_CPU="max,-x2apic" x86_qemu "$kimg" "$log" 240 '\[LAT\] (PASS|FAIL) ' -smp 1 -icount shift=0,sleep=off \
             -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
@@ -2398,8 +2393,7 @@ gate_rows_sched_rt_row() {
         log="$CI_LOG_DIR/${slug}.log"
         disk="$CI_LOG_DIR/${slug}-disk.img"
         if [ "$isa" = rv ]; then
-            [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
-            cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-ipctest.img "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
             "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
@@ -2410,10 +2404,7 @@ gate_rows_sched_rt_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-                bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-            fi
-            cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
             kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
             par_ready
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 1 \
@@ -2489,7 +2480,7 @@ gate_rows_sched_rt_row() {
     # Four simultaneously running CPUs, with the shared timer audit enabled.
     ring_claim_audit_row() {
         local label="$1" isa="$2" expect="$3" feats="qemu,bench-minimal,ring-claim-audit-probe"
-        local log="$ROW_DIR/console.log" disk="$ROW_DIR/disk.img" kimg="$ROW_DIR/kernel" src_name src
+        local log="$ROW_DIR/console.log" disk="$ROW_DIR/disk.img" kimg="$ROW_DIR/kernel"
         local stop='\[VSBENCH\] side=azos done|ring claim audit slot bound|\[FATAL\]|KERNEL PANIC'
         printf "  %-26s" "${label}..."
         if [ "$expect" = canary ]; then
@@ -2497,12 +2488,10 @@ gate_rows_sched_rt_row() {
             stop='ring claim audit slot bound'
         fi
         case "$isa" in
-            rv) src_name=disk-vsbench.img.pristine ;;
-            arm) src_name=disk-aarch64-vsbench.img.pristine ;;
-            x86) src_name=disk-x86_64-vsbench.img.pristine ;;
-        esac
-        src="$AZOS_OUT/build/$src_name"
-        pristine_disk "${src%.pristine}" && cp "$src" "$disk" || { bad; return; }
+            rv) row_disk "$AZOS_OUT/build/disk-vsbench.img" "$disk" ;;
+            arm) row_disk "$AZOS_OUT/build/disk-aarch64-vsbench.img" "$disk" ;;
+            x86) row_disk "$AZOS_OUT/build/disk-x86_64-vsbench.img" "$disk" ;;
+        esac || { bad; return; }
         printf 'ipc\n' >"$ROW_DIR/lanes.txt"
         mcopy -o -i "$disk" "$ROW_DIR/lanes.txt" ::VSBLANES.TXT || { bad; return; }
         case "$isa" in
@@ -2574,7 +2563,7 @@ gate_rows_portwait_row() {
     # canary 5.002 s and 5.003 s). Compile-error bucket: a build failure is
     # its own FAIL.
     portwait_row() { # portwait_row <label> <isa: rv|arm> <features> <expect: PASS|CANARY>
-        local label="$1" isa="$2" feats="$3" expect="$4" P_VERDICTS=6
+        local label="$1" isa="$2" feats="$3" expect="$4" P_VERDICTS=7
         if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
@@ -2583,8 +2572,7 @@ gate_rows_portwait_row() {
         log="$CI_LOG_DIR/${slug}.log"
         disk="$CI_LOG_DIR/${slug}-disk.img"
         if [ "$isa" = rv ]; then
-            [ -f $AZOS_OUT/build/disk-ipctest.img.pristine ] || make_disk $AZOS_OUT/build/disk-ipctest.img
-            cp $AZOS_OUT/build/disk-ipctest.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-ipctest.img "$disk"
             kimg="$CI_LOG_DIR/${slug}-kernel.elf"; cp "$KERNEL" "$kimg"
             par_ready
             "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kimg" \
@@ -2595,10 +2583,7 @@ gate_rows_portwait_row() {
             if ! a64_kbuild "$feats"; then
                 bad; echo "      the aarch64 kernel (--features $feats) did not build"; return
             fi
-            if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-                bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-            fi
-            cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$disk" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
             kimg="$CI_LOG_DIR/${slug}-kernel.img"; cp "$A64_IMG" "$kimg"
             par_ready
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -2673,7 +2658,7 @@ gate_rows_usb_pkg_row() {
             ushell_row "$1" "$2" "$3" PASS \
             "#wait \[pkgd\] AzOS package installer
 #wait \[USB\] volume (mounted|not mounted)
-pkg admit /usb/ACME.PKG" 200 \
+azpkg admit /usb/ACME.PKG" 200 \
             "[USB] volume mounted at /usb" "refused: "
         rm -rf "$dir"
     }
@@ -3067,10 +3052,7 @@ aslr_places_row() { # <label> <features> <ok|noseed|canary|vdso>
     local log kcopy dcopy
     log="$ROW_DIR/boot.log"; kcopy="$ROW_DIR/kernel"; dcopy="$ROW_DIR/disk.img"
     if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-    if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-        bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-    fi
-    cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+    cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
         -kernel "$kcopy" -global virtio-mmio.force-legacy=false \

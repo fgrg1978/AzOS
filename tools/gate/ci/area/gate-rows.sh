@@ -140,9 +140,13 @@ dev_reset_verdict() {
     ok; echo "      one reset, then the next timeout latched the device dead and said so"; rm -f "$log"
 }
 
+# fast_keeps <key>: is the key a line of the tier's list? Asked for each of the gate's rows (about 6000), so it starts no process.
 fast_keeps() {
-    if [ "$CI_TIER" = rows ]; then printf '%s\n' "${CI_ROWS:-}" | qgrep -qxF -- "$1"; return; fi
-    printf '%s\n' "${FAST_ROWS:-}" | qgrep -qxF -- "$1"
+    local list="${FAST_ROWS:-}"
+    [ "$CI_TIER" = rows ] && list="${CI_ROWS:-}"
+    case "$1" in ''|*$'\n'*) return 1 ;; esac
+    case $'\n'"$list"$'\n' in *$'\n'"$1"$'\n'*) return 0 ;; esac
+    return 1
 }
 
 # ci_tier_skips <key>: under CI_TIER=rows, an unlisted build/host row prints
@@ -197,7 +201,7 @@ ci_isa_wanted() {
     printf '%s\n' "${CI_ROWS_ISA:-}" | qgrep -qE "^($1)	"
 }
 
-# ci_table_wanted rv|arm: does a kept row need this ISA's image table
+# ci_table_wanted rv|arm|x86: does a kept row need this ISA's image table
 # (gate_rows.py --tables)? Always, outside CI_TIER=rows.
 ci_table_wanted() {
     [ "${CI_TIER:-full}" = rows ] || return 0
@@ -208,6 +212,7 @@ ci_table_wanted() {
 ci_key_isa() { awk -F'\t' -v k="$1" '$2 == k {print $1; exit}' <<<"${CI_ROWS_ISA:-}"; }
 
 ci_table_dropped() { # ci_table_dropped <table>: not made by this rows run
+    if ci_fast; then return 0; fi
     rm -f "${1:?}"
     echo "Seccomp image table $1: not made, no listed row needs it (removed: a build that reads it fails)"
 }
@@ -282,6 +287,81 @@ qemu_mon_open() {
     QEMU_MON_ARGS=(-qmp "unix:$QEMU_MON_DIR/qmp,server=on,wait=off")
 }
 
+first_user_answers() { # first_user_answers <wait fn> <type fn> <device code>: after the secure-attention key
+    "$1" 'device code: ' 30 && "$2" "$3" && "$1" 'new user: ' 30 && "$2" gate \
+        && "$1" 'passphrase: ' 30 && "$2" 'the gate row' && "$1" 'passphrase again: ' 30 && "$2" 'the gate row'
+}
+
+user_login_answers() { # user_login_answers <wait fn> <type fn>: the user first_user_answers made, at a later boot
+    "$1" 'login: ' 30 && "$2" gate && "$1" 'passphrase: ' 30 && "$2" 'the gate row'
+}
+
+# preset_gated <preset> <riscv64|aarch64|x86_64>: 0 when the gate boots this preset (green in
+# tools/gate/preset_boot_green.tsv, or PRESET_BOOT_ALL=1); otherwise the row is skipped, or red when the
+# menu refuses the pair.
+preset_gated() {
+    local status
+    if ! status="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --status "$1" "$2" 2>&1)"; then
+        bad; echo "      $status"; return 1
+    fi
+    { [ "$status" = green ] || [ "${PRESET_BOOT_ALL:-0}" = 1 ]; } && return 0
+    skip_row; echo "skipped (experimental in tools/gate/preset_boot_green.tsv; PRESET_BOOT_ALL=1 runs it)"; return 1
+}
+
+# preset_cell_config <preset> <isa> <config> <make log>: the preset's configuration as `make defconfig
+# ARCH= PRESET=` expands it; PRESET_WHY says why not. A desktop, a laptop, a server or an ia machine is the native
+# shell without the Linux personality.
+preset_cell_config() {
+    local preset="$1" isa="$2" cfg="$3" mlog="$4"
+    PRESET_WHY=""
+    mkdir -p "$AZOS_OUT/build"
+    if ! env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" defconfig ARCH="$isa" PRESET="$preset" \
+         </dev/null >"$mlog" 2>&1; then
+        PRESET_WHY="make defconfig ARCH=$isa PRESET=$preset failed: $(grep -a -m3 -iE 'error|refus' "$mlog" | tr '\n' ' ')(log kept: $mlog)"
+        return 1
+    fi
+    grep -qx "CONFIG_PRESET_$(printf '%s' "$preset" | tr a-z A-Z)=y" "$cfg" \
+        || { PRESET_WHY="the expanded config does not select the preset $preset"; return 1; }
+    # A development image that asks for the release's TPM approval gets the TEST key, which its build signs with.
+    if grep -qx 'CONFIG_BUILD_TYPE_DEV=y' "$cfg" && grep -qx 'CONFIG_KEYSTORE_TPM_POLICY_KEY=""' "$cfg"; then
+        local key
+        key="$(python3 tools/sign/tpm_approval.py pubkey --test)" && [ ${#key} = 128 ] \
+            && sed "s/^CONFIG_KEYSTORE_TPM_POLICY_KEY=\"\"\$/CONFIG_KEYSTORE_TPM_POLICY_KEY=\"$key\"/" "$cfg" >"$cfg.key" \
+            && mv "$cfg.key" "$cfg" || { PRESET_WHY="no TEST key for the TPM approval"; return 1; }
+    fi
+    case "$preset" in
+        desktop|server|ia|laptop)
+            if ! grep -qx 'CONFIG_USERLAND_NATIVE=y' "$cfg" || ! grep -qx 'CONFIG_CONSOLE_PROGRAM_SH=y' "$cfg" ||
+               grep -qx 'CONFIG_PERSONALITY_LINUX=y' "$cfg"; then
+                PRESET_WHY="$preset must select the native shell without the Linux personality"; return 1
+            fi ;;
+    esac
+}
+
+# preset_cell_build <preset> <isa> <config> <make log>: that configuration, and `make build` of it.
+preset_cell_build() {
+    preset_cell_config "$@" || return 1
+    env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$3" make -C "$REPO_ROOT" build </dev/null >"$4" 2>&1 && return 0
+    PRESET_WHY="make build failed: $(grep -a -m5 -E '^error|error\[|\*\*\*' "$4" | tr '\n' ' ')(log kept: $4)"
+    return 1
+}
+
+# release_two_boots <label> <preset> <rv|arm|x86> <PASS|FAIL> <kept|fresh> <script 1> <marker 1> <script 2> <marker>...
+# The preset's own machine (`ushell_row`, USH_PRESET) boots twice, two verdicts. `<label>, boot 1` runs
+# script 1 on a fresh copy of the preset's volume and must print marker 1. `<label>` runs script 2 on the
+# volume boot 1 left (kept) or on a fresh copy (fresh: a canary's, what boot 1 wrote is not there), and is
+# judged on the expectation and the markers given.
+release_two_boots() {
+    local label="$1" preset="$2" isa="$3" expect="$4" disk="$5" s1="$6" m1="$7" s2="$8" img
+    shift 8
+    img="$CI_LOG_DIR/release-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').img"
+    rm -f "$img"
+    USH_PRESET="$preset" USH_IMG="$img" ushell_row "$label, boot 1" "$isa" - PASS "$s1" 300 "$m1"
+    [ "$disk" = kept ] || rm -f "$img"
+    USH_PRESET="$preset" USH_IMG="$img" ushell_row "$label" "$isa" - "$expect" "$s2" 300 "$@"
+    rm -f "$img"
+}
+
 qemu_mon() { # qemu_mon <qemu_monitor.py's arguments after the socket>
     python3 tools/gate/qemu_monitor.py "$QEMU_MON_DIR/qmp" "$@"
 }
@@ -343,7 +423,17 @@ hyp_mon_blob() { # hyp_mon_blob <variant-feature|""> [extra-feature]  -> builds 
 
 otae2e_free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
-# otae2e_qemu <riscv64|aarch64> <kernel> <disk> <log> [net]: one boot of the
+# volume_vm <riscv64|aarch64|x86_64> <kernel> <disk>: VOLUME_VM, the command that boots the volume. -no-reboot: a crash ends QEMU.
+volume_vm() {
+    case "$1" in
+        riscv64) VOLUME_VM=("$QEMU_RV" -machine virt -bios default -smp 4 -global virtio-mmio.force-legacy=false) ;;
+        aarch64) VOLUME_VM=("$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -global virtio-mmio.force-legacy=false) ;;
+        *) VOLUME_VM=("$QEMU_X86" --tcg -M microvm -cpu max -m 256M -smp 2 -device isa-debug-exit,iobase=0xf4,iosize=0x04) ;;
+    esac
+    VOLUME_VM+=(-nographic -no-reboot -kernel "$2" -drive "file=$3,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
+}
+
+# otae2e_qemu <riscv64|aarch64|x86_64> <kernel> <disk> <log> [net]: one boot of the
 # volume in the background (OTAE2E_PID). `net` gives it a NIC with the guest's
 # 8080 forwarded to a free host port (OTAE2E_PORT); a port taken between the
 # probe and QEMU's bind ends QEMU at once, and the boot is started again on
@@ -356,17 +446,8 @@ otae2e_qemu() {
             OTAE2E_PORT="$(otae2e_free_port)"
             netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0)
         fi
-        if [ "$isa" = riscv64 ]; then
-            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kernel" -no-reboot -smp 4 \
-                -global virtio-mmio.force-legacy=false \
-                -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
-                ${OTAE2E_APPEND:+-append "$OTAE2E_APPEND"} ${netargs[@]+"${netargs[@]}"} </dev/null >"$log" 2>&1 &
-        else
-            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kernel" -no-reboot \
-                -global virtio-mmio.force-legacy=false \
-                -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
-                ${OTAE2E_APPEND:+-append "$OTAE2E_APPEND"} ${netargs[@]+"${netargs[@]}"} </dev/null >"$log" 2>&1 &
-        fi
+        volume_vm "$isa" "$kernel" "$disk"
+        "${VOLUME_VM[@]}" ${OTAE2E_APPEND:+-append "$OTAE2E_APPEND"} ${netargs[@]+"${netargs[@]}"} </dev/null >"$log" 2>&1 &
         OTAE2E_PID=$!
         sleep 1
         kill -0 "$OTAE2E_PID" 2>/dev/null && return 0
@@ -405,8 +486,7 @@ otae2e_field() { mtype -i "$1" ::BOOTMETA 2>/dev/null | tr -d '\r' | sed -n "s/^
 otae2e_listen() {
     local disk="$1" ini="$1.cfg.ini" rc=0
     mcopy -n -i "$disk" ::CONFIG.INI "$ini.in" 2>/dev/null \
-      && { printf 'ota_auto_recv_port=8080\n'; sed -e 's/^behavior_server_port=.*/behavior_server_port=0/' "$ini.in"; } >"$ini" \
-      && grep -q '^behavior_server_port=0' "$ini" \
+      && { printf 'ota_auto_recv_port=8080\nbehavior_server_port=0\n'; grep -v '^behavior_server_port=' "$ini.in"; } >"$ini" \
       && mcopy -o -i "$disk" "$ini" ::CONFIG.INI 2>/dev/null \
       && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$disk" "$ini.sig" ::CONFIG.SIG 2>/dev/null || rc=1
@@ -416,7 +496,7 @@ otae2e_listen() {
 
 # otae2e_trap <log>...: a panic or an exception in a log that is not a crash
 # the row asked for.
-otae2e_trap() { grep -aqE '!!! KERNEL PANIC !!!|AARCH64-TRAP\] unhandled|\[FATAL\]' "$@" 2>/dev/null; }
+otae2e_trap() { grep -aqE '!!! KERNEL PANIC !!!|AARCH64-TRAP\] unhandled|\[X86-TRAP\]|\[FATAL\]' "$@" 2>/dev/null; }
 
 # ── An update whose slot cannot confirm: the attempts run out, A boots again ──
 #
@@ -522,17 +602,8 @@ otabun_cmd() {
 # the entropy pool: pkgd (and sshd) read it at start and refuse to run unseeded.
 otabun_qemu() {
     local isa="$1" kernel="$2" disk="$3" log="$4" in="$5" tftp="$6"
-    if [ "$isa" = riscv64 ]; then
-        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kernel" -no-reboot -smp 4 \
-            -global virtio-mmio.force-legacy=false \
-            -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
-            -netdev "user,id=net0,tftp=$tftp" -device virtio-net-device,netdev=net0 -device virtio-rng-device <"$in" >"$log" 2>&1 &
-    else
-        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kernel" -no-reboot \
-            -global virtio-mmio.force-legacy=false \
-            -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 \
-            -netdev "user,id=net0,tftp=$tftp" -device virtio-net-device,netdev=net0 -device virtio-rng-device <"$in" >"$log" 2>&1 &
-    fi
+    volume_vm "$isa" "$kernel" "$disk"
+    "${VOLUME_VM[@]}" -netdev "user,id=net0,tftp=$tftp" -device virtio-net-device,netdev=net0 -device virtio-rng-device <"$in" >"$log" 2>&1 &
     OTAE2E_PID=$!
     sleep 1
     kill -0 "$OTAE2E_PID" 2>/dev/null
@@ -579,6 +650,7 @@ sdktest_judge() { # sdktest_judge <log> <PASS|CANARY|PROCESS> <trap ERE>
         elif [ "$ok_lines" -ne "$n" ]; then why="the summary counts $n tests and the log has $ok_lines 'ok' lines"
         elif ! grep -aqE '^ok [0-9]+ - std_random_draws_are_fresh$' "$log"; then why="missing SDK random draw"
         elif grep -aq '^not ok' "$log"; then why="a 'not ok' line: $(grep -a '^not ok' "$log" | tr -d '\r' | sed -n 1p)"
+        elif [ "$expect" = PROCESS ] && ! grep -aqF "[sdktest] lent directory visible" "$log"; then why="std child did not see its lent directory"
         elif [ "$expect" = PROCESS ] && ! grep -aqF "[sdktest] process: spawn, pipe, wait, kill" "$log"; then why="no child was started: $(grep -aF '[sdktest] process:' "$log" | sed -n 1p)"
         fi
     fi
@@ -887,12 +959,69 @@ thread_object_verdict() {
 # A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
 # same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
 abitest_verdict() { # abitest_verdict <log> [arm|rv]
-    local log="$1" isa="${2:-arm}" want=317 ran fails
+    local log="$1" isa="${2:-arm}" want=327 ran fails
     ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
     if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
+    # A seeded pool serves five entropy checks where an unseeded one is refused in one.
+    grep -aqF '[ABITEST] entropy pool: seeded on this boot' "$log" && want=$((want + 4))
     if [ "$ran" -eq 0 ]; then echo "abitest ran no check"; return; fi
     fails="$(grep -a '\[ABITEST\]  FAIL  ' "$log" | tr -d '\r' | sed 's/^\[ABITEST\]  FAIL  //')"
     if [ -n "$fails" ]; then echo "abitest reported failures: $(printf '%s' "$fails" | tr '\n' ';')"; return; fi
     if [ "$isa" != rv ] && [ "$ran" != "$want" ]; then echo "abitest ran $ran checks, this row states $want: a check is new, gone or no longer reached"; return; fi
     if ! grep -aqF '[ABITEST] ALL PASSED' "$log"; then echo "no '[ABITEST] ALL PASSED' after the summary"; fi
+}
+
+# floor_isa <rv|arm|x86|long name>: the long name.
+floor_isa() { case "$1" in rv) echo riscv64 ;; arm) echo aarch64 ;; x86) echo x86_64 ;; *) echo "$1" ;; esac; }
+
+# floor_kernel <isa> <selection past `qemu`, comma-led, or empty> <out kernel>: the gate's kernel of that ISA, copied out.
+floor_kernel() {
+    case "$(floor_isa "$1")" in
+        riscv64) logged kbuild "qemu$2" && cp "$KERNEL" "$3" ;;
+        aarch64) a64_kbuild "qemu$2" && cp "$A64_IMG" "$3" ;;
+        x86_64) x86_kbuild "${2#,}" "$3" ;;
+        *) return 1 ;;
+    esac
+}
+
+# floor_set <isa> <image> [topo-volume make vars...]: a signed topology bound to the image, in place.
+floor_set() {
+    local isa; isa="$(floor_isa "$1")"; local img="$2" cell=""; shift 2
+    [ "$isa" = x86_64 ] && cell="$(x86_cell "")"
+    par_shared "make topo-volume" || return 1
+    # shellcheck disable=SC2086
+    logged make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$isa" TOPO_KCONFIG_RISCV64="$PRIMARY_CONFIG" \
+        TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" $cell "$@"
+}
+
+# floor_volume <isa> <out image> [signed | topo-volume make vars...]: a copy of the shell's volume as built, which holds every
+# program a confirmed boot waits for (COMPMGR.ELF and the rows that say `required = true`; the plain disks of riscv64 and
+# aarch64 have not all of them, and a boot from one is never confirmed). `signed`: with the slot A image and its signature by
+# the TEST key. With make vars, a signed topology bound to the copy.
+floor_volume() {
+    local isa="$1" out="$2"; shift 2
+    case "$(floor_isa "$isa")" in
+        riscv64) row_disk "$AZOS_OUT/build/disk-sh.img" "$out" ;;
+        aarch64) row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$out" ;;
+        x86_64) row_disk "$AZOS_OUT/build/disk-x86_64.img" "$out" ;;
+        *) false ;;
+    esac || return 1
+    [ $# -eq 0 ] && return 0
+    if [ "$1" = signed ]; then
+        logged make "$AZOS_OUT/build/KERN_A.BIN" "$AZOS_OUT/build/KERN_A.SIG" \
+            && mcopy -o -i "$out" "$AZOS_OUT/build/KERN_A.BIN" ::KERN_A.BIN && mcopy -o -i "$out" "$AZOS_OUT/build/KERN_A.SIG" ::KERN_A.SIG
+        return
+    fi
+    floor_set "$isa" "$out" "$@"
+}
+
+# floor_rose <log> <the line of the raised floor>: why the log does not show the floor rising at the boot's confirmation; nothing when it does.
+floor_rose() {
+    local good up
+    good="$(grep -anF "[OTA] Boot marked good" "$1" | sed -n '1s/:.*//p')"
+    up="$(grep -anF "$2" "$1" | sed -n '1s/:.*//p')"
+    if [ -z "$good" ]; then echo "the boot was never confirmed ($(grep -aF "[OTA] Boot not confirmed yet" "$1" | tr -d '\r' | sed -n '$p'))"
+    elif [ -z "$up" ]; then echo "the boot was confirmed and the floor was not raised"
+    elif [ "$up" -lt "$good" ]; then echo "the floor rose before the boot was confirmed"
+    fi
 }

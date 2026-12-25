@@ -3,10 +3,11 @@
 //! Virtio-mmio entropy model, legacy and modern, as QEMU's: the queue is served at the programmed bus addresses and the interrupt is raised.
 
 use azos_dma::order::trace::{count, Barrier};
-use azos_drvkit::fake::FakeMmio;
+use azos_drvkit::fake::{FakeMmio, FakeTicks};
 use azos_drvkit::{Mmio, Width};
+use azos_virtio_pci::{VirtioPciCap, VirtioPciDevice};
 use azos_virtio_proto::*;
-use azos_virtio_rng::{Error, Layout, Rng, BUF_BYTES, QUEUE_ENTRIES};
+use azos_virtio_rng::{Error, Layout, MmioTransport, PciTransport, Rng, Transport, BUF_BYTES, QUEUE_ENTRIES};
 use std::cell::Cell;
 
 const PAGE: u64 = 4096;
@@ -44,6 +45,9 @@ struct Dev<'a> {
     /// Bytes the device claims it wrote: more than asked when set.
     overreport: Cell<u32>,
     last_avail: Cell<u16>,
+    /// The queue's MSI-X vector on PCI, and the highest the device can take.
+    vector: Cell<u16>,
+    vectors: Cell<u16>,
     /// Buffers it wrote: (offset in the region, length).
     wrote: std::cell::RefCell<Vec<(u64, u32)>>,
 }
@@ -68,6 +72,8 @@ impl<'a> Dev<'a> {
             isr: Cell::new(0),
             overreport: Cell::new(0),
             last_avail: Cell::new(0),
+            vector: Cell::new(0),
+            vectors: Cell::new(2),
             wrote: Default::default(),
         }
     }
@@ -167,10 +173,78 @@ impl Mmio for Dev<'_> {
     }
 }
 
+/// The same model behind virtio-pci, laid out as QEMU does: common, ISR and doorbell in one BAR.
+struct PciDev<'a>(&'a Dev<'a>);
+
+const ISR_AT: usize = 0x1000;
+const DOORBELLS_AT: usize = 0x3000;
+/// Queue 0 rings the second doorbell, 4 bytes apart.
+const DOORBELL: usize = DOORBELLS_AT + 4;
+
+impl PciDev<'_> {
+    /// The virtio-mmio register that does what the common-configuration field at `off` does.
+    fn field(off: usize) -> u32 {
+        match off {
+            0x00 => VIRTIO_MMIO_DEVICE_FEATURES_SEL,
+            0x04 => VIRTIO_MMIO_DEVICE_FEATURES,
+            0x08 => VIRTIO_MMIO_DRIVER_FEATURES_SEL,
+            0x0c => VIRTIO_MMIO_DRIVER_FEATURES,
+            0x14 => VIRTIO_MMIO_STATUS,
+            0x16 => VIRTIO_MMIO_QUEUE_SEL,
+            0x18 => VIRTIO_MMIO_QUEUE_NUM,
+            0x1c => VIRTIO_MMIO_QUEUE_READY,
+            0x20 => VIRTIO_MMIO_QUEUE_DESC_LOW,
+            0x24 => VIRTIO_MMIO_QUEUE_DESC_HIGH,
+            0x28 => VIRTIO_MMIO_QUEUE_AVAIL_LOW,
+            0x2c => VIRTIO_MMIO_QUEUE_AVAIL_HIGH,
+            0x30 => VIRTIO_MMIO_QUEUE_USED_LOW,
+            0x34 => VIRTIO_MMIO_QUEUE_USED_HIGH,
+            DOORBELL => VIRTIO_MMIO_QUEUE_NOTIFY,
+            _ => VIRTIO_MMIO_VENDOR_ID,
+        }
+    }
+}
+
+impl Mmio for PciDev<'_> {
+    fn load(&self, off: usize, w: Width) -> u64 {
+        match off {
+            // One queue.
+            0x12 => 1,
+            0x18 => self.0.load(VIRTIO_MMIO_QUEUE_NUM_MAX as usize, w),
+            0x1a => self.0.vector.get() as u64,
+            0x1e => 1,
+            ISR_AT => self.0.isr.replace(0) as u64,
+            _ => self.0.load(Self::field(off) as usize, w),
+        }
+    }
+    fn store(&self, off: usize, w: Width, v: u64) {
+        if off == 0x1a {
+            return self.0.vector.set(if v < self.0.vectors.get() as u64 { v as u16 } else { 0xffff });
+        }
+        self.0.store(Self::field(off) as usize, w, v)
+    }
+    fn base(&self) -> usize {
+        0x4000_0000
+    }
+}
+
+fn on_pci<'a>(dev: &'a Dev<'a>) -> PciTransport<PciDev<'a>, FakeTicks> {
+    let cap = |cfg_type, offset, length, mult| Some(VirtioPciCap { cfg_type, bar: 4, offset, length, notify_off_multiplier: mult });
+    let caps = [cap(1, 0, 0x1000, None), cap(2, DOORBELLS_AT as u32, 0x1000, Some(4)), cap(3, ISR_AT as u32, 0x1000, None)];
+    let device = VirtioPciDevice::new(PciDev(dev), &caps, caps.len(), 4, 0x4000).expect("one BAR");
+    PciTransport::new(device, FakeTicks::new(1_000_000, 1000))
+}
+
 fn read_once(version: u32) -> (Vec<u8>, Vec<(u64, u32)>) {
     let region = Region::new();
     let dev = Dev::new(version, &region);
-    let mut rng = Rng::bring_up(&dev, &region, BUS, REGION as u64, PAGE).expect("bring-up");
+    read_through(&dev, MmioTransport::new(&dev))
+}
+
+/// One request through `regs`, the registers of `dev`.
+fn read_through(dev: &Dev<'_>, regs: impl Transport) -> (Vec<u8>, Vec<(u64, u32)>) {
+    let (version, region) = (dev.version, dev.region);
+    let mut rng = Rng::bring_up(regs, region, BUS, REGION as u64, PAGE).expect("bring-up");
     assert_eq!(dev.status.get() & VIRTIO_STATUS_DRIVER_OK, VIRTIO_STATUS_DRIVER_OK, "DRIVER_OK");
     if version == 2 {
         assert_eq!(dev.ready.get(), 1, "the modern queue is ready");
@@ -207,6 +281,36 @@ fn the_device_fills_the_request_on_both_transports() {
     }
 }
 
+/// The PCI function does the same through its BAR: the queue where the layout says, the doorbell its capability names.
+/// **Canary.** Ring the first doorbell, or leave `DRIVER_OK` out: no request is served.
+#[test]
+fn pci_function_fills_the_request() {
+    let region = Region::new();
+    let dev = Dev::new(2, &region);
+    let (out, wrote) = read_through(&dev, on_pci(&dev));
+    assert_eq!(out, (0..48).map(|i| 0xC0 ^ i as u8).collect::<Vec<_>>());
+    assert_eq!(wrote, vec![(Layout::of(QUEUE_ENTRIES, PAGE).buf, 48)]);
+    assert!(on_pci(&dev).reset() && dev.status.get() == 0);
+}
+
+/// The queue is given the vector the kernel bound, none without one, and a device that cannot take it is not used: its interrupt
+/// would never come. **Mutation.** Pass no vector to `setup_queue`, or leave the read back out.
+#[test]
+fn pci_queue_takes_the_vector() {
+    let region = Region::new();
+    let dev = Dev::new(2, &region);
+    let up = |vector: Option<u16>| {
+        let t = match vector {
+            Some(v) => on_pci(&dev).with_vector(v),
+            None => on_pci(&dev),
+        };
+        Rng::bring_up(t, &region, BUS, REGION as u64, PAGE).map(|_| dev.vector.get())
+    };
+    assert_eq!(up(Some(1)).ok(), Some(1));
+    assert_eq!(up(None).ok(), Some(0xffff));
+    assert!(matches!(up(Some(2)), Err(Error::NoVector)));
+}
+
 /// A device that says it wrote more cannot make the driver read past its request.
 /// **Canary.** Return the device's length unclamped: 48 + 100 bytes.
 #[test]
@@ -214,7 +318,7 @@ fn a_device_length_past_the_request_is_clamped() {
     let region = Region::new();
     let dev = Dev::new(2, &region);
     dev.overreport.set(100);
-    let mut rng = Rng::bring_up(&dev, &region, BUS, REGION as u64, PAGE).unwrap();
+    let mut rng = Rng::bring_up(MmioTransport::new(&dev), &region, BUS, REGION as u64, PAGE).unwrap();
     rng.request(48).unwrap();
     assert_eq!(rng.complete(), Some(48));
     rng.request(BUF_BYTES + 10).unwrap();
@@ -227,20 +331,20 @@ fn the_wrong_device_and_a_short_region_are_refused() {
     let region = Region::new();
     let mut dev = Dev::new(2, &region);
     dev.device_id = VIRTIO_DEV_BLOCK;
-    assert!(matches!(Rng::bring_up(&dev, &region, BUS, REGION as u64, PAGE), Err(Error::NotEntropy)));
+    assert!(matches!(Rng::bring_up(MmioTransport::new(&dev), &region, BUS, REGION as u64, PAGE), Err(Error::NotEntropy)));
     let dev = Dev::new(2, &region);
     let short = Layout::of(QUEUE_ENTRIES, PAGE).bytes - 1;
-    assert!(matches!(Rng::bring_up(&dev, &region, BUS, short, PAGE), Err(Error::Region)));
+    assert!(matches!(Rng::bring_up(MmioTransport::new(&dev), &region, BUS, short, PAGE), Err(Error::Region)));
     assert_eq!(dev.ready.get(), 0, "a refused region was programmed");
     let dev = Dev::new(1, &region);
-    assert!(matches!(Rng::bring_up(&dev, &region, BUS + 8, REGION as u64, PAGE), Err(Error::Region)), "a legacy queue off a page");
+    assert!(matches!(Rng::bring_up(MmioTransport::new(&dev), &region, BUS + 8, REGION as u64, PAGE), Err(Error::Region)), "a legacy queue off a page");
 }
 
 #[test]
 fn stop_resets_the_device() {
     let region = Region::new();
     let dev = Dev::new(2, &region);
-    let rng = Rng::bring_up(&dev, &region, BUS, REGION as u64, PAGE).unwrap();
+    let mut rng = Rng::bring_up(MmioTransport::new(&dev), &region, BUS, REGION as u64, PAGE).unwrap();
     assert!(rng.stop());
     assert_eq!(dev.status.get(), 0);
     assert_eq!(dev.ready.get(), 0);

@@ -370,6 +370,8 @@ impl HostEnv<'_> {
 }
 
 impl shared::Env for HostEnv<'_> {
+    const NO_EXCHANGE: isize = -(Status::Over as isize);
+
     fn close_typed(&mut self, handle: usize) -> isize {
         self.call(SYS_CAP_CLOSE, [handle, 0, 0, 0, 0, 0])
     }
@@ -383,6 +385,7 @@ impl shared::Env for HostEnv<'_> {
         self.call(SYS_IPC_REPLY, [handle, 0, w[0], w[1], w[2], w[3]])
     }
     fn uptime(&mut self) -> usize {
+        self.sim.hw.now += 1;
         assert_eq!(self.call(SYS_INVOKE, UPTIME_CALL), 0);
         self.sim.reg(self.slot, 1)
     }
@@ -402,6 +405,58 @@ fn the_abi_cases_shared_with_the_main_kernels_captest_pass_here() {
     let bad: Vec<_> = env.results.iter().filter(|r| !r.1).collect();
     assert!(bad.is_empty(), "failed: {bad:?}");
     assert_eq!(env.results.len(), 8, "every case reported: {:?}", env.results);
+}
+
+/// A kernel whose reply to nobody answers `reply` and whose clock reads `clock` in turn.
+struct Wrong {
+    reply: isize,
+    clock: fn(usize) -> usize,
+    reads: usize,
+    failed: Vec<String>,
+}
+
+impl shared::Env for Wrong {
+    const NO_EXCHANGE: isize = -1;
+    fn close_typed(&mut self, _: usize) -> isize {
+        -(Status::CapStale as isize)
+    }
+    fn cap_lookup(&mut self, kind: usize, _: usize) -> isize {
+        -(if kind == 250 { Status::Invalid } else { Status::NotFound } as isize)
+    }
+    fn fast_call(&mut self, _: usize, _: [usize; 4]) -> isize {
+        -1
+    }
+    fn fast_reply(&mut self, _: usize, _: [usize; 4]) -> isize {
+        self.reply
+    }
+    fn uptime(&mut self) -> usize {
+        self.reads += 1;
+        (self.clock)(self.reads)
+    }
+    fn report(&mut self, name: &[u8], ok: bool, _: isize) {
+        if !ok {
+            self.failed.push(String::from_utf8_lossy(name).into_owned());
+        }
+    }
+}
+
+/// Mutants `captest-any-refusal`, `captest-stopped-clock`, `captest-clock-steps-back`.
+#[test]
+fn wrong_answers_fail_one_case() {
+    let failed = |reply: isize, clock: fn(usize) -> usize| {
+        let mut env = Wrong { reply, clock, reads: 0, failed: vec![] };
+        shared::run(&mut env);
+        env.failed
+    };
+    let (reply, clock) = ("abi: reply to no exchange is refused", "abi: uptime moves, and forward");
+    let none: [&str; 0] = [];
+    assert_eq!(failed(-1, |n| n), none);
+    assert_eq!(failed(-1, |n| n / 1000), none, "a coarse clock moves");
+    assert_eq!(failed(-1, |n| usize::MAX.wrapping_add(n)), none, "a wrap is a step forward");
+    assert_eq!(failed(-(Status::Over as isize), |n| n), [reply], "the other refusal");
+    assert_eq!(failed(0, |n| n), [reply], "delivered to nobody");
+    assert_eq!(failed(-1, |_| 7), [clock], "a stopped clock");
+    assert_eq!(failed(-1, |n| 1000 - n), [clock], "a clock that steps back");
 }
 
 #[test]
@@ -576,7 +631,7 @@ fn spawn_ex_starts_a_row_under_a_launch_capability_and_only_then() {
 }
 
 /// **The launch capability is the authority**: a spawn naming no handle, a
-/// handle of another kind or one past 32 bits is refused with its typed
+/// handle of another kind or one past the word is refused with its typed
 /// status, and micro takes no request block and no path.
 #[test]
 fn spawn_names_its_launch_handle() {
@@ -587,7 +642,7 @@ fn spawn_names_its_launch_handle() {
     let at = s.info(cap).regions[0].base as usize;
     let h = launch(&mut s, cap, at, b"SPAWNEE.ELF").unwrap() as usize;
     assert_eq!(s.sys(cap, SYS_SPAWN_EX, [0, 0, 0, 0, 0, 0]), Some(-(Status::CapStale as isize)));
-    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h | 1 << 32, 0, 0, 0, 0, 0]), Some(-(Status::CapStale as isize)));
+    assert_eq!(s.sys(cap, SYS_SPAWN_EX, [h ^ 1 << 63, 0, 0, 0, 0, 0]), Some(-(Status::CapStale as isize)));
     let ep = s.sys(cap, SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, ty::ENDPOINT.raw() as usize, 0, 0, 0]).unwrap();
     assert!(ep > 0);
     assert_eq!(s.sys(cap, SYS_SPAWN_EX, [ep as usize, 0, 0, 0, 0, 0]), Some(-(Status::CapKind as isize)));

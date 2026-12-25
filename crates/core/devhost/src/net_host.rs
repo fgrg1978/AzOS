@@ -44,7 +44,7 @@ impl azos_devif::Net for Server {
         if n == 0 {
             return Out::err(outcome::BAD_ARGUMENT);
         }
-        let mut pass = azos_net::socket::QueryPass::new(azos_sched::group::proc_tid(self.0.tid));
+        let mut pass = azos_net::socket::QueryPass::new(azos_sched::group::proc_tid(self.0.tid)).on_thread(self.0.tid);
         let mut may = |server: &[u8; 4]| !azos_caps::cap::degraded_active() && pass.admits(server);
         let found = match query.family {
             FAMILY_V4 => azos_net::dns::resolve_for(name, nap, &mut may).map(|a| a.map(Address::v4)),

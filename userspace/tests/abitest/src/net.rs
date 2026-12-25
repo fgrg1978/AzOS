@@ -330,7 +330,8 @@ pub(crate) fn check_udp_client_server() {
 
     let _ = sys::caps::close(c as azos_abi::cap::HandleWord);
     // By its id, not one look at any child: it may still be ending, and its note would be left for a later wait.
-    let _ = reap_by_tid(pid);
+    let (reaped, code) = reap_by_tid(pid);
+    report(b"the UDP server ends 0: it had its port", reaped == pid && code == 0, code as isize);
 
     check_socket_release();
     check_fd_quota();

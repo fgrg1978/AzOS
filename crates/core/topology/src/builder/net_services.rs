@@ -73,7 +73,7 @@ pub(super) const ZENOHD_CAPS: &[CapSpec] = &[
 ];
 
 /// The interface whose queue 0 the row grants (Kconfig `PTPD_NIC_QUEUE`, `ethN`;
-/// 0: none, the daemon runs over UDP).
+/// 0: none). `PTPD_NIC_PATH` names the NIC instead.
 pub(super) const PTPD_NIC_QUEUE: u8 = azos_limits::PTPD_NIC_QUEUE as u8;
 
 /// Topology pages of the daemon's two rings (Kconfig `PTPD_RING_SLOTS` frames
@@ -84,11 +84,38 @@ pub(super) const PTPD_RING_UNITS: u32 = {
     crate::memory::units_for(2 * frames, page) as u32
 };
 
-/// The row's NIC queue target, `nicq.eth<PTPD_NIC_QUEUE>.0`.
-pub(super) const PTPD_NICQ_TARGET: [u8; 11] = {
-    let mut t = *b"nicq.eth0.0";
-    t[8] = b'0' + PTPD_NIC_QUEUE;
+/// Whether the row grants a NIC queue: Kconfig names its NIC by place or by interface.
+pub(super) const PTPD_NICQ: bool = PTPD_NIC_QUEUE != 0 || !azos_limits::PTPD_NIC_PATH.is_empty();
+const _: () = assert!(
+    PTPD_NIC_QUEUE == 0 || !azos_limits::PTPD_NIC_PATH.is_empty() || azos_limits::NET_NICQ_ETH_NAMES,
+    "PTPD_NIC_QUEUE names a NIC by the order it came up in, which NET_NICQ_ETH_NAMES=n refuses: set PTPD_NIC_PATH"
+);
+
+const PTPD_ETH: [u8; 1] = [b'0' + PTPD_NIC_QUEUE];
+/// How the target spells the NIC: before it, and the NIC.
+const PTPD_NIC: (&[u8], &[u8]) = if azos_limits::PTPD_NIC_PATH.is_empty() {
+    (b"nicq.eth", &PTPD_ETH)
+} else {
+    (b"nicq.pci@", azos_limits::PTPD_NIC_PATH.as_bytes())
+};
+
+/// The row's NIC queue target: queue 0 of `eth<PTPD_NIC_QUEUE>`, or of the NIC at `PTPD_NIC_PATH`.
+pub(super) const PTPD_NICQ_TARGET: [u8; PTPD_NIC.0.len() + PTPD_NIC.1.len() + 2] = {
+    let (kind, nic) = PTPD_NIC;
+    let mut t = [b'0'; PTPD_NIC.0.len() + PTPD_NIC.1.len() + 2];
+    let mut i = 0;
+    while i < kind.len() + nic.len() {
+        t[i] = if i < kind.len() { kind[i] } else { nic[i - kind.len()] };
+        i += 1;
+    }
+    t[i] = b'.';
     t
+};
+
+/// What the daemon does with its queue: attach, kick, and join the PTP group.
+const PTPD_NICQ_OPS: u64 = {
+    use azos_abi::{invoke, registry::op_class::queue};
+    1 << invoke::CLASS_DRIVER | 1 << invoke::CLASS_NET | 1 << queue::FILTER_STEER
 };
 
 /// The kernel's clock interface (`azos_devif::clock`): the bare name is the
@@ -120,17 +147,17 @@ pub(super) const RESOURCE_SOUND: &[u8] = b"sound.0";
 /// clock, as the PTP source and nothing else), `WRITE` on `clock.ptp.pinned` (the
 /// same for a master the `[clock]` row pins: the kernel trusts that label only
 /// while the row pins one) and the kernel's view of the `[clock]` row ([`INSPECT_CLOCK_CAP`]:
-/// the domain and the master lists), and with Kconfig `PTPD_NIC_QUEUE` the NIC queue it runs IEEE
+/// the domain and the master lists), and with Kconfig `PTPD_NIC_PATH` or `PTPD_NIC_QUEUE` the NIC queue it runs IEEE
 /// 1588 over Ethernet on (`READ|WRITE`, the attach's rights), without it the UDP ports of the other transport
 /// ([`NET_PTP`]).
-pub(super) const PTPD_CAPS: &[CapSpec] = if PTPD_NIC_QUEUE == 0 {
+pub(super) const PTPD_CAPS: &[CapSpec] = if !PTPD_NICQ {
     &[PTPD_CLOCK_CAP, PTPD_CLOCK_PINNED_CAP, INSPECT_CLOCK_CAP, NET_PTP]
 } else {
     &[
         PTPD_CLOCK_CAP,
         PTPD_CLOCK_PINNED_CAP,
         INSPECT_CLOCK_CAP,
-        CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(&PTPD_NICQ_TARGET), transfer: false, actuator: false, ops: 0 },
+        CapSpec { kind: CapKind::Device, perms: CapPerms::RW, target: MaybeStr::from_bytes(&PTPD_NICQ_TARGET), transfer: false, actuator: false, ops: PTPD_NICQ_OPS },
     ]
 };
 
@@ -185,7 +212,7 @@ pub(super) const MCPD_CAPS: &[CapSpec] = &[
 /// and sign ([`KEYS_SIGNER`]: the host key, derived by the kernel for this image
 /// on this board, which the task never holds; it has no `linkkey` grant, so
 /// neither the raw board seed nor the node key reaches the one task that faces
-/// the network), the `/fat` tree read-write ([`FAT_RW`]),
+/// the network), the `/fat` tree to read and to keep its log in ([`FAT_KEPT`]: it lists nothing there and removes nothing),
 /// the right to start the tool image a command runs as (`TOOLBOX.ELF`; with
 /// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, see [`sshd_caps`]) and
 /// the kernel's view of the signed topology's logins ([`INSPECT_LOGINS_CAP`]) and
@@ -214,7 +241,7 @@ pub(super) const MCPD_CAPS: &[CapSpec] = &[
 pub(super) const SSHD_CAPS: &[CapSpec] = &[
     ENTROPY_READ,
     KEYS_SIGNER,
-    FAT_RW,
+    FAT_KEPT,
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, actuator: false, ops: 0 },
     INSPECT_LOGINS_CAP,
     NET_SERVE,
@@ -224,7 +251,7 @@ pub(super) const SSHD_CAPS: &[CapSpec] = &[
 pub(super) const SSHD_CAPS_COREUTIL: &[CapSpec] = &[
     ENTROPY_READ,
     KEYS_SIGNER,
-    FAT_RW,
+    FAT_KEPT,
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, actuator: false, ops: 0 },
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, actuator: false, ops: 0 },
     INSPECT_LOGINS_CAP,

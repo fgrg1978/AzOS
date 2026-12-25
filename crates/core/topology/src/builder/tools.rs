@@ -4,52 +4,54 @@
 
 use super::*;
 
-/// `POWER.ELF`'s authority: the `power` endpoint, `WRITE` for every operation
-/// and `READ` for `power sched_hz` with no argument, and `READ` of the power
+/// `POWER.ELF`'s authority: the `power` endpoint (the machine off, asleep, its
+/// CPUs) and the `energypolicy` one (the clocks), each `WRITE` to change and
+/// `READ` to read, `READ` of the power
 /// monitor (`sensor.9`) whose samples the battery model is made from, and the
 /// call right (`EXEC`) on the `DevicePower` endpoint of each device it manages
-/// (`endpoint.pm-gpio`, and `endpoint.pm-ina` where the monitor has a ring-3
-/// row). Under
-/// `power-cap-canary` the `power` endpoint is `READ` only, so every operation
+/// ([`pm_call`]). Under `power-cap-canary` both are `READ` only, so every operation
 /// that changes something is refused by the right, recorded and printed (gate
 /// row `sh: power refused without the power right`).
-pub(super) const POWER_CAPS: &[CapSpec] = if INADRV_ROW { &POWER_CAPS_ALL } else { &POWER_CAPS_ALL_BUT_INA };
+pub(super) const POWER_CAPS: &[CapSpec] = match (INADRV_ROW, RNGDRV_ROW) {
+    (false, false) => &[POWER_CALL, POLICY_CALL, POWER_MONITOR, PM_GPIO],
+    (true, false) => &[POWER_CALL, POLICY_CALL, POWER_MONITOR, PM_GPIO, PM_INA],
+    (false, true) => &[POWER_CALL, POLICY_CALL, POWER_MONITOR, PM_GPIO, PM_RNG],
+    (true, true) => &[POWER_CALL, POLICY_CALL, POWER_MONITOR, PM_GPIO, PM_INA, PM_RNG],
+};
 
-pub(super) const POWER_CAPS_ALL: [CapSpec; 4] = [
-    POWER_CAPS_ALL_BUT_INA[0],
-    POWER_CAPS_ALL_BUT_INA[1],
-    POWER_CAPS_ALL_BUT_INA[2],
-    POWER_PM_INA,
-];
+const POWER_CALL: CapSpec = power_family(b"power");
+const POLICY_CALL: CapSpec = power_family(b"energypolicy");
 
-pub(super) const POWER_CAPS_ALL_BUT_INA: [CapSpec; 3] = [
+const fn power_family(endpoint: &'static [u8]) -> CapSpec<'static> {
     CapSpec {
         kind: CapKind::Endpoint,
         perms: if cfg!(feature = "power-cap-canary") { CapPerms::READ } else { CapPerms::RW },
-        target: MaybeStr::from_bytes(b"power"), transfer: false, actuator: false, ops: 0,
-    },
-    CapSpec {
-        kind: CapKind::Endpoint,
-        perms: CapPerms::READ,
-        target: MaybeStr::from_bytes(b"sensor.9"), transfer: false, actuator: false, ops: 0,
-    },
-    // The `DevicePower` endpoints of the devices it manages: the calling
-    // grant, `EXEC` (control: `set_idle_timeout`, `suspend`, `resume`), which
-    // the kernel badges with the device's key and the classes read + exec.
-    // The ina grant exists only where the driver has a ring-3 row
-    // ([`INADRV_ROW`]): a grant on an endpoint nobody serves is dormant.
+        target: MaybeStr::from_bytes(endpoint), transfer: false, actuator: false, ops: 0,
+    }
+}
+const POWER_MONITOR: CapSpec = CapSpec {
+    kind: CapKind::Endpoint,
+    perms: CapPerms::READ,
+    target: MaybeStr::from_bytes(b"sensor.9"), transfer: false, actuator: false, ops: 0,
+};
+const PM_GPIO: CapSpec = pm_call(RESOURCE_ENDPOINT_PM_GPIO);
+const PM_INA: CapSpec = pm_call(RESOURCE_ENDPOINT_PM_INA);
+const PM_RNG: CapSpec = pm_call(RESOURCE_ENDPOINT_PM_RNG);
+
+/// The calling grant of a device's `DevicePower` endpoint: `EXEC` is control
+/// (`set_idle_timeout`, `suspend`, `resume`), which the kernel badges with the
+/// device's class and the classes read + exec. On an endpoint nobody serves it
+/// is dormant.
+const fn pm_call(endpoint: &'static [u8]) -> CapSpec<'static> {
     CapSpec {
         kind: CapKind::Endpoint,
         perms: CapPerms::EXEC,
-        target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_GPIO), transfer: false, actuator: false, ops: 0,
-    },
-];
+        target: MaybeStr::from_bytes(endpoint), transfer: false, actuator: false, ops: 0,
+    }
+}
 
-pub(super) const POWER_PM_INA: CapSpec = CapSpec {
-    kind: CapKind::Endpoint,
-    perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(RESOURCE_ENDPOINT_PM_INA), transfer: false, actuator: false, ops: 0,
-};
+/// Live `POWER.ELF` instances where it starts at boot: the resident service and the shell's tool beside it.
+pub(super) const POWER_INSTANCES: u16 = 2;
 
 /// Live `TRACECTL.ELF` instances: the one reader (`stream`, the rings' only
 /// consumer) and one controller (`start`/`stop`/`info`, which consume
@@ -69,33 +71,37 @@ pub(super) const TRACECTL_CAPS: &[CapSpec] = &[
         perms: CapPerms::RW,
         target: MaybeStr::from_bytes(b"trace"), transfer: false, actuator: false, ops: 0,
     },
-    FAT_RW,
+    FAT_KEPT,
 ];
 
 #[cfg(feature = "trace-cap-canary")]
-pub(super) const TRACECTL_CAPS: &[CapSpec] = &[FAT_RW];
+pub(super) const TRACECTL_CAPS: &[CapSpec] = &[FAT_KEPT];
 
-/// The `/fat` tree, read-write.
-pub(super) const FAT_RW: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(FAT_TREE), transfer: false, actuator: false, ops: 0,
+/// The `/fat` tree for a tool that changes the files a person names.
+pub(super) const FAT_RW: CapSpec = CapSpec::folder(FAT_TREE, DirRights::WORK);
+
+/// The `/fat` tree for a row that lends it, or a directory in it, to the programs it starts.
+pub(super) const FAT_LENT: CapSpec = CapSpec::folder(FAT_TREE, DirRights::ALL);
+
+/// The `/fat` tree for a program that opens files there by name and writes its own beside them.
+pub(super) const FAT_KEPT: CapSpec = CapSpec::folder(FAT_TREE, KEEP);
+
+/// Where a service that reads files at the volume's root has its own directory. Canary `narrowed-root-canary`: the root
+/// directory instead.
+const FAT_READ_TREE: &[u8] = if cfg!(feature = "narrowed-root-canary") { b"/" } else { FAT_TREE };
+
+/// The `/fat` tree, to read: the own directory of a service that opens files whose names it knows at the volume's root
+/// and changes none.
+pub(super) const FAT_RO: CapSpec = CapSpec::folder(FAT_READ_TREE, DirRights::READ);
+
+/// [`FAT_RO`] for a service that also asks which names are there.
+pub(super) const FAT_LISTED: CapSpec = CapSpec::folder(FAT_READ_TREE, DirRights::VIEW);
+
+/// The ext4 volume's partition: Kconfig `FS_EXT4_RING3_PARTITION`, a GPT GUID.
+const EXT4_PARTITION: [u8; 16] = match crate::guid_from_text(azos_limits::FS_EXT4_RING3_PARTITION.as_bytes()) {
+    Some(guid) => guid,
+    None => panic!("FS_EXT4_RING3_PARTITION is not a GPT GUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"),
 };
-
-/// The `/fat` tree, read-only: the own directory of a service that reads
-/// files at the volume's root and changes none. Canary
-/// `narrowed-root-canary`: the root directory instead.
-pub(super) const FAT_RO: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::READ,
-    target: MaybeStr::from_bytes(if cfg!(feature = "narrowed-root-canary") { b"/" } else { FAT_TREE }),
-    transfer: false,
-    actuator: false, ops: 0,
-};
-
-/// The ext4 volume's partition (1-based, as a `[volume.NAME]` row spells
-/// it): Kconfig `FS_EXT4_RING3_PARTITION`.
-pub(super) const EXT4_PARTITION: u8 = azos_limits::FS_EXT4_RING3_PARTITION as u8;
 
 /// The built-in `[volume.ext4]` row: read-only, served from ring 3.
 pub(super) const EXT4_VOLUME: VolumeSpec<'static> = VolumeSpec {
@@ -108,15 +114,57 @@ pub(super) const EXT4_VOLUME: VolumeSpec<'static> = VolumeSpec {
     format: VolumeFormat::Ext4,
 };
 
-/// `block.part.<n>` of a 1-based partition (`n = partition - 1`).
-pub(super) const fn block_part_target(partition: u8) -> &'static [u8] {
-    const T: [&[u8]; 16] = [
-        b"block.part.0", b"block.part.1", b"block.part.2", b"block.part.3", b"block.part.4", b"block.part.5",
-        b"block.part.6", b"block.part.7", b"block.part.8", b"block.part.9", b"block.part.10", b"block.part.11",
-        b"block.part.12", b"block.part.13", b"block.part.14", b"block.part.15",
-    ];
-    T[(partition as usize).saturating_sub(1) % 16]
+/// The built-in `[swap.main]` row, of a kernel that swaps to a partition: Kconfig `MM_SWAP_PARTITION`, a GPT GUID.
+pub const SWAP_MAIN: SwapSpec<'static> = SwapSpec {
+    name: MaybeStr::from_bytes(b"main"),
+    partition: match crate::guid_from_text(azos_limits::MM_SWAP_PARTITION.as_bytes()) {
+        Some(guid) => guid,
+        None => panic!("MM_SWAP_PARTITION is not a GPT GUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"),
+    },
+    volume: MaybeStr::from_bytes(b""),
+};
+
+const PARTITION_TARGET_LEN: usize = b"block.gpt.".len() + 36;
+
+/// `block.gpt.<GUID>`.
+const fn partition_target(guid: &str) -> [u8; PARTITION_TARGET_LEN] {
+    const HEAD: &[u8] = b"block.gpt.";
+    let guid = guid.as_bytes();
+    let mut t = [0u8; PARTITION_TARGET_LEN];
+    let mut i = 0;
+    while i < t.len() {
+        t[i] = if i < HEAD.len() { HEAD[i] } else { guid[i - HEAD.len()] };
+        i += 1;
+    }
+    t
 }
+
+/// The partition of [`EXT4_PARTITION`].
+pub(super) const EXT4_TARGET: &[u8] = &partition_target(azos_limits::FS_EXT4_RING3_PARTITION);
+
+/// The system's image on the installation medium: Kconfig `INSTALL_IMAGE_PARTITION`, a GPT GUID.
+const INSTALL_IMAGE_TARGET: &[u8] = {
+    assert!(
+        crate::guid_from_text(azos_limits::INSTALL_IMAGE_PARTITION.as_bytes()).is_some(),
+        "INSTALL_IMAGE_PARTITION is not a GPT GUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)"
+    );
+    &partition_target(azos_limits::INSTALL_IMAGE_PARTITION)
+};
+
+/// `INSTALL.ELF`'s authority. It reaches a sector of a disk only once a person said so.
+pub(super) const INSTALL_CAPS: &[CapSpec] = &[
+    CapSpec {
+        kind: CapKind::Endpoint,
+        perms: CapPerms::RW,
+        target: MaybeStr::from_bytes(b"block.install_target"), transfer: false, actuator: false, ops: 0,
+    },
+    CapSpec {
+        kind: CapKind::Endpoint,
+        perms: CapPerms::READ,
+        target: MaybeStr::from_bytes(INSTALL_IMAGE_TARGET), transfer: false, actuator: false, ops: 0,
+    },
+    ENTROPY_READ,
+];
 
 /// Live `COREUTIL.ELF` instances: Kconfig `COREUTIL_INSTANCES`.
 pub(super) const COREUTIL_INSTANCES: u16 = azos_limits::COREUTIL_INSTANCES as u16;
@@ -150,12 +198,9 @@ pub(super) const SH_CAPS: &[CapSpec] = if azos_limits::USB_STORAGE_VOLUME { &SH_
 
 pub(super) const SH_CAPS_WITH_USB: [CapSpec<'static>; SH_CAPS_BASE.len() + 1] = caps_concat(SH_CAPS_BASE, &[USB_RW]);
 
-/// The USB stick's volume, read-write.
-pub(super) const USB_RW: CapSpec = CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::RW,
-    target: MaybeStr::from_bytes(crate::types::USB_VOLUME_PATH), transfer: false, actuator: false, ops: 0,
-};
+/// The USB stick's volume. The shell lends the file of a redirection to the program that fills it; no program is lent the stick
+/// to change it.
+pub(super) const USB_RW: CapSpec = CapSpec::folder(crate::types::USB_VOLUME_PATH, DirRights::ALL);
 
 /// `a` followed by `b`, as one array of exactly that length.
 pub(super) const fn caps_concat<const N: usize>(a: &[CapSpec<'static>], b: &[CapSpec<'static>]) -> [CapSpec<'static>; N] {
@@ -200,10 +245,10 @@ pub(super) const SH_LAUNCHES_KEPT: usize = {
     n
 };
 
-/// The shell's trees after its launches. The root directory ([`ROOT_RO`]) is
+/// The shell's trees after its launches. The root directory ([`ROOT_LENT`]) is
 /// what it opens its paths beneath: it resolves every path the user types.
 /// A redirection or `mkdir` changes only where `/fat` or its scratch covers it.
-pub(super) const SH_TREES: &[CapSpec] = &[FAT_RW, SH_SCRATCH, TASK_VIEW_CAP, ROOT_RO];
+pub(super) const SH_TREES: &[CapSpec] = &[FAT_LENT, SH_SCRATCH, TASK_VIEW_CAP, ROOT_LENT];
 
 pub(super) const SH_CAPS_BASE_KEPT: [CapSpec<'static>; SH_LAUNCHES_KEPT + SH_TREES.len()] = {
     let mut out = [ROOT_RO; SH_LAUNCHES_KEPT + SH_TREES.len()];

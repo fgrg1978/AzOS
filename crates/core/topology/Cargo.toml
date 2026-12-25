@@ -51,6 +51,7 @@ topo-opt-nonscalar-canary = []
 topo-reserved-canary = []
 topo-image-dotdot-canary = []
 issuer-accept-canary = []
+test-signer-anyone-canary = []
 deferred-any-filler-canary = []
 deferred-static-canary = []
 missing-image-silent-canary = []
@@ -100,8 +101,11 @@ narrowed-root-canary = []
 boot-count-wipe-canary = []
 # Host canary: a torn boot counter starts again at 1.
 boot-count-torn-canary = []
-# Host canary: a floor write whose sector read failed rebuilds the sector from zeros.
+# Host canaries of `paired.rs`: a write without a readable current copy starts from zeros; a write goes over the
+# current copy; an erasure leaves the replaced copy as it was.
 floor-write-blind-canary = []
+records-bank-inplace-canary = []
+account-erase-one-bank-canary = []
 # Host canary (tests/host/topology-tests): the name server's row holds the device view too.
 device-view-canary = []
 # Gate canary, never in a real build: `placement::Elastic::commit` changes the
@@ -206,6 +210,9 @@ decision-readers-any-row-canary = []
 decisd-whole-record-region-canary = []
 # Host canary, never in a real build: a `[usb.*]` row's `port` selector matches every port.
 usb-port-ignored-canary = []
+# The built-in `[sensor.NAME]` rows are those of the simulated chips (Kconfig I2C_SIM,
+# crates/drivers/bus/src/i2c.rs), not of the board Kconfig describes.
+sim-sensors = []
 # Host canary, never in a real build: the default topology carries no `[usb.*]` row.
 usb-default-rows-canary = []
 # Boot row `compmgr up` (tools/gate/compmgr_up_row.py), never in a real build: the manager's budget is the
@@ -240,10 +247,15 @@ verdict-only = []
 # scenario that asserts the refusal needs this on. Nothing on a robot does:
 # `kernel/Cargo.toml` wires it to `qemu-demo-grants` and to nothing else.
 cap-refusal-canary = []
-# Grant the autorun row `block.part.1` read/write. Only the gate
+# Grant the autorun row the raw partition of the gate's partitioned image read/write. Only the gate
 # row that boots the partitioned image turns it on (`kernel/Cargo.toml`
 # `disk-part-row`); see `builder.rs`.
 disk-part-row = []
+# Grant the autorun row the gate's data disk by its partition's GUID. Only the
+# gate row that boots with that second disk turns it on.
+disk-data-row = []
+# Grant the autorun row the right to ask a person for a blank disk. Only the gate's installer row.
+disk-install-row = []
 # **A deployment profile, not a canary.** Declares `motor.0`/`motor.1` RW on
 # the `autorun` row — the drivetrain a robot deployment actuates.
 #
@@ -337,6 +349,7 @@ endpoint-transfer-canary = []
 record-objects-any-row-canary = []
 # Host canary, never in a real build: any row may hold the input regions.
 input-regions-any-row-canary = []
+install-target-any-row-canary = []
 # Host canary, never in a real build: an agent row needs no egress limit.
 agent-envelope-canary = []
 # Host canary, never in a real build: every row has the auditor role.
@@ -404,6 +417,8 @@ device-allow-no-reason-canary = []
 # Host canaries, never in a real build: a signed early-floor mark is never honoured / is honoured where the build does not.
 early-floor-ignored-canary = []
 early-floor-always-canary = []
+# Host canary, never in a real build: `ops = ["NAME", ...]` is read and then forgotten.
+topo-ops-names-dropped-canary = []
 # Canary: `EXT4D.ELF`'s row also holds the boot volume's partition; the
 # topology-tests authority row must turn red. Never in a real build.
 ext4d-grant-canary = []

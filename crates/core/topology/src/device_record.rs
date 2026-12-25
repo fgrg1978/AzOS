@@ -3,8 +3,8 @@
 //! The device record: this device's id and the lowest `CONFIG.SIG` counter it
 //! still accepts.
 //!
-//! One sector in the reserved tail past the FAT32 volume
-//! (`kernel/src/reserved_tail.rs` `DEVICE`), which the USB
+//! One sector, kept twice ([`crate::paired`]), in the reserved tail past the FAT32 volume
+//! (`kernel/src/boot/record_pair.rs` `Paired::Device`), which the USB
 //! mass-storage export cannot address. Written from the host by
 //! `tools/sign/device_provision.py` (floor 0) and by the kernel each time it accepts
 //! a `CONFIG.INI` whose signed counter is above the floor.
@@ -293,17 +293,6 @@ pub fn device_sector(old: &[u8; 512], rec: &DeviceRecord) -> [u8; 512] {
     let mut out = if cfg!(feature = "boot-count-wipe-canary") { [0u8; 512] } else { *old };
     out[..DEVICE_RECORD_LEN].copy_from_slice(&rec.encode());
     out
-}
-
-/// The device sector to write for the record `rec`, from the sector as read
-/// (`None`: the read failed). `None` without one: the write is refused rather
-/// than rebuild the sector from zeros, which would clear the boot count.
-pub fn floor_sector(old: Option<&[u8; 512]>, rec: &DeviceRecord) -> Option<[u8; 512]> {
-    match old {
-        Some(old) => Some(device_sector(old, rec)),
-        None if cfg!(feature = "floor-write-blind-canary") => Some(device_sector(&[0u8; 512], rec)),
-        None => None,
-    }
 }
 
 /// The sector with the boot count `count`, the rest as in `old`.

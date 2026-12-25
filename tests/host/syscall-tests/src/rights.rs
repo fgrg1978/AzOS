@@ -4,7 +4,7 @@
 
 use super::harness::{serial, table_handle, UserHandle};
 use crate::ipc_handlers::*;
-use azos_abi::cap::{CapKind, CapPerms};
+use azos_abi::cap::{CapKind, CapPerms, DirRights};
 use azos_abi::error::Status;
 use azos_arch_api::PagePerms;
 use azos_caps::cap::targets::Shm;
@@ -247,6 +247,7 @@ fn the_default_topology_hands_each_row_the_rights_its_flows_need() {
     // lends from a call right of its own (`TERM_JOB_SOURCE`) beside a serving
     // right that is not transferable.
     let serve_and_lend: &[(&str, &[u8])] = &[("INPUTD.ELF", b"endpoint.input"), ("COMPSRV.ELF", b"endpoint.compositor")];
+    let starters = ["autorun", "SH.ELF"];
     let (mut transfers, mut regions, mut serving) = (0, 0, 0);
     for task in topo.tasks() {
         for c in topo.caps_of(task) {
@@ -256,7 +257,11 @@ fn the_default_topology_hands_each_row_the_rights_its_flows_need() {
                 !c.perms.contains(CapPerms::DUP) && !c.perms.contains(CapPerms::TRANSFER),
                 "{who:?}: a row gets DUP and TRANSFER from `transfer = true`, not from its letters"
             );
-            if c.transfer {
+            if let Some(dir) = c.dir_rights().filter(|_| c.transfer) {
+                // `LEND` lends a directory below it to a program the row starts; no message carries one.
+                assert!(starters.contains(&task.name.as_str()), "{who:?}: a row that starts no program lends no directory");
+                assert!(who.1 != "/" || dir == DirRights::VIEW | DirRights::LEND, "{who:?}: the root is looked at and read, {dir:?}");
+            } else if c.transfer {
                 transfers += 1;
                 // A serving server's grant is its own endpoint: `READ` claims it,
                 // the call right (with `DUP` and `TRANSFER`) is what its badged

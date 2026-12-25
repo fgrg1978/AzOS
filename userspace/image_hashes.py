@@ -77,6 +77,8 @@ def main(argv):
     if len(argv) >= 2 and argv[1] == "--check":
         if len(argv) < 4:
             sys.exit("usage: image_hashes.py --check <table.rs> NAME=path.elf ...")
+        if os.environ.get("CI_FAST") == "1":
+            sys.exit(0)  # a fast repeat's kernel starts a program by its name (tools/gate/ci/fast.sh)
         check(argv[2], argv[3:])
     # `--const NAME` names the table (default IMAGE_SHA256) and
     # `--skip-missing` leaves out a NAME=path whose file was not built: the
@@ -100,11 +102,13 @@ def main(argv):
     pairs = []
     for arg in argv[2:]:
         key, sep, value = arg.partition("=")
-        if key in ("--sysimage", "--runtime") and sep:
+        if key == "--stdimage" and sep:
+            if os.path.isfile(value):  # a selection with fewer than two programs on `std` has none
+                paths[key] = value
+        elif key in ("--sysimage", "--runtime") and sep:
             paths[key] = value
         else:
             pairs.append(arg)
-    sysimage = paths.get("--sysimage")
     layouts = {}
     rows = []
     seen = set()
@@ -139,9 +143,10 @@ def main(argv):
         body = ", ".join(f"0x{b:02x}" for b in digest)
         lines.append(f'    ("{name}", [{body}]),')
     lines.append("];")
-    # The sealed system image (Kconfig SHARED_SYSIMAGE, `--sysimage=`): its
-    # digest is never a program's, so it is a constant of its own, which the
-    # kernel compares SYSIMG.ELF with at boot. Every image table carries it.
+    # The sealed system images (Kconfig SHARED_SYSIMAGE, `--sysimage=` and
+    # `--stdimage=`): a digest of theirs is never a program's, so each is a
+    # constant of its own, which the kernel compares the file with at boot.
+    # Every image table carries them. `SHARED_LAYOUT` spans both windows.
     lines.append("#[allow(dead_code)]")
     lines.append("pub const fn image_layout(name: &[u8]) -> Option<((u64, u64, u64), u64)> {")
     lines.append("    match name {")
@@ -149,24 +154,26 @@ def main(argv):
         lines.append(f'        b"{name}" => Some({layout}),')
     lines.extend(["        _ => None,", "    }", "}"])
     if const == "IMAGE_SHA256":
-        for key, symbol in [("--runtime", "RUNTIME_LAYOUT"), ("--sysimage", "SHARED_LAYOUT")]:
-            value = "None"
-            if key in paths:
-                with open(paths[key], "rb") as f:
-                    value = f"Some({image_layout(paths[key], f.read())})"
+        for keys, symbol in [(("--runtime",), "RUNTIME_LAYOUT"), (("--sysimage", "--stdimage"), "SHARED_LAYOUT")]:
+            spans = []
+            for key in keys:
+                if key in paths:
+                    with open(paths[key], "rb") as f:
+                        spans.append(image_layout(paths[key], f.read()))
+            value = f"Some({(min(s[0] for s in spans), max(s[1] for s in spans), max(s[2] for s in spans))})" if spans else "None"
             lines.append("#[allow(dead_code)]")
             lines.append(f"pub const {symbol}: Option<(u64, u64, u64)> = {value};")
         layout = layouts["COMPMGR.ELF"][0] if "COMPMGR.ELF" in layouts else None
         value = f"Some({layout})" if layout is not None else "None"
         lines.append(f"pub const COMPMGR_LAYOUT: Option<(u64, u64, u64)> = {value};")
-        lines.append("/// SHA-256 of SYSIMG.ELF, the sealed system image; `None` without one.")
-        lines.append("#[allow(dead_code)] // read only by a `sysimage` kernel")
-        if sysimage:
-            with open(sysimage, "rb") as f:
-                body = ", ".join(f"0x{b:02x}" for b in hashlib.sha256(f.read()).digest())
-            lines.append(f"pub const SYSIMAGE_SHA256: Option<[u8; 32]> = Some([{body}]);")
-        else:
-            lines.append("pub const SYSIMAGE_SHA256: Option<[u8; 32]> = None;")
+        for key, symbol, file in [("--sysimage", "SYSIMAGE_SHA256", "SYSIMG.ELF"), ("--stdimage", "STDIMAGE_SHA256", "STDIMG.ELF")]:
+            value = "None"
+            if key in paths:
+                with open(paths[key], "rb") as f:
+                    value = f"Some([{', '.join(f'0x{b:02x}' for b in hashlib.sha256(f.read()).digest())}])"
+            lines.append(f"/// SHA-256 of {file}, a sealed system image; `None` without one.")
+            lines.append("#[allow(dead_code)] // read only by a `sysimage` kernel")
+            lines.append(f"pub const {symbol}: Option<[u8; 32]> = {value};")
     text = "\n".join(lines) + "\n"
 
     try:

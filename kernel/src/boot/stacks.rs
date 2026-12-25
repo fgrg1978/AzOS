@@ -42,10 +42,6 @@ pub(crate) fn irq_stack_base(cpu: usize) -> usize {
 }
 
 /// True while the magic word is intact, and for a CPU with no stack.
-#[cfg_attr(
-    not(any(target_arch = "riscv64", feature = "boot-selftests")),
-    expect(dead_code, reason = "stack checks run on RISC-V or in boot self-tests")
-)]
 #[inline]
 pub(crate) fn irq_stack_magic_intact(cpu: usize) -> bool {
     let base = irq_stack_base(cpu);
@@ -68,9 +64,33 @@ pub(crate) fn aarch64_irq_stacks_arm() {
     entry::aarch64::set_irq_stack_bounds(base0, base0 + IRQ_STACK_SIZE);
 }
 
-
-#[cfg(all(target_arch = "aarch64", feature = "boot-selftests"))]
-pub(crate) fn aarch64_irq_stack_intact() -> bool {
-    use azos_arch::{Cpu, ARCH};
-    irq_stack_magic_intact(ARCH.percpu_base())
+// Interrupts stay masked while this CPU's interrupt stack is another word: the entry would run on it.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn irq_stack_overflow_is_seen() {
+        use azos_arch::{Interrupts, ARCH};
+        use core::sync::atomic::{AtomicU64, Ordering};
+        let bottom = AtomicU64::new(0);
+        let state = ARCH.disable_all();
+        let cpu = azos_sched::smp::current_cpu_id();
+        let own = irq_stack_base(cpu);
+        if own == 0 {
+            ARCH.restore(state);
+            return Err("this CPU has no interrupt stack");
+        }
+        let running = irq_stack_magic_intact(cpu);
+        arm_irq_stack(cpu, bottom.as_ptr() as usize);
+        let armed = irq_stack_magic_intact(cpu);
+        bottom.store(!IRQ_STACK_MAGIC, Ordering::Relaxed);
+        let overwritten = irq_stack_magic_intact(cpu);
+        arm_irq_stack(cpu, own);
+        ARCH.restore(state);
+        if !running || !armed {
+            Err("an intact interrupt stack reads as overflowed")
+        } else if overwritten {
+            Err("an overwritten bottom word was not seen")
+        } else {
+            Ok(())
+        }
+    }
 }

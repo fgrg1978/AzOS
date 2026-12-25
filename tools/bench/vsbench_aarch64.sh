@@ -139,7 +139,8 @@ VSBENCH_SMP="${VSBENCH_SMP:-1}"
 # QEMU runs every vCPU on one host thread in turn, so no two harts ever run at
 # once (see `scale_lanes` in userspace/bench/vsbench/src/scale.rs).
 VSBENCH_ICOUNT="${VSBENCH_ICOUNT:-1}"
-ICOUNT_ARGS="-icount shift=0,sleep=off"
+# `-seed`: the guest's random bytes (KASLR, ASLR, the pool) are the same in every counted boot.
+ICOUNT_ARGS="-icount shift=0,sleep=off -seed 1"
 [ "$VSBENCH_ICOUNT" = "1" ] || ICOUNT_ARGS=""
 
 # NOT under $REPO_ROOT root, not under the default `target/.../release` — a
@@ -257,7 +258,8 @@ if [ -n "$VSBENCH_LANES" ]; then
     done
 fi
 
-"$QEMU_RISCV64" -machine virt -nographic -bios default -smp "$VSBENCH_SMP" $ICOUNT_ARGS \
+# The gate's riscv64 hart (Zkr): on the stock one nothing seeds the pool and the entropy lanes are refused.
+QEMU="$QEMU_RISCV64" python3 "$REPO_ROOT/tools/gate/qemu_rv.py" -machine virt -nographic -bios default -smp "$VSBENCH_SMP" $ICOUNT_ARGS \
     -kernel "$R_KERNEL" \
     -global virtio-mmio.force-legacy=false \
     -drive "file=$R_DISK,if=none,format=raw,id=hd0" \
@@ -359,6 +361,7 @@ fi
 # segment, and the Linux initramfs with `ip=` on the same QEMU line. Skipped by
 # `VSBENCH_TCP=0` and by a `VSBENCH_LANES` without `tcp`. The host side runs
 # beside the guest, so these lanes are not bit-exact.
+. "$REPO_ROOT/tools/bench/vsbench_nicq.sh"
 VSBENCH_TCP="${VSBENCH_TCP:-1}"
 VSBENCH_TCP_SMP="${VSBENCH_TCP_SMP:-1}"
 TCP_ICOUNT_ARGS="-icount shift=0,sleep=off"
@@ -379,9 +382,18 @@ tcp_peer_stop() {
     [ -n "$TCP_PEER_PID" ] && { kill "$TCP_PEER_PID" 2>/dev/null; wait "$TCP_PEER_PID" 2>/dev/null; }
     TCP_PEER_PID=""
 }
-trap tcp_peer_stop EXIT
+trap 'tcp_peer_stop; nicq_source_stop' EXIT
 tcp_net_args() { # tcp_net_args <pcap>
     printf '%s' "-netdev user,id=tn0 -device virtio-net-device,netdev=tn0 -object filter-dump,id=tf0,netdev=tn0,file=$1,maxlen=128"
+}
+tcp_wait() { # tcp_wait <pid> <log> <marker regexp> <secs>
+    local i=0
+    while [ "$i" -lt "$4" ]; do
+        tr -d '\r' <"$2" 2>/dev/null | grep -qE "$3" && break
+        grep -aq 'AARCH64-TRAP\] unhandled' "$2" 2>/dev/null && break
+        kill -0 "$1" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
 }
 if [ "$VSBENCH_TCP" = "1" ] && { [ -z "$VSBENCH_LANES" ] || printf ',%s,' "$VSBENCH_LANES" | grep -q ',tcp,'; }; then
     KP_ELF="$BENCH_TARGET/azos-aarch64-product/$A_TRIPLE/release/kernel"
@@ -396,15 +408,6 @@ if [ "$VSBENCH_TCP" = "1" ] && { [ -z "$VSBENCH_LANES" ] || printf ',%s,' "$VSBE
         || die "could not build the aarch64 product kernel — see $WORK/build-aarch64-product.log"
     "$A64_OBJCOPY" -O binary "$KP_ELF" "$KP_IMG" 2>/dev/null
     [ -f "$KP_IMG" ] || die "ELF -> Image conversion failed: $KP_IMG"
-    tcp_wait() { # tcp_wait <pid> <log> <marker regexp> <secs>
-        local i=0
-        while [ "$i" -lt "$4" ]; do
-            tr -d '\r' <"$2" 2>/dev/null | grep -qE "$3" && break
-            grep -aq 'AARCH64-TRAP\] unhandled' "$2" 2>/dev/null && break
-            kill -0 "$1" 2>/dev/null || break
-            i=$((i + 1)); sleep 1
-        done
-    }
     tcp_peer_start azos
     if [ -n "$TCP_PORT" ]; then
         T_DISK="$WORK/disk-aarch64-tcp.img"
@@ -438,6 +441,48 @@ if [ "$VSBENCH_TCP" = "1" ] && { [ -z "$VSBENCH_LANES" ] || printf ',%s,' "$VSBE
         tcp_peer_stop
     fi
     TCP_RAN=1
+fi
+
+# ── The NIC queue pass (tools/bench/vsbench_nicq.sh): the two boots of vsbench_compare.sh's ──
+NQ_LOG="$WORK/azos-aarch64-product-nicq.log"
+NQL_LOG=""
+if nicq_wanted; then
+    NQ_CONFIG="$WORK/nicq-aarch64.config"
+    NQ_IMG="$BENCH_TARGET/azos-aarch64-nicq/kernel.img"
+    nicq_config "$A_CONFIG" "$NQ_CONFIG" || die "could not derive the nicq kernel configuration ($NQ_CONFIG)"
+    ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --select "$NICQ_FEATURES" --out "$NQ_CONFIG.sel" "$NQ_CONFIG")" \
+        && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \
+        KCONFIG_CONFIG="$NQ_CONFIG.sel" \
+        CARGO_TARGET_DIR="$BENCH_TARGET/azos-aarch64-nicq" \
+        $CARGO build --release -p azos_kernel $args \
+        --config 'build.rustflags=["-C","link-arg=-Tarch/aarch64/boot/linker-aarch64.ld"]' \
+        >"$WORK/build-aarch64-nicq.log" 2>&1 ) \
+        || die "could not build the aarch64 kernel of the nicq pass — see $WORK/build-aarch64-nicq.log"
+    "$A64_OBJCOPY" -O binary "$BENCH_TARGET/azos-aarch64-nicq/$A_TRIPLE/release/kernel" "$NQ_IMG" 2>/dev/null
+    [ -f "$NQ_IMG" ] || die "ELF -> Image conversion failed: $NQ_IMG"
+    nicq_boot() { # nicq_boot <log> <done regexp> <cpu> <QEMU arguments>...
+        local log="$1" mark="$2" cpu="$3" pid; shift 3
+        cp "$AZOS_OUT/build/disk-aarch64-vsbench.img" "$log.img"
+        printf 'nicq\n' >"$WORK/lanes-nicq.txt"
+        mcopy -o -i "$log.img" "$WORK/lanes-nicq.txt" ::VSBLANES.TXT || die "could not prepare $log.img"
+        "$QEMU_AARCH64" -M virt,gic-version=3 -cpu "$cpu" -smp "$VSBENCH_TCP_SMP" $TCP_ICOUNT_ARGS -nographic $(nicq_net_args) \
+            -global virtio-mmio.force-legacy=false "$@" \
+            -drive "file=$log.img,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+        pid=$!
+        tcp_wait "$pid" "$log" "$mark" "${WAIT_SECS_TCP:-$((WAIT_SECS * 4))}"
+        kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    }
+    nicq_source_start azos
+    nicq_boot "$NQ_LOG" '\[VSBENCH\] side=azos done' max,pauth=on -kernel "$NQ_IMG" \
+        ${VSBENCH_TCP_AZOS_APPEND:+-append "$VSBENCH_TCP_AZOS_APPEND"}
+    nicq_source_stop
+    if [ "$L_RAN" = 1 ]; then
+        NQL_LOG="$WORK/linux-aarch64-nicq.log"
+        nicq_source_start linux
+        nicq_boot "$NQL_LOG" '\[VSBENCH\] side=linux done|Attempted to kill init' "$LINUX_A_CPU" -kernel "$L_IMG" \
+            -initrd "$WORK/initramfs-aarch64.cpio" -append "rdinit=/init console=ttyAMA0 VSBENCH_LANES=nicq"
+        nicq_source_stop
+    fi
 fi
 
 rc=0
@@ -567,6 +612,7 @@ if [ "$TCP_RAN" = 1 ]; then
     sed 's/^/vsbench-tcp: /' "$WORK/tcp-azos.rows" "$WORK/tcp-linux.rows"
     echo ""
 fi
+if nicq_wanted; then nicq_report "$NQ_LOG" "$NQL_LOG" || rc=1; fi
 echo ""
 if [ "$L_RAN" = 1 ]; then echo "  Logs kept: $R_LOG , $A_LOG , $L_LOG"; else echo "  Logs kept: $R_LOG , $A_LOG"; fi
 

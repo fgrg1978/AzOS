@@ -136,6 +136,12 @@ mod tests {
             (ExitNote::Faulted(FaultKind::Instruction), 4),
             (ExitNote::Faulted(FaultKind::Alignment), 7),
             (ExitNote::Faulted(FaultKind::Debug), 5),
+            (ExitNote::Faulted(FaultKind::Arithmetic), 8),
+            (ExitNote::Faulted(FaultKind::ShadowStack), 11),
+            (ExitNote::Faulted(FaultKind::TagCheck), 11),
+            (ExitNote::Faulted(FaultKind::PointerAuth), 4),
+            (ExitNote::Faulted(FaultKind::HardwareError), 7),
+            (ExitNote::Faulted(FaultKind::LandingPad), if cfg!(target_arch = "aarch64") { 4 } else { 11 }),
             (ExitNote::Limit(LimitKind::Pages), 9),
             (ExitNote::Breach { kind: BreachKind::Syscall, what: 64 }, 31),
             (ExitNote::Stopped { forced: true, reason: StopReason::SUPERVISOR }, 9),
@@ -149,6 +155,18 @@ mod tests {
         }
         // A native exit code is 16 bits; the status keeps its low 8.
         assert_eq!(wexitstatus(wait_status(ExitNote::exited(0x1_0107).code())), 7);
+    }
+
+    /// A note of a later ABI is a death, never a success. Mutation: answer `None` for it, and a crash reads as exit 0.
+    #[test]
+    fn unnamed_note_is_no_exit() {
+        use azos_abi::exit_note::ExitNote;
+        for (word, sig) in [(2u32 << 28 | 7 << 16, 11), (2 << 28 | 68 << 16, 11), (2 << 28 | 129 << 16, 7), (4 << 28 | 9 << 16, 9), (7 << 28, 9), (15 << 28 | 1, 9)] {
+            let c = word as i32;
+            assert!(matches!(ExitNote::from_code(c), ExitNote::Other(_)), "{word:#x} has a name now: take another");
+            let s = wait_status(c);
+            assert!(wifsignaled(s) && !wifexited(s) && wtermsig(s) == sig, "{word:#x}");
+        }
     }
 
     type Step = fn(Result<u32, Status>, bool) -> WaitStep;

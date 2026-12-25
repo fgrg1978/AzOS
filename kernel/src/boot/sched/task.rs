@@ -27,10 +27,13 @@ static TASK_HOOKS: azos_sched::TaskHooks = azos_sched::TaskHooks {
     fork: azos_ipc::task_fork_grant,
 };
 
-/// The new image takes neither the old one's mappings nor their leases, nor its handle mask, nor the calls it had accepted.
+/// The new image takes neither the old one's mappings nor their leases, nor its handle mask, nor the calls it had accepted, nor the
+/// module it had verified.
 fn task_execed(tid: u32, old_root: usize) {
     azos_caps::cap_store::forget_handle_mask(tid);
     azos_ipc::task_exec(tid, old_root);
+    #[cfg(any(feature = "lx-server", feature = "az-modules"))]
+    azos_syscall::module_ops::module_host_execed(tid);
     azos_syscall::file_lease::image_replaced(tid);
 }
 

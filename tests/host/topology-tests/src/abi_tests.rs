@@ -35,7 +35,7 @@ fn abi_is_per_row_native_by_default() {
 /// kind: the GPIO row parses.
 #[test]
 fn a_linux_row_with_a_hardware_capability_is_refused() {
-    let ok = b"format = 1\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"node\", target = \"/fat\", perm = \"rw\" }, { kind = \"node\", target = \"L.ELF\", perm = \"x\" } ]\n";
+    let ok = b"format = \"1.31\"\n[task.L.ELF]\nabi = \"linux\"\ncaps = [ { kind = \"node\", target = \"/fat\", perm = \"lrw\" }, { kind = \"node\", target = \"L.ELF\", perm = \"x\" } ]\n";
     let mut topo = Topology::empty();
     parse_caps(ok, &mut topo).unwrap();
     assert_eq!(topo.abi_of(b"L.ELF"), PersonalityId::LINUX);

@@ -5,6 +5,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -63,9 +64,7 @@ fn main() -> ! {
     let mut file = [0u8; FILE_MAX];
     let public = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok();
     let admin = sys::inspect_map(azos_abi::cap::SHM_INSPECT_ADMIN).ok();
-    // SAFETY: the mappings live as long as the task, read-only, and the kernel
-    // writes them only with aligned 64-bit stores.
-    let tree = public.and_then(|p| unsafe { Inspector::from_mapped(p, admin) }.ok()).filter(|t| t.has_admin());
+    let tree = public.and_then(|p| Inspector::from_words(p, admin).ok()).filter(|t| t.has_admin());
     if tree.is_none() {
         let _ = sys::console_write(sys::STDOUT, b"[decisd] no admin introspection region: it answers as if the kernel held no decision\n");
     }

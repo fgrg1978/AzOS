@@ -3,10 +3,12 @@
 # block: GLOB<TAB>SUBSYSTEM; the most specific glob decides (maintainers_lint.py)
 crates/drivers/{block,nvme,scsi}/**	block
 tests/host/nvme-tests/**	block
-kernel/src/boot/{boot_disk,blk_ktests}.rs	block
-tests/host/scsi-tests/**	block
+kernel/src/boot/{boot_disk,boot_part,blk_ktests,install_target}.rs	block
+tests/host/{scsi,install}-tests/**	block
+userspace/{lib,services}/install/**	block
 Documentation/storage.md	block
 tools/image/{make_parted_disk,fat_damage_image,blklog_crash_image}.py	block
 tools/gate/rows/block.{sh,tsv,d/**}	block
+tools/gate/install_row.py	block
 tools/gate/ci/area/block.sh	block
 tools/lint/areas/block/**	block

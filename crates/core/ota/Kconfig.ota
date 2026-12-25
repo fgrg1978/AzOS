@@ -123,7 +123,7 @@ config KEY_ROTATION
       the embedded key at every boot; once the set is replayed, a signer it no
       longer trusts is reported and recorded, not stopped: a retired key still
       signs microcode a booting unit applies until it is reflashed. The ring-3 stager
-      (pkgd, `pkg update`) verifies update bundles with its own embedded key,
+      (pkgd, `azpkg update`) verifies update bundles with its own embedded key,
       not the set: after a rotation it stages nothing signed by the new key,
       and still stages a bundle signed by the retired one, which the kernel's
       switch (it follows the set) then refuses; the topology, package and index keys are
@@ -172,7 +172,11 @@ choice
       the higher of the two, so replacing BOOTMETA no longer lowers it.
       With KEY_ROTATION the key set's epoch, module epoch and sequence
       floors are held the same way, each in its own index, and a record
-      past 64 is refused.
+      past 64 is refused. The kernel version floor, the newest issue date
+      and the module floors do not fit a bit field: they are kept in
+      /FLOORS.A and /FLOORS.B, and an extend index vouches for the two
+      files, so an older volume written back is refused until the signed
+      recovery slot repairs it (`ota bootmeta repair`).
 
       Each index is in the owner hierarchy with an empty auth value, and
       only a policy writes it: NV_SetBits while the PCRs of

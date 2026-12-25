@@ -28,7 +28,7 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
-// The counter is read per ISA (`rdtime`, `scale_ticks`): an ISA with no branch stops the build.
+// The counter is read per ISA (`rdtime`): an ISA with no branch stops the build.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("latbench: no counter for this ISA (riscv64, aarch64, x86_64)");
 
@@ -38,38 +38,16 @@ use sys::dev::{Ep, MotorCall, MotorClient, Regs, SensorCall, SensorClient};
 /// Iterations per batch: enough that the 100 ns tick granularity is noise, few enough for TCG.
 const N: u64 = 2000;
 
-/// CLINT mtime frequency on QEMU virt (RISC-V); `scale_ticks` covers aarch64 and x86_64.
-// arch-only: riscv64's fixed rate; the other ISAs read theirs (`counter_hz`).
-#[cfg(target_arch = "riscv64")]
-const TIMER_HZ: u64 = 10_000_000;
-
-/// Counter ticks → nanoseconds, integer-only: `ticks * 1e9 / hz / iters`.
-///
-/// The frequency is per ISA: `TIMER_HZ` on RISC-V, `CNTFRQ_EL0` read at EL0 on aarch64 (1 GHz
-/// under QEMU `-cpu max`; RISC-V's 10 MHz made every aarch64 figure 100x too high). x86_64 has
-/// no architectural TSC rate ring 3 can read: its ticks are the kernel clock's (see `rdtime`),
-/// at the rate the vDSO publishes.
+/// Counter ticks to nanoseconds per iteration.
 #[inline(always)]
 fn scale_ticks(ticks: u64, iters: u64) -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    { ticks * (1_000_000_000 / TIMER_HZ) / iters }
     // u128: at 1 GHz, `ticks * 1e9` overflows u64 after ~18 s of ticks.
-    #[cfg(not(target_arch = "riscv64"))]
-    { (ticks as u128 * 1_000_000_000 / counter_hz().max(1) as u128 / iters.max(1) as u128) as u64 }
+    (ticks as u128 * 1_000_000_000 / counter_hz().max(1) as u128 / iters.max(1) as u128) as u64
 }
 
-/// The rate of the counter `rdtime` reads.
-// arch-only: riscv64 scales by its fixed TIMER_HZ instead.
-#[cfg(target_arch = "aarch64")]
+/// The rate of what `rdtime` reads: the counter's, as the vDSO's scale gives it. x86_64's `rdtime` is already the kernel's clock.
 fn counter_hz() -> u64 {
-    let hz: u64;
-    unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
-    hz
-}
-// arch-only: riscv64 scales by its fixed TIMER_HZ instead.
-#[cfg(target_arch = "x86_64")]
-fn counter_hz() -> u64 {
-    sys::vdso_timebase_hz()
+    if cfg!(target_arch = "x86_64") { sys::vdso_timebase_hz() } else { sys::vdso_counter_hz() }
 }
 
 #[inline(always)]
@@ -79,7 +57,7 @@ fn rdtime() -> u64 {
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
     #[cfg(target_arch = "aarch64")]
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
+    unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
     // x86_64: the TSC converted to the kernel clock's ticks with the conversion the vDSO publishes,
     // which libsys's `uptime` reads in ring 3 (no trap while the counter is native).
     #[cfg(target_arch = "x86_64")]
@@ -112,10 +90,14 @@ fn report(label: &[u8], ticks: u64) {
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
+    if counter_hz() == 0 {
+        sys::print(b"[LATBENCH] REFUSED: the kernel publishes no counter rate\n");
+        sys::exit(1);
+    }
     sys::println(b"[LATBENCH] Starting - measuring ring-3 syscall latency");
 
     // The two capabilities the hit lanes resolve; a missing one ends the run before `DONE`.
-    let imu_ep = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_TYPE_IMU as u32);
+    let imu_ep = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_INSTANCE_IMU as u32);
     let left_ep = sys::dev::lookup(sys::dev::key::MOTOR, 0);
     let (Some(imu_ep), Some(left_ep)) = (imu_ep, left_ep) else {
         sys::println(b"[LATBENCH] FATAL no sensor.0 or motor.0 endpoint to resolve");

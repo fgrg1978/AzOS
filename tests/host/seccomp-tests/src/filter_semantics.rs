@@ -28,6 +28,20 @@ fn an_enabled_filter_allows_only_what_it_lists() {
     assert!(!f.is_allowed(0), "0 is not a free pass");
 }
 
+/// Host keys go past 31. Canary `filter-iface-one-word`: key 32 is written over key 0, and 33 lets key 1 through.
+#[test]
+fn iface_33_not_iface_1() {
+    use crate::filter::{FilterVerdict, FILTER_IFACE_KEYS};
+    let mut f = SyscallFilter::disabled();
+    f.enabled = true;
+    f.allow_iface(33);
+    f.allow_iface(FILTER_IFACE_KEYS);
+    for key in 0..=FILTER_IFACE_KEYS {
+        assert_eq!(f.iface_listed(key), key == 33, "key {key}");
+        assert_eq!(f.iface_verdict(key) == FilterVerdict::Allow, key == 33, "key {key}");
+    }
+}
+
 /// `allow()` drops silently once the array is full. For a **whitelist**
 /// that is the safe direction — a dropped entry is a denied syscall, not
 /// a granted one — but only because the guard is there at all.
@@ -191,13 +205,13 @@ fn the_audit_byte_and_the_bitmap_moved_nothing() {
     assert_eq!(offset_of!(SyscallFilter, count), count);
     assert_eq!(offset_of!(SyscallFilter, audit), count + 1);
     assert_eq!(offset_of!(SyscallFilter, bits), bits);
-    // The interfaces word (kernel-hosted endpoints the image may call) is
+    // The interface words (kernel-hosted endpoints the image may call) are
     // appended after the bitmap: the other fields did not move.
     assert_eq!(offset_of!(SyscallFilter, ifaces), bits + 84);
-    // The op classes (one byte per kind) follow the interfaces word.
-    assert_eq!(offset_of!(SyscallFilter, ops), bits + 84 + 4);
-    assert_eq!(size_of::<SyscallFilter>(), bits + 84 + 4 + 2 * azos_abi::invoke::OP_KINDS);
+    // The op classes (16 bits per kind) follow the interface words.
+    assert_eq!(offset_of!(SyscallFilter, ops), bits + 84 + 8);
+    assert_eq!(size_of::<SyscallFilter>(), bits + 84 + 8 + 2 * azos_abi::invoke::OP_KINDS);
     if n == 128 {
-        assert_eq!(size_of::<SyscallFilter>(), 380, "the default's size, named in filter.rs");
+        assert_eq!(size_of::<SyscallFilter>(), 384, "the default's size, named in filter.rs");
     }
 }

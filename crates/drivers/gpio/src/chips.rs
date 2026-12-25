@@ -4,7 +4,7 @@
 
 use crate::gpio::{self, GpioDir};
 use crate::instances::Instances;
-pub use crate::instances::{DeviceId, Lease, RegisterError, UnregisterError};
+pub use crate::instances::{Arena, DeviceId, DeviceState, Lease, RegisterError, UnregisterError};
 
 /// The op did not take. The pin is not an output, the stop holds it, the read was refused, or the controller is not bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +18,24 @@ pub trait GpioChip: Sync {
     /// Drive output `pin` to the low bit of `level`.
     fn write(&self, pin: u32, level: u32) -> Result<(), Fault>;
     fn set_dir(&self, pin: u32, dir: GpioDir) -> Result<(), Fault>;
+    /// The levels of lines `first..first + n` at one instant, `first` in bit 0. A controller that would need two accesses refuses.
+    fn read_lines(&self, _first: u32, _n: u32) -> Result<u32, Fault> {
+        Err(Fault)
+    }
+    /// Drive lines `first..first + n`, all outputs, to the bits of `levels` in one access: nobody outside sees some of them changed.
+    fn write_lines(&self, _first: u32, _n: u32, _levels: u32) -> Result<(), Fault> {
+        Err(Fault)
+    }
     /// `true` when an op may block, such as a bus transfer that waits. `false` means every op is a bounded register access, so an io_ring pass can serve the pins. A controller that sleeps is reached only by the typed call.
     fn may_sleep(&self) -> bool;
+}
+
+/// The bits of lines `first..first + n` of a controller with `pins` lines, at most a word of them.
+pub fn line_mask(first: u32, n: u32, pins: u32) -> Result<u32, Fault> {
+    if n == 0 || pins > u32::BITS || first.checked_add(n).is_none_or(|end| end > pins) {
+        return Err(Fault);
+    }
+    Ok((u32::MAX >> (u32::BITS - n)) << first)
 }
 
 struct Board;
@@ -57,6 +73,29 @@ pub fn chip(ctrl: u32) -> Option<Lease<'static, dyn GpioChip>> {
 
 pub fn register(dev: DeviceId, ctrl: &'static dyn GpioChip) -> Result<u32, RegisterError> {
     CHIPS.register(dev, ctrl)
+}
+
+/// [`register`] with the chip's state in the driver's `arena`, reset: a chip with nothing to bring up.
+pub fn register_in<T: GpioChip + DeviceState, const M: usize>(dev: DeviceId, arena: &'static Arena<T, M>) -> Result<u32, RegisterError> {
+    register_in_with(dev, arena, |_| Ok(()))
+}
+
+/// [`register_in`] with the driver's bring-up `init` on the reset place; ops reach the chip only after it succeeds.
+pub fn register_in_with<T: GpioChip + DeviceState, E: From<RegisterError>, const M: usize>(
+    dev: DeviceId,
+    arena: &'static Arena<T, M>,
+    init: impl FnOnce(&'static T) -> Result<(), E>,
+) -> Result<u32, E> {
+    CHIPS.register_in(dev, arena, |chip| chip, init)
+}
+
+/// [`unregister`], and the chip's place in `arena` is free after it.
+pub fn unregister_in<T: GpioChip + DeviceState, const M: usize>(
+    dev: DeviceId,
+    arena: &'static Arena<T, M>,
+    patience: &mut dyn FnMut() -> bool,
+) -> Result<u32, UnregisterError> {
+    CHIPS.unregister_in(dev, arena, patience, |_| ())
 }
 
 /// Drop `dev`'s controller once in-flight ops finish, and return the number it had. `patience` is polled until those ops leave.

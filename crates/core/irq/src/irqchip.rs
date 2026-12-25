@@ -53,7 +53,9 @@ pub fn select_aia(aplic_base: usize, aplic_num_sources: u32, imsic: GroupLayout)
     IMSIC_NUM_IDS.store(imsic.num_ids, Ordering::Relaxed);
     MSI_PENDING.set_limit(imsic.num_ids.saturating_add(1));
     IMSIC_STRIDE.store(imsic.hart_stride, Ordering::Relaxed);
-    let first = aplic_num_sources + 1;
+    // Source n is identity n.
+    let next = aplic_num_sources + 1;
+    let first = next + imsic::reserve_ipi(next, MSI_PENDING.limit());
     IMSIC_DOMAIN.pool.open(first, MSI_PENDING.limit().min(azos_limits::IRQ_DESC_MAX as u32).saturating_sub(first));
     AIA.store(true, Ordering::Release);
 }
@@ -64,7 +66,7 @@ pub fn is_aia() -> bool {
 }
 
 /// S-domain APLIC MMIO base when AIA is selected. Boot maps the 32 KiB before [`init_aia_domain`].
-/// The kernel reaches its own IMSIC file through CSRs only.
+/// The kernel reaches its own IMSIC file through CSRs.
 pub fn aplic_mmio_base() -> Option<usize> {
     if is_aia() {
         Some(APLIC_BASE.load(Ordering::Relaxed))
@@ -355,7 +357,7 @@ pub fn user_msi_owned(id: u32) -> bool {
 /// AIA only. Address a device writes so the identity becomes pending in `hart`'s S-level IMSIC file.
 pub fn msi_target_addr(hart: u32) -> Option<u64> {
     if is_aia() {
-        Some(imsic_group().msi_target_addr(hart) as u64)
+        azos_arch::irq::imsic_file(hart).map(|f| f.addr)
     } else {
         None
     }

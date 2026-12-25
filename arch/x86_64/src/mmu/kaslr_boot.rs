@@ -5,7 +5,7 @@
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_HW};
 
-use super::kaslr::{fill_image_pd, first_block, recorded_slide, set_boot_result, LAYOUT};
+use super::kaslr::{fill_image_pd, first_block, recorded_slide, set_boot_result, LAYOUT, BOOT_SEED};
 use super::{set_image_slide, KERNEL_VA_OFFSET};
 
 const P: u64 = 1;
@@ -89,6 +89,7 @@ pub unsafe fn boot(
         Ok(p) => p,
         Err(c) => return Err(Failure::Refused(c)),
     };
+    BOOT_SEED.keep(entropy);
     if plan.bits == 0 {
         // `probe` with no seed: the image stays at its link address.
         set_boot_result(0, sources);

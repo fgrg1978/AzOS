@@ -38,6 +38,8 @@ dirty-fault-ignored-canary = ["azos_arch_api/dirty-fault-ignored-canary"]
 dirty-fault-cow-canary = ["azos_arch_api/dirty-fault-cow-canary"]
 store-flag-hw-only-canary = ["azos_arch_api/store-flag-hw-only-canary"]
 its-skip-mapti = []
+# `its_layout.rs`, pulled by path: every function goes to the first ITS.
+its-first-only-canary = []
 its-baser-no-readback-canary = []
 its-devid-skip-canary = []
 its-free-before-sync-canary = []

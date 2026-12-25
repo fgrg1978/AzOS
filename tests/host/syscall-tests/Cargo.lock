@@ -56,6 +56,7 @@ dependencies = [
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -65,7 +66,6 @@ dependencies = [
 name = "azos_arch_riscv64"
 version = "0.1.0"
 dependencies = [
- "azos_abi",
  "azos_arch_api",
  "azos_common",
  "azos_limits_core",
@@ -81,6 +81,7 @@ dependencies = [
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
+ "azos_uefi",
 ]
 
 [[package]]
@@ -207,6 +208,10 @@ dependencies = [
  "azos_input_wire",
  "azos_limits_drivers",
 ]
+
+[[package]]
+name = "azos_fdt_write"
+version = "0.1.0"
 
 [[package]]
 name = "azos_fuzz_replay"
@@ -399,6 +404,13 @@ dependencies = [
  "azos_limits_core",
  "azos_percpu",
  "azos_rings",
+]
+
+[[package]]
+name = "azos_uefi"
+version = "0.1.0"
+dependencies = [
+ "azos_fdt_write",
 ]
 
 [[package]]
@@ -751,6 +763,7 @@ dependencies = [
  "azos_decision",
  "azos_devif",
  "azos_dma",
+ "azos_drv_api",
  "azos_limits",
  "azos_trace",
  "cap_test_sync",
@@ -815,6 +828,7 @@ dependencies = [
  "azos_common",
  "azos_crypto",
  "azos_decision",
+ "azos_drv_api",
  "azos_limits",
  "azos_rings",
  "beh_test_drivers",

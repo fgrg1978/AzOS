@@ -169,7 +169,7 @@ the kernel can host, which are the rows of `IFACES`:
 | `Entropy` | `entropy` | none |
 | `LinkKey` | `linkkey` | none |
 | `Keys` | `keys` | none |
-| `Power` | `power` | none |
+| `Power`, `EnergyPolicy` | `power` | none (targets `power`, `energypolicy`) |
 | `PowerAssert` | `power_assert` | none (target `powerassert`) |
 | `Authority` | `authority` | none |
 | `Flight`, `Behavior`, `Config`, `Ota` | `families` | none |
@@ -182,14 +182,14 @@ the kernel can host, which are the rows of `IFACES`:
 | `Pwm` | `pwm` | `pwm.<channel>` |
 | `Motor` | `motor` | `motor.<wheel>` |
 | `Sensor` | `sensor` | `sensor.<type>` |
-| `Block` | `block` | `block.part.<n>` |
+| `Block` | `block` | `block.gpt.<GUID>`, `block.install_target` |
 | `Clock` | `clock` | none |
 | `Vm`, `Vcpu` | `vm` | `vm.<n>`, `vcpu.<n>.<k>` |
 | `Net` | `net` | none |
 | `Display` | `display` | `display.<connector>` |
 | `MemCtl` | `memctl` | none |
 | `Sound` | `sound` | `sound.<device>`; the ring-3 audio server serves it on `endpoint.audio` |
-| `Volume` | `volume` | `volume.<n>` (0 the boot volume, `p` the row on partition `p`) |
+| `Volume` | `volume` | `volume.<n>` (0 the boot volume, `n` the topology's `n`-th volume row) |
 | `Frame` | `frame` | `frame.<camera>` |
 | `time` endpoint | `time` | none |
 
@@ -202,6 +202,7 @@ The interfaces only a ring-3 task serves, which have no `IFACES` row:
 | `VmCtl` | `vmctl` | `VMMD.ELF`, on `endpoint.vmctl` |
 | `Infer` | `infer` | the inference service, on `endpoint.infer` |
 | `Input` | `input` | `INPUTD.ELF`, on `endpoint.input` |
+| `Acpi` | `acpi` | reserved for the ACPI namespace service, on `endpoint.acpi`: no image serves it yet |
 
 `fs` holds the file protocol, `Node` (an open file) and `Dir` (a directory).
 The kernel serves its ops as the `SYS_INVOKE` ops of a `Cap<File>` and a

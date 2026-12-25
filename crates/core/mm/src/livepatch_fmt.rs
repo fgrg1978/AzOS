@@ -137,6 +137,10 @@ pub enum Reason {
     /// The build keeps no epoch floor it may trust this boot
     /// (`azos_ota::ota_floor`): no blob is judged.
     NoFloor = 18,
+    /// A redirect failed and the unwind could not put back an entry written
+    /// before it: that entry still jumps to its body, which stays in the pool,
+    /// and the patch keeps its claim ([`SLOT_STUCK`]).
+    UndoStuck = 19,
 }
 
 impl Reason {
@@ -167,6 +171,7 @@ impl Reason {
             Reason::NoAlias => "no-text-writer",
             Reason::GraceMissed => "grace-missed",
             Reason::NoFloor => "no-floor",
+            Reason::UndoStuck => "undo-stuck",
         }
     }
 
@@ -643,6 +648,8 @@ pub const SLOT_FREE: u8 = 0;
 pub const SLOT_BUSY: u8 = 1;
 /// In force.
 pub const SLOT_LIVE: u8 = 2;
+/// A failed apply whose unwind left entries jumping to its bodies: claimed for good.
+pub const SLOT_STUCK: u8 = 3;
 
 /// The entries one patch has claimed: taken before a byte is written, so two
 /// applies that name the same function cannot both pass the entry check and
@@ -665,6 +672,20 @@ impl Claim {
     pub fn holds_any(&self, sites: &[u64]) -> bool {
         self.state != SLOT_FREE && self.sites[..self.n as usize].iter().any(|s| sites.contains(s))
     }
+
+    /// The slot once a failed apply's unwind ran: free only when no entry was left jumping to the patch.
+    pub fn after_unwind(self, stuck: usize) -> Claim {
+        if stuck == 0 {
+            Claim::EMPTY
+        } else {
+            Claim { state: SLOT_STUCK, ..self }
+        }
+    }
+}
+
+/// Put back the entries `rec` redirected, last first, each tried whatever the others answered. How many `restore` refused.
+pub fn unwind(rec: &[Saved], mut restore: impl FnMut(&Saved) -> Result<(), Reason>) -> usize {
+    rec.iter().rev().filter(|s| restore(s).is_err()).count()
 }
 
 /// How [`x86_bp_sequence`] ended.

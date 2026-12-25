@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The AzOS multicall tool image: echo, cat, ls, ps, inspect, log, wc, args, spin, yes, sleep, true, false, host, ntp, vm, beep, input, window, dispatched on argv[0]. Excluded from workspace; built standalone."
+description = "The AzOS multicall tool image: echo, cat, ls, ps, inspect, log, wc, args, spin, hold, yes, sleep, true, false, host, ntp, vm, beep, input, window, dispatched on argv[0]. Excluded from workspace; built standalone."
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }

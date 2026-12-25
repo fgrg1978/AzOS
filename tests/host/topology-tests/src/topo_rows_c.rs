@@ -463,6 +463,51 @@ fn a_usb_row_can_name_the_root_port_of_an_on_board_device() {
 }
 
 #[test]
+fn usb_row_names_a_transport() {
+    let row = |more: &str| format!("[usb.bridge]\nvid = \"152d\"\npid = \"0578\"\n{more}");
+    let minor = azos_topology::minors::Minor::UsbTransport.number();
+    let read = |minor: u16, body: String| parse_with(SCHED, leak(format!("format = \"1.{minor}\"\n{body}")));
+    const ALLOW: &str = "authorize = \"allow\"\ntransport = \"bulk-only\"\n";
+    let (t, r) = read(minor, row(ALLOW));
+    assert_eq!((r, round_trip(&t)), (Ok(()), None));
+    assert!(t.usb_rules()[0].bulk_only);
+    assert!(!read(minor, row("authorize = \"allow\"\n")).0.usb_rules()[0].bulk_only);
+    assert!(read(minor - 1, row(ALLOW)).1.is_err(), "an older format does not have it");
+    assert_eq!(read(minor, row(&ALLOW.replace("bulk-only", "attached"))).1, Err(ParseError::UnknownEnumValue));
+    // Said of a device that is refused, or of every disk.
+    for body in [row(&ALLOW.replace("allow", "deny")), format!("[usb.disks]\nclass = 8\n{ALLOW}")] {
+        assert_eq!(read(minor, body).1, Err(bad(RowKind::Usb)));
+    }
+}
+
+#[test]
+fn usb_row_names_a_controller() {
+    let row = |name: &str, hc: &str| format!("[usb.{name}]\nport = 1\nhc = \"{hc}\"\nauthorize = \"allow\"\n");
+    let minor = azos_topology::minors::Minor::UsbHc.number();
+    let read = |body: String| parse_with(SCHED, leak(format!("format = \"1.{minor}\"\n{body}")));
+    let (t, r) = read(row("a", "pci:02.0/00.0") + &row("b", "mmio:0x1f00200000"));
+    assert_eq!((r, round_trip(&t)), (Ok(()), None));
+    assert_eq!((t.usb_rules()[0].hc.as_str(), t.usb_rules()[1].hc.as_str()), ("pci:02.0/00.0", "mmio:0x1f00200000"));
+    assert_eq!(read(row("a", "pci:02.0") + &row("b", "pci:02.0")).1, Err(ParseError::Admission(AdmissionError::DuplicateRow(RowKind::Usb))));
+    // One spelling only, or a row would silently name nothing.
+    for hc in ["", "pci:", "pci:2.0", "pci:02.0/", "pci:20.0", "pci:02.8", "pci:0A.0", "pci:00:02.0", "mmio:0x", "mmio:0x0", "mmio:0x1F0", "mmio:1f0", "usb1", "pci:00.0/00.0/00.0/00.0/00.0/00.0/00.0/00.0/00.0"] {
+        assert!(!azos_topology::usb_controller_ok(hc.as_bytes()), "{hc}");
+        assert!(read(row("a", hc)).1.is_err(), "{hc}");
+    }
+}
+
+#[test]
+fn usb_controller_key_needs_its_minor() {
+    use azos_topology::minors::Minor;
+    let n = Minor::UsbHc.number();
+    let read = |minor: u16| {
+        let src: &'static str = Box::leak(format!("format = \"1.{minor}\"\n[usb.a]\nhc = \"pci:02.0\"\nauthorize = \"allow\"\n").into_boxed_str());
+        azos_topology::parse_caps(src.as_bytes(), &mut Topology::empty())
+    };
+    assert_eq!((read(n - 1), read(n)), (Err(ParseError::UnknownField), Ok(())));
+}
+
+#[test]
 fn the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything() {
     let t = azos_topology::default_minimal();
     if azos_limits::USB_SMSC95XX {

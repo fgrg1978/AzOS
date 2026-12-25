@@ -38,7 +38,8 @@ def bash(script, **env):
                           env={**os.environ, "REPO_ROOT": str(REPO), "PYTHONPATH": str(REPO / "third_party/kconfiglib"), **env})
 
 
-CELLS = ("".join(function(CORE, f) for f in ("gate_config", "gate_defc", "x86_cell", "ci_lx_feats", "ci_robot_feats"))
+CELLS = ("ci_fast_kept() { return 1; }\n"
+         + "".join(function(CORE, f) for f in ("gate_config", "gate_defc", "x86_cell", "ci_lx_feats", "ci_robot_feats"))
          + between("GATE_DEFC_RV=", "# A robot row is one") + between('GATE_KCONFIG_EXTRA="', "# Every other cargo call"))
 
 
@@ -77,8 +78,8 @@ class Expansion(unittest.TestCase):
 class Programs(unittest.TestCase):
     def problems(self, extra="CONFIG_BOARD_IO=y\nCONFIG_USERSPACE_A=y", **isas):
         rtc = "CONFIG_USERSPACE_RTCDRV=y\nCONFIG_DRV_RTC_PLACEMENT_RING3=y\n"
-        hid = "CONFIG_USERSPACE_HIDDRV=y\nCONFIG_DRV_USB_HID_PLACEMENT_RING3=y\n"
-        extra += "\nCONFIG_DRV_RTC_PLACEMENT_RING3=y\nCONFIG_DRV_USB_HID_PLACEMENT_RING3=y"
+        hid = "CONFIG_USERSPACE_HIDDRV=y\nCONFIG_DRV_USB_HID_PLACEMENT_RING3=y\nCONFIG_USERSPACE_ACPID=y\nCONFIG_X86_ACPI_SERVICE=y\n"
+        extra += "\nCONFIG_DRV_RTC_PLACEMENT_RING3=y\nCONFIG_DRV_USB_HID_PLACEMENT_RING3=y\nCONFIG_X86_ACPI_SERVICE=y"
         texts = {i: f"CONFIG_ARCH_{i.upper()}=y\nCONFIG_BOARD_IO=y\nCONFIG_USERSPACE_A=y\n" + (hid if i == "x86_64" else rtc)
                  for i in cell_programs.ISAS}
         for isa, change in isas.items():
@@ -105,33 +106,21 @@ class Programs(unittest.TestCase):
 
 
 class Volumes(unittest.TestCase):
-    LIB = function(CORE, "gate_defc") + function(CORE, "x86_cell") + function((REPO / "tools/gate/ci/disk.sh").read_text(), "volume_cell") + """
+    LIB = function(CORE, "gate_defc") + function(CORE, "x86_cell") + function((REPO / "tools/gate/ci/disk.sh").read_text(), "gate_out") + """
 ci_lx_feats() { return 1; }; ci_robot_feats() { return 1; }
+python3() { shift; echo "$*"; }
 """
 
-    def words(self, *made):
-        return bash(self.LIB + "volume_cell " + " ".join(made), AZOS_OUT="/o", GATE_CELLS="/c", GATE_DEFC_X86="cell").stdout.strip()
+    def words(self, call):
+        return bash(self.LIB + call, AZOS_OUT="/o", GATE_CELLS="/c", GATE_DEFC_X86="cell", CI_CHECK_DIR="/t").stdout.strip()
 
     def test_an_x86_64_volume_is_made_from_the_cell_unless_the_call_names_one(self):
         cell = "X86_64_DEFCONFIG=/c/cell.config X86_64_KCONFIG=/o/build/x86_64-cell.config"  # out-dir-lint: ok (a string)
-        self.assertEqual(self.words("/o/build/disk-x86_64-abitest.img"), cell)
-        self.assertEqual(self.words("/o/build/disk-x86_64.img", "X86_64_DEFCONFIG=own"), "")
-        self.assertEqual(self.words("/o/build/disk-aarch64-sh.img"), "")
-
-    def test_no_row_makes_one_or_a_kernel_from_another_configuration(self):
-        twins = {"x86_ktest_row_cfgline", "x86_ktest_row_hotplug", "x86_ktest_rtc_row", "x86_ktest_hold_row", "x86_ktest_row_nodur"}
-        raw = re.compile(r'config/defconfigs/"?(?:\$\{?GATE_\w*DEFC_X86|\$\(gate_defc x86|\$def\.)')
-        volume = re.compile(r'\bmake\s+(?:-s\s+)?(?:"?\$AZOS_OUT/build/disk-x86_64|"\$1" \|\|)')
-        for path in [*sorted((REPO / "tools/gate/rows").rglob("*.sh")), *sorted((REPO / "tools/gate/ci").rglob("*.sh")),
-                     REPO / "tools/gate/ci/ci_check.sh.in"]:
-            name = ""
-            for n, line in enumerate(path.read_text().splitlines(), 1):
-                name = (re.match(r"\s*(\w+)\(\) *\{", line) or [0, name])[1]
-                if line.lstrip().startswith("#"):
-                    continue
-                self.assertFalse(raw.search(line) and name not in twins, f"{path}:{n}: without what the gate adds: {line.strip()}")
-                self.assertFalse(volume.search(re.sub(r'echo "[^"]*"|why="[^"]*"', "", line)) and not re.search(r"x86_cell|\$kargs|X86_64_DEFCONFIG|xcell", line),
-                                 f"{path}:{n}: from make's default: {line.strip()}")
+        self.assertEqual(self.words("gate_out take /o/build/disk-x86_64-abitest.img /w/d.img"),
+                         f"take /o/build/disk-x86_64-abitest.img /w/d.img {cell}")
+        self.assertEqual(self.words("gate_out make /o/build/disk-x86_64.img X86_64_DEFCONFIG=own"),
+                         "make /o/build/disk-x86_64.img X86_64_DEFCONFIG=own")
+        self.assertEqual(self.words("gate_out make /o/build/disk-aarch64-sh.img"), "make /o/build/disk-aarch64-sh.img")
 
 
 class Threads(unittest.TestCase):

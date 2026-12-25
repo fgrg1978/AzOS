@@ -21,6 +21,9 @@ static GROWING: AtomicBool = AtomicBool::new(false);
 /// word a slot. Written with `owner_key`, under the table lock ([`set_owner`], [`disown`]).
 static OWNERS: [AtomicU32; MAX_MEMOBJS] = [const { AtomicU32::new(0) }; MAX_MEMOBJS];
 
+/// The share each slot's object counts in, 0 for a free slot. Written with [`OWNERS`].
+static SHARES: [AtomicU64; MAX_MEMOBJS] = [const { AtomicU64::new(0) }; MAX_MEMOBJS];
+
 pub(super) struct Objects {
     segments: [Option<&'static mut [MemObj]>; SEGMENTS],
     made: usize,
@@ -118,11 +121,13 @@ pub(super) fn complete() -> bool {
 pub(super) fn set_owner(o: &mut MemObj, key: u32) {
     o.owner_key = key;
     OWNERS[LAYOUT.idx(o.ident) as usize].store(key, Ordering::Relaxed);
+    tag(o.ident, share_of(key));
 }
 
 /// The slot of `ident` is free. Table lock held.
 pub(super) fn disown(ident: u32) {
     OWNERS[LAYOUT.idx(ident) as usize].store(0, Ordering::Relaxed);
+    tag(ident, 0);
 }
 
 /// Is an object in slot `i`? Without the table lock the answer may be old.
@@ -131,12 +136,23 @@ pub(super) fn taken(i: usize) -> bool {
     OWNERS[i].load(Ordering::Relaxed) != 0
 }
 
-/// Objects `key` owns. Table lock held.
-pub(super) fn owned_by(key: u32) -> usize {
-    OWNERS.iter().filter(|o| o.load(Ordering::Relaxed) == key).count()
+/// Objects that count in `share`. Table lock held.
+pub(super) fn owned_in(share: u64) -> usize {
+    SHARES.iter().filter(|s| s.load(Ordering::Relaxed) == share).count()
+}
+
+/// The share the object `ident` counts in. Table lock held.
+pub(super) fn share_tag(ident: u32) -> u64 {
+    SHARES[LAYOUT.idx(ident) as usize].load(Ordering::Relaxed)
+}
+
+/// The object `ident` counts in `share` from now on. Table lock held.
+pub(super) fn tag(ident: u32, share: u64) {
+    SHARES[LAYOUT.idx(ident) as usize].store(share, Ordering::Relaxed);
 }
 
 #[cfg(test)]
 pub(super) fn disown_all_for_tests() {
     OWNERS.iter().for_each(|o| o.store(0, Ordering::Relaxed));
+    SHARES.iter().for_each(|s| s.store(0, Ordering::Relaxed));
 }

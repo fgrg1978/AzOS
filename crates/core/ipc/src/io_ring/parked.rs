@@ -286,6 +286,8 @@ pub(super) unsafe fn reap_parked(view: &View, parked: &mut ParkedSet, ops: &IoRi
                 let win = data_window(ring).part(offset as usize, len as usize);
                 match win.and_then(|w| (ops.block_poll)(token, w)) {
                     None => continue,
+                    // Never started: refused, unlike a run the device failed.
+                    Some(IO_ERR_DEADLINE) => Err(IO_ERR_DEADLINE),
                     Some(r) => Ok(r),
                 }
             }

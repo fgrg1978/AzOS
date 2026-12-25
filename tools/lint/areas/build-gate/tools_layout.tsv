@@ -40,6 +40,7 @@ build	test_build_slot.py	placed	-
 build	sysimage_ld.py	placed	-
 build	sysimage_link.py	placed	-
 build	test_sysimage_static.py	placed	-
+build	test_sysimage_link.py	placed	-
 build	affected.py	manual	the scope of a validation (crates, ISAs, host suites, rows, lane) for land.py: its caller is the harness hook that lands after the owner's decision
 build	affected_inputs.py	placed	-
 lint	api_surface.py	placed	-
@@ -47,6 +48,7 @@ lint	area_tables.py	placed	-
 lint	areas/	placed	-
 lint	profile_cut_lint.py	placed	-
 lint	gate_select_lint.py	placed	-
+lint	gate_shared_lint.py	placed	-
 lint	gate_literals_lint.py	placed	-
 lint	gate_literals_lint.baseline	placed	-
 lint	limits_presence_lint.py	placed	-
@@ -82,12 +84,14 @@ lint	test_volume_contents.py	placed	-
 lint	kconfig_lint.py	placed	-
 lint	host_paths_lint.py	placed	-
 lint	hwbus_id_files.py	placed	-
+lint	driver_matrix.py	placed	-
 lint	lint_select.py	placed	-
 lint	lint_touched.sh	placed	-
 lint	driver_env_lint.py	placed	-
 lint	out_dir_lint.py	placed	-
 lint	size_budget.py	placed	-
 lint	size_budget.tsv	placed	-
+lint	size_programs.tsv	placed	-
 lint	public_docs_lint.py	placed	-
 lint	public_docs_lint.tsv	placed	-
 lint	public_docs_lint.baseline	placed	-
@@ -163,7 +167,6 @@ lib	out_dir.py	placed	-
 lib	qemu_count.sh	placed	-
 lib	rust_channel.sh	placed	-
 lib	rustc_cache.sh	placed	-
-lib	volume_stale.sh	placed	-
 test	host_env.sh	placed	-
 test	main_baseline.sh	placed	-
 test	mutate.py	placed	-

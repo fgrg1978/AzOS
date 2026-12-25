@@ -20,7 +20,9 @@
 # `hot` line here.
 #
 # feature<TAB>class<TAB>why
+opened-file-is-a-root-canary	host-shared	crates/core/syscall/src/dir_gate.rs (the open of a file), also built by tests/host/syscall-tests with this feature
 syscall-unknown-number-canary	host-shared	crates/core/syscall/src/syscall_table.rs (a const): syscall-tests builds the same source with this feature
+image-digest-skip-canary	host-shared	crates/core/syscall/src/image_by_name.rs, also built by tests/host/syscall-tests with this feature; no runtime name: a gate kernel must not carry a way past the digest check
 personality-refusal-native-word-canary	host-shared	crates/core/syscall/src/trap/syscall.rs (the syscall flow), also built by tests/host/trap-tests with this feature
 fd-table-pi-canary	pending	
 hosted-startup-canary	pending	
@@ -34,7 +36,9 @@ cap-table-cross-type-canary	hot	crates/core/caps/src/cap_store.rs: cell_source, 
 handle-mask-not-inherited-canary	host-shared	crates/core/caps/src/handle_mask.rs, also built by tests/host/cap-tests with this feature
 spawn-census	pending	
 thread-tls-zero-canary	pending	
+bench-slow-canary	hot	crates/core/syscall/src/dispatch.rs: syscall_verdict, the first step of every system call
 vdso-entry-check-canary	hot	crates/core/syscall/src/handlers.rs: the syscall entry's call-site check
 delegate-by-tid-canary	host-shared	crates/core/syscall/src/thread_cap.rs (the SYS_IPC_REPLY_DELEGATE path), also built by tests/host/syscall-tests with this feature
 thread-cap-close-keeps-canary	host-shared	crates/core/syscall/src/thread_cap.rs, also built by tests/host/syscall-tests with this feature
 wait-any-domain-canary	host-shared	tests/host/syscall-tests builds crates/core/syscall with the same feature (DOMAIN_WAIT on DOMAIN_SELF)
+notice-no-exec-canary	host-shared	crates/core/syscall/src/suspend_notice.rs: syscall-tests builds the same source with the same feature

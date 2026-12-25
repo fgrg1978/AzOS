@@ -20,8 +20,10 @@ struct Found {
 }
 
 /// A scanout the CPU draws into directly: the device shows what is written.
-fn direct(source: &'static str, info: FbInfo) -> Option<Found> {
-    Some(Found { source, info, ram: None })
+impl From<(&'static str, FbInfo)> for Found {
+    fn from((source, info): (&'static str, FbInfo)) -> Self {
+        Self { source, info, ram: None }
+    }
 }
 
 fn flip_virtio_gpu(r: azos_fb::Rect) {
@@ -57,18 +59,18 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
     }
     #[cfg(feature = "ramfb")]
     if let Some(info) = azos_display::qemu_display_init() {
-        return direct("ramfb", info);
+        return Some(Found::from(("ramfb", info)));
     }
     #[cfg(feature = "x86-efi")]
     if let Some(f) = azos_arch::firmware::platform::platform().efi.map(|e| e.gop).filter(|f| f.base != 0) {
-        return direct("efi-gop", FbInfo {
+        return Some(Found::from(("efi-gop", FbInfo {
             phys: f.base, width: f.width, height: f.height, stride: f.pitch,
             format: PixelFormat::new(32, f.red_shift, f.red_size, f.green_shift, f.green_size, f.blue_shift, f.blue_size),
-        });
+        })));
     }
     #[cfg(feature = "x86-limine")]
     if let Some(f) = crate::entry::x86_64::ext::limine::framebuffer() {
-        return direct(
+        return Some(Found::from((
             "limine",
             FbInfo {
                 phys: f.phys,
@@ -79,7 +81,7 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
                     f.bpp as u8, f.red_shift, f.red_size, f.green_shift, f.green_size, f.blue_shift, f.blue_size,
                 ),
             },
-        );
+        )));
     }
     #[cfg(not(target_arch = "x86_64"))]
     if dtb_ptr != 0 {
@@ -92,7 +94,7 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
                 kwarn!("[FB] simple-framebuffer format {:?} is not drawn", core::str::from_utf8(&n.format).unwrap_or("?"));
                 return None;
             };
-            return direct("dt", FbInfo { phys: n.base, width: n.width, height: n.height, stride: n.stride, format });
+            return Some(Found::from(("dt", FbInfo { phys: n.base, width: n.width, height: n.height, stride: n.stride, format })));
         }
     }
     None
@@ -139,7 +141,7 @@ pub(crate) fn init(dtb_ptr: usize) {
     }
     // Before the console draws its first frame: every draw reports its rectangle.
     if let Some(r) = ram {
-        if !azos_fb::set_flip(r.flip) {
+        if !azos_fb::set_flip(r.flip) || !azos_fb::set_service(azos_drv_virtio::virtio::gpu::service) {
             kerr!("[FB] {}: flip hook refused", source);
         }
     }

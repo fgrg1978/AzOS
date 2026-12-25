@@ -386,6 +386,39 @@ pub fn place_behind_bridges<C: ConfigSpace>(
     plan
 }
 
+/// Does every bridge from the function `bdf` up to bus 0 send accesses to `bar`? A function answers its own BARs, and a bridge
+/// its own window: one on a hostile card names any, and only what the bridges above it forward too is the card's. Bus 0 has no
+/// bridge above, and `true`.
+pub fn bridge_forwards<C: ConfigSpace>(cfg: &C, funcs: &[Option<FunctionInfo>], bdf: Bdf, bar: &Bar) -> bool {
+    let mut bus = bdf.bus;
+    while bus != 0 {
+        // A bridge leads down: to a bus above its own number, so the walk ends.
+        let leads = |f: &&FunctionInfo| {
+            f.bdf.bus < bus && cfg.read8(f.bdf, OFF_HEADER_TYPE) & HEADER_TYPE_MASK == HEADER_TYPE_BRIDGE
+                && cfg.read8(f.bdf, OFF_SECONDARY_BUS) == bus
+        };
+        let Some(above) = funcs.iter().flatten().find(leads).map(|f| f.bdf) else { return false };
+        if !window_holds(cfg, above, bar) {
+            return false;
+        }
+        bus = if cfg!(feature = "bridge-nearest-canary") { 0 } else { above.bus };
+    }
+    true
+}
+
+/// Is `bar` whole inside the memory or the prefetchable window of `bridge`?
+fn window_holds<C: ConfigSpace>(cfg: &C, bridge: Bdf, bar: &Bar) -> bool {
+    let window = |reg: u16, high: (u64, u64)| {
+        let v = cfg.read32(bridge, reg) as u64;
+        ((v & 0xfff0) << 16 | high.0 << 32, (v >> 16 & 0xfff0) << 16 | 0xf_ffff | high.1 << 32)
+    };
+    let wide = cfg.read32(bridge, OFF_PREF_BASE) & 0xf == 1;
+    let high = |reg: u16| if wide { cfg.read32(bridge, reg) as u64 } else { 0 };
+    let windows = [window(OFF_MEM_BASE, (0, 0)), window(OFF_PREF_BASE, (high(OFF_PREF_BASE_HI), high(OFF_PREF_LIMIT_HI)))];
+    let last = bar.address.saturating_add(bar.size - 1);
+    windows.iter().any(|&(base, limit)| base <= bar.address && last <= limit)
+}
+
 /// `f` with its memory BARs where its registers are now, 0 for all while it does not decode them.
 pub fn placed_now<C: ConfigSpace>(cfg: &C, f: &FunctionInfo) -> FunctionInfo {
     let mut f = *f;

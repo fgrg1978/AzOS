@@ -131,5 +131,12 @@ pub mod i2c_port {
         fn detect(&mut self) -> Out<u32> {
             Out::ok(1)
         }
+        fn transfer(&mut self, _: u32, _: u32, _: azos_devif::Cap<azos_devif::i2c::TransferBuf>) -> Out<u32> {
+            Out::err(outcome::UNSUPPORTED)
+        }
+
+        fn row(&mut self) -> Out<azos_devif::i2c::Row> {
+            Out::err(outcome::NO_RESOURCE)
+        }
     }
 }

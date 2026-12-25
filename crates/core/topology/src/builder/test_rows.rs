@@ -76,10 +76,8 @@ pub struct TestRow {
 #[cfg(feature = "ipc-endpoint-canary")]
 const ABICHILD_INSTANCES: u16 = 8;
 
-#[cfg(feature = "ipc-endpoint-canary")]
-const TASK_IPCTEST_IMAGE: &[u8] = b"IPCTEST.ELF";
 /// Phase A needs the parent, its heartbeat and eight clients. Leave room for children from
-/// preceding phases whose teardown overlaps the next fork.
+/// preceding phases whose teardown overlaps the next start.
 #[cfg(feature = "ipc-endpoint-canary")]
 const IPCTEST_INSTANCES: u16 = 16;
 
@@ -156,11 +154,7 @@ const ABICHILD_GATED: &[GatedCap] = &[
     },
     GatedCap {
         when: cfg!(feature = "abichild-fat-row"),
-        cap: CapSpec {
-            kind: CapKind::Node,
-            perms: CapPerms::RW,
-            target: MaybeStr::from_bytes(b"/fat"), transfer: false, actuator: false, ops: 0,
-        },
+        cap: FAT_RW,
     },
 ];
 
@@ -169,7 +163,8 @@ const ABICHILD_GATED: &[GatedCap] = &[
 #[cfg(feature = "ipc-endpoint-canary")]
 const NTEST_INSTANCES: u16 = 6;
 
-/// One below the `autorun` row, which serves `endpoint.ntest` to them (`Topology::server_not_above_client`).
+/// One below the `autorun` row, which serves `endpoint.ntest` to the children of `NTEST.ELF` and `IPCTEST.ELF`
+/// (`Topology::server_not_above_client`).
 #[cfg(feature = "ipc-endpoint-canary")]
 const NTEST_CHILD_PRIORITY: u8 = AUTORUN_PRIORITY + 1;
 
@@ -185,6 +180,14 @@ const NTEST_CAPS: &[CapSpec<'static>] = &[CapSpec {
     target: MaybeStr::from_bytes(RESOURCE_TIME), transfer: false, actuator: false, ops: 0,
 }];
 
+/// Kernel memory (KiB) of a row of `pages` whose frames run out first: what a row that declares none gets, and for every page
+/// the most it can bring, a page table (4 KiB) or a memory object's header (its holder rows are the larger part).
+pub const fn frames_first_kmem_kib(pages: u32) -> u32 {
+    azos_limits::KMEM_DEFAULT_KIB as u32
+        + pages / azos_limits::KMEM_DEFAULT_PAGES_DIV as u32
+        + pages * (4 + azos_limits::MAX_MEMOBJ_HOLDERS as u32 / 8)
+}
+
 const fn budget(pages: u32) -> Option<u32> {
     if pages == 0 { None } else { Some(pages) }
 }
@@ -195,8 +198,8 @@ const fn budget(pages: u32) -> Option<u32> {
 /// and `ABICHILD.ELF` take the class and priority of the `autorun` row their parent runs under, so
 /// a parent that polls for them does not out-rank them; a child holds its image, a stack and the
 /// pages one mode touches, and admission pays for every instance of the row. `IPCTEST.ELF` has no
-/// row in a kernel that carries `vsbench-row`: admission counts a forking row twice and both
-/// together overflow the 128 MiB of a gate boot.
+/// row in a kernel that carries `vsbench-row`: the 16 instances of one and the twice counted forking
+/// row of the other overflow the 128 MiB of a gate boot together.
 pub const TEST_ROWS: &[TestRow] = &[
     #[cfg(feature = "ipc-endpoint-canary")]
     TestRow {
@@ -273,7 +276,7 @@ pub const TEST_ROWS: &[TestRow] = &[
         receives: &[],
         image: TASK_LXTHR_IMAGE,
         sched: Sched::Fixed(NAME_BEST_EFFORT, TOOL_PRIORITY),
-        caps: &[LXTHR_SCRATCH, ROOT_RO],
+        caps: &[LXTHR_SCRATCH, ROOT_LENT],
         gated: &[],
         mem_pages: budget(LXTHR_MEM_PAGES),
         instances: Some(LXTHR_INSTANCES),
@@ -317,9 +320,9 @@ pub const TEST_ROWS: &[TestRow] = &[
         abi: None,
         shell_grant: false,
         receives_dir: false,
-        receives: &[],
+        receives: NTEST_RECEIVES,
         image: TASK_IPCTEST_IMAGE,
-        sched: Sched::OfAutorun,
+        sched: Sched::Fixed(NAME_SOFT_RT, NTEST_CHILD_PRIORITY),
         caps: &[],
         gated: &[],
         mem_pages: Some(IPCTEST_MEM_PAGES),
@@ -340,6 +343,22 @@ pub const TEST_ROWS: &[TestRow] = &[
         gated: &[],
         mem_pages: Some(NTEST_MEM_PAGES),
         instances: Some(NTEST_INSTANCES),
+    },
+    #[cfg(feature = "ipc-endpoint-canary")]
+    TestRow {
+        slot: Slot::Children,
+        enabled: azos_limits::USERSPACE_SDKTEST && azos_limits::FS_SUBDIR_CAPS,
+        feature: "ipc-endpoint-canary",
+        abi: None,
+        shell_grant: false,
+        receives_dir: true,
+        receives: &[],
+        image: b"SDKTEST.ELF",
+        sched: Sched::OfAutorun,
+        caps: &[ENTROPY_READ],
+        gated: &[],
+        mem_pages: Some(AUTORUN_PAGES),
+        instances: None,
     },
 ];
 
@@ -365,6 +384,11 @@ pub(super) fn push(topo: &mut Topology<'static>, slot: Slot) {
         }
         if let Some(pages) = row.mem_pages {
             assert!(topo.set_last_task_mem_pages(pages), "default_minimal_topology: test row memory");
+            // `NTEST.ELF` counts the objects that fit by the pages it may still be charged, the one ledger it can read.
+            #[cfg(feature = "ipc-endpoint-canary")]
+            if row.image == TASK_NTEST_IMAGE {
+                assert!(topo.set_last_task_kmem_kib(frames_first_kmem_kib(pages)), "default_minimal_topology: test row kernel memory");
+            }
         }
         if let Some(n) = row.instances {
             assert!(topo.set_last_task_instances(n), "default_minimal_topology: test row instances");

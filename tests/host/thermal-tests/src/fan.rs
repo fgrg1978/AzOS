@@ -328,7 +328,7 @@ fn the_fixture_builds_its_fans_and_fan_maps() {
     let mut dt = fixture();
     azos_thermal::dt::cpus_by_logical(&mut dt, &|reg| Some(reg as usize));
     let m = model(0);
-    let b = azos_thermal::dt::build(&dt, &m, |p, c| (p != 0 && c == 0).then_some(0));
+    let b = azos_thermal::dt::build(&dt, &m, &crate::BOUNDS, |p, c| (p != 0 && c == 0).then_some(0));
     assert_eq!(b.fans_dropped, 1, "the falling table");
     assert_eq!(b.fan_nodes[..2], [0, 1], "each fan's node in the tree");
     let fans = b.thermal.fans();

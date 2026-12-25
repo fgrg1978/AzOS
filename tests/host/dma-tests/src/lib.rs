@@ -777,7 +777,8 @@ mod unmap_and_free {
         }
     }
 
-    struct Dom(Result<(), DmaError>);
+    /// What `unmap` answers, then what `settle` answers.
+    struct Dom(Result<(), DmaError>, Result<(), DmaError>);
     impl DmaDomain for Dom {
         fn map(&self, pa: u64, _len: usize, _dir: Direction) -> Result<DmaAddr, DmaError> {
             Ok(DmaAddr(pa))
@@ -786,7 +787,7 @@ mod unmap_and_free {
             self.0
         }
         fn settle(&self) -> Result<(), DmaError> {
-            Ok(())
+            self.1
         }
         fn coherent(&self) -> bool {
             true
@@ -802,11 +803,43 @@ mod unmap_and_free {
         }
     }
 
+    /// **Memory nobody gives back is counted when its unmap or its flush fails.** The device may still reach those bytes, so they
+    /// must never get another owner (ramfb's statics, a USB ring-3 window).
+    /// Mutants `unmap-kept-uncounted`, `unmap-kept-unsettled`.
+    #[test]
+    fn failed_kept_unmap_is_counted() {
+        let before = azos_dma::leaked_bytes();
+        assert_eq!(azos_dma::unmap_kept(&Dom(Err(DmaError::Iommu), Ok(())), DmaAddr(0x1000), 4096), Err(DmaError::Iommu));
+        assert_eq!(azos_dma::leaked_bytes() - before, 4096, "a refused unmap left the bytes uncounted");
+        assert_eq!(azos_dma::unmap_kept(&Dom(Ok(()), Err(DmaError::Iommu)), DmaAddr(0x2000), 4096), Err(DmaError::Iommu));
+        assert_eq!(azos_dma::leaked_bytes() - before, 8192, "an unmap whose flush did not finish counted as done");
+        assert_eq!(azos_dma::unmap_kept(&Dom(Ok(()), Ok(())), DmaAddr(0x3000), 4096), Ok(()));
+        assert_eq!(azos_dma::leaked_bytes() - before, 8192);
+    }
+
+    /// **The drivers that keep their DMA pages answer for every unmap.** The kernel cannot run fw_cfg or an xHCI on the host, so the
+    /// call sites are read: no unmap result is thrown away, and each goes through [`azos_dma::unmap_kept`].
+    /// Mutant `ramfb-unmap-dropped`.
+    #[test]
+    fn ramfb_and_usb_answer_unmaps() {
+        for (name, text, sites) in [
+            ("ramfb.rs", include_str!("../../../../crates/drivers/display/src/ramfb.rs"), 1),
+            ("usb_ring3.rs", include_str!("../../../../kernel/src/boot/usb_ring3.rs"), 1),
+        ] {
+            let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+            assert!(!code.contains(".unmap("), "{name}: an unmap that is not unmap_kept");
+            assert_eq!(code.matches("unmap_kept(").count(), sites, "{name}: unmap_kept call sites");
+            if name == "ramfb.rs" {
+                assert_eq!(code.matches("keep(domain, ").count(), 4, "ramfb.rs: every mapping it made is unmapped through keep");
+            }
+        }
+    }
+
     #[test]
     fn a_page_whose_unmap_failed_stays_allocated_and_counted() {
         let pages = Pages(Cell::new(0));
         let before = azos_dma::leaked_bytes();
-        let r = azos_dma::unmap_and_free(&Dom(Err(DmaError::Iommu)), &pages, 0x1000, DmaAddr(0x1000), 4096);
+        let r = azos_dma::unmap_and_free(&Dom(Err(DmaError::Iommu), Ok(())), &pages, 0x1000, DmaAddr(0x1000), 4096);
         assert_eq!(r, Err(DmaError::Iommu));
         assert_eq!(pages.0.get(), 0, "a device can still reach this page");
         assert_eq!(azos_dma::leaked_bytes() - before, 4096);
@@ -831,7 +864,7 @@ mod unmap_and_free {
     #[test]
     fn a_page_whose_unmap_worked_goes_back() {
         let pages = Pages(Cell::new(0));
-        let r = azos_dma::unmap_and_free(&Dom(Ok(())), &pages, 0x1000, DmaAddr(0x1000), 4096);
+        let r = azos_dma::unmap_and_free(&Dom(Ok(()), Ok(())), &pages, 0x1000, DmaAddr(0x1000), 4096);
         assert_eq!(r, Ok(()));
         assert_eq!(pages.0.get(), 1);
     }

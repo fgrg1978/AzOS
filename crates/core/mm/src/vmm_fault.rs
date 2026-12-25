@@ -17,8 +17,8 @@ pub enum UserFault {
     Resolved,
     /// A leaf that allows the access is there now. The access retries.
     Spurious,
-    /// The Domain's limit refused the slot words. The task is at its limit.
-    QuotaRefused,
+    /// The access is good and there is no free frame for it.
+    OutOfMemory,
     No,
 }
 
@@ -28,10 +28,10 @@ pub enum UserFault {
 pub fn handle_user_fault(space: crate::aspace::SpaceRef, fault_addr: usize, access: Access) -> UserFault {
     match handle_demand_fault(space, fault_addr) {
         Ok(()) => UserFault::Resolved,
-        Err(KernelError::QuotaRefused) => UserFault::QuotaRefused,
         Err(_) if !cfg!(feature = "spurious-fault-canary") && access_allowed(space.root(), fault_addr, access) => {
             UserFault::Spurious
         }
+        Err(KernelError::OutOfMemory) => UserFault::OutOfMemory,
         Err(_) => UserFault::No,
     }
 }
@@ -478,7 +478,7 @@ pub fn heap_floor(brk: usize) -> usize {
 
 pub fn kernel_entry_collision(user_pt: usize) -> Option<(usize, usize)> {
     // aarch64 above a 4 KiB granule: the kernel table is TTBR1, and a task table gets device windows page by page. That level-1 slot is 512 MiB at 64 KiB and also holds the image at 0x20_0000.
-    // What must not collide is a user page with a device page. Where `RAM_BASE` is 0 the kernel's megapage covers 0x20_0000, and exec refuses until that image is relocated.
+    // What must not collide is a user page with a device page.
     if KERNEL_ROOT_SEPARATE && MEGA_SIZE != 2 * 1024 * 1024 {
         return mmio_page_collision(user_pt);
     }

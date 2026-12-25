@@ -5,12 +5,13 @@ crates/drivers/{dtb,soc,firmware,board}/**	platform
 crates/drivers/base/src/platform.rs	platform
 crates/drivers/{thermal,power}/**	platform
 crates/core/energy/**	platform
-kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree,dtb_placement}.rs	platform
+kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree,dt_ram,dt_source,dtb_placement,refusal_codes}.rs	platform
 config/defconfigs/**	platform
 config/axes/Kconfig.hwclass	platform
 config/fragments/**	platform
 tests/host/{dtb,soc,board,thermal,energy,power}-tests/**	platform
-tests/fuzz/dtb-fuzz/**	platform
+tests/fuzz/{dtb,uefi}-fuzz/**	platform
+crates/lib/fdt-write/**	platform
 Documentation/energy.md	platform
 tools/image/gen_board_manifest.py	platform
 tools/image/check_board_disk.py	platform

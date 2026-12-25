@@ -46,7 +46,7 @@ fn word_list<W: Write>(out: &mut W, key: &str, words: &[&str]) -> Result<(), Emi
 }
 
 /// Write the grant schema: the keys a grant may carry and those it may not,
-/// the perm letters, then one `[kind.WORD]` per kind a grant may name, in
+/// the perm letters, those of a directory, then one `[kind.WORD]` per kind a grant may name, in
 /// kind order, with its code, whether `ops` may narrow it and the targets
 /// `thaws` may sit on.
 pub fn emit_grant_schema<W: Write>(out: &mut W) -> Result<(), EmitError> {
@@ -56,6 +56,11 @@ pub fn emit_grant_schema<W: Write>(out: &mut W) -> Result<(), EmitError> {
     word_list(out, "reserved", grant_reserved_keys())?;
     write!(out, "perm = \"")?;
     for &(letter, _) in crate::parser::perm_letters() {
+        write!(out, "{}", letter as char)?;
+    }
+    writeln!(out, "\"")?;
+    write!(out, "perm_on_directory = \"")?;
+    for &(letter, _) in crate::parser::dir_letters() {
         write!(out, "{}", letter as char)?;
     }
     writeln!(out, "\"")?;
@@ -157,13 +162,13 @@ pub fn emit_capdl<W: Write>(topo: &Topology<'_>, generation: Option<&Generation>
         for (i, c) in caps.iter().enumerate() {
             write!(out, "    {}: ", i)?;
             object(out, c)?;
-            let (letters, n) = perm_letters(c.perms);
+            let (letters, n) = perm_letters(c);
             let perm = core::str::from_utf8(&letters[..n]).map_err(|_| EmitError::Unrepresentable)?;
             write!(out, " ({})", if perm.is_empty() { "-" } else { perm })?;
-            if c.transfer {
+            if c.transfer && !c.is_folder() {
                 write!(out, " transfer")?;
             }
-            if c.ops != 0 {
+            if c.ops != 0 && !c.is_folder() {
                 write!(out, " ops {:#x}", c.ops)?;
             }
             writeln!(out)?;

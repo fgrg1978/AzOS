@@ -305,6 +305,12 @@ pub mod waitqueue {
         pub fn wait_if_for(&self, _site: crate::waitstat::Site, should_sleep: impl Fn() -> bool) {
             self.wait_if(should_sleep);
         }
+        pub fn wait_or_nap(&self, site: crate::waitstat::Site, should_sleep: impl Fn() -> bool) {
+            self.wait_if_for(site, should_sleep);
+        }
+        pub fn wait_if_for_ns(&self, _site: crate::waitstat::Site, _max_ns: u64, should_sleep: impl Fn() -> bool) {
+            if should_sleep() { std::thread::yield_now(); }
+        }
         pub fn wake_all(&self) -> usize { 0 }
     }
 

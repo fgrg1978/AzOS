@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A sensor read of -1 is a pass: the capability was accepted and the driver had nothing to give. A capability error is a failure.
+//! A sensor read passes on a whole record. Only the streams that have none before a first wheel tick, or without a converter, may say so instead.
 //! An ungranted resource has no handle. A forged handle is stale.
 
 #![no_std]
@@ -25,9 +25,9 @@ use sys::dev::{Bytes, BlockCall, BlockClient, Ep, GpioCall, GpioClient, I2cCall,
 mod abi_cases;
 mod filemap;
 mod no_network;
+mod verdict;
 
 /// Handlers' permission denial (`NotOwner`), not dispatch's `-1`.
-const E_PERM: isize = -(sys::Status::NotOwner as isize);
 
 static mut FAILURES: u32 = 0;
 
@@ -77,6 +77,9 @@ unsafe fn raw_syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
 struct RingThree;
 
 impl abi_cases::Env for RingThree {
+    /// The caller serves no such exchange, so the reply is refused before its generation is looked at.
+    const NO_EXCHANGE: isize = -(sys::call_error::IpcError::Refused.code() as isize);
+
     fn close_typed(&mut self, handle: usize) -> isize {
         sys::call_error::word_of(sys::caps::close(handle as azos_abi::cap::HandleWord))
     }
@@ -171,14 +174,14 @@ impl Line {
     }
 }
 
-/// Granted means anything but `E_PERM`. The driver's `-1` (nothing to give) still passes.
-fn expect_allowed(name: &[u8], rc: isize) {
-    report(name, rc != E_PERM, rc);
+/// The op was served: 0, never another refusal than the one looked for.
+fn expect_served(name: &[u8], rc: isize) {
+    report(name, rc == 0, rc);
 }
 
 /// One exact errno, not "some refusal".
 ///
-/// The typed path answers `NotFound` or `CapStale`, never `E_PERM`.
+/// The typed path answers `NotFound` or `CapStale`, never `NotOwner`.
 /// Any negative would let a bad argument or an unimplemented call
 /// pass as a capability refusal.
 fn expect_errno(name: &[u8], rc: isize, want: isize) {
@@ -226,11 +229,9 @@ const O_REFUSED: isize = -(sys::dev::outcome::REFUSED as isize);
 /// The call never reached an interface (stale or forged handle).
 const O_NO_SERVER: isize = -1000;
 
-/// Admitted: a byte count, 0, or the driver's `-1`. Other negatives
-/// (`NotFound`, `CapStale`, `CapKind`, `CapPerms`) are failures.
-/// `expect_allowed` would let every one of those through.
-fn expect_admitted(name: &[u8], rc: isize) {
-    report(name, rc >= 0 || rc == -1, rc);
+/// The driver gave a whole record ([`verdict::sampled`]).
+fn expect_sample(name: &[u8], rc: isize, len: usize, may_wait: bool) {
+    report(name, verdict::sampled(rc, len, may_wait), rc);
 }
 
 /// Record length, `-1` when the driver has nothing, `-2` when the topology
@@ -241,7 +242,7 @@ fn read_sensor(sensor_type: u64, buf: &mut [u8]) -> isize {
     };
     match sys::dev::sensor_read(ep, buf) {
         Ok(smp) => smp.len as isize,
-        Err(sys::dev::outcome::NOT_READY) => -1,
+        Err(sys::dev::outcome::NOT_READY) => verdict::NO_SAMPLE,
         Err(c) => -(c as isize),
     }
 }
@@ -266,10 +267,10 @@ fn stamped_reads() {
     use azos_abi::sensor_sample::max_age_ns;
     // (type, payload bytes, the stream's rate in Hz)
     const TYPES: [(u64, usize, u32, &[u8]); 4] = [
-        (sys::SENSOR_TYPE_IMU, 24, azos_limits::SENSOR_IMU_HZ as u32, b"IMU"),
-        (sys::SENSOR_TYPE_ODOM, 16, azos_limits::SENSOR_ODOM_HZ as u32, b"ODOM"),
-        (sys::SENSOR_TYPE_ENCODER, 16, azos_limits::SENSOR_ODOM_HZ as u32, b"ENCODER"),
-        (sys::SENSOR_TYPE_RANGE, 4, azos_limits::SENSOR_SLOW_HZ as u32, b"RANGE"),
+        (sys::SENSOR_INSTANCE_IMU, 24, azos_limits::SENSOR_IMU_HZ as u32, b"IMU"),
+        (sys::SENSOR_INSTANCE_ODOM, 16, azos_limits::SENSOR_ODOM_HZ as u32, b"ODOM"),
+        (sys::SENSOR_INSTANCE_ENCODER, 16, azos_limits::SENSOR_ODOM_HZ as u32, b"ENCODER"),
+        (sys::SENSOR_INSTANCE_RANGE, 4, azos_limits::SENSOR_SLOW_HZ as u32, b"RANGE"),
     ];
     let before = unsafe { FAILURES };
     for &(ty, plen, rate, name) in TYPES.iter() {
@@ -284,7 +285,7 @@ fn stamped_reads() {
             let t0 = sys::vdso_now_ns();
             let r = sys::dev::sensor_read(cap, &mut buf);
             let t1 = sys::vdso_now_ns();
-            if prev == 0 && matches!(ty, sys::SENSOR_TYPE_ODOM | sys::SENSOR_TYPE_ENCODER)
+            if prev == 0 && matches!(ty, sys::SENSOR_INSTANCE_ODOM | sys::SENSOR_INSTANCE_ENCODER)
                 && matches!(r, Err(sys::dev::outcome::NOT_READY))
             {
                 if round == 0 {
@@ -321,14 +322,14 @@ fn stamped_reads() {
     // No converter, no battery. A measured sample or NOT_READY passes.
     // An invented voltage with the synthetic flag fails.
     let mut batt = [0u8; 64];
-    let battery = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_TYPE_BATTERY as u32).map(|e| sys::dev::sensor_read(e, &mut batt));
-    let synthetic = azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC as u32;
+    let battery = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_INSTANCE_BATTERY as u32).map(|e| sys::dev::sensor_read(e, &mut batt));
+    let synthetic = azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC;
     report(b"sensor read(BATTERY) is a measured 2-byte sample or NOT_READY",
            matches!(battery, Some(Ok(smp)) if smp.len == 2 && smp.flags & synthetic == 0)
                || matches!(battery, Some(Err(sys::dev::outcome::NOT_READY))), 0);
     // Short buffer: the reply still carries the full record and its length.
     // The client copies what fits, so the truncation is visible.
-    let imu = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_TYPE_IMU as u32);
+    let imu = sys::dev::lookup(sys::dev::key::SENSOR, sys::SENSOR_INSTANCE_IMU as u32);
     let mut short = [0u8; 23];
     report(b"sensor read(IMU, 23-byte buffer) reports the 24-byte record",
            matches!(imu.map(|e| sys::dev::sensor_read(e, &mut short)), Some(Ok(smp)) if smp.len == 24), 0);
@@ -356,7 +357,7 @@ fn frame_reads() {
         return;
     };
     report(b"frame_next(a buffer below the pool's) is refused",
-           bytes > sys::PAGE_SIZE && sys::dev::frame_next(ep, &mut small) == Err(sys::dev::outcome::BAD_ARGUMENT), 0);
+           bytes > sys::page_size() && sys::dev::frame_next(ep, &mut small) == Err(sys::dev::outcome::BAD_ARGUMENT), 0);
     let mut first = None;
     for _ in 0..50 {
         match sys::dev::frame_next(ep, &mut buf) {
@@ -409,9 +410,9 @@ fn stamped_fail(name: &[u8], what: &[u8], rc: isize) {
 struct BlockRing {
     ring: sys::ring::Ring<'static>,
     /// `user_data` of the last entry pushed.
-    tag: core::cell::Cell<u64>,
+    tag: u64,
     /// The last entry has not completed: the data window is still its own.
-    owed: core::cell::Cell<bool>,
+    owed: bool,
 }
 
 const BLOCK_WAIT_MS: u64 = 2_000;
@@ -420,7 +421,7 @@ const NOT_COMPLETED: isize = -3;
 
 impl BlockRing {
     fn open() -> Option<BlockRing> {
-        sys::ring::setup().ok().map(|ring| BlockRing { ring, tag: core::cell::Cell::new(0), owed: core::cell::Cell::new(false) })
+        sys::ring::setup().ok().map(|ring| BlockRing { ring, tag: 0, owed: false })
     }
 
     /// One entry: `len` bytes (whole sectors) of the partition `badge` names,
@@ -433,25 +434,20 @@ impl BlockRing {
     /// refusal completes inside submit. Treating the submit count as the
     /// result marked an entry passed before it ran, and the next pop read
     /// the previous completion.
-    fn io(&self, write: bool, badge: u32, sector: u32, buf: &mut [u8]) -> isize {
+    fn io(&mut self, write: bool, badge: u32, sector: u32, buf: &mut [u8]) -> isize {
         let len = buf.len();
-        if len > self.ring.data_len() {
-            return -1;
-        }
-        if self.owed.get() {
+        if self.owed {
             return NOT_COMPLETED;
         }
-        if write {
-            // SAFETY: the data buffer is `data_len` bytes and `len` is at most
-            // that (checked above).
-            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), self.ring.data(), len) };
+        if len > self.ring.data_len() || (write && !self.ring.fill(0, buf)) {
+            return -1;
         }
-        let tag = self.tag.get() + 1;
-        self.tag.set(tag);
+        self.tag += 1;
+        let tag = self.tag;
         if !self.ring.block(write, badge, 0, len as u32, u64::from(sector), tag) {
             return -1;
         }
-        self.owed.set(true);
+        self.owed = true;
         if let Err(e) = sys::ring::enter(&self.ring) {
             return -(e.code() as isize);
         }
@@ -459,7 +455,7 @@ impl BlockRing {
         let result = loop {
             match self.ring.pop() {
                 Some(c) if c.tag() == tag => {
-                    self.owed.set(false);
+                    self.owed = false;
                     break match c.result() {
                         Ok(n) => n as isize,
                         Err(e) => -(e.code() as isize),
@@ -477,9 +473,8 @@ impl BlockRing {
         if result != len as isize {
             return result;
         }
-        if !write {
-            // SAFETY: as above.
-            unsafe { core::ptr::copy_nonoverlapping(self.ring.data(), buf.as_mut_ptr(), len) };
+        if !write && !self.ring.copy_out(0, buf) {
+            return -1;
         }
         0
     }
@@ -497,28 +492,109 @@ fn speed_zero(ep: Option<azos_abi::cap::HandleWord>) -> isize {
     }
 }
 
+/// What an installer does: have the used disk erased, ask for it blank, wait for the person at the machine each time (the gate types the code), write it,
+/// and have its partitions named. Nothing of it is reached before the answer or after the end.
+fn install_on_a_blank_disk(ep: azos_abi::cap::HandleWord) {
+    use azos_devif::block::{ASKED_ERASED, ASKED_OPEN, ASKED_WAITING, BLANK_ID_SERIAL, INSTALL_TARGET};
+    let Some(mut br) = BlockRing::open() else {
+        report(b"block: create the io_ring", false, -1);
+        sys::exit(1);
+    };
+    let ask = || BlockClient::new(Ep(ep));
+    // Until somebody answered, or the kernel took the question off the screen.
+    let answer = || {
+        let mut state = ASKED_WAITING;
+        while state == ASKED_WAITING {
+            sys::sleep(200);
+            state = sys::dev::value(ask().asked()).unwrap_or(0);
+        }
+        state
+    };
+    let disk = sys::dev::value(ask().used(0)).unwrap_or_default();
+    report(b"used(0) is the disk with the row's serial number",
+           disk.id_kind == BLANK_ID_SERIAL && &disk.id[..disk.id_len as usize] == b"AZINST0001", disk.id_len as isize);
+    report(b"the boot disk is not listed", sys::dev::value(ask().used(1)).is_err() && sys::dev::value(ask().blank(0)).is_err(), 0);
+    report(b"ask(a used disk) is refused", sys::dev::value(ask().ask(disk.name)) == Err(sys::dev::outcome::REFUSED), 0);
+    report(b"erase(the disk)", sys::dev::value(ask().erase(disk.name)).is_ok(), 0);
+    let state = answer();
+    report(b"the person said it may be erased", state == ASKED_ERASED, state as isize);
+    let mut table = [0u8; 3 * 512];
+    expect_errno(b"block write(blank disk) before anybody is asked", br.io(true, INSTALL_TARGET, 0, &mut table[..512]), E_CAPPERMS);
+    report(b"ask(the disk)", sys::dev::value(ask().ask(disk.name)).is_ok(), 0);
+    report(b"asked() waits for the person", sys::dev::value(ask().asked()) == Ok(ASKED_WAITING), 0);
+    expect_errno(b"block write(blank disk) before the answer", br.io(true, INSTALL_TARGET, 0, &mut table[..512]), E_CAPPERMS);
+    let state = answer();
+    report(b"the person said yes", state == ASKED_OPEN, state as isize);
+    let n = sys::dev::value(ask().sectors()).unwrap_or(0);
+    report(b"sectors(blank disk) is all of it", n == disk.sectors, n as isize);
+    report(b"installed() with no table keeps the disk open", sys::dev::value(ask().installed()) == Err(sys::dev::outcome::NO_RESOURCE), 0);
+    one_partition(&mut table, n);
+    let whole = br.io(true, INSTALL_TARGET, 0, &mut table);
+    report(b"block write(blank disk, its partition table)", whole == 0, whole);
+    report(b"installed() names its partition", sys::dev::value(ask().installed()) == Ok(1), 0);
+    expect_errno(b"block write(blank disk) after the end", br.io(true, INSTALL_TARGET, 0, &mut table[..512]), E_CAPPERMS);
+    br.close();
+    sys::println(b"[CAPTEST] installer checks done");
+}
+
+/// The first three sectors of a GPT disk of `sectors` with one partition, from sector 2048 to 4095.
+fn one_partition(t: &mut [u8; 3 * 512], sectors: u64) {
+    fn crc32(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |crc, &b| (0..8).fold(crc ^ b as u32, |c, _| c >> 1 ^ (0xEDB8_8320 & (c & 1).wrapping_neg())))
+    }
+    t.fill(0);
+    let mut put = |at: usize, bytes: &[u8]| t[at..at + bytes.len()].copy_from_slice(bytes);
+    put(446 + 4, &[0xEE]);
+    put(510, &[0x55, 0xAA]);
+    put(1024, &[0x11; 16]);
+    put(1024 + 16, &[0xE5; 16]);
+    put(1024 + 32, &2048u64.to_le_bytes());
+    put(1024 + 40, &4095u64.to_le_bytes());
+    put(512, b"EFI PART");
+    put(512 + 12, &92u32.to_le_bytes());
+    for (at, v) in [(24, 1), (32, sectors - 1), (40, 34), (48, sectors - 34), (72, 2)] {
+        put(512 + at, &v.to_le_bytes());
+    }
+    put(512 + 80, &1u32.to_le_bytes());
+    put(512 + 84, &128u32.to_le_bytes());
+    let entries = crc32(&t[1024..1024 + 128]);
+    t[512 + 88..512 + 92].copy_from_slice(&entries.to_le_bytes());
+    let head = crc32(&t[512..512 + 92]);
+    t[512 + 16..512 + 20].copy_from_slice(&head.to_le_bytes());
+}
+
+/// The badge of `block.gpt.<guid>`.
+const fn block_badge(guid: &[u8]) -> u32 {
+    match azos_devif::block::guid_from_text(guid) {
+        Some(guid) => azos_devif::block::badge_of_guid(&guid),
+        None => 0,
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     sys::println(b"[CAPTEST] Starting...");
 
-    // Runs only when the topology grants `block.part.1`. `disk-part-row`
-    // gives autorun read/write on it, and only the gate's partitioned image
-    // (`$AZOS_OUT/build/disk-parted.img`) has a partition 1: 64 raw sectors
-    // after the FAT32 one. Anywhere else the lookup misses and no block
-    // entry is issued. A miss is not a recorded denial. This block is first
-    // because the refusal is the denial record `disk-part-row` reads back,
-    // and those records are bounded per task.
+    // Runs only under `disk-part-row`, on the gate's partitioned image: this
+    // row is granted read/write on its raw partition, 64 sectors after the
+    // FAT32 one, by the GUIDs `make_parted_disk.py --id disk-part` gives them.
+    // Anywhere else the lookup misses and no block entry is issued. A miss is
+    // not a recorded denial. This block is first because the refusal is the
+    // denial record `disk-part-row` reads back, and those records are bounded
+    // per task.
     //
     // Sectors are relative to the partition: 0 is the first, 63 the last.
     // After boot the gate finds the two patterns at the partition's absolute
     // start and at start + 63. That shows the kernel added the start,
-    // rather than writing LBA 0 (the MBR) and LBA 63.
+    // rather than writing LBA 0 and LBA 63.
     //
-    // `block.part.0` is the FAT32 volume, read-only. One endpoint per
-    // partition. The badge is `n + 1`, so the entry names its partition.
-    if let Some(part1) = sys::dev::lookup(sys::dev::key::BLOCK, 2) {
-        const PART1_SECTORS: u64 = 64;
-        let Some(br) = BlockRing::open() else {
+    // The FAT32 volume is read-only. One endpoint per partition, and the
+    // badge, a digest of the GUID, is what an entry names it by.
+    const RAW: u32 = block_badge(b"ffb505c5-ca1f-5662-a0fa-fbcc58c6ba3b");
+    const FAT: u32 = block_badge(b"6abc99bf-8a62-5a9b-a710-e54f0d0aa79f");
+    if let Some(raw) = sys::dev::lookup(sys::dev::key::BLOCK, RAW) {
+        const RAW_SECTORS: u64 = 64;
+        let Some(mut br) = BlockRing::open() else {
             report(b"block: create the io_ring", false, -1);
             sys::exit(1);
         };
@@ -526,51 +602,79 @@ pub extern "C" fn _start() -> ! {
         first[..14].copy_from_slice(b"AZOS-P3-REL000");
         let mut last = [0x5Au8; 512];
         last[..14].copy_from_slice(b"AZOS-P3-REL063");
-        expect_errno(b"block write(rel 0) [inside partition 1]", br.io(true, 2, 0, &mut first), 0);
+        expect_errno(b"block write(rel 0) [inside the raw partition]", br.io(true, RAW, 0, &mut first), 0);
         expect_errno(b"block write(rel 63) [its last sector]",
-                     br.io(true, 2, PART1_SECTORS as u32 - 1, &mut last), 0);
+                     br.io(true, RAW, RAW_SECTORS as u32 - 1, &mut last), 0);
         let mut back = [0u8; 512];
-        let rc = br.io(false, 2, 0, &mut back);
+        let rc = br.io(false, RAW, 0, &mut back);
         report(b"block read(rel 0) returns what was written", rc == 0 && back == first, rc);
         let mut two = [0u8; 1024];
         expect_errno(b"block read(rel 63, 2 sectors) [crosses the end]",
-                     br.io(false, 2, PART1_SECTORS as u32 - 1, &mut two), E_CAPPERMS);
+                     br.io(false, RAW, RAW_SECTORS as u32 - 1, &mut two), E_CAPPERMS);
         // The gate matches the kernel log for a refused write of sector 64+1.
         expect_errno(b"block write(rel 64) [one past the end]",
-                     br.io(true, 2, PART1_SECTORS as u32, &mut first), E_CAPPERMS);
+                     br.io(true, RAW, RAW_SECTORS as u32, &mut first), E_CAPPERMS);
         sys::println(b"[CAPTEST] partition checks done");
 
-        let part0 = sys::dev::lookup(sys::dev::key::BLOCK, 1);
-        report(b"lookup(block.part.0) [granted READ]", part0.is_some(), 0);
-        if let Some(part0) = part0 {
-            let rc = br.io(false, 1, 0, &mut back);
-            report(b"block read(part 0, rel 0) is the FAT32 boot sector",
+        let fat = sys::dev::lookup(sys::dev::key::BLOCK, FAT);
+        report(b"lookup(the FAT32 partition) [granted READ]", fat.is_some(), 0);
+        if let Some(fat) = fat {
+            let rc = br.io(false, FAT, 0, &mut back);
+            report(b"block read(FAT32, rel 0) is its boot sector",
                    rc == 0 && back[510] == 0x55 && back[511] == 0xAA && &back[82..87] == b"FAT32",
                    rc);
-            expect_errno(b"block write(part 0) [READ-only endpoint] -> refused",
-                         br.io(true, 1, 0, &mut first), E_CAPPERMS);
-            expect_errno(b"block read(part 2) [no such endpoint held] -> refused",
+            expect_errno(b"block write(FAT32) [READ-only endpoint] -> refused",
+                         br.io(true, FAT, 0, &mut first), E_CAPPERMS);
+            expect_errno(b"block read(a partition by its number) [no such endpoint held] -> refused",
                          br.io(false, 3, 0, &mut back), E_CAPPERMS);
             let sectors = |ep: azos_abi::cap::HandleWord| sys::dev::value(BlockClient::new(Ep(ep)).sectors());
-            report(b"sectors(part 1) is its 64 sectors", sectors(part1) == Ok(PART1_SECTORS), 0);
-            let n0 = sectors(part0).unwrap_or(0) as isize;
-            report(b"sectors(part 0) is the FAT32 partition, not the medium",
-                   n0 > 0 && n0 != PART1_SECTORS as isize && n0 < 1 << 20, n0);
+            report(b"sectors(raw partition) is its 64 sectors", sectors(raw) == Ok(RAW_SECTORS), 0);
+            let n0 = sectors(fat).unwrap_or(0) as isize;
+            report(b"sectors(FAT32) is the partition, not the medium",
+                   n0 > 0 && n0 != RAW_SECTORS as isize && n0 < 1 << 20, n0);
         }
         br.close();
         sys::println(b"[CAPTEST] block endpoint checks done");
     }
 
+    // Runs only under `disk-data-row`: a second disk, whose partition this row is granted by its GUID. The badge comes from
+    // the GUID, so no number of a disk or a partition is in this program. The last sector is written: free space of its FAT32 volume.
+    const DATA_BADGE: u32 = block_badge(b"40976651-e7d1-5ab9-9827-7e3553ae6679");
+    if let Some(data) = sys::dev::lookup(sys::dev::key::BLOCK, DATA_BADGE) {
+        let Some(mut br) = BlockRing::open() else {
+            report(b"block: create the io_ring", false, -1);
+            sys::exit(1);
+        };
+        let n = sys::dev::value(BlockClient::new(Ep(data)).sectors()).unwrap_or(0) as u32;
+        report(b"sectors(data disk's partition)", n > 1 << 14, n as isize);
+        let mut sector = [0u8; 512];
+        let rc = br.io(false, DATA_BADGE, 0, &mut sector);
+        report(b"block read(data disk, rel 0) is its FAT32 boot sector", rc == 0 && &sector[82..87] == b"FAT32", rc);
+        let mut mark = [0xC7u8; 512];
+        mark[..14].copy_from_slice(b"AZOS-DATA-DISK");
+        expect_errno(b"block write(data disk, its last sector)", br.io(true, DATA_BADGE, n - 1, &mut mark), 0);
+        let rc = br.io(false, DATA_BADGE, n - 1, &mut sector);
+        report(b"block read(data disk) returns what was written", rc == 0 && sector == mark, rc);
+        expect_errno(b"block write(data disk) [one past the end]", br.io(true, DATA_BADGE, n, &mut mark), E_CAPPERMS);
+        br.close();
+        sys::println(b"[CAPTEST] data disk checks done");
+    }
+
+    // Runs only under `disk-install-row`: this row may ask a person for a blank disk.
+    if let Some(ep) = sys::dev::lookup(sys::dev::key::BLOCK, azos_devif::block::INSTALL_TARGET) {
+        install_on_a_blank_disk(ep);
+    }
+
     let mut imu = [0u8; 24];
-    expect_admitted(b"sensor read(IMU)", read_sensor(sys::SENSOR_TYPE_IMU, &mut imu));
+    expect_sample(b"sensor read(IMU)", read_sensor(sys::SENSOR_INSTANCE_IMU, &mut imu), 24, false);
     let mut odom = [0u8; 16];
-    expect_admitted(b"sensor read(ODOM)", read_sensor(sys::SENSOR_TYPE_ODOM, &mut odom));
+    expect_sample(b"sensor read(ODOM)", read_sensor(sys::SENSOR_INSTANCE_ODOM, &mut odom), 16, true);
     let mut enc = [0u8; 16];
-    expect_admitted(b"sensor read(ENCODER)", read_sensor(sys::SENSOR_TYPE_ENCODER, &mut enc));
+    expect_sample(b"sensor read(ENCODER)", read_sensor(sys::SENSOR_INSTANCE_ENCODER, &mut enc), 16, true);
     let mut range = [0u8; 4];
-    expect_admitted(b"sensor read(RANGE)", read_sensor(sys::SENSOR_TYPE_RANGE, &mut range));
+    expect_sample(b"sensor read(RANGE)", read_sensor(sys::SENSOR_INSTANCE_RANGE, &mut range), 4, false);
     let mut batt = [0u8; 2];
-    expect_admitted(b"sensor read(BATTERY)", read_sensor(sys::SENSOR_TYPE_BATTERY, &mut batt));
+    expect_sample(b"sensor read(BATTERY)", read_sensor(sys::SENSOR_INSTANCE_BATTERY, &mut batt), 2, true);
 
     stamped_reads();
 
@@ -580,8 +684,8 @@ pub extern "C" fn _start() -> ! {
     // robot if this image were booted on hardware.
     let motor0 = sys::dev::lookup(sys::dev::key::MOTOR, 0);
     let motor1 = sys::dev::lookup(sys::dev::key::MOTOR, 1);
-    expect_admitted(b"motor speed(L,0)", speed_zero(motor0));
-    expect_admitted(b"motor speed(R,0)", speed_zero(motor1));
+    expect_served(b"motor speed(L,0)", speed_zero(motor0));
+    expect_served(b"motor speed(R,0)", speed_zero(motor1));
 
     // An ungranted wheel has no handle (checked below). What ring 3 can
     // still send is a handle it made up.
@@ -777,9 +881,9 @@ pub extern "C" fn _start() -> ! {
         // A handle taken read-only is judged by its own rights. The write tree of the row covers the same names and
         // does not widen it; asked for, the write comes from that tree.
         if azos_limits::FS_SUBDIR_CAPS {
-            use azos_abi::cap::CapPerms;
+            use azos_abi::cap::DirRights;
             let dir = |rights| sys::fs::subdir(root, sys::cstr!(b"fat/HERMD"), rights);
-            match (dir(CapPerms::READ), dir(CapPerms::RW)) {
+            match (dir(DirRights::VIEW), dir(DirRights::WORK)) {
                 (Ok(ro), Ok(rw)) => {
                     expect_errno(b"mkdir(HERMD/A) through a read-only directory: refused",
                                  rc(sys::fs::mkdir_at(ro.as_ref(), sys::cstr!(b"A"))), E_ACCES);
@@ -826,10 +930,10 @@ pub extern "C" fn _start() -> ! {
         // fails the read-back. Pin 22 belongs to nothing else on this machine.
         if let Some(ep) = gpio_free {
             let mut g = GpioClient::new(Regs(ep));
-            expect_allowed(b"gpio set_dir(22, output)", oc(g.set_dir(sys::dev::gpio::DIR_OUTPUT)));
-            expect_allowed(b"gpio write(22, 1)", oc(g.write(1)));
+            expect_served(b"gpio set_dir(22, output)", oc(g.set_dir(sys::dev::gpio::DIR_OUTPUT)));
+            expect_served(b"gpio write(22, 1)", oc(g.write(1)));
             expect_errno(b"gpio read(22) -> 1", val(g.read()), 1);
-            expect_allowed(b"gpio write(22, 0)", oc(g.write(0)));
+            expect_served(b"gpio write(22, 0)", oc(g.write(0)));
             expect_errno(b"gpio read(22) -> 0", val(g.read()), 0);
         }
 
@@ -847,16 +951,24 @@ pub extern "C" fn _start() -> ! {
             expect_errno(b"i2c read WHO_AM_I -> 1 byte", got, 1);
             report(b"WHO_AM_I reads 0x68 (only the real device says this)",
                    who[0] == 0x68, who[0] as isize);
+            // Longer than any inline read: registers 0 to 0x75 in one transaction, the last one the same WHO_AM_I. Sending a
+            // byte is a write to this endpoint, even one that only sets the register.
+            let mut regs = [0u8; 0x76];
+            let rc = sys::dev::i2c_transfer(ep, &[], &mut regs).map_or_else(|e| -(e.0 as isize), |()| 0);
+            expect_errno(b"i2c transfer of 118 bytes", rc, 0);
+            report(b"its last byte is WHO_AM_I", regs[0x75] == 0x68, regs[0x75] as isize);
+            let rc = sys::dev::i2c_transfer(ep, &[0x75], &mut regs[..1]).map_or_else(|e| -(e.0 as isize), |()| 0);
+            expect_errno(b"i2c transfer that sends [read-only endpoint]", rc, O_DENIED);
         }
 
         // Free PWM channel. The interface has no read-back, so the outcome
         // is all that can be checked. The refusal below is the other observable.
         if let Some(ep) = pwm_free {
             let mut p = PwmClient::new(Regs(ep));
-            expect_allowed(b"pwm set_period(ch6)", oc(p.set_period(20_000_000)));
-            expect_allowed(b"pwm enable(ch6)", oc(p.enable()));
-            expect_allowed(b"pwm set_duty_pct(ch6, 40)", oc(p.set_duty_pct(40)));
-            expect_allowed(b"pwm disable(ch6)", oc(p.disable()));
+            expect_served(b"pwm set_period(ch6)", oc(p.set_period(20_000_000)));
+            expect_served(b"pwm enable(ch6)", oc(p.enable()));
+            expect_served(b"pwm set_duty_pct(ch6, 40)", oc(p.set_duty_pct(40)));
+            expect_served(b"pwm disable(ch6)", oc(p.disable()));
         }
 
         // These four hold a granted capability for a resource the drivetrain
@@ -924,26 +1036,26 @@ pub extern "C" fn _start() -> ! {
                pid_boot == 0 || pid_boot == 1, pid_boot);
         Line::new().s(b"[CAPTEST] PID enabled at boot = ").i(pid_boot).flush();
 
-        expect_allowed(b"motor pid_enable(false)", oc(m.pid_enable(false)));
+        expect_served(b"motor pid_enable(false)", oc(m.pid_enable(false)));
         expect_errno(b"motor pid_enabled -> 0 after disable", flag(m.pid_enabled()), 0);
-        expect_allowed(b"motor pid_enable(true)", oc(m.pid_enable(true)));
+        expect_served(b"motor pid_enable(true)", oc(m.pid_enable(true)));
         expect_errno(b"motor pid_enabled -> 1 after enable", flag(m.pid_enabled()), 1);
-        expect_allowed(b"motor pid_enable [restore boot state]", oc(m.pid_enable(pid_boot == 1)));
+        expect_served(b"motor pid_enable [restore boot state]", oc(m.pid_enable(pid_boot == 1)));
 
         // The gains call is a log probe. It looks like an assertion.
         // `motor_pid_set_gains` prints "Kp=4242 Ki=137 Kd=9" from inside the
         // call, values only this caller would pass, so a log shows the
         // arguments reached the driver. The enable/enabled round trip above
         // is what checks this family.
-        expect_allowed(b"motor pid_gains(4242,137,9)", oc(m.pid_gains(4242, 137, 9)));
+        expect_served(b"motor pid_gains(4242,137,9)", oc(m.pid_gains(4242, 137, 9)));
         // Gains are global to the PID. Put the boot defaults back so the
         // next thing in this boot does not inherit a test configuration.
-        expect_allowed(b"motor pid_gains [restore 1,0,0]", oc(m.pid_gains(1, 0, 0)));
+        expect_served(b"motor pid_gains [restore 1,0,0]", oc(m.pid_gains(1, 0, 0)));
 
         // Target 0, not a live setpoint. PID runs from boot, so a non-zero
         // target would drive the wheels. The resulting PWM is not visible
         // from ring 3, so it would not strengthen the check.
-        expect_allowed(b"motor pid_target(0,0)", oc(m.pid_target(0, 0)));
+        expect_served(b"motor pid_target(0,0)", oc(m.pid_target(0, 0)));
         // A target past the loop's `i16` is refused, not truncated.
         expect_errno(b"motor pid_target(70000,0) [past i16]",
                      oc(m.pid_target(70_000, 0)), -(sys::dev::outcome::BAD_ARGUMENT as isize));
@@ -961,10 +1073,10 @@ pub extern "C" fn _start() -> ! {
         // `panic = "abort"`. Trying it here would write hostile values into
         // controller state that `rt_motor_task` shares. The host test covers
         // it (`tests/host/drivers-tests`, `mod motor_pid_tick_bounds`).
-        expect_allowed(b"motor pid_tick answers",
+        expect_served(b"motor pid_tick answers",
                        oc(m.pid_tick(0, 0, sys::vdso_uptime_ticks())));
         // Clear the state and leave the target at 0, as the controller was found.
-        expect_allowed(b"motor pid_reset", oc(m.pid_reset()));
+        expect_served(b"motor pid_reset", oc(m.pid_reset()));
     }
 
     // Printed, not checked. QEMU has no rangefinder, no IMU and no ADC,
@@ -1073,7 +1185,7 @@ pub extern "C" fn _start() -> ! {
     // address or a bus number. It says whether the window may be written.
     // `mmio.<selector>` names a device by what it is (`cap_seed.rs`). This
     // program gets READ on a device nothing drives (riscv64 the
-    // `sifive,test1` finisher, aarch64 the PL061) and READ|WRITE on the
+    // `sifive,test1` finisher, aarch64 QEMU's fw_cfg) and READ|WRITE on the
     // board RTC, which the IRQ section needs writable. The handle is the
     // directory name under `devices/`. `identity` says what the device is.
     //
@@ -1097,8 +1209,23 @@ pub extern "C" fn _start() -> ! {
             let rw_dev = sys::device::open(rw as u32);
             let va = mmio_word(&ro_dev, CapPerms::READ);
             report(b"mmio_map(device, READ) [granted, read-only]", va > 0, va);
+            // Row `aarch64: a bus error ends its task` moves this window to an address nothing decodes: the task must end here.
+            #[cfg(target_arch = "aarch64")]
+            if va > 0 {
+                sys::println(b"[CAPTEST] reading the read-only device");
+                // The DMA address register reads as its signature, whatever was selected before (QEMU, fw_cfg specification).
+                // SAFETY: `va` is a page of the device, just mapped readable, and its 64-bit register at 16 is inside it.
+                let sign = unsafe { azos_arch_api::mmio::read64(va as usize + 16) };
+                report(b"the read-only device answers with fw_cfg's signature", sign.to_ne_bytes() == *b"QEMU CFG", sign as isize);
+            }
             expect_errno(b"mmio_map(device, READ|WRITE) [capability carries READ only]",
                          mmio_word(&ro_dev, CapPerms::RW), E_CAP_PERMS);
+            expect_errno(b"mmio_map_part(RTC, reg 1) [it has one window]",
+                         mmio_part(&rw_dev, 1, 0, 0), -(sys::Status::NoDevice as isize));
+            expect_errno(b"mmio_map_part(RTC, from byte 4) [inside a page]",
+                         mmio_part(&rw_dev, 0, 4, 0), -(sys::Status::Invalid as isize));
+            let n = mmio_part(&rw_dev, 0, 0, 8);
+            report(b"mmio_map_part(RTC, 8 bytes)", n == 8, n);
             let va = mmio_word(&rw_dev, CapPerms::READ);
             report(b"mmio_map(RTC, READ) [granted READ|WRITE]", va > 0, va);
             if va > 0 {
@@ -1151,9 +1278,9 @@ mod rtc {
     pub const LINE: u32 = 34;
     pub const NAME: &[u8] = b"PL031";
     /// What `devices/<handle>/identity` says it is. `RO_DEVICE` is the
-    /// read-only neighbour, a PL061 nothing drives.
+    /// read-only neighbour, QEMU's fw_cfg, which nothing drives.
     pub const DEVICE: &[u8] = b"dt:arm,pl031";
-    pub const RO_DEVICE: &[u8] = b"dt:arm,pl061";
+    pub const RO_DEVICE: &[u8] = b"dt:qemu,fw-cfg-mmio";
 
     fn rd(va: usize, off: usize) -> u32 {
         unsafe { azos_arch_api::mmio::read32(va + off) }
@@ -1294,9 +1421,7 @@ fn find_device(want: &dyn Fn(&[u8], &[u8]) -> bool) -> Option<u64> {
     let cell = unsafe { &mut *TREE.0.get() };
     if cell.is_none() {
         let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok()?;
-        // SAFETY: the mapping lives as long as the task, read-only, and the
-        // kernel writes it only with aligned 64-bit stores.
-        *cell = Some(unsafe { Inspector::from_mapped(m, None) }.ok()?);
+        *cell = Some(Inspector::from_words(m, None).ok()?);
     }
     let tree = cell.as_mut()?;
     tree.with(Source::Public, |r| {
@@ -1326,6 +1451,15 @@ fn device_handle(identity: &[u8]) -> Option<u64> {
 #[cfg(not(target_arch = "x86_64"))]
 fn device_handle_not(except: &[&[u8]]) -> Option<u64> {
     find_device(&|id, st| st == b"unmatched" && !except.contains(&id))
+}
+
+/// Bytes mapped read-only, or the negative status of the open or the map.
+#[cfg(not(target_arch = "x86_64"))]
+fn mmio_part(dev: &Result<sys::device::Device, sys::call_error::DeviceError>, window: u32, offset: u64, len: u64) -> isize {
+    match dev.as_ref().map_err(|e| *e).and_then(|d| sys::device::mmio_map_part(d, CapPerms::READ, window, offset, len)) {
+        Ok((_, n)) => n as isize,
+        Err(e) => -(e.code() as isize),
+    }
 }
 
 /// Mapped address, or the negative status of the open or the map.
@@ -1513,7 +1647,8 @@ fn map_word(len: u64, prot: sys::Prot) -> isize {
 /// 0, or the negative status. Address 0 is `Invalid` and does not call.
 fn unmap_word(addr: u64, len: u64) -> isize {
     match core::ptr::NonNull::new(addr as usize as *mut u8) {
-        Some(at) => sys::mem::unmap_anon(at, len as usize).map_or_else(|e| e.word(), |()| 0),
+        // SAFETY: the test returns its mappings or probes ranges the kernel protects.
+        Some(at) => unsafe { sys::mem::unmap_anon(at, len as usize) }.map_or_else(|e| e.word(), |()| 0),
         None => sys::E_INVAL,
     }
 }

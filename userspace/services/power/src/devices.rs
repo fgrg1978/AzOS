@@ -3,53 +3,39 @@
 //! Drivers own idle timing, wakelocks, and the record ring. After a restart the service writes the preset timeout back.
 //! A driver's records are consumed once per writer instance.
 
-use azos_devif::power::runtime::{badge_key, device_key, Event, Record, CLASS_READ, RECORDS};
+use azos_devif::power::runtime::{badge_class, Event, Record, CLASS_READ, RECORDS};
 use azos_devif::power::{PM_STAT_RECORDED, PM_STAT_RECORD_BASE};
+
+pub use azos_devif::power::runtime::DeviceClass as Class;
 
 use crate::policy::Preset;
 
-pub const MAX_DEVICES: usize = 4;
+pub const MAX_DEVICES: usize = azos_limits::POWER_DEVICES;
 
-/// What the device is for. That picks how long it may sit idle.
+/// A device this service manages: the endpoint its driver serves `DevicePower` on, and what its signed row says it is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Class {
-    /// Request-only controller. Autosuspend will not leave a safety input stale.
-    Io,
-    /// Failsafe monitor. Only a preset that trades freshness for endurance may autosuspend it.
-    /// The first read after resume has to be a new measurement.
-    Monitor,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Spec {
-    /// Name in [`DEVICES`]. Builds `endpoint.pm-<name>`, and the grant carries the device key.
-    pub name: &'static str,
+pub struct Grant<H> {
+    pub handle: H,
     pub class: Class,
 }
 
-/// Each driver serves `DevicePower` on a task-hosted endpoint. There is no kernel host key.
-/// A granted endpoint capability is what authorizes the call.
-pub const DEVICES: [Spec; 2] = [
-    Spec { name: "gpio", class: Class::Io },
-    Spec { name: "ina", class: Class::Monitor },
-];
-
-/// First pool slot whose device key matches and whose badge carries the read class.
-/// Handles follow [`DEVICES`] order. `None` where no grant matched.
-pub fn resolve<F: FnMut(u32) -> Option<(usize, u32)>>(mut held: F) -> [Option<usize>; MAX_DEVICES] {
+/// Every device the topology granted, in pool order, and how many more there are than [`MAX_DEVICES`].
+/// The badge says which grants are devices, so no device is named here.
+pub fn resolve<H: Copy>(mut held: impl FnMut(u32) -> Option<(H, u32)>) -> ([Option<Grant<H>>; MAX_DEVICES], usize) {
     let mut out = [None; MAX_DEVICES];
+    let mut found = 0;
     for i in 0..azos_limits::IPC_ENDPOINTS as u32 {
         let Some((handle, badge)) = held(i) else { continue };
-        if badge as u8 & CLASS_READ == 0 || badge_key(badge) == 0 {
+        let Some(class) = badge_class(badge).filter(|_| badge as u8 & CLASS_READ != 0) else { continue };
+        if cfg!(feature = "pw-devices-canary") && out.iter().flatten().any(|g: &Grant<H>| g.class == class) {
             continue;
         }
-        for (slot, spec) in out.iter_mut().zip(DEVICES.iter()) {
-            if slot.is_none() && device_key(spec.name) == Some(badge_key(badge)) {
-                *slot = Some(handle);
-            }
+        if let Some(slot) = out.get_mut(found) {
+            *slot = Some(Grant { handle, class });
         }
+        found += 1;
     }
-    out
+    (out, found.saturating_sub(MAX_DEVICES))
 }
 
 /// Idle timeout, milliseconds. 0 means the device never autosuspends.

@@ -56,7 +56,7 @@ const FILES: &[&str] = &[
     "arch/riscv/src/tlb.rs",
     "arch/riscv/src/api_impl.rs",
     "arch/riscv/src/platform_impl.rs",
-    "arch/riscv/src/cpu.rs",
+    "arch/riscv/src/cpu/mod.rs",
     "arch/aarch64/src/api_impl.rs",
     "arch/aarch64/src/platform_impl.rs",
     "arch/aarch64/src/cpu/mod.rs",
@@ -411,8 +411,9 @@ fn the_riscv_shootdown_flushes_and_reads_its_hart_in_one_window() {
     let s = read("arch/riscv/src/tlb.rs");
     in_order(
         &body(&s, "pub fn shootdown("),
-        &["disable_all()", "read_satp()", "sfence_vma", "hart_id()", "restore(", "mark_space_stale(", "remote_sfence_vma"],
+        &["disable_all()", "flush_here(", "hart_id()", "restore(", "mark_space_stale(", "remote_sfence_vma"],
     );
+    in_order(&body(&s, "pub fn flush_here("), &["read_satp()", "sfence_vma"]);
     let a = read("arch/riscv/src/api_impl.rs");
     for sig in ["fn flush_tlb_all(", "fn flush_tlb_page("] {
         in_order(&body(&a, sig), &["disable_all()", "sfence_vma", "mark_all_stale(crate::cpu::hart_id())", "restore("]);

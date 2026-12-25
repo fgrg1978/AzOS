@@ -2,16 +2,27 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # What an exec by a thread that is not the leader does to the leader's entry of each table sized by the task slots: the leader runs the new image (tools/lint/slot_tables_lint.py).
 # FILE, TAB, TABLE, TAB, `carried` from the thread's slot | `cleared` | `stays`, TAB, FILE::function that does it or `-`, TAB, why.
-arch/riscv/src/fp.rs	VEC_STATES	stays	-	the leader's registers, tagged with its TID; the image starts without any (`fp::exec_reset`, the entry)
+arch/riscv/src/fp.rs	AREAS	stays	-	the leader's vector area, tagged with its TID; the new image starts with VS Off and its first vector instruction zeroes it
+crates/core/caps/src/below.rs	Below::entries	stays	-	not indexed by the task slot: a pool of what acts after its capability went
+crates/core/caps/src/calls.rs	SEEN	stays	-	the call of the task that runs, and an exec is made in none
+crates/core/caps/src/calls.rs	ACTIVE	stays	-	the call of the task that runs, and an exec is made in none
+crates/core/caps/src/calls.rs	IN_TABLE	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/calls.rs	USED	stays	-	the call of the task that runs, and an exec is made in none
 crates/core/caps/src/cap_store.rs	CapTables::p	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	KMEM_REFUSED	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	MSI_BOUND	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	OWED_EPOCH	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/cap_store.rs	OWNER	stays	-	not indexed by the task slot: by the Domain, which both threads are in
 crates/core/caps/src/handle_mask.rs	HANDLE_MASKS	stays	-	not indexed by the task slot: by the Domain, which both threads are in; every exec draws another mask
+crates/core/caps/src/rest.rs	Domains::at	stays	-	not indexed by the task slot: by the Domain, which both threads are in
+crates/core/caps/src/rest.rs	Domains::shared	stays	-	not indexed by the task slot: a bit for each Domain, which both threads are in
+crates/core/caps/src/rest.rs	Rests::at	stays	-	not indexed by the task slot: a pool of what a Domain has past its share of the list
+crates/core/caps/src/rest.rs	Walk::seen	stays	-	not indexed by the task slot: a bit for each record of the pool
+crates/core/caps/src/rest.rs	Walk::todo	stays	-	not indexed by the task slot: the records still to look at in one walk
 crates/core/devhost/src/bus_stale.rs	APPLIED	stays	-	not indexed by the task slot: by topology row
 crates/core/devhost/src/bus_stale.rs	LAST	stays	-	not indexed by the task slot: by topology row
 crates/core/devhost/src/hosted_deadline.rs	HOSTED	stays	-	a kernel task that hosts a call never execs
+crates/core/devhost/src/sensor_host.rs	AWAITED	stays	-	what the page of the slot waits to see swept; a wait left by the old image ends at the first tick after its sweep
 crates/core/ipc/src/endpoint.rs	ENTRIES	cleared	crates/core/ipc/src/endpoint.rs::clear_task	what the old image resolved; keyed by the TID as well
 crates/core/ipc/src/endpoint.rs	PRINCIPAL	carried	crates/core/ipc/src/endpoint.rs::carry	added to the process's: a thread sheds neither
 crates/core/ipc/src/endpoint.rs	SCOPE	carried	crates/core/ipc/src/endpoint.rs::carry	what the thread had read, which is all the image got from the old one
@@ -84,6 +95,7 @@ crates/core/sched/src/row_gate.rs	ROW_LIVE	stays	-	not indexed by the task slot:
 crates/core/sched/src/row_gate.rs	ROW_SINCE	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/rt.rs	CALL_METER	stays	-	tagged with the key of the call it meters
 crates/core/sched/src/rt.rs	EXEMPT	stays	-	kernel tasks only
+crates/core/sched/src/rt.rs	SHARES	stays	-	the leader's own booking; the thread's ends with the thread
 crates/core/sched/src/rt/declare.rs	LATCH	stays	-	the leader's own overrun
 crates/core/sched/src/scheduler/budget.rs	ROW_ARENA	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/scheduler/budget.rs	ROW_ARENA_BYTES	stays	-	not indexed by the task slot: by topology row

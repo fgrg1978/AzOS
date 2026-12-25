@@ -545,7 +545,7 @@ fn reply_accept<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     };
     // Out of the request it answered; the next one's label is entered by the
     // call that claims this server, before it can run.
-    azos_ipc::endpoint::label::enter_slot(server_idx, 0);
+    azos_ipc::endpoint::label::leave_slot(server_idx);
     COUNTS.fast_reply(server_idx);
     census_turn();
     park(regs, server_idx);

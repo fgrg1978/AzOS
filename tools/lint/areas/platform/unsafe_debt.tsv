@@ -6,13 +6,17 @@
 # path	sites
 crates/drivers/board/src/dtb.rs	7
 crates/drivers/board/src/lib.rs	3
+crates/drivers/dtb/src/cursor.rs	10
 crates/drivers/dtb/src/dt_dma.rs	2
-crates/drivers/dtb/src/dt_energy.rs	4
-crates/drivers/dtb/src/dt_thermal.rs	5
-crates/drivers/dtb/src/dt_topology.rs	5
-crates/drivers/dtb/src/lib.rs	145
+crates/drivers/dtb/src/dt_energy.rs	2
+crates/drivers/dtb/src/dt_memory.rs	2
+crates/drivers/dtb/src/dt_thermal.rs	2
+crates/drivers/dtb/src/dt_topology.rs	2
+crates/drivers/dtb/src/fdt.rs	2
+crates/drivers/dtb/src/lib.rs	47
 crates/drivers/firmware/rpi_mailbox.rs	1
-kernel/src/boot/dt_tree.rs	2
+kernel/src/boot/dt_source.rs	5
+kernel/src/boot/dt_tree.rs	1
 kernel/src/boot/energy.rs	1
-kernel/src/boot/soc.rs	4
+kernel/src/boot/soc.rs	3
 kernel/src/boot/thermal.rs	4

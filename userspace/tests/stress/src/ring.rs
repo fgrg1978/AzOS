@@ -49,6 +49,8 @@ fn take(r: &Ring, n: usize, enter: bool, mut each: impl FnMut(Cqe)) -> bool {
     }) && got == n
 }
 
+// covers: SYS_RING_ENTER good race
+// covers: QUEUE_RING_RESTRICT good
 fn restriction(rng: &mut Rng) {
     let region = || sys::mem::create(1, sys::SHM_RW);
     let (Ok(mut r), Ok(mine), Ok(other)) = (ring::setup(), region(), region()) else { bad(b"FAIL ring: no ring", &[]) };
@@ -112,6 +114,7 @@ fn restriction(rng: &mut Rng) {
     let _ = (sys::mem::release(mine), sys::mem::release(other));
 }
 
+// covers: SYS_RING_ENTER death
 fn children(rng: &mut Rng) {
     let Ok(r) = ring::setup() else { bad(b"FAIL ring: no ring", &[]) };
     let kids: [_; KIDS] = core::array::from_fn(|i| {

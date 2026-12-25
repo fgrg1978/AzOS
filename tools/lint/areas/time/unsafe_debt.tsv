@@ -6,4 +6,3 @@
 # path	sites
 crates/drivers/wdt/src/lib.rs	4
 kernel/src/boot/rtc.rs	1
-userspace/services/ptpd/src/main.rs	1

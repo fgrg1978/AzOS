@@ -197,6 +197,32 @@ fn an_unanswered_renewal_retries_then_rebinds_by_broadcast_with_any_server() {
     inbound::reset();
 }
 
+/// With no lease, an exchange nobody answers is run again after 4 s, doubling to 60 s, until one is.
+/// Canary `dhcp-no-retry-canary`: the wait never grows.
+#[test]
+fn unanswered_discover_is_retried() {
+    let _g = begin();
+    let discovers = || raw::all().iter().filter_map(|f| bootp(f)).filter(|b| option(b, 53) == Some(vec![1])).count();
+    let t = bind(&secs(51, 100));
+    serve_with(Answer::Nothing);
+    at(t + 100 * TICKS_PER_S);
+    dhcp::dhcp_maintain(nop);
+    for wait in [4, 8, 16, 32, 60, 60] {
+        let due = dhcp::maintain_due();
+        assert_eq!(due.saturating_sub(azos_time::now()), wait * TICKS_PER_S);
+        raw::reset();
+        at(due - 1);
+        dhcp::dhcp_maintain(nop);
+        assert_eq!(discovers(), 0, "before its time");
+        at(due);
+        dhcp::dhcp_maintain(nop);
+        assert_eq!(discovers(), 1);
+    }
+    let t = bind(&secs(51, 100));
+    assert_eq!(dhcp::maintain_due(), t + 50 * TICKS_PER_S, "a lease ends the retries");
+    inbound::reset();
+}
+
 #[test]
 fn a_nak_or_the_end_of_the_lease_drops_the_address_and_starts_over() {
     let _g = begin();
@@ -258,6 +284,7 @@ fn move_during_exchange_keeps_address() {
     m.stops();
     dhcp::dhcp_maintain(nop);
     assert_eq!(discovers(), 1, "the refused address is never asked for again");
+    at(dhcp::maintain_due());
     dhcp::dhcp_maintain(nop);
     assert_eq!(discovers(), 2, "a server that stays silent once is given up");
     bind(&secs(51, 100));
@@ -419,6 +446,7 @@ fn every_nic_is_asked_for() {
     assert_eq!(discovers(), 0, "nobody wants a lease");
     dhcp::ask();
     dhcp::dhcp_maintain(nop);
+    at(dhcp::maintain_due());
     dhcp::dhcp_maintain(nop);
     assert_eq!(discovers(), 2, "a server that was silent once is given up");
     bind(&secs(51, 1000));

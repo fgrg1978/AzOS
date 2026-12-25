@@ -572,7 +572,7 @@ fn cap_reader_rejects_high_bits() {
     assert_eq!(msg.caps[0].handle, 5);
     let mut reader = Reader::new(&msg);
     assert_eq!(reader.cap(), 5);
-    msg.caps[0].handle |= 1 << 40;
+    msg.caps[0].handle |= 1 << 63;
     let mut reader = Reader::new(&msg);
     assert_eq!(reader.cap(), 0);
     assert!(reader.finish().is_err());

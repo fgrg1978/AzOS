@@ -6,4 +6,4 @@
 
 pub mod usb_msc;
 
-pub use usb_msc::{enable_sleep, DiskClass, Event, UsbDisk};
+pub use usb_msc::{enable_sleep, serve_here, share, text, DiskClass, Event, UsbDisk};

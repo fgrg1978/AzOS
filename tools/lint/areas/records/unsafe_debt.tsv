@@ -6,7 +6,7 @@
 # path	sites
 crates/core/decision/src/short.rs	2
 crates/core/inspect/src/region.rs	2
-crates/core/records/src/lib.rs	10
+crates/core/records/src/lib.rs	9
 crates/core/records/src/log.rs	4
 crates/core/trace/src/lib.rs	27
 kernel/src/boot/inspect.rs	2
@@ -16,8 +16,5 @@ kernel/src/boot/klog_region.rs	2
 kernel/src/ktest.rs	42
 kernel/src/ktest/mm_late.rs	17
 userspace/lib/audit/src/lib.rs	1
-userspace/lib/inspect/src/lib.rs	3
-userspace/services/decisd/src/main.rs	1
 userspace/services/tracectl/src/main.rs	2
 userspace/services/tracectl/src/profile.rs	2
-userspace/services/why/src/main.rs	1

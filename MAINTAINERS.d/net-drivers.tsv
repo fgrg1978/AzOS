@@ -5,3 +5,5 @@ crates/drivers/net/**	net-drivers
 kernel/src/tasks/net_poll.rs	net-drivers
 tools/lint/net_batch_bound_check.py	net-drivers
 tools/lint/areas/net-drivers/**	net-drivers
+tools/gate/rows/net-drivers.{sh,tsv,d/**}	net-drivers
+tools/gate/ptp_l2_peer.py	net-drivers

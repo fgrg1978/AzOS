@@ -141,6 +141,7 @@ ok() { echo VERDICT ok; }
 bad() { echo VERDICT bad; }
 par_ready() { :; }
 qemu_count() { echo 0; }
+row_disk() { : >"$2"; }
 stall_setup() { :; }; stall_watch() { :; }; stall_settle() { :; }; stall_finish() { :; }; stall_report() { :; }
 """
 
@@ -164,7 +165,6 @@ class MonitorRows(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d)
             (out / "build").mkdir()  # out-dir-lint: ok
-            (out / "build/disk-sh.img.pristine").touch()  # out-dir-lint: ok
             (out / "kernel").touch()
             fake = out / "qemu"
             fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" --fake "$@"\n')

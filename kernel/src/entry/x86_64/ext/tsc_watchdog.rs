@@ -37,11 +37,9 @@ pub(crate) fn start() {
     if !watching && !timer::reference_wraps() {
         return;
     }
-    let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
-    let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
+    let rt = azos_sync::qsbr::rt_cpus();
     let Some(cpu) = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible) else {
-        azos_records::kwarn!("[TIMER] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no tsc-watchdog task, the {} is not {}",
-            azos_sync::qsbr::NOCBS_CPUS, isolated,
+        azos_records::kwarn!("[TIMER] every CPU is real-time ({:#x}): no tsc-watchdog task, the {} is not {}", rt,
             if watching { "TSC" } else { "reference" }, if watching { "watched" } else { "extended past its wraps" });
         return;
     };

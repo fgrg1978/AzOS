@@ -31,7 +31,10 @@ mod fat32;
 // `crates/fs/src/lib.rs` gives them: the shim disk.
 mod fat32_dev {
     use azos_drv_block::{blkdev, partition};
-    use crate::fat32::{DiscardError, VolDev};
+    use crate::fat32::{DiscardError, Place, VolDev};
+
+    /// What the shim disk answers for [`VolDev::place`].
+    pub(crate) static PLACE: std::sync::Mutex<Place> = std::sync::Mutex::new(Place::Search);
 
     /// The kernel's `boot::boot_disk`, over the shim disk.
     struct ShimDisk;
@@ -56,6 +59,7 @@ mod fat32_dev {
         fn set_read_observer(&self, f: fn(u64, u32), held: fn(u64, u32) -> bool) { blkdev::set_read_observer(f, held) }
         fn partition_count(&self) -> u32 { partition::count() }
         fn partition(&self, index: u32) -> Option<(u64, u64)> { partition::partition(index) }
+        fn place(&self) -> Place { *PLACE.lock().unwrap_or_else(|e| e.into_inner()) }
     }
 
     pub(crate) static BOOT_DISK: &dyn VolDev = &ShimDisk;
@@ -245,6 +249,9 @@ mod file_refs;
 // Low-severity hardening of the mount check, journal replay and listings: `fat_lows.rs`.
 #[cfg(test)]
 mod fat_lows;
+// Volumes whose own sectors are larger than 512 bytes: `fat_4k.rs`.
+#[cfg(test)]
+mod fat_4k;
 #[cfg(test)]
 mod fat_losses;
 // A read that fails is an error at every layer: `fat_read_errors.rs`.
@@ -3998,11 +4005,11 @@ mod power_cut {
         Ok(seen)
     }
 
-    /// Allocated clusters nothing reaches. `Err` when the tree is unsound.
+    /// Allocated clusters nothing reaches, but for those marked bad. `Err` when the tree is unsound.
     fn leaked(img: &[u8]) -> Result<Vec<u32>, String> {
         let seen = reached(img)?;
         Ok((2..2 + data_clusters())
-            .filter(|&c| fat(img, c) & 0x0FFF_FFFF != 0 && !seen[c as usize])
+            .filter(|&c| !matches!(fat(img, c) & 0x0FFF_FFFF, 0 | 0x0FFF_FFF7) && !seen[c as usize])
             .collect())
     }
 
@@ -4014,6 +4021,8 @@ mod power_cut {
     mod growth_cut;
     // One failed write or flush at each step, then a cut at each step: `power_cut/repair_cut.rs`.
     mod repair_cut;
+    // A bad sector's cluster on its way to a new place: `power_cut/remap_cut.rs`.
+    mod remap_cut;
 
     #[test]
     fn s3_a_mount_marks_the_volume_dirty_and_an_unmount_clears_it() {
@@ -5234,6 +5243,7 @@ mod bcache_tests {
 #[cfg(test)]
 mod partition_tests {
     use super::partition::{self, crc32_update, parse, PartError, Partition, Scheme, SECTOR};
+    use azos_drv_api::block::SECTOR_SHIFT;
 
     const MKFS_LBA0: &[u8] = include_bytes!("../fixtures/mkfs_fat32_lba0.bin");
     const MBR_LBA0: &[u8] = include_bytes!("../fixtures/hdiutil_mbr_lba0.bin");
@@ -5252,7 +5262,7 @@ mod partition_tests {
         fn parse(&mut self, cap: u64) -> Result<partition::Table, PartError> {
             let img = &self.img;
             let reads = &mut self.reads;
-            parse(cap, &mut |lba, buf: &mut [u8; SECTOR]| {
+            parse(cap, SECTOR_SHIFT, &mut |lba, buf: &mut [u8; SECTOR]| {
                 *reads += 1;
                 let o = lba as usize * SECTOR;
                 if o + SECTOR > img.len() { return Err(()); }
@@ -5516,6 +5526,7 @@ mod partition_tests {
 mod records_partition_tests {
     use super::partition::{self, crc32_update, parse, verify_backup, PartError, Partition, SECTOR,
                            GPT_RECORDS_GUID, MBR_RECORDS};
+    use azos_drv_api::block::SECTOR_SHIFT;
 
     const FAT_GUID: [u8; 16] =
         [0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7];
@@ -5595,8 +5606,91 @@ mod records_partition_tests {
         }
     }
 
-    fn parse_img(img: &[u8]) -> Result<partition::Table, PartError> { parse(CAP, &mut reader(img)) }
-    fn verify(img: &[u8]) -> Result<(), PartError> { verify_backup(CAP, &mut reader(img)) }
+    fn parse_img(img: &[u8]) -> Result<partition::Table, PartError> { parse(CAP, SECTOR_SHIFT, &mut reader(img)) }
+    fn verify(img: &[u8]) -> Result<(), PartError> { verify_backup(CAP, SECTOR_SHIFT, &mut reader(img)) }
+
+    /// A disk of 4 KiB logical blocks: every table LBA is a block of eight
+    /// sectors, the header is on block 1 and the backup on the last block.
+    /// The 512-byte table of [`medium`] stays on it, as a hybrid image has.
+    fn medium_4kn(first: u64, last: u64) -> Vec<u8> {
+        const BLOCKS: u64 = 600;
+        const B: usize = 8 * SECTOR;
+        let mut img = medium(&GPT_RECORDS_GUID);
+        assert!(img.len() < BLOCKS as usize * B);
+        img.resize(BLOCKS as usize * B, 0);
+        // Block 1 lies in the 512-byte table's array: that table gets a copy of it out of the way.
+        img.copy_within(at(2)..at(34), at(4000));
+        header(&mut img, 1, CAP - 1, 4000);
+        for (lba, alt, array) in [(1, BLOCKS - 1, 10u64), (BLOCKS - 1, 1, BLOCKS - 2)] {
+            let a = array as usize * B;
+            img[a..a + B].fill(0);
+            img[a..a + 16].copy_from_slice(&FAT_GUID);
+            img[a + 16..a + 32].copy_from_slice(&[9; 16]);
+            put64(&mut img, a + 32, first);
+            put64(&mut img, a + 40, last);
+            let crc = crc32_update(0, &img[a..a + 32 * 128]);
+            let o = lba as usize * B;
+            let h = &mut img[o..o + SECTOR];
+            h.fill(0);
+            h[0..8].copy_from_slice(b"EFI PART");
+            put32(h, 8, 0x0001_0000);
+            put32(h, 12, 92);
+            put64(h, 24, lba);
+            put64(h, 32, alt);
+            put64(h, 40, 11);
+            put64(h, 48, BLOCKS - 3);
+            h[56..72].copy_from_slice(&[0x77; 16]);
+            put64(h, 72, array);
+            put32(h, 80, 32);
+            put32(h, 84, 128);
+            put32(h, 88, crc);
+            let hc = crc32_update(0, &h[..92]);
+            put32(h, 16, hc);
+        }
+        img
+    }
+
+    /// The table of a 4 KiB disk is read in its blocks, never in the 512-byte
+    /// units of another table on the same medium.
+    ///
+    /// **Canary.** `gpt-512-on-4kn-canary`: the parser counts in sectors.
+    #[test]
+    fn a_4kn_disk_has_the_partitions_of_its_own_table() {
+        let img = medium_4kn(20, 119);
+        let cap = (img.len() / SECTOR) as u64;
+        assert_eq!(parse(cap, SECTOR_SHIFT, &mut reader(&img)).unwrap().count, 2, "both tables are whole");
+        let t = parse(cap, 12, &mut reader(&img)).unwrap();
+        assert_eq!(t.count, 1, "the 512-byte table was read");
+        assert_eq!(t.get(0), Some(Partition { start: 160, sectors: 800, mbr_type: 0 }));
+        assert_eq!((t.find(&[9; 16]), t.find(&[1; 16]), t.find(&[0; 16])), (Some(0), None, None), "by the entry's own GUID");
+        let mut twins = parse(cap, SECTOR_SHIFT, &mut reader(&img)).unwrap();
+        assert_eq!((twins.find(&[1; 16]), twins.find(&[2; 16])), (Some(0), Some(1)));
+        twins.guids[1] = [1; 16];
+        assert_eq!(twins.find(&[1; 16]), None, "two entries carry it");
+        assert_eq!(verify_backup(cap, 12, &mut reader(&img)), Ok(()));
+
+        // An extent past the usable blocks, and one whose sector number overflows.
+        for (first, last) in [(20, 598), (1 << 61, 1 << 61), (20, u64::MAX)] {
+            let img = medium_4kn(first, last);
+            assert_eq!(parse(cap, 12, &mut reader(&img)).map(|t| t.count), Err(PartError::OutOfRange), "{first}..={last}");
+        }
+
+        // MBR extents are logical blocks too.
+        let mut mbr = vec![0u8; 100 * 8 * SECTOR];
+        mbr[446 + 4] = 0x0C;
+        put32(&mut mbr, 446 + 8, 2);
+        put32(&mut mbr, 446 + 12, 98);
+        mbr[510] = 0x55;
+        mbr[511] = 0xAA;
+        let t = parse(800, 12, &mut reader(&mbr)).unwrap();
+        assert_eq!(t.get(0), Some(Partition { start: 16, sectors: 784, mbr_type: 0x0C }));
+        put32(&mut mbr, 446 + 12, 99);
+        assert_eq!(parse(800, 12, &mut reader(&mbr)).map(|t| t.count), Err(PartError::OutOfRange));
+
+        for shift in [0, 8, 13, 64, 255] {
+            assert_eq!(parse(cap, shift, &mut reader(&img)).map(|t| t.count), Err(PartError::OutOfRange), "shift {shift}");
+        }
+    }
 
     /// **The type GUID is the documented one, in entry byte order.** The
     /// first three fields of 653ED7AA-51CA-43D8-9AF7-54775962C612 are
@@ -6580,7 +6674,7 @@ mod partitioned_volume {
             buf.copy_from_slice(m.get(o..o + SECTOR).ok_or(())?);
             Ok(())
         };
-        let t = partition::parse(cap, &mut rd).expect("the MBR parses");
+        let t = partition::parse(cap, azos_drv_api::block::SECTOR_SHIFT, &mut rd).expect("the MBR parses");
         assert_eq!(t.count, 1);
         assert!(partition::publish(&t));
     }
@@ -6625,6 +6719,42 @@ mod partitioned_volume {
         assert!(hit >= BASE, "the file's data landed at LBA {hit}, below the partition");
         let _ = fat32::fat32_unmount(fat32::Volume::assume_mounted());
         partition::reset_for_tests();
+    }
+
+    /// A device that names the volume's partition gets that one or nothing:
+    /// neither the first FAT32 partition nor a bare volume stands in for it.
+    /// Mutation: fall back to `(0, 0)` whatever the place, or search anyway.
+    #[test]
+    fn a_volume_of_a_named_partition_is_mounted_from_no_other() {
+        use super::fat32_dev::PLACE;
+        use fat32::Place;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = Place::Search;
+                partition::reset_for_tests();
+            }
+        }
+        let _g = serial();
+        let _r = Restore;
+        let (mut m, vol_sectors) = medium(0);
+        m[446 + 12..446 + 16].copy_from_slice(&(vol_sectors as u32).to_le_bytes());
+        publish(&m);
+        let bare = m[BASE as usize * SECTOR..].to_vec();
+        super::swap_medium(m);
+        for place in [Place::Absent, Place::Only(1), Place::Only(u32::MAX)] {
+            *PLACE.lock().unwrap() = place;
+            assert_eq!(fat32::fat32_mount(), Err(()), "{place:?}: partition 0 was mounted");
+        }
+        *PLACE.lock().unwrap() = Place::Only(0);
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert_eq!(fat32::fat32_volume_base(), BASE);
+        let _ = fat32::fat32_unmount(fat32::Volume::assume_mounted());
+
+        partition::reset_for_tests();
+        super::swap_medium(bare);
+        *PLACE.lock().unwrap() = Place::Absent;
+        assert_eq!(fat32::fat32_mount(), Err(()), "a bare volume was mounted");
     }
 
     /// **A partition smaller than the volume it holds is not mounted from.**
@@ -8042,14 +8172,15 @@ mod fatcache {
     ///   number of callers;
     /// * `blkdev::write_quiet` (no notification) only in
     ///   `kernel/src/boot/boot_disk.rs`, FAT32's device, whose write path
-    ///   updates the cache itself, and `kernel/src/boot/swap.rs`,
+    ///   updates the cache itself;
+    /// * `Medium::quiet(` (a disk that does not notify, its writes and its
+    ///   discards) only in `kernel/src/boot/swap.rs`,
     ///   whose partition the cache never holds and which writes with the swap
     ///   mutex held: the observer takes the cache's lock, and a task holding
     ///   that lock may be faulting on a swapped page, waiting for the mutex;
     /// * `blkdev::discard(` (no notification: it moves no bytes anyone holds)
     ///   only in `boot_disk.rs`, for FAT32, which discards chains still allocated and
-    ///   unreachable by name, and `kernel/src/boot/swap.rs`, whose partition
-    ///   the cache never holds (azvol's freed blocks discard through
+    ///   unreachable by name (azvol's freed blocks discard through
     ///   `Blocks::discard_blocks` on a `Part<Boot>`, called only by
     ///   `azvol/volume.rs`; it does not notify either: it moves no bytes);
     /// * `Boot::quiet()` (the device that does not notify) only in
@@ -8072,6 +8203,7 @@ mod fatcache {
             walk(&root.join(d), &mut files);
         }
         let mut quiet = Vec::new();
+        let mut medium_quiet = Vec::new();
         let mut discard = Vec::new();
         let mut boot_quiet = Vec::new();
         let mut azvol_discard = Vec::new();
@@ -8084,6 +8216,7 @@ mod fatcache {
                 let l = line.trim_start();
                 if l.starts_with("//") || l.contains("fn ") { continue; }
                 if l.contains("blkdev::write_quiet(") { quiet.push(rel.clone()); }
+                if l.contains("Medium::quiet(") { medium_quiet.push(rel.clone()); }
                 if l.contains("blkdev::discard(") { discard.push(rel.clone()); }
                 if l.contains(".discard_blocks(") { azvol_discard.push(rel.clone()); }
                 if l.contains("Boot::quiet()") { boot_quiet.push(rel.clone()); }
@@ -8092,15 +8225,15 @@ mod fatcache {
             }
         }
         quiet.dedup();
+        medium_quiet.dedup();
         discard.dedup();
         boot_quiet.dedup();
         azvol_discard.dedup();
         virtio.dedup();
         mmc.dedup();
-        assert_eq!(quiet, ["kernel/src/boot/boot_disk.rs", "kernel/src/boot/swap.rs"],
-                   "write_quiet outside FAT32's write path and the swap area");
-        assert_eq!(discard, ["kernel/src/boot/boot_disk.rs", "kernel/src/boot/swap.rs"],
-                   "a discard outside FAT32's released chains and the swap area");
+        assert_eq!(quiet, ["kernel/src/boot/boot_disk.rs"], "write_quiet outside FAT32's write path");
+        assert_eq!(medium_quiet, ["kernel/src/boot/swap.rs"], "a disk that does not notify outside the swap area");
+        assert_eq!(discard, ["kernel/src/boot/boot_disk.rs"], "a discard outside FAT32's released chains");
         assert_eq!(azvol_discard, ["crates/fs/src/azvol/swap.rs", "crates/fs/src/azvol/volume.rs"],
                    "azvol's freed blocks and its swap area are discarded through the volume's partition device alone");
         assert_eq!(boot_quiet, ["crates/drivers/block/src/blkdev.rs"], "a quiet boot device outside blkdev.rs");

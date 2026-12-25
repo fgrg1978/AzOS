@@ -44,6 +44,43 @@ fn only_read_write_resolves() {
     assert!(ioport_resolve("97.1", CapPerms::RW, 1024).is_some(), "positive control");
 }
 
+/// The ports and the line of a device go from every table that holds one of them, however wide the range or whichever row named it,
+/// and no other port or line goes. A grant that raced the arrival asks the bus again under its table's lock. **Canary.**
+/// `grant-behind-arrival-canary`: it does not ask again, and the ports of the new device are granted.
+#[test]
+fn arrival_takes_ports_and_line() {
+    use crate::cap::{targets, Cap};
+    use crate::ioport_cap::ioport_grant_in;
+    use azos_drv_bus::hwbus::{Device, PciId};
+    use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    let _g = crate::harness::serial();
+    crate::host_machine::machine();
+    let (one, two) = (fresh_tid(), fresh_tid());
+    let ports = |tid, spec| ioport_grant_in(tid, spec, CapPerms::RW, 1024, |_, _| None).expect(spec);
+    let line = |tid, n| crate::irq_bind::irq_grant_cap_classes(tid, n, CapPerms::READ, 0, &|_| true).expect("a line");
+    let (wide, beside, far) = (ports(one, "256.64"), ports(one, "320.8"), ports(two, "288.1"));
+    let (its_line, other_line) = (line(two, 77), line(one, 78));
+    let id = PciId { bus: 1, device: 0, function: 0, vendor: 0x1af4, device_id: 0x1041, class: 0x02_0000 };
+    let mut dev = Device::pci(id).with_io_bar(0x120, 0x10);
+    dev.irq = 77;
+    let holds = |tid, c: Cap<targets::IoPorts>| crate::cap_store::get(tid, c, CapPerms::RW).is_ok();
+    let holds_line = |tid, c: Cap<targets::Irq>| crate::cap_store::get(tid, c, CapPerms::READ).is_ok();
+    assert_eq!(crate::mmio_cap::take_back(&dev, false), 2, "the range over it, and one port of it");
+    assert_eq!([holds(one, wide), holds(two, far), holds(one, beside)], [false, false, true]);
+    assert!(holds_line(two, its_line), "another device raises it too");
+    assert_eq!(crate::mmio_cap::take_back(&dev, true), 1);
+    assert_eq!([holds_line(two, its_line), holds_line(one, other_line)], [false, true]);
+
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    ASKED.store(0, SeqCst);
+    crate::mmio_cap::set_writable_master_policy(|_| ASKED.fetch_add(1, SeqCst) == 0);
+    let late = ioport_grant_in(one, "768.4", CapPerms::RW, 1024, |_, _| None);
+    crate::mmio_cap::set_writable_master_policy(|_| false);
+    assert!(late.is_none(), "a master the policy refuses came between the look and the grant");
+    crate::cap_store::reset(one);
+    crate::cap_store::reset(two);
+}
+
 /// The kernel's own ports are never granted, whatever a signed row asks,
 /// and each refusal is recorded: a row asking for COM1 (0x3F8) gets
 /// nothing and leaves an `ioport-reserved` record naming the range and
@@ -97,6 +134,72 @@ fn a_row_asking_for_a_kernel_port_is_refused_and_recorded() {
     assert_eq!(got.is_some(), azos_arch_api::ioport::PORTS > 0x61, "{got:?}");
     assert!(seed_one_cap(tid, CapKind::Device, CapPerms::RW, "ioport.65535.2").is_none());
     crate::assert_recorded(records(tid), all, "the seed arm wrote no kernel-port record");
+}
+
+/// Ports the bus lists as the firmware's are granted by name, read-write, inside the port space, and to nobody by number.
+#[test]
+fn firmware_ports_granted_by_name() {
+    use crate::ioport_cap::ioport_grant_firmware;
+    use azos_drv_bus::hwbus;
+    let _g = crate::harness::serial();
+    crate::host_machine::machine();
+    let tid = fresh_tid();
+    let none = |_: u16, _: u16| None;
+    let block = hwbus::resolve("acpi:gpe0").and_then(hwbus::firmware_ports).expect("listed");
+    assert_eq!(block, (0x380, 0x38F));
+    assert!(ioport_grant_firmware(tid, block, CapPerms::RW, 0, 1024, none).is_some());
+    for perms in [CapPerms::READ, CapPerms::RW_DELEGATE] {
+        assert!(ioport_grant_firmware(tid, block, perms, 0, 1024, none).is_none());
+    }
+    assert!(ioport_grant_firmware(tid, block, CapPerms::RW, 0, 0x38F, none).is_none(), "the last port is past the space");
+    assert_eq!((hwbus::firmware_port_in(0x37F, 0x3FF), hwbus::firmware_port_in(0x388, 0x388)), (Some(0x380), Some(0x388)));
+    assert_eq!((hwbus::firmware_port_in(0, 0x37F), hwbus::firmware_port_in(0x390, 0xFFFF)), (None, None));
+    assert!(seed_one_cap(tid, CapKind::Device, CapPerms::RW, "ioport.904.1").is_none(), "0x388, by number");
+    for spec in ["ioport.acpi:absent", "ioport.pci:1af4:1000"] {
+        assert!(seed_one_cap(tid, CapKind::Device, CapPerms::RW, spec).is_none(), "{spec}");
+    }
+}
+
+/// The FADT is firmware too. One that puts its events over the SMI port, the PCI configuration ports, the ISA DMA controller or a device's BAR gets the refusal
+/// a row that numbers those ports gets, and a policy that lets ring 3 have bus masters does not change it: the row did not name the device.
+///
+/// **Canary.** `ioport-firmware-unchecked-canary`: every one is granted.
+#[test]
+fn firmware_ports_get_every_check() {
+    use crate::ioport_cap::ioport_grant_firmware;
+    use azos_arch_api::ioport::PortSet;
+    use azos_decision::Rule;
+    let _g = crate::harness::serial();
+    crate::host_machine::machine();
+    let tid = fresh_tid();
+    let kernel: PortSet<2048> = PortSet::new();
+    kernel.insert(0xB2, 0xB2);
+    kernel.insert(0xCF8, 0xCFF);
+    let reserved = |f, l| kernel.first_in(f, l);
+    crate::mmio_cap::set_writable_master_policy(|_| true);
+    // SMI_CMD; the PCI pair; the 8237 pages; a function's BAR at 0x300, from both sides.
+    for ports in [(0xB0, 0xB3), (0xCF8, 0xCFF), (0xCFC, 0xCFD), (0x80, 0x83), (0x31C, 0x323), (0x2F8, 0x303)] {
+        assert!(ioport_grant_firmware(tid, ports, CapPerms::RW, 0, 0x1_0000, reserved).is_none(), "{ports:x?}");
+    }
+    assert!(ioport_grant_firmware(tid, (0x620, 0x62F), CapPerms::RW, 0, 0x1_0000, reserved).is_some(), "the control");
+    crate::mmio_cap::set_writable_master_policy(|_| false);
+    let mut seen = [0u32; 2];
+    azos_decision::for_each(|r| {
+        seen[0] += u32::from(r.rule == Rule::IoportReserved as u8 && r.subject == tid);
+        seen[1] += u32::from(r.rule == Rule::Ring3Dma as u8 && r.n[0] == u64::from(tid));
+    });
+    crate::assert_recorded(seen, [3, 3], "each refusal is recorded");
+}
+
+/// The line the kernel raises for the firmware's events has a number only the boot knows: a row that guesses it gets nothing.
+#[test]
+fn firmware_line_has_no_number() {
+    let _g = crate::harness::serial();
+    crate::host_machine::machine();
+    let tid = fresh_tid();
+    assert!(seed_one_cap(tid, CapKind::Device, CapPerms::READ, "irq.90").is_none());
+    assert!(seed_one_cap(tid, CapKind::Device, CapPerms::READ, "irq.91").is_some(), "the control");
+    assert!(seed_one_cap(tid, CapKind::Device, CapPerms::READ, "irq.acpi:gpe0").is_some());
 }
 
 /// `abitest`'s child asks for one port that no DMA page register and no kernel driver holds, so the check of ring-3 port I/O

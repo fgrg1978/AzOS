@@ -15,15 +15,7 @@ pub(crate) fn wire_virtio_snd_irq() {
     }
     snd::enable_sleep();
     let Some(base) = snd::mmio_window() else { return };
-    use azos_drv_virtio::virtio::{VIRTIO_MMIO_BASE, VIRTIO_MMIO_STRIDE};
-    let Some(slot) = base.checked_sub(VIRTIO_MMIO_BASE).map(|off| off / VIRTIO_MMIO_STRIDE) else {
-        kprintln!("[VIRTIO-SND] window {:#x} is no virtio-mmio slot: polled", base);
-        return;
-    };
-    let Some(line) = crate::boot_hooks::virtio_mmio_line(slot, base) else {
-        kprintln!("[VIRTIO-SND] no interrupt line for slot {}: polled", slot);
-        return;
-    };
+    let Some(line) = super::blk_irq::window_line("[VIRTIO-SND]", base) else { return };
     // The handler must know the line, and the device's stale interrupt be acknowledged, before the controller enables it.
     if !snd::set_irq_line(line) {
         return;
@@ -38,7 +30,7 @@ pub(crate) fn wire_virtio_snd_irq() {
         kprintln!("[VIRTIO-SND] line {} not routable: polled", line);
         return;
     }
-    kprintln!("[VIRTIO-SND] completions by interrupt on line {} (slot {})", line, slot);
+    kprintln!("[VIRTIO-SND] completions by interrupt on line {}", line);
     crate::irq_thread::register(line, crate::irq_thread::IrqLineClass::Sound);
 }
 

@@ -28,7 +28,7 @@ mod tests {
     fn screen(w: usize, h: usize, fmt: PixelFormat) -> Screen {
         let stride = w * fmt.bytes() + 8; // a padded stride, as real hardware has
         let mut mem = vec![0u8; stride * h];
-        let s = Surface { base: mem.as_mut_ptr(), width: w, height: h, stride, fmt };
+        let s = Surface { base: mem.as_mut_ptr(), width: w, height: h, stride, fmt, hole: None };
         Screen { mem, s }
     }
 
@@ -439,6 +439,10 @@ mod gpu_wire {
 
         let b = get_edid(2);
         assert_eq!((b.len(), le32(&b, 0), le32(&b, 24)), (32, 0x10a, 2));
+
+        let f = fenced(get_display_info(), 0x1_0000_0002);
+        assert_eq!((le32(&f, 0), le32(&f, 4), le64(&f, 8)), (0x100, 1, 0x1_0000_0002), "type, the fence flag, its id");
+        assert_eq!((fence_of(&f), fence_of(&get_display_info()), fence_of(&f[..15])), (Some(0x1_0000_0002), None, None));
 
         let b = resource_create_2d(1, FORMAT_B8G8R8X8, 1280, 800);
         assert_eq!((b.len(), le32(&b, 0)), (40, 0x101));

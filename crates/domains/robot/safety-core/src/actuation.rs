@@ -239,6 +239,10 @@ fn wire_motor_effects() {
         issue(&effect, &t, || ((), op())).is_ok()
     }
     azos_syscall::motor_host::set_effect_gate(motor_effect);
+    fn manual_drive() -> bool {
+        crate::enforce::rc_override(azos_time::now()).is_some()
+    }
+    azos_syscall::motor_host::set_manual_drive(manual_drive);
     // Pump, gripper, and shutter are recorded before they move.
     fn payload_effect(e: &azos_behavior::payload::PayloadEffect, op: &mut dyn FnMut() -> bool) -> bool {
         azos_actuation::effect_gate::issue_served(

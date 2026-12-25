@@ -27,6 +27,8 @@ canary-free-before-rdy = []
 canary-copy-span = []
 # A submission rings its doorbell while the controller is being reset.
 canary-ring-while-resetting = []
+# A status with Do Not Retry set is taken for one that may be retried.
+canary-dnr-ignored = []
 
 [lints]
 workspace = true

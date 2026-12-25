@@ -11,7 +11,7 @@ checker (tests/host/topology-tests/src/bin/topo_neverallow.rs) apply them:
   * every PRESET_* of config/axes/Kconfig.preset on every ISA (the way
     tools/lint/check_presets.py expands them);
   * every config/defconfigs/*.config as it stands (the board images);
-  * the micro kernel's signed topology (tools/build/micro_topology.py), parsed under
+  * the micro kernel's topology (tools/build/micro_topology.py --unsigned), parsed under
     config/defconfigs/generic-embedded-riscv64-dev+board-generic+micro.config.
 
 Each configuration is expanded with kconfiglib, as `olddefconfig` does. The
@@ -445,7 +445,7 @@ def main():
             feats = c.features + ([c.isa_feature] if c.isa_feature else [])
             files = ()
             if c.micro:
-                r = subprocess.run([sys.executable, os.path.join(ROOT, "tools/build/micro_topology.py"), micro_dir],
+                r = subprocess.run([sys.executable, os.path.join(ROOT, "tools/build/micro_topology.py"), micro_dir, "--unsigned"],
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 if r.returncode:
                     lines = r.stderr.decode("utf-8", errors="replace").strip().splitlines()

@@ -126,6 +126,11 @@ impl BarWindow {
         self.xlat.iter().all(|x| x.delta == 0).then_some(bus)
     }
 
+    /// Does a known window of the host bridge hold `[bus, bus + size)`?
+    pub fn forwards(&self, bus: u64, size: u64) -> bool {
+        self.xlat.iter().any(|x| x.holds(bus, size))
+    }
+
     pub fn has_pref64(&self) -> bool {
         let (next, end) = self.pref64.span();
         next < end
@@ -194,8 +199,10 @@ pub struct FirmwareWindows {
 pub enum WindowSource {
     /// Stated by firmware, with bus addresses equal to CPU addresses.
     Firmware,
-    /// Firmware stated none; the built-in default.
+    /// No firmware describes the bridge; the built-in default.
     BuiltIn,
+    /// Nobody states one: no BAR is placed there.
+    Missing,
     /// Stated by firmware, and the host bridge translates. BARs get bus addresses and the CPU reaches them at `cpu_base`.
     Translated,
     /// The window lies beyond what the kernel can map, so it is clipped to nothing.
@@ -214,7 +221,7 @@ pub struct ResolvedWindow {
     pub source: WindowSource,
 }
 
-const NO_WINDOW: ResolvedWindow = ResolvedWindow { base: 0, cpu_base: 0, size: 0, source: WindowSource::BuiltIn };
+const NO_WINDOW: ResolvedWindow = ResolvedWindow { base: 0, cpu_base: 0, size: 0, source: WindowSource::Missing };
 
 /// What [`resolve_bar_window`] decided, for one console line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +257,7 @@ impl WindowReport {
         match w.source {
             WindowSource::Firmware | WindowSource::Translated => f.write_str(self.fw_name)?,
             WindowSource::BuiltIn => f.write_str("built-in")?,
+            WindowSource::Missing => write!(f, "none in the {}", self.fw_name)?,
             WindowSource::BeyondReach => write!(f, "{}, beyond the kernel's address space", self.fw_name)?,
             WindowSource::Above4G => write!(f, "{}, above 4 GiB on the bus", self.fw_name)?,
         }
@@ -290,7 +298,7 @@ fn resolve_one(
     Some(ResolvedWindow { base: bus, cpu_base: cpu, size, source })
 }
 
-/// The windows BARs are placed from. `fw` of `None` means no firmware description, so `default_mem32` and `default_mem64` apply, with bus addresses equal to CPU addresses. `fw_name` is what the report calls that firmware.
+/// The windows BARs are placed from. `fw` of `None` means no firmware description, so `default_mem32` (a size of 0 is none) and `default_mem64` apply, with bus addresses equal to CPU addresses. A firmware that describes the bridge and leaves a window out has none there: a default would be another machine's. `fw_name` is what the report calls that firmware.
 /// `reach` is the first CPU address the kernel cannot map as device memory. A window past it is dropped and one that straddles it is cut, because a BAR the kernel cannot reach is worse than one placed in the 32-bit window.
 /// A window the firmware translates is handed out in bus addresses, which is what BARs and bridge windows are programmed with. The 32-bit window is also cut at 4 GiB of bus address. A 64-bit window that comes out empty is no window.
 pub fn resolve_bar_window(
@@ -300,8 +308,12 @@ pub fn resolve_bar_window(
     default_mem64: Option<(u64, u64)>,
     reach: u64,
 ) -> (BarWindow, WindowReport) {
+    let (default_mem32, default_mem64) = match fw {
+        Some(_) => (None, None),
+        None => (Some(default_mem32).filter(|d| d.1 != 0), default_mem64),
+    };
     let fw = fw.unwrap_or_default();
-    let mem32 = resolve_one(fw.mem32, Some(default_mem32), reach, Some(1 << 32)).unwrap_or(NO_WINDOW);
+    let mem32 = resolve_one(fw.mem32, default_mem32, reach, Some(1 << 32)).unwrap_or(NO_WINDOW);
     let pref64 = resolve_one(fw.mem64, default_mem64, reach, None);
     let mut window = BarWindow::new(mem32.base, mem32.size).with_mem32_at_cpu(mem32.cpu_base);
     if let Some(w) = pref64 {

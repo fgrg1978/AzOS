@@ -46,7 +46,8 @@ fn check_own_info() {
     };
     let grown = sys::domain::own().map_or(0, |o| o.pages_used);
     expect_true(b"own info: a mapping is charged", grown as usize >= before.pages_used as usize + PAGES);
-    expect_true(b"own info: unmap pages", sys::mem::unmap_anon(mapping, len).is_ok());
+    // SAFETY: this mapping was never borrowed.
+    expect_true(b"own info: unmap pages", unsafe { sys::mem::unmap_anon(mapping, len) }.is_ok());
 }
 
 /// `wait()` reaps a child that has finished.
@@ -126,7 +127,59 @@ pub(crate) fn check_fault_kills_only_the_child() {
         let (reaped, status) = reap(pid);
         expect_eq(b"fault: known-register child reaped", reaped, pid);
         expect_eq(b"fault: known-register status is fault segv", status as isize, azos_abi::exit_note::code::FAULT_ACCESS as isize);
+        check_fault_address(pid as u32);
     }
+}
+
+/// Where `abichild`'s `fault-regs` stores.
+const FAULT_REGS_AT: u64 = 0x10;
+/// How long the log flusher may take to write a dump.
+const DUMP_WAIT_MS: u64 = 3_000;
+
+/// The exit note has no address: the dump the kernel leaves in the child's directory has it. A row that gives the child
+/// no directory to write in has no dump either, and the line says so; `core file: a fault` boots one that does.
+fn check_fault_address(child: u32) {
+    // Mapped for the wait alone: the image's own pages count against the row's budget all through the run.
+    let len = crashdump::MAX_BYTES.next_multiple_of(sys::page_size());
+    let Ok(room) = sys::mem::map_anon(len, sys::Prot::READ_WRITE) else {
+        expect_true(b"fault: room for a dump", false);
+        return;
+    };
+    // SAFETY: a fresh private mapping of that many bytes, this function's alone until the unmap below.
+    let buf = unsafe { core::slice::from_raw_parts_mut(room.as_ptr(), len) };
+    let mut deadline = Deadline::in_ms(DUMP_WAIT_MS);
+    let mut at = dumped_address(child, buf);
+    while at.is_none() && !deadline.expired() {
+        sys::sleep(50);
+        at = dumped_address(child, buf);
+    }
+    // SAFETY: the mapping made above; `buf`, its one borrower, is not used past here.
+    let _ = unsafe { sys::mem::unmap_anon(room, len) };
+    match at {
+        Some(at) => report(b"fault: the parent reads the address the child faulted on", at == FAULT_REGS_AT, at as isize),
+        None => outln(b"[ABITEST] fault: no dump of the child in /fat"),
+    }
+}
+
+/// The fault address in the dump of task `child`, once one whole dump of it is in the root of the volume.
+fn dumped_address(child: u32, buf: &mut [u8]) -> Option<u64> {
+    use crashdump::{decode, slot_rel, MAX_SLOTS, REL_MAX};
+    (0..MAX_SLOTS).find_map(|slot| {
+        let mut path = [0u8; 5 + REL_MAX + 1];
+        path[..5].copy_from_slice(b"/fat/");
+        let mut rel = [0u8; REL_MAX];
+        let n = slot_rel(slot, &mut rel);
+        path[5..5 + n].copy_from_slice(&rel[..n]);
+        let file = open_root(&path, sys::OpenFlags::READ);
+        if file < 0 {
+            return None;
+        }
+        let file = file as HandleWord;
+        let got = read_at_word(file, 0, buf);
+        let _ = sys::caps::close(file);
+        let dump = decode(buf.get(..usize::try_from(got).ok()?)?).ok()?;
+        (dump.tid() == child).then(|| dump.fault_addr())
+    })
 }
 
 /// Samples of the free pages (one a refresh of the tree) before a difference counts as a leak.
@@ -676,12 +729,10 @@ pub(crate) fn check_spawn() {
         expect_eq(b"waitpid(spawned child) returns its TID", got, child);
         // A seccomp denial KILLS the task, with a breach note naming the
         // refused syscall, instead of answering -1.
-        expect_true(
+        report(
             b"spawned uhello is killed by seccomp (a breach): its profile refused the fast IPC call",
-            matches!(
-                azos_abi::exit_note::ExitNote::from_code(status),
-                azos_abi::exit_note::ExitNote::Breach { kind: azos_abi::exit_note::BreachKind::Syscall, .. }
-            ),
+            verdict::refused_call(status, azos_abi::syscall_nr::SYS_IPC_CALL),
+            status as isize,
         );
     }
 
@@ -892,4 +943,12 @@ pub(crate) fn check_foreign_abi() {
         return;
     }
     expect_eq(b"foreign: three traps reflected, answered and resumed", status as isize, 0);
+
+    let pid = spawn_child(&[b"foreign-fork"]);
+    let (reaped, status) = if pid > 0 { reap_by_tid(pid) } else { (pid, -1) };
+    let told = reaped == pid && status & !0x1F == shared::FORK_STEPS;
+    report(b"fork: the probe child copied itself", pid > 0 && told, status as isize);
+    for (bit, name) in shared::FORK_PROMISES.iter().enumerate() {
+        report(name, told && status & (1 << bit) == 0, status as isize);
+    }
 }

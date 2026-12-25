@@ -11,7 +11,7 @@ pub const COMPAT_LEN: usize = 96;
 pub const IO_BARS: usize = 6;
 /// Ranges kept of a PCI function's interrupt messages: at worst each of its memory BARs.
 pub const MESSAGE_RANGES: usize = 6;
-/// Register windows kept of a device: the entries of a node's `reg`.
+/// Register windows a device can have: the BARs of a PCI function, the entries of a node's `reg`.
 pub const WINDOWS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,6 +20,8 @@ pub enum BusKind {
     Pci,
     Dt,
     VirtioMmio,
+    /// What the kernel offers a ring-3 ACPI service of the firmware's: memory, or ports and a line.
+    Acpi,
 }
 
 /// Fixed-capacity UTF-8. A cut is always on a character boundary.
@@ -77,10 +79,13 @@ pub struct Device {
     compat_len: u8,
     /// A `compatible` string was cut or is not UTF-8, so the kept list is incomplete.
     compat_lossy: bool,
-    /// Its register windows, `(base, size)`, by `reg` entry. Size 0 is none.
+    /// Its register windows, `(base, size)`: by BAR number for a PCI function, by `reg` entry for a node, one for a virtio-mmio
+    /// slot. Size 0 is none (an I/O BAR, one nothing assigned).
     windows: [(u64, u64); WINDOWS],
     /// It has windows that `windows` does not hold, so nothing can be checked against all of them.
     pub windows_cut: bool,
+    /// No row may ask for more than READ of its windows.
+    pub read_only: bool,
     /// First register window (DT `reg`, the virtio-mmio window, a published PCI BAR). 0 while unknown.
     pub base: u64,
     pub size: u64,
@@ -91,6 +96,8 @@ pub struct Device {
     /// `(base, size)` of the memory that holds its interrupt messages (a PCI function's MSI-X table and pending bits), in any of
     /// its BARs; size 0 is none. Whoever writes there picks the address and data the device interrupts with.
     pub messages: [(u64, u64); MESSAGE_RANGES],
+    /// Address of the page that shows its driver a PCI function's configuration space. `None`: it has none to show.
+    pub config: Option<u64>,
     /// First DT interrupt cell, or the line the transport uses. 0 when none is known.
     pub irq: u32,
     /// Inclusive top physical address DMA can reach (`dma-ranges`, or the PCI host). `u64::MAX` when nothing narrows it. Allocate at or below it.
@@ -119,6 +126,7 @@ impl Device {
     pub fn may_master_bus(&self) -> bool {
         match self.kind {
             BusKind::Pci | BusKind::VirtioMmio => true,
+            BusKind::Acpi => false,
             BusKind::Dt => {
                 (if cfg!(feature = "dt-inherited-coherent-canary") { self.dma_coherent } else { self.dma_coherent_own })
                     || self.dma_noncoherent
@@ -147,11 +155,13 @@ impl Device {
             compat_lossy: false,
             windows: [(0, 0); WINDOWS],
             windows_cut: false,
+            read_only: false,
             base: 0,
             size: 0,
             reg2: None,
             io_bars: [None; IO_BARS],
             messages: [(0, 0); MESSAGE_RANGES],
+            config: None,
             irq: 0,
             dma_mask: u64::MAX,
             dma_offset: 0,
@@ -211,6 +221,22 @@ impl Device {
         d = d.with_window(base, size);
         d.irq = irq;
         d.virtio_id = virtio_id;
+        d
+    }
+
+    /// What the ACPI firmware names `name`: its memory, `(base, size)` each, and the line it raises. More than [`WINDOWS`] are refused.
+    pub fn acpi(name: &str, memory: &[(u64, u64)], irq: u32) -> Self {
+        let mut d = Self::blank(BusKind::Acpi);
+        d.name = Name::new(name);
+        d.irq = irq;
+        (d.base, d.size) = memory.first().copied().unwrap_or((0, 0));
+        d.with_regs(memory, true)
+    }
+
+    /// The configuration page of one PCI function of the chipset, for the firmware's AML to read.
+    pub fn acpi_config(name: &str, page: (u64, u64)) -> Self {
+        let mut d = Self::acpi(name, &[page], 0);
+        d.read_only = true;
         d
     }
 
@@ -280,18 +306,28 @@ impl Device {
         self
     }
 
-    /// Take the first of `windows` with a whole `page` clear of its own messages, else the first of all, which the bus refuses. The
-    /// others are kept too ([`windows`](Self::windows)): no other device's window may lie over them.
-    pub fn with_clear_window(self, windows: impl Iterator<Item = (u64, u64)> + Clone, page: u64) -> Self {
-        let clear = windows.clone().find(|&(base, size)| self.clear_of_messages(base, size, page) != 0);
-        let Some(taken) = clear.or_else(|| windows.clone().next()) else { return self };
-        let mut d = self.with_window(taken.0, taken.1);
-        let mut rest = windows.filter(|&w| w != taken);
-        for (to, w) in d.windows[1..].iter_mut().zip(&mut rest) {
-            *to = w;
+    /// Its memory BARs, `(number, (CPU base, size))`. The first with a whole `page` clear of its own messages is the window
+    /// [`Self::base`] names, else the first of all, which the bus refuses.
+    pub fn with_bars(mut self, bars: impl Iterator<Item = (usize, (u64, u64))>, page: u64) -> Self {
+        for (n, bar) in bars {
+            if let Some(window) = self.windows.get_mut(n) {
+                *window = bar;
+            }
         }
-        d.windows_cut = rest.next().is_some();
-        d
+        let clear = self.windows().find(|&(base, size)| self.clear_of_messages(base, size, page) != 0);
+        let named = clear.or_else(|| self.windows().next());
+        (self.base, self.size) = named.unwrap_or((self.base, self.size));
+        self
+    }
+
+    /// Window `n`: a BAR number, or an entry of `reg`.
+    pub fn window(&self, n: usize) -> Option<(u64, u64)> {
+        self.windows.get(n).copied().filter(|&(_, size)| size != 0)
+    }
+
+    pub fn with_config(mut self, page: Option<u64>) -> Self {
+        self.config = page;
+        self
     }
 
     /// Bytes from `base` that a map in whole `page`s shows without a page that holds a message of this device.
@@ -351,6 +387,7 @@ impl Device {
             }
             (BusKind::Dt, Pattern::Dt(c)) => self.compatible().any(|s| s == *c),
             (BusKind::VirtioMmio, Pattern::Virtio(id)) => self.virtio_id == *id,
+            (BusKind::Acpi, Pattern::Acpi(name)) => self.name.as_str() == *name,
             _ => false,
         }
     }

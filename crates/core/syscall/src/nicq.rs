@@ -2,17 +2,21 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A NIC queue on rings the program made. The kernel keeps a packed reference and the geometry, never an address, and re-resolves every step. A freed region ends the attachment.
 //! Every index in the region is untrusted. Receive keeps its own head and reads only the tail. A full ring drops the newest frame. Transmit frames of one kick share a doorbell.
-//! Attachment lock before the region lock, never across a driver call. A completion publishes only if `gen` is still the one the kick started from. Only the owning task kicks or detaches. Exit ends it.
+//! Attachment lock before the region lock, never across a driver call. A completion publishes only if `gen` is still the one the kick started from.
+//! The attachment belongs to the capability it was made with: whoever holds that kicks and detaches, and it ends when the capability leaves its table ([`nicq_cap_event`]) or the NIC goes ([`nic_gone`]).
 
 use azos_abi::cap::{ty, CapHandle, CapPerms};
 use azos_abi::error::Status;
-use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_KICK};
+use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_FILTER, QUEUE_NICQ_KICK};
 use azos_abi::nic_queue::{self as nq, Desc};
-use azos_caps::cap::{targets, Cap, CapError};
-use azos_net::nic_queue::{self as taken, Refusal};
+use azos_caps::cap::{caveat, degraded_active, targets, Cap, CapError, Warrant};
+use azos_caps::cap_store::{self, CapEvent};
+use azos_net::nic_queue::{self as taken, Refusal, Stamp};
+use azos_drv_api::net::NetError;
 use azos_net::{IfIndex, MAX_IFS};
-use azos_rings::region::{BytesProducer, Publish, RingStep, SlotInfo, SpscBytes, RING_HEAD, RING_SLOTS, SLOT_HDR_BYTES};
+use azos_rings::region::{BytesProducer, Publish, RingSleep, RingStep, SlotInfo, SpscBytes, RING_HEAD, RING_SLOTS, SLOT_HDR_BYTES};
 use azos_sync::SpinLock;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::devices::{ring_region, RegionRefusal};
 use crate::invoke::{errno_cap, Call};
@@ -24,6 +28,8 @@ const _: () = assert!(
     SLOT_HDR_BYTES + nq::SLOT_PAYLOAD <= SLOT_BYTES as usize && SLOT_BYTES % 8 == 0 && nq::RING_HEADER_BYTES == RING_SLOTS,
     "the slot geometry the ABI states is not the ring code's"
 );
+
+const _: () = assert!(nq::FRAME_MAX == azos_drv_api::net::ETH_FRAME_MAX, "a slot and a driver disagree on the longest frame");
 
 /// The slots of a ring in a region of `bytes`: the most a power of two fits,
 /// `None` below two.
@@ -110,56 +116,131 @@ impl TxRing {
         self.cap
     }
 
-    /// Pop the oldest slot into `buf`: its header and, when the producer said
-    /// it may be asleep, the offset of the word to wake it on. `Ok(None)` when
-    /// the ring is empty, `Err` when the region can no longer be touched.
-    pub fn pop(&self, buf: &mut [u8; nq::SLOT_PAYLOAD]) -> Result<Option<(SlotInfo, Option<usize>)>, ()> {
+    /// Take the answered slot `done` off the ring and copy the next one into
+    /// `buf` (none asked: `None`), leaving it there. The word to wake the
+    /// producer on when it said it may be asleep, then the slot and its header.
+    /// `Err` when the region can no longer be touched, or its head is no head of this ring.
+    pub fn advance(
+        &self,
+        done: Option<u32>,
+        buf: Option<&mut [u8; nq::SLOT_PAYLOAD]>,
+    ) -> Result<(Option<usize>, Option<(u32, SlotInfo)>), ()> {
         let step = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
-            let (step, info) = view(base, self.cap).try_pop(buf);
-            match step {
-                RingStep::Blocked => None,
-                RingStep::DoneWake { addr } => Some((info, Some(addr - base))),
-                RingStep::Done => Some((info, None)),
-            }
+            let ring = view(base, self.cap);
+            let wake = done.and_then(|t| match ring.release(t) {
+                RingStep::DoneWake { addr } => Some(addr - base),
+                _ => None,
+            });
+            // The head is the program's word. One further ahead than the ring holds would name slots for ever.
+            (ring.len() <= self.cap).then(|| (wake, buf.and_then(|b| ring.peek(b))))
         });
-        step.ok().flatten().ok_or(())
+        step.ok().flatten().flatten().ok_or(())
+    }
+
+    /// Say on the ring whether anyone drains it: `true` when nobody does and it is empty, so the next push has to kick. `false`:
+    /// it holds frames, and says nothing. A region that is gone has none.
+    fn sleep(&self) -> bool {
+        let r = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
+            view(base, self.cap).consumer_sleep()
+        });
+        r.ok().flatten() != Some(RingSleep::Retry)
+    }
+
+    /// Nobody drains the ring until its program kicks, whatever is on it.
+    fn leave(&self) {
+        let _ = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
+            view(base, self.cap).consumer_left()
+        });
+    }
+
+    /// Someone drains the ring: a push needs no kick.
+    fn wake(&self) {
+        let _ = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
+            view(base, self.cap).consumer_woke()
+        });
     }
 }
 
-/// What a popped transmit slot asks: its descriptor, and the frame when it may
-/// leave from `mac` (a transmit descriptor, at least an Ethernet header, at
-/// most a slot, the interface's own MAC as the source). `len` is the slot
-/// header's length, untrusted, clamped to the slot.
-pub fn tx_frame(buf: &[u8; nq::SLOT_PAYLOAD], len: u32, mac: [u8; 6]) -> (Desc, Option<&[u8]>) {
+/// What a transmit slot asks: its descriptor, and the frame when it may leave
+/// from `mac`, or why not (`nq::REFUSED_*`). `len` is the slot header's
+/// length, untrusted: one past the slot names a frame that was cut.
+pub fn tx_frame(buf: &[u8; nq::SLOT_PAYLOAD], len: u32, mac: [u8; 6]) -> (Desc, Result<&[u8], u16>) {
     let n = (len as usize).min(nq::SLOT_PAYLOAD);
     let desc = Desc::decode(&buf[..n]).unwrap_or_default();
     let frame = &buf[nq::DESC_BYTES.min(n)..n];
-    let ok = desc.kind == nq::DESC_TX && (nq::FRAME_MIN..=nq::FRAME_MAX).contains(&frame.len()) && frame[6..12] == mac;
-    (desc, ok.then_some(frame))
+    let unknown = desc.kind != nq::DESC_TX || desc.flags & !nq::TX_FLAGS != 0 || desc.aux != 0 || desc.tx_seq != 0;
+    let r = if unknown && !cfg!(feature = "nicq-unknown-field-canary") {
+        Err(nq::REFUSED_FIELD)
+    } else if len as usize > nq::SLOT_PAYLOAD || frame.len() < nq::FRAME_MIN {
+        Err(nq::REFUSED_LENGTH)
+    } else if frame[6..12] != mac {
+        Err(nq::REFUSED_SOURCE)
+    } else {
+        Ok(frame)
+    };
+    (desc, r)
 }
 
 /// One taken queue.
 struct Attachment {
-    /// The thread that attached; its exit ends the attachment.
-    owner: u32,
-    /// Which attachment of the interface this is (bumped by every attach).
+    /// The capability it was made with: the table that held it and what it names.
+    table: usize,
+    resource: u32,
+    /// The thread that attached, for the records.
+    by: u32,
+    /// Which attachment of the interface this is (bumped by every attach, never 0).
     gen: u32,
+    /// The stack gave the queue up; before that, only the attach may end it.
+    taken: bool,
     mac: [u8; 6],
     rx: RxRing,
     tx: TxRing,
-    /// A kick is draining the transmit ring.
+    /// A kick or the poller is draining the transmit ring.
     draining: bool,
+    /// The poller drains the transmit ring too (`nic_queue::ATTACH_NEED_WAKEUP`).
+    polled: bool,
+    /// The last drain left the ring for a reason the poller does not watch ([`Left`]): it tries again when it runs next.
+    held: bool,
+    /// The last drain mostly refused ([`Left::Kick`]).
+    refused: bool,
+    /// When the authority it was made with ends, in ns of the monotonic clock. `u64::MAX`: never. No event says so.
+    until: u64,
 }
 
-impl Attachment {
-    /// Is `tid` of the process that attached? Its threads act on the queue by the capability they hold.
-    fn is_of(&self, tid: u32) -> bool {
-        azos_sched::group::proc_tid(self.owner) == azos_sched::group::proc_tid(tid)
-    }
+/// What [`drain`] left a transmit ring for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// A frame that comes.
+    Push,
+    /// Room in the NIC or the end of containment. Either wakes the poller.
+    Room,
+    /// Its program's next kick: most of what it held could not be sent, and the poller does not work for that.
+    Kick,
+}
+
+/// When the authority of `w` ends.
+fn deadline(w: &Warrant) -> u64 {
+    let added = w.caveats.as_slice().iter().filter(|c| c.kind == caveat::EXPIRY).map(|c| c.arg);
+    Some(w.expiry_ns).filter(|&t| t != 0).into_iter().chain(added).min().unwrap_or(u64::MAX)
+}
+
+fn passed(until: u64) -> bool {
+    until != u64::MAX && Stamp::of(None).ns >= until
 }
 
 /// The attachments, by `ifindex - 1`, and the last generation each slot gave.
 static ATTACHED: SpinLock<[(Option<Attachment>, u32); MAX_IFS]> = SpinLock::new([const { (None, 0) }; MAX_IFS]);
+
+/// The generation of the attachment that may move frames, by `ifindex - 1`. 0: none, or its capability is gone and the queue is
+/// not back with the stack yet ([`reap`]). Written under the attachment lock.
+static LIVE: [AtomicU32; MAX_IFS] = [const { AtomicU32::new(0) }; MAX_IFS];
+
+/// Interfaces whose attachment is `polled`, one bit each, so a poller with none looks no further.
+static POLLED: AtomicU32 = AtomicU32::new(0);
+
+fn live(i: usize, gen: u32) -> bool {
+    LIVE[i].load(Ordering::Acquire) == gen
+}
 
 fn index(ifindex: IfIndex) -> Option<usize> {
     (ifindex as usize).checked_sub(1).filter(|i| *i < MAX_IFS)
@@ -169,7 +250,7 @@ fn index(ifindex: IfIndex) -> Option<usize> {
 pub(crate) fn nicq_op(c: &mut Call) -> i64 {
     let (need, contained_ok) = match c.op {
         QUEUE_NICQ_ATTACH => (CapPerms::RW, false),
-        QUEUE_NICQ_KICK => (CapPerms::WRITE, false),
+        QUEUE_NICQ_KICK | QUEUE_NICQ_FILTER => (CapPerms::WRITE, false),
         // Letting go is never an effect outside: a contained program may.
         QUEUE_NICQ_DETACH => (CapPerms::WRITE, true),
         _ => return crate::invoke::UNKNOWN_OP,
@@ -179,8 +260,10 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
             return e;
         }
     }
-    let cap: Cap<targets::NicQueue> = Cap::from_raw(CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL));
-    let r = azos_caps::cap_store::read_table(c.tid, |t| {
+    let handle = CapHandle::from_word(c.handle).unwrap_or(azos_abi::cap::CAP_NULL);
+    let cap: Cap<targets::NicQueue> = Cap::from_raw(handle);
+    // Under the table's lock: a row's grant carries an op mask, which a free could reuse under a reader without it.
+    let r = cap_store::with_table(c.tid, |t| {
         if contained_ok { t.get_op_uncontained(cap, need, c.op) } else { t.get_op(cap, need, c.op) }
     });
     let resource = match r.unwrap_or(Err(CapError::Stale)) {
@@ -193,19 +276,33 @@ pub(crate) fn nicq_op(c: &mut Call) -> i64 {
     if !azos_limits::NET_NIC_QUEUES {
         return Status::Unsupported.to_syscall_ret();
     }
-    let (ifindex, queue) = (nq::ifindex_of(resource), nq::queue_of(resource));
+    if !current(resource) {
+        return errno_cap(CapError::Stale);
+    }
+    let ifindex = nq::ifindex_of(resource);
     match c.op {
-        QUEUE_NICQ_ATTACH => match attach(c.tid, ifindex, queue, c.w[0], c.w[1]) {
-            Ok(mac) => {
-                c.rep[..3].copy_from_slice(&[nq::mac_word(mac), nq::FRAME_MAX as u64, nq::STAMP_SW as u64]);
+        QUEUE_NICQ_ATTACH => match attach(c.tid, handle, resource, c.w[0], c.w[1], c.w[2]) {
+            Ok((mac, granted)) => {
+                c.rep[..3].copy_from_slice(&[
+                    nq::mac_word(mac),
+                    nq::geometry_word(nq::FRAME_MAX as u32, SLOT_BYTES),
+                    nq::grant_word(nq::STAMP_SW | if azos_net::nic_queue_stamps(ifindex) { nq::STAMP_HW } else { 0 }, granted),
+                ]);
                 c.nrep = 3;
                 0
             }
             Err(e) => e,
         },
         QUEUE_NICQ_KICK => kick(c.tid, ifindex),
+        QUEUE_NICQ_FILTER => filter(c.tid, ifindex, c.w[0], c.w[1]),
         _ => detach(c.tid, ifindex),
     }
+}
+
+/// Does `resource` name the queue of the NIC its interface has now?
+fn current(resource: u32) -> bool {
+    let generation = nq::generation_of(resource);
+    generation != nq::GENERATION_SPENT && generation == azos_net::ip::iface_generation(nq::ifindex_of(resource))
 }
 
 /// The errno of a region refusal.
@@ -226,8 +323,22 @@ fn errno_refusal(e: Refusal) -> i64 {
     }
 }
 
-/// [`QUEUE_NICQ_ATTACH`]: the interface's MAC, or the errno.
-fn attach(tid: u32, ifindex: IfIndex, queue: u8, rx_raw: u64, tx_raw: u64) -> Result<[u8; 6], i64> {
+/// [`QUEUE_NICQ_ATTACH`] with the capability `handle` of `tid`'s table, which names `resource`: the interface's MAC and the
+/// flags granted, or the errno.
+fn attach(tid: u32, handle: CapHandle, resource: u32, rx_raw: u64, tx_raw: u64, flags: u64) -> Result<([u8; 6], u64), i64> {
+    if flags & !nq::ATTACH_FLAGS != 0 {
+        return Err(Status::Invalid.to_syscall_ret());
+    }
+    let stale = || errno_cap(CapError::Stale);
+    let cap: Cap<targets::NicQueue> = Cap::from_raw(handle);
+    let (warrant, may_kick) = cap_store::with_table(tid, |t| {
+        Some((t.warrant_of(handle)?, t.continues_op(cap, resource, CapPerms::WRITE, QUEUE_NICQ_KICK)))
+    }).flatten().ok_or_else(stale)?;
+    // The poller sends without the call that would ask every other caveat (a quota, a receipt): such a holder kicks.
+    let unasked = may_kick && warrant.caveats.as_slice().iter().all(|c| matches!(c.kind, caveat::EXPIRY | caveat::OP_MASK));
+    let granted = if azos_limits::NET_NICQ_NEED_WAKEUP && unasked { flags } else { 0 };
+    let polled = granted & nq::ATTACH_NEED_WAKEUP != 0;
+    let (ifindex, queue) = (nq::ifindex_of(resource), nq::queue_of(resource));
     let Some(i) = index(ifindex) else { return Err(Status::NoDevice.to_syscall_ret()) };
     // The frames of a taken interface go to its program, a signed stop's among them.
     if azos_common::envelope::setting_held(azos_common::envelope::StopSetting::Nic { ifindex }) {
@@ -247,31 +358,52 @@ fn attach(tid: u32, ifindex: IfIndex, queue: u8, rx_raw: u64, tx_raw: u64) -> Re
     let (Some(rx), Some(tx)) = (RxRing::lay_out(rx_region, rx_bytes), TxRing::lay_out(tx_region, tx_bytes)) else {
         return Err(Status::Invalid.to_syscall_ret());
     };
+    if polled {
+        // Nobody drains it yet: the first push kicks.
+        tx.sleep();
+    }
+    let table = cap_store::table_slot(tid).ok_or_else(stale)?;
+    reap();
     // Booked before the take: the receive pass finds the attachment as soon as
     // the queue is taken, and no frame of it is lost to an empty slot.
-    {
+    let gen = {
         let mut t = ATTACHED.lock();
         let (slot, last) = &mut t[i];
         if slot.is_some() {
             return Err(Status::Busy.to_syscall_ret());
         }
-        *last = last.wrapping_add(1);
+        *last = last.wrapping_add(1).max(1);
         *slot = Some(Attachment {
-            owner: tid, gen: *last, mac: [0; 6], rx, tx, draining: false,
+            table, resource, by: tid, gen: *last, taken: false, mac: [0; 6], rx, tx, draining: false, polled, held: false, refused: false,
+            until: deadline(&warrant),
         });
-    }
-    match taken::take(tid, ifindex, queue) {
-        Ok(mac) => {
-            if let Some(a) = ATTACHED.lock()[i].0.as_mut() {
-                a.mac = mac;
+        LIVE[i].store(*last, Ordering::Release);
+        *last
+    };
+    let took = taken::take(tid, ifindex, queue);
+    {
+        let mut t = ATTACHED.lock();
+        match (took, t[i].0.as_mut()) {
+            (Ok(mac), Some(a)) => {
+                (a.taken, a.mac) = (true, mac);
+                if polled {
+                    POLLED.fetch_or(1 << i, Ordering::AcqRel);
+                }
             }
-            Ok(mac)
-        }
-        Err(e) => {
-            ATTACHED.lock()[i].0 = None;
-            Err(errno_refusal(e))
+            _ => {
+                LIVE[i].store(0, Ordering::Release);
+                t[i].0 = None;
+            }
         }
     }
+    let mac = took.map_err(errno_refusal)?;
+    // The capability or the NIC may have gone before the booking was there to be found.
+    let held = cap_store::with_table(tid, |t| t.peek_stored(handle)).flatten().is_some_and(|(_, _, r)| r == resource);
+    if !(held && live(i, gen) && current(resource)) {
+        end(ifindex, Some(gen));
+        return Err(stale());
+    }
+    Ok((mac, granted))
 }
 
 /// End the attachment of `ifindex` (when `gen` is given, only if it is still
@@ -282,7 +414,13 @@ fn end(ifindex: IfIndex, gen: Option<u32>) {
         let mut t = ATTACHED.lock();
         let slot = &mut t[i].0;
         match slot {
-            Some(a) if gen.map_or(true, |g| g == a.gen) => slot.take().is_some(),
+            Some(a) if a.taken && gen.map_or(true, |g| g == a.gen) => {
+                if LIVE[i].swap(0, Ordering::AcqRel) != 0 && passed(a.until) {
+                    record_gone(a);
+                }
+                POLLED.fetch_and(!(1 << i), Ordering::AcqRel);
+                slot.take().is_some()
+            }
             _ => false,
         }
     };
@@ -291,14 +429,78 @@ fn end(ifindex: IfIndex, gen: Option<u32>) {
     }
 }
 
+/// Who attached `a`. 0 once that thread ended and a task of another Domain has its number: the attachment is its table's and outlives the thread.
+fn attached_by(a: &Attachment) -> u32 {
+    let reissued = azos_sched::tid_domain(a.by).is_some_and(|d| azos_sched::domain::index(d) != a.table);
+    if reissued { 0 } else { a.by }
+}
+
+/// The authority `a` was made with ended.
+fn record_gone(a: &Attachment) {
+    azos_decision::record(
+        azos_decision::Rule::NicQueue,
+        azos_decision::Verdict::Deny,
+        attached_by(a),
+        [nq::ifindex_of(a.resource) as u64, nq::queue_of(a.resource) as u64, taken::WHY_AUTHORITY_GONE],
+    );
+}
+
+/// A capability left a table (the kernel's `CapEventHook`, under that table's lock). The attachment made with it receives nothing
+/// from here on, and hands the NIC no frame but the one a running drain is at. What the NIC already has still leaves. The network
+/// poller gives the queue back ([`reap`]).
+pub fn nicq_cap_event(e: CapEvent) {
+    let (table, gone) = match e {
+        CapEvent::Revoked { slot, kind, perms, resource } if kind == ty::NIC_QUEUE && perms.contains(CapPerms::RW) => (slot, Some(resource)),
+        CapEvent::Moved { from, kind, resource, .. } if kind == ty::NIC_QUEUE => (from, Some(resource)),
+        CapEvent::Wiped { slot } => (slot, None),
+        _ => return,
+    };
+    let mut ended = false;
+    let t = ATTACHED.lock();
+    for (i, a) in t.iter().enumerate().filter_map(|(i, (a, _))| Some((i, a.as_ref()?))) {
+        if a.table != table || gone.is_some_and(|r| r != a.resource) || LIVE[i].swap(0, Ordering::AcqRel) == 0 {
+            continue;
+        }
+        ended = true;
+        if gone.is_some() {
+            record_gone(a);
+        }
+    }
+    drop(t);
+    if ended {
+        azos_drv_api::net::kick_worker();
+    }
+}
+
+/// Give back every queue whose capability is gone or expired. The network poller, once a pass.
+pub fn reap() {
+    for i in 0..MAX_IFS {
+        let gen = ATTACHED.lock()[i].0.as_ref().filter(|a| !live(i, a.gen) || passed(a.until)).map(|a| a.gen);
+        if let Some(g) = gen {
+            end((i + 1) as IfIndex, Some(g));
+        }
+    }
+}
+
+/// The NIC of `ifindex` is gone and its generation passed: whoever held the queue does not hold the next one's.
+pub fn nic_gone(ifindex: IfIndex) {
+    end(ifindex, None);
+}
+
+/// What a descriptor says of `stamp`.
+fn stamp_flag(stamp: Stamp) -> u8 {
+    if stamp.hw { nq::STAMP_HW } else { nq::STAMP_SW }
+}
+
 /// The receive pass's sink (`azos_net::nic_queue::Sink`): one frame of a
-/// taken queue, stamped at the driver boundary.
-pub fn rx_sink(ifindex: IfIndex, frame: &[u8], stamp_ns: u64) {
+/// taken queue, and its stamp.
+pub fn rx_sink(ifindex: IfIndex, frame: &[u8], stamp: Stamp) {
     let Some(i) = index(ifindex) else { return };
     let gone = {
         let mut t = ATTACHED.lock();
         match t[i].0.as_mut() {
-            Some(a) => a.rx.push(Desc { kind: nq::DESC_RX, flags: nq::STAMP_SW, tx_seq: 0 }, frame, stamp_ns)
+            Some(a) if !live(i, a.gen) || stamp.ns >= a.until => Some(a.gen),
+            Some(a) => a.rx.push(Desc { kind: nq::DESC_RX, flags: stamp_flag(stamp), ..Desc::default() }, frame, stamp.ns)
                 .is_err()
                 .then_some(a.gen),
             None => None,
@@ -322,60 +524,145 @@ pub fn rx_end(ifindex: IfIndex) {
     }
 }
 
-/// [`QUEUE_NICQ_KICK`]: drain the transmit ring of the attachment `tid`'s process has on
-/// `ifindex` into the NIC.
+/// A transmit ring its claimant alone drains, until [`drain`] is done with it.
+struct Claim {
+    i: usize,
+    gen: u32,
+    tx: TxRing,
+    mac: [u8; 6],
+    polled: bool,
+    until: u64,
+}
+
+/// Claim the transmit ring of interface `i + 1` if its attachment is one `who` asks for.
+fn claim(i: usize, who: impl FnOnce(&Attachment) -> bool) -> Result<Claim, Status> {
+    let mut t = ATTACHED.lock();
+    let Some(a) = t[i].0.as_mut().filter(|a| a.taken && who(a)) else { return Err(Status::NotFound) };
+    if a.draining {
+        return Err(Status::Busy);
+    }
+    a.draining = true;
+    Ok(Claim { i, gen: a.gen, tx: a.tx, mac: a.mac, polled: a.polled, until: a.until })
+}
+
+/// [`QUEUE_NICQ_KICK`]: drain the transmit ring of the attachment made on `ifindex` from
+/// `tid`'s capability table into the NIC.
 fn kick(tid: u32, ifindex: IfIndex) -> i64 {
     let Some(i) = index(ifindex) else { return Status::NotFound.to_syscall_ret() };
-    let (gen, tx, mac) = {
-        let mut t = ATTACHED.lock();
-        match t[i].0.as_mut() {
-            Some(a) if a.is_of(tid) => {
-                if a.draining {
-                    return Status::Busy.to_syscall_ret();
-                }
-                a.draining = true;
-                (a.gen, a.tx, a.mac)
-            }
-            _ => return Status::NotFound.to_syscall_ret(),
-        }
+    let table = cap_store::table_slot(tid);
+    let c = match claim(i, |a| Some(a.table) == table) {
+        Ok(c) => c,
+        Err(e) => return e.to_syscall_ret(),
     };
+    let (tx, polled) = (c.tx, c.polled);
+    let (sent, left) = drain(c);
+    // One frame is a program that sends now and then: its next push kicks again. More is load, and the poller takes the ring over
+    // until it finds it empty.
+    let handed = match left {
+        Left::Push => sent > 1 || !tx.sleep(),
+        Left::Room => true,
+        Left::Kick => false,
+    };
+    if polled && handed {
+        azos_drv_api::net::kick_worker();
+    }
+    sent
+}
+
+/// Drain the transmit rings the poller has ([`nq::ATTACH_NEED_WAKEUP`]). The network poller, after its receive pass. `true`: frames
+/// left, so it looks again before it sleeps.
+pub fn tx_pass() -> bool {
+    let mut moved = false;
+    for i in (0..MAX_IFS).filter(|i| POLLED.load(Ordering::Acquire) & (1 << i) != 0) {
+        if let Ok(c) = claim(i, |a| a.polled) {
+            c.tx.wake();
+            let (sent, left) = drain(c);
+            moved |= sent != 0 && left != Left::Kick;
+        }
+    }
+    moved
+}
+
+/// The network poller is about to sleep: from here on a push on a ring it drains asks for a kick. `false`: a frame came meanwhile.
+pub fn tx_sleep() -> bool {
+    (0..MAX_IFS).filter(|i| POLLED.load(Ordering::Acquire) & (1 << i) != 0).all(|i| {
+        let tx = ATTACHED.lock()[i].0.as_ref().filter(|a| a.taken && !a.held && !a.draining).map(|a| a.tx);
+        tx.is_none_or(|tx| tx.sleep())
+    })
+}
+
+/// Hand the frames of a claimed ring to the NIC and answer the slots that asked: how many it took, and what the rest waits for.
+/// The poller has no call that checks the holder, so each frame asks for the authority and for containment again.
+fn drain(c: Claim) -> (i64, Left) {
+    let Claim { i, gen, tx, mac, polled, until } = c;
+    let ifindex = (i + 1) as IfIndex;
+    let mut left = Left::Push;
+    let mut refusals = 0i64;
     let batch = if cfg!(feature = "nicq-no-batch-canary") { None } else { azos_net::nic_queue_batch_begin(ifindex) };
     let mut sent = 0i64;
     let mut wake_producer = None;
     let mut gone = false;
     let mut buf = [0u8; nq::SLOT_PAYLOAD];
+    let mut answered = None;
+    // One frame of a kick may wait for the NIC's stamp, so the caller waits once.
+    let mut waited = false;
     // At most one ring's worth: a producer that keeps pushing cannot hold the
-    // caller here.
-    for _ in 0..tx.slots() {
-        let (info, wake) = match tx.pop(&mut buf) {
-            Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(()) => {
-                gone = true;
+    // caller here. The last turn only takes the last answered slot off.
+    for turns in (0..=tx.slots()).rev() {
+        if !live(i, gen) || passed(until) {
+            gone = true;
+            break;
+        }
+        if degraded_active() {
+            left = Left::Room;
+        }
+        let more = turns != 0 && left == Left::Push;
+        let Ok((wake, slot)) = tx.advance(answered.take(), more.then_some(&mut buf)) else {
+            gone = true;
+            break;
+        };
+        wake_producer = wake.or(wake_producer);
+        let Some((at, info)) = slot else { break };
+        let (desc, frame) = tx_frame(&buf, info.len, mac);
+        let wants_stamp = desc.flags & nq::TX_STAMP != 0;
+        let mut stamp = Stamp::of(None);
+        let mut ticket = None;
+        let refused = match frame.map(|f| azos_net::nic_queue_send(ifindex, f, wants_stamp && !waited)) {
+            Ok(Ok(t)) => {
+                ticket = t;
+                None
+            }
+            // The slot stays on the ring for the next kick.
+            Ok(Err(NetError::QueueFull)) if !cfg!(feature = "nicq-full-nic-drops-canary") => {
+                left = Left::Room;
                 break;
             }
+            Ok(Err(NetError::BadLength)) => Some(nq::REFUSED_LENGTH),
+            Ok(Err(_)) => Some(nq::REFUSED_NIC),
+            Err(why) => Some(why),
         };
-        if wake.is_some() {
-            wake_producer = wake;
-        }
-        let (desc, frame) = tx_frame(&buf, info.len, mac);
-        let stamp = taken::stamp_now();
-        let ok = frame.is_some_and(|f| azos_net::nic_queue_send(ifindex, f));
-        sent += ok as i64;
-        if desc.flags & nq::TX_STAMP != 0 {
+        answered = Some(at);
+        sent += refused.is_none() as i64;
+        refusals += refused.is_some() as i64;
+        if wants_stamp || refused == Some(nq::REFUSED_FIELD) {
             // A stamp is the departure time: the frame leaves now, not with
             // the rest of the kick.
-            if !cfg!(feature = "nicq-no-stamp-flush-canary") {
+            if refused.is_none() && !cfg!(feature = "nicq-no-stamp-flush-canary") {
                 azos_net::nic_queue_flush(ifindex);
+                waited |= ticket.is_some();
+                if let Some(left) = ticket.and_then(|t| azos_net::nic_queue_left_at(ifindex, t)) {
+                    stamp = Stamp::of(Some(left));
+                }
             }
             let done = Desc {
                 kind: nq::DESC_TX_DONE,
-                flags: if ok { nq::STAMP_SW } else { nq::TX_REFUSED },
+                flags: if refused.is_none() { stamp_flag(stamp) } else { nq::TX_REFUSED },
+                aux: refused.unwrap_or(0),
                 tx_seq: info.seq,
             };
             let mut t = ATTACHED.lock();
             if let Some(a) = t[i].0.as_mut().filter(|a| a.gen == gen) {
-                gone |= a.rx.push(done, &[], stamp).is_err();
+                gone |= a.rx.push(done, &[], stamp.ns).is_err();
             }
         }
         if gone {
@@ -385,13 +672,29 @@ fn kick(tid: u32, ifindex: IfIndex) -> i64 {
     if let Some(nic) = batch.filter(|_| !cfg!(feature = "nicq-gated-close-canary") || taken::taken(ifindex)) {
         azos_net::nic_queue_batch_end(nic);
     }
+    if left == Left::Push && refusals > sent {
+        left = Left::Kick;
+    }
+    let mut twice = false;
     let rx_ring = {
         let mut t = ATTACHED.lock();
         t[i].0.as_mut().filter(|a| a.gen == gen).and_then(|a| {
-            a.draining = false;
+            (a.draining, a.held) = (false, left != Left::Push);
+            twice = core::mem::replace(&mut a.refused, left == Left::Kick);
             a.rx.take_wake()
         })
     };
+    // Only now: until here a kick was told that whoever has the ring sees its push. What came meanwhile gets one more look.
+    if polled && left == Left::Kick && !tx.sleep() {
+        if twice {
+            tx.leave();
+        } else {
+            left = Left::Push;
+            if let Some(a) = ATTACHED.lock()[i].0.as_mut().filter(|a| a.gen == gen) {
+                a.held = false;
+            }
+        }
+    }
     if gone {
         end(ifindex, Some(gen));
     }
@@ -401,26 +704,37 @@ fn kick(tid: u32, ifindex: IfIndex) -> i64 {
     if let Some(region) = rx_ring {
         crate::vdso_notify::notify_wake_kernel(region, RING_HEAD as u32, 1);
     }
-    sent
+    (sent, left)
 }
 
-/// [`QUEUE_NICQ_DETACH`]: give the attachment `tid`'s process has on `ifindex` back.
+/// [`QUEUE_NICQ_FILTER`]: join or leave the group `mac` on the attachment made on `ifindex` from `tid`'s capability table.
+fn filter(tid: u32, ifindex: IfIndex, mac: u64, join: u64) -> i64 {
+    let addr = nq::mac_of_word(mac);
+    if mac >> 48 != 0 || addr[0] & 1 == 0 || addr == [0xff; 6] || join > 1 {
+        return Status::Invalid.to_syscall_ret();
+    }
+    let table = cap_store::table_slot(tid);
+    let held = index(ifindex).is_some_and(|i| {
+        ATTACHED.lock()[i].0.as_ref().is_some_and(|a| a.taken && live(i, a.gen) && Some(a.table) == table)
+    });
+    if !held {
+        return Status::NotFound.to_syscall_ret();
+    }
+    match taken::group(ifindex, addr, join == 1) {
+        Ok(()) => 0,
+        Err(taken::GroupError::Full) => Status::TableFull.to_syscall_ret(),
+        Err(taken::GroupError::NotTaken | taken::GroupError::Absent) => Status::NotFound.to_syscall_ret(),
+    }
+}
+
+/// [`QUEUE_NICQ_DETACH`]: give the attachment made on `ifindex` from `tid`'s capability table back.
 fn detach(tid: u32, ifindex: IfIndex) -> i64 {
     let Some(i) = index(ifindex) else { return Status::NotFound.to_syscall_ret() };
+    let table = cap_store::table_slot(tid);
     let gen = match ATTACHED.lock()[i].0.as_ref() {
-        Some(a) if a.is_of(tid) => a.gen,
+        Some(a) if Some(a.table) == table => a.gen,
         _ => return Status::NotFound.to_syscall_ret(),
     };
     end(ifindex, Some(gen));
     0
-}
-
-/// The task `tid` is gone: every queue it held goes back to the stack.
-pub fn release_all(tid: u32) {
-    for i in 0..MAX_IFS {
-        let gen = ATTACHED.lock()[i].0.as_ref().filter(|a| a.owner == tid).map(|a| a.gen);
-        if let Some(g) = gen {
-            end((i + 1) as IfIndex, Some(g));
-        }
-    }
 }

@@ -119,6 +119,18 @@ par -n 2 -s "$dynamic_key" row input
                 self.assertEqual(gate_rows.check_row_paths(source.replace(private, shared), baseline), 1)
                 self.assertIn(shared.split()[-1], out.getvalue())
 
+    def test_the_shared_volume_a_helper_copies_is_no_artifact_of_the_row_and_its_copy_is(self):
+        row = '''
+row() { row_disk "$AZOS_OUT/build/disk-sh.img" "$ROW_DIR/disk.img" A=1; make_disk $AZOS_OUT/build/disk.img $AZOS_OUT/build/disk-a.img; }
+par "row" row
+'''
+        baseline = self.work / "baseline.tsv"
+        baseline.write_text("")
+        self.assertEqual(gate_rows.check_row_paths(row, baseline), 0)
+        for own, other in (("$ROW_DIR/disk.img", "$CI_LOG_DIR/disk.img"), ("row_disk", "cp"), ("make_disk", "logged make")):
+            with self.subTest(other=other), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate_rows.check_row_paths(row.replace(own, other), baseline), 1)
+
     def test_lint_follows_a_name_of_the_row_directory(self):
         row = '''
 row() {

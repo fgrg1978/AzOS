@@ -245,10 +245,10 @@ stretch of a deep idle state. The idle governor reads the same heap through
 ## Run-time policy
 
 Source: `crates/core/energy/src/policy.rs`, `crates/core/syscall/src/power.rs`,
-`crates/core/abi/src/power.rs` (`POWER_OP_POLICY_*`), `userspace/services/power`.
+`crates/core/abi/src/power.rs` (`POLICY_SETTER_*`), `userspace/services/power`.
 
 The seams are chosen at boot. Within them, user space owns the policy and the
-kernel enforces limits. The `power` endpoint offers limit-checked setters: the
+kernel enforces limits. The `energypolicy` endpoint offers limit-checked setters: the
 governor, the OPP range of a domain, the schedutil headroom, the evaluation
 rate limit, an idle-depth limit, a per-domain power cap, parking of CPUs, and
 a mapping from QoS class (`QOS_DEFAULT`, `QOS_LATENCY`, `QOS_THROUGHPUT`,
@@ -306,8 +306,9 @@ Source: `crates/core/energy/src/governor.rs`, `crates/core/energy/src/idle.rs`,
   violations is kept and must stay zero.
 - **I4** With no model, or in `performance` mode, behaviour is the default
   one: the seams are `Legacy`, `Fixed` and `ShallowOnly`.
-- **I5** The energy mode comes from the signed topology only. No Kconfig symbol
-  and no configuration key sets it.
+- **I5** The energy mode comes from the topology, and nothing changes it while
+  the machine runs. Kconfig `ENERGY_MODE` is only the mode of a topology that
+  names none.
 - **I6** No governor selects an OPP below the one at which the safety path's
   WCET bounds were established, and nothing here delays the hart 0 watchdog
   keepalive.
@@ -343,4 +344,4 @@ Source: `crates/core/sched/src/energy.rs`, `crates/core/energy/src/seams.rs`,
 - Capacity is assumed linear in frequency. Memory-bound work does not scale
   that way; the deadline floor's margin is a flat percentage, not a per-domain
   figure.
-- The model holds at most four performance domains.
+- The model holds `ENERGY_MAX_DOMAINS` performance domains, four by default.

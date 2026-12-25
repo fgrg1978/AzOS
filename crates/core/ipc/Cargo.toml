@@ -15,6 +15,8 @@ lazy-claim-keeps-posted-canary = []
 endpoint-find-then-create-canary = []
 # Gate canary (ipc-tests): the device generation of a kernel-hosted endpoint capability is read after its grant.
 endpoint-device-gen-after-grant-canary = []
+# The ring asks for a block endpoint by its badge alone: a capability of a disk that was taken out still counts.
+endpoint-block-gen-unchecked-canary = []
 # Gate canary (ipc-tests): the rollback of a refused grant destroys by generation alone, not by incarnation.
 create-rollback-epochless-canary = []
 # Gate canary (ipc-tests): a capability for a named endpoint is granted without checking, under the table lock, that the endpoint is still the one found.
@@ -25,6 +27,8 @@ serves-rollback-epochless-canary = []
 inspect-admin-check-apart-canary = []
 # Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
 seed-room-ignored-canary = []
+# The seed of a device row drops the op classes the row lists (`cap_seed.rs`).
+seed-class-mask-dropped-canary = []
 # Gate canary (ipc-tests): an io_ring opcode this kernel does not execute
 # completes `Invalid`, not `Unsupported`.
 ioring-unknown-op-invalid-canary = []
@@ -51,14 +55,24 @@ writable-master-canary = []
 packages-call-unbadged-canary = []
 # Host canary (tests/host/topology-tests): `irq.<selector>` mints a line a kernel device shares.
 irq-selector-shared-canary = []
+# Host canary (tests/host/topology-tests): `eth<N>` names a NIC queue whatever Kconfig says.
+nicq-eth-always-canary = []
 # Host canary (tests/host/topology-tests): an I/O port grant over a bus master's BAR skips the master policy.
 ioport-master-canary = []
+# Host canary (tests/host/topology-tests): ports a firmware table names are granted without the check every other range gets.
+ioport-firmware-unchecked-canary = []
+# A port grant does not ask again, under the lock of its table, about a bus master that came since its first look.
+grant-behind-arrival-canary = []
 # Host canary (tests/host/topology-tests): the refusal at the open of ports writes no record.
 ioport-open-silent-canary = []
 # Host canary (tests/host/topology-tests): a refused line grant writes no decision record.
 line-grant-silent-canary = []
 # Host canary (tests/host/ipc-tests): a given-back MSI vector returns to the pool.
 msi-reissue-canary = []
+# Gate canary: the message of a PCI function is asked for with no requester id.
+msi-no-requester-canary = []
+# Gate canary: a driver binds every vector of its function, whatever its row grants.
+msi-no-ceiling-canary = []
 # Host canaries (tests/host/ipc-tests): the shared-line mediator delivers to every sharer, and keeps a sharer that answered without a delivery.
 intx-mediator-deliver-all-canary = ["azos_irq/intx-mediator-deliver-all-canary"]
 intx-false-claim-keeps-line-canary = ["azos_irq/intx-false-claim-keeps-line-canary"]
@@ -67,6 +81,10 @@ intx-undeliver-acks-canary = ["azos_irq/intx-undeliver-acks-canary"]
 intx-move-skips-line-canary = ["azos_irq/intx-move-skips-line-canary"]
 msi-dispatch-takes-sharer-canary = []
 intx-eject-by-owner-canary = []
+intx-gone-untold-canary = []
+intx-gone-slot-joins-canary = []
+intx-gone-slot-early-canary = []
+intx-open-without-seed-canary = []
 intx-eject-one-per-tick-canary = []
 intx-serve-by-function-canary = []
 intx-failed-bind-frees-place-canary = []
@@ -199,6 +217,8 @@ io-ring-exit-keeps-charge-canary = []
 # `port.rs`'s doorbell canary: no futex wake reaches a doorbell source, so
 # `a_doorbell_reaches_the_ports_bound_to_its_word` goes red. Host suite only.
 port-doorbell-canary = []
+# A lost page of a memory object is told to no port.
+port-object-silent-canary = []
 # Bound producers post to the port's bounded queue again, not to the entry the bind reserved: a full queue loses the event (`full_queue_keeps_irq` goes red).
 port-bound-post-fifo-canary = []
 # Gate canary (ipc-tests `port`): a take scans the source table for a ready entry again (`take_visits_one_entry` goes red).
@@ -325,8 +345,6 @@ azos_dma          = { workspace = true }
 azos_drv_block    = { workspace = true }
 # `irq_bind`: the controller contract and the ring-3 line table.
 azos_irq          = { workspace = true }
-# The block badge decoder (`block::partition_of_badge`).
-azos_drv_api      = { workspace = true }
 azos_arch = { workspace = true }
 # `ioport_cap`: the ISA's port space (`azos_arch_api::ioport::PORTS`).
 azos_arch_api = { workspace = true }

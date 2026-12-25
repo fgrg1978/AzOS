@@ -41,6 +41,8 @@ enum DevOp {
 struct Inner {
     img: Vec<u8>,
     log: Vec<DevOp>,
+    /// A block no read gets.
+    unread: Option<u64>,
 }
 
 /// A device the test keeps a handle on after the volume owns it.
@@ -49,10 +51,10 @@ struct Dev(Arc<Mutex<Inner>>);
 
 impl Dev {
     fn blank(blocks: u64) -> Dev {
-        Dev(Arc::new(Mutex::new(Inner { img: vec![0; blocks as usize * BLOCK_SIZE], log: vec![] })))
+        Dev(Arc::new(Mutex::new(Inner { img: vec![0; blocks as usize * BLOCK_SIZE], log: vec![], unread: None })))
     }
     fn from_image(img: Vec<u8>) -> Dev {
-        Dev(Arc::new(Mutex::new(Inner { img, log: vec![] })))
+        Dev(Arc::new(Mutex::new(Inner { img, log: vec![], unread: None })))
     }
     fn image(&self) -> Vec<u8> {
         self.0.lock().unwrap().img.clone()
@@ -62,6 +64,9 @@ impl Dev {
     }
     fn clear_log(&self) {
         self.0.lock().unwrap().log.clear();
+    }
+    fn fail_reads_of(&self, blk: u64) {
+        self.0.lock().unwrap().unread = Some(blk);
     }
     /// Change one byte of block `blk` (a second call puts it back).
     fn flip(&self, blk: u64, at: usize) {
@@ -103,6 +108,9 @@ impl BlkUnit for Dev {
         let g = self.0.lock().unwrap();
         let o = first as usize * BLOCK_SIZE;
         if buf.is_empty() || buf.len() % BLOCK_SIZE != 0 || o + buf.len() > g.img.len() {
+            return Err(DevError);
+        }
+        if g.unread.is_some_and(|b| (first..first + (buf.len() / BLOCK_SIZE) as u64).contains(&b)) {
             return Err(DevError);
         }
         buf.copy_from_slice(&g.img[o..o + buf.len()]);
@@ -398,7 +406,7 @@ fn the_probe_tells_the_boot_volume_from_a_native_one() {
 /// Row `index` is named by that digit, which is how the outcomes are told apart.
 fn row<'a>(index: u8, partition: u8, mount: &'a [u8]) -> Row<'a> {
     const NAMES: [&[u8]; 11] = [b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9", b":"];
-    Row { name: NAMES[index as usize], partition, mount, read_only: false, aead: false, verity_root: None }
+    Row { name: NAMES[index as usize], partition: [partition; 16], mount, read_only: false, aead: false, verity_root: None }
 }
 
 /// One boot for the binary. The VFS mount table is global and holds `VFS_MAX_MOUNTS`.
@@ -460,10 +468,10 @@ fn rows_run() -> &'static RowsRun {
         let d1 = dev.clone();
         mount::mount_rows(
             rows,
-            &mut |p| match p {
+            &mut |guid| match guid[0] {
                 1 => Some(d1.clone()),
                 7 => Some(sealed_dev.clone()),
-                _ => disks.get(&p).map(|i| Dev::from_image(i.clone())),
+                p => disks.get(&p).map(|i| Dev::from_image(i.clone())),
             },
             // The keystore holds the key of rows 3, 7 and 9 (9's is not the key its volume was sealed with), and none for row 8.
             &mut |r| match r.name {
@@ -543,6 +551,37 @@ fn a_sealed_row_serves_files_and_leaves_no_plaintext_on_the_medium() {
 }
 
 /// The device and gate of the volume mounted at `/vol`.
+/// One block the disk will not read: the whole read fails, the bytes before it read, the read that starts in it answers `Io`,
+/// and the bytes after it read, as on FAT.
+///
+/// **Mutant** `azvol-bad-block-fails-the-read`.
+#[test]
+fn bad_block_ends_azvol_read() {
+    let env = TestEnv::leak();
+    let (fs, dev) = fresh_fs(env, false);
+    let data = pattern(11, 8 * BLOCK_SIZE);
+    put(fs, "f", &data);
+    fs.sync().unwrap();
+    let image = dev.image();
+    let fourth = &data[3 * BLOCK_SIZE..4 * BLOCK_SIZE];
+    let bad = image.chunks(BLOCK_SIZE).position(|b| b == fourth).expect("the file's fourth block on the medium") as u64;
+    let dev2 = Dev::from_image(image);
+    let ro = Box::leak(Box::new(AzvolFs::new(Volume::mount(dev2.clone()).unwrap(), true, env)));
+    dev2.fail_reads_of(bad);
+    let k = key(ro, "f");
+    let mut back = vec![0u8; data.len()];
+    assert_eq!(ro.read_at(&k, 0, &mut back), Err(FsErr::Io), "precondition: the whole read fails");
+    let cut = 3 * BLOCK_SIZE;
+    for start in [0, 100, BLOCK_SIZE, cut - 1] {
+        assert_eq!(ro.read_before_error(&k, start as u64, &mut back[..data.len() - start]), Ok(cut - start), "from {start}");
+        assert!(back[..cut - start] == data[start..cut], "from {start}");
+    }
+    assert_eq!(ro.read_before_error(&k, cut as u64, &mut back[..BLOCK_SIZE]), Err(FsErr::Io), "the read that starts there");
+    let after = cut + BLOCK_SIZE;
+    assert_eq!(ro.read_at(&k, after as u64, &mut back[..data.len() - after]), Ok(data.len() - after), "past it");
+    assert!(back[..data.len() - after] == data[after..]);
+}
+
 fn vfs_vol() -> (Dev, &'static TestEnv) {
     let r = rows_run();
     (r.dev.clone(), r.env)
@@ -1018,6 +1057,22 @@ fn stale_write_opens_no_txn() {
     assert_eq!(fs.write_at(&h, 0, b"x"), Err(FsErr::Stale));
     as_task(2);
     assert_eq!(fs.create(&key(fs, "other")), Ok(()));
+}
+
+/// A file made only if its name is free: a file and a directory of that name are both left as they are.
+#[test]
+fn create_new_leaves_taken_name() {
+    let env = TestEnv::leak();
+    let (fs, _) = fresh_fs(env, false);
+    as_task(1);
+    put(fs, "f", b"data");
+    fs.mkdir(b"d").unwrap();
+    for taken in ["f", "d"] {
+        assert_eq!(fs.create_new(&key(fs, taken)), Err(FsErr::Exists), "{taken}");
+    }
+    assert_eq!(get(fs, "f").as_deref(), Some(&b"data"[..]));
+    assert_eq!(fs.create_new(&key(fs, "g")), Ok(()));
+    assert_eq!(get(fs, "g").as_deref(), Some(&b""[..]));
 }
 
 /// The next file in the slot gets a generation past the discarded one's.
@@ -1789,6 +1844,50 @@ fn abort_keeps_swap_blocks() {
     assert_eq!(v.statfs().blocks_used, u0 + held);
     let rep = v.check(false).unwrap();
     assert!(rep.is_clean(), "{:?}", rep.problems);
+}
+
+/// The same bytes on data disk 9, whose partition starts at sector 800.
+struct Elsewhere(Dev);
+
+impl BlockDev for Elsewhere {
+    fn geometry(&self) -> azos_drv_api::block::Geometry {
+        self.0.geometry()
+    }
+    fn submit(&mut self, req: azos_drv_api::block::BlockReq<'_>) -> Result<(), azos_drv_api::block::BlockError> {
+        self.0.submit(req)
+    }
+    fn disk_start(&self) -> Option<(u32, u64)> {
+        Some((9, 800))
+    }
+}
+
+/// Swap by capability works on a data disk because its runs say whose they are. A swap file has no way to say it, so there it has no sectors.
+#[test]
+fn swap_runs_name_their_disk() {
+    let env = TestEnv::leak();
+    let (dev, _) = formatted(2048);
+    let runs = |swap: &mount::SwapExtents| held_runs(swap).iter().map(|r| (r.lba, r.sectors)).collect::<Vec<_>>();
+
+    let here = AzvolFs::new(Volume::mount(dev.clone()).unwrap(), false, env);
+    let here: &'static AzvolFs<Dev> = Box::leak(Box::new(here));
+    as_task(1);
+    let swap = here.swap_extents(16 * SPB).unwrap();
+    assert_eq!(swap.disk(), Ok(azos_drv_api::block::BOOT_DISK));
+    let boot = runs(&swap);
+    swap.release().unwrap();
+
+    let there: &'static AzvolFs<Elsewhere> = Box::leak(Box::new(AzvolFs::new(Volume::mount(Elsewhere(Dev::from_image(dev.image()))).unwrap(), false, env)));
+    let swap = there.swap_extents(16 * SPB).unwrap();
+    assert_eq!(swap.disk(), Ok(9));
+    assert_eq!(sectors_of(&held_runs(&swap)), 16 * SPB);
+    assert!(runs(&swap).iter().all(|&(lba, _)| lba >= 800), "{boot:?} {:?}", runs(&swap));
+    swap.release().unwrap();
+
+    let k = there.key_for(b"swap").unwrap();
+    there.create(&k).unwrap();
+    there.swap_resize(&k, 64 * BLOCK_SIZE as u64).unwrap();
+    let mut out = [vfs::SectorRun::default(); 8];
+    assert_eq!(there.swap_runs(&k, 64 * BLOCK_SIZE as u64, &mut out), Err(FsErr::Unsupported), "sectors of a data disk for the boot disk's writer");
 }
 
 #[test]

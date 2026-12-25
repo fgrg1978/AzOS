@@ -9,7 +9,7 @@ use crate::devices::{keyboard, stick};
 use crate::harness::Rig;
 
 fn row(vid: Option<u16>, pid: Option<u16>, class: Option<u8>, allow: bool) -> Row {
-    Row { port: None, vid, pid, class, allow }
+    Row { port: None, vid, pid, class, allow, on: azos_usb::admit::On::Any, bulk_only: false }
 }
 
 fn admission(open: bool, rows: &[Row]) -> Admission {
@@ -102,7 +102,7 @@ fn the_reasons_say_why() {
 
 #[test]
 fn a_row_can_name_the_root_port() {
-    let a = admission(false, &[Row { port: Some(1), vid: Some(0x0424), pid: None, class: None, allow: true }]);
+    let a = admission(false, &[Row { port: Some(1), vid: Some(0x0424), pid: None, class: None, allow: true, on: azos_usb::admit::On::Any, bulk_only: false }]);
     assert_eq!(a.decide(1, 0x0424, 0xec00, 255), Reason::Row);
     assert_eq!(a.decide(2, 0x0424, 0xec00, 255), Reason::NoRow);
 }

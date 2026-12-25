@@ -212,7 +212,8 @@ fn floors_need_loader_binding() {
     let floor = &tpm[tpm.find("fn install_floor(").unwrap()..tpm.find("fn chain_increment(").unwrap()];
     let gated = floor.find("if g != gate::Gate::Admit {").expect("a floor index is defined with no loader measurement bound");
     assert!(floor.find("gate::floor_gate(&binding, azos_limits::KEYSTORE_TPM_CHAIN)").unwrap() < gated);
-    assert!(gated < floor.find("install_key_floors(&binding)").unwrap() && gated < floor.find("binding.provision(t, FLOOR_INDEX").unwrap());
+    assert!(gated < floor.find("install_key_floors(&binding)").unwrap() && gated < floor.find("read_floor(t, FLOOR_INDEX").unwrap());
+    assert!(gated < floor.find("install_floor_anchor(&binding)").unwrap());
     for password in ["nv_auth", "chain_auth", "index_auth", "Auth::Password", "Auth::Session("] {
         assert!(!tpm.contains(password), "the kernel still drives an index by a password: {password}");
     }
@@ -240,6 +241,17 @@ fn measured_stages_run_in_session() {
 }
 
 #[test]
+fn stages_close_after_the_root() {
+    let keys = include_str!("../../../../kernel/src/boot/keys.rs");
+    assert!(keys.find("tpm::install_keystore_root()").unwrap() < keys.find("measure::finish()").unwrap());
+    let measure = include_str!("../../../../kernel/src/boot/measure.rs");
+    assert!(measure[measure.find("fn finish(").unwrap()..].contains("tpm::close_stages();"));
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let close = &tpm[tpm.find("fn close_stages(").unwrap()..tpm.find("fn hex_bytes").unwrap()];
+    assert!(close.find("bound_mask() & 1 << pcr != 0").unwrap() < close.find("measure::SEPARATOR").unwrap(), "a PCR the floors need is closed");
+}
+
+#[test]
 fn stage_pcr_is_read_back() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
     let extend = &tpm[tpm.find("fn extend(").unwrap()..tpm.find("struct Hex").unwrap()];
@@ -248,9 +260,45 @@ fn stage_pcr_is_read_back() {
     assert!(extend.find("PCR{} <- {} {}").unwrap() < printed, "the read-back precedes the measurement line");
 }
 
+/// The release check sees the log only when it replayed, and its strictness is the Kconfig option.
+#[test]
+fn release_checks_replayed_boot_code() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let log = &tpm[tpm.find("fn firmware_log(").unwrap()..tpm.find("pub(crate) fn install_nv(").unwrap()];
+    let replayed = log.find("Ok((None, r)) => {").unwrap();
+    let stored = log.find("*FIRMWARE_LOG.lock() = Some(r);").expect("the replayed log is not kept");
+    assert!(replayed < stored && stored < log.find("Ok((Some(pcr), _)) => {").unwrap(), "a log that does not replay is kept");
+    assert_eq!(log.matches("FIRMWARE_LOG.").count(), 1);
+    let release = &tpm[tpm.find("fn release(").unwrap()..tpm.find("fn bound_mask(").unwrap()];
+    assert!(release.contains("BootCode::Logged(r.boot_code())"), "the release does not get the logged boot code");
+    assert!(release.contains("let strict = azos_limits::KEYSTORE_TPM_BOOT_CODE;"));
+    assert!(release.contains("&ap, source, boot_code, strict)"), "the check is not passed to Release::verify");
+}
+
+#[test]
+fn entropy_credit_follows_the_tpm() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let entropy = include_str!("../../../../kernel/src/boot/entropy.rs");
+    let credit = &tpm[tpm.find("pub(crate) fn credit(").expect("no per-TPM credit")..tpm.find("const KERNEL_SOURCES").unwrap()];
+    assert!(credit.contains("t.transport().bus()"), "the credit does not ask the transport where the TPM is");
+    assert!(credit.contains("CpuCredit::Credit if !bus.credits(trusted) => CpuCredit::MixOnly"), "a TPM on a board bus keeps its credit");
+    assert!(credit.contains("azos_limits::TPM_BUS_TRUSTED"));
+    let used = entropy.find("tpm::credit()").expect("the entropy step reads the configured credit, not the TPM's");
+    assert!(entropy.find("tpm::init(dtb_ptr)").unwrap() < used, "the credit is read before a TPM is found");
+    assert!(!entropy.contains("let credit = crate::boot::tpm::CREDIT"));
+    let bus = &tpm[tpm.find("fn bus(&self) -> azos_tpm::Bus").expect("Iface does not forward the bus")..];
+    assert!(bus[..bus.find("\n    }\n").unwrap()].contains("Iface::Crb(c) => c.bus()"));
+}
+
 #[test]
 fn kernel_stage_judge_discriminates() {
     let status = std::process::Command::new("python3").args(["-B", "test_judge_kernel_stage.py"]).status().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn release_signer_discriminates() {
+    let status = std::process::Command::new("python3").args(["-B", "check_release_signer.py"]).status().unwrap();
     assert!(status.success());
 }
 

@@ -3,7 +3,8 @@
 //! SNTP (`NTP_CLIENT`) and the DHCP lease keeper. It sleeps between exchanges, so it is not the poller and not real-time.
 //! The time server is the lease's option 42 when the lease names one, otherwise `NTP_SERVER`.
 //! After a failure the next try waits 16 s and doubles, up to the poll period.
-//! With a lease configured, sleep stays within `dhcp::RETRY_MIN_S`, so a lease taken on another link is noticed.
+//! With a lease configured (`dhcp=1`) this task takes it, retries an exchange nobody answered, and keeps it. Its sleep stays within
+//! `dhcp::RETRY_MIN_S`, so a lease another task took is noticed.
 
 use crate::*;
 use azos_time::{now, TIMER_FREQ};
@@ -141,7 +142,7 @@ pub(crate) fn net_clients_task(_: usize) {
         let mut until = if azos_limits::NTP_CLIENT { ntp_due } else { u64::MAX };
         if leases() {
             let poll = now() + TIMER_FREQ * azos_net::dhcp::RETRY_MIN_S;
-            until = until.min(azos_net::dhcp::lease_deadline().unwrap_or(poll).min(poll));
+            until = until.min(azos_net::dhcp::maintain_due()).min(poll);
         }
         sleep_until(until);
     }

@@ -364,7 +364,7 @@ impl St2 {
         }
         let (moved, sent) = if dir_in {
             let is_hub = dev.borrow().hub.is_some() && epnum == 1;
-            let data = dev.borrow_mut().poll_in(epnum, is_hub);
+            let data = dev.borrow_mut().poll_in(epnum, 0, is_hub);
             let Some(data) = data else {
                 if ty == EPTYPE_INTR {
                     self.halt(ch, HCINT_NAK);
@@ -648,6 +648,10 @@ impl Clock for Clock2 {
 }
 
 impl Memory for Mem2 {
+    fn aim(&mut self, _index: u8) -> Option<u64> {
+        Some(u64::MAX)
+    }
+
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
         let mut st = self.0.st.borrow_mut();
         let align = align.max(4096);

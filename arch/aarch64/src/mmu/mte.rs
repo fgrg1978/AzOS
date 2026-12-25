@@ -61,6 +61,28 @@ pub fn on() -> bool {
     MODE.load(core::sync::atomic::Ordering::Relaxed) != MODE_OFF
 }
 
+/// Set once by the boot CPU when its tags are on, before any task: [`checks_resume`] acts.
+pub static ENTRY_CHECKS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `PSTATE.TCO` = 0: this PE checks tags again. An exception entry sets TCO, so every entry to the kernel calls this.
+#[inline(always)]
+pub fn checks_resume() {
+    #[cfg(all(target_arch = "aarch64", target_os = "none"))]
+    if (SYNC || ASYNC) && ENTRY_CHECKS.load(core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: set only when the tags are on: the boot CPU and every CPU that runs (`missing` refuses the others) has FEAT_MTE2.
+        unsafe { core::arch::asm!(".arch_extension memtag", "msr TCO, #0", options(nostack, preserves_flags)) };
+    }
+}
+
+/// `PSTATE.TCO` reads 1: this PE's tag checks are suspended. Only when [`on`].
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+pub fn checks_suspended() -> bool {
+    let v: u64;
+    // SAFETY: a PSTATE read (`TCO`, S3_3_C4_C2_7), only when `on()`.
+    unsafe { core::arch::asm!("mrs {0}, S3_3_C4_C2_7", out(reg) v, options(nostack, preserves_flags)) };
+    v & (1 << 25) != 0
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 mod hw {
     use super::*;
@@ -107,6 +129,8 @@ mod hw {
             asm!("msr S3_0_C5_C6_0, xzr", options(nostack, preserves_flags));
         }
         crate::sysregs::write_sctlr_el1(crate::sysregs::read_sctlr_el1() | SCTLR_ATA | (tcf << TCF_SHIFT));
+        // SAFETY: FEAT_MTE2 (`checks` above). The checks start on, whatever TCO the firmware left.
+        unsafe { asm!(".arch_extension memtag", "msr TCO, #0", options(nostack, preserves_flags)) };
         if boot_cpu {
             let tcr = crate::sysregs::read_tcr_el1() | TCR_TBI1 | TCR_TCMA1;
             crate::sysregs::write_tcr_el1(tcr);

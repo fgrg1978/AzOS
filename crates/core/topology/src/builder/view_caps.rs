@@ -41,6 +41,16 @@ pub(super) const TOOLBOX_VOLUME_CAP: CapSpec = CapSpec {
     target: MaybeStr::from_bytes(RESOURCE_VOLUME_BOOT), transfer: false, actuator: false, ops: 0,
 };
 
+/// The sensors `sensors` lists: the power monitor and the first temperature
+/// sensors, the machine's own state. Not the board's others: where it is and
+/// how it moves is for the services that act on it.
+pub(super) const TOOLBOX_SENSORS: [&[u8]; 6] =
+    [b"sensor.9", b"sensor.11", b"sensor.12", b"sensor.13", b"sensor.14", b"sensor.15"];
+
+const fn sensor_read(target: &'static [u8]) -> CapSpec<'static> {
+    CapSpec { kind: CapKind::Endpoint, perms: CapPerms::READ, target: MaybeStr::from_bytes(target), transfer: false, actuator: false, ops: 0 }
+}
+
 /// `READ|WRITE` on the kernel's `sound.0` endpoint (Kconfig DRV_VIRTIO_SND):
 /// `beep` opens a playback stream, posts periods and drains it. `WRITE` runs a
 /// stream; capture is a different stream whose `open` also needs the `mic`
@@ -68,13 +78,13 @@ pub(super) const TOOLBOX_AUDIO_CAP: CapSpec = CapSpec {
 /// one after the task view, whose grant asks the table for it (the admin
 /// warrant); `READ` on the `net` and `clock` endpoints (`host`, `ntp`),
 /// `WRITE` on `clock.step` (`clock step`) and
-/// `WRITE` on `volume.0` (`fsck`); the
+/// `WRITE` on `volume.0` (`fsck`); `READ` on [`TOOLBOX_SENSORS`]; the
 /// audio server's endpoint when the build has it (Kconfig AUDIOD), else the
 /// sound endpoint when the build has the device (`beep`); the read-only root
 /// directory ([`ROOT_RO`]); and the call rights on the input server's and the
 /// compositor's endpoints with their rows.
-pub(super) const TOOLBOX_CAPS_BUILT: ([CapSpec<'static>; 12], usize) = {
-    let mut caps = [ROOT_RO; 12];
+pub(super) const TOOLBOX_CAPS_BUILT: ([CapSpec<'static>; 12 + TOOLBOX_SENSORS.len()], usize) = {
+    let mut caps = [ROOT_RO; 12 + TOOLBOX_SENSORS.len()];
     let mut n = 0;
     caps[n] = TASK_VIEW_CAP;
     n += 1;
@@ -91,6 +101,12 @@ pub(super) const TOOLBOX_CAPS_BUILT: ([CapSpec<'static>; 12], usize) = {
     caps[n + 2] = TOOLBOX_CLOCK_STEP_CAP;
     caps[n + 3] = TOOLBOX_VOLUME_CAP;
     n += 4;
+    let mut i = 0;
+    while i < TOOLBOX_SENSORS.len() {
+        caps[n] = sensor_read(TOOLBOX_SENSORS[i]);
+        n += 1;
+        i += 1;
+    }
     if AUDIOD_ROW {
         caps[n] = TOOLBOX_AUDIO_CAP;
         n += 1;
@@ -167,20 +183,39 @@ pub(super) const INSPECT_CLOCK_CAP: CapSpec = inspect_view(b"inspect.clock");
 /// The device id, the topology counter floor and the boot count (`inspect.device`).
 pub(super) const INSPECT_DEVICE_CAP: CapSpec = inspect_view(b"inspect.device");
 
-/// Under `CONSOLE_LOCKDOWN`: no task view and no introspection region, as
-/// before; the tools still read files, beneath the read-only root.
-pub(super) const TOOLBOX_CAPS_LOCKDOWN: &[CapSpec] = &[ROOT_RO];
+/// The `ops` mask of `Net::resolve`, the first operation of the interface.
+pub const NET_RESOLVE_OPS: u64 = 1 << 1;
 
-/// Under `CONSOLE_LOCKDOWN`: the volume is not the shell's to change, and it
-/// may not start a privileged tool (no launch grant on `POWER.ELF`). It still
-/// reads (the root directory, read-only) and writes its scratch.
+/// `host` under the lockdown: a name is looked up, and nothing else of the endpoint.
+const TOOLBOX_RESOLVE_CAP: CapSpec = CapSpec {
+    ops: NET_RESOLVE_OPS,
+    ..TOOLBOX_NET_CAP
+};
+
+/// Under `CONSOLE_LOCKDOWN`: no task view and no introspection region; the tools
+/// read files, beneath the read-only root, and look a name up.
+pub(super) const TOOLBOX_CAPS_LOCKDOWN: &[CapSpec] = &[TOOLBOX_RESOLVE_CAP, ROOT_RO];
+
+/// A person who logged in at the locked console may turn the machine off or restart it.
+/// `POWER.ELF` started from there takes those two orders and no other.
+pub const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN;
+
+/// Under `CONSOLE_LOCKDOWN`: the volume is not the shell's to change, and the one
+/// privileged tool it may start is `POWER.ELF` ([`LOCKED_POWER_LAUNCH`]). It still
+/// reads (the root directory, read-only) and writes its scratch. On an
+/// installation medium it starts the installer, which can only ask: what lets it
+/// write is a code the shell never sees.
 pub(super) const SH_CAPS_LOCKDOWN: &[CapSpec] = {
     const TOOLBOX: CapSpec = launch(TASK_TOOLBOX_IMAGE);
     const COREUTIL: CapSpec = launch(TASK_COREUTIL_IMAGE);
-    match (azos_limits::USERSPACE_TOOLBOX, azos_limits::USERSPACE_COREUTIL) {
-        (true, true) => &[TOOLBOX, COREUTIL, SH_SCRATCH, ROOT_RO],
-        (true, false) => &[TOOLBOX, SH_SCRATCH, ROOT_RO],
-        (false, true) => &[COREUTIL, SH_SCRATCH, ROOT_RO],
-        (false, false) => &[SH_SCRATCH, ROOT_RO],
-    }
+    const TOOLS: &[CapSpec] = match (azos_limits::USERSPACE_TOOLBOX, azos_limits::USERSPACE_COREUTIL) {
+        (true, true) => &[TOOLBOX, COREUTIL, SH_SCRATCH, ROOT_LENT],
+        (true, false) => &[TOOLBOX, SH_SCRATCH, ROOT_LENT],
+        (false, true) => &[COREUTIL, SH_SCRATCH, ROOT_LENT],
+        (false, false) => &[SH_SCRATCH, ROOT_LENT],
+    };
+    const ON_A_MEDIUM: [CapSpec<'static>; TOOLS.len() + 1] = caps_concat(TOOLS, &[launch(TASK_INSTALL_IMAGE)]);
+    const BASE: &[CapSpec] = if azos_limits::USERSPACE_INSTALL { &ON_A_MEDIUM } else { TOOLS };
+    const WITH_POWER: [CapSpec<'static>; BASE.len() + 1] = caps_concat(BASE, &[launch(TASK_POWER_IMAGE)]);
+    if LOCKED_POWER_LAUNCH { &WITH_POWER } else { BASE }
 };

@@ -44,8 +44,8 @@ type Client = InputClient<Ep>;
 /// compositor. That server rejects an Input call, which is how the two are told apart.
 fn connect() -> Option<Client> {
     use azos_abi::cap::CapPerms;
-    // Pool index, as the kernel numbers endpoints. At most 255.
-    (0..256u32).find_map(|i| {
+    // Pool index, as the kernel numbers endpoints.
+    (0..azos_limits::IPC_ENDPOINTS as u32).find_map(|i| {
         let h = sys::caps::find::<sys::targets::Endpoint>(i).ok()?;
         let info = sys::caps::info(h).ok()?;
         if info.rights & CapPerms::WRITE.bits() == 0 {
@@ -216,18 +216,8 @@ fn status(c: &mut Client) -> i32 {
         Ok(o) if !o.is_ok() => return refused(b"status", o.code),
         Ok(o) => o.value,
     };
-    text(Role::Out, &[b"holder "]);
-    put_num(Role::Out, s.holder as u64);
-    text(Role::Out, &[b" grants "]);
-    put_num(Role::Out, s.grants as u64);
-    text(Role::Out, &[b" sak "]);
+    text(Role::Out, &[b"sak "]);
     put_num(Role::Out, s.sak as u64);
-    text(Role::Out, &[b" events "]);
-    put_num(Role::Out, s.events);
-    text(Role::Out, &[b" lost "]);
-    put_num(Role::Out, s.lost as u64);
-    text(Role::Out, &[b" refused "]);
-    put_num(Role::Out, s.refused as u64);
     text(Role::Out, &[b" pending "]);
     put_num(Role::Out, s.pending as u64);
     text(Role::Out, &[b"\n"]);

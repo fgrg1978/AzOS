@@ -382,7 +382,7 @@ fn fork_child(pt: usize) -> usize {
         azos_mm::cow::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 0);
-    assert!(fork_regions_to_child(2), "the clone of the mapping");
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2), "the clone of the mapping");
     drop(hold);
     child
 }

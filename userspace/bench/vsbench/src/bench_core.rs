@@ -25,82 +25,71 @@ pub const N: u64 = 2000;
 /// Fewer iterations for lanes whose per-op cost is orders of magnitude higher (devices, fork).
 pub const N_SLOW: u64 = 64;
 
-/// `time` CSR frequency on QEMU virt (RISC-V); see `scale_ticks` for the other ISAs.
-pub const TIMER_HZ: u64 = 10_000_000;
-
-/// Counter ticks → nanoseconds, integer-only: `ticks * 1e9 / hz / iters`.
-///
-/// The frequency is per ISA: `TIMER_HZ` on RISC-V, `CNTFRQ_EL0` read at EL0 on aarch64 (1 GHz
-/// under QEMU `-cpu max`), the calibrated TSC rate on x86_64.
+/// Counter ticks to nanoseconds per iteration, at the rate of the counter [`rdtime`] reads.
 #[inline(always)]
 fn scale_ticks(ticks: u64, iters: u64) -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    { ticks * (1_000_000_000 / TIMER_HZ) / iters }
+    // u128: at 1 GHz, `ticks * 1e9` overflows u64 after ~18 s of ticks.
+    (ticks as u128 * 1_000_000_000 / counter_hz().max(1) as u128 / iters.max(1) as u128) as u64
+}
+
+/// The counter's rate: `CNTFRQ_EL0` on aarch64. The other two ISAs have no register that says it, so the entry point
+/// stores it before any lane runs ([`set_counter_hz`], [`calibrate_counter`]).
+#[inline(always)]
+fn counter_hz() -> u64 {
+    // arch-only: the one ISA whose counter states its rate.
     #[cfg(target_arch = "aarch64")]
     {
         let hz: u64;
         unsafe { core::arch::asm!("mrs {}, cntfrq_el0", out(reg) hz, options(nomem, nostack)) };
-        // u128: at 1 GHz, `ticks * 1e9` overflows u64 after ~18 s of ticks.
-        (ticks as u128 * 1_000_000_000 / hz.max(1) as u128 / iters.max(1) as u128) as u64
+        hz
     }
-    // x86_64: the TSC at the rate `calibrate_tsc` measured, never RISC-V's 10 MHz.
-    #[cfg(target_arch = "x86_64")]
-    {
-        let hz = TSC_HZ.load(core::sync::atomic::Ordering::Relaxed);
-        (ticks as u128 * 1_000_000_000 / hz.max(1) as u128 / iters.max(1) as u128) as u64
-    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { COUNTER_HZ.load(core::sync::atomic::Ordering::Relaxed) }
 }
 
-/// The TSC rate on x86_64, measured once by [`calibrate_tsc`] (0 before).
-///
-/// No register states it to ring 3 (CPUID 15H/16H are optional and unreliable under TCG), so
-/// it is measured against each kernel's own ns clock; with `-icount shift=0` it comes out at
-/// 1 GHz.
-// arch-only: the other two ISAs read their counter's rate; only the TSC has to be measured.
-#[cfg(target_arch = "x86_64")]
-static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The AzOS side takes the rate from the vDSO. x86_64 measures it on both sides, one way for the two kernels.
+pub const RATE_PUBLISHED: bool = cfg!(target_arch = "riscv64");
 
-/// Length of [`calibrate_tsc`]'s window in the kernel clock's ns: a million guest instructions
+/// 0 until the entry point stores the rate.
+static COUNTER_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_counter_hz(hz: u64) {
+    COUNTER_HZ.store(hz, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Length of [`calibrate_counter`]'s window in the kernel clock's ns: a million guest instructions
 /// under `-icount shift=0`, so the clock reads' own cost stays under 0.1 % of it.
-// arch-only: see TSC_HZ.
-#[cfg(target_arch = "x86_64")]
-pub const TSC_CALIBRATE_NS: u64 = 1_000_000;
+pub const CALIBRATE_NS: u64 = 1_000_000;
 
-/// Give-up bound of [`calibrate_tsc`] in TSC ticks: a 100 GHz TSC (the kernel's `TSC_HZ_MAX`)
+/// Give-up bound of [`calibrate_counter`] in counter ticks: a 100 GHz counter (the kernel's `TSC_HZ_MAX`)
 /// over one window. Past it with the ns clock short of the window, that clock is not advancing.
-// arch-only: see TSC_HZ.
-#[cfg(target_arch = "x86_64")]
-pub const TSC_CALIBRATE_GIVEUP_TICKS: u64 = 100 * TSC_CALIBRATE_NS;
+pub const CALIBRATE_GIVEUP_TICKS: u64 = 100 * CALIBRATE_NS;
 
-/// Measure the TSC rate against `now_ns` (each side's monotonic ns clock) for `scale_ticks`;
-/// called first by both entry points on x86_64. `None` when `now_ns` does not advance: the
-/// caller refuses the run.
-// arch-only: see TSC_HZ.
-#[cfg(target_arch = "x86_64")]
-pub fn calibrate_tsc(now_ns: impl Fn() -> u64) -> Option<u64> {
+/// Measure the counter against `now_ns` (the kernel's monotonic ns clock) where nothing states its rate: the TSC (CPUID
+/// 15H/16H are optional and unreliable under TCG) and riscv64's `time` under Linux. `None` when `now_ns` does not
+/// advance: the caller refuses the run.
+pub fn calibrate_counter(now_ns: impl Fn() -> u64) -> Option<u64> {
     let (n0, t0) = (now_ns(), rdtime());
     let mut n1 = now_ns();
     let mut t1 = rdtime();
-    while n1.wrapping_sub(n0) < TSC_CALIBRATE_NS && t1.wrapping_sub(t0) < TSC_CALIBRATE_GIVEUP_TICKS {
+    while n1.wrapping_sub(n0) < CALIBRATE_NS && t1.wrapping_sub(t0) < CALIBRATE_GIVEUP_TICKS {
         n1 = now_ns();
         t1 = rdtime();
     }
     let dn = n1.wrapping_sub(n0);
-    if dn < TSC_CALIBRATE_NS { return None; }
-    let hz = (t1.wrapping_sub(t0) as u128 * 1_000_000_000 / dn as u128) as u64;
-    TSC_HZ.store(hz, core::sync::atomic::Ordering::Relaxed);
-    Some(hz)
+    if dn < CALIBRATE_NS { return None; }
+    Some((t1.wrapping_sub(t0) as u128 * 1_000_000_000 / dn as u128) as u64)
 }
 
 #[inline(always)]
 pub fn rdtime() -> u64 {
     let t: u64;
-    // `nomem`/`nostack`: the counter read touches no memory.
+    // `nomem`/`nostack`: the counter read touches no memory. aarch64 orders it with an `isb`, as both kernels' clocks do.
     #[cfg(target_arch = "riscv64")]
     unsafe { core::arch::asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
     #[cfg(target_arch = "aarch64")]
-    unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
-    // x86_64: the TSC (`CR4.TSD` clear on both kernels); unfenced like the other two reads.
+    unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) t, options(nomem, nostack)) };
+    // x86_64: the TSC (`CR4.TSD` clear on both kernels); unfenced, like `rdtime`.
     #[cfg(target_arch = "x86_64")]
     {
         let (lo, hi): (u32, u32);
@@ -551,10 +540,7 @@ pub fn batch_tail<F: FnMut()>(iters: u64, mut body: F) -> Tail {
 
 /// Ticks → ns, for a single sample rather than a batch average.
 pub fn ticks_to_ns(ticks: u64) -> u64 {
-    #[cfg(target_arch = "riscv64")]
-    { ticks * 1_000_000_000 / TIMER_HZ }
-    #[cfg(not(target_arch = "riscv64"))]
-    { scale_ticks(ticks, 1) }
+    scale_ticks(ticks, 1)
 }
 
 // ── Heap growth and process creation ───────────────────────────────────────
@@ -979,6 +965,9 @@ pub trait Net {
     /// when the kernel refused it (no NIC, or its TX ring was full).
     fn egress_send(&self) -> bool { false }
 
+    /// Send the first `len` bytes of [`PPS_DATA`] on the egress socket, or `false` when the kernel took nothing.
+    fn egress_send_len(&self, _len: usize) -> bool { false }
+
     /// TCP bulk lanes: the TCP port of the host peer
     /// (`tools/bench/vsbench_tcp_peer.py`), reached at [`TCP_HOST_IP`] through QEMU
     /// user networking. Only the TCP pass of `tools/bench/vsbench_compare.sh` boots
@@ -1001,6 +990,22 @@ pub trait Net {
 
     /// Close the stream opened by [`Net::tcp_open`].
     fn tcp_close(&self) {}
+
+    /// `nicq` lanes: take the second NIC's queue for this program, [`NICQ_SLOTS`] frames each way: `QUEUE_NICQ_ATTACH` on AzOS, an
+    /// `AF_XDP` socket in copy mode on Linux. The NIC's MAC. `Err(-1)`: this boot has no such queue; else the step that failed.
+    fn nicq_open(&self) -> Result<[u8; 6], i64> { Err(-1) }
+
+    /// Put `frame` on the transmit ring. `false`: it is full.
+    fn nicq_push(&self, _frame: &[u8]) -> bool { false }
+
+    /// Get what was pushed sent, with a call only when the kernel asked for one.
+    fn nicq_flush(&self) {}
+
+    /// The kernel handed every pushed frame to the NIC.
+    fn nicq_all_sent(&self) -> bool { false }
+
+    /// Take the oldest received frame: where it lies in `buf`. `None` when there is none.
+    fn nicq_pop(&self, _buf: &mut [u8; NICQ_BUF]) -> Option<(usize, usize)> { None }
 
     /// Sends of the current stream the kernel refused without closing it,
     /// which `tcp_send` answered as 0 (AzOS: the NIC's TX ring full).
@@ -1046,3 +1051,27 @@ pub const TCP_DONE: u8 = b'K';
 /// Datagrams timed by the NIC egress lane. Each one leaves through the NIC:
 /// syscall, UDP/IP, and the driver's descriptor + notify.
 pub const N_EGRESS: u64 = 1000;
+
+/// Frames of one sustained-rate lane (`net-pps-*`).
+pub const N_PPS: u64 = 5_000;
+/// UDP payload of a 64-byte frame and of a 1518-byte one, FCS included: Ethernet, IPv4 and UDP headers off.
+pub const PPS_SMALL: usize = 18;
+pub const PPS_FULL: usize = 1472;
+pub static PPS_DATA: [u8; PPS_FULL] = [0x5A; PPS_FULL];
+
+/// The NIC whose other end is the frame source (`tools/bench/vsbench_nicq.sh`): a lane on another one would measure something else.
+pub const NICQ_MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x57];
+/// Slots of each ring of the `nicq` lanes, and frames between two flushes.
+pub const NICQ_SLOTS: usize = 64;
+pub const NICQ_BATCH: u64 = 32;
+/// Room for a received slot: a descriptor and the longest frame.
+pub const NICQ_BUF: usize = 1536;
+/// EtherType of the `nicq` lanes and their frame source, `tools/bench/vsbench_l2_source.py` (IEEE local experimental 2).
+/// The byte after it is one of `NICQ_*` below; in [`NICQ_DATA`] a big-endian sequence number follows.
+pub const NICQ_ETHERTYPE: [u8; 2] = [0x88, 0xb6];
+/// Ask the source for frames, as fast as it can send them, until [`NICQ_STOP`].
+pub const NICQ_START: u8 = b'S';
+pub const NICQ_STOP: u8 = b'E';
+pub const NICQ_DATA: u8 = b'D';
+/// A 64-byte frame, its FCS left to the NIC.
+pub const NICQ_FRAME: usize = 60;

@@ -145,8 +145,9 @@ fn reason_codes_stay_documented() {
     let all = [
         Why::NoDriver, Why::PhysicalAddresses, Why::PoolExhausted, Why::NoPageTableMemory, Why::RegistryFull,
         Why::UntilEnabled, Why::NotEnabled, Why::NotBound, Why::AttachRefused, Why::Uncovered,
+        Why::KeptMemory,
     ];
-    assert_eq!(all.map(Why::code), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(all.map(Why::code), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 }
 
 /// An alias id no function owns is held in Block, and one the unit refuses is reported, not counted.

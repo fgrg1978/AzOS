@@ -6,7 +6,7 @@
 use super::{
     ring_consumer_sleep, ring_init, ring_len, ring_pop_release, ring_pop_reserve,
     ring_producer_sleep, ring_push_publish, ring_word, RingSleep, RingStep, RING_CONS_WAIT,
-    RING_PROD_WAIT, RING_SLOTS, RING_TAIL,
+    RING_HEAD, RING_PROD_WAIT, RING_SLOTS, RING_TAIL,
 };
 use core::sync::atomic::Ordering;
 
@@ -79,7 +79,18 @@ impl SpscBytes {
     pub fn drops(&self) -> u32 { ring_word(self.base, RING_DROPS).load(Ordering::Relaxed) }
 
     pub fn try_pop(&self, out: &mut [u8]) -> (RingStep, SlotInfo) {
-        let Some(t) = ring_pop_reserve(self.base) else { return (RingStep::Blocked, SlotInfo::default()) };
+        match self.peek(out) {
+            Some((t, info)) => (self.release(t), info),
+            None => (RingStep::Blocked, SlotInfo::default()),
+        }
+    }
+
+    /// Give back the slot [`peek`](Self::peek) named.
+    pub fn release(&self, t: u32) -> RingStep { ring_pop_release(self.base, t) }
+
+    /// Copy the oldest item and leave it on the ring until [`release`](Self::release).
+    pub fn peek(&self, out: &mut [u8]) -> Option<(u32, SlotInfo)> {
+        let t = ring_pop_reserve(self.base)?;
         let s = self.slot(t);
         // SAFETY: slot `t` was published by the producer's Release on head
         // and is consumer-owned until the tail passes it.
@@ -93,10 +104,16 @@ impl SpscBytes {
         let n = (info.len as usize).min(self.payload_max()).min(out.len());
         // SAFETY: `n` is within the slot's payload room and `out`.
         unsafe { core::ptr::copy_nonoverlapping((s + SLOT_HDR_BYTES) as *const u8, out.as_mut_ptr(), n) };
-        (ring_pop_release(self.base, t), info)
+        Some((t, info))
     }
 
     pub fn consumer_sleep(&self) -> RingSleep { ring_consumer_sleep(self.base) }
+
+    /// The consumer looks no more, whatever is on the ring: the push after this asks for the doorbell. What is on it already waits
+    /// for that push.
+    pub fn consumer_left(&self) {
+        ring_word(self.base, RING_CONS_WAIT).store(1, Ordering::Release);
+    }
 
     pub fn consumer_woke(&self) {
         ring_word(self.base, RING_CONS_WAIT).store(0, Ordering::Relaxed);
@@ -125,6 +142,13 @@ impl BytesProducer {
     pub fn new(ring: SpscBytes) -> Self {
         ring.init();
         BytesProducer { ring, head: 0, seq: 0, drops: 0, wakes: 0 }
+    }
+
+    /// The producer of a ring its consumer laid out. The header stays as the consumer wrote it, a wait it announced included,
+    /// which [`new`](Self::new) would forget: that consumer would then sleep on what is pushed.
+    pub fn attach(ring: SpscBytes) -> Self {
+        let head = ring_word(ring.base, RING_HEAD).load(Ordering::Acquire);
+        BytesProducer { ring, head, seq: 0, drops: 0, wakes: 0 }
     }
 
     pub fn ring(&self) -> &SpscBytes { &self.ring }

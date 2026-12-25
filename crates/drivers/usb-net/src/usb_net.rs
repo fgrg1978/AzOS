@@ -9,9 +9,7 @@ use azos_drv_api::net::{NetError, NetQueue, ETH_FRAME_MAX};
 use azos_sync::kmutex::Mutex;
 use azos_usb::class::cdc::SendError;
 use azos_usb::class::net::NetFunction;
-use azos_usb::class::{UsbClass, UsbDevice as _};
-use azos_usb::hw::{Clock, Memory, Regs};
-use azos_usb::usbcore::Usb;
+use azos_usb::class::{Controllers, UsbClass};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -41,17 +39,18 @@ impl<F: NetFunction + Send> UsbNic<F> {
     }
 
     /// Run after the core's service turn.
-    pub fn drive<R: Regs, M: Memory, C: Clock>(&self, usb: &mut Usb<'_, R, M, C>) -> Event {
+    pub fn drive(&self, usb: &mut dyn Controllers) -> Event {
         use core::sync::atomic::Ordering;
         let ready = {
             let mut f = self.func.lock();
             while let Some(claim) = f.session_wanted() {
-                let mut session = usb.session(claim);
-                f.open(&mut session);
+                if !usb.with(claim, &mut |dev| f.open(dev)) {
+                    break;
+                }
             }
             f.service();
             if let Some(claim) = f.strike_owed() {
-                let _ = usb.session(claim).misbehaved();
+                usb.start_over(claim);
             }
             f.is_ready()
         };
@@ -117,6 +116,11 @@ impl<F: NetFunction + Send> NetQueue for UsbNic<F> {
 
     fn is_ready(&self) -> bool {
         self.func.lock().is_ready()
+    }
+
+    /// The task that turns the function wakes the poller when frames wait ([`UsbNic::rx_pending`]).
+    fn wakes_poller(&self) -> bool {
+        true
     }
 }
 

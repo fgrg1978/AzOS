@@ -120,8 +120,7 @@ fn phase3_spin_until_peer(
     saw: &AtomicBool,
     mismatch: &AtomicBool,
 ) {
-    let period = crate::entry::aarch64::TICK_PERIOD.load(Ordering::Relaxed);
-    let wait = azos_sched::scheduler::fairq::peer_wait_bound(period);
+    let wait = azos_sched::scheduler::fairq::peer_wait_bound(azos_time::tick_period());
     let give_up = azos_time::now().saturating_add(PHASE3_GIVE_UP_BOUNDS.saturating_mul(wait));
     let ticks = &crate::entry::aarch64::TICK_PER_HART[PHASE3_HART as usize];
     let saw_peer = azos_sched::eevdf_core::pace_until_peer(

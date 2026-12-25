@@ -35,7 +35,7 @@ fn the_six_rights_are_distinct_bits_and_all_is_their_union() {
 #[test]
 fn an_entry_carries_all_six_rights_in_either_mode() {
     assert_eq!(core::mem::size_of::<CapDesc>(), 24);
-    assert_eq!(core::mem::size_of::<MsgDesc>(), 320);
+    assert_eq!(core::mem::size_of::<MsgDesc>(), 328);
     let mut d = MsgDesc { version: MSG_VERSION, n_caps: 2, ..MsgDesc::default() };
     let kept = CapPerms::TRANSFER.union(CapPerms::MAP).union(CapPerms::READ);
     d.caps[0] = CapDesc { handle: 7, mode: CAP_MODE_MOVE, _pad: 0, rights: u16::from(CapPerms::ALL.bits()), _pad2: 0, expiry_ns: 0 };

@@ -9,6 +9,7 @@ tools/bench/vsbench_linux.conf	bench
 tools/bench/{net_lane_*,vsbench_tcp_*}	bench
 userspace/bench/**	bench
 tools/bench/vsbench*	bench
+tools/bench/{base/**,bench_alarm.py}	bench
 Documentation/vsbench.md	bench
 tools/bench/xcore_linux/**	bench
 tools/gate/rows/bench.{sh,tsv,d/**}	bench

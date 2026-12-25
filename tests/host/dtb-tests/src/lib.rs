@@ -188,10 +188,10 @@ mod tests {
     #[test]
     fn compatible_str_empty_when_no_root_compatible() {
         let info = DtbInfo {
-            mem_base: 0, mem_size: 0, timer_freq: 0,
+            mem_base: 0, mem_size: 0, timer_freq: 0, timer_freq_differs: false,
             uart_base: 0, plic_base: 0, num_cpus: 0,
             compatible: [0u8; 64], isa_sstc: false,
-            isa_zicboz: false, cboz_block_size: 0, isa_zicbom: false, cbom_block_size: 0, isa_zbb: false, isa_zbc: false, isa_zknh: false, isa_v: false, isa_zba: false, isa_zbs: false, isa_svpbmt: false, isa_svnapot: false, isa_svadu: false, isa_zawrs: false, isa_zacas: false, isa_zihintpause: false, isa_zkr: false, isa_f: false, isa_d: false, isa_h: false, isa_ssqosid: false, isa_sscofpmf: false, isa_zicfiss: false, isa_zicfilp: false, aplic_base: 0, aplic_num_sources: 0, imsic_base: 0, imsic_num_ids: 0, imsic_guest_index_bits: 0,
+            isa_zicboz: false, cboz_block_size: 0, isa_zicbom: false, cbom_block_size: 0, isa_zbb: false, isa_zbc: false, isa_zknh: false, isa_v: false, isa_zba: false, isa_zbs: false, isa_svpbmt: false, isa_svnapot: false, isa_svadu: false, isa_svade: false, isa_zawrs: false, isa_zacas: false, isa_zihintpause: false, isa_zkr: false, isa_f: false, isa_d: false, isa_h: false, isa_ssqosid: false, isa_sscofpmf: false, isa_zicfiss: false, isa_zicfilp: false, isa_zicond: false, isa_zcb: false, isa_zfa: false, isa_zfhmin: false, isa_ztso: false, aplic_base: 0, aplic_num_sources: 0, imsic_base: 0, imsic_num_ids: 0, imsic_guest_index_bits: 0,
         };
         assert_eq!(dtb_compatible_str(&info), b"");
     }
@@ -199,10 +199,10 @@ mod tests {
     #[test]
     fn compatible_str_truncates_at_first_nul() {
         let mut info = DtbInfo {
-            mem_base: 0, mem_size: 0, timer_freq: 0,
+            mem_base: 0, mem_size: 0, timer_freq: 0, timer_freq_differs: false,
             uart_base: 0, plic_base: 0, num_cpus: 0,
             compatible: [0u8; 64], isa_sstc: false,
-            isa_zicboz: false, cboz_block_size: 0, isa_zicbom: false, cbom_block_size: 0, isa_zbb: false, isa_zbc: false, isa_zknh: false, isa_v: false, isa_zba: false, isa_zbs: false, isa_svpbmt: false, isa_svnapot: false, isa_svadu: false, isa_zawrs: false, isa_zacas: false, isa_zihintpause: false, isa_zkr: false, isa_f: false, isa_d: false, isa_h: false, isa_ssqosid: false, isa_sscofpmf: false, isa_zicfiss: false, isa_zicfilp: false, aplic_base: 0, aplic_num_sources: 0, imsic_base: 0, imsic_num_ids: 0, imsic_guest_index_bits: 0,
+            isa_zicboz: false, cboz_block_size: 0, isa_zicbom: false, cbom_block_size: 0, isa_zbb: false, isa_zbc: false, isa_zknh: false, isa_v: false, isa_zba: false, isa_zbs: false, isa_svpbmt: false, isa_svnapot: false, isa_svadu: false, isa_svade: false, isa_zawrs: false, isa_zacas: false, isa_zihintpause: false, isa_zkr: false, isa_f: false, isa_d: false, isa_h: false, isa_ssqosid: false, isa_sscofpmf: false, isa_zicfiss: false, isa_zicfilp: false, isa_zicond: false, isa_zcb: false, isa_zfa: false, isa_zfhmin: false, isa_ztso: false, aplic_base: 0, aplic_num_sources: 0, imsic_base: 0, imsic_num_ids: 0, imsic_guest_index_bits: 0,
         };
         let want = b"riscv-virtio";
         info.compatible[..want.len()].copy_from_slice(want);
@@ -214,11 +214,11 @@ mod tests {
     #[test]
     fn compatible_str_caps_at_buffer_when_unterminated() {
         let info = DtbInfo {
-            mem_base: 0, mem_size: 0, timer_freq: 0,
+            mem_base: 0, mem_size: 0, timer_freq: 0, timer_freq_differs: false,
             uart_base: 0, plic_base: 0, num_cpus: 0,
             compatible: [b'A'; 64], // no NUL anywhere
             isa_sstc: false,
-            isa_zicboz: false, cboz_block_size: 0, isa_zicbom: false, cbom_block_size: 0, isa_zbb: false, isa_zbc: false, isa_zknh: false, isa_v: false, isa_zba: false, isa_zbs: false, isa_svpbmt: false, isa_svnapot: false, isa_svadu: false, isa_zawrs: false, isa_zacas: false, isa_zihintpause: false, isa_zkr: false, isa_f: false, isa_d: false, isa_h: false, isa_ssqosid: false, isa_sscofpmf: false, isa_zicfiss: false, isa_zicfilp: false, aplic_base: 0, aplic_num_sources: 0, imsic_base: 0, imsic_num_ids: 0, imsic_guest_index_bits: 0,
+            isa_zicboz: false, cboz_block_size: 0, isa_zicbom: false, cbom_block_size: 0, isa_zbb: false, isa_zbc: false, isa_zknh: false, isa_v: false, isa_zba: false, isa_zbs: false, isa_svpbmt: false, isa_svnapot: false, isa_svadu: false, isa_svade: false, isa_zawrs: false, isa_zacas: false, isa_zihintpause: false, isa_zkr: false, isa_f: false, isa_d: false, isa_h: false, isa_ssqosid: false, isa_sscofpmf: false, isa_zicfiss: false, isa_zicfilp: false, isa_zicond: false, isa_zcb: false, isa_zfa: false, isa_zfhmin: false, isa_ztso: false, aplic_base: 0, aplic_num_sources: 0, imsic_base: 0, imsic_num_ids: 0, imsic_guest_index_bits: 0,
         };
         let out = dtb_compatible_str(&info);
         assert_eq!(out.len(), 64);
@@ -343,6 +343,24 @@ mod tests {
         assert!(!of(&cpu0_with("riscv,isa", &cstr("rv64imac_sscofpmfx"))), "an exact token");
     }
 
+    /// `svade` is true when any hart lists it, `svadu` only when all do: a hart that lists both starts with the update off.
+    #[test]
+    fn svade_on_one_hart_is_enough() {
+        let of = |a: &str, b: &str| {
+            let blob = Fdt::new().begin("").begin("cpus")
+                .begin("cpu@0").prop("riscv,isa", &cstr(a)).end()
+                .begin("cpu@1").prop("riscv,isa", &cstr(b)).end()
+                .end().end().blob();
+            let i = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
+            (i.isa_svadu, i.isa_svade)
+        };
+        assert_eq!(of("rv64imac_svadu", "rv64imac_svadu"), (true, false));
+        assert_eq!(of("rv64imac_svadu", "rv64imac_svade_svadu"), (true, true));
+        assert_eq!(of("rv64imac_svade_svadu", "rv64imac_svadu"), (true, true));
+        assert_eq!(of("rv64imac_svade", "rv64imac_svadu"), (false, true));
+        assert_eq!(of("rv64imac", "rv64imac_svadex"), (false, false), "an exact token");
+    }
+
     /// Harts 4 (boot), 5 and 6 with these `riscv,isa` strings, and a disabled hart 7.
     fn mixed(isas: [&str; 3]) -> Vec<u8> {
         let mut f = Fdt::new();
@@ -417,6 +435,22 @@ mod tests {
         assert_eq!(dropped, [5, 6]);
         assert_eq!(info.num_cpus, 1);
         assert!(!info.isa_zbb);
+    }
+
+    /// The tokens only the profile levels and the hwcap word read each reach their own field. `zfh` implies `zfhmin`.
+    #[test]
+    fn profile_tokens_reach_their_fields() {
+        let of = |isa: &str| {
+            let i = unsafe { dtb_parse(cpu0_with("riscv,isa", &cstr(isa)).as_ptr()) }.expect("well-formed blob");
+            [i.isa_zicond, i.isa_zcb, i.isa_zfa, i.isa_zfhmin, i.isa_ztso]
+        };
+        assert_eq!(of("rv64imafdc"), [false; 5]);
+        for (n, token) in ["zicond", "zcb", "zfa", "zfhmin", "ztso"].iter().enumerate() {
+            let mut want = [false; 5];
+            want[n] = true;
+            assert_eq!(of(&format!("rv64imafdc_{token}")), want, "{token}");
+        }
+        assert_eq!(of("rv64imafdc_zfh"), [false, false, false, true, false]);
     }
 
     /// Zicfiss and Zicfilp (RV_ZICFISS, RV_ZICFILP) each reach their own field
@@ -730,7 +764,7 @@ mod tests {
 
     // ── #address-cells / #size-cells values the read logic cannot encode ──
     //
-    // `parse_mem_reg` bounded its reads by the untrusted `ac`/`sc` but read only 1 or 2 cells. With `#size-cells == 0`,
+    // A `/memory` reader that bounds its reads by the untrusted `ac`/`sc` reads only 1 or 2 cells. With `#size-cells == 0`,
     // `prop_len == ac * 4` passed the check and the size read ran past the property's data, and past the blob.
     // `#size-cells` has no depth restriction, so setting it on `/memory` itself reaches this.
 
@@ -876,7 +910,7 @@ mod tests {
 
     #[test]
     fn mem_reg_nested_child_does_not_overwrite_parents_reg() {
-        // `in_memory` is only reset on leaving depth 2: a `reg` on a node nested under /memory is not /memory's own.
+        // A `reg` on a node nested under /memory is not /memory's own.
         // Real DTBs never nest one, so the blob is adversarial.
         let mut good_reg = Vec::new();
         good_reg.extend_from_slice(&0x8000_0000u64.to_be_bytes());
@@ -913,6 +947,35 @@ mod tests {
         let info = unsafe { dtb_parse(blob.as_ptr()) }.expect("well-formed blob");
         assert_eq!(info.timer_freq, 0,
             "a grandchild of /cpus must not set timer_freq");
+    }
+
+    #[test]
+    fn one_timebase_per_machine() {
+        let blob = |cpus: Option<u32>, harts: [u32; 2]| {
+            let mut tree = Fdt::new();
+            let mut f = tree.begin("").begin("cpus");
+            if let Some(hz) = cpus {
+                f = f.prop("timebase-frequency", &hz.to_be_bytes());
+            }
+            for (name, hz) in ["cpu@0", "cpu@1"].into_iter().zip(harts) {
+                f = f.begin(name);
+                if hz != 0 {
+                    f = f.prop("timebase-frequency", &hz.to_be_bytes());
+                }
+                f = f.end();
+            }
+            f.end().end().blob()
+        };
+        for (cpus, harts, want) in [
+            (Some(4_000_000), [0, 0], (4_000_000, false)),
+            (Some(4_000_000), [4_000_000, 4_000_000], (4_000_000, false)),
+            (None, [24_000_000, 24_000_000], (24_000_000, false)),
+            (Some(4_000_000), [0, 10_000_000], (4_000_000, true)),
+            (None, [24_000_000, 10_000_000], (24_000_000, true)),
+        ] {
+            let info = unsafe { dtb_parse(blob(cpus, harts).as_ptr()) }.expect("well-formed blob");
+            assert_eq!((info.timer_freq, info.timer_freq_differs), want, "{cpus:?} {harts:?}");
+        }
     }
 
     // ── Same #address-cells discipline for cpu reg and UART/PLIC reg ──────
@@ -1183,7 +1246,13 @@ mod tests {
         assert_eq!(unsafe { azos_dtb::dtb_pl011_irq(blob.as_ptr()) }, None);
     }
 
-    // ── dtb_pmu_ppi: the PMU's overflow interrupt (PROFILER_PMU) ─────────
+    // ── dtb_cpu_line: the PMU's overflow interrupt (PROFILER_PMU) and the tick ──
+
+    use azos_dtb::{CpuLine, LineId::{self, Local, Ppi}};
+
+    fn pmu_line(b: &[u8]) -> Option<LineId> {
+        unsafe { azos_dtb::dtb_cpu_line(b.as_ptr(), CpuLine::Pmu, 3) }
+    }
 
     /// `/ { gic; <pmu node> }` with the PMU's properties in QEMU's order
     /// (`interrupts` before `compatible`).
@@ -1204,9 +1273,9 @@ mod tests {
     #[test]
     fn the_pmu_ppi_is_16_plus_its_number() {
         let virt = with_pmu(&["arm,armv8-pmuv3"], &cells3(1, 7, 4), None);
-        assert_eq!(unsafe { azos_dtb::dtb_pmu_ppi(virt.as_ptr()) }, Some(23));
+        assert_eq!(pmu_line(&virt), Some(Ppi(23)));
         let a76 = with_pmu(&["arm,cortex-a76-pmu"], &cells3(1, 7, 0xf04), Some("okay"));
-        assert_eq!(unsafe { azos_dtb::dtb_pmu_ppi(a76.as_ptr()) }, Some(23), "a CPU mask in the flags");
+        assert_eq!(pmu_line(&a76), Some(Ppi(23)), "a CPU mask in the flags");
     }
 
     /// An SPI-wired PMU (one line per CPU), a non-GIC parent's 2-cell
@@ -1225,12 +1294,64 @@ mod tests {
             (&["arm,armv8-pmuv3"][..], cells3(1, 16, 4), None),
         ] {
             let blob = with_pmu(compat_list, &irqs, status);
-            assert_eq!(unsafe { azos_dtb::dtb_pmu_ppi(blob.as_ptr()) }, None, "{compat_list:?} {irqs:?} {status:?}");
+            assert_eq!(pmu_line(&blob), None, "{compat_list:?} {irqs:?} {status:?}");
         }
         assert_eq!(azos_dtb::decode_gic_ppi(12, [1, 15, 4]), Some(31));
         assert_eq!(azos_dtb::decode_gic_ppi(8, [1, 7, 4]), None, "a short property");
         assert!(azos_dtb::is_arm_pmu(b"arm,cortex-a53-pmu\0arm,armv8-pmuv3\0"));
         assert!(!azos_dtb::is_arm_pmu(b"arm,-pmu\0") && !azos_dtb::is_arm_pmu(b"vendor,x-pmu\0"));
+    }
+
+    /// Canary `virt-timer-line-fixed`: the reader answers the usual INTID whatever the node says.
+    #[test]
+    fn tick_line_from_node() {
+        let read = |b: &[u8], cells| unsafe { azos_dtb::dtb_cpu_line(b.as_ptr(), CpuLine::VirtTimer, cells) };
+        let virt = fixture(include_bytes!("../fixtures/qemu-aarch64-virt.dtb"));
+        assert_eq!((read(&virt, 3), read(&virt, 2)), (Some(Ppi(27)), None), "another controller's cells");
+        assert_eq!(read(&fixture(include_bytes!("../fixtures/rpi5-bcm2712.dtb")), 3), Some(Ppi(27)));
+        let pi3 = fixture(include_bytes!("../fixtures/qemu-raspi3b.dtb"));
+        assert_eq!((read(&pi3, 2), read(&pi3, 3)), (Some(Local(3)), None));
+
+        let node = |lines: &[[u32; 3]], names: Option<&[u8]>, status: &str| -> Option<LineId> {
+            let cells: Vec<u8> = lines.iter().flatten().flat_map(|c| c.to_be_bytes()).collect();
+            let mut f = Fdt::new();
+            f.begin("").begin("timer").prop("interrupts", &cells).prop("compatible", &compat(&["arm,armv8-timer"]));
+            f.prop("status", &cstr(status));
+            if let Some(n) = names {
+                f.prop("interrupt-names", n);
+            }
+            read(&f.end().end().blob(), 3)
+        };
+        let moved = [[1, 13, 4], [1, 14, 4], [1, 6, 4], [1, 10, 4]];
+        assert_eq!(node(&moved, None, "okay"), Some(Ppi(22)));
+        assert_eq!(node(&moved, None, "disabled"), None);
+        assert_eq!(node(&moved[1..3], Some(b"phys\0virt\0"), "okay"), Some(Ppi(22)));
+        assert_eq!(node(&moved[1..3], None, "okay"), None, "the third line is not there");
+        assert_eq!(node(&moved[..2], Some(b"sec-phys\0phys\0"), "okay"), None, "named, and not among them");
+        assert_eq!(node(&[[0, 1, 4]; 4], None, "okay"), None, "an SPI is no CPU's own line");
+    }
+
+    /// The tree lists the transports QEMU's layout has, each with its line: what a boot with no tree assumes.
+    #[test]
+    fn virtio_nodes_are_the_layout() {
+        for (b, base, stride, count, line) in [
+            (&include_bytes!("../fixtures/qemu-riscv64-virt.dtb")[..], 0x1000_1000u64, 0x1000u64, 8, 1),
+            (&include_bytes!("../fixtures/qemu-riscv64-virt-aia.dtb")[..], 0x1000_1000, 0x1000, 8, 1),
+            (&include_bytes!("../fixtures/qemu-aarch64-virt.dtb")[..], 0xa00_0000, 0x200, 32, 48),
+            (&include_bytes!("../fixtures/qemu-raspi3b.dtb")[..], 0, 0, 0, 0),
+        ] {
+            let b = fixture(b);
+            let mut found = vec![];
+            unsafe {
+                azos_dtb::dtb_devices(b.as_ptr(), &mut |d| {
+                    if d.compatible.split(|&c| c == 0).any(|c| c == b"virtio,mmio") {
+                        found.push((d.base, d.size, d.irq));
+                    }
+                })
+            };
+            found.sort();
+            assert_eq!(found, (0..count).map(|i| (base + stride * i, stride, line + i as u32)).collect::<Vec<_>>());
+        }
     }
 
     // ── PLIC vs AIA: `plic_base` only from a PLIC-compatible node ────────
@@ -1585,9 +1706,7 @@ mod tests {
         let b = fixture(include_bytes!("../fixtures/rpi5-bcm2712.dtb"));
         assert_eq!(stdout_device(&b), Some((b"arm,pl011".to_vec(), 0x10_7d00_1000)));
         let info = unsafe { dtb_parse(b.as_ptr()) }.expect("rpi5 blob parses");
-        // The first /memory range only: the RAM above 1 GiB (the firmware's
-        // second range) is not used yet.
-        assert_eq!((info.mem_base, info.mem_size), (0, 0x3fc0_0000));
+        assert_eq!((info.mem_base, info.mem_size), (0, 0x2_0000_0000), "both /memory ranges");
         assert_eq!(info.num_cpus, 4);
     }
 
@@ -2276,6 +2395,15 @@ mod tests {
 // ── The hardware bus: device nodes ──────────────────────────────────────────
 #[cfg(test)]
 mod device_nodes;
+
+#[cfg(test)]
+mod image_tree;
+
+#[cfg(test)]
+mod interrupt_parent;
+
+#[cfg(test)]
+mod memory_map;
 
 // ── The vDSO hwcap inputs (Zbb, Zbc, Zknh, V) ──────────────────────
 #[cfg(test)]

@@ -378,7 +378,7 @@ const PAGE: usize = azos_arch::PAGE_SIZE;
 fn cached(r: u32, i: usize) -> &'static mut [u8] {
     let p = memobj_page_phys_ref(r, i).unwrap().expect("page is in the cache");
     // SAFETY: a frame of a live object, in a single-threaded test.
-    unsafe { frame_bytes(p) }
+    unsafe { core::slice::from_raw_parts_mut(crate::addr::phys_to_virt(p) as *mut u8, PAGE) }
 }
 
 fn fbyte(p: usize) -> u8 {

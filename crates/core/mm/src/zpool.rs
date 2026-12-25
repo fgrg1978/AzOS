@@ -204,6 +204,8 @@ fn nonce12(n: u64) -> [u8; 12] {
 const EMPTY: u16 = 0;
 const FILL: u16 = 1;
 const BLOB: u16 = 2;
+/// The owner of a page no Domain pays for: no ledger counts it. No Domain's slot has the number.
+const NOBODY: u16 = u16::MAX;
 
 /// One page of the index. `data` is the fill word, or the blob record.
 #[derive(Clone, Copy)]
@@ -963,6 +965,25 @@ impl<
         self.remove_range(obj, 0, u64::MAX)
     }
 
+    /// The pages of `obj`, which shares none with another object, are [`NOBODY`]'s from now on: their bytes go back to the
+    /// Domain that had them, whose slot the next one is given.
+    pub fn disown_obj(&mut self, obj: u64) {
+        for e in self.entries.iter_mut().filter(|e| e.state != EMPTY && e.obj == obj) {
+            let from = core::mem::replace(&mut e.owner, NOBODY) as usize;
+            let (bytes, out) = if e.state == BLOB {
+                let b = &mut self.blobs[e.data as usize];
+                b.owner = NOBODY;
+                (b.foot() as u32, b.seg as usize >= SEGS)
+            } else {
+                (HDR as u32, false)
+            };
+            let ledger: &mut [Acct] = if out { &mut self.swacct } else { &mut self.acct };
+            if let Some(a) = ledger.get_mut(from) {
+                a.used = a.used.saturating_sub(bytes);
+            }
+        }
+    }
+
     /// Give `to` the pages of `from` (a fork's child gets the parent's), each
     /// charged to the source's Domain. Blobs are shared; each new entry keeps
     /// its source's generation. `Busy` when `to` already has pages. Nothing changes on `Err`.
@@ -1071,6 +1092,9 @@ impl<
                 continue;
             }
             let bytes = (b.foot() as u32).saturating_mul(b.refs);
+            if b.owner == NOBODY {
+                continue;
+            }
             if let Err(e) = self.sw_charge(b.owner as usize, bytes) {
                 for j in 0..i {
                     let c = self.blobs[j];
@@ -1113,7 +1137,7 @@ impl<
         let mut held = [false; SEGS];
         for i in 0..self.blob_hwm as usize {
             let b = &self.blobs[i];
-            if b.refs != 0 && !self.is_parked(b.seg) && pinned(b.owner as usize) {
+            if b.refs != 0 && b.owner != NOBODY && !self.is_parked(b.seg) && pinned(b.owner as usize) {
                 held[b.seg as usize] = true;
             }
         }
@@ -1254,6 +1278,24 @@ impl<
             Some((what, g)) => Lookup::Page(what, g, owner),
             None => Lookup::Wrong,
         }
+    }
+
+    /// [`fetch_named`](Self::fetch_named), or [`fetch_current`](Self::fetch_current) with no `gen`, for a page whose segment stays on
+    /// swap: `img` is the segment `sw`, read back and verified. `Parked`: the page is not in it, look for it again.
+    pub fn fetch_parked(&self, sw: &Swapped, img: &[u8], obj: u64, page: u64, gen: Option<u32>, out: &mut [u8]) -> Lookup {
+        let Some(i) = self.find(obj, page) else { return Lookup::Gone };
+        let e = &self.entries[i];
+        if gen.is_some_and(|g| e.gen != g) {
+            return Lookup::Wrong;
+        }
+        if self.swapped(obj, page).as_ref() != Some(sw) {
+            return Lookup::Parked;
+        }
+        let b = &self.blobs[e.data as usize];
+        let (at, len) = (b.off as usize + HDR, b.len as usize);
+        let (Some(from), Some(to)) = (img.get(at..at + len), out.get_mut(..len)) else { return Lookup::Wrong };
+        to.copy_from_slice(from);
+        Lookup::Page(Fetched::Blob { len, nonce: b.nonce }, e.gen, e.owner)
     }
 
     /// Stored pages whose segment is on swap, from index entry `from`, into `out`:
@@ -1404,6 +1446,11 @@ pub trait Reclaimee {
     /// The page was unmapped and not stored: it stays resident, and a fault
     /// maps it again.
     fn keep(&mut self, v: Self::Victim);
+
+    /// Did the charge of the page just stored go before the store ended? The storm then gives nothing back for it.
+    fn settled(&self) -> bool {
+        false
+    }
 }
 
 /// One reclaim storm of the Domain whose frame budget is `b`. `Err` when it
@@ -1453,7 +1500,11 @@ fn drive<R: Reclaimee>(b: &PageBudget, r: &mut R, max_steps: u32, quota: u32, pa
         match r.store(v) {
             Ok(out) => {
                 r.free(v);
-                b.storm_note_stored(out);
+                if r.settled() {
+                    b.storm_count_stored(out);
+                } else {
+                    b.storm_note_stored(out);
+                }
             }
             Err(e) => {
                 r.keep(v);

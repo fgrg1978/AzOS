@@ -565,6 +565,12 @@ mod k1 {
         fn detect(&mut self) -> core::result::Result<Out<u32>, IdlError> {
             Ok(Out::ok(1))
         }
+        fn transfer(&mut self, _: u32, _: u32, _: azos_devif::Cap<azos_devif::i2c::TransferBuf>) -> core::result::Result<Out<u32>, IdlError> {
+            Err(IdlError::NoConnection)
+        }
+        fn row(&mut self) -> core::result::Result<Out<azos_devif::i2c::Row>, IdlError> {
+            Err(IdlError::NoConnection)
+        }
     }
 
     /// Buck 1 uses register 0x47 to enable and 0x48 to select voltage.

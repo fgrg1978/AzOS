@@ -2,21 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::irq::{bcm2836, gic, gicv2};
 
-/// All `NR_CPUS` redistributor frames: a walk past a mapped one data-aborts.
+/// The controller's windows. A redistributor region is mapped as far as its walk can go: past that a read aborts.
 #[inline(always)]
 pub fn kernel_mmio_windows() -> impl Iterator<Item = (usize, usize)> {
-    let [gicd, gicc] = gicv2::windows();
-    let [local, armctrl] = bcm2836::windows();
-    let windows = if bcm2836::active() {
-        [local, armctrl, (0, 0)]
+    let mut windows = [(0, 0); gic::V3_WINDOWS];
+    if bcm2836::active() {
+        windows[..2].copy_from_slice(&bcm2836::windows());
     } else if gicv2::active() {
-        [gicd, gicc, (0, 0)]
+        windows[..2].copy_from_slice(&gicv2::windows());
     } else {
-        [
-            (gic::GICD_BASE, 0x1_0000),
-            (gic::GICR_BASE, gic::GICR_STRIDE * azos_percpu::NR_CPUS),
-            (crate::irq::its::ITS_BASE, 0x2_0000),
-        ]
-    };
+        windows = gic::v3_windows();
+    }
     windows.into_iter().filter(|&(_, bytes)| bytes != 0)
 }

@@ -82,7 +82,9 @@ config CONSOLE_FIRST_USER
       thing, the device's code, a name and a passphrase, which make the
       first user and start its session. The code comes from the board's
       secret: tools/sign/companion_pin_provision.py --user-code-out prints
-      it for the device's label, and the device never shows it. The user is
+      it for the device's label, and the device never shows it. A machine
+      installed from a medium has no label: it makes its own secret at its first
+      boot, and its code is on the trusted screen until the first user is made. The user is
       kept on the device, sealed with the board's secret. LOGIN_MAX_FAILURES
       wrong codes in a row lock it for LOGIN_LOCKOUT_S. A board with no
       secret (none provisioned) makes no user and stays shut. n: the shell

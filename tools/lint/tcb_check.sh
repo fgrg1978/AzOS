@@ -105,7 +105,7 @@ crate_dir() {
 
 CORE_CRATES="
 abi arch/facade arch/api arch/riscv arch/aarch64 arch/x86_64 common sync mm limits
-api base irq console wdt gpio kill-switch bus virtio virtio-proto block net sensor actuator power
+api base irq console wdt gpio kill-switch bus virtio virtio-pci virtio-proto block net sensor actuator power
 ina219 buzzer rings cam-ring records seclog pci dma iommu
 caps ipc sched syscall devhost devhost-api safety-list stack energy
 crypto

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use azos_devif::block::BlockIdl;
 use azos_devif::motor::MotorIdl;
-use azos_devif::power::PowerIdl;
+use azos_devif::power::{EnergyPolicyIdl, PowerIdl};
 use azos_idl::{azos_interface, OnFailure, OpInfo, EFFECT_IRREVERSIBLE, EFFECT_UNDECLARED};
 
 fn op<'a>(t: &'a [OpInfo], name: &str) -> &'a OpInfo {
@@ -11,7 +11,7 @@ fn op<'a>(t: &'a [OpInfo], name: &str) -> &'a OpInfo {
 
 #[test]
 fn every_op_declares_a_policy() {
-    for (iface, t) in [("motor", &MotorIdl::OPS[..]), ("power", &PowerIdl::OPS[..]), ("block", &BlockIdl::OPS[..])] {
+    for (iface, t) in [("motor", &MotorIdl::OPS[..]), ("power", &PowerIdl::OPS[..]), ("energypolicy", &EnergyPolicyIdl::OPS[..]), ("block", &BlockIdl::OPS[..])] {
         for o in t {
             assert!(o.on_failure.is_some(), "{iface}::{} declares no on_failure", o.name);
             assert!(!o.once_only() || o.on_failure.is_some());
@@ -47,7 +47,7 @@ fn power_policies() {
         assert_eq!(op(t, n).deadline_ns, 0, "{n}");
         assert!(op(t, n).budget_us > 0, "{n}");
     }
-    for o in t.iter().filter(|o| o.name != "shutdown" && o.name != "reboot") {
+    for o in t.iter().chain(&EnergyPolicyIdl::OPS).filter(|o| o.name != "shutdown" && o.name != "reboot") {
         assert_eq!(o.on_failure, Some(OnFailure::Degrade), "{}", o.name);
     }
     assert_eq!(op(t, "suspend").deadline_ns, 0, "a suspend lasts until the next interrupt");

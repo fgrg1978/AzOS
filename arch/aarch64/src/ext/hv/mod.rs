@@ -420,6 +420,8 @@ mod bhb_guest_exit {
         assert!(has(&["hint    #22", "isb"]), "clrbhb");
         assert!(has(&["b       . + 4", "subs    x9, x9, #1", "b.ne    .Lazos_bhb_loop", "dsb     nsh", "isb"]), "the loop");
         assert!(has(&["movz    w0, #{wa3_lo}", "movk    w0, #{wa3_hi}, lsl #16", "smc     #0"]), "WORKAROUND_3");
+        assert_eq!(&seq[1..5], &["tbz     x9, #{v2_smc}, .Lazos_v2_done", "movz    w0, #{wa1_lo}", "movk    w0, #{wa1_hi}, lsl #16", "smc     #0"],
+            "WORKAROUND_1 runs before the history clear, for every form of it");
         assert_eq!(&tail[tail.len() - 2..], &[".Lazos_bhb_done:", "mov     x0, xzr"]);
         let to_exit = |slot: &str, branch: &str| {
             let s = at(slot);

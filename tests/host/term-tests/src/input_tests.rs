@@ -109,8 +109,8 @@ impl Sink for Typed {
     }
 }
 
-fn input(rig: &Rig, v: Viewer) -> Input<SpscRing> {
-    Input::new(rig.ring, Some(v))
+fn input(rig: &Rig, v: Viewer) -> Input<crate::EventRing> {
+    Input::new(unsafe { crate::EventRing::from_mapping(rig.ring.base, REGION_BYTES).unwrap() }, Some(v))
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn announcing_a_sleep_makes_the_next_push_ask_for_a_wake_and_an_event_in_the_way
 }
 
 #[test]
-fn a_dropped_shift_release_does_not_leave_the_mouse_reports_off() {
+fn dropped_shift_releases_mouse() {
     let (mut rig, v) = Rig::new();
     rig.text_rows(&[("echo hello", false)]);
     rig.p.set_mouse_mode(MOUSE_PRESS | MOUSE_SGR);
@@ -362,7 +362,7 @@ fn extreme_device_values_move_the_pointer_to_an_edge_and_panic_nothing() {
     assert_eq!(t.reports.len(), 4 * b"\x1b[<65;16;6M".len());
 }
 
-fn drag(rig: &mut Rig, inp: &mut Input<SpscRing>, t: &mut Typed, from: (u32, u32), to: (u32, u32), now: u64) {
+fn drag(rig: &mut Rig, inp: &mut Input<crate::EventRing>, t: &mut Typed, from: (u32, u32), to: (u32, u32), now: u64) {
     rig.goto(from.0, from.1);
     rig.send(EV_KEY, BTN_LEFT, 1);
     rig.goto(to.0, to.1);
@@ -439,7 +439,7 @@ fn a_double_click_selects_a_word_and_a_slow_one_does_not() {
     rig.text_rows(&[("run /fat/x now", false)]);
     let mut inp = input(&rig, v);
     let mut t = Typed::default();
-    let click = |rig: &mut Rig, inp: &mut Input<SpscRing>, t: &mut Typed, at: u64| {
+    let click = |rig: &mut Rig, inp: &mut Input<crate::EventRing>, t: &mut Typed, at: u64| {
         rig.goto(6, 0);
         rig.send(EV_KEY, BTN_LEFT, 1);
         rig.send(EV_KEY, BTN_LEFT, 0);
@@ -730,7 +730,7 @@ fn the_mouse_mode_is_forgotten_when_the_job_ends() {
 #[test]
 fn without_a_screen_the_keys_still_work_and_the_mouse_is_ignored() {
     let (rig, _v) = Rig::new();
-    let mut inp = Input::new(rig.ring, None);
+    let mut inp = Input::new(unsafe { crate::EventRing::from_mapping(rig.ring.base, REGION_BYTES).unwrap() }, None);
     let mut t = Typed::default();
     rig.key(KEY_LEFT, 1);
     rig.send(EV_REL, REL_X, 5);
@@ -798,7 +798,7 @@ mod served {
     fn raw_service(rig: &Rig, v: Option<Viewer>) -> Service<Fake> {
         let mut s = Service::new(Fake::default());
         s.set_mode(true);
-        s.inp = Some(Input::new(rig.ring, v));
+        s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(rig.ring.base, REGION_BYTES).unwrap() }, v));
         s
     }
 
@@ -912,4 +912,14 @@ mod served {
         assert_eq!(bytes_of(&mut s, 50), b"x");
         assert!(rig.p.overlay().expect("even").ptr.is_none());
     }
+}
+
+#[test]
+fn input_mapping_checks_bounds() {
+    let (rig, _) = Rig::new();
+    let base = rig.ring.base;
+    // SAFETY: the rig holds the aligned mapping; only the full one may be opened.
+    assert!(unsafe { crate::EventRing::from_mapping(base, REGION_BYTES - 1) }.is_none());
+    assert!(unsafe { crate::EventRing::from_mapping(base + 1, REGION_BYTES) }.is_none());
+    assert!(unsafe { crate::EventRing::from_mapping(base, REGION_BYTES) }.is_some());
 }

@@ -174,7 +174,7 @@ fn a_sibling_that_is_not_one_path_segment_is_not_asked_for_over_tftp() {
     }
 }
 
-/// `pkg outdated` reads the index beside the file the rows name.
+/// `azpkg outdated` reads the index beside the file the rows name.
 #[test]
 fn the_index_is_fetched_over_tftp_from_the_directory_of_the_named_file() {
     let offered = package(&author());
@@ -294,7 +294,7 @@ fn only_a_development_build_takes_a_tftp_source() {
     assert_eq!(dev.https.calls, 1);
 }
 
-// `pkg fetch-update` stages into the inactive slot. The manifest signature and part hashes decide, not the wire.
+// `azpkg fetch-update` stages into the inactive slot. The manifest signature and part hashes decide, not the wire.
 
 /// Length is not a multiple of a block, so the last block is short.
 fn bundle_file(epoch: u32) -> Vec<u8> {

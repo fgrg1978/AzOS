@@ -165,9 +165,10 @@ fn raise_flag(env: &mut Env, _w: WorkHandle) {
 }
 
 fn guarded_stack(len: usize) -> Option<*mut u8> {
-    let page = sys::PAGE_SIZE;
+    let page = sys::page_size();
     let base = sys::mem::map_anon(len + page, sys::Prot::READ_WRITE).ok()?;
-    sys::mem::unmap_anon(base, page).ok()?;
+    // SAFETY: the first page of this new allocation is unused.
+    unsafe { sys::mem::unmap_anon(base, page) }.ok()?;
     Some(base.as_ptr().wrapping_add(page))
 }
 

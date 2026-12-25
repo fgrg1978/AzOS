@@ -109,7 +109,7 @@ mod host {
 
         fn free_pages(&self, pa: u64, pages: usize) {
             for i in 0..(pages * 4096).div_ceil(azos_arch::PAGE_SIZE) {
-                let _ = pmm::free_page(PhysAddr::new(pa as usize + i * azos_arch::PAGE_SIZE));
+                pmm::free_page(PhysAddr::new(pa as usize + i * azos_arch::PAGE_SIZE));
             }
         }
 
@@ -292,7 +292,7 @@ mod guest_test {
     impl Drop for Frames {
         fn drop(&mut self) {
             for &pa in &self.list[..self.n] {
-                let _ = pmm::free_page(PhysAddr(pa));
+                pmm::free_page(PhysAddr(pa));
             }
         }
     }
@@ -638,7 +638,7 @@ mod enter_test {
         }
         fn free_pages(&self, pa: u64, pages: usize) {
             for i in 0..pages {
-                let _ = pmm::free_page(PhysAddr::new(pa as usize + i * 4096));
+                pmm::free_page(PhysAddr::new(pa as usize + i * 4096));
             }
         }
         fn vm_info(&self, _vmid: u16) -> Option<VmInfo> {

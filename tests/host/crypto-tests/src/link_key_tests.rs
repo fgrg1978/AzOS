@@ -4,7 +4,7 @@
 //! Reference bytes are what `tools/sign/companion_pin_provision.py` writes for the key 01..20.
 
 use azos_crypto::secure_channel::{
-    link_key_record_decode, LinkKeyFault, LINK_KEY_RECORD_BYTES, PSK_BYTES,
+    is_link_key_made_here, link_key_made_here, link_key_record_decode, link_key_waiting, LinkKeyFault, LINK_KEY_RECORD_BYTES, PSK_BYTES,
 };
 
 /// `tools/sign/companion_pin_provision.py`'s record for the key 01 02 .. 20.
@@ -92,4 +92,25 @@ fn a_handshake_from_the_derived_statics_is_the_handshake_from_the_key() {
     let na = a.step(None, &eph, &mut oa).unwrap();
     let nc = c.step(None, &eph, &mut oc).unwrap();
     assert_eq!(oa[..na], oc[..nc]);
+}
+
+/// The installer's mark is no key, and a key the machine made says so. The host tool's does not.
+#[test]
+fn waiting_record_is_no_key() {
+    assert_eq!(link_key_record_decode(&link_key_waiting()), Err(LinkKeyFault::Waiting));
+    let mut torn = link_key_waiting();
+    torn[LINK_KEY_RECORD_BYTES - 1] ^= 1;
+    assert_eq!(link_key_record_decode(&torn), Err(LinkKeyFault::Malformed));
+    let own = link_key_made_here(&key());
+    assert_eq!(link_key_record_decode(&own), Ok(key()));
+    assert!(is_link_key_made_here(&own) && !is_link_key_made_here(&sector(0)) && !is_link_key_made_here(&link_key_waiting()));
+    assert_eq!(link_key_record_decode(&link_key_made_here(&[0; PSK_BYTES])), Err(LinkKeyFault::Malformed));
+}
+
+#[test]
+fn first_user_code_groups() {
+    use azos_crypto::keystore::first_user_code_text;
+    assert_eq!(&first_user_code_text(0), b"0000-0000-0000");
+    assert_eq!(&first_user_code_text((1 << 60) - 1), b"ZZZZ-ZZZZ-ZZZZ");
+    assert_eq!(&first_user_code_text(1 << 55 | 10 << 35 | 31), b"1000-A000-000Z");
 }

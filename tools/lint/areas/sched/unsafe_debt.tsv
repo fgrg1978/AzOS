@@ -10,6 +10,7 @@ crates/core/sched/src/classes.rs	13
 crates/core/sched/src/energy.rs	21
 crates/core/sched/src/fairq.rs	56
 crates/core/sched/src/fp.rs	7
+crates/core/sched/src/group.rs	1
 crates/core/sched/src/process.rs	17
 crates/core/sched/src/reap_pending.rs	2
 crates/core/sched/src/rt.rs	53

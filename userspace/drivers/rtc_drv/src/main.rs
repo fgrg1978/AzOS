@@ -94,8 +94,7 @@ fn window(handle: u32) -> Option<Window> {
 /// The kernel refuses a second map of the inspection region, so both lookups share one.
 fn open_chip() -> Option<Chip> {
     let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok()?;
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
-    let mut tree = unsafe { Inspector::from_mapped(m, None) }.ok()?;
+    let mut tree = Inspector::from_words(m, None).ok()?;
     if let Some(w) = find_device(&mut tree, GOLDFISH).and_then(window) {
         return Some(Chip::Goldfish(Goldfish::new(w)));
     }

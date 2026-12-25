@@ -55,7 +55,16 @@ fn state_table_of_each_targeted_model() {
     let skl = [("C1E", 0x01, 10, 20), ("C6", 0x20, 85, 200), ("C10", 0x60, 890, 5000)];
     let hsw = [("C1E", 0x01, 10, 20), ("C6", 0x20, 133, 400), ("C10", 0x60, 2600, 7700)];
     let adl = [("C1E", 0x01, 2, 4), ("C6", 0x20, 220, 600), ("C10", 0x60, 680, 2000)];
-    let cases: [(u16, &[(&str, u8, u32, u32)]); 9] = [
+    let srf = [("C1E", 0x01, 2, 10), ("C6S", 0x22, 270, 700), ("C6SP", 0x23, 310, 900)];
+    let cases: [(u16, &[(&str, u8, u32, u32)]); 17] = [
+        (0xBE, &[("C1E", 0x01, 2, 4), ("C6", 0x20, 195, 585), ("C10", 0x60, 660, 1980)]),
+        (0x5C, &[("C1E", 0x01, 10, 20)]),
+        (0x7A, &[("C1E", 0x01, 10, 20)]),
+        (0x5F, &[("C1E", 0x01, 10, 20), ("C6", 0x20, 50, 500)]),
+        (0x86, &[("C1E", 0x01, 15, 25), ("C6", 0x20, 130, 500)]),
+        (0xAA, &[("C1E", 0x01, 1, 1), ("C6", 0x20, 140, 420), ("C10", 0x60, 310, 930)]),
+        (0xB6, &[("C1E", 0x01, 2, 10), ("C6S", 0x22, 140, 500)]),
+        (0xAF, &srf),
         (0x3C, &hsw),
         (0x9E, &skl),
         (0x55, &[("C1E", 0x01, 10, 20), ("C6", 0x20, 133, 600)]),
@@ -77,7 +86,8 @@ fn state_table_of_each_targeted_model() {
 fn every_table_rises_with_depth_and_pays_back_its_exit() {
     let models = [0x3C, 0x45, 0x46, 0x3D, 0x47, 0x4E, 0x5E, 0x8E, 0x9E, 0xA5, 0xA6, 0x7E, 0x8C, 0x8D, 0xA7]
         .into_iter()
-        .chain([0x55, 0x6A, 0x6C, 0x8F, 0xCF, 0x97, 0x9A, 0xB7, 0xBA, 0xBF]);
+        .chain([0x55, 0x6A, 0x6C, 0x8F, 0xCF, 0x97, 0x9A, 0xB7, 0xBA, 0xBF])
+        .chain([0xAA, 0x5C, 0x7A, 0x5F, 0x86, 0xBE, 0xB6, 0xAF, 0xDD]);
     for model in models {
         let l = build(&intel(model));
         assert!(!l.states().is_empty() && l.states().len() <= MAX_STATES, "model {model:#x}");
@@ -94,8 +104,8 @@ fn every_table_rises_with_depth_and_pays_back_its_exit() {
 
 #[test]
 fn a_model_with_no_table_gets_no_deep_state() {
-    // QEMU's default (family 6 model 6), a pre-Haswell and a future model.
-    for model in [0x06, 0x2A, 0x3A, 0xFF] {
+    // QEMU's default (family 6 model 6), a pre-Haswell and a future model; client Tremont, whose latencies only ACPI gives.
+    for model in [0x06, 0x2A, 0x3A, 0xFF, 0x96, 0x9C] {
         assert_eq!(build(&intel(model)), Ladder::EMPTY, "model {model:#x}");
     }
     // Intel but not family 6 (Pentium 4's family 0xF, model 0x3C-alike).
@@ -139,6 +149,11 @@ fn without_arat_or_invariant_tsc_only_the_c1_family_stays() {
     c.base.e7_edx = 0;
     assert_eq!(rows(&build(&c)), [("C1E", 0x01, 10, 20)], "no invariant TSC: the clock stops in C6");
     assert!(build(&c).states().iter().all(|s| !s.may_stop_timer()));
+    for model in [0xBE, 0xAF, 0xB6] {
+        let mut c = intel(model);
+        c.l6_eax = 0;
+        assert_eq!(rows(&build(&c)).iter().map(|r| r.0).collect::<Vec<_>>(), ["C1E"], "{model:#x} without ARAT");
+    }
 }
 
 #[test]

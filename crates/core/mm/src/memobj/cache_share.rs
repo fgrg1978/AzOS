@@ -13,7 +13,8 @@ pub(super) const NONE: Row = 0;
 const KERNEL: Row = 1;
 const FIRST: usize = 2;
 
-const ROWS: usize = azos_limits::MAX_TASKS as usize;
+/// One for every Domain there can be, so a live one finds a row once those of the ended are free ([`sweeper`]).
+pub(super) const ROWS: usize = azos_limits::MAX_TASKS as usize;
 const _: () = assert!(ROWS + FIRST <= Row::MAX as usize);
 
 /// Pages of the cache one Domain brought in. A row with no pages is free. The key and an increment are written under the table lock.
@@ -67,6 +68,28 @@ pub(super) fn sub(row: Row) {
     CACHED.fetch_sub(1, Ordering::Relaxed);
     if let Some(i) = usize::from(row).checked_sub(FIRST) {
         SHARES[i].pages.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// No row is free for Domain `key`, which has none.
+pub(super) fn no_row(key: u32) -> bool {
+    key != 0 && find(key).is_none() && SHARES.iter().all(|s| s.pages.load(Ordering::Relaxed) != 0)
+}
+
+/// Who each page of an object counts for from now on: the kernel, in the whole cache's limit alone, when its Domain ended. For
+/// one hold of the table lock: a row this frees may be another Domain's in the next.
+pub(super) fn sweeper() -> impl FnMut(Row) -> Row {
+    let mut seen = (NONE, false);
+    move |row| {
+        if row != seen.0 {
+            let ended = |i: usize| !host().domain_live(SHARES[i].key.load(Ordering::Relaxed));
+            seen = (row, usize::from(row).checked_sub(FIRST).is_some_and(ended));
+        }
+        if !seen.1 {
+            return row;
+        }
+        SHARES[usize::from(row) - FIRST].pages.fetch_sub(1, Ordering::Relaxed);
+        KERNEL
     }
 }
 

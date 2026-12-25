@@ -163,14 +163,16 @@ class Reader:
 
 
 def tables(keys, rows, fns, isa_of):
-    """The ISAs whose image table a run of these rows needs. Host suites compile the riscv64 one in; a
-    key no `par` call names (a lint, a build row) may read either table the gate makes."""
+    """The ISAs whose image table a run of these rows needs. Host suites compile the riscv64 one in. A key
+    no `par` call names (a lint, a build row, a row read from another's log) needs the ISA its label
+    names, else either table the gate makes: with a wrong label its build fails, it reads no stale table."""
     reader, by, out = Reader(fns), {}, set()
     for r in rows:
         by.setdefault(r["key"], []).append(r)
     for key in keys:
         if key not in by:
-            out |= {"rv", "arm"}
+            named = {WORDS[w] for w in WORD_RE.findall(key)}
+            out |= named if len(named) == 1 else {"rv", "arm"}
         for r in by.get(key, ()):
             own = "rv" if "-h" in r["flags"] else isa_of(r)
             out |= {own} | reader.of_row(r, isa_of(r))

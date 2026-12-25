@@ -155,6 +155,37 @@ pub mod domain {
     pub fn live(key: u32) -> u32 {
         u32::from(key != NONE && super::task_domain(index(key)) == key)
     }
+
+    /// How far an order to take back what was lent got, as `azos_sched::domain` says it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Withdrawal { Open, Ended, LoansLeft }
+
+    static ORDERS: std::sync::Mutex<Vec<(u32, Withdrawal)>> = std::sync::Mutex::new(Vec::new());
+
+    fn orders<R>(f: impl FnOnce(&mut Vec<(u32, Withdrawal)>) -> R) -> R {
+        f(&mut ORDERS.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Each Domain has its own order here: none has children.
+    pub fn order_withdrawal(top: u32, _subtree: bool, _meet: &mut dyn FnMut(u32, u32)) {
+        orders(|o| if live(top) != 0 && !o.iter().any(|e| e.0 == top) { o.push((top, Withdrawal::Open)) });
+    }
+
+    pub fn close_out(key: u32) -> bool {
+        orders(|o| o.iter_mut().find(|e| e.0 == key).map(|e| e.1 = Withdrawal::Ended).is_some())
+    }
+
+    pub fn order_on(key: u32) -> Option<u32> {
+        orders(|o| o.iter().find(|e| e.0 == key).map(|e| e.0))
+    }
+
+    pub fn left_loans(key: u32) {
+        orders(|o| o.iter_mut().filter(|e| e.0 == key).for_each(|e| e.1 = Withdrawal::LoansLeft));
+    }
+
+    pub fn withdrawal(top: u32) -> Option<(Withdrawal, u32)> {
+        orders(|o| o.iter().find(|e| e.0 == top).map(|e| (e.1, e.0)))
+    }
 }
 
 /// N4 shim: the running task's pool slot and TID (`azos_sched::current_task_slot`).

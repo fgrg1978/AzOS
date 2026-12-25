@@ -6,7 +6,7 @@
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_records::kprintln;
 use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
-use azos_net::nic_queue::stamp_now;
+use azos_net::nic_queue::Stamp;
 use azos_rings::region::{BytesProducer, RingStep, SpscBytes};
 use azos_syscall::nicq::{tx_frame, RxRing, TxRing, SLOT_BYTES};
 
@@ -49,13 +49,13 @@ fn udp_frame(mac: [u8; 6], ip: [u8; 4]) -> [u8; 60] {
 fn per_frame(mut lane: impl FnMut() -> bool) -> Option<u64> {
     let mut best = u64::MAX;
     for _ in 0..3 {
-        let t = stamp_now();
+        let t = Stamp::of(None).ns;
         for _ in 0..N {
             if !lane() {
                 return None;
             }
         }
-        best = best.min(stamp_now() - t);
+        best = best.min(Stamp::of(None).ns - t);
     }
     Some(best * 100 / N as u64)
 }
@@ -89,7 +89,7 @@ pub(crate) fn nicq_cost_probe() {
     let mut slot = [0u8; nq::SLOT_PAYLOAD];
 
     show("rx ring", per_frame(|| {
-        let ok = rx.push(Desc { kind: nq::DESC_RX, flags: nq::STAMP_SW, tx_seq: 0 }, &frame, stamp_now()).is_ok();
+        let ok = rx.push(Desc { kind: nq::DESC_RX, flags: nq::STAMP_SW, ..Desc::default() }, &frame, Stamp::of(None).ns).is_ok();
         ok && rxv.try_pop(&mut slot).0 != RingStep::Blocked
     }));
 
@@ -108,16 +108,18 @@ pub(crate) fn nicq_cost_probe() {
     let mut bcast = [0xFFu8; 60];
     bcast[6..12].copy_from_slice(&mac);
     let mut item = [0u8; nq::DESC_BYTES + 60];
-    item[..nq::DESC_BYTES].copy_from_slice(&Desc { kind: nq::DESC_TX, flags: 0, tx_seq: 0 }.encode());
+    item[..nq::DESC_BYTES].copy_from_slice(&Desc { kind: nq::DESC_TX, ..Desc::default() }.encode());
     item[nq::DESC_BYTES..].copy_from_slice(&bcast);
     // A NIC refusal (transmit ring full; QEMU drains on its own time) is counted, not failed. Both transmit lanes meet that NIC.
     let nic = azos_net::ip::iface_get(azos_net::PRIMARY_IF).map_or(0, |i| i.nic as usize);
     let mut prod = BytesProducer::new(txv);
     let mut refused = 0u32;
+    let mut done = None;
     show("tx ring", per_frame(|| {
         prod.push(0, &item);
-        let Ok(Some((info, _))) = tx.pop(&mut slot) else { return false };
-        let Some(f) = tx_frame(&slot, info.len, mac).1 else { return false };
+        let Ok((_, Some((at, info)))) = tx.advance(done, Some(&mut slot)) else { return false };
+        done = Some(at);
+        let Ok(f) = tx_frame(&slot, info.len, mac).1 else { return false };
         refused += azos_drv_net::net_queue::submit(nic, f).is_err() as u32;
         true
     }));

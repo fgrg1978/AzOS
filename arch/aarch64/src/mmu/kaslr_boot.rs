@@ -5,7 +5,7 @@
 
 use azos_arch_api::kaslr::{self as shared, Failure, SEED_DT, SEED_HW};
 
-use super::kaslr::{run_plan, set_image_bias};
+use super::kaslr::{run_plan, set_image_bias, BOOT_SEED};
 use super::KERNEL_VA_OFFSET;
 
 /// `ID_AA64ISAR0_EL1.RNDR` (bits 63:60): FEAT_RNG.
@@ -98,5 +98,6 @@ pub unsafe fn boot(
     };
     // `boot.S` and every secondary read the bias after the walk.
     set_image_bias(plan.image_va.wrapping_sub(img), plan.bits, sources);
+    BOOT_SEED.keep(entropy);
     Ok(())
 }

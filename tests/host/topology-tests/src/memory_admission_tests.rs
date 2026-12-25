@@ -314,7 +314,7 @@ fn pressure_row_declares_mapping_memory() {
     let slots_and_tables_kib = |ram_mib: u32| ram_mib * 256 * 3 / 2 * 16 / 1024;
     for ram_mib in [16u32, 128, 1024] {
         let kib = mempress_kmem_kib(ram_mib, 10_000);
-        assert!(kib >= slots_and_tables_kib(ram_mib) + 96 * 4, "{ram_mib} MiB: {kib} KiB");
+        assert!(kib >= slots_and_tables_kib(ram_mib) + 96 * 4 + ram_mib / 2 * 8, "{ram_mib} MiB: {kib} KiB");
         assert!(mempress_kmem_kib(ram_mib * 2, 10_000) > kib, "grows with the machine");
         assert!(kib as u64 >= azos_limits::KMEM_DEFAULT_KIB as u64 + 10_000 / azos_limits::KMEM_DEFAULT_PAGES_DIV as u64, "never below the default");
     }
@@ -322,6 +322,24 @@ fn pressure_row_declares_mapping_memory() {
     if let Some(row) = topo.tasks().iter().find(|t| t.name.as_bytes() == TASK_MEMPRESS_IMAGE) {
         let want = mempress_kmem_kib(azos_limits::RAM_SIZE as u32, row.mem_pages);
         assert_eq!(row.kmem_kib, want);
+    }
+}
+
+/// The program that counts the objects its frames leave room for has kernel memory for more: a page table or an object's
+/// header, whichever is larger, for each page. In a default row one page table takes the kernel memory of two objects.
+/// Mutant `ntest-row-default-kmem`.
+#[test]
+fn ntest_frames_run_out_first() {
+    use azos_topology::builder::test_rows::frames_first_kmem_kib;
+    let least = |pages: u32| pages * (1200 + 64 * azos_limits::MAX_MEMOBJ_HOLDERS as u32).max(4096) / 1024;
+    for pages in [16u32, 156, 4096] {
+        assert!(frames_first_kmem_kib(pages) >= least(pages) + azos_limits::KMEM_DEFAULT_KIB as u32, "{pages} pages");
+    }
+    let rows = include_str!("../../../../crates/core/topology/src/builder/test_rows.rs");
+    assert!(rows.contains("if row.image == TASK_NTEST_IMAGE {\n                assert!(topo.set_last_task_kmem_kib(frames_first_kmem_kib(pages))"));
+    let topo = default_minimal();
+    if let Some(row) = topo.tasks().iter().find(|t| t.name.as_bytes() == b"NTEST.ELF") {
+        assert_eq!(row.kmem_kib, frames_first_kmem_kib(row.mem_pages));
     }
 }
 

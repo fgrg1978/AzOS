@@ -49,6 +49,11 @@ fn the_framebuffer_is_a_scanout_with_modes_a_copy_and_a_handover() {
     assert!(azos_fb::register(fi, base as usize));
     assert!(azos_fb::set_flip(hook));
 
+    assert_eq!(s.service(Some(1000)), None, "a source that needs no looking after");
+    assert!(azos_fb::set_service(|beat| beat.map(|b| u64::from(b) / 2)));
+    assert!(!azos_fb::set_service(|_| None), "once");
+    assert_eq!((s.service(Some(1000)), s.service(None)), (Some(500), None));
+
     let c = s.connector().unwrap();
     assert_eq!((c.width, c.height, c.stride, c.format), (w, h, stride, FORMAT_XRGB8888));
     assert_eq!((c.refresh_mhz, c.flags, c.width_mm, c.height_mm, c.modes), (60_000, CONN_CONNECTED, 0, 0, 1));

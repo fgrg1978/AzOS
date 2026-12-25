@@ -1,40 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # arch_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 9
+# api_level 19
 aging::const HARVEST_MAX_PAGES	const HARVEST_MAX_PAGES: usize = 64
+clock_scale::const COUNTER_HZ_RANGE	const COUNTER_HZ_RANGE: core::ops::RangeInclusive<u64> = 1_000..=10_000_000_000
 clock_scale::const Scale::IDENTITY	const IDENTITY: Scale = Scale { mult: 1 <<32 }
 clock_scale::field Scale.mult	u64
+clock_scale::fn CounterClock::calibrate	fn calibrate(&self, counter_hz: u64, tick_hz: u64) -> bool
+clock_scale::fn CounterClock::counter_at	fn counter_at(&self, deadline: u64, counter: impl FnOnce() -> u64) -> u64
+clock_scale::fn CounterClock::identity	const fn identity() -> CounterClock
+clock_scale::fn CounterClock::runs_at	fn runs_at(&self, counter_hz: u64, tick_hz: u64) -> bool
+clock_scale::fn CounterClock::ticks	fn ticks(&self, counter: u64) -> u64
+clock_scale::fn CounterClock::ticks_ceil	fn ticks_ceil(&self, counter: u64) -> u64
+clock_scale::fn CounterClock::to_counter	fn to_counter(&self) -> Scale
+clock_scale::fn CounterClock::to_ticks	fn to_ticks(&self) -> Scale
+clock_scale::fn CounterClock::unscale	fn unscale(&self)
 clock_scale::fn Scale::apply	const fn apply(self, x: u64) -> u64
 clock_scale::fn Scale::apply_ceil	const fn apply_ceil(self, x: u64) -> u64
 clock_scale::fn Scale::new	const fn new(from_hz: u64, to_hz: u64) -> Option<Scale>
 clock_scale::fn Scale::new_up	const fn new_up(from_hz: u64, to_hz: u64) -> Option<Scale>
+clock_scale::static COUNTER	static COUNTER: CounterClock = CounterClock::identity()
+clock_scale::struct CounterClock	struct CounterClock @opaque
 clock_scale::struct Scale	struct Scale
 contig::const A64_HINT	const A64_HINT: bool = azos_limits::A64_CONTIG_HINT
 contig::const MAX_RUN_PAGES	const MAX_RUN_PAGES: usize = 128
 contig::fn is_run	fn is_run(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> bool
 contig::fn step_pages	fn step_pages(page_size: usize, run_pages: usize, va: usize, phys: &[usize]) -> usize
-crate::const API_LEVEL	const API_LEVEL: u16 = 9
+crate::const API_LEVEL	const API_LEVEL: u16 = 19
 crate::const GUEST_FRAME_WORDS	const GUEST_FRAME_WORDS: usize = 56
 crate::const PAGE_SHIFT	const PAGE_SHIFT: usize = if cfg!(feature = "page-64k") { 16 } else if cfg!(feature = "page-16k") { 14 } else { 12 }
 crate::const PAGE_SIZE	const PAGE_SIZE: usize = 1 <<PAGE_SHIFT
 crate::const PTE_BBM_PARK	const PTE_BBM_PARK: u64 = 1 <<62
-crate::const PagePerms::KERNEL_RO	const KERNEL_RO: Self = Self { read: true, write: false, exec: false, user: false, mem: MemType::WB, accessed: true, dirty: false}
-crate::const PagePerms::KERNEL_RW	const KERNEL_RW: Self = Self { read: true, write: true, exec: false, user: false, mem: MemType::WB, accessed: true, dirty: true}
-crate::const PagePerms::KERNEL_RWX	const KERNEL_RWX: Self = Self { read: true, write: true, exec: true, user: false, mem: MemType::WB, accessed: true, dirty: true}
-crate::const PagePerms::KERNEL_RX	const KERNEL_RX: Self = Self { read: true, write: false, exec: true, user: false, mem: MemType::WB, accessed: true, dirty: false}
-crate::const PagePerms::MMIO	const MMIO: Self = Self { read: true, write: true, exec: false, user: false, mem: MemType::Device, accessed: true, dirty: true}
-crate::const PagePerms::USER_MMIO_RO	const USER_MMIO_RO: Self = Self { read: true, write: false, exec: false, user: true, mem: MemType::Device, accessed: true, dirty: true}
-crate::const PagePerms::USER_MMIO_RW	const USER_MMIO_RW: Self = Self { read: true, write: true, exec: false, user: true, mem: MemType::Device, accessed: true, dirty: true}
-crate::const PagePerms::USER_RO	const USER_RO: Self = Self { read: true, write: false, exec: false, user: true, mem: MemType::WB, accessed: false, dirty: false}
-crate::const PagePerms::USER_RW	const USER_RW: Self = Self { read: true, write: true, exec: false, user: true, mem: MemType::WB, accessed: false, dirty: false}
-crate::const PagePerms::USER_RX	const USER_RX: Self = Self { read: true, write: false, exec: true, user: true, mem: MemType::WB, accessed: false, dirty: false}
+crate::const PagePerms::KERNEL_RO	const KERNEL_RO: Self = Self { read: true, write: false, exec: false, user: false, mem: MemType::WB,...#37e242e37c
+crate::const PagePerms::KERNEL_RW	const KERNEL_RW: Self = Self { read: true, write: true, exec: false, user: false, mem: MemType::WB, ...#486ade9b4c
+crate::const PagePerms::KERNEL_RWX	const KERNEL_RWX: Self = Self { read: true, write: true, exec: true, user: false, mem: MemType::WB, ...#2303e9c889
+crate::const PagePerms::KERNEL_RX	const KERNEL_RX: Self = Self { read: true, write: false, exec: true, user: false, mem: MemType::WB, ...#443199117e
+crate::const PagePerms::MMIO	const MMIO: Self = Self { read: true, write: true, exec: false, user: false, mem: MemType::Device, a...#291e626037
+crate::const PagePerms::USER_MMIO_RO	const USER_MMIO_RO: Self = Self { read: true, write: false, exec: false, user: true, mem: MemType::D...#5f921626b6
+crate::const PagePerms::USER_MMIO_RW	const USER_MMIO_RW: Self = Self { read: true, write: true, exec: false, user: true, mem: MemType::De...#5e9c8208d1
+crate::const PagePerms::USER_RO	const USER_RO: Self = Self { read: true, write: false, exec: false, user: true, mem: MemType::WB, ac...#7b07afcbbb
+crate::const PagePerms::USER_RW	const USER_RW: Self = Self { read: true, write: true, exec: false, user: true, mem: MemType::WB, acc...#2574d817da
+crate::const PagePerms::USER_RX	const USER_RX: Self = Self { read: true, write: false, exec: true, user: true, mem: MemType::WB, acc...#6688952aa4
 crate::const RAW_ARM_IRQ	const RAW_ARM_IRQ: u64 = u64::MAX
 crate::const STAGE_PAGE	const STAGE_PAGE: u64 = 4096
 crate::const StagePerms::RO	const RO: Self = Self { write: false, exec: false }
 crate::const StagePerms::RW	const RW: Self = Self { write: true, exec: false }
 crate::const StagePerms::RX	const RX: Self = Self { write: false, exec: true }
 crate::const TLB_ALL	const TLB_ALL: usize = usize::MAX
+crate::const WIDE_VA	const WIDE_VA: bool = cfg!(feature = "va-48")
 crate::enum ArchId	enum ArchId
 crate::enum ArchId/Aarch64	
 crate::enum ArchId/Riscv64	
@@ -119,6 +132,7 @@ crate::field MmioDone.value	u64
 crate::field PagePerms.accessed	bool
 crate::field PagePerms.dirty	bool
 crate::field PagePerms.exec	bool
+crate::field PagePerms.guarded	bool
 crate::field PagePerms.mem	MemType
 crate::field PagePerms.read	bool
 crate::field PagePerms.user	bool
@@ -156,9 +170,12 @@ crate::mod mmio
 crate::mod pmu	
 crate::mod power_refused	
 crate::mod qos	
+crate::mod ras	
 crate::mod spin	
 crate::mod syscall_frame	
 crate::mod tlb_gen	
+crate::mod tlb_req	
+crate::mod vuln	
 crate::struct GuestCtx	struct GuestCtx
 crate::struct InterruptState	struct InterruptState
 crate::struct MmioAccess	struct MmioAccess
@@ -171,6 +188,7 @@ crate::struct Stage2Root	struct Stage2Root
 crate::struct StagePerms	struct StagePerms
 crate::trait Boot	trait Boot: Send + Sync
 crate::trait Boot/fn hart_start	fn hart_start(&self, hart_id: usize, start_pc: usize, opaque: usize) -> Result<(), HartStartError> @req
+crate::trait Boot/fn prepare_starts	fn prepare_starts(&self, _cpus: usize) @dflt
 crate::trait Boot/fn reboot	fn reboot(&self) -> ! @req
 crate::trait Boot/fn shutdown	fn shutdown(&self) -> ! @req
 crate::trait Cpu	trait Cpu: Send + Sync
@@ -239,6 +257,7 @@ crate::trait Mmu/fn dirty_in_hardware	fn dirty_in_hardware(&self) -> bool @dflt
 crate::trait Mmu/fn entries_per_table	fn entries_per_table(&self) -> usize @req
 crate::trait Mmu/fn flush_tlb_all	fn flush_tlb_all(&self) @req
 crate::trait Mmu/fn flush_tlb_page	fn flush_tlb_page(&self, va: usize) @req
+crate::trait Mmu/fn guards_user_text	fn guards_user_text(&self) -> bool @dflt
 crate::trait Mmu/fn harvest_accessed	fn harvest_accessed(&self, root_phys: usize, va: usize, pages: usize) -> u64 @dflt
 crate::trait Mmu/fn harvest_dirty	fn harvest_dirty(&self, root_phys: usize, va: usize, pages: usize) -> Option<u64> @dflt
 crate::trait Mmu/fn levels	fn levels(&self) -> usize @req
@@ -284,9 +303,9 @@ crate::trait Vector	trait Vector: Send + Sync
 crate::trait Vector/fn dot_f32	fn dot_f32(&self, a: &[f32], b: &[f32]) -> f32 @req
 crate::use azos_percpu::CpuMask	
 crate::use contract::VdsoSyscallEntry	
-crate::use contract::{ArchEntry, ArchPlatform, FirmwareMemory, MsiHooks, ThreadPointer, MSI_RID_NONE}	
-crate::use frame::{Frame, TrapClass}	
-crate::use intr_remap::{IntrRemap, RemapMsg, RemapRoute, RemapUnroute}	
+crate::use contract::{ArchEntry, ArchPlatform, BootPartition, FirmwareMemory, MemorySource, MsiHooks, ThreadPointer, MSI_RID_NONE}	
+crate::use frame::{FaultKind, Frame, TrapClass}	
+crate::use intr_remap::{IntrRemap, RemapFormat, RemapMsg, RemapRoute, RemapUnroute}	
 crate::use ioport::{IoPorts, PortGrant}	
 crate::use lazy_fp::{FpFirstUse, LazyFp, UserFp}	
 crate::use lines::WiredLines	
@@ -332,14 +351,21 @@ frame::trait Frame/fn fault_addr	fn fault_addr(&self) -> u64 @req
 frame::trait Frame/fn fault_cause	fn fault_cause(&self) -> u32 @req
 frame::trait Frame/fn fault_is_fetch	fn fault_is_fetch(&self) -> bool @req
 frame::trait Frame/fn fault_is_write	fn fault_is_write(&self) -> bool @req
-frame::trait Frame/fn user_kill_status	fn user_kill_status(&self) -> Option<i32> @req
+frame::trait Frame/fn hw_error	fn hw_error(&self) -> Option<crate::ras::HwError> @req
+frame::trait Frame/fn user_kill_status	fn user_kill_status(&self) -> Option<FaultKind> @req
+frame::use azos_abi::exit_note::FaultKind	
+intr_remap::enum RemapFormat	enum RemapFormat
+intr_remap::enum RemapFormat/Index	
+intr_remap::enum RemapFormat/Vector	
 intr_remap::field RemapMsg.address	u64
 intr_remap::field RemapMsg.data	u32
+intr_remap::field RemapMsg.format	RemapFormat
 intr_remap::field RemapMsg.index	u16
 intr_remap::macro impl_intr_remap_unsupported	
 intr_remap::struct RemapMsg	struct RemapMsg
 intr_remap::trait IntrRemap	trait IntrRemap: Send + Sync
 intr_remap::trait IntrRemap/const SUPPORTED	const SUPPORTED: bool @req
+intr_remap::trait IntrRemap/fn intr_remap_far_ids	fn intr_remap_far_ids(&self) -> bool @req
 intr_remap::trait IntrRemap/fn intr_remap_install	fn intr_remap_install(&self, route: RemapRoute, unroute: RemapUnroute) -> bool @req
 intr_remap::trait IntrRemap/fn intr_remap_on	fn intr_remap_on(&self) -> bool @req
 intr_remap::trait IntrRemap/fn intr_remap_set_on	fn intr_remap_set_on(&self) -> bool @req
@@ -380,6 +406,7 @@ isa::aarch64::const LEVEL	const LEVEL: &str = ["armv8.0", "armv8.1", "armv8.2", 
 isa::aarch64::const LEVEL_MINOR	const LEVEL_MINOR: u8 = if azos_limits::AARCH64_LEVEL_8_5 { 5 } else if azos_limits::AARCH64_LEVEL_8...#7ef0e5e754
 isa::aarch64::const LSE	const LSE: ExtPolicy = ext_policy!(A64_LSE_NEVER, A64_LSE_REQUIRE)
 isa::aarch64::const MIT_BHB	const MIT_BHB: ExtPolicy = ext_policy!(A64_MIT_BHB_NEVER, A64_MIT_BHB_REQUIRE)
+isa::aarch64::const MIT_MELTDOWN	const MIT_MELTDOWN: ExtPolicy = ext_policy!(A64_MIT_MELTDOWN_NEVER, A64_MIT_MELTDOWN_REQUIRE)
 isa::aarch64::const MIT_SPECTRE_V2	const MIT_SPECTRE_V2: ExtPolicy = ext_policy!(A64_MIT_SPECTRE_V2_NEVER, A64_MIT_SPECTRE_V2_REQUIRE)
 isa::aarch64::const MIT_SSB	const MIT_SSB: ExtPolicy = ext_policy!(A64_MIT_SSB_NEVER, A64_MIT_SSB_REQUIRE)
 isa::aarch64::const MPAM	const MPAM: ExtPolicy = ext_policy!(A64_MPAM_NEVER, A64_MPAM_REQUIRE)
@@ -431,10 +458,11 @@ isa::mod x86_64
 isa::riscv64::const AIA	const AIA: ExtPolicy = ext_policy!(RV_AIA_NEVER, RV_AIA_REQUIRE)
 isa::riscv64::const CBQRI	const CBQRI: ExtPolicy = ext_policy!(RV_CBQRI_NEVER, RV_CBQRI_REQUIRE)
 isa::riscv64::const H	const H: ExtPolicy = ext_policy!(RV_H_NEVER, RV_H_REQUIRE)
-isa::riscv64::const LEVEL	const LEVEL: &str = if azos_limits::RISCV64_LEVEL_RV64GCV { "rv64gcv" } else if azos_limits::RISCV64...#d75fec1f8d
-isa::riscv64::const LEVEL_NEEDS_FD	const LEVEL_NEEDS_FD: bool = azos_limits::RISCV64_LEVEL_RV64GC || azos_limits::RISCV64_LEVEL_RV64GCV
-isa::riscv64::const LEVEL_NEEDS_V	const LEVEL_NEEDS_V: bool = azos_limits::RISCV64_LEVEL_RV64GCV
+isa::riscv64::const IPI_IMSIC	const IPI_IMSIC: ExtPolicy = ext_policy!(RV_IPI_IMSIC_NEVER, RV_IPI_IMSIC_REQUIRE)
+isa::riscv64::const LEVEL	const LEVEL: Level = if azos_limits::RISCV64_LEVEL_RVA23S64 { Level::Rva23S64 } else if azos_limits:...#bcc1432d97
+isa::riscv64::const LINEAR_HIGH	const LINEAR_HIGH: bool = azos_limits::RV_LINEAR_HIGH
 isa::riscv64::const PMU	const PMU: ExtPolicy = ext_policy!(RV_PMU_NEVER, RV_PMU_REQUIRE)
+isa::riscv64::const SATP_MAX	const SATP_MAX: u8 = if azos_limits::RV_SATP_MAX_SV39 { 8 } else if azos_limits::RV_SATP_MAX_SV48 { ...#fab633de83
 isa::riscv64::const SENVCFG	const SENVCFG: ExtPolicy = ext_policy!(RV_SENVCFG_NEVER, RV_SENVCFG_REQUIRE)
 isa::riscv64::const SSCOFPMF	const SSCOFPMF: ExtPolicy = ext_policy!(RV_SSCOFPMF_NEVER, RV_SSCOFPMF_REQUIRE)
 isa::riscv64::const SSQOSID	const SSQOSID: ExtPolicy = ext_policy!(RV_SSQOSID_NEVER, RV_SSQOSID_REQUIRE)
@@ -455,6 +483,15 @@ isa::riscv64::const ZICFILP	const ZICFILP: ExtPolicy = ext_policy!(RV_ZICFILP_NE
 isa::riscv64::const ZICFISS	const ZICFISS: ExtPolicy = ext_policy!(RV_ZICFISS_NEVER, RV_ZICFISS_REQUIRE)
 isa::riscv64::const ZIHINTPAUSE	const ZIHINTPAUSE: ExtPolicy = ext_policy!(RV_ZIHINTPAUSE_NEVER, RV_ZIHINTPAUSE_REQUIRE)
 isa::riscv64::const ZKR	const ZKR: ExtPolicy = ext_policy!(RV_ZKR_NEVER, RV_ZKR_REQUIRE)
+isa::riscv64::enum Level	enum Level
+isa::riscv64::enum Level/Rv64Gc	
+isa::riscv64::enum Level/Rv64Gcv	
+isa::riscv64::enum Level/Rv64Imac	
+isa::riscv64::enum Level/Rva22S64	
+isa::riscv64::enum Level/Rva23S64	
+isa::riscv64::fn Level::lacks	fn lacks(self, has: impl Fn(&str) -> bool) -> Option<&'static str>
+isa::riscv64::fn Level::name	const fn name(self) -> &'static str
+isa::riscv64::fn Level::tokens	const fn tokens(self) -> &'static [&'static str]
 isa::struct Ext	struct Ext
 isa::x86_64::const ADX	const ADX: ExtPolicy = ext_policy!(X86_ADX_NEVER, X86_ADX_REQUIRE)
 isa::x86_64::const AES	const AES: ExtPolicy = ext_policy!(X86_AES_NEVER, X86_AES_REQUIRE)
@@ -552,6 +589,9 @@ kaslr::field Plan.image_va	u64
 kaslr::field Slide.block_va	u64
 kaslr::field Slide.blocks	u64
 kaslr::field Slide.image_va	u64
+kaslr::fn BootSeed::keep	fn keep(&self, entropy: Option<u64>)
+kaslr::fn BootSeed::new	const fn new() -> Self
+kaslr::fn BootSeed::take	fn take(&self) -> Option<u64>
 kaslr::fn Cause::text	const fn text(self) -> &'static str
 kaslr::fn Failure::text	const fn text(&self) -> &'static [u8]
 kaslr::fn Layout::is_valid	const fn is_valid(&self) -> bool
@@ -567,6 +607,7 @@ kaslr::fn relocate_image	unsafe fn relocate_image(img: u64, img_end: u64, rela: 
 kaslr::fn slide_bits	const fn slide_bits(slots: u64) -> u32
 kaslr::fn slide_slots	const fn slide_slots(layout: &Layout, phase: u64, bytes: u64) -> u64
 kaslr::fn take_dt_seed	unsafe fn take_dt_seed(blob: *mut u8, max_bytes: usize) -> Option<u64>
+kaslr::struct BootSeed	struct BootSeed @opaque
 kaslr::struct Layout	struct Layout
 kaslr::struct Plan	struct Plan
 kaslr::struct Slide	struct Slide
@@ -640,6 +681,7 @@ mmio::fn DeviceWrites::new	const fn new() -> Self
 mmio::fn DeviceWrites::note	fn note(&self, cpu: usize)
 mmio::fn DeviceWrites::release	fn release(&self, cpu: usize, pinned: bool, fence: impl FnOnce())
 mmio::fn before_unlock	#[cfg(all(target_arch = "riscv64", target_os = "none"))] fn before_unlock(pinned: bool)
+mmio::fn mb	fn mb()
 mmio::fn wmb	fn wmb()
 mmio::impl impl Default for DeviceWrites	
 mmio::struct DeviceWrites	struct DeviceWrites @opaque
@@ -852,6 +894,31 @@ qos::trait Regs/fn read32	fn read32(&self, off: usize) -> u32 @req
 qos::trait Regs/fn read64	fn read64(&self, off: usize) -> u64 @req
 qos::trait Regs/fn write32	fn write32(&self, off: usize, v: u32) @req
 qos::trait Regs/fn write64	fn write64(&self, off: usize, v: u64) @req
+ras::enum Action	enum Action
+ras::enum Action/EndTask	
+ras::enum Action/Halt	
+ras::enum Action/Resume	
+ras::enum BadAddr	enum BadAddr
+ras::enum BadAddr/Kernel(u64)	
+ras::enum BadAddr/Phys(u64)	
+ras::enum BadAddr/Unknown	
+ras::enum BadAddr/User(u64)	
+ras::enum Context	enum Context
+ras::enum Context/Kernel	
+ras::enum Context/User	
+ras::enum Context/UserCopy	
+ras::enum Severity	enum Severity
+ras::enum Severity/Corrected	
+ras::enum Severity/Deferred	
+ras::enum Severity/Fatal	
+ras::enum Severity/Recoverable	
+ras::field HwError.addr	BadAddr
+ras::field HwError.context	Context
+ras::field HwError.severity	Severity
+ras::field HwError.syndrome	u64
+ras::fn HwError::action	const fn action(&self) -> Action
+ras::fn HwError::give_up_copy	const fn give_up_copy(self) -> Option<HwError>
+ras::struct HwError	struct HwError
 spin::const RELAX_SPINS	const RELAX_SPINS: u32 = azos_limits::SPIN_WAIT_RELAX_SPINS as u32
 spin::const SITE_KEY_CAS	const SITE_KEY_CAS: u32 = 65
 spin::const SITE_KEY_RELAX	const SITE_KEY_RELAX: u32 = 67
@@ -939,17 +1006,54 @@ tlb_gen::static LAST_MARKED	static LAST_MARKED: [AtomicCpuMask; HARTS] = [const 
 tlb_gen::static SPACES	static SPACES: Spaces = Spaces::new()
 tlb_gen::struct SpaceTable	struct SpaceTable<const N: usize, const W: usize = MASK_WORDS> @opaque
 tlb_gen::struct Spaces	struct Spaces @opaque
+tlb_req::fn Patience::new	const fn new(cycles: u64, now: u64) -> Self
+tlb_req::fn Patience::over	fn over(&mut self, now: u64) -> bool
+tlb_req::fn leave_in	fn leave_in(slot: &AtomicUsize, lock: &AtomicBool, mut serve: impl FnMut()) -> usize
+tlb_req::fn request_in	fn request_in<const W: usize, const N: usize>(lock: &AtomicBool, mask: &CpuSet<W, N>, published: imp...#891a07f211
+tlb_req::struct Patience	struct Patience @opaque
+vuln::const BEYOND_PLAN	const BEYOND_PLAN: u64 = 1 <<63
+vuln::enum Joins	enum Joins
+vuln::enum Joins/Exposed	
+vuln::enum Joins/Refused	
+vuln::enum Joins/Same	
+vuln::enum Verdict	enum Verdict<M>
+vuln::enum Verdict/Mitigated(M)	
+vuln::enum Verdict/NotAffected(&'static str)	
+vuln::enum Verdict/Off	
+vuln::enum Verdict/Unknown(&'static str)	
+vuln::enum Verdict/Vulnerable(&'static str)	
+vuln::field Refusal.name	&'static str
+vuln::field Refusal.symbol	&'static str
+vuln::field Refusal.why	&'static str
+vuln::fn Verdict::label	fn label(self) -> &'static str
+vuln::fn Verdict::open	const fn open(&self) -> Option<&'static str>
+vuln::fn joins	const fn joins(open: u64, required_open: bool, boot: u64) -> Joins
+vuln::fn open_mask	fn open_mask<M>(rows: impl IntoIterator<Item = (&'static str, Verdict<M>)>) -> u64
+vuln::fn refusal	fn refusal<M>(checks: impl IntoIterator<Item = (&'static str, &'static str, ExtPolicy, Verdict<M>)>) -> Option<Refusal>
+vuln::impl impl Label for &'static str	
+vuln::struct Refusal	struct Refusal
+vuln::trait Label	trait Label
+vuln::trait Label/fn label	fn label(self) -> &'static str @req
 ~contract::const MSI_RID_NONE	const MSI_RID_NONE: u32 = u32::MAX
+~contract::enum MemorySource	enum MemorySource
+~contract::enum MemorySource/Firmware	
+~contract::enum MemorySource/Kconfig	
+~contract::enum MemorySource/Nobody	
 ~contract::enum ThreadPointer	enum ThreadPointer
 ~contract::enum ThreadPointer/InFrame	
 ~contract::enum ThreadPointer/KernelWritten	
 ~contract::enum ThreadPointer/UserWritten	
+~contract::field BootPartition.disk	Option<[u8; 16]>
+~contract::field BootPartition.partition	[u8; 16]
+~contract::field BootPartition.path	[(u8, u8); 4]
+~contract::field BootPartition.sata_port	Option<u16>
+~contract::field BootPartition.steps	usize
 ~contract::field FirmwareMemory.cpu_count	usize
 ~contract::field FirmwareMemory.cpu_map	azos_percpu::CpuMap
 ~contract::field FirmwareMemory.cpu_source	&'static str
-~contract::field FirmwareMemory.from_firmware	bool
 ~contract::field FirmwareMemory.mem_size	usize
 ~contract::field FirmwareMemory.mem_start	usize
+~contract::field FirmwareMemory.source	MemorySource
 ~contract::field MsiHooks.alloc	fn() -> Option<u32>
 ~contract::field MsiHooks.enable	fn(u32, u32) -> bool
 ~contract::field MsiHooks.free	fn(u32)
@@ -958,6 +1062,9 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::field VdsoSyscallEntry.code	[u8; 8]
 ~contract::field VdsoSyscallEntry.fill	u8
 ~contract::field VdsoSyscallEntry.trap_pc	u64
+~contract::fn MemorySource::vetted	const fn vetted(self, asked: bool) -> bool
+~contract::fn MemorySource::without_firmware	const fn without_firmware(allowed: bool, base: usize, mib: usize) -> (usize, usize, Self)
+~contract::struct BootPartition	struct BootPartition
 ~contract::struct FirmwareMemory	struct FirmwareMemory
 ~contract::struct MsiHooks	struct MsiHooks
 ~contract::struct VdsoSyscallEntry	struct VdsoSyscallEntry
@@ -966,6 +1073,7 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchEntry/const PAGE_TABLES	const PAGE_TABLES: &'static str @req
 ~contract::trait ArchEntry/const THREADS_KERNEL_LINES	const THREADS_KERNEL_LINES: bool = false @dflt
 ~contract::trait ArchEntry/fn boot_banner	fn boot_banner(&self, hart_id: usize, fw_table: usize) @req
+~contract::trait ArchEntry/fn boot_partition	fn boot_partition(&self) -> Option<BootPartition> @dflt
 ~contract::trait ArchEntry/fn boot_patch	fn boot_patch(&self, text_start: usize, text_end: usize) @req
 ~contract::trait ArchEntry/fn boot_selftests	fn boot_selftests(&self) @req
 ~contract::trait ArchEntry/fn console_irq	fn console_irq(&self, hart_id: usize, fw_table: usize) @req
@@ -987,6 +1095,7 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchEntry/fn map_late_mmio	fn map_late_mmio(&self) @req
 ~contract::trait ArchEntry/fn mmu_enabled	fn mmu_enabled(&self) @req
 ~contract::trait ArchEntry/fn msi_hooks	fn msi_hooks(&self) -> MsiHooks @req
+~contract::trait ArchEntry/fn open_defects	fn open_defects(&self) -> (u64, bool) @req
 ~contract::trait ArchEntry/fn pmm_floor	fn pmm_floor(&self, mem_start: usize, mem_size: usize, image_start_pa: usize, image_end_pa: usize) -> usize @dflt
 ~contract::trait ArchEntry/fn post_heap	fn post_heap(&self, heap_start: usize, kernel_end_aligned: usize) @req
 ~contract::trait ArchEntry/fn pre_console	fn pre_console(&self, fw_table: usize, dt: Option<&Self::DeviceTree>) @req
@@ -1011,6 +1120,7 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchEntry/type IrqController	type IrqController @req
 ~contract::trait ArchEntry/type IrqTriggers	type IrqTriggers @req
 ~contract::trait ArchPlatform	trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp
+~contract::trait ArchPlatform/const DEVICE_REACH	const DEVICE_REACH: usize @req
 ~contract::trait ArchPlatform/const ELF_MACHINE	const ELF_MACHINE: u16 @req
 ~contract::trait ArchPlatform/const KERNEL_BELOW_USER_CEILING	const KERNEL_BELOW_USER_CEILING: bool @req
 ~contract::trait ArchPlatform/const KERNEL_HALF_IN_USER_ROOT	const KERNEL_HALF_IN_USER_ROOT: bool @req
@@ -1049,6 +1159,7 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchPlatform/fn mem_tag_load	fn mem_tag_load(&self, _p: *const u8) -> u8 @dflt
 ~contract::trait ArchPlatform/fn mem_tag_set	fn mem_tag_set(&self, p: *mut u8, _len: usize, _avoid: u16) -> *mut u8 @dflt
 ~contract::trait ArchPlatform/fn mem_tags_on	fn mem_tags_on(&self) -> bool @dflt
+~contract::trait ArchPlatform/fn order_root_walks_local	fn order_root_walks_local(&self, _word: usize) @dflt
 ~contract::trait ArchPlatform/fn pt_key_present	fn pt_key_present(&self) -> bool @dflt
 ~contract::trait ArchPlatform/fn pt_lock_this_cpu	fn pt_lock_this_cpu(&self) -> bool @dflt
 ~contract::trait ArchPlatform/fn pt_locked_this_cpu	fn pt_locked_this_cpu(&self) -> bool @dflt
@@ -1058,6 +1169,7 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchPlatform/fn pt_window_shut	fn pt_window_shut(&self) -> u64 @dflt
 ~contract::trait ArchPlatform/fn publish_user_root	fn publish_user_root(&self, _word: usize) @dflt
 ~contract::trait ArchPlatform/fn restart_stack	unsafe fn restart_stack(&self, top: usize, f: extern "C" fn() -> !) -> ! @req
+~contract::trait ArchPlatform/fn store_then_fault	fn store_then_fault(at: u32) -> [u32; 6] @req
 ~contract::trait ArchPlatform/fn syscall_resume_pc	fn syscall_resume_pc(&self, trap_pc: u64) -> u64 @req
 ~contract::trait ArchPlatform/fn tlb_join	fn tlb_join(&self, cpu: usize) @req
 ~contract::trait ArchPlatform/fn tlb_leave	fn tlb_leave(&self, cpu: usize) -> usize @req
@@ -1065,8 +1177,13 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchPlatform/fn tlb_return	fn tlb_return(&self, cpu: usize, word: usize) @req
 ~contract::trait ArchPlatform/fn tlb_space_key	fn tlb_space_key(&self, _word: usize) -> usize @dflt
 ~contract::trait ArchPlatform/fn user_access	fn user_access(&self) -> Self::UserAccess @req
+~contract::trait ArchPlatform/fn user_access_open	fn user_access_open(&self) -> bool @req
+~contract::trait ArchPlatform/fn user_copy	unsafe fn user_copy(&self, dst: *mut u8, src: *const u8, n: usize) -> bool @req
+~contract::trait ArchPlatform/fn user_copy_recovery	fn user_copy_recovery(&self, pc: usize) -> Option<usize> @req
+~contract::trait ArchPlatform/fn user_elf_flags	fn user_elf_flags(&self) -> u32 @req
 ~contract::trait ArchPlatform/fn user_entry_prepare	fn user_entry_prepare(&self, _word: usize) @dflt
 ~contract::trait ArchPlatform/fn user_frame_tag	fn user_frame_tag(&self, _foreign: bool) -> u64 @dflt
+~contract::trait ArchPlatform/fn user_half_end	fn user_half_end(&self) -> usize @dflt
 ~contract::trait ArchPlatform/fn user_root_asid	fn user_root_asid(&self, _word: usize) -> u16 @dflt
 ~contract::trait ArchPlatform/fn user_root_frame	fn user_root_frame(&self, word: usize) -> usize @dflt
 ~contract::trait ArchPlatform/fn user_root_with_asid	fn user_root_with_asid(&self, word: usize, _asid: u16) -> usize @dflt
@@ -1081,3 +1198,4 @@ tlb_gen::struct Spaces	struct Spaces @opaque
 ~contract::trait ArchPlatform/type CalleeSaved	type CalleeSaved: Default @req
 ~contract::trait ArchPlatform/type ForkRegs	type ForkRegs: Copy + Default @req
 ~contract::trait ArchPlatform/type UserAccess	type UserAccess @req
+~user_copy::macro user_copy_calls	

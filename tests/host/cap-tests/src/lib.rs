@@ -12,6 +12,9 @@ pub mod cap_store;
 pub mod file_cap;
 
 #[cfg(test)]
+mod folders;
+
+#[cfg(test)]
 mod cap_store_tests {
     use crate::cap::targets::Port;
     use crate::cap::{Cap, CapError, CapPerms};
@@ -50,7 +53,7 @@ mod cap_store_tests {
     }
 
     /// Recovers from poisoning so one failure does not fail the rest.
-    fn guard() -> MutexGuard<'static, ()> {
+    pub(super) fn guard() -> MutexGuard<'static, ()> {
         let g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         NEXT_SLOT.store(1, Ordering::SeqCst);
         g
@@ -73,8 +76,7 @@ mod cap_store_tests {
         assert_ne!(ma.bits(), cap_store::mask_of(1, a_key + (1 << 16)).bits());
         assert_ne!(ma.bits(), cap_store::mask_of(2, a_key).bits());
         assert_ne!(ha.seal(ma), hb.seal(mb));
-        let foreign = azos_abi::cap::CapHandle::open(ha.seal(ma), mb).unwrap();
-        assert_eq!(b.get(Cap::<Port>::from_raw(foreign), CapPerms::READ), Err(CapError::Stale));
+        assert_eq!(azos_abi::cap::CapHandle::open(ha.seal(ma), mb), None);
     }
 
     #[test]
@@ -145,6 +147,10 @@ mod cap_store_tests {
         include!("sweep_kept.rs");
     }
 
+    mod message_handle {
+        include!("message_handle.rs");
+    }
+
 
     mod handle_mask {
         include!("handle_mask.rs");
@@ -166,6 +172,9 @@ mod cap_store_tests {
         include!("sweeps.rs");
     }
 
+    mod made {
+        include!("made.rs");
+    }
     mod layout_doc {
         include!("layout_doc.rs");
     }
@@ -215,6 +224,25 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(a.tid, other, CapPerms::READ), Ok(beside), "another slot");
         assert_eq!(cap_store::get(a.tid, port, CapPerms::READ), Ok(5), "another kind");
         assert_eq!(objref::sweep_index(ty::DOMAIN, 5), 0, "a second pass");
+    }
+
+    /// A device that leaves takes the capabilities of its slot with it, whatever their generation, and no other slot's; a table
+    /// answers for the whole handle, not for the slot. Mutation: drop the `ty::MMIO` arm of `objref::layout`.
+    #[test]
+    fn device_sweep_takes_every_generation() {
+        use crate::cap::objref::{self, MMIO};
+        use crate::cap::{targets::Mmio, ty};
+        let _g = wguard();
+        let a = wtask(WARRANT_SLOT0);
+        let grant = |r| -> Cap<Mmio> { cap_store::grant(a.tid, CapPerms::RW, r).unwrap() };
+        let (old, new, beside) = (grant(MMIO.pack(5, 1)), grant(MMIO.pack(5, 2)), grant(MMIO.pack(6, 1)));
+        let named = |r| cap_store::read_table(a.tid, |t| t.lookup(ty::MMIO, r)).flatten();
+        assert_eq!((named(MMIO.pack(5, 2)), named(5)), (Some(new.raw()), None));
+        assert_eq!(objref::sweep_index(ty::MMIO, 5), 2);
+        for gone in [old, new] {
+            assert_eq!(cap_store::get(a.tid, gone, CapPerms::READ), Err(CapError::Stale));
+        }
+        assert_eq!(cap_store::get(a.tid, beside, CapPerms::READ), Ok(MMIO.pack(6, 1)));
     }
 
     /// Canary: drop `holds` from `objref::idx`; the directory at tree 5 goes with descriptor 5.
@@ -1046,11 +1074,11 @@ mod cap_store_tests {
     fn wtask(slot: usize) -> Task {
         assert!((WARRANT_SLOT0..azos_sched::task::MAX_TASKS).contains(&slot), "warrant tests own slots {WARRANT_SLOT0}..");
         crate::cap::set_clock(clock);
-        let tid = WTID.fetch_add(1, Ordering::SeqCst);
+        // A Domain key has 16 bits of it.
+        let tid = 1000 + WTID.fetch_add(1, Ordering::SeqCst) % 64_000;
         shim_bind(tid, slot);
         Task { tid, slot }
     }
-
 
     fn wguard() -> MutexGuard<'static, ()> {
         let g = guard();
@@ -1096,6 +1124,11 @@ mod cap_store_tests {
 
     fn live(t: &Task, h: CapHandle) -> bool {
         cap_store::get(t.tid, ch(h), CapPerms::NONE).is_ok()
+    }
+
+    /// Is `parent` an anchor of `t`'s table: a place its closed capabilities left, past every slot?
+    fn anchored(t: &Task, parent: u64) -> bool {
+        (parent >> 32) as u32 == key(t) && (parent >> 16) as u16 as usize >= crate::cap::MAX_CAPS_PER_TASK
     }
 
     fn rref(t: &Task, h: CapHandle) -> u64 {
@@ -1158,7 +1191,7 @@ mod cap_store_tests {
             from = (from.1, from.0);
         }
         assert_eq!(warrant(from.0, cur).depth as usize, WARRANT_DEPTH_MAX);
-        assert_eq!(dup(from.0, from.1, cur), Err(CapError::NoSpace), "one link past the limit");
+        assert_eq!(dup(from.0, from.1, cur), Err(CapError::TooDeep), "one link past the limit");
     }
 
 
@@ -1208,7 +1241,7 @@ mod cap_store_tests {
         cap_store::sweep();
     }
 
-    /// A close frees the slot and nothing below it. The copy hangs under the closed slot's parent.
+    /// A close frees the slot and nothing below it. The copy hangs under an anchor of the closed slot's table.
     #[test]
     fn a_close_leaves_what_was_derived_and_an_explicit_revoke_still_reaches_it() {
         let _g = wguard();
@@ -1221,7 +1254,7 @@ mod cap_store_tests {
         assert!(live(&c, c1), "the copy it made stays");
         assert!(live(&a, r), "and its parent");
         let w = warrant(&c, c1);
-        assert_eq!((w.parent, w.depth), (rref(&a, r), 1), "hung under the closed slot's parent, one link fewer");
+        assert!(anchored(&b, w.parent) && w.depth == 2, "hung where the closed slot did, still a loan of its holder");
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::WRITE), Err(CapError::MissingPerms), "still attenuated");
         assert!(!crate::cap::revocation_in_flight(), "a delete opens no revocation window");
         cap_store::revoke(a.tid, ch(r));
@@ -1253,7 +1286,7 @@ mod cap_store_tests {
         sweep_now();
         for (i, (_, c)) in lent.iter().enumerate() {
             assert!(live(&b, *c), "copy {i} went with its parent's close");
-            assert_eq!(warrant(&b, *c).parent, 0);
+            assert!(anchored(&a, warrant(&b, *c).parent));
         }
         sweep_now();
         assert!(!crate::cap::forwards_standing());
@@ -1311,7 +1344,7 @@ mod cap_store_tests {
 
 
     #[test]
-    fn closing_a_root_makes_its_copies_roots_with_their_own_limits() {
+    fn closed_root_keeps_copy_limits() {
         let _g = wguard();
         let (a, b) = (wtask(44), wtask(45));
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
@@ -1320,7 +1353,10 @@ mod cap_store_tests {
         close(&a, r);
         assert!(live(&b, b1));
         let w = warrant(&b, b1);
-        assert_eq!((w.parent, w.depth, w.expiry_ns), (0, 0, 5000), "a root, deadline kept");
+        assert_eq!((w.depth, w.expiry_ns), (1, 5000), "as deep as it was, deadline kept");
+        cap_store::reset(a.tid);
+        sweep_now();
+        assert_eq!(warrant(&b, b1).parent, 0, "a root once its lender is gone");
         assert_eq!(cap_store::with_table(b.tid, |t| t.derived()), Some(0), "no longer counted as derived");
         NOW.store(5000, Ordering::SeqCst);
         assert_eq!(cap_store::get(b.tid, ch(b1), CapPerms::READ), Err(CapError::Revoked), "its deadline still ends it");
@@ -1366,7 +1402,7 @@ mod cap_store_tests {
         assert_eq!(warrant(&c, c1).parent, rref(&b, b1), "not re-parented yet");
         sweep_now();
         assert!(!crate::cap::revocation_in_flight() && !crate::cap::forwards_standing(), "window shut, row retired");
-        assert_eq!(warrant(&c, c1).parent, rref(&a, r));
+        assert!(anchored(&b, warrant(&c, c1).parent));
         assert_eq!(cap_store::get(c.tid, ch(c1), CapPerms::READ), Ok(5));
         assert!(!live(&d, d1));
     }
@@ -1385,7 +1421,7 @@ mod cap_store_tests {
         assert_eq!(cap_store::get(d.tid, ch(d1), CapPerms::READ), Ok(5));
 
         let moved = cap_store::move_cap(d.tid, e.tid, d1, None).unwrap();
-        assert_eq!(warrant(&e, moved).parent, rref(&a, r), "the live ancestor, not a deleted link");
+        assert!(anchored(&c, warrant(&e, moved).parent), "the live ancestor, not a deleted link");
         sweep_now();
         assert!(live(&e, moved) && !crate::cap::forwards_standing());
         cap_store::revoke(a.tid, ch(r));
@@ -1417,7 +1453,7 @@ mod cap_store_tests {
             from = (from.1, from.0);
         }
         assert_eq!(warrant(from.0, cur).depth as usize, WARRANT_DEPTH_MAX);
-        assert_eq!(dup(from.0, from.1, cur), Err(CapError::NoSpace), "no link past the limit after the moves");
+        assert_eq!(dup(from.0, from.1, cur), Err(CapError::TooDeep), "no link past the limit after the moves");
 
         cap_store::revoke(a.tid, ch(r));
         assert!(!live(from.0, cur) && !live(&c, k) && !live(at.0, s));
@@ -1425,7 +1461,7 @@ mod cap_store_tests {
 
 
     #[test]
-    fn a_close_after_a_move_lifts_the_copy_by_one() {
+    fn close_after_move_keeps_depth() {
         let _g = wguard();
         let (a, b, d, c) = (wtask(44), wtask(45), wtask(46), wtask(47));
         let r = root(&a, CapPerms::RW_DELEGATE, 5);
@@ -1435,8 +1471,8 @@ mod cap_store_tests {
         sweep_now();
         assert_eq!(warrant(&c, k).depth, 2);
         close(&d, moved);
-        assert_eq!(warrant(&c, k).depth, 1, "hung under the root: one link");
-        assert_eq!(warrant(&c, k).parent, rref(&a, r));
+        assert_eq!(warrant(&c, k).depth, 2, "hung where the closed one did");
+        assert!(anchored(&d, warrant(&c, k).parent));
     }
 
     /// A row is `ROW_PENDING` while its slot is alive. Another hart's sweep must not retire it.
@@ -1813,7 +1849,7 @@ mod cap_store_tests {
         }
         assert_eq!(granted, free - 1);
         assert_eq!(
-            cap_store::with_table(child.tid, |t| t.fill_reserved(held, CapPerms::WRITE, RESERVED_EP, &Warrant::ROOT)),
+            cap_store::with_table(child.tid, |t| t.fill_reserved(held, CapPerms::WRITE, RESERVED_EP, crate::cap::CapExt::NONE, &Warrant::ROOT)),
             Some(true),
             "the reservation was lost"
         );
@@ -1829,7 +1865,7 @@ mod cap_store_tests {
         let later = CapHandle::pack_checked(ty::ENDPOINT, 6, 9).expect("handle fields fit");
         assert_eq!(reserve(&child, held, CapPerms::WRITE, RESERVED_EP), Some(true));
         let sends = reserved_sends();
-        let fill = |h: CapHandle| cap_store::with_table(child.tid, |t| t.fill_reserved(h, CapPerms::WRITE, RESERVED_EP, &Warrant::ROOT));
+        let fill = |h: CapHandle| cap_store::with_table(child.tid, |t| t.fill_reserved(h, CapPerms::WRITE, RESERVED_EP, crate::cap::CapExt::NONE, &Warrant::ROOT));
         assert_eq!(fill(later), Some(false), "another generation filled the reservation");
         assert_eq!(fill(held), Some(true));
         assert_eq!(cap_store::get(child.tid, Cap::<Endpoint>::from_raw(held), CapPerms::WRITE), Ok(RESERVED_EP));
@@ -1867,7 +1903,7 @@ mod cap_store_tests {
         assert_eq!(at_held, Some(6), "the freed slot did not keep the parent's generation");
     }
 
-    /// A badge, an op mask, a deadline or a derive each fail `is_plain_root`.
+    /// A badge, an op mask, a deadline or a derive each fail `plain_root`.
     #[test]
     fn only_a_plain_root_stands_for_a_row_capability() {
         let _g = wguard();
@@ -1877,7 +1913,7 @@ mod cap_store_tests {
         let masked: Cap<Port> = cap_store::grant_op_masked(a.tid, CapPerms::RW, 3, 0, 0b101).unwrap();
         let timed = root_with(&a, CapPerms::RW, 5, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
         let derived = dup(&a, &b, plain).unwrap();
-        let is_plain = |t: &Task, h: CapHandle| cap_store::with_table(t.tid, |tb| tb.is_plain_root(h)).unwrap();
+        let is_plain = |t: &Task, h: CapHandle| cap_store::with_table(t.tid, |tb| tb.plain_root(h)).unwrap().is_some();
         assert!(is_plain(&a, plain), "an unbadged root is plain");
         assert!(!is_plain(&a, badged.raw()), "a badge is not plain");
         assert!(!is_plain(&a, masked.raw()), "an op mask is not plain");
@@ -1885,6 +1921,65 @@ mod cap_store_tests {
         assert!(!is_plain(&b, derived), "a derived copy is not plain");
         let gone = CapHandle::pack_checked(ty::PORT, 9, 60).expect("handle fields fit");
         assert!(!is_plain(&a, gone), "a handle that names nothing is not plain");
+    }
+
+    /// A directory a row granted is a plain root with its classes, and a fork's child gets it at the same handle with all of
+    /// them: neither fewer nor those of whoever held the slot before.
+    #[test]
+    fn forked_directory_keeps_its_classes() {
+        use azos_abi::cap::DirRights;
+        use crate::cap::targets::File;
+        let _g = wguard();
+        if !crate::cap::SLOT_EXT {
+            return;
+        }
+        let (a, b) = (wtask(44), wtask(45));
+        let rights = DirRights::LIST | DirRights::READ | DirRights::CREATE;
+        let d = crate::file_cap::file_tree_grant_cap(a.tid, "/fat", rights).expect("granted").raw();
+        let (perms, res) = cap_store::with_table(a.tid, |t| t.peek_raw(d).map(|(_, p, r)| (p, r))).flatten().unwrap();
+        let ext = cap_store::with_table(a.tid, |t| t.plain_root(d)).flatten().expect("a row's directory is a plain root");
+        let filled = cap_store::with_table(b.tid, |t| t.reserve_at(d, perms, res) && t.fill_reserved(d, perms, res, ext, &Warrant::ROOT));
+        assert_eq!(filled, Some(true));
+        assert_eq!(cap_store::with_table(b.tid, |t| t.dir_rights(d)).flatten(), Some(rights));
+
+        let masked: Cap<File> = cap_store::grant_op_masked(a.tid, CapPerms::READ, res, 0, 0b101).unwrap();
+        assert_eq!(cap_store::with_table(a.tid, |t| t.plain_root(masked.raw())).flatten(), None, "an op mask is not plain");
+    }
+
+    /// What a template keeps of a row's capability makes the same one again, or says that the minter has to: a mask, a badge, a
+    /// deadline or a quota is never left out in silence.
+    #[test]
+    fn row_entry_drops_no_caveat() {
+        use azos_abi::cap::DirRights;
+        use crate::cap::{targets::File, CapExt, RowEntry};
+        let _g = wguard();
+        let (a, b) = (wtask(44), wtask(45));
+        let entry = |h: CapHandle| cap_store::with_table(a.tid, |t| t.row_entry(h)).unwrap();
+        let masked: Cap<Port> = cap_store::grant_op_masked(a.tid, CapPerms::RW, 3, 0, 0b101).unwrap();
+        let timed = root_with(&a, CapPerms::RW, 5, Warrant { expiry_ns: 1000, ..Warrant::ROOT });
+        for (what, h) in [("an op mask", masked.raw()), ("a deadline", timed)] {
+            assert_eq!(entry(h), RowEntry::Unknown, "{what}");
+        }
+        let mut plain = vec![root(&a, CapPerms::RW_DELEGATE, 5)];
+        if crate::cap::SLOT_EXT {
+            let badged: Cap<Port> = cap_store::grant_badged(a.tid, CapPerms::RW, 3, 9).unwrap();
+            assert_eq!(entry(badged.raw()), RowEntry::Unknown, "a badge");
+            plain.push(crate::file_cap::file_tree_grant_cap(a.tid, "/fat", DirRights::WORK).expect("granted").raw());
+        }
+        let mut words = vec![RowEntry::Unknown.word(), RowEntry::Nothing.word()];
+        for h in plain {
+            let RowEntry::Plain { kind, perms, above, resource } = entry(h) else { panic!("{h:?} is plain") };
+            words.push(entry(h).word());
+            let ext = CapExt { rights_hi: above, ..CapExt::NONE };
+            let again = cap_store::with_table(b.tid, |t| t.grant_warranted(kind, perms, resource, ext, Warrant::ROOT)).flatten().unwrap();
+            let look = |tid: u32, h: CapHandle| cap_store::with_table(tid, |t| (t.peek_raw(h), t.ext_of(h), t.dir_rights(h))).unwrap();
+            assert_eq!(look(a.tid, h), look(b.tid, again));
+            let _ = Cap::<File>::from_raw(again);
+        }
+        let n = words.len();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(words.len(), n, "two entries share a word of the seal");
     }
 
     /// At most `WARRANT_DEPTH_MAX + 1` passes. A pass clears one level when each link sits in a lower table.

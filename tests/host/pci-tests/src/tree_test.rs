@@ -180,6 +180,47 @@ fn a_bridge_that_leads_nowhere_or_back_adds_no_bus_when_it_cannot_be_numbered() 
     let _ = f;
 }
 
+/// Mutation: look the last step up on bus 0 whatever its bridge (the endpoint of another bus is then named).
+#[test]
+fn a_firmware_path_leads_to_one_function() {
+    let mut t = Tree::new();
+    t.bridge(0, 1, 0);
+    t.bridge(0, 2, 0);
+    t.endpoint(1, 0, 0, 0x8086, 0x5845, 0x010802, false);
+    t.endpoint(2, 0, 0, 0x8086, 0x5845, 0x010802, false);
+    t.endpoint(0, 3, 0, 0x8086, 0x2922, 0x010601, false);
+    let Found { funcs, .. } = enumerate_tree::<Tree, 16>(&mut t, &mut |_| true);
+    let at = |path: &[(u8, u8)]| function_at(&t, &funcs, path);
+    assert_eq!(at(&[(3, 0)]), Some(Bdf::new(0, 3, 0)));
+    assert_eq!(at(&[(1, 0), (0, 0)]), Some(Bdf::new(1, 0, 0)));
+    assert_eq!(at(&[(2, 0), (0, 0)]), Some(Bdf::new(2, 0, 0)));
+    assert_eq!(at(&[(4, 0)]), None, "no such function");
+    assert_eq!(at(&[(3, 0), (0, 0)]), None, "through an endpoint");
+    assert_eq!(at(&[(2, 0), (5, 0)]), None);
+    assert_eq!(at(&[]), None);
+}
+
+/// What a row says stays true when another card takes the bus number.
+#[test]
+fn path_leads_back_to_function() {
+    let mut t = Tree::new();
+    t.bridge(0, 1, 0);
+    t.bridge(0, 2, 0);
+    t.bridge(2, 4, 0);
+    t.endpoint(1, 0, 0, 0x8086, 0x5845, 0x010802, false);
+    t.endpoint(2, 0, 0, 0x8086, 0x5845, 0x0c0330, false);
+    let Found { funcs, .. } = enumerate_tree::<Tree, 16>(&mut t, &mut |_| true);
+    let mut bridges = 0;
+    for f in funcs.iter().flatten() {
+        let path = path_to(&t, f.bdf).unwrap();
+        assert_eq!(function_at(&t, &funcs, path.steps()), Some(f.bdf), "{path}");
+        bridges += (path.steps().len() > 1) as usize;
+    }
+    assert!(bridges >= 2 && PATH_MAX >= 2);
+    assert_eq!(path_to(&t, Bdf::new(2, 0, 0)).unwrap().to_string(), "02.0/00.0");
+    assert_eq!(path_to(&t, Bdf::new(9, 0, 0)), None, "no bridge leads there");
+}
+
 #[test]
 fn only_function_0_of_a_single_function_device_is_probed() {
     let mut t = Tree::new();

@@ -167,10 +167,10 @@ register form. `a0`..`a6` below name argument and output positions; the
 registers they map to on each ISA are in the table in
 [abi.md](abi.md#entering-the-kernel).
 
-`MsgDesc::origin` is reserved for the kernel's principal-on-behalf-of field;
-request-medium origin belongs to the provenance record and the authority
-ceiling to the request warrant. Both `origin` and `label_wide` must be zero
-today (see [the message descriptor](abi.md#the-message-descriptor)).
+`MsgDesc::origin` tells a server whose row says `sees_origin` which launch a call
+acts for, through any number of servers that made it for another (`MSG_FOR`), and
+`request` is the caller's number for it. Neither grants anything. `label_wide` must be
+zero today (see [the message descriptor](abi.md#the-message-descriptor)).
 
 | Call | Register form | Descriptor form |
 |---|---|---|
@@ -211,7 +211,7 @@ serves several endpoints reads the word of each at start
 with) and picks the interface by it: the header in word 0 is the caller's own
 claim, and a caller holds the endpoint it called and no other. `INADRV.ELF`
 serves `PowerMon` on `endpoint.powermon` and `DevicePower` on
-`endpoint.pm-ina` this way. A server that tells its clients apart badges the
+`endpoint.pm-monitor-ina` this way. A server that tells its clients apart badges the
 capabilities they hold and takes the descriptor form.
 
 In both forms `a0` is the kernel's status alone. A reply word may hold any
@@ -249,7 +249,10 @@ A caller declares in `reply_caps` of its descriptor how many capabilities it
 takes with the reply, 0 by default. A reply that moves more is refused to the
 server with `MsgForm` before anything moves, so a server cannot leave
 capabilities in the table of a caller that asked for none; the call stays open
-and the server may answer again without them. A client the IDL generates declares
+and the server may answer again without them. The count is also the consent to pay: a memory object the reply moves is taken for
+the caller in the same step, as a map would take it, and when the caller may not borrow or own it the reply is refused to the
+server with `Quota`: nothing moved, the server keeps the capability, the object and its mapping, and the call stays open. A
+caller that never maps what it asked for spends its own account, not the server's. A client the IDL generates declares
 what its method returns.
 The count also bounds the open files of a reply; a file lands under the caller's descriptor quota.
 
@@ -563,8 +566,9 @@ charged, transferred or shared. It is named by a `Cap<Shm>`.
 A region has at most `MM_MEMOBJ_MAX_PAGES` (Kconfig) pages and at most
 `MAX_MEMOBJ_HOLDERS` (Kconfig, 8) tasks may hold a reference to it at once; a further
 holder is refused at the acquire. Frames of `Anon` and `Contig` objects are
-charged to the Domain of the task that holds the owning reference and given
-back when the last reference goes.
+charged to the Domain that made the region and given
+back when the last reference goes. A Domain that uses another's region counts it in its account of borrowed memory
+([memory.md](memory.md#memobj-and-budget-limits-contract)).
 
 **Creating.** `SYS_MO_CREATE(a0 = pages, a1 = creation word, a2 = clone source)`:
 
@@ -617,15 +621,18 @@ held.
 
 **Transferring.** A buffer travels to another task through an endpoint:
 
-- **MOVE.** A `CAP_MODE_MOVE` entry hands the sender's reference, its charge (when it
-  holds the owning reference) and its ownership to the receiver and removes the
-  sender's mapping. The receiver's Domain is charged first, all or nothing.
+- **MOVE.** A `CAP_MODE_MOVE` entry hands the sender's reference to the receiver and removes the
+  sender's mapping. In a call the receiver is charged nothing until it maps the region or takes a reference
+  on it (in a reply it asked, and is charged at once); it then owns what the sender owned, and the sender stops paying. A sender that ends before that takes the
+  region with it: a program that hands over a result waits for the answer before it exits. A server that keeps regions of
+  many clients mapped asks `MEMOBJ_DESCRIBE` first and keeps a share for each client: the account is one for all of them.
 - **SHARE.** A `CAP_MODE_DUP` entry needs `DUP` and
   `TRANSFER` on the sender's capability and derives an attenuated child. The
   receiver takes its own reference; its map is bounded by the rights it got and
   the sender keeps its handle and mapping.
 
-**Invoke ops** on a `Cap<Shm>`: `MEMOBJ_ACQUIRE` takes a reference and reads
+**Invoke ops** on a `Cap<Shm>`: `MEMOBJ_DESCRIBE` reads the geometry and what using the region costs, and takes nothing;
+`MEMOBJ_ACQUIRE` takes a reference and reads
 the geometry; `MEMOBJ_END_DROP` gives up a pipe end ([POSIX byte pipe](#posix-byte-pipe));
 `MEMOBJ_RESTORE` takes a reference and brings a swappable object's pages back
 (the setup-phase call of a real-time mapper, [memory.md](memory.md#swappable-objects)).
@@ -848,12 +855,12 @@ itself. A message-signalled slot has no mask and is unaffected.
 
 `PORT_BIND` words: `w0` the source type, or-ed with `PORT_BIND_F_REMOVE`
 (`0x100`) to remove; `w1` the source's capability (for a timer, its deadline);
-`w2` the event key; `w3` a doorbell's word offset, an interrupt line's CPU or a
-timer's interval (0 for every other source). A bind flag other than
+`w2` the event key; `w3` a doorbell's word offset, an interrupt line's CPU, a
+message's vector and CPU or a timer's interval (0 for every other source). A bind flag other than
 `PORT_BIND_F_REMOVE` is `Invalid` (a timer's own bits apart, below);
 `PORT_BIND_F_SHARE` (`0x200`, a binder's events of a coalescing kind not merged
-with another binder's) is reserved. A source type the kernel does not serve,
-`PORT_SRC_OBJECT` (12) among them, is `Unsupported`. A remove takes `w2`, or `w1` for an
+with another binder's) is reserved. A source type the kernel does not serve
+is `Unsupported`. A remove takes `w2`, or `w1` for an
 interrupt line; every other word but `w0` is 0 (`Invalid` otherwise).
 The port handle needs `WRITE`.
 
@@ -862,13 +869,15 @@ The port handle needs `WRITE`.
 | io_ring | 1 | a `Cap<IoRing>` with `READ` | `PORT_EVENT_RING` (2) |
 | timer | 2 | the first absolute deadline in ns on the clock the type word names (`w1`), `w3` the interval in ns (0: once); binding a key already armed re-arms it; see below | `PORT_EVENT_TIMER` (4), `PORT_EVENT_TIMER_CANCELLED` (18) |
 | endpoint notices | 3 | a `Cap<Endpoint>` with `READ`, held by the serving task; only with Kconfig `IPC_PORT_NOTICES` (a bind is `Unsupported` otherwise) | `PORT_EVENT_NO_SENDERS` (5), `PORT_EVENT_SOURCE_GONE` (6), `PORT_EVENT_CALL_NOTICE` (8) |
-| memory pressure | 4 | `DOMAIN_SELF` (the caller's own Domain), or a `ty::DOMAIN` handle with `READ` (that Domain's pressure is reported to the caller's port, its observer: one observer per Domain, a bind while another live port observes is `Busy`); only with Kconfig `MM_RECLAIM_COMPRESS` or `SCHED_PSI`; one own port per Domain, a second bind replaces the first; remove takes the port and key | `PORT_EVENT_PRESSURE` (7): `source_id` the new level (0, 1, 2), one event per level change; the code the stalled share of the window in per mille (`0..=1000`, "some"), 0 until measured. With Kconfig `SCHED_PSI` the same binding also hears `PORT_EVENT_PRESSURE_CPU` (14): `source_id` the level of the Domain's CPU pressure (0, 1, 2), the code the share of the window in per mille. Event type 12 (`PORT_EVENT_OBJECT`) is reserved and no kernel reports it; the own port also gets `PORT_EVENT_TRIM` (19) when a holder of the Domain's capability sends `DOMAIN_TRIM`: `source_id` the pages wanted, `code` the wait in ms |
-| interrupt line | 7 | a `ty::IRQ` handle with `READ`, `w3` the CPU (`DEVICE_IRQ_CPU_ANY`: the kernel chooses); a wired bind returns its ACK handle in the primary 64-bit result (`DEVICE_IRQ_ACK`); no source tells ring 3 the address or data of a message-signalled interrupt; the image's profile must list the line's op class (`DRIVER` of a `Device`) too; remove unbinds the caller's line and posts `PORT_EVENT_SOURCE_GONE` (`Revoked`) | `PORT_EVENT_IRQ` (3) |
+| memory pressure | 4 | `DOMAIN_SELF` (the caller's own Domain), or a `ty::DOMAIN` handle with `READ` (that Domain's pressure is reported to the caller's port, its observer: one observer per Domain, a bind while another live port observes is `Busy`); only with Kconfig `MM_RECLAIM_COMPRESS` or `SCHED_PSI`; one own port per Domain, a second bind replaces the first; remove takes the port and key | `PORT_EVENT_PRESSURE` (7): `source_id` the new level (0, 1, 2), one event per level change; the code the stalled share of the window in per mille (`0..=1000`, "some"), 0 until measured. With Kconfig `SCHED_PSI` the same binding also hears `PORT_EVENT_PRESSURE_CPU` (14): `source_id` the level of the Domain's CPU pressure (0, 1, 2), the code the share of the window in per mille. The own port also gets `PORT_EVENT_TRIM` (19) when a holder of the Domain's capability sends `DOMAIN_TRIM`: `source_id` the pages wanted, `code` the wait in ms |
+| interrupt line | 7 | a `ty::IRQ` handle with `READ`, `w3` the CPU (`DEVICE_IRQ_CPU_ANY`: the kernel chooses); a wired bind returns its ACK handle in the primary 64-bit result (`DEVICE_IRQ_ACK`); the image's profile must list the line's op class (`DRIVER` of a `Device`) too; remove unbinds the caller's line and posts `PORT_EVENT_SOURCE_GONE` (`Revoked`) | `PORT_EVENT_IRQ` (3) |
+| message of a PCI function | 13 | the function's `ty::MMIO` handle with `WRITE`, by the process that mapped its registers; `w3` the MSI-X vector in the high half and the CPU in the low one (all ones: the kernel chooses). The kernel writes the message in the function's table and answers the binding's handle, as for a line: no source tells ring 3 the address or data. `Quota` past the vectors the function's `[device.NAME]` row grants (`irq.vectors`, one without it); `Unsupported` where the platform does not hold a function to the messages routed for it; the image's profile must list `DRIVER` of a `Device`; remove takes the handle and the vector | `PORT_EVENT_IRQ` (3), acknowledged with `DEVICE_IRQ_ACK`; `PORT_EVENT_SOURCE_GONE` when the kernel resets the function (`Revoked`: bind again) or it left the bus (`NoDevice`), as a line's |
 | queued calls | 5 | a `Cap<Endpoint>` with `READ`, held by the serving task (`Refused` otherwise); one port per endpoint | `PORT_EVENT_CALLS` (9) |
 | doorbell | 6 | a `Cap<Shm>` with `READ`, `w3` the byte offset of a 4-aligned word in the region; only with Kconfig `FUTEX_SHARED` | `PORT_EVENT_DOORBELL` (10) |
 | child Domain's end | 8 | a `ty::DOMAIN` handle with `READ` and op class `WAIT` to a live Domain; only with Kconfig `DOMAIN_DEATH_NOTICE` (a bind is `Unsupported` otherwise); a revoked handle takes the binding | `PORT_EVENT_SOURCE_GONE` (6), code `PeerDied`, the exit code as `source_id`, once, when the last member ends |
 | revocation notices | 9 | taken for a later front (`CAP_REVOKE_NOTICES`); a bind is `Unsupported` | none yet |
 | stop request | 10 | taken for a later front: a stop request to the calling Domain itself; a bind is `Unsupported` | none yet |
+| memory object | 12 | a `Cap<Shm>` with `READ`; a revoked handle takes the binding | `PORT_EVENT_OBJECT` (12): a hardware error took contents of the object, `source_id` its handle, the code how many pages. An access to one ends its task with `Faulted(HardwareError)`, so let the object go and make another |
 | lazy start | 11 | the component manager alone, source word 0; only with Kconfig `LAZY_START`; remove takes the binding | `PORT_EVENT_LAZY` (11): `source_id` the topology row, once per dormant period of each endpoint (see [services.md](services.md)) |
 
 A timer's type word carries, above the source byte, the kind of the clock its
@@ -1121,8 +1130,8 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | `OP_NOTIFY_WAIT` | 17 | complete when a futex word in a `Cap<Shm>` region changes (1 if it already differs) |
 | `OP_SQPOLL_START` | 18 | (Kconfig `IORING_SQPOLL`, else `Unsupported`) start a kernel poller that consumes the queue without a syscall; allowed only when the owner's topology row declares `sqpoll_idle_ms`, else `Refused`. The poller runs at the owner's base priority in the fair range and follows it; a real-time owner gets none (`NoMemory`, recorded as a refused class, site `SITE_SQPOLL_RT_OWNER`) and keeps submitting |
 | `OP_FSYNC` | 19 | make the writes queued before it durable; completes with `CQE_F_DURABLE` after the flush, never by waiting in the submit |
-| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer; `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512, the first sector 64 bits (`addr`, `reg`, `param3`, low to high; ring minor 2). Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A real-time owner's entry, and one a real-time thread runs for its process, is refused `RtProxy` at the submit with an `rt-block-io` record, in every build: the worker is fair |
-| `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied when a pass takes the entry, which may be the worker's, after the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable). Refused for a real-time owner as `OP_BLOCK_READ` is |
+| `OP_BLOCK_READ` | 20 | read sectors of a partition into the data buffer; `param0` is the `block` endpoint's badge (partition `n` is `n + 1`), `param2` a multiple of 512, the first sector 64 bits (`addr`, `reg`, `param3`, low to high; ring minor 2). Queued on the block request layer and parked; the bytes land in the window when the completion is posted. A run the device failed completes `Io`, `Medium`, `DataCheck`, `TimedOut` (the device's budget), `Deadline` (with `CQE_F_REFUSED`: the pass's `DEADLINE` word went by before the request started, so it never does), `NoDevice` or `Unsupported`, and the window is untouched. A real-time owner's entry, and one a real-time thread runs for its process, is refused `RtProxy` at the submit with an `rt-block-io` record, in every build: the worker is fair |
+| `OP_BLOCK_WRITE` | 21 | write sectors of a partition from the data buffer (copied when a pass takes the entry, which may be the worker's, after the submit). Queued and parked; completes `CQE_F_QUEUED` (completed by the device with no flush behind it, not yet durable), or a failure as `OP_BLOCK_READ`. Refused for a real-time owner as `OP_BLOCK_READ` is |
 | `OP_NET_CONNECT` | 22 | start the handshake of a socket handle (`WRITE`) to the peer of an `azos_abi::net::ConnectReq` at `param1` in the data buffer (`param2` its length); completes when it ends: 0 connected, `TimedOut` at the request's deadline, `-1` refused or reset. A datagram socket only fixes its peer and completes at once |
 | `OP_NET_ACCEPT` | 23 | take one connection from a listening socket handle (`READ`, `param0`); completes when one is there, with `CQE_F_HANDLE` and the new `Cap<Socket>` (`READ \| WRITE \| DELEGATE`, the ring owner's) in `result`; `TableFull` with `CQE_F_REFUSED` when the table is full, the connection then closed |
 | `OP_CANCEL` | 24 | withdraw the parked timers, notify waits, accepts and waits for a child whose `user_data` is the 64-bit tag in `param0` (low) and `param1` (high): each completes `Canceled` with `CQE_F_REFUSED`, this entry with how many it withdrew (0 when none is parked under the tag; `Busy` when the tag names only a flush, a block request or a started connect, which keep running). Needs no authority. |
@@ -1141,7 +1150,8 @@ copies from or to the frames through the direct map; the owner reads the same
 bytes through its own mapping. Every use of a slot is refused `Busy` once its owner no longer
 maps the object (released, or moved to another task, whose memory the frames
 now are), and a receive or a file read into a buffer also once a clone has come
-to share a frame of the object. The pin is given back by
+to share a frame of the object. While the pin lives the object counts for the ring's owner, in the account it was in, though the
+owner unmapped or released it (`memobj_buffer_pin`). The pin is given back by
 `OP_BUF_UNREGISTER`, the ring's destruction or its owner's exit. Registration
 is gated, like any entry, by the owner's seccomp profile (it stands for
 `MEMOBJ_ACQUIRE`) and its Domain's pledge mask. The block opcodes do not take

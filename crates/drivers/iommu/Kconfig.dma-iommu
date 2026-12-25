@@ -37,20 +37,19 @@ endchoice
 config DMA_MAP_ENTRIES
     int "Live DMA mappings per domain"
     range 8 1024
-    default 512 if DRV_NVME && !HWCLASS_EMBEDDED
+    default 256 if DRV_NVME && !HWCLASS_EMBEDDED
     default 128
     help
       Each static buffer a driver hands to a device is one mapping for the
       life of the kernel: virtio-blk takes 3 (headers, status bytes, staging
       buffers) plus its ring, virtio-net 3 plus 2 rings, rng and input about
-      2 each. NVMe maps every page it owns, one record each: 2 for the admin
-      queues, 2 per I/O queue pair (NVME_QUEUES) and, per command slot
-      (NVME_INFLIGHT), NVME_SLOT_KB / 4 bounce pages and a PRP list; the
-      defaults come to 78 and the largest settings to 282, which is why the
-      default is 512 with DRV_NVME (the build refuses a smaller value than
-      the driver needs). AHCI maps its first page, the command-table pages
-      past it, one staging run per slot (AHCI_NCQ_DEPTH) and the MSI
-      doorbell: 37 at the defaults, and the build refuses less. The
+      2 each. An NVMe controller maps its queues and lists as two runs, one
+      staging run per command slot (NVME_INFLIGHT) and a doorbell per vector:
+      11 at the defaults, and up to 20 when memory is in pieces and each queue
+      is a run. The build counts the larger, for NVME_CONTROLLERS of them. AHCI
+      maps the command list and tables as two runs, or a page each at worst, one
+      staging run per slot (AHCI_NCQ_DEPTH) and the MSI doorbell: 37 at most
+      at the defaults. The build refuses less than either needs. The
       software-checked domain, which every virtio-mmio device and every
       function without a domain of its own shares, and every IOMMU domain
       keep this many records. Cost: .bss per record per domain.
@@ -93,13 +92,27 @@ config DEVICE_FAIL_CLOSED
       out, for all functions at once.
       This option is about a machine with no IOMMU, or IOMMU_BYPASS.
       y: bus mastering is cleared there too, before the drivers bind and
-      afterwards on a function no driver bound. If the hardware bus cannot
-      record the ranges no device window may overlap (RAM, the kernel
-      image), no window is handed to ring 3. On by default under every
+      afterwards on a function no driver bound. On by default under every
       security posture but General.
       n: the devices pass through, and the boot records each function left
       mastering the bus (`why`, rule `dma-gate`, gate 3): what the General
       posture keeps (the generic and robot presets).
+
+config DMA_MASTER_NEEDS_IOMMU
+    bool "No PCI bus master without an IOMMU unit"
+    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
+    depends on DRV_PCI
+    help
+      y: where the boot drives no IOMMU unit, no kernel driver of a PCI
+      function is probed (`[PCI] <bdf> not probed: no IOMMU unit confines
+      its DMA`) and every endpoint loses bus mastering before the drivers
+      bind, so a PC whose firmware hides its IOMMU boots without its PCI
+      disks and NICs rather than with devices that reach all of RAM. Behind
+      a unit nothing changes (IOMMU_BYPASS included: the unit is driven, in
+      pass-through, by that explicit choice). On by default in the desktop, laptop, server
+      and ia presets; a board whose SoC has no IOMMU (the Raspberry Pi 5, the
+      VisionFive 2) keeps it off.
+      n: DEVICE_FAIL_CLOSED alone decides for a machine with no unit.
 
 config DMA_NONCOHERENT
     bool "Devices are NOT cache-coherent with the CPU (cache maintenance around every DMA transfer)"
@@ -176,6 +189,25 @@ config IOMMU_SMMUV3
       without an IOMMU. Off by default on the Raspberry Pi 5, whose SoC has
       no SMMUv3. n: no IOMMU is driven.
 
+config IOMMU_VIRTIO
+    # cargo-feature: iommu-virtio
+    bool "virtio-iommu (a hypervisor's unit): confine PCI DMA"
+    default y
+    depends on IOMMU_RISCV || IOMMU_SMMUV3
+    help
+      Kernel feature `iommu-virtio` (crates/drivers/iommu/src/virtio.rs,
+      crates/drivers/virtio/src/virtio/iommu.rs). A virtual machine whose
+      hypervisor offers only a virtio-iommu (QEMU `virt` with
+      `-device virtio-iommu-pci`): looked for when the device tree or the
+      PCI bus has no unit of the ISA's own. The host bridge's `iommu-map`
+      says which functions are behind it. Every page a driver maps or
+      unmaps is a request to the hypervisor, sent in batches and waited
+      for, so a driver that maps for each transfer pays an exit for it;
+      IOMMU_LAZY_INVALIDATION saves part of them. An endpoint the kernel
+      put nowhere is refused, not passed. Not offered on x86_64, where the
+      ACPI VIOT names the unit and nothing reads it. n: such a machine runs
+      as one without an IOMMU.
+
 config IOMMU_VTD
     # cargo-feature: iommu-vtd
     bool "Intel VT-d (QEMU q35 intel-iommu): confine PCI DMA"
@@ -186,7 +218,9 @@ config IOMMU_VTD
       remapping unit's registers are found in the ACPI DMAR table (the first
       DRHD that covers PCI segment 0), brought up in legacy mode with
       register-based invalidation and polled fault recording; the functions
-      get their domains as with IOMMU_RISCV. Without a DMAR the kernel runs
+      get their domains as with IOMMU_RISCV. A unit without the pass-through
+      type opens a function through a table that maps memory to itself; a
+      build that fails closed opens none. Without a DMAR the kernel runs
       without it (and tries IOMMU_AMDVI). n: no VT-d unit is driven.
 
 config IOMMU_AMDVI
@@ -252,6 +286,24 @@ config IOMMU_STORAGE_TRANSLATE
       SMMUv3 and VT-d serve the development images). A board with no unit
       the kernel drives (the VisionFive 2, the K1, the Raspberry Pi 5) has
       none of these symbols, so there is nothing to translate through.
+
+config IOMMU_IOVA_ALLOC
+    bool "Give each device bus addresses of its domain's own, not physical ones"
+    default y if !SECURITY_GENERAL
+    depends on IOMMU_RISCV || IOMMU_SMMUV3 || IOMMU_VTD || IOMMU_AMDVI
+    help
+      n: a translating domain maps a page to its own physical address, so a
+      device learns where the kernel keeps every buffer it is given, and one
+      that addresses 32 bits needs its buffers below 4 GiB. Two buffers of
+      one page share its mapping.
+      y: each mapping gets addresses of the domain's own, taken from the
+      machine's low memory range (where no bridge forwards an address to
+      another device), with a free page after it. They say nothing of where
+      the memory is, any memory serves a 32-bit device, and an address
+      comes back into use as late as it can. The interrupt doorbell and the
+      memory the firmware keeps for a device stay where they are. Costs a
+      search of the domain's mappings per map (DMA_MAP_ENTRIES), no table
+      or flush more. A posture above General starts at y.
 
 config IOMMU_LAZY_INVALIDATION
     bool "Batch the IOMMU flush of unmaps (the device keeps reaching unmapped pages until the flush)" if SECURITY_GENERAL

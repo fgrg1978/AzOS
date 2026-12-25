@@ -1,37 +1,38 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `pkg`'s command line and what it prints: pure, over any [`PackagesCall`],
+//! `azpkg`'s command line and what it prints: pure, over any [`PackagesCall`],
 //! any [`Opener`] and any [`core::fmt::Write`], so the host suite drives the
 //! whole tool through the generated stubs and a loopback, with the installer
 //! beyond it.
 //!
 //! ```text
-//! pkg admit FILE     would the device take the package in FILE? changes nothing
-//! pkg install FILE   admit it, stage it and journal the decision
-//! pkg list           the staged packages, by id
-//! pkg remove ID      unstage the package whose id is ID (64 hex digits)
-//! pkg remove F.PKG   delete the staged file F.PKG, which cannot be read
-//! pkg fetch          get the package from the source SOURCE.CFG describes and
+//! azpkg admit FILE     would the device take the package in FILE? changes nothing
+//! azpkg install FILE   admit it, stage it and journal the decision
+//! azpkg list           the staged packages: name and version as their signed
+//!                    metadata says, and id
+//! azpkg remove ID      unstage the package whose id is ID (64 hex digits)
+//! azpkg remove F.AZP   delete the staged file F.AZP, which cannot be read
+//! azpkg fetch          get the package from the source SOURCE.CFG describes and
 //!                    install it, as install does
-//! pkg update FILE    stage the whole-system update in FILE (a bundle, or a delta
+//! azpkg update FILE    stage the whole-system update in FILE (a bundle, or a delta
 //!                    against the running slot's set) into the inactive slot
-//! pkg fetch-update   the same for a bundle the installer gets from the source
+//! azpkg fetch-update   the same for a bundle the installer gets from the source
 //!                    SOURCE.CFG describes
-//! pkg outdated       ask the source for its signed index and print, per staged
+//! azpkg outdated       ask the source for its signed index and print, per staged
 //!                    package, the installed and the available version and
 //!                    where it stands (behind, below its security floor)
-//! pkg upgrade [NAME | --all]
+//! azpkg upgrade [NAME | --all]
 //!                    the same, then install the newer version the index lists
 //!                    for NAME (or for every package that is behind) through the
 //!                    signed install path, in place of the staged one
 //! ```
 
-use crate::{id_words, io, name_words, staged_file_words, standing, status, step, step_of, StepName, words_id, words_staged_file, write_version, words_name, IdlError, PackagesCall, PkgMem, Cap, READS};
+use crate::{id_words, io, name_words, staged_file_words, LISTED_VERIFIED, standing, status, step, step_of, StepName, words_id, words_staged_file, write_version, words_name, IdlError, PackagesCall, PkgMem, Cap, READS};
 use core::fmt::Write;
 
 /// Usage line.
 pub const USAGE: &str =
-    "usage: pkg admit FILE | install FILE | fetch | list | remove ID or FILE.PKG | update FILE | fetch-update | outdated | upgrade [NAME | --all]\n";
+    "usage: azpkg admit FILE | install FILE | fetch | list | remove ID or FILE.AZP | update FILE | fetch-update | outdated | upgrade [NAME | --all]\n";
 
 /// Staged packages one `list` prints at most.
 #[cfg(feature = "azos_limits")]
@@ -53,7 +54,7 @@ pub enum Cmd<'a> {
     List,
     /// `remove ID`.
     Remove([u8; 32]),
-    /// `remove FILE.PKG`: a staged file that cannot be read, by the words of its name.
+    /// `remove FILE.AZP`: a staged file that cannot be read, by the words of its name.
     Discard([u64; 4]),
     /// `update FILE`.
     Update(&'a [u8]),
@@ -96,7 +97,7 @@ fn unreadable_file(out: &mut dyn Write, r: &[u64; 4]) -> core::fmt::Result {
     match words_staged_file(&[0, 0, r[2], 0]) {
         Some(name) if r[0] == status(step::IO, io::STAGED) => {
             let name = core::str::from_utf8(&name).unwrap_or("?");
-            writeln!(out, "{name} cannot be read: nothing is installed or removed while it is staged (pkg remove {name})")
+            writeln!(out, "{name} cannot be read: nothing is installed or removed while it is staged (azpkg remove {name})")
         }
         _ => Ok(()),
     }
@@ -109,8 +110,8 @@ pub fn parse<'a>(args: &[&'a [u8]]) -> Result<Cmd<'a>, &'static str> {
         [b"install", f] => Ok(Cmd::Install(f)),
         [b"fetch"] => Ok(Cmd::Fetch),
         [b"list"] => Ok(Cmd::List),
-        [b"remove", name] if name.ends_with(b".PKG") => {
-            Ok(Cmd::Discard(staged_file_words(name).ok_or("a staged file is eight upper-case hex digits and .PKG")?))
+        [b"remove", name] if name.ends_with(b".AZP") => {
+            Ok(Cmd::Discard(staged_file_words(name).ok_or("a staged file is eight upper-case hex digits and .AZP")?))
         }
         [b"remove", id] => Ok(Cmd::Remove(hex_id(id).ok_or("an id is 64 hex digits")?)),
         [b"update", f] => Ok(Cmd::Update(f)),
@@ -288,6 +289,17 @@ fn upgrade_one<C: PackagesCall>(client: &mut C, out: &mut impl Write, name: &[u8
     Ok(true)
 }
 
+/// The rows an admitted package adds, and the deferred rows of the signed topology it fills: a fill replaces a row the
+/// owner signed, so it is named.
+fn write_rows(out: &mut impl Write, verb: &str, r: &[u64; 4]) -> core::fmt::Result {
+    let rows = crate::RowsReply::of(r[2], r[3]);
+    write!(out, "{verb}: package {:016x}, {} row(s) from row {}", r[1], rows.rows, rows.first_row)?;
+    if rows.filled != 0 {
+        write!(out, ", {} deferred row(s) filled from row {}", rows.filled, rows.first_filled)?;
+    }
+    writeln!(out)
+}
+
 /// Run `cmd`; the exit code: 0 done, 1 refused.
 pub fn run<C: PackagesCall, O: Opener>(
     cmd: &Cmd<'_>,
@@ -305,8 +317,7 @@ pub fn run<C: PackagesCall, O: Opener>(
                 unreadable_file(out, &r)?;
                 return Ok(1);
             }
-            let verb = if install { "installed" } else { "would install" };
-            writeln!(out, "{verb}: package {:016x}, {} row(s) from row {}", r[1], r[2], r[3])?;
+            write_rows(out, if install { "installed" } else { "would install" }, &r)?;
             Ok(0)
         }
         Cmd::Fetch => {
@@ -316,7 +327,7 @@ pub fn run<C: PackagesCall, O: Opener>(
                 unreadable_file(out, &r)?;
                 return Ok(1);
             }
-            writeln!(out, "installed: package {:016x}, {} row(s) from row {}", r[1], r[2], r[3])?;
+            write_rows(out, "installed", &r)?;
             Ok(0)
         }
         Cmd::Update(_) | Cmd::FetchUpdate => {
@@ -395,6 +406,7 @@ pub fn run<C: PackagesCall, O: Opener>(
             Ok((refused != 0) as i32)
         }
         Cmd::List => {
+            let mut shown = false;
             for i in 0..LIST_MAX {
                 let w = client.installed(i).map_err(Fail::Call)?;
                 if w == [0; 4] {
@@ -405,6 +417,30 @@ pub fn run<C: PackagesCall, O: Opener>(
                     writeln!(out, "the list is not complete: {} (status {:#x})", StepName(w[0]), w[0])?;
                     unreadable_file(out, &w)?;
                     return Ok(1);
+                }
+                let row = client.listed(i, 0).map_err(Fail::Call)?;
+                if step_of(row[0]) != step::ROW as usize {
+                    writeln!(out, "the list is not complete: {} (status {:#x})", StepName(row[0]), row[0])?;
+                    return Ok(1);
+                }
+                if !shown {
+                    write!(out, "PACKAGE")?;
+                    pad(out, 7, 34)?;
+                    write!(out, "VERSION")?;
+                    pad(out, 7, 26)?;
+                    writeln!(out, "ID")?;
+                    shown = true;
+                }
+                if row[0] & 0xFF_FFFF == LISTED_VERIFIED {
+                    let (name, len) = words_name(&client.listed(i, 1).map_err(Fail::Call)?);
+                    let (version, vlen) = words_name(&[row[1], row[2], row[3], 0]);
+                    write!(out, "{}", text(&name[..len]))?;
+                    pad(out, len, 34)?;
+                    write!(out, "{}", text(&version[..vlen]))?;
+                    pad(out, vlen, 26)?;
+                } else {
+                    write!(out, "(signature does not verify: {})", StepName(row[1]))?;
+                    out.write_char(' ')?;
                 }
                 hex(out, &words_id(&w))?;
                 writeln!(out)?;
@@ -424,7 +460,7 @@ pub fn run<C: PackagesCall, O: Opener>(
         Cmd::Discard(name) => {
             let r = client.remove(*name).map_err(Fail::Call)?;
             if r[0] == status(step::NOT_STAGED, READS) {
-                writeln!(out, "refused: the file reads; remove its package by its id (pkg list)")?;
+                writeln!(out, "refused: the file reads; remove its package by its id (azpkg list)")?;
                 return Ok(1);
             }
             if r[0] != 0 {

@@ -86,6 +86,20 @@ pub static CFG_NET_MASK: AtomicU32 = AtomicU32::new(0xFFFF_FF00); // 255.255.255
 /// DHCP. 1 discovers an address at boot. 0 keeps the static addresses.
 pub static CFG_NET_DHCP: AtomicU32 = AtomicU32::new(0);
 
+/// What a CONFIG.INI that does not name `dhcp` means, on a machine nobody gave an address of its own (Kconfig `NET_DHCP_DEFAULT`).
+static DHCP_UNSAID: AtomicU32 = AtomicU32::new(0);
+
+/// Set by the kernel before it reads the settings, so that a machine with no CONFIG.INI follows it too.
+pub fn cfg_set_dhcp_default(on: bool) {
+    DHCP_UNSAID.store(on as u32, Ordering::Release);
+    CFG_NET_DHCP.store(on as u32, Ordering::Release);
+}
+
+/// `net_ip` is read first: an address somebody chose is kept.
+fn dhcp_unsaid() -> u32 {
+    if CFG_NET_IP.load(Ordering::Acquire) == NET_IP_BUILT_IN { DHCP_UNSAID.load(Ordering::Acquire) } else { 0 }
+}
+
 /// The configured address only stands in for a lease: DHCP is on, and nobody chose an address of this machine's own.
 pub fn cfg_net_ip_stands_in() -> bool {
     CFG_NET_DHCP.load(Ordering::Acquire) != 0 && CFG_NET_IP.load(Ordering::Acquire) == NET_IP_BUILT_IN
@@ -134,7 +148,7 @@ static PROTECTIONS: [Protection; 7] = [
     Protection { key: "net_ip", to: Some(&CFG_NET_IP), absent: None, read: whole_ip },
     Protection { key: "net_mask", to: Some(&CFG_NET_MASK), absent: None, read: mask },
     Protection { key: "net_gateway", to: Some(&CFG_NET_GATEWAY), absent: None, read: whole_ip },
-    Protection { key: "dhcp", to: Some(&CFG_NET_DHCP), absent: Some(0), read: switch },
+    Protection { key: "dhcp", to: Some(&CFG_NET_DHCP), absent: None, read: switch },
     // One outside the tick rates of the build runs at the build's (`resolve_sched_hz`).
     Protection { key: "sched_hz", to: None, absent: None, read: whole_u32 },
 ];
@@ -354,6 +368,7 @@ pub fn cfg_apply_from(look_up: impl Fn(&[u8]) -> Result<Option<CfgVal>, ReadGave
                 None => { refused |= bit; None }
             },
             Ok(None) if lost & bit != 0 => { refused |= bit; None }
+            Ok(None) if p.key == "dhcp" => Some(dhcp_unsaid()),
             Ok(None) => p.absent,
             Err(ReadGaveUp) => { refused |= before & bit; None }
         };

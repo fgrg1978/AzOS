@@ -5,7 +5,7 @@
 use crate::*;
 use azos_tpm::tpm::{
     Adopted, StartupType, CHAIN_ATTRS, CHAIN_BYTES, CHAIN_INDEX, COUNTER_ATTRS, COUNTER_BYTES, COUNTER_INDEX, FLOOR_ATTRS, FLOOR_INDEX,
-    FLOOR_MAX, ORDINARY_ATTRS, SECRET_ATTRS, SECRET_BYTES, SECRET_INDEX, UNDELETABLE_ATTRS,
+    FLOOR_BITS, ORDINARY_ATTRS, SECRET_ATTRS, SECRET_BYTES, SECRET_INDEX, UNDELETABLE_ATTRS,
 };
 use azos_tpm::Error;
 use crate::fake::Dyn;
@@ -528,11 +528,11 @@ fn floor_raise_unwritten_and_overflow() {
     r.dev.borrow_mut().expect(NV_READ8, "80 01 00 00 00 0A 00 00 01 4A");
     r.dev.borrow_mut().expect(&nv_set_bits_cmd(0x2B), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
     assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], 0x2B), Ok(0x2B));
-    // FLOOR_MAX is the last bit (the limit tools/sign/sign_ota.py enforces at signing). The next has none, nothing reaches the wire, and an image signed above it cannot raise the floor.
+    // The last bit of the index. The next has none, and nothing reaches the wire.
     r.dev.borrow_mut().expect(NV_READ8, "80 01 00 00 00 0A 00 00 01 4A");
-    r.dev.borrow_mut().expect(&nv_set_bits_cmd(FLOOR_MAX), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
-    assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], FLOOR_MAX), Ok(FLOOR_MAX));
-    assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], FLOOR_MAX + 1), Err(Error::BadArgument));
+    r.dev.borrow_mut().expect(&nv_set_bits_cmd(FLOOR_BITS), &format!("80 02 00 00 00 13 00 00 00 00 {SESSION_RSP_TAIL}"));
+    assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], FLOOR_BITS), Ok(FLOOR_BITS));
+    assert_eq!(t.floor_raise(FLOOR_INDEX, &[0xAA, 0xBB], FLOOR_BITS + 1), Err(Error::BadArgument));
     r.assert_clean();
 }
 
@@ -1017,6 +1017,47 @@ fn salted_transcript_checks_before_release() {
         assert_eq!(out, if tamper { [0; 32] } else { secret_bytes(0) });
         rig.assert_clean();
     }
+}
+
+/// The x coordinate the scalar `01..01` and the primary of salted.vec agree on.
+static SALT_SHARED_X: [u8; 32] = [
+    0x55, 0x0f, 0x47, 0x10, 0x03, 0xf3, 0xdf, 0x97, 0xc3, 0xdf, 0x50, 0x6a, 0xc7, 0x97, 0xf6, 0x72,
+    0x1f, 0xb1, 0xa1, 0xfb, 0x7b, 0x8f, 0x6f, 0x83, 0xd2, 0x24, 0x49, 0x8a, 0x65, 0xc8, 0x8e, 0x24,
+];
+
+/// Whether 8 bytes in a row of `secret` lie on the stack between this call and `above`, an address in a caller's frame.
+#[inline(never)]
+fn on_stack(secret: &[u8; 32], above: usize) -> bool {
+    let here = 0u8;
+    let low = core::ptr::from_ref(std::hint::black_box(&here)) as usize;
+    // SAFETY: from a live local of this thread up to another: its own stack mapping.
+    let at = |a: usize| unsafe { (a as *const u8).read_volatile() };
+    (low..above - 8).any(|a| secret.chunks_exact(8).any(|c| c.iter().enumerate().all(|(i, b)| at(a + i) == *b)))
+}
+
+/// Out of line, so the session's frames lie below the caller's.
+#[inline(never)]
+fn shared_x_seen_in_session<T: azos_tpm::Transport>(t: &mut Tpm<T>, above: usize) -> Result<bool, Error> {
+    let mut draw = 0;
+    t.with_salted(&mut |b| { draw += 1; b.fill(draw); true }, |_| Ok(on_stack(&SALT_SHARED_X, above)))
+}
+
+/// While a session runs, the agreement that salted it is gone from the frame that made it.
+///
+/// **Mutant** `tpm-agreement-outlives-salt`.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "an unoptimised build's frames are not the kernel's; the gate runs --release")]
+fn shared_secret_gone_in_session() {
+    let (mut t, rig) = rig(Kind::Direct, 0);
+    for (command, response) in salted_pairs().iter().take(3) {
+        rig.dev.borrow_mut().script.push_back((command.clone(), response.clone()));
+    }
+    let flush = salted_pairs().swap_remove(6);
+    rig.dev.borrow_mut().script.push_back(flush);
+    let above = 0u8;
+    let above = core::ptr::from_ref(std::hint::black_box(&above)) as usize;
+    assert_eq!(shared_x_seen_in_session(&mut t, above), Ok(false), "the shared x is on the stack during the session");
+    rig.assert_clean();
 }
 
 const BASE_Y: &str = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";

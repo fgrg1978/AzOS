@@ -129,6 +129,237 @@ config BLK_FUA
       Cost: nothing in RAM. An fsync is still never implied by a write: the
       flush (or the FUA run) is made by the fsync, not by the writes before it.
 
+config BLK_CMD_BUDGET_MS
+    int "Longest an NVMe or SATA read or write may take in the device (ms)"
+    range 100 300000
+    default 500 if RT_HARD
+    default 5000 if RT_MIXED
+    default 30000
+    help
+      crates/drivers/block/src/{nvme,ahci}.rs: how long a started read, write
+      or NVMe discard may stay unanswered. NVMe then asks the controller to
+      abort the command and gives it at most one second more; a command that
+      outlives that, and any late SATA command, resets the controller
+      (BLK_LATCH_RESETS_SPENT). The caller gets a timeout error.
+      A disk that recovers a bad sector by itself is silent for seconds, and
+      a deep queue makes the last command wait for all the others: 30 s is
+      what Linux gives. A hard real-time system cannot stand behind a disk
+      that long, so it says sooner that the disk failed.
+      virtio-blk has its own budget (500 ms: its device is the host).
+
+      Cost: none until a device stops answering.
+
+config BLK_FLUSH_BUDGET_MS
+    int "Longest an NVMe or SATA cache flush may take in the device (ms)"
+    range 100 600000
+    default 2000 if RT_HARD
+    default 20000 if RT_MIXED
+    default 60000
+    help
+      As BLK_CMD_BUDGET_MS, for a flush, which writes the whole volatile
+      cache back, and for a SATA TRIM.
+
+config BLK_RETRIES
+    int "Times a failed block request is started again (0-10)"
+    range 0 10
+    default 1 if RT_HARD
+    default 5
+    help
+      crates/drivers/block/src/queue.rs: a command that failed in a way the
+      device says may pass (an NVMe status without Do Not Retry, an
+      interface CRC error of a SATA link, a command that was in a
+      controller when it was reset) is started again, by itself and not
+      merged with its neighbours, at most this many times, before the
+      request's deadline and within the budgets of that many commands. A
+      timeout and a status with Do Not Retry are never retried. 0: the first
+      failure is the request's.
+
+      Cost: two words per request slot.
+
+config BLK_LATCH_RESETS_SPENT
+    bool "Give a disk up for good once its resets of the window are spent"
+    default n
+    help
+      crates/drivers/api/src/recovery.rs (`Latch`), for virtio-blk, NVMe and
+      AHCI. n: a disk that stops answering is reset every time a command
+      runs out of budget, and is given up until reboot when a reset fails,
+      when it comes back as another disk, or after BLK_LATCH_RESETS_IN_ROW
+      resets with no command completed between them. y: DEVICE_TIMEOUT_RESETS
+      resets within DEVICE_TIMEOUT_WINDOW_S, and the timeout after them gives it up, as for a
+      network or USB host controller: a system with another disk to go on
+      from may prefer that to one that answers now and then.
+
+      Cost: none.
+
+config BLK_LATCH_RESETS_IN_ROW
+    int "Resets in a row, with nothing completed, before a disk is given up (1-10)"
+    range 1 10
+    default 1 if RT_HARD
+    default 3
+    help
+      crates/drivers/api/src/recovery.rs (`Latch::ResetsInRow`). A disk that
+      comes back from every reset and then answers nothing costs each caller
+      the whole budget of its command (BLK_CMD_BUDGET_MS). After this many
+      resets without one command completed since the first, the timeout that
+      follows gives the disk up until reboot, with a record (`block-timeout`,
+      action 5), and every later request fails at once. One completed
+      command sets the count back to zero. Not used with
+      BLK_LATCH_RESETS_SPENT, which counts since boot.
+
+      Cost: a byte per disk, read as each command completes.
+
+config BLK_DATA_DISKS
+    int "Disks driven beside the boot disk (0-15)"
+    range 0 15
+    default 0 if HWCLASS_EMBEDDED
+    default 7 if HWCLASS_SERVER
+    default 3
+    help
+      crates/drivers/block/src/{registry,data_disks}.rs: a disk that is not
+      the boot disk is driven through a request queue of its own, and each
+      of its GPT partitions is known by its GUID. A program reaches one only
+      with the grant `block.gpt.<GUID>` of the signed topology. A disk with
+      no GPT is not driven: nothing on it has a name (BLK_INSTALL_TARGET
+      keeps a blank one for an installer). 0: only the boot disk.
+
+      Cost: per disk, NR_CPUS * BLK_QUEUE_DEPTH request slots and the names
+      of its partitions; nothing on the boot disk's path.
+
+config BLK_INSTALL_TARGET
+    # cargo-feature: blk-install-target
+    bool "An installer may ask for a blank disk"
+    depends on BLK_DATA_DISKS != 0
+    default n
+    help
+      crates/drivers/block/src/install.rs, kernel/src/boot/install_target.rs:
+      for the medium that installs the system. A disk with nothing written on
+      it has no GUID a signed row could name, so the installer's row
+      (INSTALL.ELF, USERSPACE_INSTALL, which holds `block.install_target`) may see such disks
+      and ask for one, by where it is and its serial number or WWN. The kernel shows that disk and a code
+      on the trusted screen (HMI_TRUSTED_PLANE, or the board's UART), and it
+      opens, for that row alone, when the person at the machine types the
+      code with Ctrl and Alt held on an accepted keyboard: a machine with no
+      keyboard cannot install. The boot disk is never offered. A disk with
+      any data in its first MiB or its last 34 blocks is what
+      BLK_INSTALL_USED says. When the installer is done the kernel reads the
+      new table, and its partitions are reached by their GUIDs like any other's. n: a blank
+      disk is not used at all.
+
+      Cost: a disk without a partition table has its first MiB read when it
+      is found; one name per data disk.
+
+choice
+    prompt "A disk that already has data, asked for by an installer"
+    depends on BLK_INSTALL_TARGET
+    default BLK_INSTALL_USED_NEVER if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default BLK_INSTALL_USED_SEPARATE
+    help
+      crates/drivers/block/src/install.rs (`UsedRule`): what it takes to lose
+      what is on a disk. The default comes from the security level; a value
+      weaker than that default is said at boot and recorded. In every one the
+      person answers on the trusted screen, and a disk the kernel has a volume
+      or its swap on is not touched.
+
+    config BLK_INSTALL_USED_SEPARATE
+        bool "Refused until a separate erase is confirmed"
+        help
+          Two questions, each with its own code: may all of it be erased, and
+          then, about a blank disk, may the system be installed on it. The
+          default of General and Hardened.
+
+    config BLK_INSTALL_USED_ONE_YES
+        bool "One confirmation erases and installs"
+        help
+          One question that says both, and one code. For a bench where many
+          disks are written: a person who answers without reading loses the
+          data. Weaker than every level's default.
+
+    config BLK_INSTALL_USED_NEVER
+        bool "Empty disks only"
+        help
+          A disk with data is neither written nor erased, whoever asks: it is
+          emptied elsewhere. The default where the device can be touched
+          (Separation, Confidential).
+
+endchoice
+
+config BLK_INSTALL_USED_WEAKER
+    def_bool SECURITY_WEAKER_BLK_INSTALL_USED_ONE_YES || SECURITY_WEAKER_BLK_INSTALL_USED_NEVER
+
+config BLK_ERASE_DEVICE
+    bool "An installer's erase uses the disk's own erase command"
+    depends on BLK_INSTALL_TARGET
+    default y
+    help
+      crates/drivers/block/src/own_erase.rs: once a person said that all of a
+      disk may be erased, the disk is told to do it itself, with what it says
+      it has: NVMe Sanitize (block erase, else crypto erase) or a Format with
+      user data erase, SATA SANITIZE DEVICE (block erase, else crypto
+      scramble). That reaches the blocks a flash disk moved elsewhere, which
+      no write does. A command that would reach another namespace of the same
+      disk is not used, nor an overwrite, which takes hours. The disk is not
+      believed: some of what it held is read before and looked for after. If
+      it has no such command, it fails, or something is still there, zeros go
+      over its tables and the heads of its file systems, and the console, the
+      installer and the record say that it was only that. n: always those
+      zeros alone.
+
+      Cost: the installer waits for it, seconds on a flash disk; one page of
+      memory for each NVMe controller. The SATA security erase is not used: it
+      needs a password on the disk, which a power cut leaves locked.
+
+config BLK_ERASE_QUIET_MIN
+    int "A disk's own erase that shows no step forward is given up (minutes, 1-1440)"
+    range 1 1440
+    default 60
+    help
+      crates/drivers/block/src/own_erase.rs: how long the disk may show the
+      same progress, or answer nothing. An NVMe Format shows none until it
+      ends, so this is the longest one may take. A disk given up like this may
+      still be at it and then refuses the zeros too: it stays a used one, and
+      asking for the erase again waits for the same erase. Only with
+      BLK_ERASE_DEVICE.
+
+      Cost: none.
+
+config BLK_INSTALL_ASK_S
+    int "Seconds to answer for the installer's disk (10-600)"
+    range 10 600
+    default 120
+    help
+      kernel/src/boot/install_target.rs: how long the disk and its code stay
+      on the trusted screen. When it runs out the answer is no, and the
+      installer may ask again. Only with BLK_INSTALL_TARGET.
+
+      Cost: none.
+
+config INSTALL_IMAGE_PARTITION
+    string "GPT GUID of the system's image on the installation medium"
+    default "c01d7628-e296-5ad0-864a-a2ffae5c833e"
+    help
+      userspace/services/install (INSTALL.ELF, USERSPACE_INSTALL): the
+      partition it copies to the new disk, and the only one it may read
+      (`block.gpt.<GUID>`, READ). It is not the partition the medium was
+      started from: that one is mounted and changes as it runs, and it holds
+      what this machine wrote. The default is the GUID that
+      `tools/image/make_parted_disk.py --gpt --id install --vol` gives its
+      second partition, as `make build` does for a UEFI machine. Text that is
+      no GUID does not build.
+
+config INSTALL_SWAP_MIB
+    int "Swap on an installed disk (MiB, 1-65536)"
+    range 1 65536
+    default 1024 if USE_SERVER
+    default 256
+    help
+      userspace/services/install: the size of the swap partition INSTALL.ELF
+      makes, with the GUID MM_SWAP_PARTITION. Read only with
+      USERSPACE_INSTALL and MM_SWAP_BACKEND_PARTITION: a build that does not
+      swap to a partition makes none. A disk with no room for it, the system
+      and the machine's records is refused before anybody is asked.
+
+      Cost: that much of the disk.
+
 config FS_DISCARD_RUNS
     int "Free runs gathered before FAT32 issues a discard (2-64)"
     range 2 64
@@ -250,6 +481,63 @@ config BLK_IOSCHED_RT_DEADLINE
       ordinary requests.
 
 endchoice
+
+config BLK_DEVICE_PRIORITY
+    bool "Tell the disk which request is urgent"
+    depends on BLK_IOSCHED_RT_DEADLINE
+    default y
+    help
+      crates/drivers/block/src/nvme.rs, ahci.rs: the order of the request
+      layer ends where the device's own queue begins, and there a durable
+      record waited behind every command already sent. With this a request
+      of the real-time class goes before them, where the disk says it can:
+      on an NVMe controller with weighted arbitration (CAP.AMS) the last
+      I/O queue is created with the urgent priority and only such requests
+      use it; on a SATA disk that takes a priority with a queued command
+      (IDENTIFY word 76 bit 12) they carry the high one, and one command
+      slot is kept for them. What the disk says is read, never assumed: on
+      any other nothing changes, and the boot line says `urgent=in turn`.
+      Which request is urgent is the kernel's to say, not a program's.
+
+      Cost, on such a disk only: the command slots of one NVMe queue, or
+      one slot of a SATA disk, are not available to ordinary requests.
+
+config NVME_SLEEP_CEILING_US
+    int "NVMe: longest wait for a controller that sleeps (us, 0-1000000)"
+    range 0 1000000
+    default 0 if RT_HARD || RT_MIXED
+    default 100000 if USE_DESKTOP || USE_IOT_HMI
+    default 0
+    help
+      crates/drivers/block/src/nvme.rs (`power_transitions`,
+      crates/drivers/nvme): an idle NVMe controller goes to a power state in
+      which it serves nothing, by itself (Autonomous Power State
+      Transition), and the first command after that waits for it to wake.
+      It is given only the states whose entry and exit together last at most
+      this long, by what the controller says of them, and sleeps after 50
+      times as long without a command. A state that does not say how long it
+      takes is not used. 0: it is not told to sleep, the default where a
+      deadline is the machine's (RT_HARD, RT_MIXED), on a server and
+      wherever no battery is spent. A controller that had to be reset
+      is not told again until the machine restarts: some stop answering in
+      their deepest state.
+
+      Cost: the wake-up of the first command after a pause.
+
+config AHCI_LINK_SLEEP
+    bool "SATA: the link sleeps while the disk is idle"
+    default n if RT_HARD
+    default y if USE_DESKTOP || USE_IOT_HMI
+    default n
+    help
+      crates/drivers/block/src/ahci.rs (`let_link_sleep`): the HBA puts the
+      link to the disk in the Partial state whenever the port has no
+      command, where the HBA (CAP.SALP) and the disk (IDENTIFY word 76
+      bit 9) both can. Waking takes 10 us at most. The deeper Slumber
+      (10 ms) is never used. After a reset of the link or the HBA it stays
+      awake until the machine restarts.
+
+      Cost: the wake-up of the link on the first command after a pause.
 
 config IORING_ASYNC
     bool "io_ring data entries are queued: no file or block work in a submit"

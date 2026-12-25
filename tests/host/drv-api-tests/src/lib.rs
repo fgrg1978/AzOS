@@ -26,22 +26,47 @@ mod durability_tests {
     }
 }
 
+/// What a disk says it is goes before a person: nothing that is not plain text passes, and two disks never share a digest for a field that differs.
 #[cfg(test)]
-mod block_badge_tests {
-    use azos_devif::block::PARTS;
-    use azos_drv_api::block::partition_of_badge;
+mod disk_name_tests {
+    use azos_drv_api::block::{DiskId, DiskName, DiskPath, IdKind};
 
+    /// Mutation: drop the printable test in `DiskId::serial` (an escape sequence reaches the trusted screen).
     #[test]
-    fn badge_n_plus_one_is_partition_n() {
-        assert_eq!(partition_of_badge(1), Some(0));
-        assert_eq!(partition_of_badge(PARTS), Some(PARTS - 1));
+    fn serial_is_plain_text() {
+        let id = DiskId::serial(b"  WD-12 34\0\0\0\0\0\0\0\0\0\0").unwrap();
+        assert_eq!((id.kind(), id.as_bytes(), id.to_string().as_str()), (IdKind::Serial, &b"WD-12 34"[..], "serial WD-12 34"));
+        assert_eq!(DiskId::serial(&[b' '; 20]), None);
+        assert_eq!(DiskId::serial(&[0; 20]), None);
+        assert_eq!(DiskId::serial(b"WD\x1b[2J              "), None);
+        assert_eq!(DiskId::serial(b"WD\0hidden           "), None);
+        assert_eq!(DiskId::serial(b"01234567890123456789").unwrap().as_bytes().len(), 20);
     }
 
     #[test]
-    fn the_whole_medium_and_a_badge_past_the_table_name_no_partition() {
-        assert_eq!(partition_of_badge(0), None);
-        assert_eq!(partition_of_badge(PARTS + 1), None);
-        assert_eq!(partition_of_badge(u32::MAX), None);
+    fn zero_wwn_is_none() {
+        assert_eq!(DiskId::wwn(&[0x50, 0, 0xc5, 0, 1, 2, 3, 0xff]).unwrap().to_string(), "wwn 5000c500010203ff");
+        assert_eq!(DiskId::wwn(&[0; 16]), None);
+        assert_eq!(DiskId::wwn(&[1; 21]), None);
+    }
+
+    /// Mutation: leave the path out of `DiskName::digest`.
+    #[test]
+    fn every_field_moves_digest() {
+        let (a, b) = (DiskId::serial(b"A                   ").unwrap(), DiskId::serial(b"B                   ").unwrap());
+        let pci = |function, port| DiskPath::Pci { function, port };
+        let usb = |controller, port, route| DiskPath::Usb { controller, port, route, unit: 0 };
+        let second = DiskPath::Usb { controller: 0, port: 1, route: 0x18, unit: 1 };
+        let names = [(pci(0x18, None), a), (pci(0x18, None), b), (pci(0x18, Some(0)), a), (pci(0x18, Some(1)), a), (pci(0x19, None), a), (DiskPath::Mmio(0x18), a),
+            (usb(0, 1, 0x18), a), (second, a), (usb(1, 1, 0x18), a), (usb(0, 2, 0x18), a), (usb(0, 1, 0x19), a),
+            (pci(0x18, None), DiskId::wwn(b"A").unwrap())];
+        let mut digests: Vec<u64> = names.iter().map(|&(path, id)| DiskName { path, id }.digest()).collect();
+        digests.sort();
+        digests.dedup();
+        assert_eq!(digests.len(), names.len());
+        assert_eq!(pci(0x0118, Some(2)).to_string(), "pci 01:03.0 port 2");
+        assert_eq!((usb(0, 3, 0).to_string(), usb(1, 2, 0x41).to_string()), ("usb 0 port 3".into(), "usb 1 port 2.1.4".into()));
+        assert_eq!(second.to_string(), "usb 0 port 1.8.1 unit 1");
     }
 }
 
@@ -49,7 +74,7 @@ mod block_badge_tests {
 #[cfg(test)]
 mod recovery_tests {
     use azos_drv_api::block::StallClock;
-    use azos_drv_api::recovery::{set_sink, Action, Class, Recovery, TxWatch, Verdict};
+    use azos_drv_api::recovery::{set_sink, Action, Class, Latch, Recovery, TxWatch, Verdict};
     use std::cell::RefCell;
 
     thread_local! {
@@ -70,24 +95,32 @@ mod recovery_tests {
         wedged: bool,
         stays_wedged: bool,
         resets: u32,
+        /// It comes back from a reset and still answers nothing.
+        mute: bool,
+        now_s: u32,
     }
 
     impl FakeDev {
         fn new(budget: u8) -> Self {
-            FakeDev { policy: Recovery::new(Class::Block, "fake", budget), wedged: false, stays_wedged: false, resets: 0 }
+            Self::with(Recovery::new(Class::Block, "fake", budget, 0))
+        }
+        fn with(policy: Recovery) -> Self {
+            FakeDev { policy, wedged: false, stays_wedged: false, resets: 0, mute: false, now_s: 0 }
         }
         fn command(&mut self, sector: u64) -> Result<(), &'static str> {
             if self.policy.dead() {
                 return Err("dead");
             }
             if !self.wedged {
+                self.policy.answered();
                 return Ok(());
             }
-            match self.policy.timed_out(sector, 500) {
+            match self.policy.timed_out(sector, 500, self.now_s) {
                 Verdict::Reset => {
                     self.resets += 1;
                     self.wedged = self.stays_wedged;
                     self.policy.reset_done(!self.wedged, sector, 500);
+                    self.wedged |= self.mute;
                 }
                 Verdict::Latch => {}
                 Verdict::Handled => {}
@@ -124,8 +157,55 @@ mod recovery_tests {
         assert_eq!(records(), vec![(Class::Block, Action::Reset, 1, 500), (Class::Block, Action::Latched, 2, 500)]);
     }
 
+    /// `Latch::ResetsInRow`, the rule of block devices. Canary `latch-after-one-canary`: the rule is the counted one.
+    /// Mutation: let the count wrap in `timed_out` (it is 44 after 300 resets).
     #[test]
-    fn the_budget_counts_resets_per_boot() {
+    fn a_disk_that_every_reset_cures_is_never_given_up() {
+        set_sink(sink);
+        let mut d = FakeDev::with(Recovery::with_latch(Class::Block, "fake", Latch::ResetsInRow(1)));
+        for s in 0..300 {
+            d.wedged = true;
+            assert_eq!(d.command(s), Err("timeout"));
+            assert!(d.policy.live(), "given up after {s} resets");
+            assert_eq!(d.command(s), Ok(()));
+        }
+        assert_eq!((d.resets, d.policy.resets()), (300, 255));
+        // One that does not come back is.
+        (d.wedged, d.stays_wedged) = (true, true);
+        assert_eq!(d.command(7), Err("timeout"));
+        assert!(d.policy.dead());
+        assert_eq!(records().last(), Some(&(Class::Block, Action::ResetFailed, 7, 500)));
+    }
+
+    /// Canary `latch-row-kept-canary`: a completed command does not set the count back (the third round latches early).
+    /// Mutation: never latch on the count (a mute disk is reset for ever).
+    #[test]
+    fn a_disk_that_answers_only_its_resets_is_given_up() {
+        set_sink(sink);
+        let mut d = FakeDev::with(Recovery::with_latch(Class::Block, "fake", Latch::ResetsInRow(3)));
+        for round in 0..3 {
+            (d.wedged, d.mute) = (true, true);
+            for _ in 0..3 {
+                assert_eq!(d.command(1), Err("timeout"));
+                assert!(d.policy.live(), "round {round}");
+            }
+            // One command completes: the count starts again.
+            (d.wedged, d.mute) = (false, false);
+            assert_eq!(d.command(1), Ok(()));
+        }
+        assert_eq!(d.resets, 9);
+        (d.wedged, d.mute) = (true, true);
+        for s in 0..4 {
+            assert_eq!(d.command(s), Err("timeout"));
+        }
+        assert_eq!(d.resets, 12, "the fourth timeout in a row does not reset");
+        assert!(d.policy.dead());
+        assert_eq!(d.command(9), Err("dead"), "nobody waits for it any more");
+        assert_eq!(records().last(), Some(&(Class::Block, Action::Latched, 3, 500)));
+    }
+
+    #[test]
+    fn window_zero_counts_the_boot() {
         set_sink(sink);
         let mut d = FakeDev::new(0);
         d.wedged = true;
@@ -144,6 +224,38 @@ mod recovery_tests {
         assert_eq!(r.iter().filter(|e| e.1 == Action::Latched).count(), 2, "{r:?}");
     }
 
+    /// **Mutation.** Compare with `<=`, keep the newest instead of the oldest out, or ignore `interval`.
+    #[test]
+    fn window_moves_with_the_clock() {
+        let (mut at, mut n) = ([0u64; 3], 0u8);
+        let mut ask = |most, interval, now| azos_common::window::charge(&mut at, &mut n, most, interval, now);
+        assert_eq!(ask(0, 10, 0), None);
+        assert_eq!((ask(2, 10, 0), ask(2, 10, 4), ask(2, 10, 9)), (Some(1), Some(2), None));
+        assert_eq!(ask(2, 10, 10), Some(2), "the one at 0 is out");
+        assert_eq!(ask(2, 10, 13), None);
+        assert_eq!(ask(2, 10, 100), Some(1));
+        assert_eq!((ask(9, u64::MAX, 1 << 40), ask(9, u64::MAX, 1 << 41), ask(9, u64::MAX, 1 << 42)), (Some(2), Some(3), None));
+    }
+
+    /// A NIC that a reset cures once a month is not given up in its second year; one that needs two within the hour is.
+    /// Canary `recovery-per-boot-canary`: the count is the boot's, whatever the window.
+    #[test]
+    fn far_faults_never_add_up() {
+        set_sink(sink);
+        let mut d = FakeDev::with(Recovery::new(Class::Net, "fake", 1, 3600));
+        for month in 0..24 {
+            d.now_s = month * 2_592_000;
+            d.wedged = true;
+            assert_eq!(d.command(1), Err("timeout"));
+            assert!(d.policy.live(), "given up in month {month}");
+        }
+        d.now_s += 3599;
+        d.wedged = true;
+        assert_eq!(d.command(2), Err("timeout"));
+        assert!(d.policy.dead(), "the second within the hour");
+        assert_eq!(d.resets, 24);
+    }
+
     #[test]
     fn a_reset_that_does_not_bring_the_device_back_latches_dead() {
         set_sink(sink);
@@ -159,25 +271,25 @@ mod recovery_tests {
     #[test]
     fn a_reset_in_progress_is_handled_once_and_a_latch_is_final() {
         set_sink(sink);
-        let p = Recovery::new(Class::Net, "fake", 1);
-        assert_eq!(p.timed_out(3, 10), Verdict::Reset);
+        let p = Recovery::new(Class::Net, "fake", 1, 0);
+        assert_eq!(p.timed_out(3, 10, 0), Verdict::Reset);
         assert!(p.resetting() && !p.live() && !p.dead());
-        assert_eq!(p.timed_out(3, 10), Verdict::Handled);
+        assert_eq!(p.timed_out(3, 10, 0), Verdict::Handled);
         p.reset_done(true, 3, 10);
         assert!(p.live());
         assert!(p.latch());
         assert!(!p.latch(), "only the first latch is the one that latched");
-        assert_eq!(p.timed_out(4, 10), Verdict::Handled);
+        assert_eq!(p.timed_out(4, 10, 0), Verdict::Handled);
         assert_eq!(records(), vec![(Class::Net, Action::Reset, 3, 10)]);
     }
 
     #[test]
     fn one_of_many_racing_callers_gets_the_reset() {
-        let p = std::sync::Arc::new(Recovery::new(Class::Block, "fake", 1));
+        let p = std::sync::Arc::new(Recovery::new(Class::Block, "fake", 1, 0));
         let hs: Vec<_> = (0..8)
             .map(|_| {
                 let p = p.clone();
-                std::thread::spawn(move || p.timed_out(0, 0))
+                std::thread::spawn(move || p.timed_out(0, 0, 0))
             })
             .collect();
         let v: Vec<Verdict> = hs.into_iter().map(|h| h.join().unwrap()).collect();

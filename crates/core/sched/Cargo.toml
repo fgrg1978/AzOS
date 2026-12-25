@@ -246,6 +246,8 @@ tid-stamp-canary = []
 tid-reuse-gen-canary = []
 donation-stale-slot-canary = []
 rodata-exec-canary = []
+# Text of an image marked for landing pads is mapped without the check.
+user-bti-unguarded-canary = []
 # An exec from a thread that is not the leader drops the thread's mask and the
 # signals sent to it alone, instead of giving them to the leader that runs the
 # image (signal_state::carry). Gate rows: LXHELLO's `exec-sig:` checks.
@@ -423,6 +425,9 @@ pin-reserved-canary = []
 # Gate canary, never in a build: a task that declares itself is not booked as the declared task running on its hart, so nothing charges it
 # (`rt::declare`; ktest `a_self_declared_spinner_is_demoted_and_cannot_declare_again`).
 rt-self-declare-unowned-canary = []
+# Gate canary, never in a build: `SYS_SCHEDCTL` asks for a place on the caller's own CPU alone (ntest
+# "rt threads fill every cpu at the first call").
+rt-admit-own-cpu-canary = []
 # An overrun demotes every declared task of the hart, not the one that ran over.
 rt-demote-band-canary = []
 # The response-time analysis admits every declared set.

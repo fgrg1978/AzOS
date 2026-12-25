@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Vectors 0..31 are architectural exceptions (SDM Vol. 3A, Table 6-1). One IDT, every CPU.
 
+use azos_arch_api::FaultKind;
+
 pub const VECTORS: usize = 256;
 pub const FIRST_INTERRUPT: usize = 32;
 
@@ -71,22 +73,44 @@ pub fn vector_name(vector: usize) -> &'static str {
     EXCEPTION_NAMES.get(vector).copied().unwrap_or("interrupt")
 }
 
+/// #CP: why, in the low 15 bits. The others are the shadow stack's.
+const CP_ENDBRANCH: u64 = 3;
+
+/// What a ring-3 fault was. `None`: the machine's fault, not the task's.
+pub const fn fault_kind(vector: usize, error_code: u64) -> Option<FaultKind> {
+    Some(match vector {
+        DF | MC => return None,
+        BP | DB => FaultKind::Debug,
+        AC => FaultKind::Alignment,
+        GP | SS | NP => FaultKind::Access,
+        DE | MF | XM => FaultKind::Arithmetic,
+        CP if error_code & 0x7fff == CP_ENDBRANCH => FaultKind::LandingPad,
+        CP => FaultKind::ShadowStack,
+        _ => FaultKind::Instruction,
+    })
+}
+
 /// CPU pushes an error code. Every other stub pushes a dummy 0 so the frame has one shape.
 pub const fn has_error_code(vector: usize) -> bool {
     matches!(vector, DF | TS | NP | SS | GP | PF | AC | CP | VC | SX)
 }
 
-// #DF, NMI and #MC can arrive on a stack that cannot be trusted, so each gets its own IST.
+// #DF, NMI and #MC can arrive on a stack that cannot be trusted, so each gets its own IST. So can #DB: `mov ss` holds a
+// data breakpoint back until after the next instruction, and when that is `syscall` the trap lands in ring 0 on ring 3's RSP (CVE-2018-8897).
 pub const IST_DOUBLE_FAULT: u8 = 1;
 pub const IST_NMI: u8 = 2;
 pub const IST_MACHINE_CHECK: u8 = 3;
-pub const IST_USED: usize = 3;
+pub const IST_DEBUG: u8 = 4;
+/// #MC's second stack. No gate names it: the handler points [`IST_MACHINE_CHECK`] at it while it is on the first.
+pub const IST_CHECK_SPARE: u8 = 5;
+pub const IST_USED: usize = 5;
 
 pub const fn ist_for(vector: usize) -> u8 {
     match vector {
         DF => IST_DOUBLE_FAULT,
         NMI => IST_NMI,
         MC => IST_MACHINE_CHECK,
+        DB => IST_DEBUG,
         _ => 0,
     }
 }

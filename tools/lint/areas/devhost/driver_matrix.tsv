@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# The reference driver of each device interface (tools/lint/driver_matrix.py): interface, TAB, driver file, TAB, what runs it.
+# What runs it is `row:LABEL`, a gate row, or `test:FILE`, a host test of a suite the gate runs that names the driver.
+# In place of a driver: `service` (no device is behind the interface) or `none` (no driver in the tree), and then the reason.
+entropy	userspace/drivers/rng_drv/src/main.rs	row:aarch64 ring-3 virtio-rng
+gpio	crates/drivers/gpio/src/gpio.rs	row:ktest gpio two controllers (rv)
+i2c	crates/drivers/bus/src/i2c_k1.rs	test:tests/host/drivers-tests/src/i2c_k1_tests.rs
+spi	crates/drivers/bus/src/spi_pl022.rs	test:tests/host/drivers-tests/src/spi_pl022_tests.rs
+pwm	crates/drivers/actuator/src/pwm_k1.rs	test:tests/host/drivers-tests/src/pwm_k1_tests.rs
+motor	crates/drivers/actuator/src/pwm.rs	row:userspace: ring-3 drives motors
+sensor	crates/drivers/imu/src/chip.rs	test:tests/host/drivers-tests/src/imu_tests.rs
+adc	crates/drivers/sensor/src/ads1115.rs	test:tests/host/drivers-tests/src/lib.rs
+can	crates/drivers/bus/src/mcp2515.rs	test:tests/host/drivers-tests/src/mcp2515_tests.rs
+uart	crates/drivers/usb/src/class/cdc.rs	test:tests/host/usb-cdc-tests/src/acm.rs
+block	crates/drivers/virtio/src/virtio/blk.rs	row:ktest disk (rv)
+net	crates/drivers/virtio/src/virtio/net.rs	row:network: DHCP lease
+display	crates/drivers/display/src/ramfb.rs	row:display: ramfb on a slid kernel (rv)
+sound	crates/drivers/virtio/src/virtio/snd.rs	row:x86_64: virtio sound
+frame	none	the frames in the tree come from a virtual camera
+buzzer	userspace/drivers/buzz_drv/src/main.rs	row:drivers: buzzer
+powermon	userspace/drivers/ina_drv/src/main.rs	row:drivers: INA219 power monitor
+rtc	userspace/drivers/rtc_drv/src/main.rs	row:aarch64 ring-3 RTC
+linkkey	service	the board's link key
+power	service	the power family and the energy policy
+powerassert	service	who keeps the machine awake
+flight	service	the flight controller
+behavior	service	the behavior engine
+config	service	the configuration store
+ota	service	system updates
+time	service	the right to a real-time class
+clock	service	the wall clock
+vm	service	virtual machines
+vcpu	service	a machine's virtual CPUs
+memctl	service	volatile memory objects
+keys	service	the keystore
+volume	service	the mounted volumes
+authority	service	who may command the machine

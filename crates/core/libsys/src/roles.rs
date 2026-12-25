@@ -4,7 +4,7 @@
 
 use crate::{console_write, fs, pipe, Stream};
 use azos_abi::call_error::{IoError, TableError};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::Ordering;
 use azos_abi::cap::{targets::File, CapRef};
 pub use azos_abi::ushell::{Role, Shape};
 
@@ -31,10 +31,6 @@ fn pipe_of(role: Role) -> Option<pipe::PipeEnd> {
     }
 }
 
-/// Bytes [`read`] took of a file lent as each role, from where the spawner stood in it.
-static PLACES: [AtomicU64; ROLE_WORDS] = [const { AtomicU64::new(0) }; ROLE_WORDS];
-const ROLE_WORDS: usize = azos_abi::ushell::ROLE_GRANT as usize + azos_abi::ushell::ROLE_GRANTS as usize;
-
 /// Read what was lent as `role` (a file, or a pipe's read end), waiting for a byte. One reader at a time. The bytes read, 0 at the end. `BadHandle` when nothing readable was lent: the console has no read, so a program started on the console has no input.
 pub fn read(role: Role, buf: &mut [u8]) -> Result<usize, IoError> {
     if let Some(end) = pipe_of(role) {
@@ -42,7 +38,7 @@ pub fn read(role: Role, buf: &mut [u8]) -> Result<usize, IoError> {
     }
     match stream(role) {
         Stream::Handle(_) => {
-            let place = PLACES.get(usize::from(role.word())).ok_or(IoError::BadHandle)?;
+            let place = azos_rt_core::startup::file_cursor(role).ok_or(IoError::BadHandle)?;
             let begins = azos_rt_core::startup::role(role).map_or(0, |l| l.at);
             let done = place.load(Ordering::Relaxed);
             let n = fs::read_at(file(role)?, begins.saturating_add(done), buf)?;

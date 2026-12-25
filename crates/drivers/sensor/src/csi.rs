@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-/// MIPI CSI-2 capture. Frames are synthetic grayscale.
+/// MIPI CSI-2 capture. No board driver yet: under QEMU the frames are synthetic grayscale, on hardware the camera is never ready.
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use azos_sync::kmutex::Mutex;
@@ -10,7 +10,7 @@ pub const MAX_WIDTH: u16 = 640;
 pub const MAX_HEIGHT: u16 = 480;
 pub const DEFAULT_WIDTH: u16 = 320;
 pub const DEFAULT_HEIGHT: u16 = 240;
-/// Camera power MOSFET. Pin assignment G11.
+/// The simulated camera's supply switch.
 const CAMERA_POWER_GPIO: u32 = 11;
 /// Milliseconds to wait after power-on before the first capture.
 pub const CAMERA_WARMUP_MS: u32 = 200;
@@ -61,6 +61,7 @@ fn u8_to_fmt(v: u8) -> PixFmt {
 
 /// Turn the camera on. Wait [`CAMERA_WARMUP_MS`] before capturing.
 pub fn csi_power_on() {
+    if !azos_drv_base::ON_QEMU { return; }
     azos_drv_gpio::gpio::gpio_write(CAMERA_POWER_GPIO, 1);
     CSI_POWERED.store(true, Ordering::Release);
     azos_records::kprintln!("[CSI] Camera power ON (GPIO {})", CAMERA_POWER_GPIO);
@@ -68,6 +69,7 @@ pub fn csi_power_on() {
 
 /// Turn the camera off at the MOSFET. Draw goes to zero in ECO mode.
 pub fn csi_power_off() {
+    if !azos_drv_base::ON_QEMU { return; }
     azos_drv_gpio::gpio::gpio_write(CAMERA_POWER_GPIO, 0);
     CSI_POWERED.store(false, Ordering::Release);
     azos_records::kprintln!("[CSI] Camera power OFF");
@@ -80,6 +82,10 @@ pub fn csi_is_powered() -> bool {
 
 /// Start capture. Width and height clamp to the max; 0 selects the default.
 pub fn csi_init(width: u16, height: u16, fmt: PixFmt) {
+    if !azos_drv_base::ON_QEMU {
+        azos_records::kwarn!("[CSI] no driver for this board's camera interface: not initialized, no synthetic frame served");
+        return;
+    }
     let w = if width > MAX_WIDTH { MAX_WIDTH } else if width == 0 { DEFAULT_WIDTH } else { width };
     let h = if height > MAX_HEIGHT { MAX_HEIGHT } else if height == 0 { DEFAULT_HEIGHT } else { height };
 
@@ -89,10 +95,6 @@ pub fn csi_init(width: u16, height: u16, fmt: PixFmt) {
     CSI_FRAME_COUNT.store(0, Ordering::Relaxed);
 
     azos_drv_gpio::gpio::gpio_set_direction(CAMERA_POWER_GPIO, azos_drv_gpio::gpio::GpioDir::Output);
-
-    // ISP and CSI-2 registers need a board. Captures stay on the simulation path.
-    #[cfg(any(feature = "starfive", feature = "spacemit"))]
-    azos_records::kprintln!("[CSI] SoC ISP not driven: captures come from the simulation");
 
     csi_power_on();
 

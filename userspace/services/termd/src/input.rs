@@ -7,8 +7,7 @@ use crate::keys::{self, Mods};
 use crate::mouse::{Mouse, Sink};
 use azos_input_wire::event::*;
 use azos_input_wire::screen::{Overlay, Viewer};
-use azos_rings::region::{RingSleep, SpscRing};
-use core::sync::atomic::{AtomicU32, Ordering};
+use crate::EventRing;
 
 /// Most events one [`Input::pump`] takes, so a flood cannot starve the terminal's other work.
 pub const BATCH: usize = 128;
@@ -23,26 +22,11 @@ pub trait EventSource {
     fn drops(&self) -> u32;
 }
 
-impl EventSource for SpscRing {
-    fn pop(&mut self) -> Option<u64> {
-        match self.try_pop() {
-            (azos_rings::region::RingStep::Blocked, _) => None,
-            (_, w) => Some(w),
-        }
-    }
-
-    fn announce(&mut self) -> bool {
-        matches!(self.consumer_sleep(), RingSleep::Wait { .. })
-    }
-
-    fn woke(&mut self) {
-        self.consumer_woke();
-    }
-
-    fn drops(&self) -> u32 {
-        // SAFETY: the mapping is the event region. `main.rs` checked it reaches the counter's line (`DROPS_OFFSET`), and it stays mapped.
-        unsafe { &*((self.base + DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire)
-    }
+impl EventSource for EventRing {
+    fn pop(&mut self) -> Option<u64> { EventRing::pop(self) }
+    fn announce(&mut self) -> bool { EventRing::announce(self) }
+    fn woke(&mut self) { EventRing::woke(self) }
+    fn drops(&self) -> u32 { EventRing::drops(self) }
 }
 
 pub struct Input<R: EventSource> {

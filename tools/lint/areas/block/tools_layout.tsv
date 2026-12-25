@@ -4,3 +4,4 @@
 image	blklog_crash_image.py	placed	-
 image	make_parted_disk.py	placed	-
 image	fat_damage_image.py	incoming	-
+gate	install_row.py	placed	-

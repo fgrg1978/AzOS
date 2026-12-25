@@ -6,7 +6,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 7;
+pub const API_LEVEL: u16 = 16;
 
 pub mod bus;
 pub mod device;
@@ -16,11 +16,11 @@ pub mod record;
 pub mod tables;
 
 pub use bus::{
-    Access, AddError, Binding, Bus, Drivers, Event, Handle, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal,
+    Access, AddError, Binding, Bus, Drivers, Event, Handle, Part, PartRefusal, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal,
     MAX_DEVICES, PROTECTED_RANGES,
 };
-pub use bus::{Claimant, PeerRefusal};
-pub use bus::BLOCK_FRAMES;
+pub use bus::PeerRefusal;
+pub use bus::{BLOCK_FRAMES, HOLDERS, LINKS};
 pub use record::{Env, Held, Host, Op, Ops, Power, Record, Records, Unbind};
 pub use masters::{dt_role, DtRole};
 pub use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, MESSAGE_RANGES, NAME_LEN, WINDOWS};

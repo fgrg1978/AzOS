@@ -109,6 +109,7 @@ dependencies = [
  "azos_crng",
  "azos_devif",
  "azos_idl",
+ "azos_input_wire",
  "azos_ktest",
  "azos_libsys_macros",
  "azos_rings",
@@ -447,6 +448,7 @@ name = "termd"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_crng",
  "azos_idl",
  "azos_input_wire",
  "azos_libsys",

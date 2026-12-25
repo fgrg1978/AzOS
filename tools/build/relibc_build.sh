@@ -28,8 +28,7 @@
 #                 else cbindgen on PATH; `cargo install cbindgen --version =0.29.2 --locked`)
 #   RELIBC_RUSTFLAGS_TOML  the Kconfig codegen flags for <isa> as a TOML array body
 #                 (kconfig_to_cargo.py --user-rustflags --toml), set by the Makefile
-#   AZOS_PAGE_SIZE   aarch64 granule (4096, 16384, 65536); AZOS_USER_STACK_BYTES the
-#                 kernel's user stack (Kconfig USER_STACK_SIZE_KB): the stack size a linked
+#   AZOS_USER_STACK_BYTES  the kernel's user stack (Kconfig USER_STACK_SIZE_KB): the stack size a linked
 #                 program asks for (a program reads it as AZOS_USER_STACK_BYTES)
 set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -54,11 +53,13 @@ isa_ok() {
 }
 
 # zig's freestanding target and CPU for an ISA, the C side of the Rust targets in
-# sdk/targets (same baseline: rv64imac, Armv8 with NEON and strict alignment,
+# sdk/targets (same baseline: rv64imac or, with Kconfig RV_USER_LP64D, rv64gc; Armv8 with NEON and strict alignment,
 # x86-64 with SSE2).
+lp64d() { grep -qsx 'CONFIG_RV_USER_LP64D=y' "${KCONFIG_CONFIG:-/dev/null}"; }
 zig_target() {
     case "$1" in
-        riscv64) echo "riscv64-freestanding -mcpu=generic_rv64+m+a+c" ;;
+        riscv64) if lp64d; then echo "riscv64-freestanding -mcpu=generic_rv64+m+a+f+d+c -mabi=lp64d"
+                 else echo "riscv64-freestanding -mcpu=generic_rv64+m+a+c"; fi ;;
         aarch64) echo "aarch64-freestanding -mstrict-align" ;;
         x86_64)  echo "x86_64-freestanding" ;;
     esac
@@ -67,7 +68,7 @@ zig_target() {
 # The native target spec of an ISA (sdk/targets/<name>.json).
 spec_name() {
     case "$1" in
-        riscv64) echo riscv64imac-unknown-azos ;;
+        riscv64) if lp64d; then echo riscv64gc-unknown-azos; else echo riscv64imac-unknown-azos; fi ;;
         aarch64) echo aarch64-unknown-azos ;;
         x86_64)  echo x86_64-unknown-azos ;;
     esac
@@ -140,7 +141,6 @@ libs() {
         export "CC_${t//-/_}=$root/tools/build/relibc_cc.sh"
         export "AR_${t//-/_}=$llvm/llvm-ar"
         export RELIBC_ZIG="$zig"
-        [ "$isa" != aarch64 ] || export AZOS_PAGE_SIZE="${AZOS_PAGE_SIZE:-4096}"
         cargo rustc --release -Zjson-target-spec -Zbuild-std=core,alloc,compiler_builtins \
             --target "$root/sdk/targets/$t.json" --features math_libm --no-default-features \
             ${flags[@]+"${flags[@]}"} -- --emit "link=$dst/librelibc.a"
@@ -165,8 +165,6 @@ cc_link() {
     isa_ok "$isa"
     [ -f "$out/$isa/lib/libc.a" ] || die "no libc.a for $isa: run libs $isa"
     [ -d "$out/include" ] || die "no headers: run headers"
-    local page=4096
-    [ "$isa" != aarch64 ] || page="${AZOS_PAGE_SIZE:-4096}"
     zig_repro_setup "$zig"
     # The loader refuses a stack request above the build's maximum; the linker's default is 16 MiB.
     local stack=()
@@ -176,7 +174,7 @@ cc_link() {
         -target $(zig_target "$isa") "${ZIG_REPRO_FLAGS[@]}" -std=c11 -O2 -Wall -Wextra -Werror \
         -D__azos__=1 -nostdinc -isystem "$out/include" -ffreestanding -fno-stack-protector -fno-pic -fno-pie -fno-builtin \
         -nostdlib -static \
-        -Wl,-z,max-page-size="$page" -Wl,-z,common-page-size="$page" ${stack[@]+"${stack[@]}"} -Wl,-s \
+        ${stack[@]+"${stack[@]}"} -Wl,-s \
         -o "$elf" "$@" "$out/$isa/lib/libc.a"
 }
 

@@ -1,7 +1,87 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 20
+# api_level 30
+acpi::const ACPI_ID	const ACPI_ID: u32 = 0x4143_5049
+acpi::const ARGS	const ARGS: usize = 3
+acpi::const ENDPOINT	const ENDPOINT: &str = "endpoint.acpi"
+acpi::const EVAL_BADGE	const EVAL_BADGE: u32 = 1
+acpi::const HELD	const HELD: usize = 8
+acpi::const KIND_BUFFER	const KIND_BUFFER: u32 = 2
+acpi::const KIND_DEVICE	const KIND_DEVICE: u32 = 5
+acpi::const KIND_END	const KIND_END: u32 = 0
+acpi::const KIND_INTEGER	const KIND_INTEGER: u32 = 1
+acpi::const KIND_PACKAGE	const KIND_PACKAGE: u32 = 4
+acpi::const KIND_STRING	const KIND_STRING: u32 = 3
+acpi::const PIECE_BYTES	const PIECE_BYTES: usize = PIECE_WORDS * 8
+acpi::const PIECE_WORDS	const PIECE_WORDS: usize = 4
+acpi::const READ_ONLY	const READ_ONLY: [&str; 16] = ["_ADR", "_UID", "_STA", "_CRS", "_PRT", "_PRW", "_BIF", "_BIX", "_BST...#3e929cf14a
+acpi::const STATUS_DEFAULT	const STATUS_DEFAULT: u32 = 0xf
+acpi::field Device.adr	u64
+acpi::field Device.hid	u64
+acpi::field Device.index	u32
+acpi::field Device.parent	u32
+acpi::field Device.status	u32
+acpi::field Held.pieces	u32
+acpi::field Held.result	u32
+acpi::field Notice.code	u32
+acpi::field Notice.device	u32
+acpi::field Notice.seq	u32
+acpi::field Piece.kind	u32
+acpi::field Piece.len	u32
+acpi::field Piece.w	[u64; PIECE_WORDS]
+acpi::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
+acpi::fn name	const fn name(text: &str) -> Option<u64>
+acpi::fn read_only	fn read_only(object: u64) -> bool
+acpi::impl impl Wire for Device	
+acpi::impl impl Wire for Held	
+acpi::impl impl Wire for Notice	
+acpi::impl impl Wire for Piece	
+acpi::struct Device	struct Device
+acpi::struct Held	struct Held
+acpi::struct Notice	struct Notice
+acpi::struct Piece	struct Piece
+acpi::trait Acpi	trait Acpi
+acpi::trait Acpi/fn eval	fn eval(&mut self, device: u32, object: u64, count: u32, args: [u64; ARGS]) -> Out<Held> @req
+acpi::trait Acpi/fn next	fn next(&mut self, after: u32, hid: u64) -> Out<Device> @req
+acpi::trait Acpi/fn notice	fn notice(&self, seen: u32) -> Out<Notice> @req
+acpi::trait Acpi/fn piece	fn piece(&self, result: u32, at: u32) -> Out<Piece> @req
+acpi::trait Acpi/fn read	fn read(&mut self, device: u32, object: u64) -> Out<Held> @req
+acpi_answers::const BUSES	const BUSES: usize = 256
+acpi_answers::fn Page::answer_errors	fn answer_errors(&self, bus: u8, given: bool)
+acpi_answers::fn Page::ask_errors	fn ask_errors(&self)
+acpi_answers::fn Page::errors_asked	fn errors_asked(&self) -> bool
+acpi_answers::fn Page::errors_given	fn errors_given(&self, bus: u8) -> Option<bool>
+acpi_answers::fn Page::finish	fn finish(&self)
+acpi_answers::fn Page::finished	fn finished(&self) -> bool
+acpi_answers::fn Page::new	const fn new() -> Self
+acpi_answers::impl impl Default for Page	
+acpi_answers::struct Page	#[repr(C)] struct Page @opaque
+acpi_tables::const CONFIGS_MAX	const CONFIGS_MAX: usize = 4
+acpi_tables::const MAGIC	const MAGIC: u64 = u64::from_le_bytes(*b"AzACPI\x02\x00")
+acpi_tables::const TABLES_MAX	const TABLES_MAX: usize = 32
+acpi_tables::const WINDOWS_MAX	const WINDOWS_MAX: usize = 8
+acpi_tables::field Config.devfn	u8
+acpi_tables::field Config.handle	u32
+acpi_tables::field Events.first	u16
+acpi_tables::field Events.half	u16
+acpi_tables::field Events.line	u32
+acpi_tables::field Offer.configs	&'a [Config]
+acpi_tables::field Offer.events	Events
+acpi_tables::field Offer.nvs	(u32, &'a [(u64, u64)])
+acpi_tables::fn Tables::configs	fn configs(self) -> impl Iterator<Item = Config> + 'a
+acpi_tables::fn Tables::events	fn events(&self) -> Events
+acpi_tables::fn Tables::missing	fn missing(&self) -> u32
+acpi_tables::fn Tables::nvs_handle	fn nvs_handle(&self) -> u32
+acpi_tables::fn Tables::open	fn open(region: &'a [u8]) -> Option<Self>
+acpi_tables::fn Tables::tables	fn tables(self) -> impl Iterator<Item = &'a [u8]>
+acpi_tables::fn Tables::windows	fn windows(self) -> impl Iterator<Item = (u64, u64)> + 'a
+acpi_tables::fn bytes	fn bytes(sizes: impl Iterator<Item = usize>) -> usize
+acpi_tables::fn write	fn write(out: &mut [u8], offer: Offer<'_>, sizes: &[usize], missing: u32, mut fill: impl FnMut(usize, &mut [u8]) -> bool) -> Option<()>
+acpi_tables::struct Config	struct Config
+acpi_tables::struct Events	struct Events
+acpi_tables::struct Offer	struct Offer<'a>
+acpi_tables::struct Tables	struct Tables<'a> @opaque
 adc::const ADC_ID	const ADC_ID: u32 = 0x4144_4320
 adc::const CHANNELS	const CHANNELS: u32 = 8
 adc::const RATE_MAX_HZ	const RATE_MAX_HZ: u32 = 1_000_000
@@ -47,18 +127,37 @@ authority::fn submit	fn submit<A: AuthorityCall + ?Sized>(a: &mut A, kind: u8, p
 authority::trait Authority	trait Authority
 authority::trait Authority/fn frame	fn frame(&mut self, kind: u32, len: u32) -> Out<StopTaken> @req
 authority::trait Authority/fn put	fn put(&mut self, offset: u32, words: [u64; PUT_WORDS]) -> Out<()> @req
+block::const ASKED_ERASED	const ASKED_ERASED: u32 = 4
+block::const ASKED_ERASING	const ASKED_ERASING: u32 = 5
+block::const ASKED_NOTHING	const ASKED_NOTHING: u32 = 0
+block::const ASKED_OPEN	const ASKED_OPEN: u32 = 2
+block::const ASKED_REFUSED	const ASKED_REFUSED: u32 = 3
+block::const ASKED_WAITING	const ASKED_WAITING: u32 = 1
+block::const ASKED_WHOLE	const ASKED_WHOLE: u32 = 1 <<16
+block::const BLANK_AT_MMIO	const BLANK_AT_MMIO: u64 = 1 <<63
+block::const BLANK_AT_USB	const BLANK_AT_USB: u64 = 1 <<62
+block::const BLANK_ID_SERIAL	const BLANK_ID_SERIAL: u8 = 1
+block::const BLANK_ID_WWN	const BLANK_ID_WWN: u8 = 2
 block::const BLOCK_ID	const BLOCK_ID: u32 = 0x424C_4B20
+block::const BY_GUID	const BY_GUID: u32 = 1 <<30
 block::const FLAGS_ALL	const FLAGS_ALL: u32 = FLAG_FUA | FLAG_PREFLUSH
 block::const FLAG_FUA	const FLAG_FUA: u32 = 1 <<0
 block::const FLAG_PREFLUSH	const FLAG_PREFLUSH: u32 = 1 <<1
+block::const INSTALL_TARGET	const INSTALL_TARGET: u32 = 1
 block::const OWNER_KERNEL	const OWNER_KERNEL: u32 = u32::MAX
 block::const OWNER_NONE	const OWNER_NONE: u32 = 0
-block::const PARTS	const PARTS: u32 = 16
 block::const REQ_DISCARD	const REQ_DISCARD: u32 = 3
 block::const REQ_FLUSH	const REQ_FLUSH: u32 = 2
 block::const REQ_READ	const REQ_READ: u32 = 0
 block::const REQ_WRITE	const REQ_WRITE: u32 = 1
 block::const SECTOR_BYTES	const SECTOR_BYTES: usize = 512
+block::field BlankDisk.at	u64
+block::field BlankDisk.block_shift	u8
+block::field BlankDisk.id	[u8; 20]
+block::field BlankDisk.id_kind	u8
+block::field BlankDisk.id_len	u8
+block::field BlankDisk.name	u64
+block::field BlankDisk.sectors	u64
 block::field BlockRequest.count	u32
 block::field BlockRequest.deadline_ns	u64
 block::field BlockRequest.flags	u32
@@ -71,10 +170,22 @@ block::fn BlockRequest::check	fn check(&self) -> Result<(), u32>
 block::fn BlockRequest::flush	const fn flush(owner: u32) -> BlockRequest
 block::fn BlockRequest::has_data	const fn has_data(&self) -> bool
 block::fn BlockRequest::rw	const fn rw(write: bool, sector: u64, count: u32, owner: u32) -> BlockRequest
+block::fn asked_part	const fn asked_part(answer: u32) -> u16
+block::fn asked_state	const fn asked_state(answer: u32) -> u32
+block::fn badge_of_guid	const fn badge_of_guid(guid: &[u8; 16]) -> u32
+block::impl impl Wire for BlankDisk	
 block::impl impl Wire for BlockRequest	
+block::struct BlankDisk	struct BlankDisk
 block::struct BlockRequest	struct BlockRequest
 block::trait Block	trait Block
+block::trait Block/fn ask	fn ask(&mut self, name: u64) -> Out<()> @req
+block::trait Block/fn asked	fn asked(&mut self) -> Out<u32> @req
+block::trait Block/fn blank	fn blank(&self, n: u32) -> Out<BlankDisk> @req
+block::trait Block/fn erase	fn erase(&mut self, name: u64) -> Out<()> @req
+block::trait Block/fn installed	fn installed(&mut self) -> Out<u32> @req
 block::trait Block/fn sectors	fn sectors(&self) -> Out<u64> @req
+block::trait Block/fn used	fn used(&self, n: u32) -> Out<BlankDisk> @req
+block::use azos_abi::guid::from_text as guid_from_text	
 buzzer::const BUZZER_ID	const BUZZER_ID: u32 = 0x4255_5A5A
 buzzer::const ENDPOINT	const ENDPOINT: &str = "endpoint.buzzer"
 buzzer::const ENDPOINT_NAME	const ENDPOINT_NAME: &str = "buzzer"
@@ -167,6 +278,7 @@ clock::const FILTERED	const FILTERED: u32 = 2
 clock::const ROLE_RTC	const ROLE_RTC: u32 = 4
 clock::const ROLE_STEP	const ROLE_STEP: u32 = 5
 clock::const SLEWED	const SLEWED: u32 = 0
+clock::const SOURCE_GNSS	const SOURCE_GNSS: u32 = 6
 clock::const SOURCE_NTP	const SOURCE_NTP: u32 = 1
 clock::const SOURCE_PTP	const SOURCE_PTP: u32 = 2
 clock::const SOURCE_PTP_PINNED	const SOURCE_PTP_PINNED: u32 = 3
@@ -191,8 +303,8 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 20
-crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#e04e5948c3
+crate::const API_LEVEL	const API_LEVEL: u16 = 30
+crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#7b503ca9bf
 crate::field Iface.id	u32
 crate::field Iface.key	u16
 crate::field Iface.name	&'static str
@@ -201,6 +313,30 @@ crate::fn by_key	fn by_key(key: u16) -> Option<&'static Iface>
 crate::fn by_name	fn by_name(name: &str) -> Option<&'static Iface>
 crate::fn no_resource	fn no_resource(rest: &str) -> Option<u32>
 crate::fn parse_target	fn parse_target(target: &str) -> Option<(&'static Iface, u32)>
+crate::format adc_channel	{ index_below(rest, adc::CHANNELS) }
+crate::format block_partition	{ if rest == "install_target" { return Some(block::INSTALL_TARGET); } block::guid_from_text(rest.str...#b80e21f9e3
+crate::format can_controller	{ index_below(rest, can::CONTROLLERS) }
+crate::format clock_source	{ match rest { "" => Some(0), "ntp" => Some(clock::SOURCE_NTP), "ptp" => Some(clock::SOURCE_PTP), "p...#21c1303df4
+crate::format display_connector	{ index_below(rest, display::CONNECTORS).map(display::connector_badge) }
+crate::format frame_camera	{ index_below(rest, frame::CAMERAS) }
+crate::format gpio_pin	{ let (ctrl, pin) = match rest.split_once('.') { Some((c, p)) => (number(c)?, p), None => (0, rest)}...#a086fe0053
+crate::format i2c_device	{ let (bus, addr) = rest.split_once('.')?; let (bus, addr) = (number(bus)?, number(addr)?); (bus <25...#dda65a6546
+crate::format index_below	{ number(rest).filter(|&n| n <limit) }
+crate::format motor_wheel	{ index_below(rest, motor::WHEELS) }
+crate::format no_resource	{ rest.is_empty().then_some(0) }
+crate::format number	{ match s.strip_prefix("0x") { Some(h) => u32::from_str_radix(h, 16).ok(), None => s.parse().ok()} }
+crate::format parse_target	{ let (name, rest) = match target.split_once('.') { Some((n, r)) => (n, r), None => (target, "")}; l...#05447b2fc0
+crate::format pwm_channel	{ index_below(rest, pwm::CHANNELS) }
+crate::format sensor_instance	{ index_below(rest, sensor::INSTANCES_MAX) }
+crate::format sound_device	{ index_below(rest, sound::DEVICES).map(sound::device_badge) }
+crate::format spi_device	{ let (bus, cs) = rest.split_once('.')?; let (bus, cs) = (number(bus)?, number(cs)?); (bus <256 && c...#9c73351386
+crate::format uart_port	{ index_below(rest, uart::PORTS) }
+crate::format vcpu_index	{ let (n, k) = rest.split_once('.')?; let (n, k) = (index_below(n, vm::VMS)?, index_below(k, vm::VCPUS)?); Some(vm::vcpu_badge(n, k)) }
+crate::format vm_index	{ index_below(rest, vm::VMS).map(vm::vm_badge) }
+crate::format volume_index	{ index_below(rest, volume::VOLUMES).map(volume::badge) }
+crate::mod acpi	
+crate::mod acpi_answers	
+crate::mod acpi_tables	
 crate::mod adc	
 crate::mod authority	
 crate::mod block	
@@ -241,6 +377,7 @@ crate::mod vm
 crate::mod vmctl	
 crate::mod volume	
 crate::struct Iface	struct Iface
+crate::use acpi::{Acpi, AcpiCall, AcpiClient, AcpiIdl, ACPI_ID}	
 crate::use adc::{Adc, AdcCall, AdcClient, AdcIdl, ADC_ID}	
 crate::use authority::{Authority, AuthorityCall, AuthorityClient, AuthorityIdl, AUTHORITY_ID}	
 crate::use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer}	
@@ -254,7 +391,7 @@ crate::use families::{ Behavior, BehaviorCall, BehaviorClient, BehaviorIdl, Conf
 crate::use frame::{Frame, FrameCall, FrameClient, FrameIdl, FRAME_ID}	
 crate::use fs::{Dir, DirCall, DirClient, DirIdl, Node, NodeCall, NodeClient, NodeIdl, DIR_ID, NODE_ID}	
 crate::use gpio::{Gpio, GpioCall, GpioClient, GpioIdl, GPIO_ID}	
-crate::use i2c::{Bytes, I2c, I2cCall, I2cClient, I2cIdl, I2C_ID}	
+crate::use i2c::{Bytes, I2c, I2cCall, I2cClient, I2cIdl, Row as I2cRow, I2C_ID}	
 crate::use infer::{Infer, InferCall, InferClient, InferIdl, INFER_ID}	
 crate::use input::{Input, InputCall, InputClient, InputIdl, INPUT_ID}	
 crate::use keys::{Keys, KeysCall, KeysClient, KeysIdl, KEYS_ID}	
@@ -263,6 +400,7 @@ crate::use memctl::{MemCtl, MemCtlCall, MemCtlClient, MemCtlIdl, MEMCTL_ID}
 crate::use motor::{Motor, MotorCall, MotorClient, MotorIdl, MotorRing, MOTOR_ID}	
 crate::use net::{Address, Net, NetCall, NetClient, NetIdl, NtpStatus, Query, NET_ID}	
 crate::use outcome::Out	
+crate::use power::{EnergyPolicy, EnergyPolicyCall, EnergyPolicyClient, EnergyPolicyIdl, ENERGY_POLICY_ID}	
 crate::use power::{Power, PowerCall, PowerClient, PowerIdl, POWER_ID}	
 crate::use power_assert::{PowerAssert, PowerAssertCall, PowerAssertClient, PowerAssertIdl, POWER_ASSERT_ID}	
 crate::use powermon::{PowerMon, PowerMonCall, PowerMonClient, PowerMonDirect, PowerMonIdl, PowerMonPlaced, PowerStats, POWERMON_ID}	
@@ -334,6 +472,7 @@ display::fn band_rows	const fn band_rows(stride: u32, bytes: u64) -> u64
 display::fn band_take	fn band_take(height: u32, covered: u32, stride: u32, bytes: u64) -> Result<u32, u32>
 display::fn connector_badge	const fn connector_badge(n: u32) -> u32
 display::fn format_bytes	const fn format_bytes(format: u32) -> Option<u32>
+display::format connector_badge	{ n + 1 }
 display::impl impl Wire for ConnectorInfo	
 display::impl impl Wire for Mode	
 display::impl impl Wire for Present	
@@ -363,6 +502,7 @@ display::trait Scanout/fn mode	fn mode(&self, index: u32) -> Option<Mode> @req
 display::trait Scanout/fn panic_active	fn panic_active(&self) -> bool @req
 display::trait Scanout/fn resume_console	fn resume_console(&self) -> bool @req
 display::trait Scanout/fn retire_console	fn retire_console(&self) -> bool @req
+display::trait Scanout/fn service	fn service(&self, beat_ms: Option<u32>) -> Option<u64> @req
 entropy::const DRAW_WORDS	const DRAW_WORDS: usize = 6
 entropy::const ENTROPY_ID	const ENTROPY_ID: u32 = 0x454E_5452
 entropy::const FEED_WORDS	const FEED_WORDS: usize = 6
@@ -431,6 +571,7 @@ fs::const NOT_FOUND	const NOT_FOUND: u32 = 16
 fs::const NO_SPACE	const NO_SPACE: u32 = 21
 fs::const READ_MAX	const READ_MAX: u32 = azos_abi::syscall_nr::IO_MAX_BYTES as u32
 fs::const READ_ONLY	const READ_ONLY: u32 = 22
+fs::const REGION_GUID_BYTES	const REGION_GUID_BYTES: usize = 16
 fs::const SHORT_READ	const SHORT_READ: u32 = 24
 fs::field Entry.cut	bool
 fs::field Entry.is_dir	bool
@@ -468,29 +609,56 @@ gpio::const BOARD_PINS	const BOARD_PINS: u32 = 64
 gpio::const DIR_INPUT	const DIR_INPUT: u32 = 0
 gpio::const DIR_OUTPUT	const DIR_OUTPUT: u32 = 1
 gpio::const GPIO_ID	const GPIO_ID: u32 = 0x4750_494F
+gpio::const RANGE_MAX	const RANGE_MAX: u32 = 32
 gpio::fn badge	#[cfg(not(feature = "badge-without-controller-canary"))] const fn badge(ctrl: u8, pin: u8) -> u32
 gpio::fn badge#2	#[cfg(feature = "badge-without-controller-canary")] const fn badge(_ctrl: u8, pin: u8) -> u32
+gpio::fn lines	const fn lines(badge: u32) -> Option<(u8, u32, u32)>
+gpio::fn range	const fn range(ctrl: u8, first: u8, last: u8) -> Option<u32>
 gpio::fn unbadge	const fn unbadge(badge: u32) -> (u8, u8)
+gpio::format badge	{ ((ctrl as u32) <<8) | pin as u32 }
+gpio::format badge#2	{ pin as u32 }
 gpio::trait Gpio	trait Gpio
 gpio::trait Gpio/fn read	fn read(&self) -> Out<u32> @req
 gpio::trait Gpio/fn set_dir	fn set_dir(&mut self, dir: u32) -> Out<()> @req
 gpio::trait Gpio/fn write	fn write(&mut self, level: u32) -> Out<()> @req
+i2c::chip::const ADS1115	const ADS1115: u32 = 2
+i2c::chip::const BMP280	const BMP280: u32 = 4
+i2c::chip::const INA219	const INA219: u32 = 1
+i2c::chip::const MPU6050	const MPU6050: u32 = 3
 i2c::const BYTES_WORDS	const BYTES_WORDS: usize = 4
 i2c::const I2C_ID	const I2C_ID: u32 = 0x4932_4320
 i2c::const MAX_BYTES	const MAX_BYTES: usize = BYTES_WORDS * 8
+i2c::const ROW_WORDS	const ROW_WORDS: usize = 3
+i2c::const TRANSFER_MAX	const TRANSFER_MAX: usize = 1024
+i2c::fault::const LOST	const LOST: u32 = 2
+i2c::fault::const NO_ACK	const NO_ACK: u32 = 1
+i2c::fault::const TIMEOUT	const TIMEOUT: u32 = 3
 i2c::field Bytes.n	u32
 i2c::field Bytes.w	[u64; BYTES_WORDS]
+i2c::field Row.chip	u32
+i2c::field Row.max_current_ma	u32
+i2c::field Row.shunt_uohm	u32
 i2c::fn Bytes::copy_to	fn copy_to(&self, out: &mut [u8]) -> usize
 i2c::fn Bytes::from_slice	fn from_slice(data: &[u8]) -> Bytes
+i2c::fn Row::from_words	const fn from_words(w: [u32; ROW_WORDS]) -> Row
+i2c::fn Row::words	const fn words(&self) -> [u32; ROW_WORDS]
 i2c::fn badge	const fn badge(bus: u8, addr: u8) -> u32
 i2c::fn read_regs	fn read_regs<C: I2cCall + ?Sized>(bus: &mut C, reg: u8, buf: &mut [u8]) -> Result<(), u32>
 i2c::fn unbadge	const fn unbadge(badge: u32) -> (u8, u8)
 i2c::fn write_bytes	fn write_bytes<C: I2cCall + ?Sized>(bus: &mut C, data: &[u8]) -> Result<(), u32>
+i2c::format badge	{ ((bus as u32) <<8) | addr as u32 }
 i2c::impl impl Wire for Bytes	
+i2c::impl impl Wire for Row	
+i2c::mod chip	
+i2c::mod fault	
 i2c::struct Bytes	struct Bytes
+i2c::struct Row	struct Row
+i2c::struct TransferBuf	struct TransferBuf
 i2c::trait I2c	trait I2c
 i2c::trait I2c/fn detect	fn detect(&mut self) -> Out<u32> @req
 i2c::trait I2c/fn read	fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> @req
+i2c::trait I2c/fn row	fn row(&mut self) -> Out<Row> @req
+i2c::trait I2c/fn transfer	fn transfer(&mut self, send: u32, len: u32, buf: Cap<TransferBuf>) -> Out<u32> @req
 i2c::trait I2c/fn write	fn write(&mut self, data: Bytes) -> Out<()> @req
 infer::const ENDPOINT	const ENDPOINT: &str = "endpoint.infer"
 infer::const HINT_LOW_ENERGY	const HINT_LOW_ENERGY: u32 = 1
@@ -583,12 +751,13 @@ key::const CAN	const CAN: u16 = 17
 key::const CLOCK	const CLOCK: u16 = 15
 key::const CONFIG	const CONFIG: u16 = 6
 key::const DISPLAY	const DISPLAY: u16 = 23
+key::const ENERGY_POLICY	const ENERGY_POLICY: u16 = 31
 key::const ENTROPY	const ENTROPY: u16 = 1
 key::const FLIGHT	const FLIGHT: u16 = 4
 key::const FRAME	const FRAME: u16 = 29
 key::const GPIO	const GPIO: u16 = 8
 key::const I2C	const I2C: u16 = 9
-key::const INFER	const INFER: u16 = 31
+key::const INFER	const INFER: u16 = 32
 key::const KEYS	const KEYS: u16 = 25
 key::const LINK_KEY	const LINK_KEY: u16 = 2
 key::const MEMCTL	const MEMCTL: u16 = 24
@@ -645,13 +814,13 @@ keys::struct Policy	struct Policy
 keys::trait Keys	trait Keys
 keys::trait Keys/fn derive	fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn destroy	fn destroy(&mut self, key: u32) -> Out<()> @req
-keys::trait Keys/fn first_user	fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u32> @req
+keys::trait Keys/fn first_user	fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64> @req
 keys::trait Keys/fn generate	fn generate(&mut self, name: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn import	fn import(&mut self, policy: Policy, secret: [u64; BLOCK_WORDS]) -> Out<u32> @req
 keys::trait Keys/fn kex_cookie	fn kex_cookie(&mut self) -> Out<[u64; 2]> @req
-keys::trait Keys/fn login	fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u32> @req
+keys::trait Keys/fn login	fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u64> @req
 keys::trait Keys/fn login_drop	fn login_drop(&mut self, end_session: u32) -> Out<()> @req
-keys::trait Keys/fn login_grant	fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u32> @req
+keys::trait Keys/fn login_grant	fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u64> @req
 keys::trait Keys/fn login_prove	fn login_prove(&mut self, buf: Cap<KeyBuf>, user: [u64; NAME_WORDS]) -> Out<()> @req
 keys::trait Keys/fn login_report	fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()> @req
 keys::trait Keys/fn public	fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WORDS]> @req
@@ -731,6 +900,7 @@ outcome::const BAD_ARGUMENT	const BAD_ARGUMENT: u32 = 2
 outcome::const BUSY	const BUSY: u32 = 6
 outcome::const DENIED	const DENIED: u32 = 1
 outcome::const FAULT	const FAULT: u32 = 4
+outcome::const GONE	const GONE: u32 = 11
 outcome::const NOT_READY	const NOT_READY: u32 = 3
 outcome::const NO_RESOURCE	const NO_RESOURCE: u32 = 7
 outcome::const NO_SERVER	const NO_SERVER: u32 = 9
@@ -748,6 +918,7 @@ outcome::fn served	fn served<T>(r: azos_idl::Result<Out<T>>) -> Result<T, u32>
 outcome::impl impl<T: Wire> Wire for Out<T>	
 outcome::struct Out	struct Out<T>
 power::const DEVICE_POWER_ID	const DEVICE_POWER_ID: u32 = 0x4450_5752
+power::const ENERGY_POLICY_ID	const ENERGY_POLICY_ID: u32 = 0x4550_4F4C
 power::const IDLE_TIMEOUT_MAX_MS	const IDLE_TIMEOUT_MAX_MS: u32 = 3_600_000
 power::const PM_ACTIVE	const PM_ACTIVE: u32 = 0
 power::const PM_STAT_AUTO_SUSPENDS	const PM_STAT_AUTO_SUSPENDS: u32 = 3
@@ -756,6 +927,7 @@ power::const PM_STAT_EXPIRED	const PM_STAT_EXPIRED: u32 = 7
 power::const PM_STAT_GRANTED	const PM_STAT_GRANTED: u32 = 5
 power::const PM_STAT_HELD	const PM_STAT_HELD: u32 = 1
 power::const PM_STAT_IDLE_TIMEOUT_MS	const PM_STAT_IDLE_TIMEOUT_MS: u32 = 0
+power::const PM_STAT_NAME	const PM_STAT_NAME: u32 = 11
 power::const PM_STAT_RECORDED	const PM_STAT_RECORDED: u32 = 10
 power::const PM_STAT_RECORD_BASE	const PM_STAT_RECORD_BASE: u32 = 16
 power::const PM_STAT_REFUSED	const PM_STAT_REFUSED: u32 = 8
@@ -769,11 +941,13 @@ power::runtime::const CLASS_ALL	const CLASS_ALL: u8 = CLASS_READ | CLASS_WRITE |
 power::runtime::const CLASS_EXEC	const CLASS_EXEC: u8 = 1 <<2
 power::runtime::const CLASS_READ	const CLASS_READ: u8 = 1 <<0
 power::runtime::const CLASS_WRITE	const CLASS_WRITE: u8 = 1 <<1
-power::runtime::const DEVICES	const DEVICES: [&str; 2] = ["gpio", "ina"]
+power::runtime::const DeviceClass::ALL	const ALL: [DeviceClass; 2] = [DeviceClass::Io, DeviceClass::Monitor]
 power::runtime::const ENDPOINT_PREFIX	const ENDPOINT_PREFIX: &str = "endpoint.pm-"
-power::runtime::const KEY_SHIFT	const KEY_SHIFT: u32 = 8
 power::runtime::const LEASES	const LEASES: usize = 8
 power::runtime::const RECORDS	const RECORDS: usize = 16
+power::runtime::enum DeviceClass	#[repr(u8)] enum DeviceClass
+power::runtime::enum DeviceClass/Io = 1	
+power::runtime::enum DeviceClass/Monitor = 2	
 power::runtime::enum Event	#[repr(u8)] enum Event
 power::runtime::enum Event/AutoSuspend = 2	
 power::runtime::enum Event/CallbackFailed = 9	
@@ -810,6 +984,7 @@ power::runtime::field Record.arg	u32
 power::runtime::field Record.event	Event
 power::runtime::field Record.t_ns	u64
 power::runtime::field RuntimePm.counters	Counters
+power::runtime::fn DeviceClass::name	const fn name(self) -> &'static str
 power::runtime::fn PmError::outcome	const fn outcome(self) -> u32
 power::runtime::fn Quota::new	const fn new(max_held: u32, max_ttl_ms: u32) -> Quota
 power::runtime::fn Record::pack	fn pack(&self) -> u64
@@ -819,6 +994,7 @@ power::runtime::fn RuntimePm::hold	fn hold(&mut self, now_ns: u64, ttl_ms: u32) 
 power::runtime::fn RuntimePm::idle	fn idle(&mut self, now_ns: u64)
 power::runtime::fn RuntimePm::idle_timeout_ms	fn idle_timeout_ms(&self) -> u32
 power::runtime::fn RuntimePm::is_suspended	fn is_suspended(&self) -> bool
+power::runtime::fn RuntimePm::named	fn named(mut self, name: &str) -> RuntimePm
 power::runtime::fn RuntimePm::new	const fn new(quota: Quota, now_ns: u64) -> RuntimePm
 power::runtime::fn RuntimePm::next_deadline_ns	fn next_deadline_ns(&self) -> Option<u64>
 power::runtime::fn RuntimePm::on_use	fn on_use<D: PmDevice>(&mut self, dev: &mut D, now_ns: u64) -> Result<(), PmError>
@@ -829,11 +1005,13 @@ power::runtime::fn RuntimePm::set_idle_timeout_ms	fn set_idle_timeout_ms(&mut se
 power::runtime::fn RuntimePm::stat	fn stat(&self, sel: u32, now_ns: u64) -> Option<u64>
 power::runtime::fn RuntimePm::suspend	fn suspend<D: PmDevice>(&mut self, dev: &mut D, now_ns: u64) -> Result<(), PmError>
 power::runtime::fn RuntimePm::tick	fn tick<D: PmDevice>(&mut self, dev: &mut D, now_ns: u64)
-power::runtime::fn badge_key	const fn badge_key(badge: u32) -> u32
+power::runtime::fn badge_class	fn badge_class(badge: u32) -> Option<DeviceClass>
 power::runtime::fn classes_of	fn classes_of(req: &azos_idl::MsgDesc) -> u8
-power::runtime::fn device_key	fn device_key(name: &str) -> Option<u32>
-power::runtime::fn endpoint_key	fn endpoint_key(target: &str) -> Option<u32>
+power::runtime::fn device_name	fn device_name(word: u64) -> ([u8; 8], usize)
+power::runtime::fn device_named	fn device_named(name: &str) -> Option<(DeviceClass, &str)>
+power::runtime::fn endpoint_device	fn endpoint_device(target: &str) -> Option<(DeviceClass, &str)>
 power::runtime::fn grant_badge	fn grant_badge(target: &str, perms: u8) -> Option<u32>
+power::runtime::fn kernel_badge	const fn kernel_badge(class: DeviceClass, perms: u8) -> u32
 power::runtime::impl impl<D: PmDevice> DevicePower for PmServer<'_, D>	
 power::runtime::struct Counters	struct Counters
 power::runtime::struct PmServer	struct PmServer<'a, D: PmDevice>
@@ -852,23 +1030,24 @@ power::trait DevicePower/fn set_idle_timeout	fn set_idle_timeout(&mut self, ms: 
 power::trait DevicePower/fn state	fn state(&self) -> Out<u32> @req
 power::trait DevicePower/fn stats	fn stats(&self, sel: u32) -> Out<u64> @req
 power::trait DevicePower/fn suspend	fn suspend(&mut self) -> Out<()> @req
+power::trait EnergyPolicy	trait EnergyPolicy
+power::trait EnergyPolicy/fn report_battery	fn report_battery(&mut self, soc_pct: u32, level: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_governor	fn set_governor(&mut self, gov: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_headroom	fn set_headroom(&mut self, pct: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_idle_depth	fn set_idle_depth(&mut self, depth: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_opp_range	fn set_opp_range(&mut self, domain: u32, min: u32, max: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_parked	fn set_parked(&mut self, word: u32, bits: u64) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_power_cap	fn set_power_cap(&mut self, domain: u32, mw: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_qos_domains	fn set_qos_domains(&mut self, class: u32, word: u32, bits: u64) -> Out<u32> @req
+power::trait EnergyPolicy/fn set_rate_limit	fn set_rate_limit(&mut self, us: u32) -> Out<u32> @req
+power::trait EnergyPolicy/fn state	fn state(&self, sel: u32) -> Out<u64> @req
+power::trait EnergyPolicy/fn stats	fn stats(&self, sel: u32) -> Out<u64> @req
 power::trait Power	trait Power
 power::trait Power/fn cpu_online	fn cpu_online(&mut self, cpu: u32, on: u32) -> Out<u32> @req
 power::trait Power/fn reboot	fn reboot(&mut self) -> Out<()> @req
-power::trait Power/fn report_battery	fn report_battery(&mut self, soc_pct: u32, level: u32) -> Out<u32> @req
 power::trait Power/fn sched_hz	fn sched_hz(&self) -> Out<u64> @req
-power::trait Power/fn set_governor	fn set_governor(&mut self, gov: u32) -> Out<u32> @req
-power::trait Power/fn set_headroom	fn set_headroom(&mut self, pct: u32) -> Out<u32> @req
-power::trait Power/fn set_idle_depth	fn set_idle_depth(&mut self, depth: u32) -> Out<u32> @req
-power::trait Power/fn set_opp_range	fn set_opp_range(&mut self, domain: u32, min: u32, max: u32) -> Out<u32> @req
-power::trait Power/fn set_parked	fn set_parked(&mut self, mask: u64) -> Out<u32> @req
-power::trait Power/fn set_power_cap	fn set_power_cap(&mut self, domain: u32, mw: u32) -> Out<u32> @req
-power::trait Power/fn set_qos_domains	fn set_qos_domains(&mut self, class: u32, domains: u32) -> Out<u32> @req
-power::trait Power/fn set_rate_limit	fn set_rate_limit(&mut self, us: u32) -> Out<u32> @req
 power::trait Power/fn set_sched_hz	fn set_sched_hz(&mut self, hz: u64) -> Out<()> @req
 power::trait Power/fn shutdown	fn shutdown(&mut self) -> Out<()> @req
-power::trait Power/fn state	fn state(&self, sel: u32) -> Out<u64> @req
-power::trait Power/fn stats	fn stats(&self, sel: u32) -> Out<u64> @req
 power::trait Power/fn suspend	fn suspend(&mut self) -> Out<u32> @req
 power::trait Power/fn sync	fn sync(&mut self) -> Out<u32> @req
 power::trait Power/fn wake_all	fn wake_all(&mut self) -> Out<()> @req
@@ -887,12 +1066,21 @@ powermon::const ENDPOINT	const ENDPOINT: &str = "endpoint.powermon"
 powermon::const ENDPOINT_NAME	const ENDPOINT_NAME: &str = "powermon"
 powermon::const OBSERVING_OPS	const OBSERVING_OPS: &[&str] = &["read", "stats"]
 powermon::const POWERMON_ID	const POWERMON_ID: u32 = 0x504D_4F4E
-powermon::const RECORD_BYTES	const RECORD_BYTES: usize = 12
-powermon::field PowerStats.charge_ma_us	u64
+powermon::const RECORD_BYTES	const RECORD_BYTES: usize = power_record::BYTES
+powermon::field PowerStats.charge_ma_us	i64
 powermon::field PowerStats.configured	bool
 powermon::field PowerStats.failures	u32
 powermon::field PowerStats.samples	u32
+powermon::field Record.charge_mah	i32
+powermon::field Record.current_ma	i32
+powermon::field Record.epoch	u32
+powermon::field Record.overrange	bool
+powermon::field Record.voltage_mv	u32
+powermon::fn Record::current	fn current(s: &Sample, now_ns: u64, max_age_ns: u64) -> Option<Record>
+powermon::fn Record::decode	fn decode(b: &[u8]) -> Option<Record>
+powermon::fn Record::encode	fn encode(&self) -> [u8; RECORD_BYTES]
 powermon::fn request_observes	fn request_observes(h: u64) -> bool
+powermon::fn sample	fn sample(rec: &[u8; RECORD_BYTES], acq_ns: u64) -> Sample
 powermon::impl impl Wire for PowerStats	
 powermon::mod module	
 powermon::module::const EXPORTS	const EXPORTS: [&[u8]; 4] = [INIT, POLL, READ, STATS]
@@ -901,6 +1089,7 @@ powermon::module::const POLL	const POLL: &[u8] = b"azmod_poll"
 powermon::module::const READ	const READ: &[u8] = b"azmod_read"
 powermon::module::const STATS	const STATS: &[u8] = b"azmod_stats"
 powermon::struct PowerStats	struct PowerStats
+powermon::struct Record	struct Record
 powermon::trait PowerMon	trait PowerMon
 powermon::trait PowerMon/fn read	fn read(&mut self) -> Out<Sample> @req
 powermon::trait PowerMon/fn stats	fn stats(&mut self) -> Out<PowerStats> @req
@@ -920,21 +1109,47 @@ rtc::fn request_observes	fn request_observes(h: u64) -> bool
 rtc::trait RtcChip	trait RtcChip
 rtc::trait RtcChip/fn read	fn read(&mut self) -> Out<u64> @req
 rtc::trait RtcChip/fn set	fn set(&mut self, unix_secs: u64) -> Out<()> @req
+sensor::const INSTANCES_MAX	const INSTANCES_MAX: u32 = 255
 sensor::const SAMPLE_BYTES	const SAMPLE_BYTES: usize = SAMPLE_WORDS * 8
 sensor::const SAMPLE_WORDS	const SAMPLE_WORDS: usize = 3
 sensor::const SENSOR_ID	const SENSOR_ID: u32 = 0x5345_4E53
 sensor::const Sample::EMPTY	const EMPTY: Sample = Sample { len: 0, flags: 0, acq_ns: 0, w: [0; SAMPLE_WORDS] }
-sensor::const TYPES	const TYPES: u32 = 10
+sensor::field Channel.den	i32
+sensor::field Channel.max	i64
+sensor::field Channel.min	i64
+sensor::field Channel.num	i32
+sensor::field Channel.quantity	u16
+sensor::field Channel.rate_hz	u32
+sensor::field Channel.signed	bool
+sensor::field Channel.width	u8
 sensor::field Sample.acq_ns	u64
 sensor::field Sample.flags	u32
 sensor::field Sample.len	u32
 sensor::field Sample.w	[u64; SAMPLE_WORDS]
+sensor::fn Channel::split	fn split<'r>(&self, rec: &'r [u8]) -> Option<(i64, &'r [u8])>
 sensor::fn Sample::copy_to	fn copy_to(&self, out: &mut [u8]) -> usize
 sensor::fn Sample::new	fn new(data: &[u8], flags: u32, acq_ns: u64) -> Sample
+sensor::fn raw_value	fn raw_value(bytes: &[u8], signed: bool) -> Option<i64>
+sensor::impl impl Wire for Channel	
 sensor::impl impl Wire for Sample	
+sensor::instance::const BATTERY	const BATTERY: u32 = 4
+sensor::instance::const CAMERA	const CAMERA: u32 = 8
+sensor::instance::const COUNT	const COUNT: usize = 11
+sensor::instance::const ENCODER	const ENCODER: u32 = 2
+sensor::instance::const FLAGS	const FLAGS: u32 = 7
+sensor::instance::const GPS	const GPS: u32 = 5
+sensor::instance::const IMU	const IMU: u32 = 0
+sensor::instance::const IMU_TEMP	const IMU_TEMP: u32 = 10
+sensor::instance::const LIDAR	const LIDAR: u32 = 6
+sensor::instance::const ODOM	const ODOM: u32 = 1
+sensor::instance::const POWER	const POWER: u32 = 9
+sensor::instance::const RANGE	const RANGE: u32 = 3
+sensor::mod instance	
+sensor::struct Channel	struct Channel
 sensor::struct Sample	struct Sample
 sensor::trait Sensor	trait Sensor
 sensor::trait Sensor/fn bind_vdso	fn bind_vdso(&mut self) -> Out<bool> @req
+sensor::trait Sensor/fn describe	fn describe(&self, index: u32) -> Out<Channel> @req
 sensor::trait Sensor/fn read	fn read(&self) -> Out<Sample> @req
 sound::const ARENA_BYTES_MAX	const ARENA_BYTES_MAX: u64 = 16 <<20
 sound::const CHANNELS_MAX	const CHANNELS_MAX: u32 = 32
@@ -1013,6 +1228,7 @@ sound::fn capture_subject	fn capture_subject(caller: u32, on_behalf: u64, served
 sound::fn device_badge	const fn device_badge(n: u32) -> u32
 sound::fn format_bit	const fn format_bit(format: u32) -> u32
 sound::fn sample_bytes	const fn sample_bytes(format: u32) -> Option<u32>
+sound::format device_badge	{ n + 1 }
 sound::impl impl Wire for Info	
 sound::impl impl Wire for Opened	
 sound::impl impl Wire for Params	
@@ -1044,6 +1260,7 @@ spi::const SPI_ID	const SPI_ID: u32 = 0x5350_4920
 spi::fn badge	const fn badge(bus: u8, cs: u8) -> u32
 spi::fn transfer_all	fn transfer_all<C: SpiCall + ?Sized>(spi: &mut C, tx: &[u8], rx: &mut [u8]) -> Result<(), u32>
 spi::fn unbadge	const fn unbadge(badge: u32) -> (u8, u8)
+spi::format badge	{ ((bus as u32) <<8) | cs as u32 }
 spi::trait Spi	trait Spi
 spi::trait Spi/fn hold_cs	fn hold_cs(&mut self, hold: bool) -> Out<()> @req
 spi::trait Spi/fn read	fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> @req
@@ -1107,6 +1324,8 @@ vm::const VMS	const VMS: u32 = 16
 vm::const VM_ID	const VM_ID: u32 = 0x564D_0001
 vm::fn vcpu_badge	const fn vcpu_badge(n: u32, k: u32) -> u32
 vm::fn vm_badge	const fn vm_badge(n: u32) -> u32
+vm::format vcpu_badge	{ (n + 1) <<8 | k }
+vm::format vm_badge	{ n + 1 }
 vm::struct EventPort	struct EventPort
 vm::struct GuestRam	struct GuestRam
 vm::struct NicRing	struct NicRing
@@ -1202,7 +1421,7 @@ vmctl::trait VmCtl/fn start	fn start(&mut self, id: u32) -> Out<Receipt> @req
 vmctl::trait VmCtl/fn stop	fn stop(&mut self, id: u32) -> Out<Receipt> @req
 volume::const FLAG_COMPLETE	const FLAG_COMPLETE: u32 = 1 <<0
 volume::const FLAG_READ_ONLY	const FLAG_READ_ONLY: u32 = 1 <<1
-volume::const VOLUMES	const VOLUMES: u32 = crate::block::PARTS + 1
+volume::const VOLUMES	const VOLUMES: u32 = 17
 volume::const VOLUME_ID	const VOLUME_ID: u32 = 0x564F_4C55
 volume::field Report.flags	u32
 volume::field Report.items	u64
@@ -1211,6 +1430,7 @@ volume::field Report.mismatched	u32
 volume::field Report.problems	u32
 volume::field Report.scrubbed	u64
 volume::fn badge	const fn badge(n: u32) -> u32
+volume::format badge	{ n + 1 }
 volume::impl impl Wire for Report	
 volume::struct Report	struct Report
 volume::trait Volume	trait Volume

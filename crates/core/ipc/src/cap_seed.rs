@@ -3,7 +3,7 @@
 //! Mint topology rows into a task's cap table. The task's slot must already be claimed.
 //! The first `cap_store` op on a reused slot wipes the previous owner's table, so seed before anything else writes it.
 
-use crate::cap::{CapHandle, CapKind, CapPerms};
+use crate::cap::{CapHandle, CapKind, CapPerms, DirRights, RowEntry};
 
 /// `NoMinter` is a gap. `Refused` means the row's minter declined, so the task has less than the topology says.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -21,6 +21,17 @@ pub enum Seeding {
     Outcome(SeedOutcome),
     /// The mint was refused with the task's table full or a kernel-memory charge refused. The task would run with less than its topology declares, for a reason that is no decision of the topology.
     NoRoom,
+}
+
+/// Run `mint`, the minter of a grant of its row, for a fork's child: the handle, and what a template may keep of it ([`RowEntry`]). `None` when there was
+/// no room: the child would hold less than its row says, so the fork fails, and no template remembers it as a grant the row does not
+/// give.
+pub fn seed_fork_grant(child: u32, mint: impl FnOnce() -> SeedOutcome) -> Option<(RowEntry, Option<CapHandle>)> {
+    match seed_with_room_check(child, mint) {
+        Seeding::NoRoom => None,
+        Seeding::Outcome(SeedOutcome::Minted(h)) => Some((crate::cap_store::with_table(child, |t| t.row_entry(h))?, Some(h))),
+        Seeding::Outcome(_) => Some((RowEntry::Nothing, None)),
+    }
 }
 
 /// Run `mint` for `tid` and tell a refusal for want of room (a full table, a refused charge) from any other. Under canary `seed-room-ignored-canary` every refusal is a plain one.
@@ -45,7 +56,16 @@ pub fn seed_one_cap_outcome(
     seed_one_cap_ops(tid, kind, perms, target, 0)
 }
 
-/// `ops` bit n is IDL op n. 0 is every op. A non-zero mask is refused except on a kernel-hosted interface: other kinds read the mask as op classes.
+/// The classes a grant of a directory gives: those with a bit of `perms`, and those `ops` spells as [`DirRights`] bits. The row's
+/// `transfer` is the right to lend. `None` for a bit that names no class.
+fn dir_rights(perms: CapPerms, ops: u64) -> Option<DirRights> {
+    let lent = CapPerms::DELEGATE;
+    let perms = if perms.contains(lent) { perms.bits() & !CapPerms::DUP.bits() } else { perms.bits() };
+    DirRights::from_bits(ops).filter(|above| DirRights::ABOVE_PERMS.allows(*above))?;
+    DirRights::from_bits(u64::from(perms) | ops)
+}
+
+/// `ops` bit n is IDL op n, and on a directory the [`DirRights`] bits a [`CapPerms`] has none for. 0 is every op. A non-zero mask is refused except on a kernel-hosted interface and on a device row, where bit n is op class n: the capability names exactly those classes, so a per-kind class (10..=15) is held only when a row lists it. Canary `seed-class-mask-dropped-canary`: the seed drops the class mask.
 pub fn seed_one_cap_ops(
     tid: u32,
     kind: CapKind,
@@ -53,7 +73,9 @@ pub fn seed_one_cap_ops(
     target: &str,
     ops: u64,
 ) -> SeedOutcome {
-    if ops != 0 && (kind != CapKind::Endpoint || azos_devif::parse_target(target).is_none()) {
+    let classes = if kind == CapKind::Device && !cfg!(feature = "seed-class-mask-dropped-canary") { ops } else { 0 };
+    let dir = kind == CapKind::Node && target.starts_with('/');
+    if ops != 0 && !dir && kind != CapKind::Device && (kind != CapKind::Endpoint || azos_devif::parse_target(target).is_none()) {
         return SeedOutcome::Refused;
     }
     // No row is named here, so there is no badge to stamp: [`seed_row_cap_ops`] mints it.
@@ -72,9 +94,10 @@ pub fn seed_one_cap_ops(
             .and_then(|()| crate::cap::trace_grant_cap(tid, perms))
             .map(|c| c.raw()),
         CapKind::Log => None,
-        CapKind::Device => device_seed(tid, perms, target),
+        CapKind::Device => device_seed(tid, perms, target, classes),
         // A leading `/` is a directory tree. Anything else is an image name. Descriptors are minted by the opener, not here.
-        CapKind::Node if target.starts_with('/') => crate::file_cap::file_tree_grant_cap(tid, target, perms)
+        CapKind::Node if dir => dir_rights(perms, ops)
+            .and_then(|rights| crate::file_cap::file_tree_grant_cap(tid, target, rights))
             .map(|c| c.raw()),
         // `swap.NAME` is the right to swap the area of that `[swap.NAME]` row.
         CapKind::Node if target.starts_with(azos_abi::cap::swap_name::PREFIX) => {
@@ -88,8 +111,8 @@ pub fn seed_one_cap_ops(
             #[cfg(not(feature = "profile-actuation"))]
             Some((iface, _)) if iface.key == azos_devif::key::MOTOR => None,
             // A missing partition must not be minted: a later table could give that range another meaning. Rights are read and/or write only.
-            Some((iface, badge))
-                if iface.key == azos_devif::key::BLOCK && !block_grantable(badge, perms) => None,
+            Some((iface, _))
+                if iface.key == azos_devif::key::BLOCK && !block_grantable(target, perms) => None,
             Some((iface, badge)) => crate::endpoint::kernel_endpoint_cap_ops(tid, perms, iface.key, badge, ops)
                 .map(|c| c.raw()),
             // Calling grants (no READ) on power, input and the compositor are badged. READ is the server and stays unbadged.
@@ -101,6 +124,8 @@ pub fn seed_one_cap_ops(
                     azos_devif::input::grant_badge(perms.bits())
                 } else if target == azos_devif::compositor::ENDPOINT {
                     azos_devif::compositor::grant_badge(perms.bits())
+                } else if target == azos_devif::acpi::ENDPOINT {
+                    azos_devif::acpi::grant_badge(perms.bits())
                 } else {
                     None
                 }
@@ -135,53 +160,87 @@ pub fn seed_one_cap_ops(
     })
 }
 
-/// `"irq.<N>"`, `"irq.<selector>"`, `"irqs.<selector>"` (a PCI function that shares its line), `"msi.<k>"`, `"mmio.<selector>"`, `"ioport.<first>.<count>"`, `"nicq.eth<N>.<queue>"`. Anything else is refused.
-fn device_seed(tid: u32, perms: CapPerms, target: &str) -> Option<CapHandle> {
+/// `"irq.<N>"`, `"irq.<selector>"`, `"irqs.<selector>"` (a PCI function that shares its line), `"msi.<k>"`, `"mmio.<selector>"`, `"ioport.<first>.<count>"`, `"ioport.<selector>"`, `"nicq.<nic>.<queue>"`. Anything else is refused.
+fn device_seed(tid: u32, perms: CapPerms, target: &str, classes: u64) -> Option<CapHandle> {
     if let Some(n) = parse_dotted(target, "irq") {
-        // Topology grants the bind seed. The live ACK capability is issued by PORT_BIND.
-        if !crate::mmio_cap::mmio_line_free(n) {
+        // A line a kernel device raises stays the kernel's. Topology grants the bind seed. The live ACK capability is issued by PORT_BIND.
+        if !crate::mmio_cap::mmio_line_numbered(n) {
             crate::irq_bind::line_refused(tid, n, azos_decision::numbers::LineWhy::KernelLine);
             return None;
         }
-        return crate::irq_bind::irq_grant_cap(tid, n, perms).map(|c| c.raw());
+        return crate::irq_bind::irq_grant_cap_classes(tid, n, perms, classes, &crate::mmio_cap::mmio_line_numbered).map(|c| c.raw());
     }
     if let Some(selector) = target.strip_prefix("irq.") {
         let line = crate::mmio_cap::mmio_device_line(tid, selector)?;
-        return crate::irq_bind::irq_grant_cap(tid, line, perms).map(|c| c.raw());
+        return crate::irq_bind::irq_grant_cap_classes(tid, line, perms, classes, &crate::mmio_cap::mmio_line_free).map(|c| c.raw());
     }
     if let Some(selector) = target.strip_prefix("irqs.") {
         return crate::mmio_cap::irq_shared_grant(tid, selector, perms).map(|c| c.raw());
     }
     if let Some(k) = parse_dotted(target, "msi") {
-        return crate::irq_bind::irq_grant_msi_cap(tid, k, perms).map(|c| c.raw());
+        return crate::irq_bind::irq_grant_msi_cap_classes(tid, k, perms, classes).map(|c| c.raw());
     }
     if let Some(selector) = target.strip_prefix("mmio.") {
-        return crate::mmio_cap::mmio_grant_cap(tid, selector, perms).map(|c| c.raw());
+        return crate::mmio_cap::mmio_grant_cap_classes(tid, selector, perms, classes).map(|c| c.raw());
     }
     if let Some(spec) = target.strip_prefix("ioport.") {
-        return crate::ioport_cap::ioport_grant_cap(tid, spec, perms).map(|c| c.raw());
+        return crate::ioport_cap::ioport_grant_cap_classes(tid, spec, perms, classes).map(|c| c.raw());
     }
     if let Some(spec) = target.strip_prefix("nicq.") {
-        return nicq_grant_cap(tid, spec, perms).map(|c| c.raw());
+        return nicq_grant_cap(tid, spec, perms, classes).map(|c| c.raw());
     }
     None
 }
 
-/// `eth<N>` is interface `N + 1`. Exactly `READ|WRITE`. A leading zero is refused. Whether the NIC and queue exist is decided at attach, not here.
-fn nicq_grant_cap(tid: u32, spec: &str, perms: CapPerms) -> Option<crate::cap::Cap<crate::cap::targets::NicQueue>> {
+azos_common::ro_hook! {
+    /// The interface of the NIC at a place on its bus (`pci@02.0/00.0`). A hook: the NIC table and the stack are above this crate.
+    static NIC_BY_PLACE: fn(&str) -> Option<u8>;
+}
+
+/// Once, before any task is seeded.
+pub fn set_nic_by_place(f: fn(&str) -> Option<u8>) {
+    NIC_BY_PLACE.set(f);
+}
+
+/// The interface `nic` names: where a NIC sits, or with `by_order` `eth<N>`, which is interface `N + 1`: which NIC that is follows
+/// the order they came up in. A leading zero is refused.
+pub(crate) fn nic_ifindex(nic: &str, by_order: bool) -> Option<u8> {
+    if nic.contains('@') {
+        return NIC_BY_PLACE.get()?(nic);
+    }
+    if !by_order && !cfg!(feature = "nicq-eth-always-canary") {
+        return None;
+    }
+    parse_plain_u8(nic.strip_prefix("eth")?)?.checked_add(1)
+}
+
+/// `<nic>.<queue>`, exactly `READ|WRITE`. Whether an `eth<N>` and the queue exist is decided at attach, not here.
+fn nicq_grant_cap(tid: u32, spec: &str, perms: CapPerms, classes: u64) -> Option<crate::cap::Cap<crate::cap::targets::NicQueue>> {
     if perms != CapPerms::RW {
         return None;
     }
-    let (ifname, queue) = spec.split_once('.')?;
-    let n = parse_plain_u8(ifname.strip_prefix("eth")?)?;
+    // A place holds dots of its own.
+    let (nic, queue) = spec.rsplit_once('.')?;
+    let ifindex = nic_ifindex(nic, azos_limits::NET_NICQ_ETH_NAMES)?;
     let queue = parse_plain_u8(queue)?;
-    let ifindex = n.checked_add(1)?;
     if usize::from(ifindex) > azos_limits::NET_MAX_INTERFACES {
         return None;
     }
-    crate::cap_store::grant::<crate::cap::targets::NicQueue>(
-        tid, perms, azos_abi::nic_queue::resource(ifindex, queue),
-    )
+    let generation = NIC_GENERATION.get().map_or(0, |f| f(ifindex));
+    let resource = azos_abi::nic_queue::at_generation(azos_abi::nic_queue::resource(ifindex, queue.into()), generation);
+    crate::cap_store::grant_classes::<crate::cap::targets::NicQueue>(tid, perms, resource, classes)
+}
+
+pub type NicGeneration = fn(u8) -> u16;
+
+azos_common::ro_hook! {
+    /// Which NIC interface `ifindex` has now (`azos_net::ip::iface_generation`). Unset: the first.
+    static NIC_GENERATION: NicGeneration;
+}
+
+/// Once, before any task is seeded.
+pub fn set_nic_generation(f: NicGeneration) {
+    NIC_GENERATION.set(f);
 }
 
 /// The network authority of a row: exactly `READ|WRITE`, so it never leaves the row, an op mask that opens the constructors `target`
@@ -319,13 +378,19 @@ pub fn seed_console(tid: u32) -> Option<CapHandle> {
     crate::cap::console_grant_cap(tid).map(|c| c.raw())
 }
 
-/// Partition `badge - 1` must already be in the boot table. Rights are read and/or write.
-fn block_grantable(badge: u32, perms: CapPerms) -> bool {
+/// The partition of `block.gpt.<GUID>` must be there, on one disk and no other. Rights are read and/or write. `block.install_target` is a right to ask, so no disk has to be there, and it is both.
+fn block_grantable(target: &str, perms: CapPerms) -> bool {
     let bits = perms.bits();
     bits != 0
         && bits & !CapPerms::RW.bits() == 0
-        && azos_drv_api::block::partition_of_badge(badge)
-            .is_some_and(|n| azos_drv_block::partition::partition(n).is_some())
+        && if target == "block.install_target" {
+            azos_drv_block::install::ON && bits == CapPerms::RW.bits()
+        } else {
+            target
+                .strip_prefix("block.gpt.")
+                .and_then(|guid| azos_devif::block::guid_from_text(guid.as_bytes()))
+                .is_some_and(|g| azos_drv_block::registry::grantable(&g))
+        }
 }
 
 /// Exact word only. `"trace.0"` is refused the way `"endpoint.0"` is.
@@ -542,7 +607,7 @@ mod tests {
         assert!(seed_one_cap(tid, CapKind::Queue, CapPerms::READ, "7").is_none());
         assert!(seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, "sensor").is_none());
         assert!(seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, "sensor.imu").is_none());
-        assert!(seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, "sensor.10").is_none());
+        assert!(seed_one_cap(tid, CapKind::Endpoint, CapPerms::READ, "sensor.255").is_none());
         assert!(seed_one_cap(tid, CapKind::Domain, CapPerms::READ, "task").is_none());
     }
 

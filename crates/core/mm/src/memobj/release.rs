@@ -39,9 +39,9 @@ pub(super) fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     Some(drop_refs_locked(region, found, 1))
 }
 
-/// Return every reference `tid` holds, except one a failed map pinned.
+/// Return every reference `tid` holds, except one a failed map pinned and those of its registered buffers.
 /// `Stale` if `r` does not name the region; `Closed` if nothing was returned
-/// (no reference, a mapping still recorded, or only the pin).
+/// (no reference, a mapping still recorded, or only those).
 /// One `Cap<Shm>` names every reference on the holder, and the typed release
 /// revokes it, so leaving any would pin the slot until exit. Other holders stay.
 pub fn memobj_release_holder_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
@@ -62,7 +62,7 @@ fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
         return None;
     }
 
-    let n = if holder.pinned { holder.refs - 1 } else { holder.refs };
+    let n = holder.refs.saturating_sub(holder.stays());
     if n == 0 {
         return None;
     }
@@ -73,42 +73,8 @@ fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
 /// the slot is cleared and the frames are returned for the caller to free after the lock.
 pub(super) fn drop_refs_locked(region: &mut MemObj, idx: usize, n: u32) -> Reclaim {
     let mut freed = Reclaim::new();
-    // `saturating_sub`: an underflow here would abort the board.
-    region.holders[idx].refs = region.holders[idx].refs.saturating_sub(n);
-    if region.holders[idx].refs == 0 {
-        // The generation stays: the region is still live for its other
-        // holders, and their capabilities must keep resolving.
-        region.holders[idx] = MemHolder::empty();
-    }
-
-    if total_refs(region) == 0 {
-        // Last reference — and, by the callers' refusal of a holder with a
-        // recorded mapping, no holder can still have one, so freeing the
-        // frames is safe. `empty()` clears the generation, so every capability
-        // naming this region is stale from here on, whichever table holds it.
-        // A frame a clone still shares (`cow_shared`) goes back only when the
-        // last sharer lets go of it.
-        if region.view_of == 0 {
-            freed.take_all(region);
-        }
-        freed.unpin = region.view_of;
-        // Given back to the Domain that holds the charge, from whichever task
-        // drops the last reference (the budget is atomic).
-        // A page that is out gave its charge back when it left. Canary
-        // `swap-discharge-all-canary`: it is given back twice.
-        if region.charge_key != 0 {
-            let out = if cfg!(feature = "swap-discharge-all-canary") { 0 } else { region.pages.count(Mark::Out) };
-            host().discharge(region.charge_key, region.page_count as u32 - out);
-        }
-        if region.meta_key != 0 {
-            host().meta_discharge(region.meta_key, meta_bytes(region.page_count));
-        }
-        if out_or_moving(region) != 0 {
-            freed.forget = region.ident;
-        }
-        disown(region.ident);
-        *region = MemObj::empty();
-    }
+    payer::leave_locked(region, idx, n);
+    freed.end(region);
     freed
 }
 
@@ -121,6 +87,8 @@ pub(super) struct Reclaim {
     /// A frame a clone shares keeps its mark; the last sharer frees it.
     pages: PageMap,
     n: usize,
+    /// The Domain that owns the object the frames came from.
+    owner: u32,
     /// The runs cut off a file's object.
     tail: Tail,
     /// The object whose pages are in the compressed pool, which ended: their
@@ -128,11 +96,13 @@ pub(super) struct Reclaim {
     pub(super) forget: u32,
     /// A view's parent, whose kernel reference goes back after the lock. 0: none.
     pub(super) unpin: u32,
+    /// The object whose payer ended while pages of it were in the compressed pool ([`payer::settle_stored`]). 0: none.
+    stored: u32,
 }
 
 impl Reclaim {
     pub(super) const fn new() -> Self {
-        Self { pages: PageMap::new(0), n: 0, tail: Tail::EMPTY, forget: 0, unpin: 0 }
+        Self { pages: PageMap::new(0), n: 0, owner: MEMOBJ_KERNEL_OWNER, tail: Tail::EMPTY, forget: 0, unpin: 0, stored: 0 }
     }
 
     pub(super) fn is_full(&self) -> bool {
@@ -146,6 +116,7 @@ impl Reclaim {
         let Some(p) = region.pages.take_frame(i) else {
             return;
         };
+        self.owner = region.owner_key;
         self.pages.set_frame(self.n, p);
         self.pages.put(Mark::Cow, self.n, region.pages.has(Mark::Cow, i));
         self.pages.set_payer(self.n, region.pages.payer(i));
@@ -154,15 +125,37 @@ impl Reclaim {
         region.pages.put(Mark::Cow, i, false);
     }
 
+    /// End `region` when nobody holds it: its slot is free, and what it held is this value's.
+    /// No holder has a mapping recorded (a release refuses one that does), so freeing the frames is safe. Clearing the
+    /// generation makes every capability that names the region stale, whichever table holds it. A frame a clone still
+    /// shares (`cow_shared`) goes back only when the last sharer lets go of it.
+    fn end(&mut self, region: &mut MemObj) {
+        if total_refs(region) != 0 {
+            return;
+        }
+        payer::end_locked(region);
+        if out_or_moving(region) != 0 {
+            self.forget = region.ident;
+        }
+        if region.view_of == 0 {
+            self.take_all(region);
+        }
+        self.unpin = region.view_of;
+        disown(region.ident);
+        *region = MemObj::empty();
+    }
+
     /// Take every frame of `region`, and its page map with them.
     pub(super) fn take_all(&mut self, region: &mut MemObj) {
         assert!(self.n == 0, "memobj: a whole object joins a batch");
+        self.owner = region.owner_key;
         self.pages = core::mem::replace(&mut region.pages, PageMap::new(region.page_count));
         self.n = RUN;
     }
 
     /// Take the runs past the one of page `from` of a file's object into `tail`, which has room.
     pub(super) fn take_tail(&mut self, region: &mut MemObj, from: usize, mut tail: Tail) {
+        self.owner = region.owner_key;
         region.pages.cut(from, &mut tail);
         self.tail = tail;
     }
@@ -170,13 +163,20 @@ impl Reclaim {
     /// Give every frame back to the allocator, unless a clone still shares
     /// it. With the table lock dropped.
     pub(super) fn free(self) {
+        if self.stored != 0 {
+            payer::settle_stored(self.stored);
+        }
         if self.forget != 0 && !cfg!(feature = "swap-forget-skipped-canary") {
             crate::pager::forget_object(pool_container(self.forget));
         }
+        let books = match self.owner {
+            0 | MEMOBJ_KERNEL_OWNER => crate::pmm::Books::Kernel,
+            key => crate::pmm::Books::Domain(key),
+        };
         let mut free = |g: page_map::Gone| {
             cache_share::sub(g.payer);
             if !g.shared || crate::cow::page_decref(g.pa) {
-                crate::pmm::free_page(crate::addr::PhysAddr::new(g.pa));
+                crate::pmm::free_page_of(crate::addr::PhysAddr::new(g.pa), books);
             }
         };
         self.pages.each_frame(&mut free);
@@ -217,6 +217,18 @@ pub fn memobj_release_all(tid: u32) {
                 break;
             }
         }
+        // Others still hold it, and this Domain may be the one that pays.
+        let mut freed = Reclaim::new();
+        let mut regions = MEMOBJS.lock();
+        let region = &mut regions[id];
+        if region.active {
+            if payer::end_payer_locked(region, key) {
+                freed.stored = region.ident;
+            }
+            freed.end(region);
+        }
+        drop(regions);
+        freed.free();
     }
 }
 

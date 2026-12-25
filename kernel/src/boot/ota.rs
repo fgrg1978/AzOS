@@ -11,6 +11,7 @@ static BOOT_SET_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// A promised set the volume lacks is unconfirmable and counts toward rollback to the last good slot.
 pub(crate) fn install_boot_set() {
     use azos_ota::BootSetOutcome;
+    azos_ota::ota_load_held_floors();
     #[cfg(feature = "key-rotation")]
     load_key_set();
     match azos_ota::ota_install_boot_set() {
@@ -53,13 +54,21 @@ pub(crate) fn note_loader_slot(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
     azos_ota::ota_set_loader_slot(azos_ota::ota_loader_slot_pure(&line[..n]));
 }
 
+/// The UEFI application of a device-tree machine starts the image it carries, whatever slot BOOTMETA names, and gives its
+/// digest. x86_64's says so in its own handoff.
+pub(crate) fn note_own_image(digest: Option<&[u8]>) {
+    if let Some(d) = digest.and_then(|d| azos_crypto::sha256::Digest::try_from(d).ok()) {
+        azos_ota::ota_set_boot_entry(azos_ota::BootEntry::OwnKernel(Some(d)));
+    }
+}
+
 /// `boot_count` is the crash counter. Only `ota_mark_boot_good` clears it and the RAM copy.
 /// The clear waits out `OTA_BOOT_GOOD_DELAY_S`.
 fn boot_count_loaded(v: &azos_ota::BootValidation) {
     azos_wdt::crash_counter_set(v.prior_unconfirmed);
     // Staged packages are judged on this same counter once the topology is installed.
     #[cfg(feature = "pkg-boot-apply")]
-    super::pkg_boot::note_boot(v.prior_unconfirmed, v.max_attempts, v.meta.good);
+    super::pkg_boot::note_boot(v);
     kprintln!("[BOOTCNT] {} unconfirmed boot(s) before this one ({}); this boot {}",
         v.prior_unconfirmed,
         if v.fresh { "no BOOTMETA.A/.B record on this volume" } else { "BOOTMETA boot_count" },
@@ -327,10 +336,10 @@ fn ask_boot_good() -> bool {
     }
     let mark = azos_ota::ota_mark_boot_good(boot_hold());
     super::floors::on_boot_mark(mark.confirmed());
-    if mark.confirmed() {
+    mark.settles(|| {
         super::accounts::erase_retired();
-    }
-    mark != azos_ota::BootMark::Held
+        super::safety_authority::confirm_operator_key();
+    })
 }
 
 /// The watchdog cannot call `ota_mark_boot_good`; install the hook before the sys-wdt task.

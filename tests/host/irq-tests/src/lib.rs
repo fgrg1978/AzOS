@@ -332,6 +332,15 @@ mod tests {
         fn open_cpu(&self, _cpu: u32, _lines: u32) -> bool { true }
 
         fn ipi_work(&self) {}
+        fn loses_masked_edge(&self, line: u32) -> bool {
+            CHIP.loses_masked_edge(line)
+        }
+        fn move_kernel(&self, line: u32, from: u32, to: u32) -> bool {
+            CHIP.move_kernel(line, from, to)
+        }
+        fn retrigger(&self, line: u32, cpu: u32) {
+            CHIP.retrigger(line, cpu)
+        }
         fn claim(&self, cpu: u32) -> Option<u32> {
             CHIP.claim(cpu)
         }
@@ -357,15 +366,6 @@ mod tests {
         }
         fn release_user(&self, line: u32) {
             CHIP.release_user(line)
-        }
-        fn loses_masked_edge(&self, line: u32) -> bool {
-            CHIP.loses_masked_edge(line)
-        }
-        fn move_kernel(&self, line: u32, from: u32, to: u32) -> bool {
-            CHIP.move_kernel(line, from, to)
-        }
-        fn retrigger(&self, line: u32, cpu: u32) {
-            CHIP.retrigger(line, cpu)
         }
     }
 
@@ -1361,6 +1361,16 @@ mod tests {
         let mut only_boot = CpuSet::<1, 64>::EMPTY;
         only_boot.set(0);
         assert_eq!(route_for(Some(3), 1, &only_boot, 0), 0, "a secondary that never came up");
+    }
+
+    /// Mutation: take the first line, wired or not, and the service's events share a device's line.
+    #[test]
+    fn derived_line_is_not_wired() {
+        use azos_irq::user_irq::{bindable, derive_line, derived};
+        assert!(!derived(0) && !derived(37));
+        assert_eq!(derive_line(|l| l != 37), Some(37));
+        assert!(derived(37) && bindable(37));
+        assert_eq!(derive_line(|_| false), Some(37), "the machine has one");
     }
 
     /// Lines past 256 are owned, bound and routed like the first ones, and the controller's count bounds them below the table.

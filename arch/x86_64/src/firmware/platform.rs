@@ -5,6 +5,7 @@
 use core::cell::UnsafeCell;
 
 use crate::firmware::acpi::{self, AcpiError, AcpiInfo, PhysMem};
+use crate::mmu;
 use crate::firmware::bootinfo::{self, HvmStartInfo, MemEntry, ModEntry, VirtioMmio, MAX_MEM_ENTRIES, MAX_MODULES, PVH_MAGIC};
 
 pub const NR_CPUS: usize = azos_limits::NR_CPUS;
@@ -117,6 +118,10 @@ impl Platform {
     pub fn apic_id(&self, cpu: usize) -> Option<u32> {
         if cpu < self.n_cpus { Some(self.apic_ids[cpu]) } else { None }
     }
+    /// Some CPU's APIC id does not fit 8 bits.
+    pub fn far_apic_ids(&self) -> bool {
+        self.apic_ids[..self.n_cpus].iter().any(|&id| id > 0xFF)
+    }
     pub fn cpu_of_apic(&self, apic_id: u32) -> Option<usize> {
         self.apic_ids[..self.n_cpus].iter().position(|&a| a == apic_id)
     }
@@ -126,9 +131,6 @@ impl Platform {
             Some(o) => (o.gsi, o.level().unwrap_or(false), o.active_low().unwrap_or(false)),
             None => (irq as u32, false, false),
         }
-    }
-    pub fn virtio_gsi(&self, base: u64) -> Option<u32> {
-        self.virtio().iter().find(|d| d.base == base).map(|d| d.gsi)
     }
     /// Ranges the PMM must not hand out, and that the trampoline must not overwrite.
     pub fn for_each_boot_span(&self, mut f: impl FnMut(u64, u64)) {
@@ -152,18 +154,51 @@ impl Platform {
     }
 }
 
-/// The map boot.S installs: 0..4 GiB, with 2 MiB pages.
+/// The map boot.S installs: 0..4 GiB, with 2 MiB pages. A server's firmware may leave its ACPI tables above it: those GiB are added as they are read.
 struct BootIdentity;
 
 const IDENTITY_LIMIT: u64 = 1 << 32;
+const _: () = assert!(IDENTITY_LIMIT == (mmu::BOOT_MAP_GIB as u64) << 30);
+
+#[repr(C, align(4096))]
+struct FarTables([[u64; mmu::PT_ENTRIES]; mmu::BOOT_FAR_GIB]);
+static FAR: BootCell<FarTables> = BootCell(UnsafeCell::new(FarTables([[0; mmu::PT_ENTRIES]; mmu::BOOT_FAR_GIB])));
+
+/// CPUID.80000008H:EAX[7:0]. An address past it is a reserved bit in a page-table entry.
+fn phys_end() -> u64 {
+    let bits = if cpuid(0x8000_0000, 0).0 >= 0x8000_0008 { cpuid(0x8000_0008, 0).0 & 0xFF } else { 36 };
+    1 << bits.clamp(32, 52)
+}
 
 impl PhysMem for BootIdentity {
     fn read(&self, pa: u64, len: usize) -> Option<&[u8]> {
-        if pa == 0 || pa.checked_add(len as u64)? > IDENTITY_LIMIT {
+        let end = pa.checked_add(len as u64)?;
+        if pa == 0 || len == 0 || (end > IDENTITY_LIMIT && end > phys_end()) {
             return None;
         }
-        // SAFETY: boot.S maps 0..4 GiB 1:1 and nothing writes the firmware tables; only called from `discover`, before the kernel tables.
-        Some(unsafe { core::slice::from_raw_parts(pa as *const u8, len) })
+        // SAFETY: only called from `discover`: the boot CPU alone, on the boot tables, before the kernel's. They map 0..4 GiB 1:1, and
+        // so reach themselves and `FAR`, both in the image. Nothing writes the firmware tables.
+        unsafe {
+            if end > IDENTITY_LIMIT {
+                use mmu::cpu::{invlpg, read_cr3, read_cr4, CR4_LA57};
+                let next = |entry: u64| (entry & 0x000F_FFFF_FFFF_F000) as *mut [u64; mmu::PT_ENTRIES];
+                let mut root = next(read_cr3());
+                if read_cr4() & CR4_LA57 != 0 {
+                    root = next((*root)[0]);
+                }
+                let pdpt = &mut *next((*root)[0]);
+                let far = &mut (*FAR.0.get()).0;
+                let pd_pa = mmu::image_phys(far.as_ptr() as u64);
+                for gib in pa >> 30..=(end - 1) >> 30 {
+                    if !mmu::map_boot_gib(pdpt, far, pd_pa, gib << 30) {
+                        return None;
+                    }
+                    // Not present until now. Serializing, so the walk that follows sees the entry.
+                    invlpg((gib << 30) as usize);
+                }
+            }
+            Some(core::slice::from_raw_parts(pa as *const u8, len))
+        }
     }
 }
 
@@ -341,8 +376,7 @@ pub unsafe fn discover(start_info_pa: usize) {
     if n != 0 {
         p.n_virtio = n;
         p.virtio_source = Source::Cmdline;
-    } else if VIRTIO_MAX != 0 && !from_limine && !from_efi {
-        // PC virtio is PCI. The microvm's fixed MMIO window does not apply.
+    } else if VIRTIO_MAX != 0 && super::acpi::may_be_microvm(from_limine || from_efi, p.acpi.fadt.as_ref().map(|f| f.flags)) {
         let second = p.madt().is_some_and(|m| m.ioapics().iter().any(|io| io.gsi_base == 24));
         let (gsi0, count) = bootinfo::microvm_virtio_layout(p.acpi_err.is_none(), second);
         p.n_virtio = count.min(VIRTIO_MAX);
@@ -371,10 +405,12 @@ pub unsafe fn discover(start_info_pa: usize) {
     p.trampoline_pa = bootinfo::pick_trampoline(p.memmap(), &avoid[..na], azos_limits::X86_AP_TRAMPOLINE_PA as u64);
 }
 
-/// A spurious IRQ 7 or 15 must not arrive as `#DF`. Every port written here stays reserved to the kernel.
+/// A spurious IRQ 7 or 15 must not arrive as `#DF`.
 pub fn mask_8259() {
+    for (first, last) in crate::irq::encode::PIC_PORTS {
+        azos_arch_api::ioport::reserve(first, last);
+    }
     for (port, v) in crate::irq::encode::pic_remap(crate::irq::encode::PIC_VECTOR_BASE) {
-        azos_arch_api::ioport::reserve(port, port);
         crate::cpu::outb(port, v);
     }
     crate::cpu::outb(0x21, 0xFF);

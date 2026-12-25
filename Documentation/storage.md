@@ -84,17 +84,23 @@ as a `BlockDev` (`crates/drivers/api/src/block.rs`), the one block device type:
 `geometry()` and `submit(BlockReq)`, where a request is a read, write, flush or
 discard over sector runs with the ordering flags `FLAG_FUA` and `FLAG_PREFLUSH`,
 completed (with a typed `BlockError`) when `submit` returns. Sectors are 512
-bytes. A partition is a stacked device (`Part`: an offset and a bound, every
-request shifted and refused when it leaves the window). The consumers speak the
-same type: the FAT32 block cache (`bcache`), azvol (a thin block-unit helper,
-`Blocks`) and the SCSI target. `blkdev::Boot` is the boot disk behind this
-module's checks (real-time rule, observers, fault injection); the free functions
+bytes on every disk: the unit of an address or a count never follows the medium.
+The disk's logical block is `HwCaps::block_shift` (`blkdev::block_shift()`), 512
+bytes to 4 KiB, and the NVMe and AHCI drivers turn whole blocks into the disk's
+own addresses. A partition table counts in logical blocks, so its parser takes
+the shift and answers in sectors. A run that cuts a block goes through a bounce
+buffer (see "Disks of larger logical blocks"). A partition is a
+stacked device (`Part`: an offset and a bound, every request shifted and refused
+when it leaves the window). The consumers speak the same type: the FAT32 block
+cache (`bcache`), azvol (a thin block-unit helper, `Blocks`) and the SCSI
+target. `blkdev::Boot` is the boot disk behind this module's checks (real-time
+rule, observers, fault injection); the free functions
 below are its synchronous helpers.
 
 | Backend | Where | Notes |
 |---------|-------|-------|
 | `Queued` | `blkdev::Queued`, over `crates/drivers/block/src/queue.rs` | Default backend: the device bound to the block request layer. Every method is a request for the caller's Domain that waits for its outcome. |
-| virtio-blk | `crates/drivers/virtio/src/virtio/blk.rs` | A hardware queue (`HwQueue`, `crates/drivers/api/src/block.rs`) the layer is bound to when no NVMe controller or AHCI disk was attached. |
+| virtio-blk | `crates/drivers/virtio/src/virtio/blk.rs` | A hardware queue (`HwQueue`, `crates/drivers/api/src/block.rs`) the layer is bound to when no NVMe controller or AHCI disk was attached. The device is a virtio-mmio one or, with `DRV_PCI`, the modern PCI function `1af4:1042`, which is tried first. |
 | NVMe | `crates/drivers/block/src/nvme.rs` | Cargo feature `nvme` (Kconfig `DRV_NVME`), a hardware queue too; bound first when a controller was attached before `blkdev::init`. One disk is bound: a controller that finds another disk bound (AHCI, or an NVMe controller up first) is refused (`AlreadyBound`) and left stopped, and the bound disk stays. |
 | AHCI | `crates/drivers/block/src/ahci.rs` | Cargo feature `ahci` (Kconfig `DRV_AHCI`), a hardware queue too: a SATA disk behind an AHCI 1.3 host (PCI class 01:06:01). Bound when no NVMe controller was attached first. READ/WRITE FPDMA QUEUED when the disk and the HBA have NCQ (READ/WRITE DMA EXT one at a time otherwise), through a PRDT over `AHCI_XFER_KB` of staging per slot; FUA where IDENTIFY word 84 has it, TRIM by DATA SET MANAGEMENT where word 169 has it; FLUSH CACHE EXT, or FLUSH CACHE on a disk with only the 28-bit command (a disk with a write cache and neither fails the flush, one without a cache answers `Unsupported`, an aborted flush is an I/O error). The HBA reaches only pages mapped through its function's DMA domain and is told their bus addresses; the domain is enabled before the port's FIS receiver starts. Completes by MSI, polled without a route. |
 | `Mmc` | `crates/drivers/block/src/mmc.rs`, `blkdev::Mmc` | SDHCI SD/eMMC controller driver (the SpacemiT K1, feature `k1`; QEMU's `sdhci-pci` under `mmc-pci`). Data moves by ADMA2 (one descriptor per bounce page, up to 128 sectors per command) and completes by the controller's interrupt through the `irq-thread`; until the line is routed it polls. |
@@ -108,7 +114,13 @@ the flush ahead answers `Unsupported` (a device with no volatile cache) the writ
 proceeds, and any other flush failure fails the request (`PreFlush`) with the
 write not made, unlike a plain flush request, whose `Unsupported` is an error;
 `FLAG_FUA` makes that write stable when it completes and orders nothing before
-it. `tests/host/fs-tests/src/block_order.rs` checks both per request against a
+it. A failed request keeps the name of its failure: `Medium` (an unrecovered
+read or a write fault: NVMe status type 2h, the ATA error register's UNC bit),
+`DataCheck` (NVMe end-to-end protection), `Timeout` (out of the driver's
+budget), `Deadline` (its own deadline passed first: never started), `NoDevice`
+(nothing bound, or a device latched dead) and `Io` for the rest, a command a
+reset abandoned included. Requests merged into one command share its result, so
+`Medium` names the command, not one sector. `tests/host/fs-tests/src/block_order.rs` checks both per request against a
 device with a volatile cache.
 
 A USB mass-storage disk (Kconfig `USB_STORAGE`, `crates/drivers/usb-msc/src/usb_msc.rs`)
@@ -120,13 +132,63 @@ tags), `fua` false, no discard; a flush is SYNCHRONIZE CACHE(10), and a device
 that answers it INVALID COMMAND OPERATION CODE reports the flush `Unsupported`.
 The class driver is in [drivers.md](drivers.md).
 
+### The boot partition
+
+The kernel boots from the partition its loader read it from, when the loader
+says which one that is. The name is the partition's own GPT GUID:
+
+| Boot path | What it hands over |
+|-----------|--------------------|
+| Own EFI application (x86_64) | Nothing to configure: the application asks the firmware for its device path and passes the GUID of the hard-drive node and the PCI steps to the disk's controller, with the port of a SATA disk (`Extras::boot`). |
+| Limine (x86_64) | Nothing to configure: `gpt_part_uuid` and `gpt_disk_uuid` of the kernel's file, from the executable-file request. |
+| OpenSBI and U-Boot, with a device tree | `azos.part=<GUID>` in `/chosen/bootargs`, and `azos.disk=<GUID>`, the disk's own. `tools/image/boot.cmd` sets them with `part uuid` and `gpt guid`. |
+| Raspberry Pi firmware, with a device tree | Nothing by itself. `make rpi5` builds `kernel8.img` and writes no card, so the `rpi5` configuration does not name its boot partition. Whoever lays out a GPT card adds `azos.part=<GUID>` to its `cmdline.txt`; the firmware copies the line to `/chosen/bootargs`. |
+| A direct kernel boot (QEMU `-kernel`), a network boot, an MBR disk | Nothing. |
+
+It is a boot contract between a loader and the kernel, not part of the ABI. A
+firmware's own answer (`ArchEntry::boot_partition`) wins over the command line,
+and the last `azos.part=` wins there.
+
+* **A partition is named.** Each storage controller is brought up and its table
+  read; one whose disk does not hold the partition is stopped, its pages are
+  given back, and the next is tried (`crates/drivers/block/src/boot_part.rs`).
+  virtio-blk comes last, as always. `/fat` is that partition and no other, so the
+  files the system reads there have to be on the partition the kernel was loaded
+  from. When no disk has it, or its table cannot be read, there is no boot disk:
+  nothing is mounted in its place, and neither the seed nor any record is read
+  from another disk.
+* **Two disks have it.** A copied disk carries the same GUIDs. The search goes on
+  after the first match, and two of them leave no boot disk, unless the loader
+  said which disk is its own: by the controller (the EFI path), and then no other
+  is asked, or by the disk's GUID, which has to match too. A whole copy has that
+  one as well, so only the controller tells it apart. Every disk of a SATA HBA is
+  asked, or only the port the EFI path names. At most `NVME_CONTROLLERS` NVMe
+  controllers and one AHCI controller are brought up; when another could not be
+  asked, the record says so, and a build that enforces a verified boot
+  (`SECURE_BOOT_ENFORCED`) has no boot disk then.
+* **None is named**, or the text is not a GUID. The first disk found is the boot
+  disk and `/fat` its first FAT32 partition, or the bare medium.
+
+Either way a `boot-chain` record (stage 9) says which it was. The signed topology
+is read from `/fat`, so it cannot choose it; it can check it: with
+`[storage] root = "gpt:<GUID>"`, files read from any other volume are refused as
+any other refused set is. A GUID selects a disk and authenticates nothing. Two
+entries of one table with the same GUID name neither.
+
+An x86_64 configuration with `X86_BOOT_EFI` (the `+efi` cells) boots from one GPT
+disk, `x86-efi-disk.img`: its EFI system partition holds `EFI/BOOT/BOOTX64.EFI`
+next to the system's files, and the records partition follows it.
+`tools/image/make_parted_disk.py` draws the GUIDs from the image's content, so
+two images do not share them. Two disks written from one image do, and are the
+case above: `--id TEXT` gives each its own.
+
 ### `blkdev` entry points
 
 | Function | Behaviour |
 |----------|-----------|
 | `read`, `write` | Run the real-time check, then the device. `read` first calls the read observer, so a write-back cache owner flushes dirty sectors in the range before the read. `read_would_wait` asks the observer's probe whether that flush has anything to write, for a caller that must not wait for the device (the io_ring submit). `write` calls the write observer afterwards, whether or not the write succeeded (a failed multi-sector write may have landed in part). |
 | `read_quiet`, `write_quiet` | The same without the observers. For the cache owner itself, and for the swap area. |
-| `read_raw`, `write_raw` | Straight to the backend: no fault injection, no real-time check, no observers. For the ring-3 block entry, which calls `note_external_read` / `note_external_write` itself. |
+| `read_raw`, `write_raw` | Straight to the backend, with its typed `BlockError`: no fault injection, no real-time check, no observers. For the ring-3 block entry, which calls `note_external_read` / `note_external_write` itself. |
 | `submit_raw`, `wait_raw`, `raw_max_sectors` | The queued form of a raw transfer, for the io_ring block entries (Kconfig `IORING_ASYNC`): `submit_raw` puts a request in the request layer, with the time in which the device must have started it (0: none), and returns at once, `wait_raw` runs the device and collects it. `raw_max_sectors` is `None` on a board whose disk is not behind the layer (SD/eMMC), where the entry falls back to `read_raw` / `write_raw`. |
 | `write_run`, `fua_commit` | The write-back cache owner's write with `PREFLUSH` and/or `FUA` (below); `fua_commit` says whether a commit may use FUA: Kconfig `BLK_FUA` on and a bound device with a native FUA. |
 | `flush` | `BlockDev::flush` after the real-time check. |
@@ -189,7 +251,11 @@ waited for without it.
   Dropping the `Turn` serves the next ticket and wakes the waiters.
 * **virtio-blk** keeps `VIRTIO_BLK_INFLIGHT` staging slots, each with its own
   request header, status byte and bounce buffer of `VIRTIO_BLK_SLOT_KB` in
-  driver-owned static storage; a slot is a tag of the request layer. The
+  driver-owned static storage; a slot is a tag of the request layer. Every queue is
+  asked for room for all of them, three descriptors each (`blk_proto::queue_entries`),
+  and a device that grants fewer entries gets as many commands as fit. Indirect
+  descriptors are not used: a command is never more than three, so they would save
+  ring entries that are not short. The
   device is never handed a pointer into caller memory: a request cannot be
   recalled once it is in the avail ring, and a caller buffer is often a popped
   stack frame. The request layer cuts a transfer into commands of one slot and
@@ -201,6 +267,22 @@ waited for without it.
   device and programs it again over the same rings, once per boot; the next
   one latches the driver failed until reboot (see "A device that stops
   answering"). A completion naming no slot in flight latches it at once.
+* **An idle disk sleeps** where the build spends a battery. `NVME_SLEEP_CEILING_US`
+  gives an NVMe controller with `APSTA` its power transition table: only states whose
+  entry and exit, as the controller reports them, last that long at most, entered after
+  50 times as long with no command. `AHCI_LINK_SLEEP` lets the HBA put the SATA link in
+  Partial, which ends within 10 us. Neither is on by default where the machine has
+  hard deadlines, and neither comes back after a reset: a device that stopped answering
+  may have done so asleep.
+* **Which request the disk takes first** (`BLK_DEVICE_PRIORITY`, with
+  `BLK_IOSCHED_RT_DEADLINE`). The layer claims the slot of a request of the
+  real-time class with `HwQueue::claim_urgent`. A driver whose disk can be told keeps
+  slots for those and tells it: NVMe the slots of its last queue, created with the
+  urgent priority where `CAP.AMS` has weighted arbitration and there is another queue;
+  AHCI one slot, and the high priority in the command, where IDENTIFY word 76 bit 12
+  allows it. On any other disk the order ends at the device, which serves what it holds
+  as it likes. Command duration limits are not used: a disk may end a command past its
+  limit as done and without data, which only its sense data tells apart.
 * **AHCI** uses as many slots as the smallest of the disk's NCQ depth, the
   HBA's slots and `AHCI_NCQ_DEPTH` (one without NCQ on either side); a flush
   or a TRIM is not queued and waits for the queue to drain. `claim` answers
@@ -210,7 +292,7 @@ waited for without it.
   table's PRDT. A fatal
   port error fails the command and restarts the port; a command past its
   budget resets the HBA and brings the port up again (the same disk, by
-  IDENTIFY), once per boot; the next one latches the driver dead.
+  IDENTIFY) as often as commands complete in between; one that fails latches the driver dead.
 * **NVMe** creates an I/O queue pair per CPU, up to `NVME_QUEUES`, the
   command slots (`NVME_INFLIGHT`), the pairs the controller grants and the
   MSI-X vectors the machine can route (one for the admin queue, one per
@@ -219,7 +301,7 @@ waited for without it.
   submission queue while a slot of their own is free; each queue has its own
   lock, held for bookkeeping only (a submit, a reap), tail and completion
   cursor. `NVME_INFLIGHT` commands are in flight at once, each owning a slot
-  of `NVME_SLOT_KB` of bounce pages plus a PRP-list page, and the slot is the
+  of `NVME_SLOT_KB` in one run plus a PRP list, and the slot is the
   command identifier: a completion that names a slot of another queue is a
   controller not following the protocol. A transfer larger than one slot is
   split and several chunks go out together before the first wait. Completion
@@ -246,7 +328,10 @@ waited for without it.
   Kconfig symbol and an IOMMU unit, the boot gives each controller's PCI
   function a translating domain of its own, and the controller reaches only
   the pages its driver mapped through it, by the bus addresses it is told
-  (`dma_pages::alloc_mapped`). The function is
+  (`dma_pages::alloc_mapped`). Every storage, USB and virtio driver takes its
+  pages from one source, `azos_mm::dma_pages::DmaPages`: it counts kernel
+  frames (16 or 64 KiB under those aarch64 granules) and frees a run in one
+  call. The function is
   `Block` from `iommu_init` until the driver enables the domain
   (`DmaDomain::enable`), so no DMA passes untranslated during bring-up. NVMe
   maps its admin and I/O queues, every slot's bounce and PRP-list pages and
@@ -262,6 +347,34 @@ waited for without it.
   of its own: the controller is told physical addresses and the function is
   unconfined, so an IOMMU blocks it: Kconfig offers that only with `IOMMU_BYPASS` (see `Documentation/drivers.md`). Without an IOMMU unit nothing translates
   the controller's DMA.
+
+### Disks of larger logical blocks
+
+A device request is whole logical blocks; `ReqQueue::submit` refuses any other.
+`read`, `write` and `discard` take any run of sectors and cut it at the blocks
+(`crates/drivers/block/src/sub_block.rs`). The copy of a cut block is wiped
+afterwards, since the sectors beside the caller's may be a record of the kernel:
+
+* A read of part of a block reads the block and copies the part.
+* A write of part of a block reads the block, changes it and writes it as one
+  command of one block. The disk writes a logical block whole or not at all
+  across a power cut only as far as it promises that for any write, so the
+  neighbours are exposed to nothing more. Every read is done before the first
+  write: a block that cannot be read fails the write and the medium is as it was.
+* Every write on such a disk claims its blocks first and holds them until it
+  ends, so a small write cannot put back sectors another write has just changed.
+  Only writes of the same blocks wait for each other. This is the one wait for
+  the device with something held: it is a claim of sector numbers, not a lock.
+* `PREFLUSH` flushes once, ahead of the first piece; `FUA` goes on every piece.
+  The write ledger counts the bytes the disk was given, the whole blocks.
+* A discard keeps the blocks a range only cuts.
+
+A queued raw transfer (`submit_raw`) of such a disk is a read of whole blocks;
+the rest takes `read_raw` or `write_raw`. The reserved tail's eight sectors are
+one block of a 4 KiB disk: each record write rewrites the others with it.
+virtio-blk takes its logical block from `blk_size` (`proto::F_BLK_SIZE`), and
+a device that names one outside 512 bytes to 4 KiB is not driven. A USB disk's is
+the one READ CAPACITY gives, with the same limits.
 
 ### The request layer's scheduler (`BLK_IOSCHED`)
 
@@ -280,6 +393,12 @@ Behind the request picked, requests of the same owner and operation that are
 adjacent on the medium, queued by any hart, go to the device as one command:
 up to Kconfig `BLK_MERGE_MAX` requests (default 8, 4 embedded; 1 turns merging
 off) and up to the device's largest command.
+
+As many tasks start commands at once as the device has queues (`HwQueue::queues`:
+NVMe's and virtio-blk's queue pairs, one for the others), each on its CPU's queue. The
+order above is the device's and not a CPU's: whoever starts a command takes the first
+request of all the harts' queues, so an urgent one does not wait for its own CPU. A
+second task on the same queue leaves its requests to the one that is starting.
 
 The class belongs to the request. A request is real-time when it serves a
 durable flight-recorder record that waits for the medium (an e-stop, the
@@ -304,30 +423,56 @@ still reaches the medium through the ring and the log flusher.
 ### A device that stops answering
 
 A started command is timed by its device driver, not by the request layer: NVMe,
-AHCI and virtio-blk give each command a budget, and when one runs out the driver
-follows one policy (`azos_drv_api::recovery`): it
+AHCI and virtio-blk give each command a budget. NVMe and AHCI take it from Kconfig
+(`BLK_CMD_BUDGET_MS`, `BLK_FLUSH_BUDGET_MS`), short on a hard real-time system
+and 30 s and 60 s on a general one; virtio-blk's is 500 ms, 2 s for a flush. A late
+NVMe command is first aborted (Abort, admin opcode 08h) and gets at most one
+second more to end; an Abort does not end the command by itself, only its own
+completion does, and the slot stays its own until then. A command id carries the
+slot and a count, so a late answer is not taken for the slot's next command. When
+that does not help, and at once on the other two, the driver follows one policy
+(`azos_drv_api::recovery`): it
 stops the controller, confirms the stop (virtio status reads 0, `CSTS.RDY`
 drops, `GHC.HR` clears), programs it again over the same memory and carries on,
-`DEVICE_TIMEOUT_RESETS` times per boot (default 1); the next timeout latches the
-driver dead until reboot, as the first one did before. A stop that is not
-confirmed, or a controller that will not program again (other features, another
-size), latches at once. The command that timed out is reported
+each time (`Latch::ResetsInRow`). After `BLK_LATCH_RESETS_IN_ROW` resets with no
+command completed since the first of them, the timeout that follows latches the
+driver dead until reboot: a disk that answers only its resets does not cost every
+caller a whole budget. One completed command sets the count back. A stop that is
+not confirmed, or a controller that will not program again (other features,
+another size), latches it at once. With Kconfig `BLK_LATCH_RESETS_SPENT` a disk has
+`DEVICE_TIMEOUT_RESETS` resets in any `DEVICE_TIMEOUT_WINDOW_S` instead, as a network or USB host
+controller does, and the timeout after them latches it. The command that timed out is reported
 `HwStatus::Timeout`; the others a reset abandoned `HwStatus::Reset`
-(`Outcome::Reset`: failed, a write may or may not be on the medium, not
-retried: a started request is never recalled, and merged groups make a retry
-here unsafe to reason about); the others a dead device held `Io`. While the
+(a write may or may not be on the medium); the others a dead device held `Io`. While the
 controller is reset, `claim` answers `Busy`, never `Dead` (the layer takes a
 device offline for good on the first `Dead`). Each reset and each latch the
 policy decides is a `Rule::BlockTimeout` record from the driver
 (`drv_supervisor::device_timeout_sink`): `action` 2 reset and back in service,
 5 latched with its resets spent, 6 the reset did not bring it back. The layer
-fails the request (`Outcome::Io`: the caller gets an error, nothing hangs) and
+fails the request (`Outcome::Timeout`: the caller gets an error, nothing hangs) and
 reports it through the sink the kernel registers
 (`queue::set_timeout_sink`, `drv_supervisor::block_timeout_sink`) as a
 `Rule::BlockTimeout` decision record: `sector`, `waited_ms` (the time in the
 device) and `action` 3 (request failed). The first `Claim::Dead` is reported
-once more, `action` 4 (device offline); every later request ends `Io` at
-once. A request's own `deadline_ns` is a start-by time: it ends a request that
+once more, `action` 4 (device offline); every later request ends `NoDevice` at
+once.
+
+A failure the device says may pass is tried again by the request layer, not by
+the driver: an NVMe status without Do Not Retry (`HwDone::again`), and `Reset`,
+after which the device has confirmed that it holds the command no more. A flush
+cut by a reset is the exception and fails: nothing says the volatile cache
+outlived the reset, and a second flush would answer for writes it lost. That is
+the contract of every failed flush (`REQ_FLUSH`): it makes no write durable, and
+a later flush does not answer for the writes before it, so the caller writes them
+again and then flushes. AHCI ends
+a command so on an interface CRC error too, and resets the link first. The
+members of the failed command go back on the queue, their buffers still lent, and
+each is then started alone, so a bad sector fails only the request that names it.
+A request is started again at most `BLK_RETRIES` times, before its own deadline
+and within the budgets of that many commands; then it ends with the last
+failure's name. A timeout is never retried.
+
+A request's own `deadline_ns` is a start-by time: it ends a request that
 is still queued (`Outcome::Deadline`) and never recalls a started command.
 The record is ring-only (`Deny`): a durable receipt would be a block write on
 the device that just died.
@@ -356,7 +501,8 @@ the first expiry): that forgives one stall of any length but only one, and a
 guest stopped twice during one command still lost its disk. NVMe, AHCI and
 virtio-blk do it; the SD/eMMC drivers time their commands per call and do not
 latch, and the USB disk, whose budget is Kconfig `USB_MSC_TIMEOUT_MS` with no
-stall credit, is failed until it is unplugged when a command outlives it.
+stall credit, is failed when a command outlives it twice, and its device is
+reset and enumerated again as a new disk.
 Gate rows `blk: guest stop survives` (both ISAs) pause QEMU during the boot's
 disk I/O and must finish, and `blk: idle disk is no stall` boots on past its
 I/O and forbids the line; `blk: guest stop canary` (feature
@@ -426,10 +572,12 @@ looked right. At most `MAX_PARTS` (16) partitions are published; more is a
 refusal, not a truncation. LBA 0 holding a FAT boot sector, or no `0x55AA`
 signature, is `Scheme::None` with zero partitions.
 
-A partition of type `0x82` (MBR) or the Linux swap type GUID (GPT) is the swap
-area. `claim_swap` hands the first one to the kernel at boot; from then on
-`partition`, `contains` and `resolve` no longer name it, so no capability can,
-while its index stays reserved so other partitions keep their numbers.
+A partition of type `0x82` (MBR) or the Linux swap type GUID (GPT) may be a
+swap area, and is one only when a `[swap.NAME]` row of the topology names it by its
+GUID (Kconfig `MM_SWAP_BACKEND_PARTITION`), on whichever disk it is.
+`registry::claim_swap` takes it for the kernel before the first task; from then on no
+capability and no volume row can name it. A partition of another type is refused:
+what is on it would be lost. Without a row there is no swap.
 
 A machine with no partition to spare keeps the swap area in a file instead
 (Kconfig `MM_SWAP_BACKEND_FILE`; [memory.md](memory.md#stage-3-segment-swap-kconfig-mm_swap_backend)).
@@ -446,16 +594,152 @@ While it is the swap file, `vfs_open`, `vfs_unlink`, `vfs_truncate`,
 `vfs_rmdir` for a directory above it. An azvol volume also hands out its swap
 area as an object, by row name and with no path (see "Swap extents" below).
 
+**Several disks.** The boot disk is the one the loader booted from, or the first
+found. Every other disk a driver brings up is a data disk (Kconfig
+`BLK_DATA_DISKS`, `crates/drivers/block/src/data_disks.rs`): it has a request
+queue of its own, so one that stops answering holds up nobody else. A USB disk is
+one too, and so is a stick with a GPT: `/usb` is then the first FAT32 partition of it
+that no signed row uses, through the same queue, and the others stay reachable. A disk and its
+partitions are known by their GPT GUIDs, never by the order they were found in
+(`crates/drivers/block/src/registry.rs`); a disk with no GPT is not driven, since
+nothing on it has a name (an installer's blank disk is the exception, below). A disk written from another carries its GUIDs. The
+boot disk's partitions keep their names beside such a copy, for a volume or swap row and for a
+capability alike, so each machine made from one image uses its own disk. Two partitions
+with one GUID on other disks, or two of the boot disk, name neither: no new
+capability to it is minted, and one that is out keeps the partition it was minted
+for. A disk that is unbound or latched dead is gone: its names go, every
+capability to them ends (the device generation of the badge moves on,
+`azos_common::devgen`), and what waits in its queue ends `NoDevice`. The same disk
+back needs a new grant. NVMe drives up to `NVME_CONTROLLERS` controllers, the first
+namespace of each; AHCI and virtio-blk drive one disk each. On aarch64 only the
+first NVMe controller has interrupts, the others are polled.
+
 Ring 3 reaches raw sectors only through the `Block` interface the kernel hosts
-on the endpoint `block.part.<n>` (`crates/core/devhost/src/block_host.rs`). The
-endpoint badge is `n + 1`; `READ` reads and `WRITE` writes; sector numbers are
+(`crates/core/devhost/src/block_host.rs`), one endpoint for each partition a row of
+the signed topology grants: `block.gpt.<GUID>` is the partition with that GUID, on
+whichever disk it is, and its badge is a digest of the GUID
+(`azos_devif::block::badge_of_guid`), which is what its holder looks it up by.
+A partition has no other name: its number in a table is not one, so nothing on a disk
+with an MBR can be granted. The one grant that names no partition is
+`block.install_target`, below. `READ` reads and `WRITE` writes; sector numbers are
 relative to the partition, so a sector outside it cannot be spelled, and a run
 past its end or one that overflows is refused and recorded. The data moves
 through the io_ring ops `OP_BLOCK_READ` and `OP_BLOCK_WRITE` (with Kconfig
 `IORING_ASYNC`, queued requests of the layer, see [ipc.md](ipc.md)); a write
 completes `CQE_F_QUEUED`, done by the device with no flush behind it, and is
-durable only after a later flush (an `OP_FSYNC` on the mounted volume). No
-capability names the whole medium: badge 0 names no partition.
+durable only after a later flush (an `OP_FSYNC` on the mounted volume). A failed
+run completes with the status of its failure (`block_host::status_of`): `Io`,
+`Medium`, `DataCheck`, `TimedOut`, `Deadline`, `NoDevice` or `Unsupported`; a
+failed read leaves the ring window as it was. No
+capability names a whole medium.
+
+**A blank disk for an installer (Kconfig `BLK_INSTALL_TARGET`, off by default).** A disk
+with nothing on it has no GUID for a signed row to name. It is known by its
+controller's path and by its serial number or WWN (`azos_drv_api::block::DiskName`:
+NVMe `SN`, `NGUID` or `EUI64`, ATA IDENTIFY words 10 to 19 or 108 to 111, virtio-blk
+`T_GET_ID`), which nobody knows when the topology is signed. So the row is granted a
+right to ask, `block.install_target`, only to `INSTALL.ELF` (the neverallow rule `install-target-installer-only`), and a
+person at the machine gives the word
+(`crates/drivers/block/src/install.rs`, `kernel/src/boot/install_target.rs`):
+
+1. `Block::blank` lists the disks whose first MiB and last 34 blocks hold only zeros
+   and that say which disk they are, `Block::used` those with anything there. The boot
+   disk is never one: it has no place among the data disks. A read-only virtio-blk disk
+   is not one either. What becomes of a used disk is the choice `BLK_INSTALL_USED`: refused
+   until `Block::erase` has asked the person, with a question of its own, whether all
+   its data may be erased (the default); erased and opened on one yes, which the
+   question says (`Block::ask` takes a used disk then); or neither, for a build that
+   installs on empty disks only (the default of the levels Separation and
+   Confidential). To erase, the kernel ends
+   every capability to its partitions, has the disk erase itself (below), and writes zeros
+   over both ends. The task that
+   asked does it, inside its next `Block::asked`, and not the one that hears the answer:
+   that one may serve the disk. One with a volume or the swap of the kernel on it is not
+   erased, and none comes to be on it meanwhile.
+2. `Block::ask` takes the digest of a disk's name, so the order of the list says
+   nothing. The kernel, not the program, draws the disk's path, its serial number, its
+   size and a six-digit code on the trusted plane of the screen, or on the board's
+   UART when no plane can show it.
+3. The disk opens when that code is typed with Ctrl and Alt held on an accepted
+   keyboard, within `BLK_INSTALL_ASK_S`. Those digits reach no program. The code typed
+   without them has reached one, and the answer is no. It opens one disk, not a place:
+   another disk put there meanwhile stays closed. When the task that asked ends, the
+   question comes off the screen and the disk is closed. After a no the kernel puts no
+   question for a minute, twice as long after each further one.
+4. The badge then reaches every sector of that disk through the io_ring. Before, it
+   reaches none, and the refusal is recorded.
+5. `Block::installed` makes the writes durable, reads the new table, names its
+   partitions and closes the disk. With no table there yet it answers `NO_RESOURCE`, the
+   writes are durable all the same and the disk stays open: that is how an installer
+   waits for them before it writes the table. A table that gives a partition a GUID another named
+   partition has is refused: it could not be granted afterwards. From there on each is reached by a grant of its GUID.
+   An installer writes the tables last: until then the disk still counts as blank, so an
+   installation cut short can start again.
+
+**A used disk erases itself where it can** (Kconfig `BLK_ERASE_DEVICE`,
+`crates/drivers/block/src/own_erase.rs`). Zeros over both ends leave what the files held
+until it is written over, and no write reaches the blocks a flash disk moved elsewhere.
+Which command a disk has is read from it: NVMe Sanitize (block erase, else crypto
+erase), else Format NVM with user data erase; SATA SANITIZE DEVICE (block erase, else
+crypto scramble). None is sent that would reach more than the disk the person saw: a
+Sanitize only when the namespace is the only one of its NVM subsystem, attached or not,
+and a Format only when it is one of that namespace alone. An overwrite, and the SATA
+security erase, which needs a password on the disk, are not used.
+
+* **It is not believed.** Sectors that held something are read before, at the start of
+  the disk and all over it. If one of them reads the same afterwards, or does not read,
+  the erase counts for nothing.
+* **What then.** The zeros go over both ends in every case, and the disk is blank only
+  when they read back. A disk with no such command, one whose command failed or was not
+  proven, and one that did erase all of itself are three different lines on the console,
+  three records (`Erased`, `ErasedEdgesOnly`, `ErasedWhole`) and, for the last,
+  `ASKED_WHOLE` in the answer the installer prints.
+* **Progress.** The disk goes on alone. `Block::asked` looks at it, answers
+  `ASKED_ERASING` with how far it is, and ends the erase once the disk has: the installer
+  asks every second. A Format says nothing until it ends. One that shows no step forward for
+  `BLK_ERASE_QUIET_MIN` is given up.
+* **A cut in the middle.** A Sanitize goes on by itself after a reset, a power cut or the
+  end of the program that asked. A disk found like that at start-up reads nothing yet; it is
+  listed as a used one, and a yes to erasing it waits for the erase that is under way.
+  What it held is not known any more, so that one ends as not proven. A Format that was cut has
+  to be asked for again: the disk may look blank at both ends with data further in.
+
+Each step is a `device-admission` record (bus 5, `azos_decision::numbers::InstallWhy`).
+A machine with neither a trusted plane nor a UART, or with no accepted keyboard, cannot
+answer, and nothing is written: a machine with no keyboard cannot install. One question is on the screen at a time: a new input
+device waits for the installer's, and the installer is answered `BUSY` while a device is
+asked.
+
+**The installer (`INSTALL.ELF`, Kconfig `USERSPACE_INSTALL`, for an installation medium).**
+`install` at the shell lists the disks, `install N` puts the system on one
+(`userspace/services/install`; what it does and in which order is
+`userspace/lib/install`). Its row holds the right to ask, `READ` on one partition, the
+image, and the draw on `entropy`: no file, no network. The shell of a locked-down
+console may start it too, since all it can do is ask.
+
+- The image is a partition of its own on the medium, `INSTALL_IMAGE_PARTITION`, and not
+  the one the medium was started from: that one is mounted, changes as it runs and holds
+  what this machine wrote. `make defconfig-<cell>+install` and `make build` make such a
+  medium for a machine with UEFI firmware (`+efi+pci`).
+- The new disk gets the system's partition (an EFI system partition, a copy of the
+  image), a swap partition of `INSTALL_SWAP_MIB` where the build swaps to one, with the
+  GUID the built-in `[swap.main]` row names, and an empty records partition. The rest of
+  the disk belongs to no partition. A disk with no room for them is refused before the
+  person is asked. Blocks of 512 bytes and of 4 KiB are both written in the disk's own
+  unit.
+- The records of the medium are never copied: they hold the link key, the entropy seed
+  and the device's identity. The new machine starts as one that was never provisioned,
+  so a configuration or topology signed for another device is not taken and the factory
+  defaults apply until it is provisioned. Every GUID but the swap's is drawn at random,
+  because of two disks with a partition of one name only the boot disk's is open.
+- The image is read back and its SHA-256 compared with what the medium gave. The first
+  sector, without which no reader finds a table, is written last and only once all the
+  rest is durable. Before it, a cut leaves a disk that starts nothing and can be
+  installed again. When the kernel takes the table for another disk's twin, new names
+  are drawn, three times at most; a table it refuses is not left on the disk.
+- What becomes of a disk with data is the kernel's rule (`BLK_INSTALL_USED`), which the
+  program follows without knowing it: it asks to install, and where that is refused, to
+  erase.
 
 Source: `crates/drivers/api/src/block.rs`,
 `crates/drivers/block/src/blkdev.rs`,
@@ -463,6 +747,9 @@ Source: `crates/drivers/api/src/block.rs`,
 `crates/drivers/block/src/queue.rs`,
 `crates/drivers/block/src/write_observer.rs`,
 `crates/drivers/block/src/partition.rs`,
+`crates/drivers/block/src/registry.rs`,
+`crates/drivers/block/src/data_disks.rs`,
+`crates/drivers/block/src/install.rs`,
 `crates/drivers/block/src/nvme.rs`,
 `crates/drivers/block/src/ahci.rs`,
 `crates/drivers/usb-msc/src/usb_msc.rs`,
@@ -479,9 +766,16 @@ A directory that cannot be read to its end is an I/O error, not an empty one: a
 create, a rename or an `rmdir` that depends on it is refused, and a listing ends
 in the error.
 
+### Volumes of larger sectors
+
+A volume may count in sectors of 512, 1024, 2048 or 4096 bytes: a disk of 4 KiB logical blocks is
+formatted with 4096. The mount turns the boot sector's numbers into 512-byte sectors (`Layout`), the unit of
+every transfer, and nothing after it knows the volume's own size. A cluster above 64 KiB and a volume above
+2 TiB are refused.
+
 ### The journal
 
-A one-sector journal lives at `JOURNAL_SECTOR` (8), inside the reserved region
+A one-sector journal lives at the volume's sector `JOURNAL_SECTOR` (8), inside the reserved region
 every FAT32 volume has; mount refuses a volume whose FSInfo or backup boot
 sectors alias it or whose reserved region cannot hold it. An entry has the
 magic `JRNL`, a state, an operation, and the cluster, directory sector and
@@ -572,8 +866,40 @@ nothing else changes. And a write error is not a flush error
 sectors are sent again one by one, and stay queued while the device takes no write
 at all. A sector that fails while the device takes another one is bad. If it holds
 a file's bytes they are given up, the next `sync` or `fsync` of the volume answers
-`Io` once, the volume is not marked clean, and later writes go on. If it holds a
+`Io` once, and later writes go on. If it holds a
 FAT, a directory or the journal, the volume's writes end as after a failed flush.
+
+A read of a sector whose bytes were given up fails until a write lands there: the
+medium still holds what was there before, maybe a deleted file's bytes. The same
+`sync` then moves the sector's whole cluster: its bytes (the given-up ones kept in
+RAM, the rest from the cache or the device) go to a new cluster, the new cluster
+takes the old one's place in the chain or in the directory entry, and the old one
+is marked bad (`0x0FFFFFF7`), which no mount or allocation hands out again. Each
+step goes behind a barrier, so a cut leaves the old chain or the new one whole.
+A cluster can move when exactly one thing names it: a FAT entry, a directory entry,
+or the handle of a new file whose entry is not written yet. A cluster that cannot move (no
+free cluster, another of its sectors does not read, or a damaged volume names it
+twice) stays given up while mounted, and is never marked bad while something names
+it. Nor while it is in a chain a delete, truncate or replace still holds for a later
+free: the medium or a journal record may still name it there, and the release that
+frees the chain marks it bad instead of freeing it. The unmount tries again. If it still cannot move and it is the end of its chain
+with nothing in it but given-up sectors, the file ends before it, and a read there
+fails with `Io`. Otherwise the file keeps all its clusters, because a cut would take
+good bytes with it: the next mount reads what the device holds in that sector. In
+both cases the unmount answers `Io` and leaves the volume dirty. Once every given-up
+sector moved, its bytes are on the medium: the old cluster's lines are dropped from the
+cache, so nothing more goes to the bad sector, and later syncs and the unmount answer
+`Ok`. A power cut before
+that unmount keeps no list of such sectors: a file whose `fsync` failed is one to
+write again.
+
+A sector that does not read fails its own bytes only. A run the device refuses is
+read again sector by sector, and newer bytes in the cache answer for the bad one.
+A read through a descriptor delivers what comes before the bad sector, and the
+read that starts there answers `Io`. A page of a mapping needs all its sectors.
+The same holds on azvol, block by block, and on an ext4 mount: ext4d fails a
+whole read that touches the bad block, so the kernel asks again by halves, down to
+a sector, and delivers what lies before it.
 
 A truncate to a length writes the size, then the new end of the chain, then
 frees the tail, with a barrier between each: a cut leaves a tail past the size,
@@ -654,11 +980,12 @@ eject (`usbvol::eject`) passes them on as a failure and as `Ejected::Dirty`.
 The same walk runs by hand, counting only (`fat32_check`: nothing repaired or
 written, so it is safe beside the volume's users; a write in flight shows as a
 lost cluster), through `vfs_check` and the kernel-hosted `Volume` interface
-(`volume.<n>`, the badge naming the volume): the toolbox's `fsck`. An azvol
+(`volume.<n>`, the badge naming the volume: 0 the boot volume, `n` the topology's
+`n`-th volume row): the toolbox's `fsck`. An azvol
 volume's `Volume::check` runs the same two ways: after a mount that had to
 rebuild the free-space map or found a superblock copy damaged
 (`azvol_mount::open_plain`, the same Kconfig verdict and record, why 5 or 6
-with the row's partition), and by hand.
+with the volume's number), and by hand.
 
 ### Write-back and epochs (Kconfig `FS_WRITEBACK`)
 
@@ -1055,7 +1382,7 @@ keeps the reserve that lets a full volume still delete.
 Each `[volume.NAME]` row of the topology (`VolumeSpec`: `name`, `partition`, `mount`,
 `read_only`, `aead`, `verity_root`) names a partition and a mount point.
 `kernel/src/boot/azvol.rs` supplies the partition as a `BlockDev` (a `Part` over
-`blkdev::Boot`, partition-relative) and the system around
+`blkdev::Medium`, the partition's disk) and the system around
 the mount (`Env`: the clock, the calling task, whether a task is alive), then
 calls `azvol_mount::mount_rows`. For each row, in order:
 
@@ -1071,7 +1398,8 @@ calls `azvol_mount::mount_rows`. For each row, in order:
   partition that does not open as the volume of that root is refused
   (`Why::Verity`), and so is a volume from which the mount itself reads a
   block that does not hash into the root (`Why::Tampered`).
-* The partition must exist, and the probe (`probe_volume`) must find an azvol
+* One partition of one disk must have the row's GUID, on the boot disk or on a data disk
+  (`registry::find`, what a grant would reach), and the probe (`probe_volume`) must find an azvol
   volume. A blank partition is never formatted by the mount.
 * The engine mounts it (`Volume::mount`, refusing a bad superblock, a
   mismatched geometry, or checksum failures) and `vfs_mount_fs` serves it at
@@ -1126,27 +1454,69 @@ descriptor's resource (its number and the count of its opens, `objref::FILE`) is
 always below that base, and the two ranges cannot meet (checked at compile time); every place that turns a `Cap<File>`
 into a descriptor refuses a tree resource as the wrong kind of object.
 
-* **The only minter is the topology.** A `cap_seed` entry of kind `"node"`
+* **A row's directory is a place, a minted one is a folder.** What a row
+  grants is the path the signed file names, whatever folder is there. What a
+  task mints with `NODE_SUBDIR` stands for the folder
+  (`crates/core/caps/src/folder.rs`): when it is renamed, or one above it is,
+  the handle goes along; when it is removed, or its volume is taken out, the
+  handle is `CapStale`, and a new folder of that name does not bring it back.
+  Every rename and removal of a directory passes `NODE_RENAMEAT` or
+  `NODE_UNLINKAT`, which first close the names and wait for the calls that are
+  beneath a folder there, and a call holds its folder from the moment it reads
+  its path until the file system has answered: no call lands in a folder that
+  took the name meanwhile. The wait lends no priority and has no bound but the
+  file system's own, so a real-time task opens its files before its loop. A
+  volume taken out waits for the calls beneath it, at power-off a tenth of a
+  second at most. Names are compared as the
+  volume does, so on FAT a different case is the same folder. An empty folder
+  that a rename replaces ends as a removed one does, and so do the folders of a
+  rename or removal that ends in an error of the medium.
+* **Only the topology grants a place.** A `cap_seed` entry of kind `"node"`
   whose target is the absolute path of the tree's root (a `node` target
   without a leading `/` is an image name to launch, not a tree). Targets are refused if
   relative, if they contain a `.` or `..` component, if longer than
-  `TREE_PATH_MAX` bytes, or if they ask for more than read and/or write. A tree
-  grant carries no `DUP`, so it cannot be handed on. At most `MAX_TREES` (16)
+  `TREE_PATH_MAX` bytes, or if `perm` gives nothing to do there. A tree
+  grant carries no `DUP`, and no message carries a directory. At most `MAX_TREES` (16)
   distinct trees exist across all tasks.
 * **The root directory.** The tree on `/` is always interned first
   (`ROOT_TREE_RESOURCE`), so ring 3 can find it by a constant. A task holds it
   only if its signed row grants the target `/`; it is the task's root
   `Cap<Dir>`. A task that holds no tree opens nothing, and the trees it holds
   bound everything it can open.
-* **Rights.** `READ` on a directory is the right to look names up beneath it.
-  Naming and writing are separate: an open that changes the tree
-  (`OpenFlags::WRITE`, `CREATE` or `TRUNCATE`) needs a held tree
-  with `WRITE` that covers the resulting path (`covering_tree`). A row
-  that grants `/` read-only therefore reads anywhere and writes only under the
-  write trees it also holds: the directories of one row complete each other. A
+* **Rights.** A directory capability gives one class for each thing done in a
+  directory (`azos_abi::cap::DirRights`), and a holder has the ones it was given
+  and no other:
+
+  | Letter | Class | What it lets through |
+  |--------|-------|----------------------|
+  | `l` | `LIST` | read the names and what each is, the free space |
+  | `r` | `READ` | open a file to read it, map it |
+  | `a` | `APPEND` | open a file to add at its end; the handle writes and maps nothing else |
+  | `c` | `CREATE` | make a file or a directory, and fill the file just made |
+  | `w` | `MODIFY` | change bytes that are there, set a size or a time; it covers `a` |
+  | `d` | `DELETE` | remove a name; the old name of a rename; a file a rename replaces |
+  | `t` | `LEND` | hand a narrower directory to a child, and the files opened through it on |
+
+  Knowing a name is no class: whoever holds any of them may use a name they
+  know, and `l` is what tells the names (`a`, `c`, `w` and `d` still tell, by
+  their answer, whether a name the holder guesses is taken). A stat asks for `l`
+  or `r`. A listing of `/tmp` shows the caller's own scratch. Who may make
+  names and not change files opens a file only if its name is free: the open
+  answers `Exists` otherwise, in the same step that makes the file
+  (`OpenFlags::NEW`). The file falls with the directory it was opened through
+  when that is revoked; `OpenFlags::DETACHED` keeps it, and needs `t`
+  ([capabilities.md](capabilities.md)). A rename needs `d` where the name goes and `c` where it
+  comes, `r` too when the file changes directory, and at the old name each of
+  `l` and `r` any directory of the caller gives at the new one or beneath it; it replaces a file only where
+  `d` covers it (`NoReplace` otherwise). One module decides
+  (`crates/core/syscall/src/dir_gate.rs`).
+
+  What an open or an op asks may come from two directories of one row: a row
+  that grants `/` as `lr` reads anywhere and changes only what its other trees
+  let it. A minted directory never completes a row's. A
   directory that was minted (`NODE_SUBDIR`) or lent is judged by its own rights
   alone (`sole_judge`): no other tree of the holder widens it, so a program lent
-  a directory read-only changes nothing through it, whatever its row grants.
+  a directory to look and read changes nothing through it, whatever its row grants.
   This is a rule of handles. A Linux image run by the in-kernel personality
   (`PERSONALITY_LINUX`) names files by absolute path, with no handle: there each
   tree of its row counts, and a directory lent to it is where it starts, no limit. The ops that change the tree (`NODE_MKDIRAT`,
@@ -1155,8 +1525,7 @@ into a descriptor refuses a tree resource as the wrong kind of object.
   create, remove and rename need the directory the entry is in to lie strictly
   under a held tree's root, so a grant on `/fat` cannot remove `/fat`; truncate
   is checked against the file, which may be the tree's root itself or lie under
-  it. Stat, readdir and statfs (`NODE_STATAT`, `NODE_READDIR`, `NODE_STATFS`)
-  need `READ` on the directory only. No op takes an absolute path. A mint asked
+  it. No op takes an absolute path. A mint asked
   through a directory of the row for a right it lacks takes it from another tree
   of the holder that covers the name, and hangs under that tree.
 
@@ -1200,7 +1569,7 @@ itself (a grant made through a link is refused, not followed).
 
 | Layer | Item |
 |-------|------|
-| Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It checks `READ` on the directory, copies the name from user space, joins it to the directory's path, checks write authority over the result if the flags change the tree, opens that same path, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `Invalid` for a name that leaves the directory, `NameTooLong`, `CapKind` for a handle that is not a directory, `CapPerms` when no held tree with `WRITE` covers the result. |
+| Invoke op | `NODE_OPENAT` (`sys_file_openat_typed`): `a0` is the directory capability, `a1` a NUL-terminated relative name, `a2` the flags. It copies the name from user space, joins it to the directory's path, checks that the caller holds every class the flags ask over the result, opens that same path, and mints a `Cap<File>` naming the descriptor in the caller's own table. Errors: `Invalid` for a name that leaves the directory, `NameTooLong`, `CapKind` for a handle that is not a directory, `CapPerms` when no held tree that covers the result has the classes, `Exists` when the name is taken and only new files may be opened, `CapStale` when the directory went meanwhile. |
 | Seam | `FileOps::open_at(root, path, flags)`, `path` the joined one, in `crates/core/syscall/src/file_ops.rs` |
 | VFS | `vfs_open_beneath(table, root, path, flags)` opens a joined path and refuses one that is not beneath `root` (`azos_common::path::is_beneath`). `vfs_open_at(table, root, rel, flags)` joins a short name of the kernel's own first. `vfs_open(table, path, flags)` opens from `ROOT_DIR`, for the kernel's own boot, recovery and spawn reads. |
 | User library | `azos_libsys::fs::open_at(dir: CapRef<Dir>, rel, flags) -> Result<Cap<File>, FsError>` and `fs::root()` in `crates/core/libsys/src/fs.rs` |
@@ -1208,12 +1577,13 @@ itself (a grant made through a link is refused, not followed).
 The kernel's own files (boot files, the crash log, an image to spawn) are opened
 from `ROOT_DIR`; ring 3 reaches the VFS only through `vfs_open_beneath` with its own
 `Cap<Dir>`. Kernel code that writes on a task's behalf, such as the crash dump
-for a faulting task, writes beneath that Domain's write tree
+for a faulting task, writes in the first directory of that Domain's row where files may be made
 (`crates/fs/src/crash_log.rs`).
 
-Source: `crates/core/caps/src/file_cap.rs`, `crates/core/common/src/path.rs`,
-`crates/core/syscall/src/handlers.rs`, `crates/core/syscall/src/file_ops.rs`,
-`crates/fs/src/vfs.rs`, `crates/core/libsys/src/lib.rs`,
+Source: `crates/core/caps/src/file_cap.rs`, `crates/core/caps/src/folder.rs`,
+`crates/core/common/src/path.rs`,
+`crates/core/syscall/src/dir_gate.rs`, `crates/core/syscall/src/handlers.rs`,
+`crates/core/syscall/src/file_ops.rs`, `crates/fs/src/vfs.rs`, `crates/core/libsys/src/lib.rs`,
 `crates/core/abi/src/invoke.rs`, `crates/fs/src/crash_log.rs`,
 `kernel/src/trap/crash.rs`.
 
@@ -1250,23 +1620,46 @@ volume read-only. The image is untrusted data, so the kernel never parses it:
 |------|--------------|-------|
 | The parser | Superblock and group descriptors; inodes; files mapped by extents (depth at most 5) or the legacy block map (direct to triple indirect), holes and unwritten extents read as zeros; directories read linearly (an htree's index blocks hold no names); fast and slow symlinks, followed with a floor as their root (`Volume::resolve_at`; `Volume::resolve` is the volume's root as the floor): an absolute target starts again at the floor, `..` never climbs above it, at most 8 links; a symlink among the components that make the floor itself is `Error::Escape` (`Volume::resolve_plain`: a grant is refused, not followed, through a link); an inode's mode yields only its file type: owner, group and permission bits, set-id and sticky included, are foreign metadata the parser does not keep; 1, 2 and 4 KiB blocks, 128 to 1024-byte inodes; `64bit`; with `metadata_csum` the checksums of the superblock, every descriptor, every inode read, every extent block and every directory leaf. no_std, no alloc, no unsafe; every on-disk number is checked before it addresses anything and a damaged structure is a typed `Error::Corrupt` | `userspace/lib/ext4` |
 | The server | `EXT4D.ELF`: serves `Dir` to the kernel's capability on `endpoint.ext4` alone (badge `DIR_BADGE`; the volume's root) and `Node` (each open file a right derived with a badge of its own, its slot and an open sequence that starts at the server's incarnation, checked on every call, and lent to the opener; 32 slots, the oldest revoked when they run out, a slot whose revoke failed never reused). One block entry is in flight at a time: a read that gives up (`FS_EXT4_RING3_REPLY_MS`) leaves the ring's data window to its entry, and the next read waits for that entry's completion, inside its own wait, before it queues anything. Every change is refused `READ_ONLY`. Reads its partition through the io_ring's block entries; caches metadata blocks (16 windows of 4 KiB), not file data | `userspace/services/ext4d` |
-| The mount | `EndpointFs` behind the VFS: names go to the server and records and data come back in the region `MemObj fs.share`, which the kernel creates at boot and grants to the server's row alone; each answer is copied out before it is checked; a read shorter than asked that does not say the file ended is refused (`read_checked`) and reaches the client as an I/O error, never as the end of the file (`FileSystem::read_at_checked`), and the next read seeks again; a listed name that is empty, `.`, `..`, or holds `/` or NUL is refused here and in the parser; the opens the mount keeps are dropped when the server restarts (its endpoint's owner changes), and every capability an answer carries beyond the one an open lends is closed. The calls are made by the kernel task `ext4-call` with capabilities in its own table, so the client that reads the mount never holds one on the server; a client waits at most `FS_EXT4_RING3_REPLY_MS` | `crates/fs/src/endpoint.rs`, `kernel/src/boot/ext4.rs` |
-| The rows | A `[volume.NAME]` row with `format = "ext4"` (it must say `read_only = true` and carries no `aead` or `verity_root`); the built-in topology declares `[volume.ext4]` at `FS_EXT4_RING3_PARTITION` (default 2) and `FS_EXT4_RING3_MOUNT` (default `/ext4`). `EXT4D.ELF`'s row holds `READ` on that partition (`block.part.<n - 1>`), `endpoint.ext4` (`READ`, and `WRITE` with `transfer` to lend) and `fs.share`, nothing else; its seccomp profile lists the block ring, the calls and the region | `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs` |
+| The mount | `EndpointFs` behind the VFS: names go to the server and records and data come back in the region `MemObj fs.share`, which the kernel creates at boot and grants to the server's row alone, with the GUID of the row's partition at its end, by which the server finds its own capability; each answer is copied out before it is checked; a read shorter than asked that does not say the file ended is refused (`read_checked`) and reaches the client as an I/O error, never as the end of the file (`FileSystem::read_at_checked`), and the next read seeks again; a listed name that is empty, `.`, `..`, or holds `/` or NUL is refused here and in the parser; the opens the mount keeps are dropped when the server restarts (its endpoint's owner changes), and every capability an answer carries beyond the one an open lends is closed. The calls are made by the kernel task `ext4-call` with capabilities in its own table, so the client that reads the mount never holds one on the server; a client waits at most `FS_EXT4_RING3_REPLY_MS` | `crates/fs/src/endpoint.rs`, `kernel/src/boot/ext4.rs` |
+| The rows | A `[volume.NAME]` row with `format = "ext4"` (it must say `read_only = true` and carries no `aead` or `verity_root`); the built-in topology declares `[volume.ext4]` on the partition with the GUID `FS_EXT4_RING3_PARTITION` and `FS_EXT4_RING3_MOUNT` (default `/ext4`). `EXT4D.ELF`'s row holds `READ` on that partition (`block.gpt.<GUID>`), `endpoint.ext4` (`READ`, and `WRITE` with `transfer` to lend) and `fs.share`, nothing else; its seccomp profile lists the block ring, the calls and the region | `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs` |
 
 What is refused at mount, with the reason the server prints (`[EXT4D] refused:`):
 the incompatible features it does not read (`inline_data`, `encrypt`,
 `casefold`, `meta_bg`, `mmp`, `dirdata`, `compression`, a journal device, any
-unknown bit), `bigalloc`, blocks over 4 KiB, a journal that needs recovery (it
-is not replayed), a checksum type other than crc32c, a superblock or
+unknown bit), `bigalloc`, blocks over 4 KiB, a journal it cannot replay (below),
+a checksum type other than crc32c, a superblock or
 descriptor whose checksum does not match, and a geometry that does not add
 up. `has_journal` on a clean volume is read as it stands. One ext4 row is
 served per boot (one region, one endpoint).
 
+A volume that was not unmounted is read through its journal
+(`userspace/lib/ext4/src/journal.rs`), replayed in memory at mount: a map from
+each block a committed transaction changed to its copy in the log, which every
+later read consults. Nothing is written, so the volume is the same for the next
+system that mounts it.
+
+* A transaction counts when its commit block is there and its descriptor, revoke
+  and commit blocks match their checksums (`csum_v2`, `csum_v3`; a journal without
+  them is taken by its sequence numbers). Of the copies, those that will be read
+  are checked at mount: not one that a later transaction replaced or revoked. The first one that does not is the end of the log, which
+  is how a power cut leaves it.
+* If the log goes on after a block that does not match, a transaction that did
+  commit is damaged and the mount is refused: what it changed may be half in
+  place. `e2fsck` on another system is the way out.
+* A revoked block is read from the volume, not from the copies logged up to that
+  transaction. Orphan inodes are left as they are: nothing names them.
+* Refused: fast commits, asynchronous commits without checksums, any unknown
+  journal feature, a journal on another device, and a journal that changed more
+  blocks than `FS_EXT4_RING3_REPLAY_SLOTS` holds.
+
 Limits: one operation in flight per mount; the mount
 is not page-cached (a backing read cannot fail through `read_at`, so a page
 filled from a refused read would hold zeros), so every read crosses to the
-server, which keeps only metadata; the server reads 2 KiB per block entry (the
-ring's data window); a path through the VFS is at most 72 bytes beneath the
+server, which keeps only metadata; a block entry carries 2 KiB (the ring's
+data window), so the replay reads through
+four rings side by side when the system has one to spare after them, gives three
+back when it ends, and the server keeps one
+(`userspace/services/ext4d/src/gather.rs`); a path through the VFS is at most 72 bytes beneath the
 mount (`INODE_KEY_LEN`); a listed entry's size is a `u32`. There is no supply-pages
 pager (the server's cached pages are the cache's, no second copy) and no write
 path (the volume is read-only here), and a volume with a journal is refused
@@ -1274,12 +1667,13 @@ for writing.
 
 Tests: `tests/host/ext4-tests` (eleven mke2fs-made images, feature sets and
 1, 2 and 4 KiB blocks, read against the fixture tree; refusals; byte flips and mangled
-directory entries over four images; the server's protocol through the
+directory entries over four images; journals cut at every block, wrapped, with revokes and
+damaged, against `e2fsck`'s replay; the server's protocol through the
 generated clients), `tests/host/fs-tests` (`endpoint_fs`: the mount behind the
 real VFS), `tests/host/topology-tests` (the row, its authority, the format
 field). The QEMU rows (`ext4: a ring-3 volume through the VFS`, and its
 canary, a server that answers short reads) boot `tools/image/make_ext4_fixture.py`'s
-volume on partition 2.
+volume, on the partition after the FAT32 one.
 
 ## ext4 and the Linux module set
 

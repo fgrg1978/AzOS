@@ -18,11 +18,7 @@ path = "src/main.rs"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 # The provider every TLS and QUIC program uses: rustls-rustcrypto cut to X25519 and Ed25519.
 azos_tls = { path = "../tls" }
-# rand_core 0.6 (the provider's OsRng) draws through getrandom 0.2, which has no backend for target_os = "azos";
-# its `custom` hook is how the std port's random source (the kernel pool) reaches it.
-getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
-# rand 0.10 (quinn-proto) draws through getrandom 0.4: the `custom` backend, which tools/build/sdk_cargo.py --vendored selects.
-getrandom04 = { package = "getrandom", version = "0.4", default-features = false }
+azos_random_hook = { path = "../random-hook", features = ["v04"] }
 quinn-proto = { version = "0.11", default-features = false }
 
 # rustls-rustcrypto 0.0.2-alpha pulls rustls-webpki 0.102 (RustSec); the local copy takes the

@@ -334,6 +334,12 @@ fn two_effect_classes_are_refused() {
     accepts("trait T { #[effect(irreversible)] fn a(&mut self); }");
 }
 
+/// Mutant: `idl-dry-passed-on`.
+#[test]
+fn the_rehearsal_attribute_is_refused() {
+    rejects("trait T { #[dry(hold)] fn a(&mut self); }", "is reserved for what a method does in a rehearsal");
+}
+
 /// **Canary.** `param-attr-ignored-canary` lets the attribute through: red.
 #[test]
 fn a_parameter_attribute_is_refused() {

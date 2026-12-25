@@ -21,14 +21,15 @@ pub mod wait;
 pub mod rx_owner;
 // An interface whose NIC queue a ring-3 program took (`ty::NIC_QUEUE`).
 pub mod nic_queue;
+pub mod rx_filter;
 pub mod socket;
 #[expect(dead_code, reason = "the DHCP header map includes fields the client leaves untouched")]
 pub mod dhcp;
 pub mod dns;
 pub mod ntp;
 
-use azos_drv_net::net_queue;
-pub use net_queue::TxBatch;
+use azos_drv_net::net_queue::{self, RxFilter};
+pub use net_queue::{NetError, TxBatch};
 
 azos_common::ro_hook! {
     /// Where the stack's random bytes come from, installed by the kernel at boot.
@@ -83,7 +84,7 @@ fn tx_link(frame: &[u8]) -> Option<(IfIndex, Iface)> {
     ip::iface_get(ifindex).map(|i| (ifindex, i))
 }
 
-/// Send a raw Ethernet frame on the interface its source MAC names. Refused while a ring-3 program holds that queue.
+/// Send a raw Ethernet frame on the interface its source MAC names. Refused while a ring-3 program holds that queue. Its length, [`ip::SEND_FULL`], or -1.
 pub fn net_raw_send(frame: &[u8]) -> i32 {
     let Some((ifindex, link)) = tx_link(frame) else { return -1 };
     if !nic_queue::stack_may_send(ifindex) {
@@ -95,6 +96,7 @@ pub fn net_raw_send(frame: &[u8]) -> i32 {
             tcp::note_tx_sent(net_queue::tx_look_ticks());
             n as i32
         }
+        Err(NetError::QueueFull) => ip::SEND_FULL,
         Err(_) => -1,
     }
 }
@@ -107,9 +109,19 @@ fn taken_nic(ifindex: IfIndex) -> Option<usize> {
 }
 
 /// Post `frame` on a queue a ring-3 program holds: the path [`net_raw_send`] refuses the stack.
-/// `false` when the queue is not taken, the interface has no NIC, or the NIC refused the frame.
-pub fn nic_queue_send(ifindex: IfIndex, frame: &[u8]) -> bool {
-    taken_nic(ifindex).is_some_and(|nic| net_queue::submit(nic, frame).is_ok())
+/// `NotReady` when the queue is not taken or the interface has no NIC, else the NIC's own refusal.
+/// `stamped`: the NIC should say when it leaves. The number [`nic_queue_left_at`] takes, if it will.
+pub fn nic_queue_send(ifindex: IfIndex, frame: &[u8], stamped: bool) -> Result<Option<u32>, NetError> {
+    let nic = taken_nic(ifindex).ok_or(NetError::NotReady)?;
+    if stamped {
+        return net_queue::submit_stamped(nic, frame);
+    }
+    net_queue::submit(nic, frame).map(|_| None)
+}
+
+/// Whether the NIC of `ifindex` stamps frames itself.
+pub fn nic_queue_stamps(ifindex: IfIndex) -> bool {
+    taken_nic(ifindex).is_some_and(net_queue::stamps)
 }
 
 /// Open a batch on a taken queue. Frames posted until [`nic_queue_batch_end`] share a doorbell. Returns the NIC number.
@@ -121,14 +133,35 @@ pub fn nic_queue_batch_begin(ifindex: IfIndex) -> Option<usize> {
 
 /// Close the batch [`nic_queue_batch_begin`] opened on NIC `nic`.
 /// The queue may have returned to the stack, and the batch must not stay open on the stack's NIC.
+/// Its doorbell may have started the ring's budget clock ([`net_raw_send`]): told once, after it, since a poller woken earlier finds
+/// nothing to watch.
 pub fn nic_queue_batch_end(nic: usize) {
     net_queue::batch_end(nic);
+    tcp::note_tx_sent(net_queue::tx_look_ticks());
 }
 
 /// Doorbell a taken queue's NIC now. A frame that asked for a departure stamp must not wait for the batch.
 pub fn nic_queue_flush(ifindex: IfIndex) {
     if let Some(nic) = taken_nic(ifindex) {
         net_queue::flush(nic);
+    }
+}
+
+/// When the frame `ticket` left, by the NIC's stamp, in monotonic ns. Waits a bounded time.
+pub fn nic_queue_left_at(ifindex: IfIndex, ticket: u32) -> Option<u64> {
+    net_queue::tx_left_at(taken_nic(ifindex)?, ticket)
+}
+
+/// Something changed what an interface has to receive: ask its NIC for exactly that. Called with no lock held.
+/// One at a time, so an older set is never written over a newer one.
+pub(crate) fn rx_filter_changed() {
+    static WRITING: azos_sync::SpinLock<()> = azos_sync::SpinLock::new(());
+    let _one = WRITING.lock();
+    for ifindex in 1..=MAX_IFS as IfIndex {
+        let Some(link) = ip::iface_get(ifindex).filter(|i| i.attached()) else { continue };
+        let wanted = rx_filter::wanted(ifindex);
+        let filter = wanted.as_ref().map_or(RxFilter::AllMulticast, |g| RxFilter::Groups(g.macs()));
+        net_queue::set_rx_filter(link.nic as usize, filter);
     }
 }
 
@@ -156,6 +189,7 @@ pub fn net_init() {
             azos_records::kprintln!("[NET] {} interfaces up", ip::iface_count());
         }
     }
+    rx_filter_changed();
 }
 
 /// All zero until the entropy pool is seeded: an RFC 7217 identifier needs its key.
@@ -196,22 +230,35 @@ pub fn net_nic_added(nic: usize) -> Option<IfIndex> {
         Some(PRIMARY_IF) if !primary_was_up => primary_up(),
         Some(_) => {}
     }
+    rx_filter_changed();
     // The adapter may come back with another MAC, and the peers still send to the last one.
     if let Some(n) = ifindex { arp::announce(n); }
     ifindex
+}
+
+/// NIC `nic` is gone (`net_queue::unregister_usb`). The interface it had, whose queue its holders may no longer take.
+pub fn net_nic_removed(nic: usize) -> Option<IfIndex> {
+    ip::iface_left(nic as u8)
 }
 
 /// Drain up to `NET_RX_DRAIN_PER_POLL` frames on each interface, as one TX batch: replies and re-posted buffers share a doorbell at the end.
 /// `true` when the budget ran out with frames possibly still queued. Poll again: with RX interrupts off for the drain, another one will not come.
 pub fn net_poll() -> bool {
     // One pass at a time. A caller that finds one running returns. The owner runs another pass for it.
-    if azos_limits::CANARY_RUNTIME && RX_OWNER_BYPASS.load(core::sync::atomic::Ordering::Relaxed) {
-        return net_poll_pass();
-    }
-    RX_OWNER.run(net_poll_pass)
+    net_poll_queue(0)
 }
 
-static RX_OWNER: rx_owner::PassOwner = rx_owner::PassOwner::new();
+/// [`net_poll`] of one receive queue of every NIC that has it. Passes of different queues run side by side: a NIC keeps a flow in one
+/// queue, so its segments still have one consumer. Queue 0 also looks at the transmit rings.
+pub fn net_poll_queue(queue: usize) -> bool {
+    let pass = || net_poll_pass(queue);
+    if azos_limits::CANARY_RUNTIME && RX_OWNER_BYPASS.load(core::sync::atomic::Ordering::Relaxed) {
+        return pass();
+    }
+    RX_OWNER.get(queue).is_some_and(|o| o.run(pass))
+}
+
+static RX_OWNER: [rx_owner::PassOwner; net_queue::RX_QUEUES] = [const { rx_owner::PassOwner::new() }; net_queue::RX_QUEUES];
 
 /// Runtime canary `net-rx-two-consumers` (Kconfig `CANARY_RUNTIME` only): every `net_poll` drains on its own.
 static RX_OWNER_BYPASS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -231,10 +278,16 @@ pub fn set_rx_copy(on: bool) {
 
 static RX_PASS_CYCLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static RX_PASS_FRAMES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Frames each queue's passes took.
+static RX_QUEUE_FRAMES: [core::sync::atomic::AtomicU64; net_queue::RX_QUEUES] = [const { core::sync::atomic::AtomicU64::new(0) }; net_queue::RX_QUEUES];
+
+pub fn rx_queue_frames(queue: usize) -> u64 {
+    RX_QUEUE_FRAMES.get(queue).map_or(0, |n| n.load(core::sync::atomic::Ordering::Relaxed))
+}
 
 /// `net_poll` calls that found a pass in progress and left a request instead of draining.
 pub fn rx_pass_contended() -> u64 {
-    RX_OWNER.contended()
+    RX_OWNER.iter().map(|o| o.contended()).sum()
 }
 
 /// The net-poll task has started ([`wait::note_poller_started`]): it then consumes the receive path, and another task's `net_poll` only enqueues a request.
@@ -243,7 +296,7 @@ pub fn poller_running() -> bool {
 }
 
 /// Each interface gets a full drain budget, so one flood cannot starve another. Packet sockets see the frame before the EtherType handler.
-fn net_poll_pass() -> bool {
+fn net_poll_pass(queue: usize) -> bool {
     /// Cap a flood so other tasks still run: `CONFIG_NET_RX_DRAIN_PER_POLL`, 64 by default, about one line-rate burst.
     const MAX_DRAIN_PER_CALL: usize = azos_limits::NET_RX_DRAIN_PER_POLL;
 
@@ -251,26 +304,39 @@ fn net_poll_pass() -> bool {
     let mut drained = 0usize;
     let mut budget_hit = false;
     // The TX rings' budget (`NET_TX_TIMEOUT_MS`) is checked every pass. A send alone looks too seldom (`TxWatch`).
-    tcp::set_tx_watch_due(net_queue::reap_tx());
+    if queue == 0 {
+        tcp::set_tx_watch_due(net_queue::reap_tx());
+        if net_queue::tx_room_again() {
+            wait::TCP_WAITERS.notify();
+        }
+    }
     let batch = net_tx_batch_begin();
     for ifindex in 1..=MAX_IFS as IfIndex {
         let Some(link) = ip::iface_get(ifindex).filter(|i| i.attached()) else { continue };
         let (mac, addr, nic) = (link.mac, link.ip, link.nic as usize);
+        if queue >= net_queue::queues(nic) {
+            continue;
+        }
         // A queue a ring-3 program took: its frames go to the program, and the stack sees none of them.
-        let mut recv = |max: usize, f: &mut dyn FnMut(&[u8])| net_queue::reap_rx(nic, max, f);
-        if let Some(taken) = nic_queue::pass(ifindex, MAX_DRAIN_PER_CALL, &mut recv) {
+        let mut recv = |max: usize, f: &mut dyn FnMut(&[u8])| net_queue::reap_rx_on(nic, queue, max, f);
+        if let Some(taken) = nic_queue::pass(ifindex, MAX_DRAIN_PER_CALL, &|| net_queue::rx_came_at(nic, queue), &mut recv) {
             drained += taken;
             budget_hit |= taken == MAX_DRAIN_PER_CALL;
             continue;
         }
         let mut handle = |frame: &[u8]| {
+            // A driver takes a VLAN tag's 4 bytes more than the stack's MTU, and the stack parses no tag.
+            if frame.len() > ethernet::ETH_FRAME_MAX {
+                return;
+            }
             socket::packet_rx(ifindex, frame);
             if let Some((hdr, payload)) = ethernet::parse(frame) {
+                let ours = ethernet::for_host(&hdr.dst, &mac);
                 match hdr.ethertype() {
-                    ethernet::ETH_TYPE_ARP  => arp::handle(payload, &mac, &addr),
-                    ethernet::ETH_TYPE_IP   => ip::handle_wire(payload, &mac, &addr, &hdr.dst),
+                    ethernet::ETH_TYPE_ARP if ours => arp::handle(payload, &mac, &addr),
+                    ethernet::ETH_TYPE_IP if ours => ip::handle_wire(payload, &mac, &addr, &hdr.dst),
                     // IPv6 is one global address on the primary interface. Another link has no stack to deliver to.
-                    ethernet::ETH_TYPE_IPV6 if ifindex == PRIMARY_IF =>
+                    ethernet::ETH_TYPE_IPV6 if ours && ifindex == PRIMARY_IF =>
                         ipv6::ipv6_rx(payload, payload.len()),
                     #[cfg(feature = "estop-ingress-eth")]
                     estop_tap::ETH_TYPE_AZES => estop_tap::eth_rx(ifindex, hdr, payload),
@@ -284,7 +350,7 @@ fn net_poll_pass() -> bool {
             let mut buf = [0u8; ethernet::ETH_FRAME_MAX];
             while taken < MAX_DRAIN_PER_CALL {
                 let mut n = 0;
-                net_queue::reap_rx(nic, 1, &mut |frame| {
+                net_queue::reap_rx_on(nic, queue, 1, &mut |frame| {
                     n = frame.len().min(buf.len());
                     buf[..n].copy_from_slice(&frame[..n]);
                 });
@@ -294,7 +360,7 @@ fn net_poll_pass() -> bool {
             }
         } else {
             while taken < MAX_DRAIN_PER_CALL {
-                let n = net_queue::reap_rx(nic, MAX_DRAIN_PER_CALL - taken, &mut handle);
+                let n = net_queue::reap_rx_on(nic, queue, MAX_DRAIN_PER_CALL - taken, &mut handle);
                 if n == 0 { break; }
                 taken += n;
             }
@@ -307,6 +373,7 @@ fn net_poll_pass() -> bool {
         let dt = azos_wcet::read_cycles().wrapping_sub(t0);
         RX_PASS_CYCLES.fetch_add(dt, core::sync::atomic::Ordering::Relaxed);
         RX_PASS_FRAMES.fetch_add(drained as u64, core::sync::atomic::Ordering::Relaxed);
+        RX_QUEUE_FRAMES[queue].fetch_add(drained as u64, core::sync::atomic::Ordering::Relaxed);
     }
     // Held ACKs leave now, one per connection, inside the TX batch so they share its doorbell.
     if tcp::TCP_DELACK_PASS_FLUSH {

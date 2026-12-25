@@ -18,7 +18,7 @@ fn faults(unit: &mut dyn IommuUnit) -> Vec<DmaFault> {
 
 // RISC-V IOMMU
 
-fn riscv_model(cap: u64) -> FakeMmio {
+pub(crate) fn riscv_model(cap: u64) -> FakeMmio {
     FakeMmio::new(
         &[(riscv::REG_CAP, cap)],
         Box::new(|regs, off, val| match off {
@@ -348,10 +348,10 @@ fn smmu_poll_faults_walks_the_event_queue_with_wrap_bits() {
     assert_eq!(mmio.get(smmuv3::REG_EVTQ_CONS), 2 | (1 << 31));
 }
 
-const VTD_CAP: u64 = (0b100 << 8) | (0x20 << 24) | (1 << 40) | 6; // 4-level, FRO 0x20, 2 FRCD, ND 6
-const VTD_ECAP: u64 = vtd::ECAP_PT | (0x100 << 8); // pass-through, IRO 0x100
+pub const VTD_CAP: u64 = (0b100 << 8) | (0x20 << 24) | (1 << 40) | 6; // 4-level, FRO 0x20, 2 FRCD, ND 6
+pub const VTD_ECAP: u64 = vtd::ECAP_PT | (0x100 << 8); // pass-through, IRO 0x100
 
-fn vtd_model(cap: u64, ecap: u64) -> FakeMmio {
+pub fn vtd_model(cap: u64, ecap: u64) -> FakeMmio {
     let iotlb = vtd::iotlb_reg(ecap);
     FakeMmio::new(
         &[(vtd::REG_CAP, cap), (vtd::REG_ECAP, ecap)],
@@ -391,7 +391,6 @@ fn vtd_prefers_three_levels_and_refuses_what_it_cannot_drive() {
     let mem = TestMem::leak();
     let both = (0b110 << 8) | (0x20 << 24) | 6;
     assert_eq!(Vtd::new(vtd_model(both, VTD_ECAP), mem, 0x1_0000).unwrap().pt_format().levels, 3);
-    assert!(matches!(Vtd::new(vtd_model(VTD_CAP, 0x100 << 8), TestMem::leak(), 0x1_0000).err(), Some(IommuError::Unsupported(_))));
     assert!(matches!(Vtd::new(vtd_model(6, VTD_ECAP), TestMem::leak(), 0x1_0000).err(), Some(IommuError::Unsupported(_))));
 }
 
@@ -423,6 +422,67 @@ fn vtd_attach_builds_root_and_context_entries() {
     assert_eq!(mmio.writes_to(vtd::REG_CCMD).len(), 4);
     unit.flush(0x18).unwrap();
     assert_eq!(mmio.writes_to(vtd::REG_CCMD).len(), 5);
+}
+
+const VTD_ECAP_NO_PT: u64 = VTD_ECAP & !vtd::ECAP_PT;
+/// 3 and 4 levels, 1 GiB leaves.
+const VTD_CAP_1G: u64 = VTD_CAP | 0b010 << 8 | vtd::CAP_SLLPS_1G;
+
+#[test]
+fn vtd_no_pt_confines() {
+    let mem = TestMem::leak();
+    let mut unit = Vtd::new(vtd_model(VTD_CAP, VTD_ECAP_NO_PT), mem, 0x1_0000).unwrap();
+    unit.attach(0x18, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
+    let ce = mem.page(1) + 0x18 * 16;
+    assert_eq!([read64(ce, 0), read64(ce, 1)], [0x8020_0001, 0x202]);
+    unit.attach(0x20, DomainMode::Block).unwrap();
+    // A refused pass-through changes nothing: the blocked stay blocked, the translated translated.
+    for dev in [0x18, 0x20] {
+        assert!(matches!(unit.attach(dev, DomainMode::Bypass), Err(IommuError::Unsupported(_))));
+    }
+    assert_eq!(read64(ce, 0), 0x8020_0001);
+    assert_eq!(read64(mem.page(1) + 0x20 * 16, 0), 0);
+}
+
+#[test]
+fn vtd_no_pt_identity() {
+    let mem = TestMem::leak();
+    let mut unit = Vtd::new(vtd_model(VTD_CAP_1G, VTD_ECAP_NO_PT), mem, 0x1_0000).unwrap().with_identity_below(5 << 30);
+    unit.attach(0x18, DomainMode::Bypass).unwrap();
+    let (table, ctx) = (mem.page(1), mem.page(2));
+    let ce = |dev: u64| [read64(ctx + dev * 16, 0), read64(ctx + dev * 16, 1)];
+    // Present, translate type, 39-bit, the pass-through domain id.
+    assert_eq!(ce(0x18), [table | 1, 0x101]);
+    // 1 GiB read-write leaves (bits 0, 1 and 7) up to the memory's end, nothing past it.
+    assert_eq!([read64(table, 0), read64(table, 1), read64(table, 4)], [0x83, 0x4000_0083, 0x1_0000_0083]);
+    assert_eq!([read64(table, 5), read64(table, 511)], [0, 0]);
+    assert!(mem.cleaned_all(table, 4096), "the unit reads the table from memory");
+    // The next function shares the table; a blocked one leaves it.
+    let pages = mem.count();
+    unit.attach(0x20, DomainMode::Bypass).unwrap();
+    assert_eq!((ce(0x20), mem.count()), (ce(0x18), pages));
+    unit.attach(0x18, DomainMode::Block).unwrap();
+    assert_eq!(ce(0x18)[0], 0);
+}
+
+#[test]
+fn vtd_identity_bounds() {
+    let half_tib = 512u64 << 30;
+    let unit = |cap, top| Vtd::new(vtd_model(cap, VTD_ECAP_NO_PT), TestMem::leak(), 0x1_0000).unwrap().with_identity_below(top);
+    let refused = |mut u: Vtd<FakeMmio>| matches!(u.attach(0x18, DomainMode::Bypass), Err(IommuError::Unsupported(_)));
+    assert!(refused(unit(VTD_CAP, 1 << 30)), "no 1 GiB leaves");
+    let three_only = VTD_CAP_1G & !(0b100 << 8);
+    assert!(!refused(unit(three_only, half_tib)));
+    assert!(refused(unit(three_only, half_tib + 1)), "39 bits do not reach it");
+    assert!(refused(unit(VTD_CAP_1G, (1 << 48) + 1)), "48 bits do not reach it");
+
+    let mem = TestMem::leak();
+    let mut u = Vtd::new(vtd_model(VTD_CAP_1G, VTD_ECAP_NO_PT), mem, 0x1_0000).unwrap().with_identity_below(half_tib + 1);
+    u.attach(0x18, DomainMode::Bypass).unwrap();
+    let (root, low, high, ctx) = (mem.page(1), mem.page(2), mem.page(3), mem.page(4));
+    assert_eq!([read64(root, 0), read64(root, 1), read64(root, 2)], [low | 3, high | 3, 0]);
+    assert_eq!([read64(low, 511), read64(high, 0), read64(high, 1)], [0x7f_c000_0083, 0x80_0000_0083, 0]);
+    assert_eq!([read64(ctx + 0x18 * 16, 0), read64(ctx + 0x18 * 16, 1)], [root | 1, 0x102], "48-bit width");
 }
 
 fn vtd_did(ctx: u64, dev: u32) -> u64 {

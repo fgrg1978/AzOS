@@ -424,7 +424,7 @@ impl Keys {
 fn the_keyboard_chord_ends_the_session_and_takes_the_input() {
     let k = Keys::new();
     let mut s = gated(typed(&[b"carol\rpw\r"]), state::SESSION, &[status::STARTED]);
-    s.inp = Some(Input::new(k.ring, None));
+    s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(k.ring.base, REGION_BYTES).unwrap() }, None));
     k.chord();
     let e = unpack_event(&s.read_event(WAIT_FOREVER)).unwrap();
     assert_eq!(e.kind, Kind::Timeout);
@@ -439,7 +439,7 @@ fn only_the_whole_chord_is_the_key() {
     let k = Keys::new();
     let mut s = gated(typed(&[b"x\r"]), state::SESSION, &[]);
     s.set_mode(true);
-    s.inp = Some(Input::new(k.ring, None));
+    s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(k.ring.base, REGION_BYTES).unwrap() }, None));
     k.send(KEY_DELETE, 1);
     k.send(KEY_DELETE, 0);
     k.send(KEY_LEFTCTRL, 1);
@@ -468,7 +468,7 @@ fn the_chord_restarts_the_prompt_and_other_keys_are_ignored() {
     }
     con.script.push_back(Beat::Typed(b"bob\rpw\r".to_vec()));
     let mut s = gated(con, state::LOCKED, &[status::STARTED]);
-    s.inp = Some(Input::new(k.ring, None));
+    s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(k.ring.base, REGION_BYTES).unwrap() }, None));
     s.secure_prompt();
     assert_eq!(s.gate.logins, vec![asked(b"bob", b"pw")], "the \"al\" typed before the chord is forgotten, the arrow key typed nothing");
     assert_eq!(shown(&s).matches("login: ").count(), 2, "the prompt was drawn again");

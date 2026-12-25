@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Ready NICs, numbered by [`select`] (board Ethernet, PCI Intel, virtio-net, USB last).
+//! Ready NICs, numbered by [`select`] (board Ethernet, PCI Intel, virtio-net, USB last). A driver may bring up several.
 //! [`on_nic!`] compares and branches (`lto = false`). [`register_usb`] takes the first free number; later numbers do not move.
 
-use azos_drv_api::net::{NetError, NetQueue, TxDoorbell};
+pub use azos_drv_api::net::{NetError, RxFilter};
+use azos_drv_api::net::{NetQueue, TxDoorbell};
 use azos_sync::SpinLock;
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::place::Place;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 const BACKEND_NONE: u8 = 0;
 const BACKEND_VIRTIO: u8 = 2;
@@ -15,42 +17,42 @@ const BACKEND_E1000E: u8 = 4;
 const BACKEND_IGC: u8 = 5;
 const BACKEND_USB: u8 = 6;
 
-/// NICs the table holds: one per backend kind.
-pub const MAX_NICS: usize = 5;
+/// NICs the table holds (Kconfig `NET_MAX_NICS`), and the places each PCI driver has.
+pub const MAX_NICS: usize = azos_limits::NET_MAX_NICS as usize;
 
-/// The backend of each NIC, in the order [`select`] numbered them.
+const UNIT_SHIFT: u8 = 4;
+const _: () = assert!(MAX_NICS >= 1 && MAX_NICS <= 1 << UNIT_SHIFT);
+/// The canary has the poller run on its period for every NIC that is not on PCI or on the board (host row only).
+const GLOBAL_POLL_CANARY: bool = cfg!(all(test, feature = "net-queue-global-poll-canary"));
+/// The canary leaves every NIC of a driver but the first unnumbered (host row only).
+const ONE_A_DRIVER_CANARY: bool = cfg!(all(test, feature = "net-queue-one-a-driver-canary"));
+
+/// NIC `unit` of backend `kind`, as the table keeps it.
+const fn id(kind: u8, unit: usize) -> u8 {
+    kind | if ONE_A_DRIVER_CANARY { 0 } else { (unit as u8) << UNIT_SHIFT }
+}
+
+/// The kind and the unit of an [`id`].
+#[inline]
+const fn split(id: u8) -> (u8, usize) {
+    (id & ((1 << UNIT_SHIFT) - 1), (id >> UNIT_SHIFT) as usize)
+}
+
+/// The [`id`] of each NIC, in the order [`select`] numbered them.
 static NIC_BACKEND: [AtomicU8; MAX_NICS] = [const { AtomicU8::new(BACKEND_NONE) }; MAX_NICS];
 
-/// Ready backends, physical first (dwmac, e1000e, igc), then virtio-net, then USB. NIC 0 is primary.
-const fn pick(
-    dwmac_ready: bool,
-    e1000e_ready: bool,
-    igc_ready: bool,
-    virtio_ready: bool,
-    usb_ready: bool,
-) -> [u8; MAX_NICS] {
-    let mut out = [BACKEND_NONE; MAX_NICS];
-    let mut n = 0;
-    if dwmac_ready {
-        out[n] = BACKEND_DWMAC;
-        n += 1;
+/// Number the NICs of `ready`, in order, after those `table` has: a number never moves. How many found no room.
+fn number(table: &[AtomicU8], ready: impl Iterator<Item = u8>) -> usize {
+    let mut left_out = 0;
+    for nic in ready {
+        if table.iter().any(|t| t.load(Ordering::Acquire) == nic) {
+            continue;
+        }
+        if !table.iter().any(|t| t.compare_exchange(BACKEND_NONE, nic, Ordering::AcqRel, Ordering::Acquire).is_ok()) {
+            left_out += 1;
+        }
     }
-    if e1000e_ready {
-        out[n] = BACKEND_E1000E;
-        n += 1;
-    }
-    if igc_ready {
-        out[n] = BACKEND_IGC;
-        n += 1;
-    }
-    if virtio_ready {
-        out[n] = BACKEND_VIRTIO;
-        n += 1;
-    }
-    if usb_ready {
-        out[n] = BACKEND_USB;
-    }
-    out
+    left_out
 }
 
 static USB_NIC: SpinLock<Option<&'static dyn NetQueue>> = SpinLock::new(None);
@@ -67,27 +69,41 @@ pub fn register_usb(dev: &'static dyn NetQueue) -> Option<usize> {
     if slot.is_some() {
         return None;
     }
-    let nic = NIC_BACKEND.iter().position(|b| b.load(Ordering::Acquire) == BACKEND_NONE)?;
     *slot = Some(dev);
-    // A previous function's open batches are not this one's.
-    if !cfg!(feature = "net-queue-no-slot-reset") {
-        DOORBELL[nic].reset();
-    }
-    NIC_BACKEND[nic].store(BACKEND_USB, Ordering::Release);
+    let nic = NIC_BACKEND.iter().zip(&DOORBELL).position(|(b, db)| {
+        if b.load(Ordering::Acquire) != BACKEND_NONE {
+            return false;
+        }
+        // A previous function's open batches are not this one's.
+        if !cfg!(feature = "net-queue-no-slot-reset") {
+            db.reset();
+        }
+        b.compare_exchange(BACKEND_NONE, BACKEND_USB, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    });
+    let Some(nic) = nic else {
+        *slot = None;
+        return None;
+    };
+    drop(slot);
+    // The poller may be asleep with no period.
+    kick_worker();
     Some(nic)
 }
 
-/// Drop the USB NIC; its number stops naming anything.
-pub fn unregister_usb() {
+/// Drop the USB NIC; the number it had stops naming anything.
+pub fn unregister_usb() -> Option<usize> {
     let mut slot = USB_NIC.lock();
-    for (b, db) in NIC_BACKEND.iter().zip(DOORBELL.iter()) {
-        if b.compare_exchange(BACKEND_USB, BACKEND_NONE, Ordering::AcqRel, Ordering::Acquire).is_ok()
-            && !cfg!(feature = "net-queue-no-slot-reset")
-        {
-            db.reset();
+    let mut had = None;
+    for (nic, (b, db)) in NIC_BACKEND.iter().zip(DOORBELL.iter()).enumerate() {
+        if b.compare_exchange(BACKEND_USB, BACKEND_NONE, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            had = Some(nic);
+            if !cfg!(feature = "net-queue-no-slot-reset") {
+                db.reset();
+            }
         }
     }
     *slot = None;
+    had
 }
 
 #[cfg(feature = "starfive")]
@@ -99,33 +115,33 @@ fn dwmac_ready() -> bool {
     false
 }
 
-#[inline]
-fn e1000e_ready() -> bool {
+fn e1000e_ready(unit: usize) -> bool {
     #[cfg(feature = "e1000e")]
-    { crate::e1000e::E1000eNetQueue.is_ready() }
+    { crate::e1000e::NICS.get(unit).is_some_and(|n| n.is_ready()) }
     #[cfg(not(feature = "e1000e"))]
-    { false }
+    { let _ = unit; false }
 }
 
-#[inline]
-fn igc_ready() -> bool {
+fn igc_ready(unit: usize) -> bool {
     #[cfg(feature = "igc")]
-    { crate::igc::IgcNetQueue.is_ready() }
+    { crate::igc::NICS.get(unit).is_some_and(|n| n.is_ready()) }
     #[cfg(not(feature = "igc"))]
-    { false }
+    { let _ = unit; false }
 }
 
-/// Number the ready NICs. Call once, from `net_init()`; later reads use the cache. Returns the count.
+/// The NICs brought up at boot, physical first (dwmac, e1000e, igc), then virtio-net.
+fn boot_nics() -> impl Iterator<Item = u8> {
+    let e1000e = (0..MAX_NICS).filter(|&u| e1000e_ready(u)).map(|u| id(BACKEND_E1000E, u));
+    let igc = (0..MAX_NICS).filter(|&u| igc_ready(u)).map(|u| id(BACKEND_IGC, u));
+    let virtio = azos_drv_virtio::virtio::net::VirtioNetQueue.is_ready();
+    dwmac_ready().then_some(BACKEND_DWMAC).into_iter().chain(e1000e).chain(igc).chain(virtio.then_some(BACKEND_VIRTIO))
+}
+
+/// Number the NICs that are ready and have no number yet. NIC 0 is primary. Returns how many the table holds.
 pub fn select() -> usize {
-    let picked = pick(
-        dwmac_ready(),
-        e1000e_ready(),
-        igc_ready(),
-        azos_drv_virtio::virtio::net::VirtioNetQueue.is_ready(),
-        usb_nic().is_some_and(|d| d.is_ready()),
-    );
-    for (slot, backend) in NIC_BACKEND.iter().zip(picked) {
-        slot.store(backend, Ordering::Release);
+    let left_out = number(&NIC_BACKEND, boot_nics());
+    if left_out != 0 {
+        azos_records::kwarn!("[NET] {} NIC(s) left unused: NET_MAX_NICS ({}) reached", left_out, MAX_NICS);
     }
     count()
 }
@@ -140,25 +156,52 @@ pub fn is_ready() -> bool {
     count() != 0
 }
 
+/// The backend of NIC `nic`, and which of that driver's it is.
 #[inline]
-fn backend(nic: usize) -> u8 {
-    match NIC_BACKEND.get(nic) {
-        Some(b) => b.load(Ordering::Relaxed),
-        None => BACKEND_NONE,
+fn backend(nic: usize) -> (u8, usize) {
+    split(NIC_BACKEND.get(nic).map_or(BACKEND_NONE, |b| b.load(Ordering::Relaxed)))
+}
+
+/// [`Place`] of the PCI virtio-net, which is one: its bits, 0 for none.
+static VIRTIO_PLACE: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_virtio_place(at: Option<Place>) {
+    VIRTIO_PLACE.store(at.map_or(0, Place::to_bits), Ordering::Release);
+}
+
+/// Where the NIC the table keeps as `(kind, unit)` sits. `None` off the PCI bus.
+fn place_of((kind, unit): (u8, usize)) -> Option<Place> {
+    let _ = unit;
+    match kind {
+        BACKEND_VIRTIO => Place::from_bits(VIRTIO_PLACE.load(Ordering::Acquire)),
+        #[cfg(feature = "e1000e")]
+        BACKEND_E1000E => crate::e1000e::NICS.get(unit)?.place(),
+        #[cfg(feature = "igc")]
+        BACKEND_IGC => crate::igc::NICS.get(unit)?.place(),
+        _ => None,
     }
+}
+
+/// The number of the NIC at `at`.
+pub fn by_place(at: Place) -> Option<usize> {
+    find_place(&NIC_BACKEND, place_of, at)
+}
+
+fn find_place(table: &[AtomicU8], place_of: impl Fn((u8, usize)) -> Option<Place>, at: Place) -> Option<usize> {
+    table.iter().position(|t| place_of(split(t.load(Ordering::Acquire))) == Some(at))
 }
 
 macro_rules! on_nic {
     ($nic:expr, $d:ident => $e:expr, else $none:expr) => {
         match backend($nic) {
             #[cfg(feature = "starfive")]
-            BACKEND_DWMAC => { let $d = &crate::dwmac::board::DwmacNetQueue; $e }
+            (BACKEND_DWMAC, _) => { let $d = &crate::dwmac::board::DwmacNetQueue; $e }
             #[cfg(feature = "e1000e")]
-            BACKEND_E1000E => { let $d = &crate::e1000e::E1000eNetQueue; $e }
+            (BACKEND_E1000E, unit) => match crate::e1000e::NICS.get(unit) { Some($d) => $e, None => $none },
             #[cfg(feature = "igc")]
-            BACKEND_IGC => { let $d = &crate::igc::IgcNetQueue; $e }
-            BACKEND_VIRTIO => { let $d = &azos_drv_virtio::virtio::net::VirtioNetQueue; $e }
-            BACKEND_USB => match usb_nic() { Some($d) => $e, None => $none },
+            (BACKEND_IGC, unit) => match crate::igc::NICS.get(unit) { Some($d) => $e, None => $none },
+            (BACKEND_VIRTIO, _) => { let $d = &azos_drv_virtio::virtio::net::VirtioNetQueue; $e }
+            (BACKEND_USB, _) => match usb_nic() { Some($d) => $e, None => $none },
             _ => $none,
         }
     };
@@ -171,18 +214,126 @@ static DOORBELL: [TxDoorbell; MAX_NICS] = [const { TxDoorbell::new() }; MAX_NICS
 
 #[inline]
 pub fn submit(nic: usize, frame: &[u8]) -> Result<usize, NetError> {
-    let r = on_nic!(nic, d => d.post(frame), else Err(NetError::NotReady));
+    posted(nic, on_nic!(nic, d => d.post(frame), else Err(NetError::NotReady)))
+}
+
+/// [`submit`] a frame whose departure the NIC should stamp. The number [`tx_left_at`] takes after the doorbell; `None`: it will not be stamped.
+pub fn submit_stamped(nic: usize, frame: &[u8]) -> Result<Option<u32>, NetError> {
+    posted(nic, on_nic!(nic, d => d.post_stamped(frame), else Err(NetError::NotReady)))
+}
+
+/// Whether NIC `nic` stamps frames itself.
+pub fn stamps(nic: usize) -> bool {
+    on_nic!(nic, d => d.stamps(), else false)
+}
+
+/// When the frame `ticket` left, in monotonic ns. Waits a bounded time.
+pub fn tx_left_at(nic: usize, ticket: u32) -> Option<u64> {
+    on_nic!(nic, d => d.tx_left_at(ticket), else None)
+}
+
+/// While [`reap_rx_on`] lends a frame of `queue`: when it came, in monotonic ns, if the NIC stamped it.
+#[inline]
+pub fn rx_came_at(nic: usize, queue: usize) -> Option<u64> {
+    on_nic!(nic, d => d.rx_came_at(queue), else None)
+}
+
+/// The most receive queues a NIC of this build has.
+#[cfg(feature = "igc")]
+pub const RX_QUEUES: usize = crate::igc::RX_QUEUES;
+#[cfg(not(feature = "igc"))]
+pub const RX_QUEUES: usize = 1;
+
+/// Receive queues of NIC `nic` that can have a consumer of their own.
+#[inline]
+pub fn queues(nic: usize) -> usize {
+    if RX_QUEUES == 1 {
+        return 1;
+    }
+    on_nic!(nic, d => d.queues(), else 0)
+}
+
+/// The consumer of `queue` runs: every NIC that has it may send flows there. `key` is the secret of the hash; the first one stays.
+pub fn join(queue: usize, key: &[u8; 40]) {
+    for nic in 0..MAX_NICS {
+        on_nic!(nic, d => d.join(queue, key), else ());
+    }
+}
+
+/// The doorbell rule on what the driver answered.
+#[inline]
+fn posted<T>(nic: usize, r: Result<T, NetError>) -> Result<T, NetError> {
     if let Some(db) = DOORBELL.get(nic) {
         match r {
             Ok(_) if db.posted(TX_BATCH_MAX) => ring(nic),
             Err(NetError::QueueFull) if !cfg!(feature = "net-queue-no-full-ring") => {
                 db.rang();
                 ring(nic);
+                stall(nic);
             }
             _ => {}
         }
     }
     r
+}
+
+/// NICs whose ring a send found full, one bit each, until the poller finds room ([`look_for_room`]).
+static STALLED: AtomicU32 = AtomicU32::new(0);
+/// The tick each of them stalled at.
+static STALLED_AT: [AtomicU64; MAX_NICS] = [const { AtomicU64::new(0) }; MAX_NICS];
+/// A stalled NIC has room again, and [`tx_room_again`] has not said so yet.
+static ROOM_AGAIN: AtomicBool = AtomicBool::new(false);
+/// A NIC that cannot tell when it has room is tried again after this long.
+const TX_RETRY_US: u64 = 1_000;
+
+/// The ring is announced in full, so it will drain: the poller is woken once to watch for the room.
+#[cold]
+fn stall(nic: usize) {
+    if STALLED.load(Ordering::Relaxed) & (1 << nic) == 0 {
+        STALLED_AT[nic].store(azos_time::now(), Ordering::Relaxed);
+        STALLED.fetch_or(1 << nic, Ordering::AcqRel);
+        kick_worker();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn forget_stall(nic: usize) {
+    STALLED.fetch_and(!(1 << nic), Ordering::AcqRel);
+}
+
+#[cfg(test)]
+pub(crate) fn tx_stalled() -> bool {
+    STALLED.load(Ordering::Acquire) != 0
+}
+
+/// Once per stall that ended: whoever waits for room in a transmit ring may send again.
+pub fn tx_room_again() -> bool {
+    ROOM_AGAIN.load(Ordering::Relaxed) && ROOM_AGAIN.swap(false, Ordering::AcqRel)
+}
+
+/// End the stall of NIC `nic` when its ring has room. `Some` is the tick a NIC that cannot tell is tried again.
+fn look_for_room(nic: usize) -> Option<u64> {
+    if STALLED.load(Ordering::Relaxed) & (1 << nic) == 0 {
+        return None;
+    }
+    let again = STALLED_AT[nic].load(Ordering::Relaxed) + TX_RETRY_US * azos_time::TIMER_FREQ / 1_000_000;
+    // Before the look: a send refused after it must find no stall, so that it wakes the poller again.
+    STALLED.fetch_and(!(1 << nic), Ordering::AcqRel);
+    let retry = match on_nic!(nic, d => d.tx_room(), else Some(true)) {
+        Some(false) => None,
+        None if azos_time::now() < again => Some(again),
+        _ => {
+            ROOM_AGAIN.store(true, Ordering::Release);
+            return None;
+        }
+    };
+    STALLED.fetch_or(1 << nic, Ordering::AcqRel);
+    retry
+}
+
+/// Set the multicast filter of NIC `nic`. `false` when there is none, or it lets every multicast frame up.
+pub fn set_rx_filter(nic: usize, filter: RxFilter<'_>) -> bool {
+    on_nic!(nic, d => d.set_rx_filter(filter), else false)
 }
 
 #[inline]
@@ -234,7 +385,7 @@ fn close_batches(mask: u32) {
         return;
     }
     for nic in 0..MAX_NICS {
-        if mask & (1 << nic) != 0 && (!cfg!(feature = "net-queue-gated-end") || backend(nic) != BACKEND_NONE) {
+        if mask & (1 << nic) != 0 && (!cfg!(feature = "net-queue-gated-end") || backend(nic).0 != BACKEND_NONE) {
             batch_end(nic);
         }
     }
@@ -244,7 +395,7 @@ fn close_batches(mask: u32) {
 pub fn batch_begin_all() -> TxBatch {
     let mut opened = 0;
     for nic in 0..MAX_NICS {
-        if backend(nic) != BACKEND_NONE {
+        if backend(nic).0 != BACKEND_NONE {
             batch_begin(nic);
             opened |= 1 << nic;
         }
@@ -267,7 +418,13 @@ pub(crate) fn batch_open(nic: usize) -> bool {
 /// 0 if there is no such NIC or the ring is empty. Outside a batch, re-posted buffers are announced before return.
 #[inline]
 pub fn reap_rx(nic: usize, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
-    let n = on_nic!(nic, d => d.reap_rx(max, f), else 0);
+    reap_rx_on(nic, 0, max, f)
+}
+
+/// [`reap_rx`] of one receive queue. One consumer a queue.
+#[inline]
+pub fn reap_rx_on(nic: usize, queue: usize, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
+    let n = on_nic!(nic, d => d.reap_rx_on(queue, max, f), else 0);
     if DOORBELL.get(nic).is_some_and(|db| !db.batching()) {
         ring(nic);
     }
@@ -307,11 +464,8 @@ pub use azos_drv_api::net::{kick_worker, set_tx_kick};
 pub fn reap_tx() -> Option<u64> {
     let mut due: Option<u64> = None;
     for nic in 0..MAX_NICS {
-        let d = on_nic!(nic, d => d.reap_tx(), else None);
-        due = match (due, d) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let looks = [on_nic!(nic, d => d.reap_tx(), else None), look_for_room(nic)];
+        due = looks.into_iter().flatten().chain(due).min();
     }
     due
 }
@@ -332,62 +486,64 @@ pub fn irq(line: u32) -> bool {
     azos_drv_virtio::virtio::net::mmio_irq(line)
 }
 
-/// `true` when `token` is the e1000e or igc vector (acknowledged, receive causes counted). Lock-free; `false` if neither driver is built in.
+/// The receive queue whose vector `token` is, on an e1000e or igc NIC (acknowledged, receive causes counted). Lock-free; `None` if neither driver is built in.
 #[inline]
-pub fn pci_msi_irq(token: u32) -> bool {
+pub fn pci_msi_irq(token: u32) -> Option<usize> {
     #[cfg(feature = "e1000e")]
-    if crate::e1000e::msi_irq(token) {
-        return true;
+    if let Some(q) = crate::e1000e::msi_irq(token) {
+        return Some(q);
     }
     #[cfg(feature = "igc")]
-    if crate::igc::msi_irq(token) {
-        return true;
+    if let Some(q) = crate::igc::msi_irq(token) {
+        return Some(q);
     }
     let _ = token;
-    false
+    None
 }
 
-/// The vectors of the e1000e or igc NIC that are unmasked, each passed to `each`: what [`pci_msi_irq`] answers for.
+/// Start the PCI NICs that brought no station address, each under the one `source` gives for where it sits.
+/// Before [`select`]: a NIC still without one is not numbered.
+pub fn name_pci_stations(source: &dyn Fn(&[u8]) -> Option<[u8; 6]>) {
+    let _ = source;
+    #[cfg(feature = "e1000e")]
+    crate::e1000e::name_station(source);
+    #[cfg(feature = "igc")]
+    crate::igc::name_station(source);
+}
+
+/// The vectors of the e1000e and igc NICs that are unmasked, each passed to `each`: what [`pci_msi_irq`] answers for.
 pub fn pci_msi_tokens(mut each: impl FnMut(u32)) {
     #[cfg(feature = "e1000e")]
-    if let Some(t) = crate::e1000e::msi_token() {
-        each(t);
-    }
+    crate::e1000e::msi_tokens(&mut each);
     #[cfg(feature = "igc")]
-    if let Some(t) = crate::igc::msi_token() {
-        each(t);
-    }
+    crate::igc::msi_tokens(&mut each);
     let _ = &mut each;
 }
 
 /// Whether an e1000e or igc NIC came up. Read after PCI bring-up binds them.
 #[inline]
 pub fn pci_nic_ready() -> bool {
-    e1000e_ready() || igc_ready()
+    (0..MAX_NICS).any(|u| e1000e_ready(u) || igc_ready(u))
 }
 
-/// `true` when every NIC raises an interrupt that wakes the poller.
-/// One polled NIC (USB, or any without a route) makes this `false`, as does an empty table.
-pub fn irq_driven() -> bool {
-    let mut any = false;
-    for nic in 0..MAX_NICS {
-        let irq = match backend(nic) {
-            BACKEND_NONE => continue,
-            BACKEND_VIRTIO => azos_drv_virtio::virtio::net::irq_driven(),
-            #[cfg(feature = "starfive")]
-            BACKEND_DWMAC => crate::dwmac::board::irq_driven(),
-            #[cfg(feature = "e1000e")]
-            BACKEND_E1000E => crate::e1000e::irq_driven(),
-            #[cfg(feature = "igc")]
-            BACKEND_IGC => crate::igc::irq_driven(),
-            _ => false,
-        };
-        if !irq {
-            return false;
-        }
-        any = true;
+/// Whether NIC `nic` wakes the poller when a frame comes.
+fn wakes_poller(nic: usize) -> bool {
+    match backend(nic) {
+        (BACKEND_VIRTIO, _) => azos_drv_virtio::virtio::net::irq_driven(),
+        #[cfg(feature = "starfive")]
+        (BACKEND_DWMAC, _) => crate::dwmac::board::irq_driven(),
+        #[cfg(feature = "e1000e")]
+        (BACKEND_E1000E, unit) => crate::e1000e::NICS.get(unit).is_some_and(|n| n.irq_driven()),
+        #[cfg(feature = "igc")]
+        (BACKEND_IGC, unit) => crate::igc::NICS.get(unit).is_some_and(|n| n.irq_driven()),
+        (BACKEND_USB, _) if !GLOBAL_POLL_CANARY => usb_nic().is_some_and(|d| d.wakes_poller()),
+        _ => false,
     }
-    any
+}
+
+/// A NIC is here whose frames nobody announces, so the poller runs on its period. It asks at every pass: NICs come and go.
+pub fn polled() -> bool {
+    (0..MAX_NICS).any(|nic| backend(nic).0 != BACKEND_NONE && !wakes_poller(nic))
 }
 
 /// Receive interrupts taken so far, whichever NIC took them.
@@ -423,7 +579,7 @@ pub fn msi_armed() -> bool {
 }
 
 pub fn virtio_nic() -> Option<usize> {
-    (0..MAX_NICS).find(|&nic| backend(nic) == BACKEND_VIRTIO)
+    (0..MAX_NICS).find(|&nic| backend(nic).0 == BACKEND_VIRTIO)
 }
 
 pub fn virtio_queue_stats() -> Option<azos_drv_virtio::virtio::net::NetQueueStats> {
@@ -434,41 +590,53 @@ pub fn virtio_queue_stats() -> Option<azos_drv_virtio::virtio::net::NetQueueStat
 mod tests {
     use super::*;
 
-    fn nics(list: &[u8]) -> [u8; MAX_NICS] {
-        let mut out = [BACKEND_NONE; MAX_NICS];
-        out[..list.len()].copy_from_slice(list);
-        out
+    const E1000E_1: u8 = id(BACKEND_E1000E, 1);
+
+    fn table<const N: usize>() -> [AtomicU8; N] {
+        [const { AtomicU8::new(BACKEND_NONE) }; N]
+    }
+
+    fn numbers(table: &[AtomicU8]) -> impl Iterator<Item = u8> + '_ {
+        table.iter().map(|t| t.load(Ordering::Relaxed)).take_while(|&n| n != BACKEND_NONE)
+    }
+
+    /// Canary `net-queue-one-a-driver-canary`: the second one is never numbered.
+    #[test]
+    fn two_e1000e_get_two_numbers() {
+        let t = table::<4>();
+        assert_eq!(number(&t, [id(BACKEND_E1000E, 0), id(BACKEND_E1000E, 1), BACKEND_VIRTIO].into_iter()), 0);
+        assert!(numbers(&t).eq([0x04, 0x14, BACKEND_VIRTIO]));
     }
 
     #[test]
-    fn virtio_alone_is_nic_zero() {
-        assert_eq!(pick(false, false, false, true, false), nics(&[BACKEND_VIRTIO]));
+    fn full_table_counts_the_rest() {
+        let t = table::<2>();
+        assert_eq!(number(&t, [BACKEND_DWMAC, BACKEND_E1000E, E1000E_1, BACKEND_VIRTIO].into_iter()), 2);
+        assert!(numbers(&t).eq([BACKEND_DWMAC, BACKEND_E1000E]));
     }
 
+    /// `select` runs again after a NIC failed and another came: what has a number keeps it.
     #[test]
-    fn dwmac_is_board_ethernet_and_virtio_follows() {
-        assert_eq!(pick(true, false, false, true, false), nics(&[BACKEND_DWMAC, BACKEND_VIRTIO]));
-        assert_eq!(pick(true, false, false, false, false), nics(&[BACKEND_DWMAC]));
+    fn numbering_again_moves_no_nic() {
+        let t = table::<4>();
+        assert_eq!(number(&t, [BACKEND_IGC, BACKEND_VIRTIO].into_iter()), 0);
+        assert_eq!(number(&t, [BACKEND_E1000E, BACKEND_VIRTIO].into_iter()), 0);
+        assert!(numbers(&t).eq([BACKEND_IGC, BACKEND_VIRTIO, BACKEND_E1000E]));
     }
 
+    /// The first igc of two did not come up: the other has its number now, and its place still names it.
     #[test]
-    fn neither_ready_selects_none() {
-        assert_eq!(pick(false, false, false, false, false), [BACKEND_NONE; MAX_NICS]);
-    }
-
-    #[test]
-    fn e1000e_is_a_physical_nic_ahead_of_virtio() {
-        assert_eq!(pick(false, true, false, false, false), nics(&[BACKEND_E1000E]));
-        assert_eq!(pick(false, true, false, true, false), nics(&[BACKEND_E1000E, BACKEND_VIRTIO]));
-        assert_eq!(pick(false, true, false, true, false), nics(&[BACKEND_E1000E, BACKEND_VIRTIO]));
-    }
-
-    #[test]
-    fn igc_is_a_physical_nic_after_e1000e_and_ahead_of_virtio() {
-        assert_eq!(pick(false, false, true, false, false), nics(&[BACKEND_IGC]));
-        assert_eq!(pick(false, false, true, true, false), nics(&[BACKEND_IGC, BACKEND_VIRTIO]));
-        assert_eq!(pick(false, true, true, true, false), nics(&[BACKEND_E1000E, BACKEND_IGC, BACKEND_VIRTIO]));
-        assert_eq!(pick(false, true, true, true, false), nics(&[BACKEND_E1000E, BACKEND_IGC, BACKEND_VIRTIO]));
+    fn a_place_outlives_the_order() {
+        let places = [Place::new(&[(2, 0)]), Place::new(&[(3, 0)])];
+        let (both, one) = (table::<4>(), table::<4>());
+        number(&both, [id(BACKEND_IGC, 0), id(BACKEND_IGC, 1)].into_iter());
+        number(&one, [id(BACKEND_IGC, 0)].into_iter());
+        let second = places[1].unwrap();
+        assert_eq!(find_place(&both, |(_, unit)| places[unit], second), Some(1));
+        // Alone, it is the driver's first.
+        let shifted = |(kind, unit): (u8, usize)| (kind == BACKEND_IGC && unit == 0).then_some(second);
+        assert_eq!(find_place(&one, shifted, second), Some(0));
+        assert_eq!(find_place(&one, shifted, places[0].unwrap()), None, "a NIC that is not there is not another one");
     }
 
     #[test]
@@ -476,13 +644,5 @@ mod tests {
         assert_eq!(submit(MAX_NICS, &[0u8; 60]), Err(NetError::NotReady));
         assert_eq!(reap_rx(MAX_NICS + 7, 4, &mut |_| {}), 0);
         assert_eq!(mac(MAX_NICS), [0u8; 6]);
-    }
-
-    #[test]
-    fn usb_follows_the_nics_probed_at_boot() {
-        assert_eq!(pick(false, false, false, false, true), nics(&[BACKEND_USB]));
-        assert_eq!(pick(false, false, false, true, true), nics(&[BACKEND_VIRTIO, BACKEND_USB]));
-        assert_eq!(pick(false, true, false, true, true), nics(&[BACKEND_E1000E, BACKEND_VIRTIO, BACKEND_USB]));
-        assert_eq!(pick(true, true, true, true, true).iter().filter(|b| **b != BACKEND_NONE).count(), 5, "the table holds every backend at once");
     }
 }

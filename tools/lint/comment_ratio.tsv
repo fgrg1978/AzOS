@@ -202,7 +202,7 @@ userspace/services/lxrt	714	33	27	53	158
 userspace/services/lxsrv	1174	56	47	63	141
 userspace/services/mcpd	1792	72	9	31	62
 userspace/services/namesd	361	36	30	14	222
-userspace/services/pkg	166	4	13	4	127
+userspace/services/azpkg	166	4	13	4	127
 userspace/services/pkgd	979	75	15	33	126
 userspace/services/power	1824	228	16	23	146
 userspace/services/ptpd	1196	91	15	36	119

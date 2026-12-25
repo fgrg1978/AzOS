@@ -52,13 +52,15 @@ const AUTORUN_COMMANDER: &[&str] = match (AUTORUN_DRIVETRAIN, azos_limits::USERS
     (false, _) => &[],
 };
 
-// Two peer endpoints, the native test's meeting point, and launch grants for TOOLBOX, ABICHILD, UHELLO, EPSRV, VSSRV
-// and NTEST.
+// Two peer endpoints, the native tests' meeting point, and launch grants for TOOLBOX, ABICHILD, UHELLO, EPSRV, VSSRV,
+// NTEST, SDKTEST and IPCTEST.
 #[cfg(test)]
 const AUTORUN_IPC_GRANTS: usize = if cfg!(feature = "ipc-endpoint-canary") {
     3 + azos_limits::USERSPACE_TOOLBOX as usize + azos_limits::USERSPACE_ABICHILD as usize
-        + azos_limits::USERSPACE_UHELLO as usize + azos_limits::USERSPACE_EPSRV as usize + azos_limits::USERSPACE_VSSRV as usize
+        + azos_limits::USERSPACE_UHELLO as usize + azos_limits::USERSPACE_EPSRV as usize + azos_topology::builder::VSSRV_ROW as usize
         + azos_limits::USERSPACE_NTEST as usize
+        + (azos_limits::USERSPACE_SDKTEST && azos_limits::FS_SUBDIR_CAPS) as usize
+        + (azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row")) as usize
 } else { 0 };
 
 /// The rows the built-in topology declares, in its order, each present when
@@ -74,7 +76,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b"companion_link", b::COMPANION_LINK_ROW),
         (b"autorun", true),
         (b"EPSRV.ELF", ipc && k::USERSPACE_EPSRV),
-        (b"VSSRV.ELF", ipc && k::USERSPACE_VSSRV),
+        (b"VSSRV.ELF", ipc && b::VSSRV_ROW),
         (b"GPIODRV.ELF", k::USERSPACE_GPIODRV),
         (b"REFLEX.ELF", b::REFLEX_ROW),
         (b"COMPCLI.ELF", b::COMPCLI_ROW),
@@ -103,6 +105,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b::TASK_RG_IMAGE, k::USERSPACE_RG),
         (b::TASK_FD_IMAGE, k::USERSPACE_FD),
         (b::TASK_KIBI_IMAGE, k::USERSPACE_KIBI),
+        (b::TASK_INSTALL_IMAGE, k::USERSPACE_INSTALL),
         (b::TASK_PKGD_IMAGE, b::PKGD_ROW),
         (b::TASK_PKG_IMAGE, b::PKGD_ROW),
         (b::TASK_RPCSRV_IMAGE, k::USERSPACE_RPCSRV),
@@ -114,6 +117,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b"ABICHILD.ELF", ipc && k::USERSPACE_ABICHILD),
         (b"IPCTEST.ELF", ipc && k::USERSPACE_IPCTEST),
         (b"NTEST.ELF", ipc && k::USERSPACE_NTEST),
+        (b"SDKTEST.ELF", ipc && k::USERSPACE_SDKTEST && k::FS_SUBDIR_CAPS),
         (b"HELLO.ELF", b::console_image() == Some(b"HELLO.ELF")),
         (b::TASK_ZENOHD_IMAGE, b::ZENOH_GW_ROW),
         (b::TASK_PTPD_IMAGE, b::PTPD_ROW),
@@ -124,6 +128,7 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b::TASK_SSHD_IMAGE, b::SSHD_ROW),
         (b::TASK_LOGIND_IMAGE, b::LOGIND_ROW),
         (b::TASK_LOGD_IMAGE, k::USERSPACE_LOGD),
+        (b::TASK_ACPID_IMAGE, b::ACPID_ROW),
         (b::TASK_INPUTD_IMAGE, b::INPUTD_ROW),
         (b::TASK_COMPOSITOR_IMAGE, b::COMPOSITOR_ROW),
         (b::TASK_EXT4D_IMAGE, b::EXT4D_ROW),
@@ -185,7 +190,7 @@ pub(crate) fn canary_device_grants() -> Vec<(&'static str, azos_abi::cap::CapPer
     } else if cfg!(feature = "emit-target-riscv64") {
         vec![("mmio.dt:sifive,test1", r), ("mmio.dt:google,goldfish-rtc", rw), ("irq.11", r), ("irq.100", r)]
     } else if cfg!(feature = "emit-target-aarch64") {
-        vec![("mmio.dt:arm,pl061", r), ("mmio.dt:arm,pl031", rw), ("irq.34", r), ("irq.1000", r)]
+        vec![("mmio.dt:qemu,fw-cfg-mmio", r), ("mmio.dt:arm,pl031", rw), ("irq.34", r), ("irq.1000", r)]
     } else if cfg!(feature = "emit-target-x86_64") {
         vec![("irq.1000", r)]
     } else {
@@ -253,6 +258,10 @@ mod irq_shared {
     pub(crate) fn slot_for(_line: u32, _function: u32) -> Option<u32> {
         None
     }
+
+    pub(crate) fn stands_for(_irq: u32, _function: u32) -> bool {
+        false
+    }
 }
 
 // `mmio_cap.rs` touches `cap_store` and the hardware bus, which
@@ -319,25 +328,28 @@ pub(crate) mod harness {
 mod irq_bind {
     /// Same bound and same grant as the real minter (`irq_bind.rs`), minus
     /// the binding table nothing here exercises.
-    pub fn irq_grant_cap(
+    pub fn irq_grant_cap_classes(
         tid: u32,
         irq: u32,
         perms: crate::cap::CapPerms,
+        classes: u64,
+        free: &dyn Fn(u32) -> bool,
     ) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
         if irq == 0 || irq >= azos_drv_irqchip::plic::MAX_IRQS {
             line_refused(tid, irq, azos_decision::numbers::LineWhy::PastController);
             return None;
         }
-        crate::cap_store::grant::<crate::cap::targets::Irq>(tid, perms, irq)
+        crate::cap_store::grant_classes_live::<crate::cap::targets::Irq>(tid, perms, irq, classes, &|_| free(irq))
     }
 
     /// A message-signalled slot is minted only where the platform has MSI for
     /// ring 3; the host has none. (The real minter and its ops are covered by
     /// `tests/host/ipc-tests`.)
-    pub fn irq_grant_msi_cap(
+    pub fn irq_grant_msi_cap_classes(
         tid: u32,
         k: u32,
         _perms: crate::cap::CapPerms,
+        _classes: u64,
     ) -> Option<crate::cap::Cap<crate::cap::targets::Irq>> {
         line_refused(tid, k, azos_decision::numbers::LineWhy::NoMsi);
         None
@@ -427,8 +439,6 @@ mod state_tests;
 // dereference it through `cap_store::get`.
 #[cfg(test)]
 mod cap_seed_bridge_tests;
-#[cfg(test)]
-mod shipped_rows_seed_tests;
 
 // ── The `sensor` endpoints: the largest untyped family, now an interface ──
 
@@ -524,12 +534,14 @@ pub(crate) mod host_machine {
                 b.add(hwbus::Device::dt("rtc@101000", b"google,goldfish-rtc\0", 0x10_1000, 0x1000, 11), &mut q).unwrap();
                 b.add(hwbus::Device::dt("test@100000", b"sifive,test1\0sifive,test0\0syscon\0", 0x10_0000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("gpio@9030000", b"arm,pl061\0arm,primecell\0", 0x903_0000, 0x1000, 39), &mut q).unwrap();
+                b.add(hwbus::Device::dt("fw-cfg@9020000", b"qemu,fw-cfg-mmio\0", 0x902_0000, 0x18, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("pl031@9010000", b"arm,pl031\0arm,primecell\0", 0x901_0000, 0x1000, 34), &mut q).unwrap();
                 b.add(hwbus::Device::dt("uart@10000000", b"ns16550a\0", 0x1000_0000, 0x100, 10), &mut q).unwrap();
                 b.add(hwbus::Device::dt("twin@a", b"spacemit,k1-gpio\0", 0x2000_0000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("twin@b", b"spacemit,k1-gpio\0", 0x2000_1000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("nowindow@0", b"vendor,nowindow\0", 0x3000_0000, 0, 0), &mut q).unwrap();
                 b.add(hwbus::Device::virtio_mmio(0x1000_2000, 0x1000, 2, 2), &mut q).unwrap();
+                b.add(hwbus::Device::acpi_config("pci1f0", (0xe00f_8000, 0x1000)), &mut q).unwrap();
                 b.add(hwbus::Device::dt("dma@4000000", b"vendor,dmamaster\0", 0x400_0000, 0x1000, 0).with_dma_coherent(true), &mut q).unwrap();
                 b.add(
                     hwbus::Device::pci(hwbus::PciId { bus: 0, device: 3, function: 0, vendor: 0x1af4, device_id: 0x1000, class: 0x02_0000 })
@@ -560,6 +572,7 @@ pub(crate) mod host_machine {
                     &mut q,
                 )
                 .unwrap();
+                b.add(hwbus::Device::acpi("gpe0", &[], 90).with_io_bar(0x380, 0x10), &mut q).unwrap();
                 // What the kernel drives is bound to its driver.
                 const NATIVE: &[hwbus::NativeEntry] = &[
                     hwbus::NativeEntry { pattern: hwbus::Pattern::Dt("ns16550a"), driver: "uart", boot: true },
@@ -629,9 +642,8 @@ mod ring3_priority_floor;
 #[cfg(test)]
 mod memory_admission_tests;
 
-// Partition-scoped block endpoints: `endpoint = "block.part.<n>"`, minted with badge `n + 1` against
-// the partition table the kernel published. One test on purpose: the published
-// table is a process-wide static, and this crate's tests run on several threads.
+// Partition-scoped block endpoints: `endpoint = "block.gpt.<GUID>"`, minted against the registry of the
+// disks' partitions. The tests take the harness lock: the registry is a process-wide static.
 #[cfg(test)]
 mod block_endpoint_tests;
 
@@ -656,6 +668,8 @@ mod file_tree_cap_tests;
 //       print(d.record(bytes.fromhex('00112233445566778899aabbccddeeff'), 7).hex())"
 #[cfg(test)]
 mod config_sig_tests;
+#[cfg(test)]
+mod adopted_tests;
 #[cfg(test)]
 mod floors_tests;
 
@@ -691,6 +705,14 @@ mod signed_topology_tests;
 // (erased_account_leaves_no_secret), `account-floor-wipe-canary` (floor_raise_keeps_the_accounts).
 #[cfg(test)]
 mod accounts_tests;
+
+// The records kept twice. Canaries: `records-bank-inplace-canary` (cut_leaves_before_or_after), `floor-write-blind-canary`
+// (unread_copy_refuses_a_write), `account-erase-one-bank-canary` (erased_secret_in_no_copy).
+#[cfg(test)]
+mod paired_tests;
+
+#[cfg(test)]
+mod operator_rotation_tests;
 
 #[cfg(test)]
 mod imports_tests;
@@ -736,6 +758,9 @@ mod early_floor_tests;
 mod net_grant_tests;
 
 #[cfg(test)]
+mod ops_class_tests;
+
+#[cfg(test)]
 mod device_rows_tests;
 
 
@@ -743,6 +768,13 @@ mod device_rows_tests;
 /// of `azos_pkg`).
 #[cfg(test)]
 mod signer_tests;
+
+/// The TEST key as a package signer: trusted by a development build only.
+#[cfg(test)]
+mod test_signer_tests;
+#[cfg(test)]
+#[path = "../../../../crates/core/topology/test_signer_rule.rs"]
+mod test_signer_rule;
 
 /// `export` and `[peer.NAME]`: the only way an endpoint
 /// leaves the node, and the rules that bound it.
@@ -786,6 +818,8 @@ mod pressure_service;
 mod pressd_svc;
 #[cfg(test)]
 mod pressure_policy;
+#[cfg(test)]
+mod sensor_rows_tests;
 #[cfg(test)]
 mod pressure_loop;
 
@@ -894,6 +928,8 @@ mod decisd_seal_mark_tests;
 /// opt in (their receipts are their own decisions) and no other row does.
 #[cfg(test)]
 mod export_decisions_tests;
+#[cfg(test)]
+mod sees_origin_tests;
 
 /// **`nodump` is a row's opt-in, from minor 18.** It reads back through the
 /// emitter, and an installed fill cannot drop it from its slot.
@@ -907,9 +943,9 @@ mod nodump_tests;
 mod auditor_tests;
 
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_arch_api::API_LEVEL == 9);
-const _: () = assert!(azos_drv_api::API_LEVEL == 2);
-const _: () = assert!(azos_devif::API_LEVEL == 20);
-const _: () = assert!(azos_hwbus::API_LEVEL == 7);
+const _: () = assert!(azos_arch_api::API_LEVEL == 19);
+const _: () = assert!(azos_drv_api::API_LEVEL == 10);
+const _: () = assert!(azos_devif::API_LEVEL == 30);
+const _: () = assert!(azos_hwbus::API_LEVEL == 16);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
-const _: () = assert!(azos_topology::API_LEVEL == 38);
+const _: () = assert!(azos_topology::API_LEVEL == 43);

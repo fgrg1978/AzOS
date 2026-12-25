@@ -145,9 +145,46 @@ fn cut(s: u64, e: u64, keep: &[(u64, u64)], f: &mut impl FnMut(u64, u64)) {
     }
 }
 
+/// Whole pages the map calls ACPI NVS, less any page a RAM entry or a `keep` range touches: what AML of the firmware's may write.
+pub fn for_each_nvs(map: &[MemEntry], keep: &[(u64, u64)], mut f: impl FnMut(u64, u64)) {
+    for e in map.iter().filter(|e| e.kind == E820_NVS) {
+        let (Some(start), Some(end)) = (e.addr.checked_add(0xFFF), e.addr.checked_add(e.size)) else { continue };
+        clear_of_ram(map, start & !0xFFF, end & !0xFFF, &mut |s, l| cut_pages(s, s + l, keep, &mut f));
+    }
+}
+
+fn clear_of_ram(map: &[MemEntry], s: u64, e: u64, f: &mut impl FnMut(u64, u64)) {
+    if s >= e {
+        return;
+    }
+    let mut ram = map.iter().filter(|r| r.kind == E820_RAM && r.size != 0).map(|r| pages(r.addr, r.size));
+    let Some((rs, re)) = ram.find(|&(rs, re)| rs < e && s < re) else { return f(s, e - s) };
+    clear_of_ram(map, s, rs, f);
+    clear_of_ram(map, re, e, f);
+}
+
+fn cut_pages(s: u64, e: u64, keep: &[(u64, u64)], f: &mut impl FnMut(u64, u64)) {
+    if s >= e {
+        return;
+    }
+    let mut kept = keep.iter().filter(|k| k.1 != 0).map(|&(base, size)| pages(base, size));
+    let Some((ks, ke)) = kept.find(|&(ks, ke)| ks < e && s < ke) else { return f(s, e - s) };
+    cut_pages(s, ks, keep, f);
+    cut_pages(ke, e, keep, f);
+}
+
+/// The pages `base..base + size` touches, `(start, end)`.
+fn pages(base: u64, size: u64) -> (u64, u64) {
+    (base & !0xFFF, base.saturating_add(size).checked_add(0xFFF).map_or(!0xFFF, |e| e & !0xFFF))
+}
 
 pub fn is_ram(map: &[MemEntry], pa: u64, len: u64) -> bool {
     map.iter().any(|e| e.kind == E820_RAM && e.addr <= pa && pa.saturating_add(len) <= e.addr.saturating_add(e.size))
+}
+
+/// Any byte of `[pa, pa + len)` is RAM the kernel uses.
+pub fn touches_ram(map: &[MemEntry], pa: u64, len: u64) -> bool {
+    map.iter().any(|e| e.kind == E820_RAM && e.addr < pa.saturating_add(len) && pa < e.addr.saturating_add(e.size))
 }
 
 /// A 4 KiB RAM page under 1 MiB and above the IVT/BDA. A non-zero `want` is used only when it passes the same checks.

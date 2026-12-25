@@ -168,9 +168,39 @@ fn a_row_outside_the_signers_ceiling_is_refused() {
     let b = with_grants(&format!("{}, {}", grant("endpoint.acme"), grant("endpoint.names")));
     assert_eq!(install(&b, &d), Err(Refusal::OutsideWarrants { row: 0, grant: 1 }));
     // Another kind with a matching prefix.
-    let b = with_grants("{ kind = \"node\", target = \"/fat\", perm = \"rw\" }");
+    let mut s = Spec::acme();
+    s.rows = format!("format = \"1.31\"\n{}", row("ACME.ELF", "best_effort", 20, "{ kind = \"node\", target = \"/fat\", perm = \"rw\" }"));
+    let b = build(&s, &author());
     assert_eq!(install(&b, &d), Err(Refusal::OutsideWarrants { row: 0, grant: 0 }));
     assert!(install(&with_grants("{ kind = \"memobj\", target = \"stream.cam\", perm = \"r\" }"), &d).is_ok());
+}
+
+/// A row takes only devices its package says it drives, however wide its signer's ceiling; a package that says nothing drives none.
+/// **Canary** `pkg-driver-match-canary`: every one of these installs.
+#[test]
+fn grants_stay_inside_the_driver_match() {
+    let wide = Device0::with_signers(&signer_text("acme", &author(), "mem_pages_max = 64\nwarrants = [\"device:\"]\n"));
+    let with = |driver: Option<&str>, targets: &[&str]| {
+        let mut s = Spec::acme();
+        s.driver = driver.map(|list| format!("place = \"ring3\"\nmatch = [{list}]"));
+        let grants: Vec<String> =
+            targets.iter().map(|t| format!("{{ kind = \"device\", target = \"{t}\", perm = \"r\" }}")).collect();
+        s.rows = row("ACME.ELF", "best_effort", 20, &grants.join(", "));
+        install(&build(&s, &author()), &wide).map(|_| ())
+    };
+    let outside = |grant| Err(Refusal::OutsideMatch { row: 0, grant });
+    let rng = Some("\"virtio:4\", \"pci:1af4:1044\"");
+    assert_eq!(with(rng, &["mmio.virtio:4", "irq.virtio:4"]), Ok(()));
+    assert_eq!(with(rng, &["mmio.pci:1af4:1044"]), Ok(()));
+    assert_eq!(with(rng, &["mmio.virtio:4", "mmio.virtio:2"]), outside(1));
+    assert_eq!(with(rng, &["irq.virtio:2"]), outside(0));
+    // The grant is wider than the match, not the other way.
+    assert_eq!(with(rng, &["mmio.pci:1af4:*"]), outside(0));
+    assert_eq!(with(Some("\"pci:1af4:*\""), &["mmio.pci:1af4:1044"]), Ok(()));
+    // By a number, or by its place on the bus, a grant names no device.
+    assert_eq!(with(rng, &["irq.11"]), outside(0));
+    assert_eq!(with(rng, &["mmio.virtio:4#1"]), outside(0));
+    assert_eq!(with(None, &["mmio.virtio:4"]), outside(0));
 }
 
 /// An import is a lent endpoint: a name with no `endpoint:` warrant is refused.
@@ -208,6 +238,43 @@ fn a_row_that_receives_a_name_outside_the_signers_ceiling_is_refused() {
     assert_eq!(install(&receives("\"term\""), &other), Err(Refusal::OutsideReceives { row: 0, receive: 0 }));
     let wide = Device0::with_signers(&signer_text("acme", &author(), "mem_pages_max = 64\nwarrants = [\"endpoint:te\"]\n"));
     assert!(install(&receives("\"term\""), &wide).is_ok());
+}
+
+/// The class carries the effect ceilings and the principal: a signer that lists none has the default class alone.
+#[test]
+fn class_outside_the_signers_is_refused() {
+    let of = |class: &str, extra: &str| {
+        let mut s = Spec::acme();
+        s.rows = format!("[task.ACME.ELF]\nclass = \"{class}\"\npriority = 24\nmem_pages = 32\n{extra}caps = []\n");
+        build(&s, &author())
+    };
+    let d = dev();
+    assert!(install(&of("best_effort", ""), &d).is_ok());
+    for class in ["session", "idle", "soft_rt", "hard_rt", "no_such_class"] {
+        assert_eq!(install(&of(class, ""), &d), Err(Refusal::OutsideClass(0)), "{class}");
+    }
+    let listed = Device0::with_signers(&signer_text("acme", &author(), &format!("{CEILING}classes = [\"session\"]\n")));
+    assert!(install(&of("session", ""), &listed).is_ok());
+    assert_eq!(install(&of("best_effort", ""), &listed), Err(Refusal::OutsideClass(0)), "the list is whole");
+    let both = Device0::with_signers(&signer_text("acme", &author(), &format!("{CEILING}classes = [\"best_effort\", \"session\"]\n")));
+    assert!(install(&of("best_effort", ""), &both).is_ok());
+    assert!(install(&of("session", ""), &both).is_ok());
+}
+
+#[test]
+fn principal_follows_the_class() {
+    let class = Device0::with_signers("").topology().classes().iter().find(|c| c.name.as_bytes() == b"best_effort").unwrap().principal;
+    assert_eq!(class, azos_topology::PrincipalKind::System);
+    let d = dev();
+    let of = |word: &str| {
+        let mut s = Spec::acme();
+        s.rows = format!("[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 24\nmem_pages = 32\nprincipal = \"{word}\"\ncaps = []\n");
+        build(&s, &author())
+    };
+    assert!(install(&of("system"), &d).is_ok(), "the class's own, said again");
+    for word in ["service", "user", "agent"] {
+        assert_eq!(install(&of(word), &d), Err(Refusal::OutsidePrincipal(0)), "{word}");
+    }
 }
 
 /// **Canary** (by hand): `admit.rs` bounding the base alone (`one = base`):

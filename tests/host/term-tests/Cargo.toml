@@ -10,6 +10,7 @@ description = "Host-side tests for the Terminal object: the interface and its co
 
 [dependencies]
 azos_abi = { path = "../../../crates/core/abi" }
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_term = { path = "../../../userspace/lib/term" }
 azos_rings = { path = "../../../crates/core/rings" }
@@ -31,3 +32,6 @@ canary-keep-mode = []
 overflow-checks = true
 
 [workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

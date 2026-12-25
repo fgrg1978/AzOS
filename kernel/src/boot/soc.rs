@@ -25,9 +25,6 @@ const _: () = {
     assert!(gate::KIND_POWER_DOMAIN == effect::KIND_POWER_DOMAIN);
 };
 
-/// The largest device tree the kernel reads (`azos_dtb`'s own bound).
-const MAX_DTB: usize = 4 * 1024 * 1024;
-
 /// Write-ahead gate for the managers, as the kernel (task 0). Also the K1 rail steps, which run outside the frameworks' lock (`boot::thermal`).
 pub(crate) struct GateSink;
 
@@ -45,7 +42,7 @@ impl EffectSink for GateSink {
 
 struct State {
     soc: Soc<'static>,
-    blob: &'static [u8],
+    fdt: Fdt<'static>,
 }
 
 // SAFETY: the providers hold register addresses and plain data, no pointer into a thread; every access to the state is under the lock below.
@@ -59,17 +56,9 @@ pub(crate) fn install(dtb_ptr: usize) {
         kprintln!("[SOC] no device tree: no frameworks");
         return;
     }
-    let base = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
-    // SAFETY: the firmware handed the kernel this pointer and `early_main` already parsed the header; the first eight bytes are the magic and the total size, and the whole blob is bounded by that size below.
-    let total = unsafe { core::slice::from_raw_parts(base.add(4), 4) };
-    let total = u32::from_be_bytes([total[0], total[1], total[2], total[3]]) as usize;
-    if !(40..=MAX_DTB).contains(&total) {
-        azos_records::kwarn!("[SOC] the device tree size {} is not readable: no frameworks", total);
-        return;
-    }
-    // SAFETY: `total` bytes from the header's own size field.
-    let blob: &'static [u8] = unsafe { core::slice::from_raw_parts(base, total) };
-    let Some(fdt) = Fdt::parse(blob) else {
+    // SAFETY: the firmware handed the kernel this pointer and `early_main` already parsed the header; the kernel keeps the tree.
+    let tree: Option<Fdt<'static>> = unsafe { Fdt::at(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) };
+    let Some(fdt) = tree else {
         azos_records::kwarn!("[SOC] the device tree is not readable: no frameworks");
         return;
     };
@@ -81,6 +70,15 @@ pub(crate) fn install(dtb_ptr: usize) {
             unsafe { Window::new(base as usize) }
         })
     });
+    // The GPIO driver and its lock-free stop write the same `dout` and `doen` words.
+    #[cfg(feature = "starfive")]
+    {
+        #[cfg(feature = "spacemit")]
+        use azos_drv_gpio::gpio::jh7110 as pads;
+        #[cfg(not(feature = "spacemit"))]
+        use azos_drv_gpio::gpio as pads;
+        storage.share_pads(azos_soc::jh7110::PadWords { dout: pads::gpio_pad_signal, doen: pads::gpio_pad_enable });
+    }
     if win.failed != 0 {
         azos_records::kwarn!("[SOC] {} register window(s) not mapped: their providers are not used", win.failed);
     }
@@ -103,7 +101,7 @@ pub(crate) fn install(dtb_ptr: usize) {
             "[SOC] clocks={} resets={} regulators={} domains={} pins={} always-on rail refused: {:?} no-transport={}",
             r.clocks, r.resets, r.regulators, r.domains, r.pin_controllers, e, r.no_transport),
     }
-    *SOC.lock() = Some(State { soc, blob });
+    *SOC.lock() = Some(State { soc, fdt });
 }
 
 /// Pin the PMIC `regulator-always-on` rails once their I2C master is attached (`install_board_hw`).
@@ -131,8 +129,7 @@ pub(crate) fn with<R>(
 ) -> Option<R> {
     let mut g = SOC.lock();
     let st = g.as_mut()?;
-    let fdt = Fdt::parse(st.blob)?;
-    Some(f(&fdt, &mut st.soc, &mut GateSink))
+    Some(f(&st.fdt, &mut st.soc, &mut GateSink))
 }
 
 /// Power domains, clock rates, clocks, resets and the `default` pin state. On an error nothing is left on. Without frameworks (before [`install`], or no tree) there is nothing to give and the device binds as it always did.

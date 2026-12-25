@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+//! The floors in `FLOORS.A`/`.B` and the extend index that vouches for them, over a volume and a TPM that can stop at any step.
+
+use crate::floor_anchor::{commit, extended, load, vouched, FloorSet, Home, Lost, FILE_MAX, LINES_MAX};
+use azos_crypto::sha256::Digest;
+
+const FW: &[u8] = b"min_fw_version";
+
+/// Each write and each extend is a step; past `steps` nothing happens, and the write that fails leaves half a file.
+struct Fake {
+    files: [Vec<u8>; 2],
+    nv: Digest,
+    steps: usize,
+    /// The TPM extends and its answer is lost.
+    mute: bool,
+}
+
+impl Fake {
+    fn new() -> Self {
+        Fake { files: [Vec::new(), Vec::new()], nv: [0; 32], steps: usize::MAX, mute: false }
+    }
+
+    fn step(&mut self) -> bool {
+        let on = self.steps > 0;
+        self.steps = self.steps.saturating_sub(1);
+        on
+    }
+
+    /// Power is back.
+    fn boot(&mut self) -> Result<Option<FloorSet>, Lost> {
+        self.steps = usize::MAX;
+        self.mute = false;
+        load(self)
+    }
+
+    fn floor(&mut self, name: &[u8]) -> Result<u32, Lost> {
+        self.boot().map(|held| held.expect("an anchor").get(name))
+    }
+}
+
+impl Home for Fake {
+    fn read(&mut self, i: usize, out: &mut [u8]) -> Option<usize> {
+        let n = self.files[i].len().min(out.len());
+        out[..n].copy_from_slice(&self.files[i][..n]);
+        (n != 0).then_some(n)
+    }
+    fn write(&mut self, i: usize, bytes: &[u8]) -> bool {
+        let on = self.step();
+        self.files[i] = bytes[..if on { bytes.len() } else { bytes.len() / 2 }].to_vec();
+        on
+    }
+    fn anchor(&mut self) -> Option<Digest> {
+        (!self.mute).then_some(self.nv)
+    }
+    fn extend(&mut self, data: &Digest) -> bool {
+        let on = self.step();
+        if on {
+            self.nv = extended(&self.nv, data);
+        }
+        on
+    }
+}
+
+fn set(floors: &[(&[u8], u32)]) -> FloorSet {
+    let mut s = FloorSet::EMPTY;
+    for (name, to) in floors {
+        assert_eq!(s.raise(name, *to), Some(true));
+    }
+    s
+}
+
+fn holding(fw: u32) -> Fake {
+    let mut home = Fake::new();
+    assert_eq!(commit(&mut home, &set(&[(FW, fw)])), Some(true));
+    home
+}
+
+/// Wherever a raise is cut, the boot finds the old floors or the new ones, whole.
+/// **Canary:** `update-canary-anchor-first`.
+#[test]
+fn cut_raise_keeps_a_floor() {
+    for steps in 0..=3 {
+        let mut home = holding(4);
+        home.steps = steps;
+        let done = commit(&mut home, &set(&[(FW, 5)]));
+        assert_eq!(done, [None, None, Some(false), Some(true)][steps], "cut after {steps} steps");
+        assert_eq!(home.floor(FW), Ok(if steps < 2 { 4 } else { 5 }), "cut after {steps} steps");
+        assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true), "the next raise goes on from there");
+        assert_eq!(home.floor(FW), Ok(6));
+    }
+}
+
+/// An older pair of files, no files or damaged ones are not "no floor". **Canary:** `update-canary-anchor-lost-open`.
+#[test]
+fn replaced_floor_files_are_lost() {
+    let mut home = holding(4);
+    let old = home.files.clone();
+    assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true));
+    let mut bent = home.files.clone();
+    bent.iter_mut().for_each(|f| *f.last_mut().unwrap() ^= 1);
+    for files in [old, [Vec::new(), Vec::new()], bent] {
+        let mut home = Fake { files, nv: home.nv, steps: usize::MAX, mute: false };
+        assert_eq!(home.floor(FW), Err(Lost));
+        assert_eq!(home.floor(FW), Err(Lost), "reading them changed nothing");
+        assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true), "a repair starts them again");
+        assert_eq!(home.floor(FW), Ok(5));
+    }
+}
+
+/// Losing either file loses nothing, and the boot writes it again.
+#[test]
+fn one_floor_file_is_enough() {
+    for lost in [0, 1] {
+        let mut home = holding(4);
+        home.files[lost].clear();
+        assert_eq!(home.floor(FW), Ok(4));
+        assert_eq!(home.files[0], home.files[1]);
+    }
+}
+
+/// The TPM took the floors and its answer was lost: the raise failed as far as anyone knows, and neither the boot nor
+/// another raise in the same one loses the floors.
+#[test]
+fn unanswered_extend_is_found_again() {
+    let mut home = holding(4);
+    let raised = set(&[(FW, 5)]);
+    let mut once = Unanswered(&mut home);
+    assert_eq!(commit(&mut once, &raised), None);
+    assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true));
+    assert_eq!(home.floor(FW), Ok(6));
+
+    let mut home = holding(4);
+    assert_eq!(commit(&mut Unanswered(&mut home), &raised), None);
+    assert_eq!(home.floor(FW), Ok(5));
+}
+
+struct Unanswered<'a>(&'a mut Fake);
+impl Home for Unanswered<'_> {
+    fn read(&mut self, i: usize, out: &mut [u8]) -> Option<usize> {
+        self.0.read(i, out)
+    }
+    fn write(&mut self, i: usize, bytes: &[u8]) -> bool {
+        self.0.write(i, bytes)
+    }
+    fn anchor(&mut self) -> Option<Digest> {
+        self.0.anchor()
+    }
+    fn extend(&mut self, data: &Digest) -> bool {
+        self.0.extend(data);
+        false
+    }
+}
+
+/// A floor a later version added stays, whatever this one raises.
+#[test]
+fn unknown_floor_survives_raise() {
+    let mut s = set(&[(b"min_wall", 9), (FW, 4), (b"azfloor.ADC", 2)]);
+    assert_eq!(s.raise(FW, 4), Some(false));
+    assert_eq!(s.raise(FW, 7), Some(true));
+    assert_eq!((s.get(b"min_wall"), s.get(FW), s.get(b"azfloor.ADC"), s.get(b"min_fw")), (9, 7, 2, 0));
+    assert_eq!(s.lines().split(|&b| b == b'\n').filter(|l| l.starts_with(FW)).count(), 1);
+}
+
+#[test]
+fn floor_set_room_is_bounded() {
+    let mut s = FloorSet::EMPTY;
+    let mut n = 0u32;
+    while s.raise(format!("floor{n:04}").as_bytes(), u32::MAX) == Some(true) {
+        n += 1;
+    }
+    assert!(s.lines().len() <= LINES_MAX && n > 8);
+    assert_eq!(s.get(b"floor0000"), u32::MAX, "what did not fit changed nothing");
+    assert_eq!(s.raise(&[b'x'; 64], 1), None);
+    let mut home = Fake::new();
+    assert_eq!(commit(&mut home, &s), Some(true));
+    assert!(home.files[0].len() <= FILE_MAX);
+    assert_eq!(home.floor(b"floor0000"), Ok(u32::MAX));
+}
+
+#[test]
+fn untouched_anchor_holds_no_floor() {
+    let mut home = Fake::new();
+    assert_eq!(home.floor(FW), Ok(0));
+    assert_eq!(vouched(b"", &[0; 32]).map(|_| ()), None);
+    let mut mute = holding(4);
+    mute.mute = true;
+    assert!(matches!(load(&mut mute), Ok(None)), "an anchor that cannot be read leaves BOOTMETA's floors alone");
+}

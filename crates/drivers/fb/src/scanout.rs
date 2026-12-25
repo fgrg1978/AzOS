@@ -5,6 +5,7 @@
 
 use crate::edid::{self, Edid};
 use crate::pixel::PixelFormat;
+use crate::trusted;
 use azos_devif::display::{
     self, ConnectorInfo, Mode, Scanout, CONN_CONNECTED, CONN_EDID, DEFAULT_REFRESH_MHZ, FORMAT_RGB565, FORMAT_RGB888,
     FORMAT_XBGR8888, FORMAT_XRGB8888, MODE_CURRENT, MODE_PREFERRED,
@@ -137,13 +138,26 @@ impl Scanout for FbScanout {
     fn copy_rect(&self, src: &[core::sync::atomic::AtomicU8], stride: u32, top: u32, rect: display::Rect) -> bool {
         let Some(dst) = crate::surface() else { return false };
         let r = crate::Rect { x: rect.x as u32, y: rect.y as u32, w: rect.w as u32, h: rect.h as u32 };
-        // SAFETY: `src` is a live slice for the whole call, so its bytes stay mapped. They are atomics and may change while read, which `copy_rect_raw` allows.
-        unsafe { crate::blit::copy_rect_raw(&dst, src.as_ptr().cast::<u8>(), src.len(), stride as usize, top as usize, r) }
-            .is_some()
+        loop {
+            let cut = trusted::cut();
+            let copied = trusted::around(r, cut.hole).into_iter().flatten().all(|r| {
+                // SAFETY: `src` is a live slice for the whole call, so its bytes stay mapped. They are atomics and may change while read, which `copy_rect_raw` allows.
+                unsafe { crate::blit::copy_rect_raw(&dst, src.as_ptr().cast::<u8>(), src.len(), stride as usize, top as usize, r) }
+                    .is_some()
+            });
+            if !copied || !trusted::moved(cut) {
+                return copied;
+            }
+            trusted::restamp(r);
+        }
     }
 
     fn flip(&self, rect: display::Rect) {
         crate::flip(crate::Rect { x: rect.x as u32, y: rect.y as u32, w: rect.w as u32, h: rect.h as u32 });
+    }
+
+    fn service(&self, beat_ms: Option<u32>) -> Option<u64> {
+        crate::service(beat_ms)
     }
 
     fn panic_active(&self) -> bool {

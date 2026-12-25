@@ -7,8 +7,8 @@
 //! path before it enables interrupts.
 //!
 //! **Stacks.** Each CPU's interrupt stack (`INTERRUPT_STACK_SIZE_KB`,
-//! `AZOS_IRQ_STACK_BASE[cpu]`) is split: the top three
-//! `X86_IST_STACK_SIZE_KB` slices are the IST stacks of #DF, NMI and #MC;
+//! `AZOS_IRQ_STACK_BASE[cpu]`) is split: the top five
+//! `X86_IST_STACK_SIZE_KB` slices are the IST stacks of #DF, NMI, #MC, #DB and #MC again;
 //! below them, device interrupt handlers run, switched to in software by
 //! `trap_entry.S` exactly as on riscv64 and aarch64. The magic word at the
 //! base still catches an overflow of the handler stack.
@@ -38,7 +38,7 @@ pub(crate) const IST_TOP_RESERVED: usize = 16;
 
 const _: () = assert!(
     IRQ_HANDLER_STACK >= 4096,
-    "INTERRUPT_STACK_SIZE_KB must leave at least 4 KiB below the three X86_IST_STACK_SIZE_KB stacks",
+    "INTERRUPT_STACK_SIZE_KB must leave at least 4 KiB below the five X86_IST_STACK_SIZE_KB stacks",
 );
 const _: () = assert!(IST_STACK_SIZE % 16 == 0 && IRQ_STACK_SIZE % 16 == 0);
 
@@ -81,16 +81,21 @@ unsafe extern "C" {
 }
 
 /// Fill the shared IDT from the stub table: every vector an interrupt gate
-/// through the kernel code selector, #DF/NMI/#MC on their IST stacks,
+/// through the kernel code selector, #DF/NMI/#MC/#DB on their IST stacks,
 /// `int3`/`into` reachable from ring 3.
 fn build_idt() {
     // SAFETY: boot CPU only, before any other CPU loads the table.
     let table = unsafe { &mut *IDT.0.get() };
     for (v, entry) in table.iter_mut().enumerate() {
-        // SAFETY: the stub table is 256 initialised addresses in .rodata.
-        let stub = unsafe { (&raw const x86_64_vector_stubs).cast::<u64>().add(v).read() };
-        *entry = idt::kernel_gate(v, stub, gdt::KERNEL_CS);
+        *entry = idt::kernel_gate(v, vector_stub(v), gdt::KERNEL_CS);
     }
+}
+
+/// The address vector `v` enters at.
+pub(crate) fn vector_stub(v: usize) -> u64 {
+    assert!(v < idt::VECTORS);
+    // SAFETY: the stub table is 256 initialised addresses in .rodata.
+    unsafe { (&raw const x86_64_vector_stubs).cast::<u64>().add(v).read() }
 }
 
 /// Bring up CPU `cpu`'s tables: GS base, GDT + TSS (RSP0 later, IST now),
@@ -117,7 +122,7 @@ pub fn init_cpu(cpu: usize) {
             // The paranoid entry's GS: [rsp] = PerCpu address, [rsp+8] = 0.
             (rsp as *mut u64).write_volatile(area as u64);
             ((rsp + 8) as *mut u64).write_volatile(0);
-            // IST index k+1 (1 = #DF, 2 = NMI, 3 = #MC, `idt::ist_for`).
+            // IST index k+1 (1 = #DF, 2 = NMI, 3 = #MC, 4 = #DB, `idt::ist_for`; 5 = #MC's second).
             (*area).tss.ist[k] = rsp as u64;
         }
         let tss_base = (&raw const (*area).tss) as u64;
@@ -133,6 +138,8 @@ pub fn init_cpu(cpu: usize) {
         cpu::load_gdt_and_tss(&raw const (*area).gdt);
         cpu::load_idt(IDT.0.get());
     }
+    // After the IDT: with `DR7.GD` left set, the first access is itself a #DB.
+    cpu::debug::reset_this_cpu();
     // `ltr` and the far return leave GS alone, but reassert the base: the
     // trap entry depends on it from the first interrupt on.
     cpu::set_percpu(cpu);
@@ -143,12 +150,40 @@ pub fn init_cpu(cpu: usize) {
     if !cfg!(feature = "mce-cr4-canary") {
         azos_arch::ext::mce::enable_this_cpu();
     }
+    // The firmware's choice of what the banks report does not stay.
+    if azos_limits::X86_MCA {
+        azos_arch::ext::mce::banks_on();
+    }
     // IA32_TSC_AUX, which ring 3 reads with `rdtscp` and `rdpid`: this CPU's
     // number (`cpu::tsc_aux_value`). Gate canary `el0-state-canary`: not
     // written, the firmware's value (QEMU's 0) stays, and the ktest
     // `user_visible_state_is_set_on_every_cpu` sees it on every CPU but 0.
     cpu::init_tsc_aux(cpu, !cfg!(feature = "el0-state-canary") && azos_arch::cpu::features::detect().tsc_aux);
     crate::entry::x86_64::fp::init_cpu(cpu);
+}
+
+/// The IST slices of #MC's two stacks.
+const CHECK_SLICES: [usize; 2] = [idt::IST_MACHINE_CHECK as usize - 1, idt::IST_CHECK_SPARE as usize - 1];
+
+/// Which of `cpu`'s #MC stacks holds `addr`. `None`: a frame that `off_ist_entry` moved to the task's stack.
+pub(crate) fn check_stack_of(cpu: usize, addr: usize) -> Option<usize> {
+    let below = (crate::boot::irq_stack_base(cpu) + IRQ_STACK_SIZE).checked_sub(addr)?;
+    CHECK_SLICES.iter().position(|&k| below > k * IST_STACK_SIZE && below <= (k + 1) * IST_STACK_SIZE)
+}
+
+/// Where the frame of `cpu`'s next machine check will be.
+#[cfg(feature = "ktest")]
+pub(crate) fn check_frame(cpu: usize) -> *mut super::super::TrapFrame {
+    // SAFETY: a plain read of this CPU's own TSS.
+    let top = unsafe { (&raw const (*X86_64_PERCPU.0[cpu].get()).tss.ist[CHECK_SLICES[0]]).read_unaligned() };
+    (top as usize - core::mem::size_of::<super::super::TrapFrame>()) as *mut _
+}
+
+/// The calling CPU's next machine check starts on its stack `which`.
+pub(crate) fn next_check_stack(cpu: usize, which: usize) {
+    let top = crate::boot::irq_stack_base(cpu) + IRQ_STACK_SIZE - CHECK_SLICES[which] * IST_STACK_SIZE - IST_TOP_RESERVED;
+    // SAFETY: a field of this CPU's own TSS, which the processor reads as it delivers and nothing else writes after `init_cpu`.
+    unsafe { (&raw mut (*X86_64_PERCPU.0[cpu].get()).tss.ist[CHECK_SLICES[0]]).write_unaligned(top as u64) };
 }
 
 /// The boot CPU's half of `ArchEntry::trap_init`: arm its interrupt stack

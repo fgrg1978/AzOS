@@ -84,7 +84,8 @@ pub fn begin(st: &mut VcpuState, ctx: &mut GuestCtx, hart: u64) -> Prepared {
         st.htimedelta = 0;
         st.vsfile = 0;
     }
-    st.htimedelta = st.htimedelta.wrapping_sub(ctx.time_skip);
+    // `htimedelta` is in counts of `time`, the skip in the host clock's ticks.
+    st.htimedelta = st.htimedelta.wrapping_sub(azos_arch_api::clock_scale::COUNTER.to_counter().apply(ctx.time_skip));
     if let Some(done) = ctx.completed.take() {
         complete_mmio(&mut st.frame, done);
     }

@@ -32,6 +32,8 @@ pub struct SpawnPrepared {
     /// Where the stack ends: the seed slot is just below it.
     stack_top: usize,
     relro: (usize, usize),
+    zero: (usize, usize),
+    wide_va: bool,
     startup_pages: usize,
     linux: bool,
     /// `Some`: the child starts at the ring-3 runtime, with the program entry in its auxiliary vector.
@@ -181,10 +183,10 @@ pub fn capture_image(
         return None;
     }
     let (lo, hi) = crate::process::image_page_range(hdr, 0)?;
-    let pages = azos_mm::image_frames::capture(child.user_pt, lo, hi, max_frames)?;
+    let pages = azos_mm::image_frames::capture(child.user_pt, lo, hi, child.zero, max_frames)?;
     let a = child.aux;
     Some((pages, KeptImage {
-        entry: child.entry, brk: child.brk, stack: child.stack, relro: child.relro,
+        entry: child.entry, brk: child.brk, stack: child.stack, relro: child.relro, zero: child.zero, wide_va: child.wide_va,
         aux: [a.phdr, a.phent, a.phnum, a.entry, a.pagesz],
     }))
 }
@@ -194,6 +196,8 @@ pub enum SpawnError {
     BadImage,
     /// Built for an ABI this kernel does not serve.
     Abi,
+    /// Compiled for ISA features this machine does not give ring 3.
+    Isa,
     /// A native image asks for a dynamic linker.
     Interp,
     /// A foreign image asks for a dynamic linker.
@@ -208,6 +212,7 @@ impl From<crate::process::LoadError> for SpawnError {
     fn from(e: crate::process::LoadError) -> Self {
         match e {
             crate::process::LoadError::Abi(_) => SpawnError::Abi,
+            crate::process::LoadError::Isa(_) => SpawnError::Isa,
             crate::process::LoadError::Interp => SpawnError::Interp,
             crate::process::LoadError::ForeignInterp => SpawnError::ForeignInterp,
             crate::process::LoadError::Image => SpawnError::BadImage,
@@ -277,7 +282,7 @@ pub fn spawn_prepare(
             (ctx, aux)
         }
         ElfImage::Cached { pages, kept } => (
-            crate::process::load_elf_cached(pages, kept.entry, kept.brk, kept.stack, kept.relro).ok_or(SpawnError::BadImage)?,
+            crate::process::load_elf_cached(pages, kept.entry, kept.brk, kept.stack, kept.relro, kept.zero, kept.wide_va).ok_or(SpawnError::BadImage)?,
             kept_aux(&kept),
         ),
     };
@@ -323,6 +328,7 @@ pub fn spawn_prepare(
         azos_mm::aspace::destroy(space);
         return Err(SpawnError::BadImage);
     }
+    crate::process::open_high_area(space, &ctx, mem.wide_va);
     // A native child finds its vDSO through its startup block, so it moves only when the caller writes one.
     let vdso_base = if startup_block && !linux {
         crate::aslr_draw::vdso_base_for(user_pt)
@@ -334,6 +340,11 @@ pub fn spawn_prepare(
         return Err(SpawnError::BadImage);
     };
     ctx.frames = ctx.frames.saturating_add(built);
+    let realtime = sched.is_some_and(|(_, class)| crate::class::SchedClass::raw_is_realtime(class));
+    if !crate::process::back_zero_run(space, &mut ctx, azos_mm::pager::taken_whole(mem.locked, realtime)) {
+        azos_mm::aspace::destroy(space);
+        return Err(SpawnError::NoMemory);
+    }
     let mut aux = aux;
     if linux {
         let (with, built) = crate::linux_vdso::with_vdso(user_pt, &aux);
@@ -417,6 +428,8 @@ pub fn spawn_prepare(
         aux,
         brk: ctx.brk,
         relro: ctx.relro,
+        zero: ctx.zero,
+        wide_va: ctx.wide_va,
         stack: ctx.stack,
         stack_top: ctx.areas.stack_top,
         startup_pages: 0,

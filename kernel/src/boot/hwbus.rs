@@ -37,9 +37,11 @@ pub(super) fn wants_resources(driver: &str) -> bool {
     feature = "i2c-dw",
     feature = "spi-pl022",
     feature = "spi-dw",
+    feature = "gpio-pl061",
     all(feature = "soc-k1", feature = "thermal"),
     all(feature = "rpi-firmware", target_arch = "aarch64"),
-    all(feature = "wdt-bcm2835-pm", target_arch = "aarch64")
+    all(feature = "wdt-bcm2835-pm", target_arch = "aarch64"),
+    feature = "gpio-power-key"
 ))]
 pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
     map_reg(dev, dev.base, dev.size)
@@ -53,9 +55,11 @@ pub(super) fn map_window(dev: &Device) -> Result<usize, hwbus::ProbeError> {
     feature = "i2c-dw",
     feature = "spi-pl022",
     feature = "spi-dw",
+    feature = "gpio-pl061",
     all(feature = "soc-k1", feature = "thermal"),
     all(feature = "rpi-firmware", target_arch = "aarch64"),
-    all(feature = "wdt-bcm2835-pm", target_arch = "aarch64")
+    all(feature = "wdt-bcm2835-pm", target_arch = "aarch64"),
+    feature = "gpio-power-key"
 ))]
 fn map_reg(dev: &Device, base: u64, size: u64) -> Result<usize, hwbus::ProbeError> {
     let (base, size) = (base as usize, size as usize);
@@ -110,8 +114,14 @@ pub(crate) fn dt_device(pattern: &str, nth: usize) -> Option<Device> {
 }
 
 /// The firmware's tree (a physical address; 0: none), for [`dt_device`].
-#[cfg(any(feature = "starfive", feature = "spacemit"))]
+#[cfg(any(feature = "starfive", feature = "spacemit", feature = "gpio-power-key"))]
 static FW_DTB: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// `f` on the firmware's tree. `None` when there is none or it cannot be read.
+#[cfg(feature = "gpio-power-key")]
+pub(crate) fn with_fw_tree<T>(f: impl FnOnce(&azos_soc::Fdt<'_>) -> T) -> Option<T> {
+    super::dt_tree::with_tree(FW_DTB.load(core::sync::atomic::Ordering::Relaxed), f)
+}
 
 /// The UART the companion's bridge is wired to (Kconfig `UART_BRIDGE_BASE`:
 /// the tree does not say which UART that is), if the tree has an enabled
@@ -703,34 +713,14 @@ fn describe_gpio_keys(node: u32) {
     use azos_drv_gpio::gpio::{self, KeyLine};
     let mut described = 0u32;
     super::soc::with(|fdt, _, _| {
-        let ctrl = azos_soc::NodeId(node);
-        let Some(ncells) = fdt.u32_prop(ctrl, "#gpio-cells").map(|n| n as usize) else { return };
-        if ncells == 0 || ncells > 4 {
-            return;
-        }
-        fdt.walk(|keys| {
-            if !fdt.is_compatible(keys, "gpio-keys") || !fdt.is_available(keys) {
-                return;
-            }
-            for child in fdt.children(keys) {
-                let Some(v) = fdt.prop(child, "gpios") else { continue };
-                let Some(ph) = azos_soc::fdt::cell(v, 0) else { continue };
-                if fdt.by_phandle(ph) != Some(ctrl) {
-                    continue;
-                }
-                let mut cells = [0u32; 4];
-                if (0..ncells).any(|i| azos_soc::fdt::cell(v, 1 + i).map(|c| cells[i] = c).is_none()) {
-                    continue;
-                }
-                let Some((pin, flags)) = gpio::gpio_specifier(&cells[..ncells]) else { continue };
-                let key = KeyLine {
-                    active_low: flags & gpio::GPIO_ACTIVE_LOW != 0,
-                    debounce_ms: fdt.u32_prop(child, "debounce-interval")
-                        .unwrap_or(gpio::GPIO_KEYS_DEBOUNCE_MS_DEFAULT),
-                };
-                if gpio::gpio_describe_key(pin, key) {
-                    described += 1;
-                }
+        azos_soc::keys::gpio_keys(fdt, azos_soc::NodeId(node), &mut |child, cells| {
+            let Some((pin, flags)) = gpio::gpio_specifier(cells) else { return };
+            let key = KeyLine {
+                active_low: flags & gpio::GPIO_ACTIVE_LOW != 0,
+                debounce_ms: fdt.u32_prop(child, "debounce-interval").unwrap_or(gpio::GPIO_KEYS_DEBOUNCE_MS_DEFAULT),
+            };
+            if gpio::gpio_describe_key(pin, key) {
+                described += 1;
             }
         });
     });
@@ -827,6 +817,37 @@ pub(crate) fn attach_lpss_i2c<C: azos_pci::ConfigSpace>(
     attach_i2c(dev.name.as_str(), base as u64, base, &Timing::with_clock(Some(clk))).map(|_| ())
 }
 
+/// The SMBus of an Intel chipset at the ports the firmware assigned, if it left the controller on; then the memory modules it reaches.
+#[cfg(feature = "smbus-i801")]
+pub(crate) fn attach_smbus(cfg: &mut super::pci::KernelConfigSpace, f: &azos_pci::FunctionInfo) -> Result<(), hwbus::ProbeError> {
+    use azos_drv_bus::{smbus, smbus_i801 as i801};
+    use azos_pci::ConfigSpace;
+    let bar = ConfigSpace::read32(&*cfg, f.bdf, i801::CFG_BASE);
+    let Some(port) = i801::io_base(bar) else {
+        azos_records::kerr!("[SMBUS] {}: I/O base {:#x} not programmed: not driven", f.bdf, bar);
+        return Err(hwbus::ProbeError::Failed);
+    };
+    let hostc = ConfigSpace::read32(&*cfg, f.bdf, i801::CFG_HOSTC);
+    if hostc & i801::HOSTC_ENABLE == 0 {
+        // Off on purpose where a management controller owns the bus.
+        kprintln!("[SMBUS] {}: the firmware left the controller off: not driven", f.bdf);
+        return Err(hwbus::ProbeError::Failed);
+    }
+    azos_pci::set_command_bits(cfg, f.bdf, azos_pci::CMD_IO_SPACE);
+    if !smbus::attach(port) {
+        azos_records::kerr!("[SMBUS] {} at port {:#x}: another one is in use, its owner is at work, or nothing answers", f.bdf, port);
+        return Err(hwbus::ProbeError::Failed);
+    }
+    kprintln!("[SMBUS] Intel controller {} at port {:#x} is I2C bus {}", f.bdf, port, smbus::BUS);
+    let mut n = 0;
+    smbus::modules(|addr, kind| {
+        n += 1;
+        kprintln!("[SMBUS] memory module at {:#04x}: {} (type {:#04x})", addr, i801::kind_name(kind), kind);
+    });
+    kprintln!("[SMBUS] {} memory module(s) answer", n);
+    Ok(())
+}
+
 /// What a PCI driver's probe needs besides the device: the configuration
 /// space, the BAR window, the function. The PCI bring-up in `kernel_main` owns
 /// them and lends them for the stage that binds PCI drivers.
@@ -843,8 +864,8 @@ pub(crate) struct PciFn<'a> {
     pub(crate) cfg: &'a mut super::pci::KernelConfigSpace,
     pub(crate) f: &'a azos_pci::FunctionInfo,
     pub(crate) window: &'a mut azos_pci::BarWindow,
-    /// CPUs the machine will run: bounds the NVMe I/O queue pairs.
-    #[cfg(feature = "nvme")]
+    /// CPUs the machine will run: bounds the NVMe I/O queue pairs and the igc receive queues.
+    #[cfg(any(feature = "nvme", feature = "igc"))]
     pub(crate) cpus: usize,
 }
 
@@ -859,21 +880,25 @@ impl core::fmt::Display for Ident<'_> {
             hwbus::BusKind::Pci => write!(f, "pci:{:04x}:{:04x}", d.pci.vendor, d.pci.device_id),
             hwbus::BusKind::Dt => write!(f, "dt:{}", d.compatible().next().unwrap_or("?")),
             hwbus::BusKind::VirtioMmio => write!(f, "virtio:{}", d.virtio_id),
+            hwbus::BusKind::Acpi => write!(f, "acpi:{}", d.name.as_str()),
         }
     }
 }
 
 /// The number a `device-admission` record carries as the device's identity:
 /// PCI `vendor << 16 | device`, the virtio id, the FNV-1a hash of the first
-/// `compatible`.
+/// `compatible` or of the ACPI name.
 fn ident_key(d: &Device) -> u64 {
     match d.kind {
         hwbus::BusKind::Pci => (d.pci.vendor as u64) << 16 | d.pci.device_id as u64,
         hwbus::BusKind::VirtioMmio => d.virtio_id as u64,
-        _ => d.compatible().next().map_or(0, |s| {
-            s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
-        }),
+        hwbus::BusKind::Acpi => fnv1a(d.name.as_str()),
+        hwbus::BusKind::Dt => d.compatible().next().map_or(0, fnv1a),
     }
+}
+
+fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
 fn bus_code(d: &Device) -> u64 {
@@ -882,6 +907,7 @@ fn bus_code(d: &Device) -> u64 {
         hwbus::BusKind::Pci => DeviceBus::Pci,
         hwbus::BusKind::Dt => DeviceBus::DeviceTree,
         hwbus::BusKind::VirtioMmio => DeviceBus::VirtioMmio,
+        hwbus::BusKind::Acpi => DeviceBus::AcpiFirmware,
     }
     .code()
 }
@@ -932,6 +958,9 @@ impl Sink for Console {
                 "[HWBUS] {} {} not taken down: {} {:?}", dev.name.as_str(), Ident(dev), driver, err),
             Event::ResumeFailed { dev, driver, err, .. } => azos_records::kerr!(
                 "[HWBUS] {} {} did not come back: {} {:?}", dev.name.as_str(), Ident(dev), driver, err),
+            Event::Removed { dev, held, .. } => azos_records::kwarn!(
+                "[HWBUS] {} {} left the bus{}", dev.name.as_str(), Ident(dev),
+                if *held { ": its slot waits for the program that has it" } else { "" }),
         }
     }
 }
@@ -992,65 +1021,95 @@ fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     f(&rules)
 }
 
-fn add(dev: Device) {
-    let _ = hwbus::Locked.add(dev, &mut Console);
-}
-
-/// Does the machine have QEMU `virt`'s virtio-mmio windows? Yes when the
-/// device tree names a `virtio,mmio` node, or there is no tree (an ELF boot,
-/// x86_64's PVH start): `false` only for a tree that describes a machine
-/// without them (a Raspberry Pi 3 has RAM where QEMU `virt` puts them).
-/// Set by [`note_firmware_virtio`] before the windows are mapped.
-#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-pub(crate) fn virtio_mmio_windows_exist() -> bool {
-    VIRTIO_IN_TREE.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-static VIRTIO_IN_TREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
-
-/// Record from the tree at `dtb_ptr` (a physical address; 0: none) whether it
-/// names a `virtio,mmio` node ([`virtio_mmio_windows_exist`]). Once, before the
-/// late windows are mapped.
-#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
-    #[cfg(not(feature = "fw-device-tree"))]
-    let _ = dtb_ptr;
-    #[cfg(feature = "fw-device-tree")]
-    if dtb_ptr != 0 {
-        let mut named = false;
-        let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
-        // SAFETY: the firmware's tree, which `early_main` parsed; every read is
-        // bounded by its header.
-        let walked = unsafe {
-            azos_dtb::dtb_devices(blob, &mut |d: &azos_dtb::DtDevice<'_>| {
-                named |= d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio");
-            })
-        };
-        if walked.is_some() {
-            VIRTIO_IN_TREE.store(named, core::sync::atomic::Ordering::Relaxed);
+/// The one way onto the bus. Ports and lines are granted by number too, so a device that comes while programs run takes back what
+/// they hold of its own, before a driver is asked: a row whose program starts again is granted what the bus then says ring 3 may have.
+pub(crate) fn add(dev: Device) {
+    match hwbus::Locked.add(dev, &mut Console) {
+        Ok(_) => {
+            if azos_ipc::mmio_cap::take_back(&dev, true) != 0 {
+                azos_records::kwarn!("[HWBUS] {}: programs held its ports or its line: taken back", dev.name.as_str());
+            }
+            if dev.irq != 0 {
+                azos_ipc::irq_bind::irq_line_gone(&azos_irq::CHIP, dev.irq, azos_abi::error::Status::Revoked, |_| true);
+            }
         }
+        Err(hwbus::AddError::Held) => {
+            azos_records::kwarn!("[HWBUS] {}: refused: a program maps the page its registers are in", dev.name.as_str());
+        }
+        Err(hwbus::AddError::Full) => {}
     }
 }
 
-/// Every range of memory the firmware names, the kernel's or not. `false`: the list is not whole.
-#[cfg(feature = "fw-device-tree")]
-fn firmware_memory(dtb_ptr: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
+/// Record the virtio-mmio transports of the machine: the device tree's `virtio,mmio` nodes, or the list of x86_64's boot. QEMU's
+/// layout only in a QEMU build given no tree. Once, before the late windows are mapped.
+#[cfg(not(any(feature = "starfive", feature = "spacemit")))]
+pub(crate) fn note_firmware_virtio(dtb_ptr: usize) {
+    use azos_drv_virtio::virtio::slots::{Window, MAX, SLOTS};
+    let mut found = [Window::default(); MAX];
+    let mut n = 0;
+    crate::boot_hooks::firmware_virtio(dtb_ptr, &mut |w| {
+        if let Some(slot) = found.get_mut(n) {
+            *slot = w;
+        }
+        n += 1;
+    });
+    let kept = SLOTS.publish(&mut found[..n.min(MAX)]);
+    if kept != n {
+        azos_records::kwarn!("[VIRTIO] {} of the {} virtio-mmio transport(s) the firmware lists are used", kept, n);
+    }
+}
+
+/// The transports of a device-tree machine.
+// arch-only: x86_64 lists its own.
+#[cfg(all(any(target_arch = "riscv64", target_arch = "aarch64"), not(any(feature = "starfive", feature = "spacemit"))))]
+pub(crate) fn tree_virtio(dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+    use azos_board::{choose, Choice};
+    use azos_drv_virtio::virtio::{slots::Window, VIRTIO_MMIO_BASE, VIRTIO_MMIO_COUNT, VIRTIO_MMIO_STRIDE};
+    if let Choice::Configured = choose(None::<()>, dtb_ptr != 0, azos_drv_base::ON_QEMU) {
+        for i in 0..VIRTIO_MMIO_COUNT {
+            let line = azos_drv_base::platform::hw::VIRTIO_IRQ_BASE + i as u32;
+            sink(Window { base: VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_STRIDE, size: VIRTIO_MMIO_STRIDE, line, coherent: false });
+        }
+    }
+    if dtb_ptr == 0 {
+        return;
+    }
+    let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
+    // SAFETY: the firmware's tree, which `early_main` parsed; every read is bounded by its header.
+    unsafe {
+        azos_dtb::dtb_devices(blob, &mut |d: &azos_dtb::DtDevice<'_>| {
+            if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
+                sink(Window { base: d.base as usize, size: d.size as usize, line: d.irq, coherent: d.dma_coherent });
+            }
+        })
+    };
+}
+
+/// Map the transports' registers. A run of pages that does not map is no transport: a probe there would fault.
+// arch-only: x86_64 maps them with the kernel tables.
+#[cfg(all(any(target_arch = "riscv64", target_arch = "aarch64"), not(any(feature = "starfive", feature = "spacemit"))))]
+pub(crate) fn map_virtio_windows() {
+    azos_drv_virtio::virtio::slots::SLOTS.for_each_run(azos_arch::PAGE_SIZE, |start, bytes| {
+        let mapped = crate::boot::map_mmio_region(start, bytes);
+        if !mapped {
+            azos_records::kwarn!("[MM] virtio-mmio {:#x} (+{:#x}) not mapped: not used", start, bytes);
+        }
+        mapped
+    });
+}
+
+/// Every range of memory the device tree names, the kernel's or not. `false`: the list is not whole.
+fn dt_memory(dtb_ptr: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
     if dtb_ptr == 0 {
         return false;
     }
     // SAFETY: the firmware's pointer, which `early_main` already parsed; the walk bounds every read by the blob's own header.
     unsafe { azos_dtb::dtb_memory(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, f).is_some() }
 }
-#[cfg(not(feature = "fw-device-tree"))]
-fn firmware_memory(_: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
-    let p = azos_arch::firmware::platform::platform();
-    azos_arch::firmware::bootinfo::for_each_memory(p.memmap(), f);
-    p.memmap_dropped == 0 && !p.memmap().is_empty()
-}
 
-/// Mark all memory and the kernel image as ranges no device window may overlap, and how ring 3 maps windows. Memory that
-/// cannot be listed or recorded costs ring 3 every window.
+/// Mark all memory, the kernel image and the platform's own registers as ranges no device window may overlap, and how ring 3
+/// maps windows. The device tree names them, or the tables `FIRMWARE_WINDOWS` reads. What cannot be listed or recorded costs
+/// ring 3 every window.
 fn protect_memory_windows(dtb_ptr: usize) {
     use azos_drv_bus::hwbus::WindowRefusal;
     // SAFETY: linker symbols; only their addresses are taken.
@@ -1063,7 +1122,13 @@ fn protect_memory_windows(dtb_ptr: usize) {
         b.set_confinement(super::dma::device_confinable);
         b.set_group_peers(super::dma::same_group);
         let mut ok = b.protect(start as u64, end.saturating_sub(start) as u64, WindowRefusal::KernelImage);
-        let listed = firmware_memory(dtb_ptr, &mut |base, size| ok &= b.protect(base, size, WindowRefusal::Ram));
+        let listed = match crate::boot_hooks::FIRMWARE_WINDOWS {
+            Some(list) => list(&mut |why, base, size| match why {
+                WindowRefusal::Ram | WindowRefusal::OtherDevice => ok &= b.protect(base, size, why),
+                _ => b.protect_block(b"", Some(why), &[(base, size)], true),
+            }),
+            None => dt_memory(dtb_ptr, &mut |base, size| ok &= b.protect(base, size, WindowRefusal::Ram)),
+        };
         ok &= listed;
         if !ok {
             b.refuse_every_window();
@@ -1074,11 +1139,13 @@ fn protect_memory_windows(dtb_ptr: usize) {
         azos_records::kerr!("[HWBUS] the machine's memory is not all known (HWBUS_PROTECTED_RANGES {}): every device window is refused to ring 3",
                             hwbus::PROTECTED_RANGES);
     }
+    if crate::boot_hooks::FIRMWARE_WINDOWS.is_none() && dtb_ptr != 0 {
+        protect_core_blocks(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8);
+    }
 }
 
 /// Mark every frame of every interrupt controller and IOMMU of the tree, a disabled one too, as one no device window may show. A
 /// tree that cannot be read to its end may hold one that is not marked, so ring 3 gets no window.
-#[cfg(feature = "fw-device-tree")]
 fn protect_core_blocks(blob: *const u8) {
     use azos_drv_bus::hwbus::WindowRefusal;
     // SAFETY: as `enumerate_firmware`'s own walk: the firmware's pointer, which `early_main` already parsed.
@@ -1097,35 +1164,60 @@ fn protect_core_blocks(blob: *const u8) {
     }
 }
 
-/// [`protect_core_blocks`] of a PC: by its ACPI tables, and what its memory map calls reserved and is no memory.
-#[cfg(not(feature = "fw-device-tree"))]
-fn protect_core_blocks_acpi() {
-    use azos_arch::firmware::acpi::CoreBlock;
-    use azos_drv_bus::hwbus::WindowRefusal;
-    let p = azos_arch::firmware::platform::platform();
-    let whole = hwbus::with(|b| {
-        let mut whole = p.acpi.for_each_core_block(|block, base, len| {
-            let role = match block {
-                CoreBlock::Interrupts => WindowRefusal::InterruptController,
-                CoreBlock::Iommu => WindowRefusal::Iommu,
-                CoreBlock::Timer => WindowRefusal::OtherDevice,
-                CoreBlock::PciConfig => WindowRefusal::PciHost,
-            };
-            b.protect_block(b"", Some(role), &[(base, len)], true);
-        });
-        azos_arch::firmware::bootinfo::for_each_fixed(p.memmap(), |base, len| whole &= b.protect(base, len, WindowRefusal::OtherDevice));
-        // One Kconfig names is in no table: every bus of its segment.
-        #[cfg(feature = "pci")]
-        if let Some((base, _)) = crate::boot_hooks::pci_ecam_bus0().filter(|e| !p.acpi.mcfg().iter().any(|m| m.base == e.0 as u64)) {
-            b.protect_block(b"", Some(WindowRefusal::PciHost), &[(base as u64, 256 << 20)], true);
+/// Link each device a kernel driver matches to the ones it needs, by the tree: the boot binds and the suspend stops them in that
+/// order. A supplier no kernel driver matches (a fixed clock, the root bus) orders nothing.
+#[cfg(feature = "soc")]
+fn link_devices(dtb_ptr: usize) {
+    let mut nodes = [None; hwbus::MAX_DEVICES];
+    let mut n = 0;
+    let native = |s: &hwbus::Slot| matches!(hwbus::natural(&s.dev, &Rules::new(NATIVE, &[], Policy::BUILD)), Some(Choice::Native(_)));
+    hwbus::with(|b| {
+        for (h, s) in b.iter().filter(|(_, s)| native(s)) {
+            if let Some(node) = s.dev.dt_node {
+                nodes[n] = Some((h, node));
+                n += 1;
+            }
         }
-        if !whole {
-            b.refuse_every_window();
-        }
-        whole
     });
-    if !whole {
-        azos_records::kerr!("[HWBUS] the platform's own registers are not all known: every device window is refused to ring 3");
+    let lost = super::dt_tree::with_tree(dtb_ptr, |fdt| {
+        let mut lost = 0;
+        for &(h, node) in nodes[..n].iter().flatten() {
+            azos_soc::consumer::suppliers(fdt, azos_soc::NodeId(node), |on| {
+                if let Some(&(s, _)) = nodes[..n].iter().flatten().find(|x| x.1 == on.0) {
+                    lost += u32::from(!hwbus::with(|b| b.link(h, s)));
+                }
+            });
+        }
+        lost
+    });
+    if lost.is_some_and(|n| n != 0) {
+        azos_records::kwarn!("[HWBUS] {} link(s) between devices not kept (HWBUS_LINKS {}): their order is the tree's", lost.unwrap_or(0), hwbus::LINKS);
+    }
+}
+
+/// The device `h` was pulled out. Nobody can use it from here on: the capabilities that name it, its ports or its line go first, in every
+/// table, so none is left when its slot is another device's; a line another device raises too stays. Then it leaves
+/// the bus, and whoever waits for its interrupt is told, the driver that shares its line with others too.
+#[cfg(feature = "pci")]
+pub(super) fn device_gone(h: hwbus::Handle) {
+    let Some((dev, shared)) = hwbus::with(|b| b.get(h).map(|s| (s.dev, b.line_shared(h)))) else { return };
+    // Asked before the device goes, and what programs have of it with it.
+    let binder = azos_ipc::irq_bind::irq_line_owner(dev.irq)
+        .filter(|&tid| hwbus::with(|b| b.line_ends_with(h, azos_sched::group::proc_tid(tid))));
+    azos_caps::cap_store::revoke_index_in_every_table(azos_abi::cap::ty::MMIO, h.index() as u32);
+    azos_ipc::mmio_cap::take_back(&dev, !shared);
+    let mut env = KernelEnv::plain();
+    if let Err(why) = hwbus::Locked.remove(h, &mut Records { records: &RECORDS, env: &mut env }, &mut Console) {
+        azos_records::kerr!("[HWBUS] {} {} left the bus and its driver keeps it: {:?}", dev.name.as_str(), Ident(&dev), why);
+        return;
+    }
+    if dev.kind == hwbus::BusKind::Pci {
+        let rid = azos_pci::Bdf::new(dev.pci.bus, dev.pci.device, dev.pci.function).requester_id();
+        azos_ipc::msi_bind::function_gone(&azos_irq::CHIP, rid as u16);
+        azos_ipc::irq_shared::function_gone(&azos_irq::CHIP, rid);
+    }
+    if dev.irq != 0 {
+        azos_ipc::irq_bind::irq_line_gone(&azos_irq::CHIP, dev.irq, azos_abi::error::Status::NoDevice, |tid| !shared || binder == Some(tid));
     }
 }
 
@@ -1155,26 +1247,15 @@ const _: () = assert!(azos_dtb::DT_REGS <= hwbus::WINDOWS, "the bus keeps every 
 /// aarch64) and the populated virtio-mmio windows, then bind the kernel's own
 /// hardware among them. Call after the late MMIO windows are mapped.
 pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
-    #[cfg(any(feature = "starfive", feature = "spacemit"))]
+    #[cfg(any(feature = "starfive", feature = "spacemit", feature = "gpio-power-key"))]
     FW_DTB.store(dtb_ptr, core::sync::atomic::Ordering::Relaxed);
     // The USB probes read `dr_mode` of a DWC3 or DWC2 node from the tree.
     #[cfg(feature = "usb-hc")]
     super::usb::note_dtb(dtb_ptr);
-    // The virtio-mmio windows the device tree declared DMA-coherent: the
-    // window enumerator below builds those devices, not this walk.
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-    #[allow(unused_mut)]
-    let mut virtio_coherent = [0u64; azos_drv_virtio::virtio::VIRTIO_MMIO_COUNT];
-    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-    #[allow(unused_mut)]
-    let mut virtio_coherent_n = 0usize;
     protect_memory_windows(dtb_ptr);
-    #[cfg(not(feature = "fw-device-tree"))]
-    protect_core_blocks_acpi();
     #[cfg(feature = "fw-device-tree")]
     if dtb_ptr != 0 {
         let blob = azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8;
-        protect_core_blocks(blob);
         // SAFETY: the pointer is the one the firmware handed the kernel and
         // `early_main` already parsed; `dtb_devices` bounds every read by the
         // blob's own header.
@@ -1183,11 +1264,6 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
                 // The virtio-mmio windows are the next enumerator's: it
                 // reads the device each one holds.
                 if d.compatible.split(|&b| b == 0).any(|c| c == b"virtio,mmio") {
-                    #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
-                    if d.dma_coherent && virtio_coherent_n < virtio_coherent.len() {
-                        virtio_coherent[virtio_coherent_n] = d.base;
-                        virtio_coherent_n += 1;
-                    }
                     return;
                 }
                 let name = core::str::from_utf8(d.name).unwrap_or("?");
@@ -1208,29 +1284,23 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
         if n.is_none() {
             azos_records::kwarn!("[HWBUS] the device tree is malformed: its nodes up to the damage are listed");
         }
+        #[cfg(feature = "soc")]
+        link_devices(dtb_ptr);
     }
     #[cfg(not(feature = "fw-device-tree"))]
     let _ = dtb_ptr;
 
     #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
     {
-        use azos_drv_virtio::virtio::{
-            probe, VirtioDev, VIRTIO_MMIO_BASE, VIRTIO_MMIO_COUNT, VIRTIO_MMIO_STRIDE,
-        };
-        let slots = if virtio_mmio_windows_exist() { VIRTIO_MMIO_COUNT } else { 0 };
-        for slot in 0..slots {
-            let base = VIRTIO_MMIO_BASE + slot * VIRTIO_MMIO_STRIDE;
+        use azos_drv_virtio::virtio::{probe, slots::SLOTS, VirtioDev};
+        for (_, w) in SLOTS.iter() {
             let mut v = VirtioDev::zeroed();
             // SAFETY: the window is mapped (`map_late_mmio`) and reading the
             // magic, version and device id of a slot is what the transport's
             // probe has always done here.
-            if unsafe { probe(base, &mut v) }.is_err() {
-                continue;
+            if unsafe { probe(w.base, &mut v) }.is_ok() {
+                add(Device::virtio_mmio(w.base as u64, w.size as u64, w.line, v.device_id).with_dma_coherent(w.coherent));
             }
-            let irq = crate::boot_hooks::virtio_mmio_line(slot, base).unwrap_or(0);
-            let coherent = virtio_coherent[..virtio_coherent_n].contains(&(base as u64));
-            add(Device::virtio_mmio(base as u64, VIRTIO_MMIO_STRIDE as u64, irq, v.device_id)
-                .with_dma_coherent(coherent));
         }
     }
 
@@ -1257,8 +1327,23 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     run_stage(&super::driver_records::pinned, KernelEnv::plain());
 }
 
-/// The device of PCI function `f` at the addresses `f` says. `window` gives the CPU address of a bus address the host bridge
-/// forwards; one nothing forwards is granted nowhere.
+/// Add the PCI/PCIe functions the bring-up enumerated. The first assigned
+/// memory BAR of a function is the register window ring 3 may be granted
+/// when no kernel driver binds it. `dma_mask` is how high the host bridge's
+/// `dma-ranges` let any function behind it DMA (`u64::MAX`: no limit, the
+/// 64-bit default).
+#[cfg(feature = "pci")]
+pub(crate) fn add_pci(funcs: &[Option<azos_pci::FunctionInfo>], window: &azos_pci::BarWindow, dma_mask: u64) {
+    for f in funcs.iter().flatten() {
+        let d = pci_device(f, window, dma_mask);
+        if f.msix_unplaced {
+            azos_records::kwarn!("[HWBUS] {}: its MSI-X table is not where it can be told: no BAR of it is ring 3's", d.name.as_str());
+        }
+        add(d);
+    }
+}
+
+/// What the bus knows of function `f` with its BARs as they are.
 #[cfg(feature = "pci")]
 fn pci_device(f: &azos_pci::FunctionInfo, window: &azos_pci::BarWindow, dma_mask: u64) -> Device {
     let mut d = Device::pci(hwbus::PciId {
@@ -1269,49 +1354,108 @@ fn pci_device(f: &azos_pci::FunctionInfo, window: &azos_pci::BarWindow, dma_mask
         device_id: f.device,
         class: f.class,
     });
+    // The CPU address the host bridge translates a bus address to; one
+    // nothing forwards is granted nowhere.
     let cpu = |(at, len)| window.bar_cpu_addr(at, len).map(|cpu| (cpu, len));
     d = d
         .with_messages(f.message_ranges().into_iter().flatten().filter_map(cpu))
-        .with_clear_window(f.memory_bars().map(|b| (b.address, b.size)).filter_map(cpu), azos_arch::PAGE_SIZE as u64);
+        .with_bars(
+            f.memory_bars().filter_map(|b| Some((b.index as usize, cpu((b.address, b.size))?))),
+            azos_arch::PAGE_SIZE as u64,
+        );
     for bar in f.bars[..f.bar_count].iter().flatten().filter(|b| matches!(b.kind, azos_pci::BarKind::Io)) {
         d = d.with_io_bar(bar.address, bar.size);
-    }
-    if f.msix_unplaced {
-        azos_records::kwarn!("[HWBUS] {}: its MSI-X table is not where it can be told: no BAR of it is ring 3's", d.name.as_str());
     }
     d.with_dma_mask(dma_mask)
 }
 
-/// Add the PCI/PCIe functions the bring-up enumerated. The first assigned
-/// memory BAR of a function is the register window ring 3 may be granted
-/// when no kernel driver binds it. `dma_mask` is how high the host bridge's
-/// `dma-ranges` let any function behind it DMA (`u64::MAX`: no limit, the
-/// 64-bit default).
+/// The function at `bdf` on the bus, and whether no kernel driver is for it.
 #[cfg(feature = "pci")]
-pub(crate) fn add_pci(funcs: &[Option<azos_pci::FunctionInfo>], window: &azos_pci::BarWindow, dma_mask: u64) {
+fn function_at(bdf: azos_pci::Bdf) -> Option<(hwbus::Handle, bool)> {
+    let at = (bdf.bus, bdf.device, bdf.function);
+    hwbus::with(|b| {
+        b.iter()
+            .find(|(_, s)| s.dev.kind == hwbus::BusKind::Pci && (s.dev.pci.bus, s.dev.pci.device, s.dev.pci.function) == at)
+            .map(|(h, s)| {
+                let native = matches!(hwbus::natural(&s.dev, &Rules::new(NATIVE, &[], Policy::BUILD)), Some(Choice::Native(_)));
+                (h, s.state == State::Detected && !native)
+            })
+    })
+}
+
+/// Once every kernel driver had its turn: give each function none of them has what a ring-3 driver needs, since ring 3 writes no
+/// configuration space. BARs nothing placed get an address and a page shows its configuration space; its registers answer from the first map
+/// (`pci::decode_on`), so a function no row grants stays as the firmware left it.
+///
+/// A function says where its own BARs are, so what ring 3 may have is checked against the bridges above it, and against every
+/// other function: the bus learns first where the kernel's drivers left theirs.
+#[cfg(feature = "pci")]
+pub(crate) fn open_pci_to_ring3<C: azos_pci::ConfigSpace>(
+    cfg: &mut C, funcs: &[Option<azos_pci::FunctionInfo>], window: &mut azos_pci::BarWindow, dma_mask: u64,
+) {
+    use azos_pci::{BarKind, CMD_MEM_SPACE};
     for f in funcs.iter().flatten() {
-        add(pci_device(f, window, dma_mask));
+        let endpoint = cfg.read8(f.bdf, azos_pci::OFF_HEADER_TYPE) & azos_pci::HEADER_TYPE_MASK == 0;
+        let Some((h, free)) = function_at(f.bdf) else { continue };
+        if !free || !endpoint {
+            hwbus::with(|b| b.refresh(h, pci_device(&azos_pci::placed_now(cfg, f), window, dma_mask)));
+            continue;
+        }
+        let mut f = *f;
+        let unplaced = |b: &azos_pci::Bar| b.kind != BarKind::Io && b.address == 0;
+        if f.bars.iter().flatten().any(unplaced) {
+            azos_pci::clear_command_bits(cfg, f.bdf, CMD_MEM_SPACE);
+            for bar in f.bars.iter_mut().flatten().filter(|b| unplaced(b)) {
+                let placed = window.alloc_bar(f.bdf, bar).and_then(|at| azos_pci::assign_bar(cfg, f.bdf, bar, at));
+                match placed {
+                    Some(b) => *bar = b,
+                    None => azos_records::kwarn!("[HWBUS] {}: no room for BAR {}: ring 3 cannot have it", f.bdf, bar.index),
+                }
+            }
+        }
+        // Only a device tree names the host bridge's windows. Without one the firmware's tables say what a BAR may not name.
+        let known = crate::boot_hooks::FIRMWARE_WINDOWS.is_none();
+        for bar in f.bars.iter_mut().flatten().filter(|b| b.kind != BarKind::Io && b.address != 0) {
+            let reached = azos_pci::bridge_forwards(cfg, funcs, f.bdf, bar) && (!known || window.forwards(bar.address, bar.size));
+            if !reached {
+                azos_records::kwarn!("[HWBUS] {}: BAR {} at {:#x} is outside the bridge above it: refused to ring 3",
+                                     f.bdf, bar.index, bar.address);
+                bar.address = 0;
+            }
+        }
+        if f.memory_bars().next().is_none() {
+            hwbus::with(|b| b.refresh(h, pci_device(&f, window, dma_mask)));
+            continue;
+        }
+        let dev = pci_device(&f, window, dma_mask).with_config(config_page(cfg, f.bdf));
+        hwbus::with(|b| b.refresh(h, dev));
     }
+    for f in funcs.iter().flatten() {
+        if let (Some((h, true)), Some(msix)) = (function_at(f.bdf), f.msix) {
+            super::pci_msi::note(h, f.bdf, msix);
+        }
+    }
+    super::pci_msi::install();
     report_refused_windows(true);
 }
 
-/// Tell the bus where the kernel's drivers left their functions' BARs, before ring 3 is given any window: a function answers its
-/// own BARs, so one of a ring-3 driver could name registers that had no address yet when it was added.
 #[cfg(feature = "pci")]
-pub(crate) fn note_placed<C: azos_pci::ConfigSpace>(
-    cfg: &C, funcs: &[Option<azos_pci::FunctionInfo>], window: &azos_pci::BarWindow, dma_mask: u64,
-) {
-    for f in funcs.iter().flatten() {
-        let now = pci_device(&azos_pci::placed_now(cfg, f), window, dma_mask);
-        let at = (f.bdf.bus, f.bdf.device, f.bdf.function);
-        hwbus::with(|b| {
-            let h = b.iter()
-                .find(|(_, s)| s.dev.kind == hwbus::BusKind::Pci && (s.dev.pci.bus, s.dev.pci.device, s.dev.pci.function) == at)
-                .filter(|(_, s)| !s.user_settled())
-                .map(|(h, _)| h);
-            h.is_some_and(|h| b.refresh(h, now))
-        });
+const _: () = assert!(azos_pci::CONFIG_VIEW_BYTES as u64 == azos_abi::invoke::DEVICE_CONFIG_BYTES);
+
+/// A page of the kernel's that holds the view of `bdf`'s configuration space, for the life of the kernel.
+#[cfg(feature = "pci")]
+fn config_page<C: azos_pci::ConfigSpace>(cfg: &C, bdf: azos_pci::Bdf) -> Option<u64> {
+    let Some(view) = azos_pci::config_view(cfg, bdf) else {
+        azos_records::kwarn!("[HWBUS] {}: its capability list does not end: ring 3 gets no configuration space", bdf);
+        return None;
+    };
+    let page = azos_mm::pmm::alloc_page().ok()?.as_usize();
+    let at = azos_mm::addr::phys_to_virt(page) as *mut u32;
+    for i in 0..azos_arch::PAGE_SIZE / 4 {
+        // SAFETY: the page was just allocated, is mapped in the kernel's window, and nobody else has it.
+        unsafe { at.add(i).write_volatile(view.get(i).copied().unwrap_or(0)) };
     }
+    Some(page as u64)
 }
 
 /// The driver the native table gives PCI function `f`, if any: the one place
@@ -1357,7 +1501,7 @@ pub(crate) fn pci_bound(f: &azos_pci::FunctionInfo) -> bool {
 
 /// The first function of `funcs` the native table gives to `driver`: for the
 /// boot self-tests' NIC and the RISC-V IOMMU's probe, its only callers.
-#[cfg(all(feature = "pci", any(feature = "boot-selftests", feature = "iommu-riscv")))]
+#[cfg(all(feature = "pci", any(feature = "boot-selftests", feature = "iommu-riscv", feature = "iommu-virtio")))]
 pub(crate) fn function_for<'a>(
     driver: &str,
     funcs: &'a [Option<azos_pci::FunctionInfo>],
@@ -1551,33 +1695,40 @@ pub(crate) fn unbind_rebind(h: hwbus::Handle, driver: &str) -> Result<(), hwbus:
 azos_ktest::ktest_late! {
     fn gpio_two_controllers_serve_one_interface() {
         use azos_devif::{gpio, outcome, Gpio, Out};
-        use azos_drv_gpio::chips::GpioChip;
-        use azos_drv_gpio::expander::EXPANDER;
+        use azos_drv_gpio::chips::chip;
         use azos_syscall::devices::GpioServer;
         const PIN: u32 = 9;
+        // After every controller the firmware describes: 1, or 2 beside QEMU aarch64's PL061.
+        let Some(n) = (1..azos_limits::GPIO_CONTROLLERS as u32).rev().find(|&n| chip(n).is_some()) else {
+            return Err("the soft expander is no controller");
+        };
         let server = |target: &str| {
             azos_devif::parse_target(target).map(|(_, badge)| {
                 GpioServer(azos_syscall::khost::Caller { tid: 0, badge, rights: azos_abi::cap::CapPerms::RW, ep: 0 })
             })
         };
-        let (Some(mut x), Some(board)) = (server("gpio.1.9"), server("gpio.9")) else {
+        let (Some(mut x), Some(board)) = (server(&alloc::format!("gpio.{n}.{PIN}")), server("gpio.9")) else {
             return Err("a gpio spelling names nothing");
         };
         let Some(h) = hwbus::with(|b| b.iter().find(|(_, s)| s.dev.name.as_str() == "gpio-soft").map(|(h, _)| h)) else {
             return Err("the soft expander is not on the bus");
         };
-        if azos_drv_gpio::chips::chip(1).is_none() {
-            return Err("the soft expander is not controller 1");
-        }
         let before = azos_drv_gpio::gpio::gpio_read(PIN);
         if x.set_dir(gpio::DIR_OUTPUT) != Out::ok(()) || x.write(1) != Out::ok(()) || x.read() != Out::ok(1) {
             return Err("the expander's pin was not driven through its capability");
         }
-        if EXPANDER.read(PIN) != Ok(1) {
+        if chip(n).map(|c| c.read(PIN)) != Some(Ok(1)) {
             return Err("the expander's own register does not hold what its capability drove");
         }
         if azos_drv_gpio::gpio::gpio_read(PIN) != before {
-            return Err("a capability on controller 1 changed controller 0's pin");
+            return Err("a capability on the expander changed controller 0's pin");
+        }
+        let Some(mut four) = server(&alloc::format!("gpio.{n}.8-11")) else { return Err("a range of lines names nothing") };
+        if four.set_dir(gpio::DIR_OUTPUT) != Out::ok(()) || four.write(0b0110) != Out::ok(()) || four.read() != Out::ok(0b0110) {
+            return Err("four lines were not driven through one capability");
+        }
+        if four.write(0x10) != Out::err(outcome::BAD_ARGUMENT) || x.read() != Out::ok(1) {
+            return Err("a range took a level for a line it does not name");
         }
         let board_reads = match u32::try_from(before) {
             Ok(v) => Out::ok(v),
@@ -1596,10 +1747,13 @@ azos_ktest::ktest_late! {
         if gone != Out::err(outcome::NO_RESOURCE) {
             return Err("the unbound expander's capability did not answer NO_RESOURCE");
         }
-        if !back || x.write(0) != Out::ok(()) || EXPANDER.read(PIN) != Ok(0) {
-            return Err("the expander did not come back as controller 1");
+        if !back || chip(n).map(|c| c.read(PIN)) != Some(Ok(0)) {
+            return Err("the expander did not come back under its number with its state reset");
         }
-        crate::kprintln!("[KTEST] gpio: two controllers, one interface; controller 1's capability left controller 0 alone");
+        if x.set_dir(gpio::DIR_OUTPUT) != Out::ok(()) || x.write(0) != Out::ok(()) {
+            return Err("the expander is not driven after its rebind");
+        }
+        crate::kprintln!("[KTEST] gpio: two controllers, one interface; controller {}'s capability left controller 0 alone", n);
         Ok(())
     }
 }
@@ -1615,23 +1769,33 @@ fn state_name(s: State) -> &'static str {
         State::Unbound => "unbound",
         State::NotAdmitted => "not-admitted",
         State::Unmatched => "unmatched",
+        State::Leaving => "leaving",
     }
 }
 
-/// The `state` and `driver` nodes of each device the tree lists, by handle.
+/// A device the tree lists, and its nodes that change.
 #[cfg(feature = "inspect")]
-static TREE: azos_sync::SpinLock<[Option<(u32, azos_inspect::NodeId, azos_inspect::NodeId)>; hwbus::MAX_DEVICES]> =
+#[derive(Clone, Copy)]
+struct Listed {
+    h: u32,
+    state: azos_inspect::NodeId,
+    driver: azos_inspect::NodeId,
+    windows: azos_inspect::NodeId,
+}
+
+#[cfg(feature = "inspect")]
+static TREE: azos_sync::SpinLock<[Option<Listed>; hwbus::MAX_DEVICES]> =
     azos_sync::SpinLock::new([None; hwbus::MAX_DEVICES]);
 
-/// Text of up to 48 bytes, made in place.
+/// Text of up to `N` bytes, made in place.
 #[cfg(feature = "inspect")]
-struct Short {
-    b: [u8; 48],
+struct Short<const N: usize = 48> {
+    b: [u8; N],
     n: usize,
 }
 
 #[cfg(feature = "inspect")]
-impl core::fmt::Write for Short {
+impl<const N: usize> core::fmt::Write for Short<N> {
     fn write_str(&mut self, s: &str) -> core::fmt::Result {
         let s = s.as_bytes();
         if self.n + s.len() > self.b.len() {
@@ -1650,17 +1814,38 @@ impl Short {
         let _ = write!(s, "{}", v);
         s
     }
+}
 
+/// Room for a number and a length of up to 13 digits for each of the six BARs a function can have.
+#[cfg(feature = "inspect")]
+const WINDOWS_TEXT: usize = 96;
+
+/// `<number>:<bytes>` of each window ring 3 may map now, separated by spaces.
+#[cfg(feature = "inspect")]
+fn windows_text(bus: &hwbus::Bus, h: hwbus::Handle) -> Short<WINDOWS_TEXT> {
+    let mut all = Short { b: [0; WINDOWS_TEXT], n: 0 };
+    for (n, bytes) in bus.user_windows(h) {
+        let sep = if all.n == 0 { "" } else { " " };
+        // Whole or not at all: a cut length would be another length.
+        if all.write_str(Short::of(format_args!("{sep}{n}:{bytes}")).as_str()).is_err() {
+            break;
+        }
+    }
+    all
+}
+
+#[cfg(feature = "inspect")]
+impl<const N: usize> Short<N> {
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.b[..self.n]).unwrap_or("?")
     }
 }
 
-/// `devices/<handle>/{name, identity, state, driver, base, size, irq}`, one
+/// `devices/<handle>/{name, identity, state, driver, base, windows, irq}`, one
 /// directory per device the bus holds when the tree is built: the handle is
-/// the device's bus number, the identity says what the device is
-/// (`pci:1af4:1041`, `dt:ns16550a`, `virtio:2`). `state` and `driver` are
-/// rewritten at each refresh.
+/// the device's bus handle (its slot and generation), the identity says what the device is
+/// (`pci:1af4:1041`, `dt:ns16550a`, `virtio:2`). `state`, `driver` and `windows`
+/// ([`windows_text`]) are rewritten at each refresh.
 #[cfg(feature = "inspect")]
 pub(crate) fn inspect_build(
     b: &mut azos_inspect::Builder<'_, '_>,
@@ -1670,22 +1855,21 @@ pub(crate) fn inspect_build(
         name: Short,
         ident: Short,
         base: u64,
-        size: u64,
         irq: u32,
     }
     // Copy one device per lock acquisition to keep a full bus table off the kernel stack.
     TREE.lock_irqsave().fill(None);
     let dir = b.dir(root, "devices")?;
     let mut n = 0;
-    for h in 0..hwbus::MAX_DEVICES as u32 {
-        let Some(d) = hwbus::with(|bus| {
-            bus.get(hwbus::Handle(h)).map(|s| Dev {
+    for i in 0..hwbus::MAX_DEVICES {
+        let Some((h, d)) = hwbus::with(|bus| {
+            let h = bus.at(i)?;
+            bus.get(h).map(|s| (h.0, Dev {
                 name: Short::of(s.dev.name.as_str()),
                 ident: Short::of(Ident(&s.dev)),
                 base: s.dev.base,
-                size: s.dev.size,
                 irq: s.dev.irq,
-            })
+            }))
         }) else {
             continue;
         };
@@ -1695,9 +1879,9 @@ pub(crate) fn inspect_build(
         let state = b.string(node, "state", 12, "")?;
         let driver = b.string(node, "driver", 40, "")?;
         b.u64(node, "base", d.base)?;
-        b.u64(node, "size", d.size)?;
+        let windows = b.string(node, "windows", WINDOWS_TEXT, "")?;
         b.u64(node, "irq", d.irq as u64)?;
-        TREE.lock_irqsave()[n] = Some((h, state, driver));
+        TREE.lock_irqsave()[n] = Some(Listed { h, state, driver, windows });
         n += 1;
     }
     Ok(())
@@ -1708,18 +1892,22 @@ pub(crate) fn inspect_build(
 #[cfg(feature = "inspect")]
 pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     // One device at a time, as the tree was built: the listed ones are a
-    // prefix of the table, a handle is its device's slot, and each lock is
-    // held for one entry.
+    // prefix of the table, and each lock is held for one entry.
     let mut bad = 0;
     for i in 0..hwbus::MAX_DEVICES {
-        let Some((h, state, driver)) = TREE.lock_irqsave()[i] else { break };
-        let Some((st, drv)) =
-            hwbus::with(|bus| bus.get(hwbus::Handle(h)).map(|s| (state_name(s.state), Short::of(BindingName(&s.binding)))))
-        else {
+        let Some(at) = TREE.lock_irqsave()[i] else { break };
+        let h = hwbus::Handle(at.h);
+        let Some((st, drv, wins)) = hwbus::with(|bus| {
+            bus.get(h).map(|s| (state_name(s.state), Short::of(BindingName(&s.binding)), windows_text(bus, h)))
+        }) else {
+            bad += w.set_str(at.state, "removed").is_err() as u32;
+            bad += w.set_str(at.driver, "-").is_err() as u32;
+            bad += w.set_str(at.windows, "").is_err() as u32;
             continue;
         };
-        bad += w.set_str(state, st).is_err() as u32;
-        bad += w.set_str(driver, drv.as_str()).is_err() as u32;
+        bad += w.set_str(at.state, st).is_err() as u32;
+        bad += w.set_str(at.driver, drv.as_str()).is_err() as u32;
+        bad += w.set_str(at.windows, wins.as_str()).is_err() as u32;
     }
     bad
 }

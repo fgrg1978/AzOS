@@ -176,14 +176,16 @@ def span(f, name):
     return f"{name} {shift}..{shift + width - 1}"
 
 
-def block_handle_word32(src):
-    f = layout(src, "word32")
+def block_handle_word(src):
+    f = layout(src, "word64")
     classes = src.ev.calc("cap", "CapType::CLASSES")
     if not classes:
         raise Problem("CapType::CLASSES does not resolve")
     class_bits = classes.bit_length() - 1
     return ["| Bits | Field |", "|---|---|",
+            f"| {bits(*f['zero'])} | always 0 |",
             f"| {bits(*f['type'])} | type tag (`CapType`: kind in {f['type'][1] - class_bits} bits, class in {class_bits}) |",
+            f"| {bits(*f['check'])} | check ({f['check'][1]} bits): 0 under the Domain's mask |",
             f"| {bits(*f['generation'])} | generation ({f['generation'][1]} bits, per slot; "
             "restarts after a sweep past `MAX_GENERATION`) |",
             f"| {bits(*f['slot'])} | slot in the task's capability table ({f['slot'][1]} bits) |"]
@@ -195,8 +197,8 @@ def block_handle_words(src):
     if masked is None:
         raise Problem("word64::MASKED_BITS does not resolve")
     rows = [
-        ("`word32`, the current handle layout", ", ".join(span(w32, n) for n in ("type", "generation", "slot"))),
-        ("`word64`", f"{w64['zero'][0]} always 0, {span(w64, 'type')} (in the clear), {span(w64, 'check')}, "
+        ("`word32`, in no kernel", ", ".join(span(w32, n) for n in ("type", "generation", "slot"))),
+        ("`word64` (64-bit kernels)", f"{w64['zero'][0]} always 0, {span(w64, 'type')} (in the clear), {span(w64, 'check')}, "
                      f"{span(w64, 'generation')}, {span(w64, 'slot')}; the Domain's mask covers bits 0..{masked - 1}"),
         ("`micro32` (rv32 micro kernel)", f"{micro['zero'][0]} always 0, {span(micro, 'type')}, "
                                           f"{span(micro, 'generation')}, {span(micro, 'slot')} "
@@ -205,7 +207,7 @@ def block_handle_words(src):
     return ["| Layout | Bits, high to low |", "|---|---|"] + [f"| {a} | {b} |" for a, b in rows]
 
 
-BLOCKS = {"handle-word32": block_handle_word32, "handle-words": block_handle_words}
+BLOCKS = {"handle-word": block_handle_word, "handle-words": block_handle_words}
 
 
 def fmt_claim(old, n):

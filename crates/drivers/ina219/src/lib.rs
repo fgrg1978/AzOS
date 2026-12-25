@@ -8,12 +8,13 @@
 pub mod board;
 pub mod chip;
 
-pub use chip::{Bus, Ina219, INA219_ADDR, INA219_BUS, INA219_POLL_HZ, POWER_DATA_SIZE};
+pub use azos_devif::i2c::Row;
+pub use chip::{Bus, Calibration, Ina219, INA219_POLL_HZ, POWER_DATA_SIZE};
 
 // `SOURCE_HASH` / `SOURCE_MARKER`: fingerprint of this crate's source, printed by each host at start.
 include!(concat!(env!("OUT_DIR"), "/chip_source.rs"));
 
-use azos_devif::powermon::{PowerMon, PowerStats};
+use azos_devif::powermon::{self, PowerMon, PowerStats};
 use azos_devif::{outcome, Out, Sample};
 
 /// Published chip state for `PowerMon`. `acq_ns` is the host clock read right after the first register read behind it.
@@ -29,7 +30,7 @@ impl PowerMon for Monitor<'_> {
         if self.chip.read_power(&mut rec) != POWER_DATA_SIZE {
             return Out::err(outcome::NOT_READY);
         }
-        Out::ok(Sample::new(&rec, 0, self.acq_ns))
+        Out::ok(powermon::sample(&rec, self.acq_ns))
     }
 
     fn stats(&mut self) -> Out<PowerStats> {

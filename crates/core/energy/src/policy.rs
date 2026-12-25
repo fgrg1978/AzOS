@@ -50,35 +50,35 @@ impl Refusal {
     }
 }
 
-/// Which setter a record is about, as its `POWER_OP_POLICY_*` number.
+/// Which setter a record is about, as its `POLICY_SETTER_*` number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Op {
     /// [`Policy::set_governor`].
-    Governor = POWER_OP_POLICY_GOVERNOR as u8,
+    Governor = POLICY_SETTER_GOVERNOR as u8,
     /// [`Policy::set_opp_range`].
-    OppRange = POWER_OP_POLICY_OPP_RANGE as u8,
+    OppRange = POLICY_SETTER_OPP_RANGE as u8,
     /// [`Policy::set_headroom`].
-    Headroom = POWER_OP_POLICY_HEADROOM as u8,
+    Headroom = POLICY_SETTER_HEADROOM as u8,
     /// [`Policy::set_rate_limit`].
-    RateLimit = POWER_OP_POLICY_RATE_LIMIT as u8,
+    RateLimit = POLICY_SETTER_RATE_LIMIT as u8,
     /// [`Policy::set_idle_depth`].
-    IdleDepth = POWER_OP_POLICY_IDLE_DEPTH as u8,
+    IdleDepth = POLICY_SETTER_IDLE_DEPTH as u8,
     /// [`Policy::set_power_cap`].
-    PowerCap = POWER_OP_POLICY_POWER_CAP as u8,
+    PowerCap = POLICY_SETTER_POWER_CAP as u8,
     /// [`Policy::set_parked`].
-    Park = POWER_OP_POLICY_PARK as u8,
+    Park = POLICY_SETTER_PARK as u8,
     /// [`Policy::set_qos_domains`].
-    QosDomains = POWER_OP_POLICY_QOS_DOMAINS as u8,
+    QosDomains = POLICY_SETTER_QOS_DOMAINS as u8,
     /// [`Policy::report_battery`].
-    Battery = POWER_OP_POLICY_BATTERY as u8,
+    Battery = POLICY_SETTER_BATTERY as u8,
 }
 
 /// Refusal records kept (the most recent).
 pub const LOG_LEN: usize = 8;
 /// Governor value as stored.
 const GOV_FIXED: u8 = 0;
-const GOV_SCHEDUTIL: u8 = 1;
+const GOV_SCHEDUTIL: u8 = POLICY_GOV_SCHEDUTIL_REFUSED as u8;
 const GOV_DEADLINE: u8 = 2;
 /// "No cap" / "no limit" in the 8-bit fields.
 pub const NONE_U8: u8 = u8::MAX;
@@ -139,7 +139,7 @@ pub struct Policy {
     power_cap_mw: [AtomicU32; MAX_DOMAINS],
     power_cap_opp: [AtomicU8; MAX_DOMAINS],
     parked: AtomicU64,
-    qos_domains: [AtomicU8; QOS_CLASSES],
+    qos_domains: [AtomicU32; QOS_CLASSES],
     rows: [AtomicU32; POLICY_DEGRADE_ROWS_MAX],
     soc_pct: AtomicU8,
     level: AtomicU8,
@@ -156,7 +156,7 @@ pub struct Policy {
     floor_wins: AtomicU32,
     by_reason: [AtomicU32; POLICY_REFUSED_COUNT],
     log: [AtomicU64; LOG_LEN],
-    log_hi: [AtomicU32; LOG_LEN],
+    log_rest: [AtomicU64; LOG_LEN],
 }
 
 impl Policy {
@@ -172,7 +172,7 @@ impl Policy {
             power_cap_mw: [const { AtomicU32::new(0) }; MAX_DOMAINS],
             power_cap_opp: [const { AtomicU8::new(NONE_U8) }; MAX_DOMAINS],
             parked: AtomicU64::new(0),
-            qos_domains: [const { AtomicU8::new(u8::MAX) }; QOS_CLASSES],
+            qos_domains: [const { AtomicU32::new(u32::MAX) }; QOS_CLASSES],
             rows: [const { AtomicU32::new(0) }; POLICY_DEGRADE_ROWS_MAX],
             soc_pct: AtomicU8::new(NONE_U8),
             level: AtomicU8::new(0),
@@ -189,7 +189,7 @@ impl Policy {
             floor_wins: AtomicU32::new(0),
             by_reason: [const { AtomicU32::new(0) }; POLICY_REFUSED_COUNT],
             log: [const { AtomicU64::new(0) }; LOG_LEN],
-            log_hi: [const { AtomicU32::new(0) }; LOG_LEN],
+            log_rest: [const { AtomicU64::new(0) }; LOG_LEN],
         }
     }
 
@@ -256,8 +256,8 @@ impl Policy {
         self.parked.load(Relaxed)
     }
     /// Domains QoS class `class` may be placed on. Until a mapping is set, that is every domain.
-    pub fn qos_domains(&self, class: usize) -> u8 {
-        self.qos_domains.get(class).map_or(u8::MAX, |m| m.load(Relaxed))
+    pub fn qos_domains(&self, class: usize) -> u32 {
+        self.qos_domains.get(class).map_or(u32::MAX, |m| m.load(Relaxed))
     }
     /// The topology's degrade rows, in file order.
     pub fn degrade_rows(&self) -> impl Iterator<Item = DegradeRow> + '_ {
@@ -315,7 +315,7 @@ impl Policy {
     pub fn floor_wins(&self) -> u32 {
         self.floor_wins.load(Relaxed)
     }
-    /// Refusal `i` back from the newest (0 is the latest). Layout is `op << 56 | reason << 48 | seq << 32 | arg`. 0 means there is no such record.
+    /// Refusal `i` back from the newest (0 is the latest). Layout is `setter << 56 | reason << 48 | seq << 32 | first argument`. 0 means there is no such record.
     pub fn refusal(&self, i: usize) -> u64 {
         let n = self.refused.load(Relaxed) as usize;
         if i >= n.min(LOG_LEN) {
@@ -324,24 +324,28 @@ impl Policy {
         self.log[(n - 1 - i) % LOG_LEN].load(Relaxed)
     }
 
-    /// Bits 63..32 of the argument of the `i`-th most recent refusal record.
-    pub fn refusal_arg_hi(&self, i: usize) -> u32 {
+    /// The other arguments of that call (`POLICY_STATS_LOG_REST_BASE`).
+    pub fn refusal_rest(&self, i: usize) -> u64 {
         let n = self.refused.load(Relaxed) as usize;
         if i >= n.min(LOG_LEN) {
             return 0;
         }
-        self.log_hi[(n - 1 - i) % LOG_LEN].load(Relaxed)
+        self.log_rest[(n - 1 - i) % LOG_LEN].load(Relaxed)
     }
 
-    /// State word `sel` (`POLICY_STATE_*`). `None` when `sel` is unknown. `cur_opp(d)` is the OPP last recorded for domain `d`, or 255 before the first decision.
+    /// State word `sel` (`POLICY_STATE_*`, or a `policy_sel`). `None` when `sel` is unknown. `cur_opp(d)` is the OPP last recorded for domain `d`, or 255 before the first decision.
     pub fn state_word(
         &self,
         m: &EnergyModel,
         mode: EnergyMode,
         cur_opp: impl Fn(usize) -> u8,
-        sel: u64,
+        sel: u32,
     ) -> Option<u64> {
-        Some(match sel {
+        let (kind, unit, index) = policy_sel_parts(sel);
+        if kind != 0 {
+            return self.numbered_word(m, cur_opp, kind, unit as usize, index as usize);
+        }
+        Some(match u64::from(sel) {
             POLICY_STATE_MODE => match mode {
                 EnergyMode::Performance => 0,
                 EnergyMode::Balanced => 1,
@@ -352,7 +356,6 @@ impl Policy {
             POLICY_STATE_HEADROOM => self.headroom_pct() as u64,
             POLICY_STATE_RATE_LIMIT => self.rate_limit_us() as u64,
             POLICY_STATE_IDLE_DEPTH => self.idle_depth() as u64,
-            POLICY_STATE_PARKED => self.parked(),
             POLICY_STATE_BATTERY => {
                 self.soc_pct() as u64
                     | (self.level() as u64) << 8
@@ -361,44 +364,48 @@ impl Policy {
                     | (self.stale() as u64) << 32
                     | (self.reserve_pct() as u64) << 40
             }
-            s if (POLICY_STATE_BATTERY_ROW_BASE..POLICY_STATE_BATTERY_ROW_BASE + POLICY_DEGRADE_ROWS_MAX as u64)
-                .contains(&s) =>
-            {
-                let r = self.degrade_rows().nth((s - POLICY_STATE_BATTERY_ROW_BASE) as usize)?;
-                r.level as u64 | (r.battery_pct as u64) << 8 | (r.clear_pct as u64) << 16
-            }
-            s if (POLICY_STATE_QOS_BASE..POLICY_STATE_QOS_BASE + QOS_CLASSES as u64).contains(&s) => {
-                self.qos_domains((s - POLICY_STATE_QOS_BASE) as usize) as u64
-            }
-            s if (POLICY_STATE_POWER_CAP_BASE..POLICY_STATE_POWER_CAP_BASE + MAX_DOMAINS as u64).contains(&s) => {
-                let di = (s - POLICY_STATE_POWER_CAP_BASE) as usize;
-                m.domains().get(di)?;
-                self.power_cap(di).0 as u64
-            }
-            s if (POLICY_STATE_CPUS_BASE..POLICY_STATE_CPUS_BASE + MAX_DOMAINS as u64).contains(&s) => {
-                m.domains().get((s - POLICY_STATE_CPUS_BASE) as usize)?.cpus as u64
-            }
-            s if (POLICY_STATE_OPP_BASE..POLICY_STATE_OPP_BASE + MAX_DOMAINS as u64 * POLICY_STATE_OPP_STRIDE)
-                .contains(&s) =>
-            {
-                let k = s - POLICY_STATE_OPP_BASE;
-                let d = m.domains().get((k / POLICY_STATE_OPP_STRIDE) as usize)?;
-                let o = d.opps().get((k % POLICY_STATE_OPP_STRIDE) as usize)?;
-                o.power_mw as u64 | (o.capacity as u64) << 32
-            }
-            s if (POLICY_STATE_DOMAIN_BASE..POLICY_STATE_DOMAIN_BASE + MAX_DOMAINS as u64).contains(&s) => {
-                let di = (s - POLICY_STATE_DOMAIN_BASE) as usize;
-                let d = m.domains().get(di)?;
-                let (lo, hi) = self.opp_range(di);
-                d.opps().len() as u64
-                    | (cur_opp(di) as u64) << 8
+            _ => return None,
+        })
+    }
+
+    fn numbered_word(
+        &self, m: &EnergyModel, cur_opp: impl Fn(usize) -> u8, kind: u32, unit: usize, index: usize,
+    ) -> Option<u64> {
+        // A set word past the ones the model has is empty, not unknown: the whole set is `POWER_CPU_WORDS` long.
+        let word = |set: u64| match index {
+            0 => Some(set),
+            i if i < POWER_CPU_WORDS as usize => Some(0),
+            _ => None,
+        };
+        let first = |v: u64| (index == 0).then_some(v);
+        match kind {
+            POLICY_SEL_DOMAIN => {
+                let d = m.domains().get(unit)?;
+                let (lo, hi) = self.opp_range(unit);
+                first(d.opps().len() as u64
+                    | (cur_opp(unit) as u64) << 8
                     | (lo as u64) << 16
                     | (hi as u64) << 24
                     | (governor::safety_floor_opp(d) as u64) << 32
-                    | (d.idle_states().len() as u64) << 40
+                    | (d.idle_states().len() as u64) << 40)
             }
-            _ => return None,
-        })
+            POLICY_SEL_CPUS => word(m.domains().get(unit)?.cpus),
+            POLICY_SEL_OPP => {
+                let o = m.domains().get(unit)?.opps().get(index)?;
+                Some(o.power_mw as u64 | (o.capacity as u64) << 32)
+            }
+            POLICY_SEL_POWER_CAP => {
+                m.domains().get(unit)?;
+                first(self.power_cap(unit).0 as u64)
+            }
+            POLICY_SEL_QOS if unit < QOS_CLASSES => word(self.qos_domains(unit) as u64),
+            POLICY_SEL_BATTERY_ROW => {
+                let r = self.degrade_rows().nth(unit)?;
+                first(r.level as u64 | (r.battery_pct as u64) << 8 | (r.clear_pct as u64) << 16)
+            }
+            POLICY_SEL_PARKED if unit == 0 => word(self.parked()),
+            _ => None,
+        }
     }
 
     /// Statistics word `sel` (`POLICY_STATS_*`). `None` when `sel` is unknown. `evals` and `changes` are kept by the scheduler, not here.
@@ -415,8 +422,8 @@ impl Policy {
             s if (POLICY_STATS_LOG_BASE..POLICY_STATS_LOG_BASE + LOG_LEN as u64).contains(&s) => {
                 self.refusal((s - POLICY_STATS_LOG_BASE) as usize)
             }
-            s if (POLICY_STATS_LOG_HI_BASE..POLICY_STATS_LOG_HI_BASE + LOG_LEN as u64).contains(&s) => {
-                self.refusal_arg_hi((s - POLICY_STATS_LOG_HI_BASE) as usize) as u64
+            s if (POLICY_STATS_LOG_REST_BASE..POLICY_STATS_LOG_REST_BASE + LOG_LEN as u64).contains(&s) => {
+                self.refusal_rest((s - POLICY_STATS_LOG_REST_BASE) as usize)
             }
             s if (POLICY_STATS_BY_REASON_BASE..POLICY_STATS_BY_REASON_BASE + POLICY_REFUSED_COUNT as u64)
                 .contains(&s) =>
@@ -427,7 +434,7 @@ impl Policy {
         })
     }
 
-    fn done(&self, op: Op, arg: u64, r: Result<(), Refusal>) -> Result<(), Refusal> {
+    fn done(&self, op: Op, first: u32, rest: u64, r: Result<(), Refusal>) -> Result<(), Refusal> {
         match r {
             Ok(()) => {
                 self.applied.fetch_add(1, Relaxed);
@@ -439,9 +446,9 @@ impl Policy {
                     let rec = (op as u64) << 56
                         | (why as u64) << 48
                         | ((n as u64) & 0xFFFF) << 32
-                        | (arg & 0xFFFF_FFFF);
+                        | first as u64;
                     self.log[n as usize % LOG_LEN].store(rec, Relaxed);
-                    self.log_hi[n as usize % LOG_LEN].store((arg >> 32) as u32, Relaxed);
+                    self.log_rest[n as usize % LOG_LEN].store(rest, Relaxed);
                 }
             }
         }
@@ -465,7 +472,7 @@ impl Policy {
                 _ => Err(Refusal::Governor),
             }
         };
-        self.done(Op::Governor, gov as u64, r)
+        self.done(Op::Governor, gov, 0, r)
     }
 
     /// Restrict domain `domain` to OPPs `min..=max`. `admitted_ppm` is the real-time density on that domain's busiest hart.
@@ -477,8 +484,6 @@ impl Policy {
         max: u32,
         admitted_ppm: u32,
     ) -> Result<(), Refusal> {
-        // Packed in the `POWER_OP_POLICY_OPP_RANGE` argument layout.
-        let arg = (domain & 0xFF) | (min & 0xFF) << 8 | (max & 0xFF) << 16;
         let r = (|| {
             if !model.is_present() {
                 return Err(Refusal::NoModel);
@@ -499,7 +504,7 @@ impl Policy {
             self.opp_max[domain as usize].store(max as u8, Relaxed);
             Ok(())
         })();
-        self.done(Op::OppRange, arg as u64, r)
+        self.done(Op::OppRange, domain, (max as u64) << 32 | min as u64, r)
     }
 
     /// Set the schedutil headroom, percent.
@@ -510,7 +515,7 @@ impl Policy {
         } else {
             Err(Refusal::Headroom)
         };
-        self.done(Op::Headroom, pct as u64, r)
+        self.done(Op::Headroom, pct, 0, r)
     }
 
     /// Set the shortest interval between governor evaluations, microseconds.
@@ -521,7 +526,7 @@ impl Policy {
         } else {
             Err(Refusal::RateLimit)
         };
-        self.done(Op::RateLimit, us as u64, r)
+        self.done(Op::RateLimit, us, 0, r)
     }
 
     /// Limit idle to states `0..=depth`. [`POLICY_IDLE_UNLIMITED`] clears the limit. Refused when `depth` is past every listed state.
@@ -538,12 +543,11 @@ impl Policy {
             self.idle_depth.store(depth as u8, Relaxed);
             Ok(())
         };
-        self.done(Op::IdleDepth, depth as u64, r)
+        self.done(Op::IdleDepth, depth, 0, r)
     }
 
     /// Cap domain `domain` at `mw` milliwatts. 0 clears the cap. The highest OPP that fits is a ceiling beside the range, and the floors still win. Refused when even the slowest OPP costs more, or when that OPP is below the WCET OPP (I6) or the admitted real-time floor (I1).
     pub fn set_power_cap(&self, model: &EnergyModel, domain: u32, mw: u32, admitted_ppm: u32) -> Result<(), Refusal> {
-        let arg = (domain & 0xFF) | mw << 8;
         let r = (|| {
             if !model.is_present() {
                 return Err(Refusal::NoModel);
@@ -573,16 +577,21 @@ impl Policy {
             self.power_cap_opp[domain as usize].store(opp, Relaxed);
             Ok(())
         })();
-        self.done(Op::PowerCap, arg as u64, r)
+        self.done(Op::PowerCap, domain, mw as u64, r)
     }
 
-    /// Park `mask` (bit n is CPU n) and unpark the rest. Parked CPUs are left out of EAS wake placement. They may idle as deep as real-time slack allows. `find_best_cpu` and the fair balancer ignore the mask, so work already queued there stays. With EAS off, nothing is steered away. Taking a CPU offline is hotplug (`Rule::CpuHotplug`).
+    /// Park `bits` of word `word` of the CPUs (bit n is CPU `64 * word + n`) and unpark the rest of that word. Parked CPUs are left out of EAS wake placement. They may idle as deep as real-time slack allows. `find_best_cpu` and the fair balancer ignore the mask, so work already queued there stays. With EAS off, nothing is steered away. Taking a CPU offline is hotplug (`Rule::CpuHotplug`).
     /// Refused for CPU 0 (the watchdog), a CPU outside the model, the last CPU of a domain, or a CPU with admitted real-time work (I1). `admitted_ppm[c]` is the density on CPU `c`.
-    pub fn set_parked(&self, model: &EnergyModel, mask: u64, admitted_ppm: &[u32]) -> Result<(), Refusal> {
+    pub fn set_parked(&self, model: &EnergyModel, word: u32, bits: u64, admitted_ppm: &[u32]) -> Result<(), Refusal> {
         let r = (|| {
             if !model.is_present() {
                 return Err(Refusal::NoModel);
             }
+            // The model's CPUs are all in the first word.
+            if word != 0 {
+                return if bits == 0 { Ok(()) } else { Err(Refusal::Park) };
+            }
+            let mask = bits;
             let covered = model.domains().iter().fold(0u64, |a, d| a | d.cpus);
             if mask & 1 != 0 || mask & !covered != 0 {
                 return Err(Refusal::Park);
@@ -598,18 +607,17 @@ impl Policy {
             self.parked.store(mask, Relaxed);
             Ok(())
         })();
-        self.done(Op::Park, mask, r)
+        self.done(Op::Park, word, bits, r)
     }
 
-    /// QoS class `class` may be placed only on domains in `domains` (bit d is domain d). Only wake placement reads this. Refused for an unknown class, an empty mask, a bit past the last domain, or default or latency missing the fastest domain.
-    pub fn set_qos_domains(&self, model: &EnergyModel, class: u32, domains: u32) -> Result<(), Refusal> {
-        let arg = (class & 0xFF) | domains << 8;
+    /// Among the domains of word `word`, QoS class `class` may be placed only on those in `bits` (bit n is domain `64 * word + n`). Only wake placement reads this. Refused for an unknown class, an empty mask, a bit past the last domain, or default or latency missing the fastest domain.
+    pub fn set_qos_domains(&self, model: &EnergyModel, class: u32, word: u32, bits: u64) -> Result<(), Refusal> {
         let r = (|| {
             if !model.is_present() {
                 return Err(Refusal::NoModel);
             }
             let n = model.domains().len();
-            if class as usize >= QOS_CLASSES || domains == 0 || domains >> n != 0 {
+            if class as usize >= QOS_CLASSES || word != 0 || bits == 0 || bits >> n != 0 {
                 return Err(Refusal::Qos);
             }
             let fastest = model
@@ -620,18 +628,17 @@ impl Policy {
                 .map_or(0, |(i, _)| i);
             let must_reach = class as u64 == azos_abi::syscall_nr::QOS_DEFAULT as u64
                 || class as u64 == azos_abi::syscall_nr::QOS_LATENCY as u64;
-            if must_reach && domains & (1 << fastest) == 0 && !cfg!(feature = "pl-limit-canary") {
+            if must_reach && bits & (1 << fastest) == 0 && !cfg!(feature = "pl-limit-canary") {
                 return Err(Refusal::Qos);
             }
-            self.qos_domains[class as usize].store(domains as u8, Relaxed);
+            self.qos_domains[class as usize].store(bits as u32, Relaxed);
             Ok(())
         })();
-        self.done(Op::QosDomains, arg as u64, r)
+        self.done(Op::QosDomains, class, bits, r)
     }
 
     /// Charge in percent, and the degrade level the service holds. Returns the level change, or `None` when the level did not move. Refused above 100%, when no row was declared, or for a level the rows do not name (0 is always allowed) or lighter than they require. At or below the reserve, the reserve hold comes on. After an accepted report, call [`Policy::battery_alive`].
     pub fn report_battery(&self, soc_pct: u32, level: u32) -> Result<Option<LevelChange>, Refusal> {
-        let arg = (soc_pct & 0xFF) | level << 8;
         let known = level == 0 || self.degrade_rows().any(|r| r.level as u32 == level);
         let verdict = if self.degrade_rows().next().is_none()
             || soc_pct > 100
@@ -642,7 +649,7 @@ impl Policy {
         } else {
             Ok(())
         };
-        self.done(Op::Battery, arg as u64, verdict)?;
+        self.done(Op::Battery, soc_pct, level as u64, verdict)?;
         let held = soc_pct <= self.reserve_pct() as u32 && !cfg!(feature = "pl-reserve-canary");
         self.soc_pct.store(soc_pct as u8, Relaxed);
         if held && !self.reserve_charge.swap(true, Relaxed) {

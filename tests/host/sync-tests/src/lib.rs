@@ -556,6 +556,26 @@ mod qsbr_tests {
         assert_eq!(callback_cpu(4, 0b0001, |c| c != 1), Some(2));
     }
 
+    /// Every CPU real-time: each Kconfig value has its answer, and a CPU outside the set leaves nothing to decide.
+    #[test]
+    fn every_cpu_real_time_refuse_watch_or_warn() {
+        use crate::qsbr_core::{all_rt_plan, AllRt, AllRtPlan};
+        let all = |_c: usize| true;
+        let no_zero = |c: usize| c != 0;
+        assert_eq!(AllRt::of_kconfig(true, false), AllRt::Refuse);
+        assert_eq!(AllRt::of_kconfig(false, true), AllRt::Watch);
+        assert_eq!(AllRt::of_kconfig(false, false), AllRt::Warn);
+        for p in [AllRt::Refuse, AllRt::Watch, AllRt::Warn] {
+            assert_eq!(all_rt_plan(p, 4, 0b0111, all), AllRtPlan::Outside(3), "{p:?}");
+        }
+        assert_eq!(all_rt_plan(AllRt::Refuse, 4, 0b1111, all), AllRtPlan::Kept(0));
+        assert_eq!(all_rt_plan(AllRt::Refuse, 4, 0b1110, no_zero), AllRtPlan::Kept(1));
+        assert_eq!(all_rt_plan(AllRt::Watch, 4, 0b1111, all), AllRtPlan::Watch(0));
+        assert_eq!(all_rt_plan(AllRt::Warn, 4, 0b1111, all), AllRtPlan::Warn);
+        assert_eq!(all_rt_plan(AllRt::Refuse, 1, 0b1, all), AllRtPlan::Kept(0), "one CPU is the system's");
+        assert_eq!(all_rt_plan(AllRt::Refuse, 2, 0, |_| false), AllRtPlan::Warn, "no possible CPU");
+    }
+
     /// D10 (b): the build-time RT set is the cluster (cut so a CPU stays
     /// outside) plus the explicit bits, and `isolcpus` joins at boot; the
     /// callback task then sits outside all of it.
@@ -627,6 +647,8 @@ mod lockdep_cycles;
 
 #[cfg(test)]
 mod lockdep_tests {
+    mod user_window;
+
     use super::lockdep::*;
     use core::panic::Location;
 
@@ -683,6 +705,21 @@ mod lockdep_tests {
         assert!(line.starts_with("lockdep: IrqSave guard released with interrupts on"), "{line}");
         let r = irqsave_out_of_order(true, &[], 0x100).expect("reported though the stack lost the entry");
         assert_eq!(r.held.key, 0);
+    }
+
+    #[test]
+    fn sleep_checks_keep_their_order() {
+        let (cs, cm) = (class(Kind::Spin), class(Kind::Mutex));
+        let here = Held { site: Some(Location::caller()), ..Held::EMPTY };
+        let calm = SleepCtx { in_isr: false, window: false, irqs_on: true, device: false };
+        let what = |c, held: &[Held]| sleep_check(c, held, here).map(|r| r.what);
+        let (spin, mutex) = (held(&cs, 1), Held { kind: Kind::Mutex, ..held(&cm, 2) });
+        assert_eq!(what(SleepCtx { in_isr: true, window: true, ..calm }, &[spin]), Some(What::SleepInIrq));
+        assert_eq!(what(SleepCtx { irqs_on: false, ..calm }, &[mutex, spin]), Some(What::SleepUnderSpin));
+        assert_eq!(what(SleepCtx { irqs_on: false, ..calm }, &[mutex]), Some(What::SleepIrqsOff));
+        assert_eq!(what(SleepCtx { device: true, ..calm }, &[mutex]), Some(What::MutexAcrossDeviceWait));
+        assert_eq!(what(calm, &[mutex]), None, "a Mutex may be held over a sleep that is not a device's");
+        assert_eq!(what(calm, &[Held { irq_ctx: true, ..spin }]), None);
     }
 
     #[test]
@@ -2119,7 +2156,7 @@ mod tests {
     // true by then it is a lost wake. A board boot reads the counters; these
     // tests pin what is counted and what is not.
 
-    use super::waitqueue::Slept;
+    use super::waitqueue::{Slept, WaitQueue};
     use super::waitstat::{self, Site};
     use core::sync::atomic::AtomicU64;
 
@@ -2155,13 +2192,9 @@ mod tests {
         }
     }
 
-    fn timed_wake(tid: u32) {
-        TIMED_WOKEN.store(tid, Ordering::SeqCst);
-    }
+    fn timed_wake(tid: u32) { TIMED_WOKEN.store(tid, Ordering::SeqCst); }
 
-    fn plain_wake(tid: u32) {
-        PLAIN_WOKEN.store(tid, Ordering::SeqCst);
-    }
+    fn plain_wake(tid: u32) { PLAIN_WOKEN.store(tid, Ordering::SeqCst); }
 
     /// Run one `wait_if_for` as task 9 on `WQ_TIMED` under `Site::Claim` and
     /// return how much `(expired, lost)` grew.
@@ -2229,6 +2262,8 @@ mod tests {
         let _g = guard();
         assert_eq!(timed_sleep(DOES_EVENT, 2), (0, 0));
     }
+
+    include!("full_queue.rs");
 
     /// The condition is re-checked once the sleeper is listed: an event that
     /// came first means no block at all.

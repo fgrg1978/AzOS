@@ -8,6 +8,7 @@ pub mod authorize;
 pub mod boot;
 pub mod decode;
 pub mod driver;
+pub mod guard;
 pub mod report;
 pub mod ring3;
 pub mod usage;

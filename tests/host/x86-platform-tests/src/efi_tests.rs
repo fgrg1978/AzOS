@@ -266,6 +266,61 @@ fn smbios64_can_be_above_4gib() {
     assert!(efi::firmware_range(&m, STRIDE, base, 24, u64::MAX));
 }
 
+/// Mutations: drop the signature-type check (an MBR disk's signature is then taken for a GUID), or the root bridge's UID.
+#[test]
+fn device_path_names_the_partition() {
+    let node = |ty: u8, sub: u8, body: &[u8]| {
+        let mut n = vec![ty, sub];
+        n.extend(((body.len() + 4) as u16).to_le_bytes());
+        n.extend_from_slice(body);
+        n
+    };
+    let disk = |signature: [u8; 16], kind: u8| {
+        let mut b = vec![0u8; 38];
+        b[20..36].copy_from_slice(&signature);
+        (b[36], b[37]) = (kind, kind);
+        node(4, 1, &b)
+    };
+    let from = |root: u8, nodes: &[Vec<u8>]| {
+        let mut p = node(2, 1, &[0xD0, 0x41, 0x03, 0x0A, root, 0, 0, 0]);
+        p.extend(nodes.concat());
+        p.extend(node(0x7f, 0xff, &[]));
+        p
+    };
+    // One PCI step, function 1 of device 3, before the rest.
+    let pci = |function: u8, device: u8| node(1, 1, &[function, device]);
+    let path = |nodes: &[Vec<u8>]| from(0, &[vec![pci(1, 3)], nodes.to_vec()].concat());
+    let named = |p: Vec<u8>| efi::path_partition(|i| p[i]);
+    let guid = [7u8; 16];
+    let at = |steps: &[[u8; 2]]| {
+        let mut b = efi::BootPath { partition: guid, steps: steps.len() as u32, ..Default::default() };
+        b.pci[..steps.len()].copy_from_slice(steps);
+        Some(b)
+    };
+    assert_eq!(named(path(&[disk(guid, 2)])), at(&[[3, 1]]), "device, then function");
+    assert_eq!(named(path(&[pci(0, 2), node(3, 23, &[0; 12]), disk(guid, 2)])), at(&[[3, 1], [2, 0]]), "behind a bridge");
+    // A SATA disk: its HBA port, unless a port multiplier is in between.
+    let sata = |port: u16, multiplier: u16| node(3, 0x12, &[port.to_le_bytes(), multiplier.to_le_bytes(), [0, 0]].concat());
+    let port = |s: Vec<u8>| named(path(&[s, disk(guid, 2)])).map(|b| b.sata);
+    assert_eq!(port(sata(4, 0xFFFF)), Some(5));
+    assert_eq!(port(sata(4, 1)), Some(0));
+    assert_eq!(port(sata(0xFFFF, 0xFFFF)), Some(0));
+    // The partition is named even where the way to the disk cannot be followed.
+    let steps = |p| named(p).map(|b| (b.partition, b.steps));
+    assert_eq!(steps(from(1, &[pci(1, 3), disk(guid, 2)])), Some((guid, 0)), "another root bridge");
+    assert_eq!(steps(from(0, &[disk(guid, 2)])), Some((guid, 0)), "no PCI step");
+    assert_eq!(steps(path(&[pci(0, 0), pci(0, 0), pci(0, 0), pci(0, 0), disk(guid, 2)])), Some((guid, 0)), "a path cut short would lead elsewhere");
+    assert_eq!(named(path(&[disk(guid, 2), node(4, 4, &[0; 6])])), at(&[[3, 1]]), "a file after it");
+    assert_eq!(named(path(&[disk(guid, 1)])), None, "an MBR signature");
+    assert_eq!(named(path(&[disk([0; 16], 2)])), None);
+    assert_eq!(named(path(&[node(3, 11, &[0; 33])])), None, "a network boot");
+    assert_eq!(named(vec![4, 1, 0, 0]), None, "a node with no length does not loop");
+    // The end is the end: nothing behind it is read.
+    let mut p = path(&[]);
+    p.extend(disk(guid, 2));
+    assert_eq!(named(p), None);
+}
+
 #[test]
 fn unreadable_secure_boot_is_unknown() {
     use efi::SecureBootState;

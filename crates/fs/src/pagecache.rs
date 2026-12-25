@@ -120,7 +120,7 @@ pub fn backing_of(fs: &'static dyn FileSystem) -> Option<&'static FsPageBacking>
 /// Page-cache source of open descriptor `fd`, or `None` when the cache cannot serve it.
 /// A device is not addressable that way. A non-streaming inode is a whole-file proxy rewritten on close, and a cache beside it would corrupt the file.
 pub fn page_source<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<PageSource> {
-    let (b, opened_for_write) = vfs::fd_file_backing(table, fd)?;
+    let (b, rewrites) = vfs::fd_file_backing(table, fd)?;
     let fs = b.fs?;
     if !b.streaming || !fs.page_cached() || b.key == vfs::GONE_KEY {
         return None;
@@ -129,6 +129,6 @@ pub fn page_source<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<PageS
         backing: backing_of(fs)?,
         key: FsPageBacking::page_key(&b.key),
         size: b.size,
-        writable: opened_for_write && !b.ro_stream,
+        writable: rewrites && !b.ro_stream,
     })
 }

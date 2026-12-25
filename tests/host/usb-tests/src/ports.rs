@@ -81,6 +81,49 @@ fn a_failure_backs_the_port_off_and_the_connection_is_tried_again_after_it() {
     assert_eq!(rig.usb.devices().count(), 1);
 }
 
+/// Nobody pulls a disk out because its first answer was late.
+#[test]
+fn failed_enumeration_is_tried_again() {
+    let mut rig = Rig::new();
+    let h = hub_device(false, 4, 3, false);
+    rig.hw.attach_root(2, h.clone());
+    rig.settle();
+    let late = [keyboard(), stick()];
+    for d in &late {
+        d.borrow_mut().nak_requests.push(DEVICE_GET);
+    }
+    rig.hw.attach_root(1, late[0].clone());
+    rig.hw.hub_attach(&h, 1, late[1].clone());
+    while rig.usb.stats().failed < 2 {
+        rig.run(1);
+    }
+    for d in &late {
+        d.borrow_mut().nak_requests.clear();
+    }
+    rig.settle();
+    assert_eq!(rig.usb.devices().count(), 3);
+    assert!(rig.hw.fault().is_none(), "{:?}", rig.hw.fault());
+}
+
+#[test]
+fn deaf_device_has_three_attempts() {
+    for below in [false, true] {
+        let mut rig = Rig::new();
+        let deaf = keyboard();
+        deaf.borrow_mut().nak_requests.push(DEVICE_GET);
+        if below {
+            let h = hub_device(false, 4, 3, false);
+            rig.hw.attach_root(1, h.clone());
+            rig.settle();
+            rig.hw.hub_attach(&h, 1, deaf);
+        } else {
+            rig.hw.attach_root(1, deaf);
+        }
+        rig.run(20_000);
+        assert_eq!(rig.usb.stats().failed, 3, "below a hub: {below}");
+    }
+}
+
 #[test]
 fn a_hub_port_that_keeps_failing_is_left_alone_too() {
     let mut rig = Rig::new();
@@ -219,6 +262,58 @@ fn without_the_ban_a_device_that_wears_out_its_driver_comes_back_at_once() {
     rig.settle();
     assert_eq!(rig.usb.devices().count(), 1);
     assert_eq!(rig.usb.stats().misbehaved, 0);
+}
+
+fn wear_out(rig: &mut Rig, dev: &DevRef) -> bool {
+    let claim = rig.claim(rig.slot_of(dev), 0);
+    let again = rig.usb.start_over(claim);
+    rig.settle();
+    again
+}
+
+/// Its driver gave up on it. It loses the driver, and comes back as a new device without being touched.
+#[test]
+fn given_up_device_is_reset() {
+    for ban in [false, true] {
+        for below in [false, true] {
+            let mut rig = Rig::new();
+            let d = rig.add_driver(azos_usb::class::Match::interface_class(3), true);
+            rig.usb.set_fault_ban(ban);
+            let kb = keyboard();
+            if below {
+                let h = hub_device(false, 4, 3, false);
+                rig.hw.attach_root(1, h.clone());
+                rig.settle();
+                rig.hw.hub_attach(&h, 2, kb.clone());
+            } else {
+                rig.hw.attach_root(1, kb.clone());
+            }
+            rig.settle();
+            for n in 1..STRIKES {
+                assert!(wear_out(&mut rig, &kb), "reset {n}");
+                assert_eq!((rig.driver(d).detached.len(), rig.driver(d).attached.len()), (n, n + 1));
+            }
+            assert!(!wear_out(&mut rig, &kb), "a device that never works is not reset for ever");
+            assert_eq!(rig.driver(d).attached.len(), STRIKES);
+            assert_eq!(rig.usb.stats().failed, 0);
+            assert!(rig.hw.fault().is_none(), "{:?}", rig.hw.fault());
+        }
+    }
+}
+
+#[test]
+fn resets_are_counted_per_window() {
+    use azos_usb::usbcore::budget::{key, PortBudget};
+    let mut b = PortBudget::new();
+    let k = key(1, 0);
+    let mut now = 1;
+    for _ in 1..STRIKES {
+        assert!(b.may_renew(k, now));
+        b.succeeded(k);
+    }
+    assert!(!b.may_renew(k, now), "coming up does not give the resets back");
+    now += WINDOW_US + 1;
+    assert_eq!(b.may_renew(k, now), STRIKES > 1, "the window does");
 }
 
 #[test]

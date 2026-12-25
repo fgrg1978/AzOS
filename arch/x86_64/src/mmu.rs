@@ -121,20 +121,44 @@ pub const BOOT_MAP_MAX_BYTES: u64 = (PT_ENTRIES as u64) << 30;
 
 /// The directories come from RAM, not `.bss`, so they are zeroed before the 2 MiB leaves are written.
 pub fn fill_boot_extension(pdpt: &mut [u64; PT_ENTRIES], pds: &mut [[u64; PT_ENTRIES]], pd_pa: u64, end: u64) -> usize {
-    const P_RW: u64 = 0x3;
-    const LEAF_2M: u64 = 0x83;
     let gib = |n: u64| n << 30;
     let first = BOOT_MAP_GIB as u64;
     let added = (end.saturating_add(gib(1) - 1) >> 30).saturating_sub(first).min(pds.len() as u64) as usize;
     for (i, pd) in pds[..added].iter_mut().enumerate() {
-        let base = gib(first + i as u64);
-        for (j, e) in pd.iter_mut().enumerate() {
-            let pa = base + ((j as u64) << 21);
-            *e = if pa < end { pa | LEAF_2M } else { 0 };
-        }
-        pdpt[BOOT_MAP_GIB + i] = (pd_pa + 4096 * i as u64) | P_RW;
+        fill_boot_gib(pd, gib(first + i as u64), end);
+        pdpt[BOOT_MAP_GIB + i] = (pd_pa + 4096 * i as u64) | BOOT_P_RW;
     }
     added
+}
+
+const BOOT_P_RW: u64 = 0x3;
+
+/// 1:1 leaves of 2 MiB from `base`, a whole GiB or up to `end`.
+fn fill_boot_gib(pd: &mut [u64; PT_ENTRIES], base: u64, end: u64) {
+    const LEAF_2M: u64 = 0x83;
+    for (j, e) in pd.iter_mut().enumerate() {
+        let pa = base + ((j as u64) << 21);
+        *e = if pa < end { pa | LEAF_2M } else { 0 };
+    }
+}
+
+/// How many GiB past the boot map the firmware's tables may lie in.
+pub const BOOT_FAR_GIB: usize = 4;
+
+/// Map the GiB of `pa` 1:1 for a firmware table past the boot map, with the next free of `pds` (zeroed, at physical `pd_pa`). False with none left, or past the PDPT.
+/// The leaves are those of [`fill_boot_extension`], which may replace the entry later: a TLB entry of either serves the other.
+pub fn map_boot_gib(pdpt: &mut [u64; PT_ENTRIES], pds: &mut [[u64; PT_ENTRIES]; BOOT_FAR_GIB], pd_pa: u64, pa: u64) -> bool {
+    let gib = (pa >> 30) as usize;
+    if gib >= PT_ENTRIES {
+        return false;
+    }
+    if pdpt[gib] != 0 {
+        return true;
+    }
+    let Some((i, pd)) = pds.iter_mut().enumerate().find(|(_, pd)| pd[0] == 0) else { return false };
+    fill_boot_gib(pd, (gib as u64) << 30, u64::MAX);
+    pdpt[gib] = (pd_pa + 4096 * i as u64) | BOOT_P_RW;
+    true
 }
 const _: () = assert!(KERNEL_VA_OFFSET & ((1 << 30) - 1) == 0, "1 GiB-aligned: the boot tables map it with PDPT entries");
 const _: () = assert!(vpn(KERNEL_VA_OFFSET as usize, 3) == PT_ENTRIES - 1);
@@ -396,6 +420,7 @@ pub const fn perms_from_bits(word: u64) -> PagePerms {
         },
         accessed: word & A != 0,
         dirty: word & D != 0,
+        guarded: false,
     }
 }
 
@@ -700,7 +725,7 @@ pub mod cpu {
     pub const CR4_FSGSBASE: u64 = 1 << 16;
     /// Not set. The vDSO reads it as `HWCAP_X86_PKU`.
     pub const CR4_PKE: u64 = 1 << 22;
-    /// Not set. The vDSO reads it as `HWCAP_X86_CET_IBT` / `HWCAP_X86_CET_SHSTK`.
+    /// Ring 0's IBT sets it (`cpu/cfi.rs`). It says nothing about ring 3.
     pub const CR4_CET: u64 = 1 << 23;
     pub const IA32_EFER: u32 = 0xC000_0080;
     pub const EFER_NXE: u64 = 1 << 11;
@@ -814,6 +839,23 @@ pub mod cpu {
     pub fn setup_paging_regs(caps: &PagingCaps) -> PagingState {
         note_paging_depth();
         set_gbpages(caps.gbpages);
+        let cr4 = write_paging_regs(caps);
+        PCID_ON.store(cr4 & CR4_PCIDE != 0, Ordering::Relaxed);
+        INVPCID_ON.store(caps.invpcid, Ordering::Relaxed);
+        // The PAT change and PGE take effect for new walks; drop the rest.
+        flush_all();
+        state()
+    }
+
+    /// The registers alone. Every CPU reads `pcid_on` and its like: they say what the boot CPU has, and a CPU that differs must not change them.
+    pub fn setup_paging_regs_secondary(caps: &PagingCaps) -> PagingState {
+        write_paging_regs(caps);
+        flush_all();
+        state()
+    }
+
+    /// Returns CR4 as read back.
+    fn write_paging_regs(caps: &PagingCaps) -> u64 {
         // Before any PCD/PWT leaf. Indices 0, 2, 3, 4 and 6 keep their reset values, so no `wbinvd`. 1, 5 and 7 change.
         wrmsr(IA32_PAT, PAT_VALUE);
         let cr0 = read_cr0();
@@ -826,22 +868,23 @@ pub mod cpu {
             cr4 |= CR4_PCIDE;
         }
         write_cr4(cr4);
-        let cr4 = read_cr4();
-        PCID_ON.store(cr4 & CR4_PCIDE != 0, Ordering::Relaxed);
-        INVPCID_ON.store(caps.invpcid, Ordering::Relaxed);
-        // The PAT change and PGE take effect for new walks; drop the rest.
-        flush_all();
-        state()
+        read_cr4()
     }
 
     /// After the heap exists. Every kernel access to user memory already goes through `UserAccess`.
     pub fn enable_access_protection(caps: &PagingCaps) -> PagingState {
+        let st = enable_access_protection_secondary(caps);
+        SMAP_ON.store(st.smap, Ordering::Relaxed);
+        st
+    }
+
+    /// The registers alone, as [`setup_paging_regs_secondary`].
+    pub fn enable_access_protection_secondary(caps: &PagingCaps) -> PagingState {
         let mut cr4 = read_cr4();
         if caps.smep { cr4 |= CR4_SMEP; }
         if caps.smap { cr4 |= CR4_SMAP; }
         if caps.umip { cr4 |= CR4_UMIP; }
         write_cr4(cr4);
-        SMAP_ON.store(read_cr4() & CR4_SMAP != 0, Ordering::Relaxed);
         state()
     }
 

@@ -411,5 +411,62 @@ fn refusal_codes_name_the_step_and_the_file() {
     assert_eq!(SignedRefusal::Unbound { missing: UNBOUND_DEVICE }.code(), 0xA100_0001);
     assert_eq!(SignedRefusal::Unprovisioned.code(), 0xB000_0000);
     assert_eq!(SignedRefusal::Partition { row: 2, why: 4 }.code(), 0xC100_0204);
+    assert_eq!(SignedRefusal::BootVolume.code(), 0xD100_0000);
+    assert_eq!(SignedRefusal::DeviceTree.code(), 0xE100_0000);
     assert_eq!(SignedRefusal::FloorUnreadable.code(), 0xF000_0000);
+}
+
+/// A makefile or Kconfig text without its comment lines and white space.
+fn recipe_text(s: &str) -> String {
+    s.lines().filter(|l| !l.trim_start().starts_with('#')).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect()
+}
+
+fn system_volume_recipe(system: &str) -> &str {
+    let start = system.find("definesystem_volume_recipe").expect("the system volume recipe");
+    &system[start..start + system[start..].find("endef").unwrap()]
+}
+
+/// From Separation up a QEMU image halts without the signed set, so `make build` puts the set on its system volume,
+/// bound to it and signed with TOPO_PRIV; below, QEMU keeps signed-or-built-in and the volume carries no set. The
+/// boots are the rows "aarch64 topology: Separation signed set" and "... altered halts".
+///
+/// Mutants `qemu-separation-not-required`, `system-volume-unsigned`.
+#[test]
+fn separation_gets_signed_set() {
+    let kconfig = recipe_text(include_str!("../../../../crates/core/topology/Kconfig.topology"));
+    assert!(kconfig.contains(
+        "defaultTOPOLOGY_SOURCE_SIGNED_REQUIREDif!BOARD_QEMU||SECURITY_SEPARATION_STATIC||SECURITY_CONFIDENTIALdefaultTOPOLOGY_SOURCE_SIGNED_OR_BUILTIN"
+    ));
+    let system = recipe_text(include_str!("../../../../mk/system.mk"));
+    let recipe = system_volume_recipe(&system);
+    assert!(recipe.contains("$(if$(calltopo_required,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(calltopo_bind,$(SYS_ISA),$(SYSTEM_KCONFIG_$(SYS_ISA)),"));
+    assert!(recipe.contains(",$@,$(if$(system_on_qemu),$(TOPO_PRIV),"));
+    assert!(system.contains("topo_required=$(shellgrep-qsx'CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y''$(1)'&&echoy)"));
+}
+
+/// The TEST key signs nothing on the system volume of a machine that is not QEMU's: the recipe asks for the machine's own key
+/// before it writes a byte and signs CONFIG.INI, the model files and the set with that key, and no slot image is made.
+/// `gen_config_sig.py` refuses the TEST key by its bytes and lets it sign for QEMU (tools/sign/test_sign_topology_size.py).
+///
+/// Mutants `system-volume-key-unasked`, `system-volume-test-set`, `system-volume-test-config`, `system-volume-test-models`,
+/// `slot-image-test-key`, `topo-bind-board-unsaid`.
+#[test]
+fn test_key_is_qemu_only() {
+    let system = recipe_text(include_str!("../../../../mk/system.mk"));
+    assert!(system.contains("system_on_qemu=$(shellgrep-qsx'CONFIG_BOARD_QEMU=y''$(SYSTEM_KCONFIG_$(SYS_ISA))'&&echoy)"));
+    assert!(system.contains("system_models=$(if$(system_on_qemu),$(OUT_BUILD),$(BOARD_DIR))"));
+    let recipe = system_volume_recipe(&system);
+    assert!(recipe.starts_with("definesystem_volume_recipe$(if$(system_on_qemu),,$(callrequire_board_priv,DISK))"));
+    assert!(recipe.contains("$(if$(system_on_qemu),$(TOPO_PRIV),$(BOARD_SIGN_PRIV))"), "the set");
+    assert!(recipe.contains(".tmp_config.sig,$(if$(system_on_qemu),,$(BOARD_SIGN_PRIV)),$(SYSTEM_KCONFIG_$(SYS_ISA)))"), "CONFIG.INI");
+    assert!(recipe.contains("$(system_models)/behavior.mbl::BEHAVIOR.MBL") && recipe.contains("$(system_models)/policy.sig::POLICY.SIG"));
+
+    let vars = recipe_text(include_str!("../../../../mk/vars.mk"));
+    let slot = vars.split("secboot_dev=").nth(1).expect("secboot_dev");
+    assert!(slot[..slot.find("echoy)").unwrap()].contains("grep-qsx'CONFIG_BOARD_QEMU=y''$(1)'&&"), "the slot image");
+    assert!(vars.contains(r#"$(BOARD_KEYCHECK)pair"$(BOARD_SIGN_PRIV)""$(BOARD_TOPOLOGY_KEY)"tools/keys/test_priv.bintools/keys/test_pub.bin"#));
+
+    let images = recipe_text(include_str!("../../../../mk/images.mk"));
+    assert!(images.contains("$(4)/CAPS.TOM--kconfig$(4).kconfig$(if$(BOARD_DEV),--allow-test)--priv"), "every signed volume names its board");
+    assert!(images.contains("$(if$(4),--kconfig$(4))--out$(2)"));
 }

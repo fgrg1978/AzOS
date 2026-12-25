@@ -40,6 +40,7 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     #[cfg(feature = "usb-hid-ring3")]
     boot::usb_hid::install_region();
     // Before the first task. Each does nothing unless its backend is the one built.
+    boot::swap::install_swap();
     boot::swap::install_swap_file();
     boot::swap::install_swap_extents();
     boot::swap::install_swap_ctl();

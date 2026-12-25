@@ -186,6 +186,45 @@ fn immutable_mismatch_retires() {
     assert!(drain().iter().all(|p| p.as_usize() != bad.as_usize()));
 }
 
+/// A report made where no lock may be taken is acted on later, once, and one that finds no room is counted.
+///
+/// **Canary** `retire-defer-lost-canary`: the report is dropped.
+#[test]
+fn deferred_report_retires_later() {
+    let _g = serial();
+    fresh();
+    let bad = first_free(4);
+    assert!(retire::defer(bad + 8, false), "any address of the page");
+    assert!(!pmm::is_retired(bad), "nothing is touched where it is reported");
+    let mut told = Vec::new();
+    retire::take_deferred(0, |p, r| told.push((p, r)));
+    retire::take_deferred(0, |_, _| panic!("told twice"));
+    assert_eq!(told, [(bad, Retired::Free)]);
+    let room = (0..).take_while(|i| retire::defer(bad + (i + 1) * PAGE_SIZE, true)).count();
+    assert!(room > 1 && retire::lost_reports() == 1, "{room} waiting, {} lost", retire::lost_reports());
+}
+
+/// One frame corrected again and again goes; the same number over many frames, or over a longer time, does not.
+#[test]
+fn worn_frame_leaves_service() {
+    let _g = serial();
+    fresh();
+    let limit = azos_limits::MM_RETIRE_CORRECTED as usize;
+    let bad = first_free(4);
+    for i in 1..=limit {
+        assert!(retire::defer(bad, true));
+        let mut told = Vec::new();
+        retire::take_deferred(i as u64, |p, r| told.push((p, r)));
+        assert_eq!(told, if i == limit { vec![(bad, Retired::Free)] } else { vec![] }, "error {i} of {limit}");
+    }
+    let mut table = [retire::Wear::NONE; 4];
+    let mut hit = |frame, now| retire::note_corrected(&mut table, frame, now, 3, 100);
+    assert!(!hit(0x1000, 0) && !hit(0x1000, 99) && !hit(0x1000, 100) && !hit(0x1000, 100), "the window started again");
+    assert!((0x2000..0x9000).step_by(0x1000).all(|f| !hit(f, 100)), "a storm over many frames wears none out");
+    assert!(hit(0x1000, 101), "the frame with the most stayed in the table");
+    assert!(!retire::note_corrected(&mut [retire::Wear::NONE; 1], 0x1000, 0, 0, 100), "0: never");
+}
+
 /// **A frame its holder gives back while the scrub hashes it goes with the scrub's reference.**
 ///
 /// Mutant `scrub-reads-unheld`.

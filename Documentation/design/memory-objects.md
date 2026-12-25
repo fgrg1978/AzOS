@@ -66,7 +66,7 @@ What the code does today, so that each later section can say what changes.
 - **Metadata is charged to a Domain.** `memobj_create_spec` charges
   `size_of::<MemObj>()` bytes to `meta_key` (class `MemObjMeta` of the
   `KmemBudget`) before it takes the frames, and the last release gives both
-  back.
+  back. `meta_key` is the frames' payer, until that Domain ends or a receiver takes the object.
 - **The page cache is one object per file.** A larger file than an object may be
   has one per window of `MM_MEMOBJ_MAX_PAGES` pages. At most `MAX_MEMOBJS / 2`
   objects are the file layer's.
@@ -305,7 +305,7 @@ the rights it carries, is that design's to decide.
 | Sender leaves | cleared: one per leaf of the sender's mapping | none | none |
 | Shootdown | the sender's space, over its mapped range, on the CPUs that ran it | none | the receiver's space, over its mapped range |
 | Receiver leaves | written at its `SYS_MO_MAP` | written at its `SYS_MO_MAP` | written at its `SYS_MO_MAP` |
-| Charge | the receiver is charged the whole object first, then the sender's charge goes back; `meta_key` stays | frames stay with the owner | frames stay with the lender |
+| Charge | none; when the receiver takes the object it borrows it, and the sender's charge goes back | frames stay with the owner, and the receiver borrows them | frames stay with the lender, and the receiver borrows them |
 | Holder row | one moved or merged | one added | one added, one removed |
 | Copy of data | none | none | none |
 

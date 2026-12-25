@@ -161,7 +161,7 @@ impl Drop for Asking {
     }
 }
 
-/// The caller's process is asked about, once, whoever runs; then the question leaves.
+/// The caller's process and the calling thread are asked about, once each, whoever runs; then the question leaves.
 #[test]
 fn query_asks_callers_envelope() {
     fn admit(tid: u32, class: azos_common::envelope::DestClass, dest: u32, port: u16) -> bool {
@@ -179,7 +179,8 @@ fn query_asks_callers_envelope() {
     azos_sched::group::shim_set_member(SLOT, 0);
     assert_eq!(r, Out::err(outcome::NO_RESOURCE), "nobody answers");
     let private = azos_common::envelope::DestClass::Private as u8;
-    assert_eq!(*ASKED.lock().unwrap(), [(PROCESS, private, u32::from_be_bytes(NAME_SERVER), 53)]);
+    let to = u32::from_be_bytes(NAME_SERVER);
+    assert_eq!(*ASKED.lock().unwrap(), [(PROCESS, private, to, 53), (tid, private, to, 53)]);
     assert_ne!(a.frames(), 0, "the question left");
 }
 

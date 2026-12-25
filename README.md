@@ -60,8 +60,8 @@ still change. Nothing is promised as stable before a release for users, and that
   capability topology (`CAPS.TOM`) and application packages are verified with
   Ed25519. The first two are bound to the device id and checked against a
   counter floor; a package is signed by its author and admitted only against
-  signers the topology names. Installing a package on a device is not available
-  in this release: it needs a package volume, which the images do not carry.
+  signers the topology names. A device installs packages on a volume of their own
+  (Kconfig `PKG_VOLUME`, on by default in the desktop and server presets).
   Every ring-3 program runs under a system-call
   filter chosen by the SHA-256 of its ELF. Source: `crates/core/topology`,
   `crates/core/pkg`, `crates/core/caps/src/seccomp.rs`,
@@ -116,6 +116,10 @@ posture):
 | Embedded control | Robot, Industrial, Automotive, Firmware |
 | Connected devices | IoT / HMI, Wearable, Gateway |
 | Computers | Desktop, Server, IA (intent environment), MicroVM |
+
+A release is tested with the Desktop and Server presets on x86_64 and aarch64
+(`tools/gate/preset_release.tsv` names the tests); every other preset, and
+riscv64, is available and is not part of those tests.
 
 Kconfig is the single source of configuration. Source: `Kconfig`,
 `config/axes/Kconfig.preset`.

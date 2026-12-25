@@ -210,7 +210,7 @@ get an old key back.
   changed. A revoked key therefore still signs microcode a booting unit accepts
   until the unit is reflashed or the embedded key is replaced; it is reported, not stopped.
 * The ring-3 stager (`pkgd`) verifies bundles with its own embedded key, not the
-  set. After a rotation `pkg update` stages nothing signed by the new key, and
+  set. After a rotation `azpkg update` stages nothing signed by the new key, and
   still stages a bundle signed by the retired one; the kernel's switch, which
   does follow the set, is the gate and refuses it. Giving pkgd the set
   needs the update anchor, the root and the BOOTMETA floors in ring 3 (or a

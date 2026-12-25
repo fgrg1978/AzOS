@@ -244,13 +244,28 @@ shared by every domain with an actuator.
   once when the task could not be created, the machine latches, and a release does not hold
   while there is no task. A stall
   that ends lifts the wheel and pump holds, unless a landing for another
-  cause keeps them, and the landing goes on. A stalled flight loop (`ESTOP_STALL_FLIGHT_MS`) latches
+  cause keeps them, and the landing goes on. When both loops have beaten for
+  `ESTOP_LAND_CALM_MS` the pilot may end the landing with a held stick gesture
+  (roll full right, pitch full back, yaw full left, for one second, on a fresh
+  link) and then bringing the sticks back to centre with the throttle where the
+  landing holds it: the earlier flight mode returns (Stabilize unless it was Manual,
+  Stabilize or AltHold), and a new stall, or a cause that still stands, starts a new
+  landing. A landing that a fault of the machine asked for (`fault_stop::waiting`) is not
+  the pilot's to end. A receiver link lost in the air, a stale attitude
+  estimate or a lost companion lands the vehicle the same way, as there is no home
+  position to return to. After a lost receiver link a
+  fresh link held for half a second with the sticks at centre and the throttle
+  stick where the landing holds it gives the controls back, with no gesture. After
+  a stale attitude or a lost companion the link was never lost, so the pilot
+  takes the controls back as after a stall: calm, then the gesture. A stalled flight loop (`ESTOP_STALL_FLIGHT_MS`) latches
   and cuts the ESCs by default (`ESTOP_STALL_FLIGHT_CUT`), because a dead loop
   leaves the last throttle on them, and an image may choose to keep them and let
   the hardware watchdog decide. It is the one exception to the rule below: the
   loop that lands a drone is the one that died, and until the image carries a
-  reserve lander nothing else can fly the descent. With one CPU, or when the hart-0 timer itself
-  stops, only the hardware watchdog sees the stall. The flight controller arms
+  reserve lander nothing else can fly the descent. When the hart-0 timer itself stops,
+  hart 1 sees the stall; with one CPU, or with CPU 1 taken offline, only the hardware
+  watchdog does. CPU 0 cannot be taken offline, and CPU 1 watches again once it is back.
+  The flight controller arms
   only with a receiver frame no older than 200 ms and the throttle stick down; a
   receiver that falls silent is a lost link after one second, whatever its last
   sticks were, and the simulated receiver exists only on a QEMU image. The wheel loop discards its
@@ -368,7 +383,7 @@ shared by every domain with an actuator.
   is not known: in a landing the accelerometer reads thrust and does not correct it, so
   the lean of the gap may stay.
   The descent is a fixed throttle at level attitude, and
-  a lost receiver link holds a fixed throttle too; nothing reads the altitude and
+  the landing after a lost receiver link is no different; nothing reads the altitude and
   there is no home position, so a drone image for a real board does not build
   without `FLIGHT_CONTROL_UNPROVEN`. On the ground the same causes refuse the arm,
   and the console says which one (`landing::arm_refusal`): a drone outside its
@@ -384,12 +399,14 @@ shared by every domain with an actuator.
   index of [Receipt-conditioned warrants](#receipt-conditioned-warrants)) after
   the op ran and its second look stood, never at the record's commit; a stop that
   did not land leaves none. A move is noted before its op, so a stop's receipt
-  checked while the move runs is already contradicted. While a remote-control
-  stick overrides, the control loop may drive the wheels again after a stop with
-  no "moved" receipt, so there a `RECEIPT` caveat on a stop does not say that the
-  wheels still stand. A drivetrain stop is
+  checked while the move runs is already contradicted. A drivetrain stop is
   carried out by its own op (the wheel's half of the command is zeroed, then the
-  wheel is coasted), so its receipt follows a stop that happened.
+  wheel is coasted), so its receipt follows a stop that happened. While a fresh manual stick
+  override drives the wheels, a stop request coasts the wheel but does not stand:
+  the loop writes it again, so the request leaves no receipt, and the gate still
+  answers it as done. The sticks rank above the companion and the engine's zeros
+  never hold them; after an e-stop and its signed release both wheels stay at 0
+  until both sticks are neutral.
 - `gate::gate_installed` is false until `install` has run and while any
   provider's readiness check says its own gate is not in place. The loader and
   the driver supervisor refuse to start ring-3 images while it is false.
@@ -538,8 +555,25 @@ shared by every domain with an actuator.
   overwrites the oldest file) cannot take the only copy. A later boot whose topology offers another key installs
   nothing, so every release is refused, and writes a `Rule::EstopRelease`
   receipt (`RELEASE_CAUSE_KEY_CHANGED`). An active recorder that cannot take
-  the first pin installs nothing (`RELEASE_CAUSE_KEY_NOT_DURABLE`). There is no
-  key-rotation path: a deliberate key change needs the recorder reprovisioned.
+  the first pin installs nothing (`RELEASE_CAUSE_KEY_NOT_DURABLE`).
+- The pin is kept twice more beside the topology counter floor (`azos_topology::operator_record`, both copies of the
+  sector), written when a boot is confirmed. At boot the record with the higher sequence counts. Two records that name
+  different keys for one sequence, or a damaged record with no pin in the recorder, install nobody: every release is
+  refused and a receipt says so.
+- The key changes only by a signed change in the signed topology's `[operator]` section
+  (`crates/core/actuation/src/operator_rotation.rs`; the keys are in
+  [static-topology.md](design/static-topology.md)). It names the key it replaces, which must be the pinned one, and a
+  sequence above the last one accepted, so an old change cannot be played again. Either the old key signed the handover
+  to the new key for this device, or the section says the old key is lost, and then the topology key answers for it with
+  its signature over the file: possession of the medium is not enough. The new key signs the same message, so a key
+  nobody holds is not installed. Until the boot is confirmed the old key stays in
+  force, so a trial slot that fails leaves the pin the other slot knows; then the new pin is stored, and only then does
+  the new key release the stop. A pin that cannot be stored leaves the old key. The nonce floor and the latch are not
+  touched. A change writes `RELEASE_CAUSE_KEY_ROTATED` (admitted), a refused one `RELEASE_CAUSE_ROTATION_REFUSED` with
+  its reason. A topology's changes are for one device and one step: a robot that missed a change needs a topology that
+  starts from the key it still obeys.
+- Whoever can write the raw medium can erase the recorder and the records together. The next boot then takes the
+  topology's key as the first one, so in a release build the key still comes from a file the topology key signed.
 - The recorder's own names are its own: `/LOG/LOGnnnnn.BIN`, the directory
   `/LOG`, and the stop state's two files `STOPST.A` and `STOPST.B` at the root
   of the boot volume. Opening one of them for write or create, cutting it,
@@ -619,7 +653,9 @@ returns a `Refusal` carrying the `Why` and the receipt:
    [Storage and network envelopes](#storage-and-network-envelopes)); a row kind
    that nothing holds runs its op here, unrecorded, unless the label of its
    data holds an agent (`LABEL_AGENT`): an agent's effect is recorded or
-   refused on every row.
+   refused on every row. An effect for a task that has ended is refused here,
+   whatever its kind (`Why::Ended`, see
+   [A task that has ended](#a-task-that-has-ended)).
 2. A device held in its safe state takes stops only (`Why::Held`).
 3. If the effect declares a deadline and the driver's placement latency plus the
    device row's `commit_ns` cannot fit it, the effect is refused
@@ -1045,9 +1081,9 @@ provenance meet). The writer sits below the gate, so each asks through one hook,
 (`crates/core/actuation/src/envelope.rs`); with `EFFECT_WRITE_AHEAD` off, or on
 a build with no topology, nothing is installed and nothing is held.
 
-| level       | `config` lets through                        | `ota` lets through | `rt_time` lets through (one reservation) |
+| level       | `config` lets through                        | `ota` lets through | `rt_time` lets through (the Domain's sum) |
 |-------------|----------------------------------------------|--------------------|------------------------------------------|
-| `full`      | every key                                    | stage and switch   | up to a whole hart                       |
+| `full`      | every key                                    | stage and switch   | whatever admission has room for          |
 | `cautious`  | every key but those that open a way in or change what boots | stage, no switch | half a hart                   |
 | `slow`      | tuning keys only                             | nothing            | a tenth of a hart                        |
 | `contained` | no key                                       | nothing            | no reservation                           |
@@ -1080,15 +1116,21 @@ a build with no topology, nothing is installed and nothing is held.
   is the kernel's and stays under the row of the task that calls it.
   Callers that hold no stamped call right cannot stage: a kernel-originated call
   to `packages` and a copy the name server lends (both badge 0) are refused, so the
-  `pkg` tool holds its row's call right directly, and a kernel-side stage through
+  `azpkg` tool holds its row's call right directly, and a kernel-side stage through
   the installer would need a badge of its own. A row that declares `READ` beside
   `WRITE` on `endpoint.packages` is seeded as a server grant, with no badge. The
   stamped badge does not travel by message (`move_caps` and the spawn handoff both
   refuse it), so `transfer` on the call right does not lend the row's ceiling.
 * **RT time.** `rt::reserve` asks once per reservation (`rt_receipt::held_by_row`),
   before it masks anything or takes the admission lock, with the reservation's density in parts per
-  million of a hart (`azos_common::envelope::RT_CEILING_PPM`); the row caps one
-  reservation, and the scheduler's own admission still decides whether it fits.
+  million of a hart (`azos_common::envelope::RT_CEILING_PPM`) and all that the
+  Domain has booked already, reservations and declared budgets of all its threads
+  on every hart (`rt/share.rs`): the row caps the sum, so more threads are not more
+  time. A request counts from before the row is asked, so of two at once the second
+  is refused, also when the first then finds no room. The sum is a Domain's, not a
+  row's: a program that may spawn copies of itself has one share for each copy that
+  runs, as many as the row's `instances` lets live at once. `full` caps nothing, and the
+  scheduler's own admission still decides whether a request fits.
   The row is the row of the Domain of the task admitted: a reservation made at
   spawn finds it because `spawn.rs` records the child's row before it reserves
   (`seed_row::record_row_named`), and one made by `schedctl` is the caller's own.
@@ -1109,7 +1151,33 @@ Source: `crates/core/common/src/envelope.rs` (`ConfigOp`, `OtaOp`,
 (`KIND_CONFIG_WRITE`, `KIND_OTA_APPLY`, `KIND_RT_TIME`),
 `crates/core/actuation/src/envelope.rs`, `crates/core/recovery/src/families.rs`,
 `crates/core/ota/src/update.rs` (`Store::may_apply`), `crates/core/sched/src/rt_receipt.rs`
-(`held_by_row`), `crates/core/sched/src/rt.rs`, `crates/core/syscall/src/spawn.rs`.
+(`held_by_row`), `crates/core/sched/src/rt/share.rs`, `crates/core/sched/src/rt.rs`, `crates/core/syscall/src/spawn.rs`.
+
+## A task that has ended
+
+The kernel may still be at work for a program when the program ends: an entry of
+its I/O ring, a packet of its socket. The gate looks the task up when it judges
+the effect (`crates/core/actuation/src/standing.rs`), for every kind, and the
+answer is one of four (`effect_gate::Standing`):
+
+| Answer     | Who                                                                      | Effect |
+|------------|--------------------------------------------------------------------------|--------|
+| `Row`      | a live task; a thread has the row of its process                         | held to the row's level |
+| `NoRow`    | no task (number 0), a live task seeded from no row, or no topology yet   | held to nothing |
+| `Gone`     | no task has the number, its process is gone, or it is on its way out and another task asks | refused |
+| `Reissued` | its slot was given to another task while it was looked at                | refused |
+
+* The refusal is `Why::Ended`, one `Rule::EffectRecord` record whose third number
+  is 1 for `Gone` and 2 for `Reissued`. `effect_gate::level_of` answers the
+  tightest level, so an earlier clearance does not stand.
+* A task in its own exit is judged by its own row for what it does itself.
+* A stop (`Class::Safe`) is not judged, whoever asked for it.
+* A task's number is given again once the numbers have wrapped. The gate sees the
+  number only, so whoever keeps one over time also keeps what tells two tasks
+  apart: a socket is closed with its owner, and a held chain is its Domain's.
+* The camera and the microphone are asked by `task_has`
+  (`crates/core/devhost/src/effect.rs`), which grants nothing to a task it finds
+  no row for.
 
 ## Provenance labels and the envelope meet
 
@@ -1157,10 +1225,14 @@ one per kind, all plain atomics with no lock on the send path:
   `interactive`) and no other name beyond the five built-in ones, so a
   deployment that wants a user principal declares `[class.session]`.
 - The **scope** of a task is the label of the data it is working on. A server's
-  scope is exactly the label of the request it accepted (`label::enter`), back to
-  empty at its reply. A caller's scope grows with the label of every answer it
-  reads (`label::absorb`) and stays until the task next accepts or replies. A
-  kernel-hosted interface serves a request inside the caller's scope.
+  scope is the label of the request it accepted (`label::enter`) until its reply
+  (`label::leave`). What a task reads, the label of an IPC answer
+  (`label::absorb`) as much as bytes off a socket (`label::read`), stays in its
+  scope through accepts and replies until the task ends, unless its row says
+  `requests_apart = true`: then it stays until the task's next request or reply
+  ([network.md](network.md)). A kernel-hosted interface serves a request inside
+  the caller's scope. A fork child starts with every label its parent holds,
+  out of any request: its memory is a copy of the parent's.
 - The **envelope** of a kind is the most restrictive `envelope` of any class row
   that declares the kind (`label::set_envelope`, which clamps the level and keeps
   the maximum).
@@ -1204,12 +1276,33 @@ probe, or with an empty label, nothing changes.
 What the labels do not cover: a server that hands a request to a worker thread
 and replies from another (the scope is the thread's), a server that holds two
 requests at once (the scope is the last accepted, and the first reply empties
-it), and a task that keeps what it read in memory across requests.
+it, but for what the server read), a task that keeps in memory what an IPC
+request brought and uses it after its reply, and
+a task whose row says `requests_apart = true` and does not keep them apart.
+
+Labels follow messages and socket data, the paths where the kernel sees each
+transfer. Socket data carries less than a message does: `remote` when it came
+over a wire. Between two sockets of the node over IPv4 it carries only the
+`remote` and `agent` of the sending thread, the kinds of data it holds, never
+`system`, `service` or `user`: the reader learns what was read, not who sends. A
+stream keeps every label its sending connection has sent with. Once data leaves
+the node its frames say nothing of the sender, so another node reads it as
+`remote`. A send of an io_ring entry has the label its owner has when the pass
+runs it, so an owner that answers an IPC request before the pass has run sends
+that request's data without the request's label. Bytes a task places in memory another task maps (a pipe, a shared
+region, a mapped file) or in a file another task reads later carry no label: the
+reader's scope is its own. A pipe is read and written without entering the
+kernel, by design, so a label per write would cost the call the pipe exists to
+avoid, and a file is reached through several paths (calls, rings, mappings) whose
+writers the reader no longer sees. Where an agent's data must not reach an effect
+through such a channel, the topology does not grant that channel between the
+agent's row and the row that issues the effect.
 
 Source: `crates/core/abi/src/ipc_msg.rs` (`LABEL_*`, `LABEL_KNOWN`,
 `principal_bit`, `send_label`, `MsgDesc`), `crates/core/ipc/src/endpoint.rs`
-(`label`, including `outgoing`, `enter`, `absorb`, `envelope_of`,
-`provenance_of`), `crates/core/topology/src/types.rs` (`PrincipalKind`,
+(`label`, including `outgoing`, `enter`, `leave`, `absorb`, `read`, `request`, `envelope_of`,
+`provenance_of`), `crates/net/stack/src/socket.rs` (`Use::carrying`),
+`crates/net/stack/src/tcp/provenance.rs`, `crates/core/topology/src/types.rs` (`PrincipalKind`,
 `Envelope`), `crates/core/syscall/src/topo_sched.rs`,
 `crates/core/syscall/src/fastpath.rs`, `crates/core/actuation/src/effect_gate.rs`
 (`ProvenanceProbe`, `set_provenance_probe`, `ENVELOPE_DUTY_CAP_PCT`),
@@ -1299,10 +1392,10 @@ The rules this document touches:
 
 | Rule (`Rule::`)      | Written by                                  | Subject | Numbers                                             |
 |----------------------|---------------------------------------------|---------|-----------------------------------------------------|
-| `EffectRecord`       | gate, ring or watch table full              | task    | effect (`kind << 8 \| class`), reason, ring length   |
+| `EffectRecord`       | gate, ring or watch table full, or the task has ended | task | effect (`kind << 8 \| class`), reason, ring length (how the task ended) |
 | `EffectDeadline`     | gate, deadline cannot be met                | task    | effect, `deadline_ns`, `needed_ns`                  |
 | `SafeState`          | miss, held refusal, release                 | device (`kind << 16 \| subject`) | from state, to state, cause (and the asking task or held time above the cause byte) |
-| `EstopRelease`       | e-stop release refused (no durable recorder, or the write failed), the topology's release key differs from the pinned one, the first pin could not be written, or an unsigned key off the volume was accepted (admitted, development build) | -       | cause, nonce floor, nonce offered (key changed: pinned and offered fingerprint words) |
+| `EstopRelease`       | e-stop release refused (no durable recorder, or the write failed), the topology's release key differs from the pinned one, the first pin could not be written, an unsigned key off the volume was accepted (admitted, development build), or a signed change of key was made (admitted) or refused | - (a change: 1 the old key signed, 2 the topology key, 3 stored by an earlier boot) | cause, nonce floor, nonce offered (key changed or rotated: pinned and offered fingerprint words; rotation refused: reason, offered fingerprint word) |
 | `Compensation`       | failed effect                               | task    | effect, action (compensating op), status            |
 | `ProvenanceMeet`     | gate, envelope meet                         | task    | kinds in the label, label, meet                     |
 | `EnvelopeDelete`     | gate, `storage_delete` refused by the Domain's `delete` row | task | op (1 cut, 2 rename over, 3 unlink, 4 snapshot drop), volume, level |
@@ -1314,7 +1407,7 @@ The rules this document touches:
 | `Declassify`         | `take_declassify`                           | Domain  | from label, to label, handle                        |
 | `ShadowRefusal`      | capability resolve, weak mask               | task    | rule, verdict, would-be word                        |
 | `CapDenial`          | capability resolve, any refused handle      | task    | kind, reason code (`CapError::code`), dropped count |
-| `CapDerive`          | DUP transfer or badged mint                 | Domain  | new slot reference, parent reference, expiry (ns)   |
+| `CapDerive`          | DUP transfer, badged mint or detached open  | Domain  | new slot reference, parent reference, expiry (ns)   |
 | `CapRevoke`          | subtree sweep                               | Domain  | revoked slot reference, parent reference, descendant flag |
 | `SubtreePolicy`      | creation gate                               | Domain  | policy Domain, depth, action                        |
 | `RemoteRevoke`       | RPC server, withdrawn export                | node    | Domain, capability, epoch                           |
@@ -1324,10 +1417,10 @@ and what it was about: the capability it was about and its parent (`warrant`, `p
 topology row and its signer, the writer site, the node, the image hash prefix, the session, the slack
 and up to two cited samples, a `present` mask of which of those were captured, and the kernel clock
 in TAI-based nanoseconds (time since boot until the offset is set). It has a
-152-byte little-endian wire form, version 2 (`to_bytes`), a 19-word form the journal stores
+160-byte little-endian wire form, version 1.1 (`to_bytes`), a 20-word form the journal stores
 and the `Decisions` interface carries (`to_words`), and a compact form that fits
-the flight recorder's 20-byte payload as four records pushed together (five with
-an image hash), layout version 2: every payload carries the rule, the verdict
+the flight recorder's 20-byte payload as four records pushed together (one more with
+an image hash, one more with a launch), layout version 1.1: every payload carries the rule, the verdict
 and the receipt id's low half, and together they hold the subject, the three
 numbers whole, the id, the boot (the log file serial the boot opened, in
 `session_id`), the clock, the topology row and the image hash prefix. The
@@ -1336,6 +1429,13 @@ in the full form only. A field that a
 record's call site does not supply is 0. For the warrant rules (`CapDerive`,
 `CapRevoke`) the widening of a ring record moves the first two numbers into
 `warrant` and `parent`.
+
+**Which launch.** `launch` is the number of the launch the subject was when the record was written
+(`DOMAIN_LABEL`; [the message descriptor](abi.md#the-message-descriptor) tells the same number as `origin`). A task id or a Domain key
+may name another program later; this number never does, so a record and a message, or the records of two boots,
+can be compared by it. It is compared for equality and grants nothing. It reads `-` when the subject is no task and no
+Domain (a device, a CPU, a row) or had already ended. The ring, the journal, the receipt and the export have it; an
+event of the sealed security log does not, so a receipt found in the chain vouches for its numbers and not for its launch.
 
 **Asking why.** The query is two functions, `lookup` (one record by id) and
 `query` (ids that pass a `Filter` on rule, verdict and subject, paged by the last

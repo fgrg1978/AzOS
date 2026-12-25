@@ -27,6 +27,61 @@ with its minor raised. The tree-wide changelog is
 
 ### Added
 
+- `ABI` 1.3: `fs::OpenFlags::DETACHED` and `ushell::STOP_WITHDRAW`. An older kernel answers `Invalid` to both.
+- `STATUS_VERSION` 1.6: `Status::TooDeep` (60) and `CapError::TooDeep`: a chain of capabilities takes no more links; it was
+  `TableFull`.
+- `ABI` 1.2: `cap::DirRights` (what a directory capability allows, `DIR_LETTERS`), `fs::OpenFlags::NEW`, `OpenFlags::needs`
+  and `without`, and the two ops below. An older kernel answers `Invalid` to an open with `NEW`. `NODE_SUBDIR` takes a `DirRights`
+  word: the values of `READ` and `WRITE` are those of `READ` and `MODIFY`.
+- `SpawnReq` 3.1 (`SPAWN_REQ_MINOR_DIR_CLASSES`): `MOVE_F_DIR_CLASSES` on a `Role::Dir` entry says that `perms` is a
+  `DirRights` word (`Move::with_dir_rights`, `dir_rights`). A kernel of 3.0 refuses such an entry. One without the flag means
+  what it did in 3.0: `READ` is `VIEW` and `WRITE` is `CHANGES`.
+- `DOMAIN_MEMORY` (`Domain`, class 0, op 59) and `DomainMemory`: what a Domain's memory is made of, five words and a mask
+  of those told (all but pinned). `MEMOBJ_DESCRIBE` (`MemObj`, class 0, op 6): a region's geometry and what using it costs, with no
+  reference taken.
+- A handle is `registry::word64` (`micro32` on rv32), and `cap::handle_cell` is gone: no cell of 32 bits holds one. A
+  principal is a `u64` wherever one is told: `keys.login`, `login_grant` and `first_user` answer 64 bits.
+- Decision records 1.1, full and compact: `launch`, the launch the subject was (offset 152, size 160, bit 8 of `present`; compact
+  part 5). A record of 1.0 is still read, without one.
+- `MsgDesc` 1.4: `request` (offset 320, size 328), `MSG_FOR` (bit 2), and `origin`, which the kernel now writes on an accept for a
+  row with `sees_origin`. A writer of 1.3 is still served.
+- `STOP_LOANS_LEFT` (2), beside `CAP_REVOKE_PENDING` in the answer of a stop that withdraws.
+- `reserved`: places kept on the frozen surfaces, refused until served (`Documentation/abi.md`, "Places kept"). No version
+  changes. `op_class::node::SEND_SEALED` (13) and `UNDO` (14). Also `PLACE_REMOTE`, `CAP_REVOKE_REMOTE` and the reasons a
+  shared ring is closed (`CLOSED_*`); a reader takes any revoke answer but 0 as not ended.
+- `STATUS_VERSION` 1.5: `call_error::SpawnError::Isa` and the six fault kinds below. `ABI` 1.1: `time::counter_hz`, and the
+  numbers below that the syscall table, `SYS_INVOKE` and `cap` gain. A program built against 1.1 is refused by a kernel of 1.0.
+- `call_error::SpawnError::Isa` (`IsaFeature`): the image's `e_flags` ask for something the machine
+  does not give ring 3. Before, such an image started and died at its first instruction of that kind.
+- `PORT_SRC_MSI` (13): an MSI-X vector of a PCI function bound to a port through the function's
+  handle. The kernel writes the message; the answer is the binding's handle, as for a line.
+- Decision rule `hw-integrity` (120; `Rule::HwIntegrity`, verdict `Refuse`, class `CapDenial`): a
+  task ended by a landing-pad, shadow-stack, signed-pointer or memory-tag check.
+- `CAP_INFO_ENDPOINT` also finds a device by the name of its kernel-hosted interface (`i2c`), so
+  a driver needs no address to find the one its row grants.
+- `SENSOR_SAMPLE_DISTRUST` and `sample_is_sound`: the low half of a sample's flags takes trust
+  away, and a reader refuses such a bit it does not handle, named or not.
+- `sensor_sample::power_record`: the record of a power monitor, 20 bytes, with a signed current
+  and a net charge that names its count; `SENSOR_SAMPLE_FLAG_OVERRANGE` (bit 3). The 12-byte
+  record with an unsigned current, a capacity and a failsafe level is gone.
+- `VDSO_TASK_MINOR_SENSORS` (per-task page 1.5): the slot count at `VTP_SENSOR_COUNT`, and the
+  sample's flags and the instance in each sensor slot. A slot ends with the capability it was bound with.
+- `sensor_sample::quantity`: the numbers of what a sensor channel measures, each with its base unit.
+- The energy policy is an interface of its own, `EnergyPolicy` on the `energypolicy` endpoint; `Power` keeps the machine's
+  state. `POLICY_SETTER_*` are its op numbers (before: `POWER_OP_POLICY_*`, which stopped matching at the sixth).
+- Sets of CPUs and of domains go by word (`POWER_CPU_WORDS`), and a numbered state word has a selector made by `policy_sel`
+  (before: flat bases, one over the other from 16 domains on). `POLICY_STATS_LOG_REST_BASE` replaces `POLICY_STATS_LOG_HI_BASE`.
+- `SUSPEND_REFUSED_*` and `HOTPLUG_REFUSED_*`: why `Power::suspend` and `Power::cpu_online` refuse.
+- `guid::from_text`: the text of a GPT GUID to its bytes on the medium. A helper, no layout.
+- `PORT_SRC_OBJECT` is served, for a memory object: `PORT_EVENT_OBJECT` says that
+  a hardware error took contents of it.
+- `FaultKind::Arithmetic` (6), `LandingPad` (64), `ShadowStack` (65), `PointerAuth` (66),
+  `TagCheck` (67) and `HardwareError` (128), at the details reserved for them.
+- `SHM_ACPI_TABLES` (`0x5354_0019`): the key of `MemObj acpi.tables`, the AML tables for a ring-3
+  ACPI service.
+- `SHM_ACPI_ANSWERS` (`0x5354_001D`): the key of `MemObj acpi.answers`, where that service says what
+  the firmware answered the kernel.
+- `POLICY_STATE_POWER_KEY` (8): presses of the machine's power key, `UNSUPPORTED` with none.
 - io_ring 1.8 (`IO_RING_MINOR_RESTRICT`): `QUEUE_RING_RESTRICT` is served. It narrows a ring for good to a mask of
   opcodes and, with `RING_RESTRICT_F_SLOTS`, to the list of handles at `w2` (`w3` of them), which entries name by index
   with `SQE_F_SLOT`. `RingRestrict` carries the list's address and count. `OP_DOMAIN_WAIT` is served: it completes with
@@ -95,6 +150,23 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- `SENSOR_SAMPLE_FLAG_SYNTHETIC` is a `u32`, the width of the flags field, and the rule for the
+  other bits is written beside it.
+- `QUEUE_NICQ_ATTACH` replies the slot geometry in `a2`
+  (`nic_queue::geometry_word`): the longest frame in bits 0..32 and the slot
+  stride in bits 32..64. `nic_queue::Desc` names its bytes 2..4 `aux`, the
+  reason of a refused transmit slot (`REFUSED_*`). A transmit descriptor with
+  an unknown kind, flag or field is refused and answered. `QUEUE_NICQ_KICK`
+  leaves the slots a full NIC did not take on the ring.
+- `NODE_SEND` and `NODE_SENDTO` answer `Again` for a datagram the NIC has no
+  room for, where they answered -1.
+- `QUEUE_NICQ_ATTACH` takes flags in `w2` (`nic_queue::ATTACH_NEED_WAKEUP`; an
+  unknown one is `Invalid`) and replies those granted in bits 8..16 of `a3`.
+  `nic_queue::resource` puts the queue in bits 0..12 and the interface in bits
+  12..20; the kernel keeps a generation above them. The attachment ends with
+  the capability it was made with, not with the thread.
+- `QUEUE_NICQ_FILTER` (`Queue` op 7, class `FILTER_STEER`): the multicast
+  groups a taken queue receives.
 - `NODE_READDIR` fills a buffer with records (`fs::DirItem`) from a cookie
   where it answered one entry by its number. No name is cut.
 - `SYS_MO_CREATE` says whose limit refused it: `Quota` for the Domain's share of objects, page
@@ -104,8 +176,10 @@ with its minor raised. The tree-wide changelog is
 - An anonymous mapping (`SYS_MO_MAP`) and a private file mapping (`NODE_MMAP`) past the Domain's page
   budget answer `Quota`; they were `-1` (`NoMemory` with `EXACT`) and `NoMemory`. A file mapping with no
   memory object left for its window answers `TableFull`; it was `NoMemory`.
-- A MOVE of a memory object the receiver's Domain has no share or page budget for answers `Quota`
-  (`CapError::OverQuota`); it was `TableFull`. The sender keeps the capability, as before.
+- A MOVE of a memory object charges the receiver nothing and is not refused for its budgets. `SYS_MO_MAP`, `MEMOBJ_ACQUIRE`
+  and `MEMOBJ_RESTORE` of an object another Domain made answer `Quota` when the caller may not borrow or own it. An object
+  whose maker ended before anybody used it is gone. In a reply `reply_caps` is the caller's consent: the object is charged to
+  it at once, and one it may not borrow or own refuses the reply to the server with `Quota`; the call stays open.
 - `OP_FILE_READ` and `OP_FILE_WRITE` are reserved and answer `Unsupported`: a ring entry has no room for the offset, and
 - `SpawnReq` 3.0 and `StartupBlock` 3.0: `Move` is 32 bytes and `RoleEntry` 24, each with `at`, the byte
   of a lent file where the child begins (`Move::starting_at`, at most `LEND_AT_MAX`). Anything but a file
@@ -135,9 +209,13 @@ with its minor raised. The tree-wide changelog is
 - An IDL server refuses (`Malformed`) a request with a word set past the ones
   its op names. Zeros there are a register transport's padding.
 - `DEVICE_MMIO_MAP` (`Device` `DRIVER` 7) maps a device's registers through the
-  capability the call names and replies the address and the length. The
+  capability the call names and replies the address and the length. `w1` is the
+  window, a BAR's number on PCI and a `reg` entry on a platform device; `w2` and
+  `w3` are the part of it. The
   `Domain` op 48, which took a bus index, is retired, with the `Device`
   numbers the NIC queue ops had (`DRIVER` 5, `NET` 4).
+- `DEVICE_MMIO_MAP` `w1` 7 on a PCI function (`DEVICE_WINDOW_CONFIG`): a read-only copy of the
+  first 256 bytes of its configuration space (`DEVICE_CONFIG_BYTES`), without the MSI message.
 - The vDSO counter scale means the same on every ISA: riscv64 publishes the
   multiplier 2^32, 0 is "ask the kernel", and the three words are read inside
   one generation of the clock words (`time::CounterWords`,
@@ -312,9 +390,10 @@ with its minor raised. The tree-wide changelog is
 ### Added
 
 - vDSO layout 1.2: `VDSO_PAGE_SIZE_OFFSET` (132), the kernel's page size, in
-  the padding after `rng_flags` (`VDSO_DATA_END` stays 136); `PAGE_FLOOR`, the
-  one build-time page constant, and `page_word_ok`, the rule a program applies
-  to the word (a power of two from the floor to `VDSO_PAGE_SIZE_MAX`).
+  the padding after `rng_flags` (`VDSO_DATA_END` stays 136), and
+  `page_word_ok`, the rule a program applies to the word (a power of two from
+  `VDSO_PAGE_SIZE_MIN` to `VDSO_PAGE_SIZE_MAX`). No crate gives ring 3 a page
+  size at build time.
 - `cap::registry`: the handle word layouts (`word32` in use, `word64`, `micro32`) with the
   assertion that their fields tile the word, and `cap::caveat`: the caveat kinds 1..12 and their
   limits, which the capability table and the rpc wire import instead of declaring.
@@ -346,6 +425,9 @@ with its minor raised. The tree-wide changelog is
 - `SYS_GETPID` (10) and `DOMAIN_SET_CLEAR_TID` are the foreign family's: `Unsupported` to a thread that registered no
   foreign entry. `libsys::domain::self_id` is gone (`self_label`, `task_id`).
 - `DOMAIN_LABEL` (`Domain`, class 0, op 57): the label of a child's Domain, alive or ended, or of the caller's own.
+- Per-task page 1.6: `VTP_USER_VA_TOP` (752), one past the highest address the kernel maps for the
+  Domain. Minor 5 (the sensor count) is still not served. `WIDE_VA_NOTE_TYPE` is served for a row that says
+  `wide_va`.
 - Per-task page 1.4: `VTP_DOMAIN_LABEL` (744), a number for the process that is never reused and
   that no call takes. The words of minor 2 read 0.
 - Per-task page 1.3: `VTP_SYSCALLS` (736) is served: the calls the task has entered. `VDSO_TASK_RESERVED_SYSCALLS`
@@ -480,6 +562,8 @@ with its minor raised. The tree-wide changelog is
   into IOMMU Block. No syscall number or capability kind is added.
 - Decision rule `dma-gate` (108) has gate 3, verdict `Admit`: a function left mastering the
   bus where no IOMMU confines. No syscall number or capability kind is added.
+- Decision rule `dma-gate` (108) has gate 5, verdict `Refuse`: an IOMMU unit the firmware
+  lists did not start; the subject is its place in the list. Gate 2 has `why` 11.
 - Decision rule `rt-block-io` (110; `Rule::RtBlockIo`, verdict `Deny`, ring only): a
   real-time task refused at the block layer. `BlockError::Refused` is added to the driver
   block API, and the inline io_ring block entry answers `Status::Refused` to such a task.
@@ -511,6 +595,8 @@ with its minor raised. The tree-wide changelog is
 
 ### Removed
 
+- `sensor_sample::instance`: the numbers of a board's own sensors are not ABI
+  (`azos_devif::sensor::instance`, and `SENSOR_INSTANCE_*` in libsys, before `SENSOR_TYPE_*`).
 - The Linux numbering leaves the native ABI: `ClockId::from_posix` and
   `posix_clock` (now `azos_linux_abi::clock::to_native`), `Role::linux_fd` and
   `Role::from_linux_fd` (now `azos_linux_abi::startup::{fd_of, role_of}`). The

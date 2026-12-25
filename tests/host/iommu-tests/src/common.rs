@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 /// Host pages. `limit` caps how many `alloc_page` may hand out. `pages` lists them in allocation order.
 pub struct TestMem {
     pub pages: Mutex<Vec<u64>>,
+    /// What came back, in order. The memory itself stays, for a test that reads it after.
+    pub freed: Mutex<Vec<u64>>,
     pub limit: Mutex<usize>,
     /// Every `invalidate` call: (pa, len).
     pub invalidated: Mutex<Vec<(u64, usize)>>,
@@ -24,6 +26,7 @@ impl TestMem {
     pub fn leak() -> &'static TestMem {
         Box::leak(Box::new(TestMem {
             pages: Mutex::new(Vec::new()),
+            freed: Mutex::new(Vec::new()),
             limit: Mutex::new(usize::MAX),
             invalidated: Mutex::new(Vec::new()),
             cleaned: Mutex::new(Vec::new()),
@@ -35,6 +38,10 @@ impl TestMem {
     }
     pub fn count(&self) -> usize {
         self.pages.lock().unwrap().len()
+    }
+    /// Pages handed out and not given back.
+    pub fn live(&self) -> usize {
+        self.count() - self.freed.lock().unwrap().len()
     }
     pub fn set_limit(&self, n: usize) {
         *self.limit.lock().unwrap() = n;
@@ -65,6 +72,11 @@ impl TableMem for TestMem {
         let p = unsafe { alloc_zeroed(layout) } as u64;
         self.pages.lock().unwrap().push(p);
         Some(p)
+    }
+    fn free_page(&self, pa: u64) {
+        let mut freed = self.freed.lock().unwrap();
+        assert!(self.pages.lock().unwrap().contains(&pa) && !freed.contains(&pa), "{pa:#x} is not ours to free");
+        freed.push(pa);
     }
     fn read64(&self, pa: u64, idx: usize) -> u64 {
         // SAFETY: a test page this file allocated; volatile, as a kernel's.

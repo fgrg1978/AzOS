@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Partition badge `n + 1` names relative sectors of partition `n`. Reject invalid or oversized tables whole to keep indices stable.
-//! Keep swap and records reserved. A stale backup GPT blocks records writes but leaves ordinary partitions published.
+//! The boot disk's table. An index is the kernel's own: [`crate::registry`] names a partition to everybody else. Reject invalid or oversized tables whole to keep indices stable.
+//! Keep records reserved. A stale backup GPT blocks records writes but leaves ordinary partitions published.
 
 pub use azos_drv_api::partition::*;
 
@@ -12,13 +12,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 static STARTS: [AtomicU64; MAX_PARTS] = [const { AtomicU64::new(0) }; MAX_PARTS];
 static LENS: [AtomicU64; MAX_PARTS] = [const { AtomicU64::new(0) }; MAX_PARTS];
+/// Each partition's GUID as two words. Zero for an MBR entry.
+static GUIDS: [[AtomicU64; 2]; MAX_PARTS] = [const { [const { AtomicU64::new(0) }; 2] }; MAX_PARTS];
 static COUNT: AtomicU32 = AtomicU32::new(0);
-/// Swap partition index plus one. Zero means none.
-static SWAP_AT: AtomicU32 = AtomicU32::new(0);
 /// Records partition index plus one. Zero means none.
 static RECORDS_AT: AtomicU32 = AtomicU32::new(0);
-/// Once claimed at boot, the swap partition is reserved to the kernel.
-static SWAP_CLAIMED: AtomicBool = AtomicBool::new(false);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 
 /// Publish only once so a partition index cannot change meaning under a holder.
@@ -29,29 +27,17 @@ pub fn publish(t: &Table) -> bool {
     for (i, p) in t.parts[..t.count].iter().enumerate() {
         STARTS[i].store(p.start, Ordering::Relaxed);
         LENS[i].store(p.sectors, Ordering::Relaxed);
+        let g = u128::from_le_bytes(t.guids[i]);
+        GUIDS[i][0].store(g as u64, Ordering::Relaxed);
+        GUIDS[i][1].store((g >> 64) as u64, Ordering::Relaxed);
     }
-    SWAP_AT.store(t.swap_index().map_or(0, |i| i as u32 + 1), Ordering::Relaxed);
     RECORDS_AT.store(t.records_index().map_or(0, |i| i as u32 + 1), Ordering::Relaxed);
     COUNT.store(t.count as u32, Ordering::Release);
     true
 }
 
-/// Claim swap at boot before any disk capability; the claimed index is no longer visible through [`partition`].
-pub fn claim_swap() -> Option<(u64, u64)> {
-    let n = COUNT.load(Ordering::Acquire);
-    let at = SWAP_AT.load(Ordering::Relaxed);
-    if at == 0 || at > n || SWAP_CLAIMED.swap(true, Ordering::AcqRel) {
-        return None;
-    }
-    let i = at as usize - 1;
-    Some((STARTS[i].load(Ordering::Relaxed), LENS[i].load(Ordering::Relaxed)))
-}
-
-/// Return `(start, sectors)`, excluding claimed swap and records partitions.
+/// Return `(start, sectors)`, excluding the records partition.
 pub fn partition(index: u32) -> Option<(u64, u64)> {
-    if SWAP_CLAIMED.load(Ordering::Acquire) && index + 1 == SWAP_AT.load(Ordering::Relaxed) {
-        return None;
-    }
     if RECORDS_AT.load(Ordering::Acquire).checked_sub(1) == Some(index) {
         return None;
     }
@@ -65,7 +51,7 @@ pub fn records() -> Option<(u32, u64, u64)> {
     Some((at - 1, start, sectors))
 }
 
-/// Return `(start, sectors)` even for claimed swap, which accounting must not treat as free.
+/// Return `(start, sectors)` even for records, which accounting must not treat as free.
 pub fn extent(index: u32) -> Option<(u64, u64)> {
     let n = COUNT.load(Ordering::Acquire);
     if index >= n {
@@ -73,6 +59,20 @@ pub fn extent(index: u32) -> Option<(u64, u64)> {
     }
     let i = index as usize;
     Some((STARTS[i].load(Ordering::Relaxed), LENS[i].load(Ordering::Relaxed)))
+}
+
+/// GUID of partition `index`. `None` for an MBR entry.
+pub fn guid(index: u32) -> Option<Guid> {
+    extent(index)?;
+    let [lo, hi] = &GUIDS[index as usize];
+    let g = (hi.load(Ordering::Relaxed) as u128) << 64 | lo.load(Ordering::Relaxed) as u128;
+    (g != 0).then(|| g.to_le_bytes())
+}
+
+/// The one published partition with this GUID.
+pub fn find(want: &Guid) -> Option<u32> {
+    let mut at = (0..count()).filter(|&i| guid(i).as_ref() == Some(want));
+    at.next().filter(|_| at.next().is_none())
 }
 
 /// Number of published partitions, with zero before [`publish`].
@@ -110,8 +110,6 @@ pub fn resolve(index: u32, rel: u64, count: u64) -> Option<u64> {
 #[cfg(not(target_os = "none"))]
 pub fn reset_for_tests() {
     COUNT.store(0, Ordering::Release);
-    SWAP_AT.store(0, Ordering::Relaxed);
     RECORDS_AT.store(0, Ordering::Relaxed);
-    SWAP_CLAIMED.store(false, Ordering::Release);
     PUBLISHED.store(false, Ordering::Release);
 }

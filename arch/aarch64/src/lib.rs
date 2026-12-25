@@ -9,7 +9,7 @@ pub use azos_arch_api::{
     Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu, MmuError,
     PagePerms, Vector,
 };
-pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
+pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, MemorySource, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
 pub use azos_arch_api::{CasOrder, SpinWait};
 pub use azos_arch_api::Pmu;
 pub use azos_arch_api::WiredLines;
@@ -28,6 +28,7 @@ pub use ext::hv::HvImpl;
 pub mod firmware;
 pub mod fork_regs;
 pub mod fp;
+pub mod user_copy;
 pub mod user_fp;
 pub mod irq;
 pub mod mmu;
@@ -39,6 +40,7 @@ pub mod spin;
 pub mod sysregs;
 pub mod tlb;
 pub mod timer;
+pub mod trap;
 
 #[cfg(all(feature = "lat-trace", target_arch = "aarch64"))]
 pub mod lat_hook;

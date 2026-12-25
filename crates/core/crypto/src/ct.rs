@@ -31,3 +31,5 @@ pub const STACK_SCRUB_BYTES: usize = 3072;
 pub fn scrub_stack() {
     azos_crng::scrub_area::<{ STACK_SCRUB_BYTES / 8 }>();
 }
+
+pub use azos_crng::scrub_area;

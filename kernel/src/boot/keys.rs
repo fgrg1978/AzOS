@@ -14,6 +14,7 @@ pub(crate) fn install_keystore_roots() {
     #[cfg(feature = "tpm")]
     super::tpm::install_keystore_root();
     azos_syscall::link_key::set_measured_chain(super::measure::chain_cdi);
+    super::identity::make();
     super::measure::finish();
     match install_volume_root() {
         VolumeRoot::Off | VolumeRoot::Read => {}
@@ -23,7 +24,9 @@ pub(crate) fn install_keystore_roots() {
              unseeded entropy pool): the volume backend has no root", azos_limits::KEYSTORE_VOLUME_ROOT_PATH),
     }
     super::accounts::settle();
+    super::config_auth::number_launches();
     super::accounts::say_console_shut();
+    super::identity::show_code();
     let yn = |b: Backend| match (has_root(b), root_vaulted(b)) {
         (false, _) => "no",
         (true, false) => "kernel",

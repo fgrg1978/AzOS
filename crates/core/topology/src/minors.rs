@@ -5,8 +5,10 @@
 //! A minor adds keys to the format of a major and nothing else. Each minor is a variant of [`Minor`]
 //! with the number it carries and what a file of an older minor may not say; the parser asks the
 //! variant ([`Minor::read_by`]) and the constants of [`crate::parser`] are its numbers (`CAPS_FORMAT_MINOR` is the newest, asserted below). A layer that
-//! needs a minor takes the next number of [`RESERVED`] and moves its line into [`Minor`]: a number is
-//! never repeated and never skipped (`tools/lint/format_registry_lint.py`, and the assertions below).
+//! needs a minor takes its number of [`RESERVED`] and moves its line into [`Minor`]. The two lists hold
+//! every number from 1 to the highest once: none is repeated and none is skipped
+//! (`tools/lint/format_registry_lint.py`, and the assertions below). A reserved number may be below
+//! [`Minor::LATEST`]: a file that says what it stands for is refused by any reader that does not have it.
 
 /// A format minor of the `topology` surface, by the key or section that needs it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,53 +32,45 @@ pub enum Minor {
     InstallKeys = 8,
     /// The `[pressure_service]` section.
     PressureSection = 9,
-    /// Held by the block layer's `[storage]` section; this parser reads no key of it.
+    /// The section `[storage]`, whose name an older reader holds reserved and refuses.
     StorageSection = 10,
-    /// Held by the operator-key rotation section; this parser reads no key of it.
+    /// The `[operator]` keys of a change of key: `previous`, `sequence`, `accepted`, `handover`, `lost`.
     OperatorRotation = 11,
     /// The grant key `class` and the task keys `period_us`, `stale_after_us` and `safe_op`.
     ActuatorKeys = 12,
     /// The `[device_allow.NAME]` section.
     DeviceAllow = 13,
-    /// Held by `[usb.NAME]` `hc`; this parser reads no key of it.
+    /// The `[usb.NAME]` key `hc`.
     UsbHc = 14,
-    /// Held by `[signer.NAME]` index keys; this parser reads no key of it.
-    SignerIndexKeys = 15,
-    /// Held by `[guest.NAME]` image keys; this parser reads no key of it.
-    GuestImageKeys = 16,
-    /// Held by `irq.vectors` of `[device.NAME]`; this parser reads no key of it.
+    /// The `[device.NAME]` key `irq.vectors`, a name an older reader holds reserved and refuses.
     IrqVectors = 17,
     /// `[task.NAME]` `nodump`.
     TaskNodump = 18,
     /// The binding key `floor_now`.
     EarlyFloor = 19,
-    /// Held by `[guest.NAME]` `initrd`; this parser reads no key of it.
-    GuestInitrd = 20,
-    /// Held by `sk` of `[login.NAME]`; this parser reads no key of it.
-    LoginSk = 21,
-    /// Held by `[sensor.NAME]` rows; this parser reads no key of it.
+    /// The section `[sensor.NAME]`.
     SensorRows = 22,
     /// The grant kind `net`.
     NetGrant = 23,
-    /// Held by `ops` of a device row; this parser reads no key of it.
+    /// The grant key `ops` as a list of op class names on a device row.
     DeviceOps = 24,
-    /// Held by `runs` of `[task.NAME]`; this parser reads no key of it.
-    TaskRuns = 25,
-    /// Held by `transport` of `[usb.NAME]`; this parser reads no key of it.
+    /// The `[usb.NAME]` key `transport`.
     UsbTransport = 26,
-    /// Held by `wide_va` of `[task.NAME]`; this parser reads no key of it.
+    /// The task key `wide_va`.
     TaskWideVa = 27,
-    /// Held by `[guest.NAME]` `cpu_model`; this parser reads no key of it.
-    GuestCpuModel = 28,
     /// The `[irq_thread.CLASS]` section.
     IrqThreads = 29,
     /// The task keys of a Domain's CPU share.
     CpuShareKeys = 30,
+    /// The letters `perm` spells on a directory, one for each class of what is done to it.
+    FolderClasses = 31,
+    /// The `[signer.NAME]` key `classes`.
+    SignerClasses = 35,
 }
 
 impl Minor {
     /// Every minor in use, in number order.
-    pub const ALL: [Minor; 30] = [
+    pub const ALL: [Minor; 26] = [
         Minor::LazyStart,
         Minor::PeerMeasurement,
         Minor::SafeKey,
@@ -91,22 +85,18 @@ impl Minor {
         Minor::ActuatorKeys,
         Minor::DeviceAllow,
         Minor::UsbHc,
-        Minor::SignerIndexKeys,
-        Minor::GuestImageKeys,
         Minor::IrqVectors,
         Minor::TaskNodump,
         Minor::EarlyFloor,
-        Minor::GuestInitrd,
-        Minor::LoginSk,
         Minor::SensorRows,
         Minor::NetGrant,
         Minor::DeviceOps,
-        Minor::TaskRuns,
         Minor::UsbTransport,
         Minor::TaskWideVa,
-        Minor::GuestCpuModel,
         Minor::IrqThreads,
         Minor::CpuShareKeys,
+        Minor::FolderClasses,
+        Minor::SignerClasses,
     ];
 
     /// The newest minor: the one this parser reads and the emitter writes.
@@ -130,26 +120,22 @@ impl Minor {
             Minor::InstallKeys => "[task.NAME] install and filled_by",
             Minor::PressureSection => "[pressure_service]",
             Minor::StorageSection => "[storage]",
-            Minor::OperatorRotation => "[operator] rotation",
+            Minor::OperatorRotation => "[operator] change of key",
             Minor::ActuatorKeys => "[task.NAME] period_us, stale_after_us, safe_op and the grant key class",
             Minor::DeviceAllow => "[device_allow.NAME]",
             Minor::UsbHc => "[usb.NAME] hc",
-            Minor::SignerIndexKeys => "[signer.NAME] index keys",
-            Minor::GuestImageKeys => "[guest.NAME] image keys",
-            Minor::IrqVectors => "irq.vectors of [device.NAME]",
+            Minor::IrqVectors => "[device.NAME] irq.vectors",
             Minor::TaskNodump => "[task.NAME] nodump",
             Minor::EarlyFloor => "floor_now",
-            Minor::GuestInitrd => "[guest.NAME] initrd",
-            Minor::LoginSk => "sk of [login.NAME]",
-            Minor::SensorRows => "[sensor.NAME] rows",
+            Minor::SensorRows => "[sensor.NAME]",
             Minor::NetGrant => "the grant kind net",
-            Minor::DeviceOps => "ops of a device row",
-            Minor::TaskRuns => "runs of [task.NAME]",
-            Minor::UsbTransport => "transport of [usb.NAME]",
-            Minor::TaskWideVa => "wide_va of [task.NAME]",
-            Minor::GuestCpuModel => "[guest.NAME] cpu_model",
+            Minor::DeviceOps => "ops as a list of op class names",
+            Minor::UsbTransport => "[usb.NAME] transport",
+            Minor::TaskWideVa => "[task.NAME] wide_va",
             Minor::IrqThreads => "[irq_thread.CLASS]",
             Minor::CpuShareKeys => "[task.NAME] cpu_weight, cpu_max_us and cpu_period_us",
+            Minor::FolderClasses => "perm on a directory and [task.NAME] sees_origin",
+            Minor::SignerClasses => "[signer.NAME] classes",
         }
     }
 
@@ -160,20 +146,31 @@ impl Minor {
     }
 }
 
-/// The numbers a later layer will take, in order, from [`Minor::LATEST`] plus one: the number and
-/// what it adds. A number moves into [`Minor`] with the code that needs it.
-pub const RESERVED: [(u16, &str); 0] = [];
+/// The numbers a layer that is not here yet has taken, in order: the number and what it adds. A number moves into [`Minor`] with the code that needs it.
+pub const RESERVED: [(u16, &str); 10] = [
+    (15, "[signer.NAME] index_keys, index_threshold, stamp_key"),
+    (16, "guest image keys"),
+    (20, "[guest.NAME] initrd"),
+    (21, "[login.NAME] sk"),
+    (25, "[task.NAME] runs"),
+    (28, "[guest.NAME] cpu_model"),
+    (32, "[login.NAME] enrols"),
+    (33, "the node target user.root"),
+    (34, "[device.motor.N] full_speed"),
+    (36, "[guest.NAME] restart"),
+];
 
 const _: () = {
     assert!(Minor::LATEST.number() == crate::parser::CAPS_FORMAT_MINOR, "CAPS_FORMAT_MINOR is not the newest minor");
-    let mut i = 0;
-    while i < Minor::ALL.len() {
-        assert!(Minor::ALL[i].number() as usize == i + 1, "a format minor is repeated or skipped");
-        i += 1;
-    }
-    let mut r = 0;
-    while r < RESERVED.len() {
-        assert!(RESERVED[r].0 as usize == Minor::ALL.len() + 1 + r, "a reserved format minor is repeated or skipped");
-        r += 1;
+    // Both lists rise, and each number in turn is the next of one of them.
+    let (mut i, mut r) = (0, 0);
+    while i + r < Minor::ALL.len() + RESERVED.len() {
+        let next = i + r + 1;
+        if i < Minor::ALL.len() && Minor::ALL[i].number() as usize == next {
+            i += 1;
+        } else {
+            assert!(r < RESERVED.len() && RESERVED[r].0 as usize == next, "a format minor is repeated or skipped");
+            r += 1;
+        }
     }
 };

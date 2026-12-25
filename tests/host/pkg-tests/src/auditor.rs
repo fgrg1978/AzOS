@@ -9,9 +9,9 @@ use super::*;
 use azos_topology::{AdmissionError, ParseError};
 
 /// What a vendor's auditor asks for: the same grants as AUDREF.ELF's row, in a tree of its own.
-const ROWS: &str = "format = 1\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nauditor = true\ncaps = [\n    \
+const ROWS: &str = "format = \"1.31\"\n[task.ACME.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\nauditor = true\ncaps = [\n    \
                     { kind = \"memobj\", target = \"klog.sec\", perm = \"rm\" },\n    \
-                    { kind = \"node\", target = \"/fat/ACME\", perm = \"rw\" },\n]\n";
+                    { kind = \"node\", target = \"/fat/ACME\", perm = \"racw\" },\n]\n";
 
 const WARRANTS: &str = "mem_pages_max = 64\nwarrants = [\"memobj:klog.sec\", \"node:/\"]\n";
 

@@ -109,7 +109,7 @@ config SCHED_TIMER_WAKES_PER_IRQ
 # ---------------------------------------------------------------------------
 config QOS_TIMER_TOLERANCE
     bool "QoS timer tolerance: a task's QoS tier lets its timers fire late and share wake-ups"
-    default y if PRESET_DESKTOP || PRESET_SERVER || PRESET_IOT_HMI || PRESET_WEARABLE || \
+    default y if USE_DESKTOP || PRESET_SERVER || PRESET_IOT_HMI || PRESET_WEARABLE || \
                  PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
     default n
     help
@@ -161,7 +161,7 @@ config QOS_TIMER_TOLERANCE_ROWS_ONLY
 config QOS_SLACK_DEFAULT_US
     int "Timer slack of QOS_DEFAULT, the hint every task starts with (us)"
     range 0 1000000
-    default 50 if PRESET_DESKTOP || PRESET_SERVER
+    default 50 if USE_DESKTOP || PRESET_SERVER
     default 0
     help
       How late a timer of a task that never set a QoS hint may fire (see
@@ -324,6 +324,55 @@ config NOHZ_FULL_RESIDUAL_MS
       tickless CPU. A timer sleeper's deadline or an RT enforcement instant
       (a budget, a window end) comes first and is not rounded to this.
       Read only with NOHZ_FULL; no cost without it.
+
+choice
+    prompt "Every CPU real-time: what the boot does"
+    default SCHED_ALL_RT_REFUSE
+    help
+      The real-time CPUs are RCU_NOCBS_CPUS (with the cluster's) and the
+      topology's `isolcpus`. When they name every possible CPU, the
+      kernel's own tasks (thermal, reclaim, RCU callbacks, the inspect
+      refresh) have no CPU outside them.
+
+      refuse: the boot says so and keeps the lowest possible CPU for the
+      system: it leaves `isolcpus` and the real-time set, so those tasks
+      and fair balancing run there.
+
+      watch: the set stays as configured; the thermal task runs on the
+      lowest possible CPU inside the real-time band with a reservation of
+      SCHED_ALL_RT_WATCH_BUDGET_US every SCHED_ALL_RT_WATCH_PERIOD_MS, so
+      the zones are read and the real-time tasks keep the rest. The other
+      kernel tasks warn as with warn. Without SCHED_CLASS_DL the
+      reservation is refused and the boot warns that the zones are not read.
+
+      warn: the set stays as configured; each kernel task that has no CPU
+      warns and the thermal zones are not read.
+
+config SCHED_ALL_RT_REFUSE
+    bool "refuse: keep one CPU for the system"
+
+config SCHED_ALL_RT_WATCH
+    bool "watch: the thermal task in the real-time band with a small budget"
+
+config SCHED_ALL_RT_WARN
+    bool "warn and go on"
+
+endchoice
+
+config SCHED_ALL_RT_WATCH_BUDGET_US
+    int "Every CPU real-time, watch: the thermal task's budget per period (us)"
+    range 50 10000
+    default 500
+    help
+      Read only with SCHED_ALL_RT_WATCH. Admitted like any reservation:
+      a CPU without room refuses it, and the boot warns.
+
+config SCHED_ALL_RT_WATCH_PERIOD_MS
+    int "Every CPU real-time, watch: the thermal task's period (ms)"
+    range 10 10000
+    default 100
+    help
+      Read only with SCHED_ALL_RT_WATCH.
 
 config IRQ_MSI_PER_SLOT
     int "MSI vectors one msi.<k> slot may hold at once"
@@ -929,7 +978,7 @@ config SCHED_IDLE_POLL_US
 
 config SCHED_CORE
     bool "Core scheduling: SMT siblings run one Domain at a time"
-    default y if (PRESET_SERVER || PRESET_DESKTOP) && NR_CPUS != 1
+    default y if (PRESET_SERVER || USE_DESKTOP) && NR_CPUS != 1
     default n
     help
       The hardware threads of one core (the topology's `smt` level, from the
@@ -1035,7 +1084,7 @@ config ENERGY_APPLY_DEADLINE_MS
 
 config SCHED_ASYM_CPUS
     bool "Asymmetric CPUs: capacity-aware scheduling and real-time admission"
-    default y if PRESET_DESKTOP || PRESET_WEARABLE
+    default y if USE_DESKTOP || PRESET_WEARABLE
     help
       The scheduler treats CPUs that differ in performance as different
       (big.LITTLE from the DTB's capacity-dmips-mhz, a hybrid x86 part from
@@ -1071,7 +1120,7 @@ config SCHED_MISFIT_TICKS
 config SCHED_EAS
     bool "Energy-aware wake placement on asymmetric CPUs"
     depends on ENERGY && SCHED_ASYM_CPUS
-    default y if PRESET_DESKTOP || PRESET_WEARABLE
+    default y if USE_DESKTOP || PRESET_WEARABLE
     help
       When CPUs differ in capacity (big.LITTLE from the
       DTB's capacity-dmips-mhz and operating points, a hybrid x86 part from

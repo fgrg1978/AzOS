@@ -81,6 +81,7 @@ n1 (may run in `make check1` when the diff maps to it) or n2 (full gate only),
 and deps is a space-separated list of path globs (tools/gate/rows_for_diff.py).
 """
 
+import functools
 import os
 from collections import Counter
 from pathlib import Path
@@ -166,7 +167,7 @@ HAZARDS = [
     ("peer", r"fake_companion|hostfwd|guestfwd|9000|peer|socket,|-s\b|gdb|ota_server|\bserve\b"),
     # A stock image (file=build/<x>.img, a private copy per boot) is part of
     # the group key, not a hazard; an image the row makes or edits is.
-    ("disk", r"fresh_disk|make_disk|mcopy|mtools|dd if=|truncate|mkfs"),
+    ("disk", r"fresh_disk|make_disk|row_disk|try_disk|mcopy|mtools|dd if=|truncate|mkfs"),
     ("net", r"-netdev|virtio-net|-nic\b"),
     ("fault", r"canary|inject|panic|crash|kill|fault|reboot|reset|tamper|corrupt|watchdog|wdt|exhaust|storm"),
     ("wallclock", r"date \+%s|SECONDS|wall.?clock|-rtc|latbench|per second|/s\b"),
@@ -291,7 +292,9 @@ def called_bodies(body, fns):
 ARTIFACT_RE = re.compile(
     r'''(?:^|[\s='"<>,])((?:\$\{[^}\n]*\}|[\w/.$:+@%~-])+\.(?:log|img|qcow2|raw))(?=$|[\s'";,):])'''
 )
-PRIVATE_PATH = re.compile(r"^(?:\$ROW_DIR|\$\{ROW_DIR\})/")
+# The volume a helper of tools/gate/ci/disk.sh makes or copies under its lock: only the row's copy is an artifact of the row.
+HELPER_VOLUME = re.compile(r'''\b((?:row|make|try|fresh|job)_disk)((?:\s+"?\$\{?AZOS_OUT(?::\?)?\}?/build/disk[^\s";|&)]*\.img"?)+)''')
+PRIVATE_PATH = re.compile(r"^(?:\$ROW_DIR|\$\{ROW_DIR(?::\?)?\})/")
 SHELL_VALUE = re.compile(r'(?:^|[\s;(])(\w+)=("[^"\n]*"|[^\s;]*)|\bfor\s+(\w+)\s+in\b', re.M)
 SHELL_VAR = re.compile(r"\$(?:(\w+)|\{(\w+)(?::\?)?\})")
 SHELL_COMMAND = re.compile(
@@ -320,7 +323,7 @@ def shared_row_paths(text):
     def scan(owner, line, private=frozenset()):
         if line.lstrip().startswith("#"):
             return
-        for path in ARTIFACT_RE.findall(line.split(" #", 1)[0]):
+        for path in ARTIFACT_RE.findall(HELPER_VOLUME.sub(r"\1", line.split(" #", 1)[0])):
             var = SHELL_VAR.match(path)
             own = PRIVATE_PATH.match(path) or (var and (var[1] or var[2]) in private)
             if not own or ".." in path.split("/"):
@@ -521,7 +524,8 @@ def hazards(r):
 
 
 def deps_of(r):
-    s = " ".join([r["key"], r["fn"]] + r["args"] + features_of(r)).lower()
+    # Every Kconfig line starts with CONFIG_: that word names no subsystem.
+    s = " ".join([r["key"], r["fn"]] + r["args"] + features_of(r)).replace("CONFIG_", "").lower()
     globs = []
     for _, pat, g in SUBSYS:
         if re.search(pat, s):
@@ -645,7 +649,7 @@ def write_manifest():
         globs += sorted(g for g, (cause, _) in required_deps(r).items()
                         if g not in globs and (cause == "marker" or not glob_covered(g, globs)))
         manifest[key] = tier, " ".join(globs)
-    parts = {r["line"]: part_of(azos_tools.gate_locate(r["line"], ROOT)[0]) for r in rs}
+    parts = {r["line"]: part_of(locate(r["line"])[0]) for r in rs}
     areas = row_layout.row_areas(ROOT, rs, manifest, placed(parts))
     by_key = {}
     for r in rs:
@@ -801,6 +805,16 @@ def named_lists(gate):
 
 def listed_features(text, named, depth=3):
     """The plain names of a comma list, those of the `$name` lists in it included."""
+    memo = _FEATURES.setdefault(id(named), (named, {}))[1]
+    if (text, depth) not in memo:
+        memo[text, depth] = _listed_features(text, named, depth)
+    return memo[text, depth]
+
+
+_FEATURES = {}
+
+
+def _listed_features(text, named, depth):
     out = set()
     for item in text.split(","):
         name = re.fullmatch(r"\$\{?(\w+)\}?", item)
@@ -822,7 +836,7 @@ def row_features(r):
         out |= set(m.group(1).split(","))
     gate = _gate_text()
     # A list may mix features with Kconfig lines and with other lists (`"qemu,a-smoke,$drone,CONFIG_X=y"`, `"$stall"`).
-    for quoted in set(re.findall(r'"([^" ]*)"', text)):
+    for quoted in set(re.findall(r'"([^" ]*)"', text)) | {a for a in r["args"] if "$" in a and " " not in a}:
         out |= listed_features(quoted, named_lists(gate))
     for v in set(re.findall(r"\$\{?(KTEST_FEATS\w*)", text)):
         for m in re.finditer(r"^\s*%s=\"([a-z0-9_/,-]+)\"" % v, gate, re.M):
@@ -1019,6 +1033,11 @@ def _cached(name, build):
     if name not in _REPO:
         _REPO[name] = build()
     return _REPO[name]
+
+
+def locate(line):
+    """azos_tools.gate_locate over the gate read once."""
+    return azos_tools.gate_locate(line, ROOT, _cached("spans", lambda: list(azos_tools.gate_line_map(ROOT))))
 
 
 def _read(rel):
@@ -1458,6 +1477,7 @@ def _script_imports(path):
     return out
 
 
+@functools.lru_cache(maxsize=None)
 def _path_globs(p):
     """The globs a repository path the row names stands for: a crate, its
     closure; a Python tool, itself and the tools/ modules it imports."""
@@ -1566,7 +1586,8 @@ def glob_covered(glob, deps):
         d = glob[:-3]
         return any(x.endswith("/**") and (d == x[:-3] or d.startswith(x[:-3] + "/")) for x in deps)
     import fnmatch
-    return any(fnmatch.fnmatch(glob, x) or (x.endswith("/**") and glob.startswith(x[:-2])) for x in deps)
+    return glob in deps or any(fnmatch.fnmatch(glob, x) or (x.endswith("/**") and glob.startswith(x[:-2]))
+                               for x in deps if "*" in x or "?" in x or "[" in x)
 
 
 def missing_deps(r, deps):
@@ -1630,10 +1651,14 @@ def suite_sources(suite, root=ROOT):
     return "\n".join(text)
 
 
-def names_test(src, filt):
-    """The filter's last path segment is a test fn, or a macro-made test `name: fn`."""
-    name = re.escape(filt.split("::")[-1])
-    return bool(re.search(r"\bfn\s+%s\b|^\s*%s\s*:" % (name, name), RUST_COMMENT_LINE_RE.sub("", src), re.M))
+TEST_FN_RE = re.compile(r"\bfn\s+(\w+)")
+MACRO_TEST_RE = re.compile(r"^\s*(\w+)\s*:", re.M)
+
+
+def test_names(src):
+    """Every name a filter can end in: a fn, or a macro-made test `name: fn`."""
+    code = RUST_COMMENT_LINE_RE.sub("", src)
+    return set(TEST_FN_RE.findall(code)) | set(MACRO_TEST_RE.findall(code))
 
 
 def check_filters(rs=None, sources=suite_sources, quiet=False):
@@ -1649,8 +1674,8 @@ def check_filters(rs=None, sources=suite_sources, quiet=False):
         if "$" in suite or "$" in filt:
             continue
         if suite not in cache:
-            cache[suite] = sources(suite)
-        if not names_test(cache[suite], filt):
+            cache[suite] = test_names(sources(suite))
+        if filt.split("::")[-1] not in cache[suite]:
             if not quiet:
                 print("gate_rows: row '%s' filters on '%s', which is no test fn of %s" % (r["key"], filt, suite))
             bad = 1
@@ -2044,6 +2069,7 @@ def self_test():
         ("image", dict(syn, body="fresh_disk $AZOS_OUT/build/disk-uhello.img"), "userspace/tests/uhello/**"),
         ("feature dep", dict(syn, body='kbuild "qemu,use-robot"'), "crates/lib/bench/**"),
         ("feature dep closure", dict(syn, body='kbuild "qemu,use-robot"'), "crates/core/ipc/**"),
+        ("feature list in an argument", dict(syn, args=["syn", "rv", "$uas_feat,usb-unplug-canary"]), "crates/drivers/usb/**"),
         ("marker", dict(syn, call='par_row qemu_run "syn" "run_all done emitted=49" 180'),
          "crates/lib/bench/src/lib.rs"),
     ]
@@ -2067,6 +2093,9 @@ def self_test():
                        {"crates/x/a.rs", "crates/d/src/b.txt", "crates/x/ghost.rs", "crates/d/src/c.rs"})
     expect("#[path] and include_str! files are pulled in: %r" % sorted(got), got == {"crates/x/a.rs", "crates/d/src/b.txt"})
     expect("canary: a commented #[path] or include! is no dependency", not got & {"crates/x/ghost.rs", "crates/d/src/c.rs"})
+    seed = [deps_of(dict(syn, args=["syn", "rv", a])) for a in (",CONFIG_RV_V_PROBE=y", ",config-tamper-smoke")]
+    expect("canary: a Kconfig line makes a row a signed-config row", "crates/core/config/**" not in seed[0])
+    expect("a row that names the signed config is seeded with it", "crates/core/config/**" in seed[1])
     qrow = dict(syn, body='"$QEMU_A64" -M virt -kernel k')
     expect("canary: a row booting through $QEMU_A64 is a QEMU row", is_qemu_row(qrow))
     expect("canary: two $QEMU_A64 boots are a multiboot hazard",
@@ -2130,6 +2159,10 @@ def self_test():
            "arch/x86_64/**" not in required_deps(host_x86))
     expect("a host job that builds the aarch64 kernel needs arch/aarch64",
            "arch/aarch64/**" in required_deps(dict(build, key="lo (arm)", body="cargo build --target aarch64-unknown-none-softfloat -p azos_kernel")))
+    held = 'r() {\n    take "%s/boot.img"\n}\npar "k" r\n'
+    expect("a file of the row's own directory is a shared artifact",
+           not shared_row_paths(held % "$ROW_DIR") and not shared_row_paths(held % "${ROW_DIR:?}"))
+    expect("canary: a file of the logs' directory is the row's own", shared_row_paths(held % "${CI_LOG_DIR:?}"))
     # The lints tier runs --check: without it `make check0` passed a manifest
     # whose deps miss what a row reads.
     tier = _read("tools/gate/gate_tier.sh")

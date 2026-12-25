@@ -13,6 +13,7 @@ pub mod port_link;
 pub mod trace;
 pub mod irq_bind;
 pub mod irq_shared;
+pub mod msi_bind;
 pub use azos_mm::memobj as memobj_core;
 mod memobj_cap;
 /// The object table (`azos_mm::memobj`) and its capability face.
@@ -159,7 +160,13 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
     // Memory its devices reach: out of their domains (the device stopped
     // first where no IOMMU confines it) before any reference to it goes.
     dma_bind::release_all(tid);
+    // The registers it mapped, when it is its process's last thread: nothing of that address space runs again.
+    azos_drv_bus::hwbus::release_task(tid);
 
+    // A call it was killed in acts no more.
+    if let Some(slot) = azos_sched::idx_for_tid(tid) {
+        cap_store::call_left(slot);
+    }
     // Typed Cap<T> table for this task's pool slot.
     cap_store::reset(tid);
     // Shared-memory references booked against this task's Domain: given back

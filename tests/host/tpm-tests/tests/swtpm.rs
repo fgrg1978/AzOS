@@ -25,6 +25,10 @@ use std::time::Duration as Timeout;
 const KERNEL_PCR: u8 = 8;
 const IMAGE: Digest = [0xa1; 32];
 const EPOCH: u32 = 5;
+/// The Authenticode digest of the loader the test releases sign.
+const LOADER: Digest = [0x4c; 32];
+/// A firmware log whose PCR 4 holds only the signed loader.
+const SIGNED_BOOT: azos_tpm::root::BootCode = azos_tpm::root::BootCode::Logged(&[LOADER]);
 const RELEASE_BIT: u64 = 1 << (EPOCH - 1);
 const RC_AUTH_UNAVAILABLE: Error = Error::Tpm(0x12f);
 const RC_POLICY: Error = Error::Tpm(0x126);
@@ -35,7 +39,10 @@ const RC_VALUE_P1: Error = Error::Tpm(0x1c4);
 const BUS_MARKER: &[u8] = b"keystore session test payload";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Fault { WriteMac, ReadCiphertext, Tamper(u32), Unwritten, Drop(u32), SwapEk }
+enum Fault { WriteMac, ReadCiphertext, Tamper(u32), Unwritten, Drop(u32), SwapEk,
+    /// Power lost after this many commands that change an index; then [`Fault::Cut`].
+    CutAfter(u32),
+    Cut }
 
 struct Socket {
     fault: Option<Fault>,
@@ -58,6 +65,16 @@ impl Transport for Socket {
         let cc = wire::Reader::new(cmd.get(6..).ok_or(Error::BadCommand)?).u32()?;
         if matches!(cc, wire::CC_PCR_EVENT | wire::CC_PCR_EXTEND) && cmd.get(18..22) == Some(&wire::RS_PW.to_be_bytes()) {
             self.password_pcr += 1;
+        }
+        let changes = matches!(cc, wire::CC_NV_DEFINE_SPACE | wire::CC_NV_UNDEFINE_SPACE | wire::CC_NV_SET_BITS);
+        match self.fault {
+            Some(Fault::Cut) => return Err(Error::Bus),
+            Some(Fault::CutAfter(0)) if changes => {
+                self.fault = Some(Fault::Cut);
+                return Err(Error::Bus);
+            }
+            Some(Fault::CutAfter(n)) if changes => self.fault = Some(Fault::CutAfter(n - 1)),
+            _ => {}
         }
         if self.fault == Some(Fault::Drop(cc)) {
             self.fault = None;
@@ -219,14 +236,26 @@ impl Signer {
         self.0.public_key().as_ref()[1..].try_into().unwrap()
     }
 
+    fn sign_message(&self, message: &[u8]) -> [u8; 64] {
+        self.0.sign(&SystemRandom::new(), message).unwrap().as_ref().try_into().unwrap()
+    }
+
     fn sign(&self, approved: &Digest) -> [u8; 64] {
-        let message = [&approved[..], policy::POLICY_REF].concat();
-        self.0.sign(&SystemRandom::new(), &message).unwrap().as_ref().try_into().unwrap()
+        self.sign_message(&[&approved[..], policy::POLICY_REF].concat())
+    }
+
+    /// Both signatures of a record for `boot_code`; the policy one over `approved`.
+    fn record(&self, epoch: u32, image_id: Digest, approved: &Digest, boot_code: &[Digest]) -> Approval {
+        let mut a = Approval::new(epoch, image_id, boot_code).unwrap();
+        a.signature = self.sign(approved);
+        let (m, n) = a.boot_code_message();
+        a.boot_code_signature = self.sign_message(&m[..n]);
+        a
     }
 
     fn approval(&self, image_id: Digest) -> Approval {
         let approved = policy::approved(KERNEL_PCR, &image_id, None, &policy::key_name(self.public())).unwrap();
-        Approval { epoch: NO_EPOCH, image_id, signature: self.sign(&approved) }
+        self.record(NO_EPOCH, image_id, &approved, &[LOADER])
     }
 }
 
@@ -252,7 +281,7 @@ impl Release {
     fn new(t: &mut Tpm<Socket>, signer: &Signer) -> Self {
         let key = policy::key_name(signer.public());
         let approved = policy::approved(KERNEL_PCR, &IMAGE, Some(EPOCH), &key).unwrap();
-        let record = Approval { epoch: EPOCH, image_id: IMAGE, signature: signer.sign(&approved) };
+        let record = signer.record(EPOCH, IMAGE, &approved, &[LOADER]);
         Self::verify(t, signer.public(), &record).unwrap()
     }
 
@@ -344,13 +373,17 @@ fn approval_binds_release_fields() {
     let ota = Signer::new();
     let signer = policy::key_name(ota.public());
     let approved = policy::approved(KERNEL_PCR, &IMAGE, Some(EPOCH), &signer).unwrap();
-    let record = Approval { epoch: EPOCH, image_id: IMAGE, signature: ota.sign(&approved) };
+    let record = ota.record(EPOCH, IMAGE, &approved, &[LOADER]);
     let bad_signature = Error::Tpm(0x2db);
-    for changed in [Approval { image_id: [0xb2; 32], ..record }, Approval { epoch: EPOCH + 1, ..record }] {
+    let (mut other_image, mut other_epoch) = (record, record);
+    other_image.image_id = [0xb2; 32];
+    other_epoch.epoch = EPOCH + 1;
+    for changed in [other_image, other_epoch] {
         assert_eq!(Release::verify(t, ota.public(), &changed).err(), Some(bad_signature));
     }
     assert_eq!(Release::verify(t, Signer::new().public(), &record).err(), Some(bad_signature));
-    let out_of_range = Approval { epoch: azos_tpm::tpm::FLOOR_MAX + 1, ..record };
+    let mut out_of_range = record;
+    out_of_range.epoch = azos_tpm::tpm::FLOOR_BITS + 1;
     assert_eq!(Release::verify(t, ota.public(), &out_of_range).err(), Some(Error::BadApproval));
     assert_eq!(Release::verify(t, ota.public(), &record).unwrap().approved, approved);
 }
@@ -397,8 +430,8 @@ fn boot_root_needs_signature_binding() {
         t.pcr_event(FIRMWARE_PCR, b"firmware")?;
         let binding = Binding::read(t, 1 << FIRMWARE_PCR, own)?;
         assert!(binding.measured);
-        assert!(Release::verify(t, Signer::new().public(), KERNEL_PCR, record, azos_tpm::measurement::KernelSource::ImageId).is_err());
-        let release = Release::verify(t, signer.public(), KERNEL_PCR, record, azos_tpm::measurement::KernelSource::ImageId)?;
+        assert!(Release::verify(t, Signer::new().public(), KERNEL_PCR, record, azos_tpm::measurement::KernelSource::ImageId, SIGNED_BOOT, true).is_err());
+        let release = Release::verify(t, signer.public(), KERNEL_PCR, record, azos_tpm::measurement::KernelSource::ImageId, SIGNED_BOOT, true)?;
         let mut out = [0; 32];
         binding.load(t, Some(&release), &mut |b| SystemRandom::new().fill(b).is_ok(), &mut out)?;
         let public = t.nv_read_public(SECRET_INDEX)?;
@@ -413,6 +446,61 @@ fn boot_root_needs_signature_binding() {
     assert!(matches!(load(&mut sw.tpm, IMAGE, &approval), Err(Error::Integrity)));
     sw.reboot();
     assert!(load(&mut sw.tpm, [0xb2; 32], &signer.approval([0xb2; 32])).unwrap() == root);
+}
+
+/// The stage's separator ends the release's use: with the approval in hand, verified before or after, the root stays shut.
+#[test]
+fn closed_stage_opens_no_root() {
+    use azos_crypto::measure::SEPARATOR;
+    use azos_tpm::measurement::KernelSource::ImageId;
+    use azos_tpm::root::{Binding, Release};
+    let Some(mut sw) = Swtpm::start("closed-stage") else { return };
+    let t = &mut sw.tpm;
+    let signer = Signer::new();
+    let approval = signer.approval(IMAGE);
+    t.pcr_image_id(KERNEL_PCR, &IMAGE).unwrap();
+    t.pcr_event(FIRMWARE_PCR, b"firmware").unwrap();
+    let binding = Binding::read(t, 1 << FIRMWARE_PCR, 1 << KERNEL_PCR).unwrap();
+    let early = Release::verify(t, signer.public(), KERNEL_PCR, &approval, ImageId, SIGNED_BOOT, true).unwrap();
+    t.with_nv(&mut seeded(), |s| s.pcr_event(KERNEL_PCR, &SEPARATOR)).unwrap();
+    assert_eq!(t.pcr_read(KERNEL_PCR), Ok(azos_crypto::measure::pcr_closed(&policy::stage_value(&IMAGE))));
+    let mut out = [0; 32];
+    let opened = binding.load(t, Some(&early), &mut |b| SystemRandom::new().fill(b).is_ok(), &mut out);
+    assert!(matches!(opened, Err(Error::Tpm(_))) && out == [0; 32], "{opened:?}");
+    assert!(matches!(Release::verify(t, signer.public(), KERNEL_PCR, &approval, ImageId, SIGNED_BOOT, true), Err(Error::BadApproval)));
+}
+
+fn verify_boot_code(t: &mut Tpm<Socket>, signer: &Signer, a: &Approval, logged: azos_tpm::root::BootCode<'_>,
+                    strict: bool) -> Result<(), Error> {
+    azos_tpm::root::Release::verify(t, signer.public(), KERNEL_PCR, a, azos_tpm::measurement::KernelSource::ImageId,
+                                    logged, strict).map(|_| ())
+}
+
+/// TPOL v2: the TPM verifies the loader list's signature; the kernel checks the list against the replayed log.
+#[test]
+fn boot_code_list_gates_release() {
+    use azos_tpm::root::BootCode::{Logged, Unknown};
+    let Some(mut sw) = Swtpm::start("boot-code") else { return };
+    let t = &mut sw.tpm;
+    let signer = Signer::new();
+    let approval = signer.approval(IMAGE);
+    t.pcr_image_id(KERNEL_PCR, &IMAGE).unwrap();
+    let hostile = [0x66; 32];
+    assert_eq!(verify_boot_code(t, &signer, &approval, SIGNED_BOOT, true), Ok(()));
+    assert_eq!(verify_boot_code(t, &signer, &approval, Logged(&[LOADER, hostile]), true), Err(Error::BadApproval),
+               "a loader that extends the signed digest after its own");
+    assert_eq!(verify_boot_code(t, &signer, &approval, Logged(&[hostile]), true), Err(Error::BadApproval));
+    assert_eq!(verify_boot_code(t, &signer, &approval, Unknown, true), Err(Error::BadApproval), "no log, strict");
+    assert_eq!(verify_boot_code(t, &signer, &approval, Logged(&[hostile]), false), Ok(()), "not strict: reported only");
+    let bad_signature = Error::Tpm(0x2db);
+    let mut widened = Approval::new(NO_EPOCH, IMAGE, &[LOADER, hostile]).unwrap();
+    widened.signature = approval.signature;
+    widened.boot_code_signature = approval.boot_code_signature;
+    assert_eq!(verify_boot_code(t, &signer, &widened, Logged(&[hostile]), true), Err(bad_signature),
+               "a list widened after signing");
+    let mut unsigned = approval;
+    unsigned.boot_code_signature = approval.signature;
+    assert_eq!(verify_boot_code(t, &signer, &unsigned, SIGNED_BOOT, false), Err(bad_signature));
 }
 
 fn command(t: &mut Tpm<Socket>, cmd: wire::Cmd, tag: u16) -> Result<Vec<u8>, Error> {
@@ -637,29 +725,61 @@ fn signer_fixture(label: &str) -> Vec<u8> {
     (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
 }
 
+/// A record of the fixture, which check_release_signer.py holds to the bytes of tools/sign/tpm_approval.py.
+fn signer_record(label: &str) -> Approval {
+    Approval::parse(&signer_fixture(label)).unwrap()
+}
+
 #[test]
 fn signed_records_match_release_digest() {
-    use azos_tpm::tpm::FLOOR_MAX;
+    use azos_tpm::tpm::FLOOR_BITS;
     use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_FIXED};
     let public: [u8; 64] = signer_fixture("public").try_into().unwrap();
     let key = policy::key_name(&public);
     let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, [&[4][..], &public].concat());
-    for (label, epoch) in [("none", None), ("0", Some(0)), ("5", Some(5)), ("6", Some(6)), ("64", Some(FLOOR_MAX))] {
-        let bytes = signer_fixture(label);
-        let record = Approval::parse(&bytes).unwrap();
-        assert_eq!(record.to_bytes().as_slice(), bytes);
+    let one = &[LOADER][..];
+    for (label, epoch, loaders) in [("none", None, one), ("two", None, &[LOADER, [0x66; 32]][..]), ("0", Some(0), one),
+                                    ("5", Some(5), one), ("6", Some(6), one), ("64", Some(FLOOR_BITS), one)] {
+        let record = signer_record(label);
+        assert_eq!(&record.to_bytes()[..record.wire_len()], &signer_fixture(label)[..]);
         assert_eq!(record.floor_epoch(), epoch);
         assert_eq!(record.image_id, IMAGE);
+        assert_eq!(record.boot_code(), loaders);
         let approved = policy::approved(KERNEL_PCR, &record.image_id, epoch, &key).unwrap();
         verifier.verify(&[&approved[..], policy::POLICY_REF].concat(), &record.signature).unwrap();
+        let (list, n) = record.boot_code_message();
+        verifier.verify(&list[..n], &record.boot_code_signature).unwrap();
+        assert!(verifier.verify(&list[..n], &record.signature).is_err(), "one signature serves for the other");
     }
+    assert_eq!(Approval::parse(&signer_fixture("v1")), Err(Error::Malformed));
+}
+
+fn verify_signer_record(t: &mut Tpm<Socket>, key: &[u8; 64], label: &str, logged: &[Digest]) -> Result<(), Error> {
+    use azos_tpm::{measurement::KernelSource, root::{BootCode, Release}};
+    Release::verify(t, key, KERNEL_PCR, &signer_record(label), KernelSource::ImageId, BootCode::Logged(logged), true).map(|_| ())
+}
+
+/// What the release signer writes passes the kernel's check in a TPM, for its key and the signed loaders only.
+#[test]
+fn signer_approval_passes_boot_check() {
+    let Some(mut sw) = Swtpm::start("signer-approval") else { return };
+    let t = &mut sw.tpm;
+    let public: [u8; 64] = signer_fixture("public").try_into().unwrap();
+    let both = [LOADER, [0x66; 32]];
+    assert_eq!(verify_signer_record(t, &public, "none", &[LOADER]), Err(Error::BadApproval), "the kernel is not measured yet");
+    t.pcr_image_id(KERNEL_PCR, &IMAGE).unwrap();
+    assert_eq!(verify_signer_record(t, &public, "none", &[LOADER]), Ok(()));
+    assert_eq!(verify_signer_record(t, &public, "two", &both), Ok(()));
+    assert_eq!(verify_signer_record(t, &public, "none", &both), Err(Error::BadApproval), "a loader the list lacks");
+    assert_eq!(verify_signer_record(t, &public, "5", &[LOADER]), Err(Error::BadApproval), "a record with an epoch");
+    assert_eq!(verify_signer_record(t, Signer::new().public(), "none", &[LOADER]), Err(Error::Tpm(0x2db)), "another key");
 }
 
 #[test]
 fn signed_root_policy_matches_floors() {
     let public: [u8; 64] = signer_fixture("public").try_into().unwrap();
-    let first = Approval::parse(&signer_fixture("5")).unwrap();
-    let next = Approval::parse(&signer_fixture("6")).unwrap();
+    let first = signer_record("5");
+    let next = signer_record("6");
     for platform in [false, true] {
         let Some(mut sw) = Swtpm::start("floor-names") else { return };
         let t = &mut sw.tpm;

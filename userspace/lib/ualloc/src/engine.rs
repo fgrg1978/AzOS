@@ -58,7 +58,7 @@ pub enum Fault {
     FreelistCorrupt,
     /// `free` told a size that is not the one the chunk was allocated with.
     SizeMismatch,
-    /// No strong entropy with `Config::seed_required` enabled.
+    /// No strong entropy with `Config::seed_required` enabled, or a draw that stayed busy.
     SeedMissing,
 }
 
@@ -82,15 +82,19 @@ pub enum SeedStatus {
     Strong,
     Weak,
     None,
-    /// The generator is contended or the draw crossed a generation change.
+    /// The generator is contended or the draw crossed a generation change: ask again.
     Busy,
 }
+
+/// Naps the first allocation takes for a busy generator before it is a fault: another thread of the program holds it for a
+/// call to the entropy service at most.
+pub const SEED_NAPS: u32 = 10_000;
 
 /// What the engine needs from the system. The AzOS implementation is
 /// `native::NativeSys`; the host tests model it.
 pub trait Sys {
-    /// The kernel's page size.
-    const PAGE: usize;
+    /// The running kernel's page size, the same at every call.
+    fn page(&self) -> usize;
     /// `len` bytes (a page multiple) of zeroed read-write memory at a page
     /// aligned address, with one reserved unmapped page before and one after
     /// it, so a touch there faults; `None` if the system cannot place them.
@@ -99,6 +103,8 @@ pub trait Sys {
     fn unmap(&mut self, base: usize, len: usize);
     /// Fill `out` and report its strength. Only Strong and Weak supply usable bytes.
     fn entropy(&mut self, out: &mut [u8]) -> SeedStatus;
+    /// Sleep about a millisecond, so a holder of any priority runs.
+    fn nap(&mut self);
     /// A one-line diagnostic.
     fn note(&mut self, msg: &[u8]);
     /// Is the program under memory pressure now: is the last level the kernel
@@ -282,9 +288,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     /// what changes is that they are reused before another block is taken.
     /// Returns how many left quarantine.
     pub fn trim(&mut self) -> usize {
-        if !self.ensure_init() {
-            return 0;
-        }
+        self.ensure_init();
         let n = self.qn;
         while self.qn != 0 {
             self.evict();
@@ -311,13 +315,22 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         self.sys.fault(kind, addr)
     }
 
-    fn ensure_init(&mut self) -> bool {
+    /// The first call seeds the heap. A busy generator is waited for: a null here would tell the program that memory ran out.
+    fn ensure_init(&mut self) {
         if self.ready {
-            return true;
+            return;
         }
         let mut seed = [0u8; 32];
-        match self.sys.entropy(&mut seed) {
-            SeedStatus::Busy => return false,
+        let mut status = self.sys.entropy(&mut seed);
+        for _ in 0..SEED_NAPS {
+            if status != SeedStatus::Busy {
+                break;
+            }
+            self.sys.nap();
+            status = self.sys.entropy(&mut seed);
+        }
+        match status {
+            SeedStatus::Busy => self.raise(Fault::SeedMissing, 0),
             SeedStatus::Weak | SeedStatus::None if self.cfg.seed_required => self.raise(Fault::SeedMissing, 0),
             status @ (SeedStatus::Strong | SeedStatus::Weak) => {
                 let w = |i: usize| u64::from_le_bytes(seed[i * 8..i * 8 + 8].try_into().unwrap());
@@ -343,7 +356,6 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         // from every three-word header authenticated under the same key.
         self.link_mask = sip13(self.header_key, &[]);
         self.ready = true;
-        true
     }
 
     fn next_u64(&mut self) -> u64 {
@@ -392,10 +404,8 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     /// size), or null: out of memory or a request the system refuses. The
     /// memory is NOT zeroed (a recycled chunk holds the poison or old data).
     pub fn alloc(&mut self, size: usize, align: usize) -> *mut u8 {
-        if !self.ensure_init() {
-            return core::ptr::null_mut();
-        }
-        if align == 0 || !align.is_power_of_two() || align > S::PAGE || size >= 1 << 47 {
+        self.ensure_init();
+        if align == 0 || !align.is_power_of_two() || align > self.sys.page() || size >= 1 << 47 {
             return core::ptr::null_mut();
         }
         let align = align.max(HDR);
@@ -447,7 +457,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
             if self.sys.pressure() && self.trim() != 0 && self.classes[c].free_len != 0 {
                 return true;
             }
-            let len = align_up(self.cfg.block_bytes.max(s * BLOCK_SLOTS), S::PAGE);
+            let len = align_up(self.cfg.block_bytes.max(s * BLOCK_SLOTS), self.sys.page());
             if !self.table.reserve(&mut self.sys) {
                 return false;
             }
@@ -525,7 +535,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
     }
 
     fn alloc_large(&mut self, size: usize, align: usize) -> usize {
-        let page = S::PAGE;
+        let page = self.sys.page();
         // At least one payload byte inside the pages, so the pointer of a
         // zero-size chunk is still inside the mapping `free` looks it up in.
         let room = size.max(1);
@@ -570,7 +580,8 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         if a == 0 {
             return;
         }
-        if !self.ensure_init() || a % HDR != 0 {
+        self.ensure_init();
+        if a % HDR != 0 {
             self.raise(Fault::InvalidFree, a);
         }
         let Some(mi) = self.table.find(a) else { self.raise(Fault::InvalidFree, a) };
@@ -596,12 +607,10 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         }
     }
 
-    /// What a thread cache needs to check a header without the heap; `None` while the heap cannot seed itself.
-    pub fn cache_params(&mut self) -> Option<CacheParams> {
-        if !self.ensure_init() {
-            return None;
-        }
-        Some(CacheParams { key: self.header_key, poison: self.cfg.poison })
+    /// What a thread cache needs to check a header without the heap.
+    pub fn cache_params(&mut self) -> CacheParams {
+        self.ensure_init();
+        CacheParams { key: self.header_key, poison: self.cfg.poison }
     }
 
     /// Hand up to `out.len()` chunks of class `c` to a thread cache, in the cached state. Returns how many.

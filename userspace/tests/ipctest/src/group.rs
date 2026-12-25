@@ -108,7 +108,8 @@ extern "C" fn v_client(_: u64, _: u64, me: u64) -> ! {
 
 fn v_thread(stacks: usize, n: usize, entry: sys::ThreadEntry, arg: u64) -> bool {
     // Dropping the handle leaves the thread running.
-    sys::thread::create(entry, stacks + (n + 1) * V_STACK, arg, V_ALIVE[n].as_ptr()).is_ok()
+    // SAFETY: stack `n` of the mapping is this thread's alone, and `phase` unmaps it only after the thread cleared its word, a static.
+    unsafe { sys::thread::create_with_tls(entry, stacks + (n + 1) * V_STACK, arg, V_ALIVE[n].as_ptr(), 0) }.is_ok()
 }
 
 pub fn phase() {
@@ -125,7 +126,8 @@ pub fn phase() {
     }
     v_until(|| V_JOIN.load(Ordering::Acquire) != 0);
     let joined = V_JOIN.load(Ordering::Acquire);
-    if joined == -(sys::Status::Quota as isize) {
+    // A kernel built for more servers than one has no reason to refuse the second.
+    if joined == -(sys::Status::Quota as isize) && azos_limits::IPC_GROUP_MAX == 1 {
         sys::println(b"[IPCTEST] V: this kernel serves an endpoint with one task");
     } else {
         expect_eq(b"V/two tasks serve", joined, 2);
@@ -159,7 +161,8 @@ pub fn phase() {
     let ended = v_until(|| V_ALIVE[..threads].iter().all(|t| t.load(Ordering::Acquire) == 0));
     expect_true(b"V/every thread ended", ended, threads as isize);
     if ended {
-        let _ = sys::mem::unmap_anon(stacks, 4 * V_STACK);
+        // SAFETY: all the threads on these stacks have ended.
+        let _ = unsafe { sys::mem::unmap_anon(stacks, 4 * V_STACK) };
     }
     for h in [&V_SERVE, &V_EP] {
         let _ = sys::caps::close(h.load(Ordering::Acquire));

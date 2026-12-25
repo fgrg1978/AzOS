@@ -13,6 +13,9 @@ pub mod port;
 pub mod link;
 #[path = "../../../../userspace/services/ptpd/src/masters.rs"]
 pub mod masters;
+// `row` is the test of the topology row below.
+#[path = "../../../../userspace/services/ptpd/src/row.rs"]
+pub mod clock_view;
 
 #[path = "../../../../userspace/services/ptpd/src/l2.rs"]
 pub mod l2;
@@ -28,3 +31,6 @@ mod l2_tests;
 
 #[cfg(test)]
 mod master_tests;
+
+#[cfg(test)]
+mod view_tests;

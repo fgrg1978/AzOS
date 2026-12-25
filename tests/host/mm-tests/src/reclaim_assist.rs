@@ -160,6 +160,14 @@ fn waiter_needs_a_later_pass() {
     assert!(assist::served(mark), "the next pass ended");
 }
 
+/// A Domain over its own watermark whose pass took nothing leaves the round to the upkeep; a low machine or a pass that took frames does not.
+#[test]
+fn idle_pass_leaves_upkeep() {
+    assert!(assist::upkeep_due(false, 0));
+    assert!(!assist::upkeep_due(true, 0), "the machine is low");
+    assert!(!assist::upkeep_due(false, 7), "a storm is at work");
+}
+
 #[test]
 fn crowded_pass_not_held_off() {
     assert!(!assist::hold_off(true, 500, 1000, 900, 0), "it freed 500 frames; others took 600");

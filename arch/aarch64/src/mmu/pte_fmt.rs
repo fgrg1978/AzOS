@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Stage-1 descriptor bits (Arm ARM D8.3).
 
+/// Of the tables the resident monitor checks: Kconfig keeps it apart from `A64_VA_48`.
 pub const LEVELS: usize = 3;
 
 pub const VALID: u64 = 1 << 0;

@@ -482,7 +482,7 @@ _early_trap_end:
 boot_entry_el:
     .byte 0
 
-// Physical address. 0 means no early console.
+// Physical address. 0 means no early console: before the tree is read, only a QEMU build knows one.
 .balign 8
 .globl AZOS_EARLY_UART
 AZOS_EARLY_UART:

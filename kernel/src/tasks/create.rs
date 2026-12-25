@@ -102,6 +102,8 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     wire_virtio_input_irq();
     #[cfg(feature = "ps2")]
     wire_ps2_irq();
+    #[cfg(feature = "fb-generic")]
+    boot::gpu_irq::wire_virtio_gpu_irq();
     #[cfg(feature = "virtio-snd")]
     boot::snd_irq::wire_virtio_snd_irq();
     boot::line_handlers::register_vectors();
@@ -181,10 +183,10 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
                                 azos_limits::TASK_IOMMU_FAULTS_PRIORITY as u32);
         kprintln!("[SCHED] Created iommu-faults task (every {} ms)", azos_limits::IOMMU_FAULT_POLL_MS);
     }
-    #[cfg(feature = "use-robot")]
-    if boot::network_allowed() {
-        azos_sched::task_create("telemetry", telemetry_task, 0, azos_sched::DEFAULT_PRIORITY);
-        kprintln!("[SCHED] Created telemetry task (channels→UDP)");
+    #[cfg(feature = "pci")]
+    if boot::pci_errors::watching() {
+        azos_sched::task_create("pcie-errors", boot::pci_errors::task, 0,
+                                azos_limits::TASK_IOMMU_FAULTS_PRIORITY as u32);
     }
 
     #[cfg(feature = "boot-slots")]

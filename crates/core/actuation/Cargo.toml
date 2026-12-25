@@ -165,6 +165,14 @@ operator-unsigned-key-canary = []
 operator-unsigned-key-silent-canary = []
 # operator_key.rs: a pinned signed key, or a refused signed topology, does not bar the volume's unsigned key.
 operator-volume-key-unbarred-canary = []
+# operator_rotation.rs: a handover the old key did not sign is accepted; a change is not compared with the last sequence; the new key is
+# installed though its record could not be stored; a new key that did not sign the change is accepted.
+operator-handover-unsigned-canary = []
+operator-handover-replay-canary = []
+operator-rotation-unstored-canary = []
+operator-key-unaccepted-canary = []
+# operator_rotation.rs: with the key unchanged, a number nobody signed enters the pin.
+operator-sequence-unsigned-canary = []
 # Gate canaries only (host suites `actuation-tests`, `behavior-tests`): the
 # flusher writes the per-CPU queues one after another instead of in push
 # order; a full queue answers as if it took the record and drops it; a batch
@@ -234,6 +242,12 @@ stop-holds-kept-canary = []
 stall-cuts-flight-canary = []
 # liveness.rs: the flight loop is judged while the ESCs are not armed.
 flight-unarmed-judged-canary = []
+# liveness.rs: the pilot's cancel of a landing skips its calm, its hold or its centred sticks.
+land-cancel-uncalm-canary = []
+land-cancel-no-hold-canary = []
+land-cancel-uncentred-canary = []
+# estop.rs: a request taken after the landing was cleared is no landing.
+land-taken-no-clock-canary = []
 ground-hold-skipped-canary = []
 stall-record-in-tick-canary = []
 # estop.rs: the hooks an interrupt latch left pending never run.

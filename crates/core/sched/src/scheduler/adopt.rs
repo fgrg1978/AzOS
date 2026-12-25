@@ -20,6 +20,7 @@ pub fn task_adopt_domain(tid: u32, of: u32) -> bool {
     // SAFETY: `idx` names a live task (`idx_for_tid`); the key is an atomic.
     let old = TASKS[idx].domain.swap(key, Ordering::Relaxed);
     runnable_reaccount(idx);
+    super::rt::domain_changed(idx, key);
     domain::leave(old);
     true
 }

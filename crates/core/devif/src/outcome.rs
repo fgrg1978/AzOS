@@ -26,6 +26,8 @@ pub const REFUSED: u32 = 8;
 pub const NO_SERVER: u32 = 9;
 /// A bounded wait for a resource another holds ran past its bound. The caller may retry. Nothing was started.
 pub const TIMEOUT: u32 = 10;
+/// The device behind the call has left, or its controller has. It does not come back under this name.
+pub const GONE: u32 = 11;
 
 /// Code, and the value of a served read (zero otherwise). One word, then the value's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

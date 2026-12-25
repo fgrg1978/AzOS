@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A driver's identity: a PCI id or class, a device-tree `compatible`, or a virtio device id.
+//! A driver's identity: a PCI id or class, a device-tree `compatible`, a virtio device id, or what the kernel offers of the ACPI firmware.
 //!
 //! The native and Linux driver table build scripts reuse this module to check claims
 //! with [`Pattern::overlaps`] before emitting their tables.
@@ -12,10 +12,14 @@
 //! pciclass:010802:ffffff   class code (base, sub, prog-if) and the mask that counts
 //! dt:ns16550a              a device-tree compatible string
 //! virtio:2                 a virtio device id, decimal
+//! acpi:nvs                 the firmware's own memory, or `gpe0`, its event registers
 //! ```
 
 /// "Any" in a PCI vendor, device or class field.
 pub const ANY: u32 = u32::MAX;
+
+/// Selector kinds of buses the kernel enumerates and does not yet name to a driver: no pattern reads one.
+pub const RESERVED_KINDS: [&str; 2] = ["usb", "usbclass"];
 
 /// A device identity, or the identity a driver answers to.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,6 +31,8 @@ pub enum Pattern<'a> {
     Dt(&'a str),
     /// A virtio device id (`VIRTIO_ID_*`), on whichever transport.
     Virtio(u32),
+    /// What the kernel offers of the ACPI firmware, by name.
+    Acpi(&'a str),
 }
 
 const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
@@ -76,6 +82,22 @@ impl<'a> Pattern<'a> {
             }
             (Pattern::Dt(a), Pattern::Dt(b)) => bytes_eq(a.as_bytes(), b.as_bytes()),
             (Pattern::Virtio(a), Pattern::Virtio(b)) => *a == *b,
+            (Pattern::Acpi(a), Pattern::Acpi(b)) => bytes_eq(a.as_bytes(), b.as_bytes()),
+            _ => false,
+        }
+    }
+
+    /// Does every device `other` names answer to `self`? [`Pattern::overlaps`] asks if any does.
+    pub fn covers(&self, other: &Pattern<'_>) -> bool {
+        match (self, other) {
+            (
+                Pattern::Pci { vendor: v1, device: d1, class: c1, class_mask: m1 },
+                Pattern::Pci { vendor: v2, device: d2, class: c2, class_mask: m2 },
+            ) => {
+                (*v1 == ANY || v1 == v2) && (*d1 == ANY || d1 == d2) && m1 & !m2 == 0 && (c1 ^ c2) & m1 == 0
+            }
+            (Pattern::Dt(a), Pattern::Dt(b)) => a == b,
+            (Pattern::Virtio(a), Pattern::Virtio(b)) => a == b,
             _ => false,
         }
     }
@@ -96,6 +118,7 @@ impl<'a> Pattern<'a> {
             }
             "dt" if !rest.is_empty() && !rest.contains(char::is_whitespace) => Some(Pattern::Dt(rest)),
             "virtio" => Some(Pattern::Virtio(dec(rest)?)),
+            "acpi" if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) => Some(Pattern::Acpi(rest)),
             _ => None,
         }
     }

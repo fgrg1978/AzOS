@@ -97,8 +97,12 @@ The API in `pmm.rs` has three groups of calls:
 and return nothing. A refused free (already free, pinned, reserved, a page of
 the kernel half's table pool, not managed) is a corrupt owner or descriptor, as
 Linux `bad_page` treats it: the frames stay out of the lists, `pmm::bad_frees()`
-counts it and keeps the address, and Kconfig `PMM_BAD_FREE_HALT` (default on
-for every SECURITY posture but general) panics. `try_free`, `try_free_page` and
+counts it and keeps the address. Kconfig `PMM_BAD_FREE_HALT` (default on
+for every SECURITY posture but general) then stops whose books were wrong: the caller of `free_page_of` names them
+(`pmm::Books`), and a page of an address space a program ran in or of a memory object a Domain owns ends that Domain
+(`domain_end`; nothing is left to end when it is already gone). The names go down the teardown: the running Domain for
+a munmap, for the pages of a module that is refused and for the old space of an exec, its own for an exit. Every other frame is the kernel's and panics, one of a
+space no program ran in too (the undo of a spawn, an exec or a fork). `try_free`, `try_free_page` and
 `try_free_run` answer the refusal instead, for a caller that expects one. A user
 address space's teardown frees only the leaves whose frame `pmm::is_freeable`
 says a free takes, so a device, reserved or pinned frame mapped into ring 3 is
@@ -283,7 +287,7 @@ Operations on an object, in `memobj.rs` and `memobj/`:
 | Clone | `memobj_clone`: frames are shared through `FrameDesc::refcount` until a write mapping or `memobj_cow_break` gives the clone its own. A source with a writable holder, a pipe region or a Contig source is copied at once; the copy holds a kernel reference on the source, so reclaim leaves it in place until the copy ends. A source whose clone is gone has its shared marks cleared when reclaim, a kernel pin or a protect next asks. |
 | Kernel view | `memobj_create_kernel_view` is a second kernel object over frames of a kernel Contig object. The view owns no frame and holds a kernel reference on the object it views, so that object outlives it. |
 | Kernel pin | `memobj_frames_pin` hands the kernel direct-map addresses of an Anon or Contig object's frames. It refuses (`Busy`) pages a clone shares and (`BadArg`) a page with no frame, and a Paged object. |
-| Move | `memobj_move` hands a task's references, its charge (when it holds the owning reference) and its ownership to another task. |
+| Move | `memobj_move` hands a task's references to another task, which owns the object, if the sender did, once it takes it. |
 | Share | The IPC transfer's duplicate entry derives an attenuated capability; the receiver's map is bounded by the rights it received. |
 
 ### MemObj and budget limits (contract)
@@ -294,7 +298,7 @@ Limits on the objects themselves (`memobj.rs`, Kconfig in
 | Limit | Value | Refused as |
 |-------|-------|------------|
 | Objects in the machine | `MAX_MEMOBJS` (Kconfig, 4 to 4096; 8 embedded, 128 SBC, 512 desktop, 2048 server). The table starts with one segment of 64 headers and makes another when the slots made are taken; a segment is never returned, so an index keeps its generation | `Full` (`TableFull`) at create and clone |
-| Objects one Domain owns plus file windows it maps | `MAX_MEMOBJS_PER_DOMAIN` = `MAX_MEMOBJS / 2`, one share for both; the kernel owner has none. Counted at create, clone, file mapping and on the receiving side of a MOVE. A create that finds the table full first ends page-cache windows nobody uses | `Quota` at create and clone; a MOVE is not carried out (`transferred == false`) and its capability goes back to the sender |
+| Objects one Domain owns plus file windows it maps | `MAX_MEMOBJS_PER_DOMAIN` = `MAX_MEMOBJS / 2`, one share for both, and for a program and the copies its forks make until one execs another program. The share is a number (`domain::objects_of`) kept with each object and window, so an object counts in it after its Domain ended, a window counts once however many of the copies map it, and an exec of another program takes to its new share only what no other Domain holds; the kernel owner has none. Counted at create, clone, file mapping and when the receiver of a MOVE takes the object. A create that finds the table full first ends page-cache windows nobody uses | `Quota` at create and clone, and at the map or acquire of an object a MOVE brought |
 | Pages per object | `MM_MEMOBJ_MAX_PAGES` (Kconfig, from 64; 64 embedded, 256 MiB of 4 KiB pages on SBC, 1 GiB on desktop, 4 GiB on server), fixed at creation (no resize). Past 64 pages the page map is a tree on the kernel heap, charged to the creator as `MemObjMeta` | `BadArg`; `NoMem` when a node or a frame is missing, with everything given back |
 | Holders per object | `MAX_MEMOBJ_HOLDERS` (Kconfig, 2 to 255, default 16, 8 embedded): one row per Domain holding a reference (one per mapping of a file's cache), each with at most one mapping record | a clone, acquire or MOVE that needs a new row is refused |
 
@@ -307,16 +311,27 @@ Charge rules for the Domain that pays (`PageBudget`, and `KmemBudget` class
   call answers `Quota`. `NoMem` (`NoMemory`) is the allocator's alone: no free
   frame, or no contiguous run. A kernel owner (key 0) and a Paged object are charged
   nothing.
-- **MOVE of the owning reference** charges the receiver's Domain the whole
-  object first; a refusal, or a receiver with no Domain, leaves the object with
-  the sender, and the capability MOVE that asked for it fails (`Quota` for the
-  receiver's share of objects or page budget, else `TableFull`) and
-  puts the capability back in the sender's table; the sender's mapping is gone
-  either way. Only then is the sender's charge given back and `charge_key`
-  changed. `meta_key` does not move: the metadata stays charged to the creator's
-  Domain for the object's life. An object with a page out (swapped or in
-  flight) is not moved while its owner holds it (`Busy`): the Domain that
-  stored a page restores it.
+- **Using another Domain's object** counts it in the user's own account of **borrowed memory** (`Borrowed`: its pages and
+  its metadata rounded up), from the map or the `MEMOBJ_ACQUIRE` that chose it to the release, whether its maker lives or
+  not. The account has its own ceiling: `MM_BORROW_PCT` percent of the row's `mem_pages`, and at least
+  `MM_BORROW_MIN_KIB` (0 from the Separation level on). A map past it is refused at the door with `Quota`. Nothing else
+  puts a page in the account, and no other request of the Domain is refused for it. A kernel-owned object (the page cache,
+  a display, an introspection region) is nobody's loan. `MEMOBJ_DESCRIBE` tells the size and the cost before the choice.
+  A buffer registered with a ring keeps its object in the accounts of who registered it until the ring gives it back, whatever
+  the program unmaps, releases or moves before.
+- **MOVE** in a call charges the receiver nothing: the capability is in its table before it accepted anything. In a reply the
+  caller has accepted (`MsgDesc::reply_caps`): the object is taken for it at once, or the reply is refused to the server
+  (`Quota`) with nothing changed. Who paid goes on paying
+  until the receiver takes the object. A receiver of the owning reference then owns it and counts it in its share of
+  objects (`Quota` when that is full), and its maker stops paying for the frames and the metadata; a maker that holds the
+  object again by then stays its owner, and pays. A borrower that gives its reference away stops paying at once if somebody
+  else pays, else when the receiver takes it; if the reference comes back first, the loan is its own again and counts once. The sender's mapping is gone with the MOVE. A MOVE is refused when there is no
+  holder row for the receiver (`TableFull`) and for an object of the sender with a page out (swapped or in flight, `Busy`).
+- **The payer's end.** When the Domain that made an object ends, its charge goes with it. Who took the object keeps it, in
+  the account it was already in: the end of one Domain never charges another. What nobody took goes with its maker, a
+  reference that a MOVE brought and nobody used included: its capability is then stale. An object the kernel holds (a pin,
+  a guest's RAM) stays for it, charged to nobody, and a Domain that maps it borrows it. Pages in the compressed
+  pool or on swap leave the ledgers of the Domain that stopped paying and come back uncharged.
 - **The last release** gives the frames back to `charge_key` and the metadata to
   `meta_key`, from whichever task drops the last reference; pages that are out
   were given back when they left and are not given back twice. A **purge** of a
@@ -325,7 +340,9 @@ Charge rules for the Domain that pays (`PageBudget`, and `KmemBudget` class
 - **A restore** of a compressed or swapped page charges the page again to
   `charge_key` with `charge_restore`, which is never refused and may take the
   count past the limit; the next plain charge is refused until the overshoot is
-  given back.
+  given back. The overshoot is at most the pages the Domain had out, and each
+  restore at the limit waits one reclaim poll (`MM_RECLAIM_POLL_MS`), while the
+  storm takes other pages of the Domain.
 - **Not charged:** the copy a copy-on-write break makes (it cannot be refused;
   admission counts the copies), a Paged object's pages, and anything of a kernel
   owner. Mappings (`mmap`, `brk`, a module-window placement, a fork child's
@@ -512,7 +529,9 @@ writes. There is no second cache to keep coherent.
   (`memobj/cache_share.rs`). A page counts for the Domain whose access read it.
   A Domain at its share gives back clean pages of its own, of the same file
   first, before it brings another; with none clean it writes the file back
-  first. No call tells one Domain whether a page is cached: the time a read or a
+  first. The table of shares has a row for each Domain there can be: when none
+  is free, the pages of Domains that ended stay cached and count for the kernel,
+  in the limit of the whole cache alone, so a new reader always has a share. No call tells one Domain whether a page is cached: the time a read or a
   fault takes is the channel that is left.
 * **Readahead.** A miss just after cached pages is a reader in order: one call to
   the file brings twice the pages behind it, up to `MM_READAHEAD_KIB`
@@ -641,6 +660,16 @@ in-kernel pager does, and a `Pending` answer is treated as unresolved.
 Source: `crates/core/syscall/src/file_map.rs`,
 `crates/core/mm/src/pager.rs`, `crates/core/mm/src/mapping.rs`.
 
+## The user ceiling of a Domain
+
+A Domain's addresses end at `USER_STACK_TOP`, the board's ceiling. With Kconfig `X86_USER_HIGH_AREA` a native
+program whose mappings no longer fit there gets a second area from 4 GiB up (`azos_mm::aspace::HIGH_FLOOR`),
+filled top-down. It ends at 2^47: no program is given a wider address because the machine has five-level paging. An
+image gets the whole user half when it carries the note `WIDE_VA_NOTE_TYPE` and its topology row says
+`wide_va = true`; either one alone changes nothing. The end is the address space's own
+(`SpaceRef::high_end`), a fork's child has its parent's, an exec opens a new one, and the per-task page publishes it
+(`VTP_USER_VA_TOP`).
+
 ## Physical ranges
 
 A range of physical memory the allocator does not hand out is lent to a task as
@@ -728,15 +757,11 @@ have their words inside the object. The others sit in 4 KiB chunks of 512 words:
 the first four chunks from the object's first through pointers in the object,
 the rest of a window of 512 chunks (1 GiB of address space, half below, half
 above) through one directory page. Chunks and the directory are allocated on the
-first touch of a page they hold and charged within the Domain's kernel-memory
-limit. Their frames count alongside the admitted reservation even at its frame
-limit, as first-touch page tables do. A `munmap` that leaves none of a chunk's
-pages mapped frees it. A touch that needs a chunk past the kernel-memory limit
-is refused, the one exception to "a fault never
-refuses on quota": a ring-3 touch kills the task with the exit note
-`Limit(Pages)` (not `Faulted(Access)`, a bad pointer's)
-and writes a durable `SAFETY_MM_QUOTA_FAULT` record with the address, and a
-kernel copy into the page answers `Fault`; a mapping that would leave the window gets an object of its own. The lookup is a
+first touch of a page they hold and charged to the Domain as a first touch's page tables are, past its frame and
+kernel-memory limits when it has no room: **a fault never refuses on quota**. A `munmap` that leaves none of a chunk's
+pages mapped frees it, so the overshoot is at most one chunk per 2 MiB of the Domain's mapped pages and two per mapping
+record, with a directory page per object, and while the ledger is past its limit it refuses every plain charge. A
+mapping that would leave the window gets an object of its own. The lookup is a
 binary search over the space's mapping records and one or two loads into the
 object.
 
@@ -836,8 +861,10 @@ user leaf onto frame `i`, same permissions, not executable, not copy-on-write.
 ### Compaction and gathering (Kconfig `MM_COMPACT_BUDGET_PAGES`)
 
 A reservation that was broken never comes back, and with the free frames
-scattered no 2 MiB run is left to start a new one. The reclaim task, once the
-system is not low and at most every `MM_COMPACT_INTERVAL_MS`, does two things
+scattered no 2 MiB run is left to start a new one. The reclaim task, in a round
+where the system is not low and the pass took nothing (`assist::upkeep_due`: a
+Domain that stands over its own watermark with nothing to give does not count),
+and at most every `MM_COMPACT_INTERVAL_MS`, does two things
 with a budget of `MM_COMPACT_BUDGET_PAGES` copied pages per pass. It never runs
 in a fault, on a real-time CPU, or for a Domain whose row is `mem = "locked"` or
 that has a real-time task. The budget is 0 by default: nothing compacts or gathers until a build sets it.
@@ -877,7 +904,8 @@ locks its memory during a pass loses no further page.
 Limit: a block that holds a frame compaction does not move (a page table, kernel
 data, any pinned, cached or compressed frame) is never cleared, and such a block
 can stay among the least-used candidates. `compact::blocks_tried()` against
-`compact::blocks_cleared()` is the number that shows it: a cleared count far
+`compact::blocks_cleared()` is the number that shows it (`memory/blocks_cleared`
+in the introspection tree, beside `memory/blocks_free`): a cleared count far
 below the tried count means compaction spends its budget on blocks it cannot
 finish, and the rotating scan start is the only thing that moves it on.
 
@@ -986,6 +1014,31 @@ Source: `crates/core/mm/src/resv.rs`, `crates/core/sched/src/scheduler/budget.rs
 `arch/riscv/src/ext/napot.rs`,
 `config/limits/Kconfig.limits`, `config/arch/Kconfig.isa`.
 
+## A program's image
+
+A page of a program's image that holds a byte of its file is taken and filled when the program starts, and so is a page
+that mixes file bytes with zeros. The whole pages of a writable segment past its file bytes (`.bss`) are an anonymous
+mapping of the address space instead, the same one an `mmap` makes: no frame until the first touch, each touch zeroes and
+maps its page, and the page is never executable. `elf_bounds::zero_run` finds them and `process::back_zero_run` backs them, for a spawn, an
+exec and a program started from kept frames alike. The longest run of such pages of an image is treated so; a page another
+segment or the sealed RELRO range has a part in is taken at launch.
+
+| What | Rule |
+|------|------|
+| The row's ceiling | The whole run is charged when the program starts, with the image. An image that does not fit is refused then, and no first touch is refused for the ceiling. |
+| No free frame at a touch | The program ends with `ExitNote::Limit(LimitKind::Pages)` and a `MemKill` record. A kernel copy to such a page fails as for a bad address. No other program is affected. |
+| Taken whole at launch | `mem = "locked"` rows, rows of a real-time class with `MM_PRECOMMIT_RT`, and every image with `MM_DEMAND_PAGING` off (`pager::taken_whole`, the rule `mmap` follows too). |
+| Kernel access | A system call, a futex or an exchange that names an untouched page brings it in as a store of the program would. |
+| Fork | The child has the same promise and the same pages untouched. |
+| Kept images | The frames kept of an image leave the run out; each launch backs its own. |
+
+`DOMAIN_MEMORY` tells the two parts apart (*Kernel memory charged to the Domain*). `canary=image-rest-run` makes a kernel task print the
+frames the images of `PKGD.ELF` and `COMPSRV.ELF` hold once both wait for work, against the limits in
+`kernel/src/smokes/image_rest.rs`.
+
+Source: `crates/core/image/src/elf_bounds.rs`, `crates/core/sched/src/process.rs`,
+`crates/core/sched/src/spawn.rs`, `crates/core/mm/src/pager.rs`, `kernel/src/smokes/zero_run.rs`.
+
 ## User stacks
 
 A user stack is mapped whole at exec and never grown. The size is the image's
@@ -1014,8 +1067,10 @@ How an image asks: its crate's `build.rs` passes the linker `-z stack-size`
 size is read off the program, not guessed: `tools/lint/user_stacks.py` takes the
 deepest static call chain of each image (`tools/lint/stack_chain.py`), adds 25% for
 what a static chain does not see (indirect calls), and the gate rows
-`ring-3 stacks` (riscv64 and aarch64 images) fail an image whose request is
-smaller. The header sits in the
+`ring-3 stacks` (every ISA's images) fail an image whose request is
+smaller, and one nobody measured: an image goes to the volume without symbols,
+the tool reads them from the `NAME.sym` left beside it, and an image with
+neither passes only if it asks for its stack. The header sits in the
 program header table, inside the first `STREAM_HDR_BYTES` of a streamed image,
 which an ELF note in the middle of the file would not.
 
@@ -1042,8 +1097,8 @@ executable frames again read-execute, with one more reference each, and gives
 every other page a fresh frame filled from its template, so it neither reads
 nor hashes the file. Nothing it maps is both shared and writable: nothing adds
 WRITE to an executable leaf, and the copy-on-write fault refuses an
-executable entry. Every page is present when the task starts, so a
-`mem = "locked"` row stays committed. The least recently used images go
+executable entry. The image's zeroed pages are not kept (*A program's image*): the next spawn backs its own. Every kept page is
+present when the task starts, so a `mem = "locked"` row stays committed. The least recently used images go
 first; a frame a running task still maps outlives the eviction until that
 task's teardown. One record frame holds `image_frames::MAX_PAGES` pages
 (`PAGE_SIZE / 16`) per image.
@@ -1238,13 +1293,14 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
 ## Kernel memory charged to the Domain
 
 A Domain is the unit that owns a capability table, a memory charge and a
-security boundary (`crates/core/sched/src/domain.rs`). Three ledgers hang off it.
+security boundary (`crates/core/sched/src/domain.rs`). Four ledgers hang off it.
 
 | Ledger | Unit | What it counts | Limit |
 |--------|------|----------------|-------|
 | `PageBudget` | Frames | Resident frames charged by `brk`, `mmap`, page tables, shm and fork, whichever thread of the Domain runs the call. | Frame limit from the topology row (`mem_pages`; `domain::set_limit`). `0` = unlimited. |
 | Compressed pool ledger | Bytes | Compressed blobs stored for the Domain's pages (`zpool.rs`), and bytes of its segments on swap. | `MM_ZPOOL_DOMAIN_KIB`, `MM_SWAP_DOMAIN_KIB` |
 | `KmemBudget` | Bytes | What the kernel keeps *for* the Domain, by class. | `kmem_kib` of the row. `0` = no ceiling. |
+| `Borrowed` | Frames | Memory objects of other Domains it chose to use. | `MM_BORROW_PCT` of the frame limit, at least `MM_BORROW_MIN_KIB`. No ceiling without a frame limit. |
 
 A request (`mmap`, a `brk` growth) is charged whole by
 `PageBudget::charge_request`. Past the limit, a Domain that may grow (not
@@ -1276,8 +1332,7 @@ with no `mem_pages_max` never grows.
 
 Rules shared by `PageBudget` and `KmemBudget` (`crates/core/mm/src/budget.rs`):
 charges are atomic compare-and-swap loops, all-or-nothing (a charge that would
-pass the limit charges nothing), and discharges saturate at zero. A MemObj move
-charges the receiving Domain first and then gives the sender's back. The frame
+pass the limit charges nothing), and discharges saturate at zero. The frame
 charge counts *resident* frames: a page the reclaimer compresses is discharged,
 and the fault that restores it charges it again with
 `PageBudget::charge_restore`, which cannot be refused (the access cannot be
@@ -1289,8 +1344,8 @@ Kernel-memory classes (`KmemClass`):
 |-------|---------|------------|
 | `CapTable` | The Domain's capability table, once, when the Domain first claims it. | The Domain |
 | `EpQueue` | One endpoint's slot and call queue. | The Domain that creates (or first claims) the endpoint |
-| `MemObjMeta` | One MemObj region's metadata (frame array, holder records). | The Domain of the object's creator, for its whole life (a MOVE changes the frame charge, not this one) |
-| `PageTable` | A page-table frame grown by the Domain's own mappings after its address space was installed. Also counted in the frame budget: two ledgers, two limits. | The task whose own root the table is under. The table a first touch of a reserved page builds is promised: its frame and these bytes are charged past the limit (`KmemBudget::charge_unrefused`), never refused. The overshoot is bounded by the tables of the Domain's reserved pages: at most one per distinct 2 MiB touched, so about `mem_pages` x 4 KiB in the sparse worst case (a table per page) and `mem_pages / 128` KiB when the pages are dense. It goes back with the table, at the exit or at a fork of a single-threaded process that finds the table blank: an unmap gives back the pages and keeps the table, so a program that walks its address space keeps one table per 2 MiB it touched. A plain table charge is refused while the ledger is past its limit |
+| `MemObjMeta` | One MemObj region's metadata (frame array, holder records). | The Domain that made the object, until it ends or a receiver takes the object. A purge gives back the frames' charge and leaves this one |
+| `PageTable` | A page-table frame grown by the Domain's own mappings after its address space was installed. Also counted in the frame budget: two ledgers, two limits. | The task whose own root the table is under. The table or slot chunk a first touch of a reserved page needs is promised: its frame and these bytes are charged past the limit (`KmemBudget::charge_unrefused`), never refused. The overshoot is bounded by the tables of the Domain's reserved pages: at most one per distinct 2 MiB touched, so about `mem_pages` x 4 KiB in the sparse worst case (a table per page) and `mem_pages / 128` KiB when the pages are dense. It goes back with the table, at the exit or at a fork of a single-threaded process that finds the table blank: an unmap gives back the pages and keeps the table, so a program that walks its address space keeps one table per 2 MiB it touched. A plain table charge is refused while the ledger is past its limit |
 | `IoRing` | One io_ring's table entry (`IoRingState`), while the ring lives; the ring's page is a frame of the budget. Both are charged to the calling process's Domain at create and given back by destroy, a release and the owner's exit. | The Domain of the creating process |
 | `Port` | One event port's record (`Port`: sources, queue, waiters), until the port is destroyed or its owner exits. | The Domain of the creating task |
 | `Bounce` | A block call's bounce buffer: `len` bytes (at most the ring's data window, `RING_DATA_BUF_SIZE`, 2048) of kernel heap, for as long as the call, or the queued request, holds it. Refused: the call answers `NoMemory`. An image read for a spawn or an exec is here too, up to `EXEC_BOUNCE_KB`, while its buffer is held; that buffer is lent from a fixed pool (`EXEC_BOUNCE_SLOTS`), so the limit neither refuses it nor counts it (`KmemBudget::lend`), and a Domain that holds one leaves the last free one to the others. | The Domain of the submitting task |
@@ -1310,8 +1365,13 @@ refusal in the lock-free ring only. A key that names no live Domain (the
 kernel's own objects) has nothing to bill: the charge succeeds and the matching
 discharge is a no-op.
 
-Anon and Contig MemObjs are charged to the Domain of the task holding the
-owning reference (`MemObj::charge_key`); `charge_region` takes the frames and
+A program reads what its memory is made of with `DOMAIN_MEMORY`, and a parent its child's: a block of five words
+(committed, resident, pinned, kernel, borrowed), each with its limit, and a mask of the ones the kernel counts. A word it
+does not count reads all ones, never 0. Pinned memory is not told. Committed is what the row's ceiling counts: the pages in
+frames and those promised that nobody touched. Resident is the first part alone, so their difference is what a program was
+promised and does not use.
+
+Anon and Contig MemObjs are charged to the Domain that made them (`MemObj::charge_key`); `charge_region` takes the frames and
 the `MemObjMeta` bytes together and gives the frames back if the second charge
 is refused. Paged objects are kernel-owned and charged to no Domain.
 
@@ -1416,7 +1476,9 @@ does not fail at once. A task that is not real-time first asks the page cache
 for a batch of clean frames (no I/O), then raises the kick and sleeps, in bounded
 slices, until the reclaim task ends a pass that began after the task started to wait
 (`assist::wait_mark`, `assist::progress`), for at most
-`MM_ALLOC_WAIT_MS` in all; then it fails as before. A wait queue holds sixteen
+`MM_ALLOC_WAIT_MS` in all; then the task is ended with `Limit(Pages)` and a
+memory-kill record (`MemKillReason::DemandOom`), not as a bad pointer: a reserved page is a promise
+of the quota, not of the RAM. A wait queue holds sixteen
 sleepers: a task it has no place for naps a millisecond by the clock, so it does
 not spin to its deadline. A real-time task, a task
 asked to stop and a boot without the hooks fail at once. A Domain over its own
@@ -1538,7 +1600,8 @@ and its number in the object, so one entry serves every mapper.
 * **Who pins.** A mapper pins the object when any thread of its process group has a
   Domain on a `mem = "locked"` row, a real-time class or a base priority in the
   real-time band (`group::any_member`, `thread_pins_memory`; a priority inheritance
-  boost does not count). A storm that leaves an object alone for that reason writes one
+  boost does not count). A thread that asks `SYS_SCHEDCTL` for a fair priority gives
+  its row's real-time class up and pins nothing by it. A storm that leaves an object alone for that reason writes one
   `reclaim-skip` record for the object (the pages of it are offered one by one,
   so a storm remembers the last sixteen objects it recorded).
 * **Pinning starts with nothing out.** A process is admitted to pinning by a
@@ -1607,10 +1670,14 @@ backend is a Kconfig choice: `MM_SWAP_BACKEND_OFF`, `MM_SWAP_BACKEND_PARTITION`
 (a board option, left out of a Hardened image: it reaches the file by path);
 `MM_SWAP_BACKEND` is true when a backend is on and `MM_RECLAIM_COMPRESS` is too. The area
 holds at most `MM_SWAP_SEGMENTS` segments. With a partition, the boot step (`kernel/src/boot/swap.rs`) claims
-the swap partition for the kernel (`partition::claim_swap`; from then on no
-capability names it), draws a boot secret from the entropy pool, and attaches
-the area. If there is no swap partition, or the entropy pool is not yet seeded,
-swap stays off for the boot. With a file, the same step runs after the mounts
+the partition the topology's `[swap.NAME]` row names by its GUID, on the boot disk or
+a data disk (`registry::claim_swap`; from then on no capability names it), draws a
+boot secret from the entropy pool, and attaches the area. If there is no row, no
+partition of type swap with that GUID, or the entropy pool is not yet seeded, swap
+stays off for the boot. One row is served. The built-in topology has it when
+`MM_SWAP_BACKEND_PARTITION` is on, as in the server preset: `[swap.main]`, with the
+GUID of Kconfig `MM_SWAP_PARTITION`, which `tools/image/make_parted_disk.py --swap`
+gives the partition it makes. With a file, the same step runs after the mounts
 and makes `MM_SWAP_FILE_PATH` the swap file (below).
 
 A segment leaves in three steps, none holding the pool lock across I/O:
@@ -1642,7 +1709,9 @@ snapshots, scrub, defrag and free while it is held (`Extents`,
 `crates/core/mm/src/swap_extents.rs`). Attaching needs a `Grant`, which the boot
 step makes from a `[swap.NAME]` row of the topology that names the volume
 (`volume = "NAME"`); a holder of the object without that row, or with the row of
-another volume, is refused (`AttachError::NoAuthority`). The runs are checked
+another volume, is refused (`AttachError::NoAuthority`). The volume may be on
+a data disk: the object names its disk and the area the disk it writes, and the two
+must be one (`AttachError::OtherDisk`). The runs are checked
 against the device and the volume's partition (inside both, none empty, none
 sharing a sector) before the area is built, and the area is fixed for the
 attach: it does not grow or shrink. The key is drawn inside the attach
@@ -1698,7 +1767,7 @@ along them, so a segment never goes through the filesystem. It starts at
 (`FileSystem::swap_resize`, durable on return, fewer when the volume lacks the
 room) and only then raises the pool's slot count; a restore that meets the
 ceiling never grows it (it may hold the filesystem's locks), so a storm that
-fills the last slot grows the file once more before it ends. When memory is not low the reclaim
+fills the last slot grows the file once more before it ends. When memory is not low and the pass took nothing the reclaim
 task calls `pager::swap_trim` once per poll; after `MM_SWAP_FILE_SHRINK_POLLS`
 polls without a segment moving, the free tail (whole growth steps, never below
 the highest slot in use or one step) is given back: the slot count goes down
@@ -1707,6 +1776,14 @@ still on a tail slot. A file the filesystem scatters over more than
 `MM_SWAP_FILE_RUNS` runs is not grown. The blocks are written directly and
 azvol's checksum table does not know them, which is why the file is emptied
 at the next boot and why a scrub of a volume with a live swap file reports it.
+
+**A kept page can always be read.** A restore brings the page's whole segment back, and at the pool's
+ceiling writes another one out first. When that cannot be done (no free slot in the area, no segment
+that may leave, no memory), the page alone is read out of its segment (`swap::swap_read`), which stays
+in the area until its last page left. It needs nothing but a buffer of one segment
+(`MM_ZPOOL_SEGMENT_PAGES`) that the area holds from its attach to its detach; without that memory the
+attach fails. The price is the read of a whole segment for each such page, one at a time. A medium
+that fails or a segment that does not verify still ends the task.
 
 The device is the block layer's queue (`SwapDev`, implemented over
 `blkdev::{write,read}_quiet`). An eviction storm on a real-time hart is

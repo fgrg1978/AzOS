@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The one writer of the counter floors in the reserved tail: the signed topology's and
-//! `CONFIG.SIG`'s, and the native modules' floors beside them in BOOTMETA. The topology floor shares its sector with the account record, so it is
-//! written through `accounts::rewrite_sector`, which keeps every other byte. A counter admitted at boot is held and both floors rise together when
+//! `CONFIG.SIG`'s, and the native modules' floors beside them in BOOTMETA. The first two share their sector with another record each and are
+//! kept twice: they are written through `record_pair::rewrite_pair`, which keeps every other byte. A counter admitted at boot is held and both floors rise together when
 //! the trusted boot-good path confirms the boot (`azos_topology::floors`); a build with no
 //! boot-good path raises each at admission and says so.
 
 use azos_decision::numbers::{record_floor, FloorRecord, FloorWhy};
 use azos_drv_api::block::Durability;
 use azos_records::kprintln;
-use azos_topology::device_record::{floor_sector, DeviceRecord, FloorStep};
+use azos_topology::device_record::{device_sector, DeviceRecord, FloorStep};
 use azos_topology::floors::{mark_effect, topology_sector, FloorKind, FloorStore, Floors, Mark, HONOURS_MARK};
+
+use super::record_pair::{rewrite_pair, Paired};
 
 static FLOORS: Floors = Floors::new();
 
@@ -94,14 +96,11 @@ fn label(kind: FloorKind) -> &'static str {
 /// an older signed set stays acceptable until a later boot raises it.
 fn write(kind: FloorKind, old: u64, new: u64) {
     let (updated, verdict) = match kind {
-        FloorKind::Topology => (None, super::accounts::rewrite_sector(|s| *s = topology_sector(s, new))),
+        FloorKind::Topology => (None, rewrite_pair(Paired::TopologyFloor, false, |s| *s = topology_sector(s, new))),
         FloorKind::Config => match super::config_auth::read_device_record() {
             Some(rec) => {
                 let rec = DeviceRecord { floor: new, ..rec };
-                let sector = super::config_auth::read_device_sector();
-                let wrote = floor_sector(sector.as_ref(), &rec)
-                    .is_some_and(|s| crate::reserved_tail::write(crate::reserved_tail::Whole::Device, &s).is_ok());
-                (Some(rec), if wrote { Durability::of(true, azos_drv_block::blkdev::flush()) } else { Durability::Failed })
+                (Some(rec), rewrite_pair(Paired::Device, false, |s| *s = device_sector(s, &rec)))
             }
             None => (None, Durability::Failed),
         },

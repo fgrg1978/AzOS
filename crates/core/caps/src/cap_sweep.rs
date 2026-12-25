@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_decision::{numbers, Rule, Verdict};
 
-use super::{cap_event, fate_of, wref, CapEvent, SweptSet, TableCell, CAP_TABLES, HOOKS_INFLIGHT, NO_OWNER, OWNER};
+use super::{below, cap_event, ending, fate_of, wref, CapEvent, SweptSet, TableCell, CAP_TABLES, HOOKS_INFLIGHT, NO_OWNER, OWNER};
 use crate::cap::chunk::{FAR, SLOTS};
 use crate::cap::WARRANT_DEPTH_MAX;
 
@@ -64,17 +64,24 @@ pub fn __clear_sweeper_hook_for_tests() {
     SWEEPER_HOOK.clear_for_tests();
 }
 
-/// Can the owed sweep confirm anything now? Not while an unmap collected by another one has not run: its end wakes the sweeping task.
+/// Is there work for the sweeping task: files and sockets to take, or an owed sweep that can confirm something now? It cannot while an
+/// unmap collected by another one has not run: its end wakes the task. A file with a step under way is looked at in turns
+/// ([`super::withdrawn_waits`]).
 pub fn sweep_ready() -> bool {
-    crate::cap::sweep_pending() && HOOKS_INFLIGHT.load(Ordering::Acquire) == 0
+    ending::fresh() || crate::cap::sweep_pending() && HOOKS_INFLIGHT.load(Ordering::Acquire) == 0
 }
 
 /// The last unmap in flight ended: a sweep that waited for it can go on.
 pub(super) fn hooks_ended() {
+    ending::wake();
     if crate::cap::sweep_pending() {
-        if let Some(wake) = SWEEPER_HOOK.get() {
-            wake();
-        }
+        wake_sweeper();
+    }
+}
+
+pub(super) fn wake_sweeper() {
+    if let Some(wake) = SWEEPER_HOOK.get() {
+        wake();
     }
 }
 
@@ -93,6 +100,9 @@ pub fn sweep() {
     if let Some(mut s) = Sweep::begin() {
         while s.step(u32::MAX) {}
     }
+    if !sweeper_set() {
+        ending::end_withdrawn();
+    }
 }
 
 /// The marks of a pass: what was already freed when it began, and so is settled when it ends with nothing changed. Read before the
@@ -102,11 +112,12 @@ struct Marks {
     epoch: u64,
     rows: u64,
     parks: u64,
+    below: u64,
 }
 
 impl Marks {
     fn now() -> Self {
-        Marks { epoch: crate::cap::sweep_epoch(), rows: crate::cap::forward_mark(), parks: crate::cap::parks_mark() }
+        Marks { epoch: crate::cap::sweep_epoch(), rows: crate::cap::forward_mark(), parks: crate::cap::parks_mark(), below: below::marks_made() }
     }
 }
 
@@ -202,6 +213,7 @@ impl Sweep {
             // No slot with a dead ancestor is left, so the lazy-revocation window those revocations opened is shut, and no slot
             // names a deleted one, so its row can go.
             crate::cap::sweep_confirmed(self.marks.epoch);
+            below::retire(self.marks.below);
             crate::cap::forward_retire(self.marks.rows);
             // A park since the marks may have children this pass did not see dead; it owes the next sweep, which restarts it.
             if crate::cap::parks_mark() == self.marks.parks {
@@ -248,6 +260,9 @@ fn sweep_chunk(idx: usize, cell: &'static TableCell, chunk: usize) -> Option<(us
     drop(t);
     if key != NO_OWNER {
         swept.run(key);
+    }
+    if ending::fresh() {
+        wake_sweeper();
     }
     Some(done)
 }

@@ -16,5 +16,7 @@
 //! python3 userspace/lib/tls-probe/vendor.py test
 //! ```
 
+#![forbid(unsafe_code)]
+
 pub mod quic;
 pub mod tls;

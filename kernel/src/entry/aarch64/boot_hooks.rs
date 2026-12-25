@@ -9,15 +9,13 @@ use azos_arch_api::isa::aarch64 as policy;
 pub(crate) const ISA: &str = "aarch64";
 use core::sync::atomic::{AtomicU64, Ordering};
 use azos_records::kprintln;
-use azos_arch::FirmwareMemory;
+use azos_arch::{FirmwareMemory, MemorySource};
 use azos_arch::irq::{bcm2836, gic, gicv2};
 use azos_arch::{timer as arch_timer, Interrupts, ARCH};
 use azos_drv_base::platform::hw;
 use core::sync::atomic::Ordering as AOrdering;
 
 static SCTLR_BEFORE_FIRST_LOCK: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) const AARCH64_SCHED_HZ: u64 = 100;
 
 pub struct Firmware {
     info: Option<azos_dtb::DtbInfo>,
@@ -38,7 +36,7 @@ fn entered_at_el2() -> bool {
 pub fn pre_console(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     arch_timer::clock_init();
     SCTLR_BEFORE_FIRST_LOCK.store(azos_arch::sysregs::read_sctlr_el1(), Ordering::Relaxed);
-    console_from_dt(dtb_ptr, dt);
+    console_probe(dtb_ptr, dt);
     publish_board(dtb_ptr, dt);
     // Before the first lock. `+lse` or `+rcpc` would fault on an older core at that atomic.
     let regs = azos_arch::cpu::features::read_id_regs();
@@ -61,21 +59,44 @@ fn publish_board(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
     }
 }
 
-/// 0 means the tree named no UART. The PL011 at `platform::hw::UART_BASE` stays.
+/// The UART the tree names, or none: QEMU's PL011 stays only in a QEMU build given no tree. The early trap follows.
+fn console_probe(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
+    use azos_board::{choose, Choice};
+    match choose(console_from_dt(dtb_ptr, dt), dtb_ptr != 0, azos_drv_base::ON_QEMU) {
+        Choice::Found(()) | Choice::Configured => {}
+        Choice::Absent => {
+            azos_console::uart::select_no_console();
+            crate::entry::aarch64::AZOS_EARLY_UART.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// 0 means the tree named no UART.
 static DT_CONSOLE: AtomicU64 = AtomicU64::new(0);
 static DT_CONSOLE_AUX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static DT_DEVICE_BLOCKS: AtomicU64 = AtomicU64::new(0);
 
-/// A Pi 3's console sits in the DRAM gigabyte past the end of RAM, which becomes Device first. A console past both gigabytes gets its own block.
-fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
-    let Some(i) = dt else { return };
-    let p = dtb_ptr as *const u8;
-    if i.mem_size != 0 {
-        let n = crate::entry::aarch64::early_map_devices((i.mem_base + i.mem_size) as u64);
-        DT_DEVICE_BLOCKS.store(n as u64, Ordering::Relaxed);
-    }
+/// What the tree does not call RAM leaves the bootstrap maps, which took the whole DRAM gigabyte for it: a Pi 3's console sits there, and is Device after this. A tree that gives no map is refused in `early_main`.
+fn restrict_window(tree: *const u8) {
+    let mut map = azos_dtb::BootMemMap::EMPTY;
     // SAFETY: the loader's tree, readable through the bootstrap map.
-    let Some(node) = (unsafe { azos_dtb::dtb_stdout_node(p) }) else { return };
+    let (read, size) = unsafe { (azos_dtb::dtb_mem_map(tree, azos_arch::PAGE_SIZE as u64, &mut map), azos_dtb::dtb_probe(tree)) };
+    let (Ok(()), Some((_, size)), false) = (read, size, map.ram().is_empty()) else { return };
+    let pa = |va: usize| azos_mm::addr::virt_to_phys(va) as u64;
+    let image = (pa(&raw const crate::_text_start as usize), pa(&raw const crate::_kernel_end as usize));
+    let tree = (tree as u64, tree as u64 + size as u64);
+    let meets = |r: (u64, u64), s: u64, e: u64| r.0 < e && s < r.1;
+    let n = crate::entry::aarch64::early_restrict_window(|s, e| map.mappable(s, e) || meets(image, s, e) || meets(tree, s, e));
+    DT_DEVICE_BLOCKS.store(n as u64, Ordering::Relaxed);
+}
+
+/// A console past both gigabytes of the bootstrap map gets its own block.
+fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) -> Option<()> {
+    dt?;
+    let p = dtb_ptr as *const u8;
+    restrict_window(p);
+    // SAFETY: the loader's tree, readable through the bootstrap map.
+    let node = unsafe { azos_dtb::dtb_stdout_node(p) }?;
     let mut found = None;
     // SAFETY: as above.
     unsafe {
@@ -92,14 +113,14 @@ fn console_from_dt(dtb_ptr: usize, dt: Option<&azos_dtb::DtbInfo>) {
         });
     }
     // Past both gigabytes (a Pi 5, past 64 GiB) gets its own Device block. One the map cannot reach is not selected.
-    if let Some((base, kind)) = found.filter(|&(base, _)| crate::entry::aarch64::early_map_device(base as u64)) {
-        azos_console::uart::select_console(base, kind);
-        DT_CONSOLE.store(base as u64, Ordering::Relaxed);
-        let aux = kind == azos_console::uart::ConsoleUart::Bcm2835Aux;
-        DT_CONSOLE_AUX.store(aux, Ordering::Relaxed);
-        // The early trap drives only a PL011.
-        crate::entry::aarch64::AZOS_EARLY_UART.store(if aux { 0 } else { base as u64 }, Ordering::Relaxed);
-    }
+    let (base, kind) = found.filter(|&(base, _)| crate::entry::aarch64::early_map_device(base as u64))?;
+    azos_console::uart::select_console(base, kind);
+    DT_CONSOLE.store(base as u64, Ordering::Relaxed);
+    let aux = kind == azos_console::uart::ConsoleUart::Bcm2835Aux;
+    DT_CONSOLE_AUX.store(aux, Ordering::Relaxed);
+    // The early trap drives only a PL011.
+    crate::entry::aarch64::AZOS_EARLY_UART.store(if aux { 0 } else { base as u64 }, Ordering::Relaxed);
+    Some(())
 }
 
 /// boot.S installs the vector before `kernel_main`.
@@ -126,7 +147,9 @@ pub fn boot_banner(hart_id: usize, dtb_ptr: usize) {
     #[cfg(not(feature = "hyp-monitor"))]
     crate::entry::aarch64::ext::hv_vectors::report();
     match DT_CONSOLE.load(Ordering::Relaxed) {
-        0 => kprintln!("[BOOT] Console:    PL011 at {:#x} (no stdout-path UART in the device tree)", hw::UART_BASE),
+        0 if azos_console::uart::mmio_base() == 0 => azos_records::kwarn!(
+            "[BOOT] Console:    none: no UART this kernel drives is named, lines go to the kernel log only"),
+        0 => kprintln!("[BOOT] Console:    PL011 at {:#x} (QEMU's: no device tree)", hw::UART_BASE),
         base => kprintln!("[BOOT] Console:    {} at {:#x} (device tree stdout-path); {} block(s) past RAM mapped Device",
             if DT_CONSOLE_AUX.load(Ordering::Relaxed) { "BCM2835 mini UART" } else { "PL011" },
             base, DT_DEVICE_BLOCKS.load(Ordering::Relaxed)),
@@ -230,18 +253,30 @@ fn spin_table_release(dtb_ptr: usize, cpus: &azos_percpu::CpuMap) {
 
 
 fn dtb_gic(dtb_ptr: usize) -> Option<azos_irq::gic::Gic> {
+    let p = dtb_ptr as *const u8;
     let mut found = azos_irq::gic::Finder::new();
     // SAFETY: the firmware's device-tree pointer, as `dtb_cpu_map` reads it.
     let _ = unsafe {
-        azos_dtb::dtb_devices(dtb_ptr as *const u8, &mut |d| found.node(d.compatible, (d.base, d.size), d.reg2))
+        azos_dtb::dtb_devices_with_regs(p, &mut |d, reg| {
+            // One or two cells, as Linux takes it.
+            let stride = azos_dtb::dtb_node_prop(p, d.dt_node, b"redistributor-stride")
+                .map_or(0, |v| v.iter().fold(0u64, |n, &b| n << 8 | b as u64));
+            found.node(&azos_irq::gic::Node {
+                compatible: d.compatible,
+                reg,
+                rdist_regions: azos_dtb::dtb_node_u32(p, d.dt_node, b"#redistributor-regions").unwrap_or(1),
+                rdist_stride: stride,
+            })
+        })
     };
     found.done()
 }
 
-/// A GIC-400 with both windows selects GICv2, the BCM2836 pair selects `bcm2836`. Anything else keeps the GICv3 at QEMU's addresses. Before the device windows are mapped.
+/// The controller the tree names, before the device windows are mapped. With no tree only a QEMU build has a map to fall back on.
 #[inline(always)]
 pub fn irqchip_probe(fw: &Firmware) {
-    use azos_irq::gic::Gic;
+    use azos_irq::gic::{Gic, MAX_ITS, MAX_RDIST_REGIONS};
+    const _: () = assert!(MAX_RDIST_REGIONS == gic::MAX_RDIST_REGIONS && MAX_ITS == gic::MAX_ITS);
     match fw.gic {
         Some(Gic::V2 { gicd, gicc }) => {
             gicv2::select(gicd.0, gicd.1, gicc.0, gicc.1);
@@ -253,7 +288,33 @@ pub fn irqchip_probe(fw: &Firmware) {
             kprintln!("[IRQ] device tree names no GIC but the BCM2836 pair: local={:#x} (+{:#x}) \
                        armctrl={:#x} (+{:#x})", local.0, local.1, armctrl.0, armctrl.1);
         }
-        _ => {}
+        Some(Gic::V3(v3)) => {
+            let ram = fw.info.as_ref().map_or((0, 0), |i| (i.mem_base, i.mem_size));
+            if v3.overlaps(ram.0, ram.1) {
+                azos_records::kerr!("[GIC] FAILED: the device tree puts a GICv3 window over RAM");
+                return;
+            }
+            // The resident monitor walks one run of frames.
+            if cfg!(feature = "hyp-monitor") && (v3.rdist().len() != 1 || v3.stride != 0) {
+                azos_records::kerr!("[GIC] FAILED: more than one redistributor run, which the split monitor does not drive");
+                return;
+            }
+            let mut its = v3.its.windows();
+            // It drives one, and takes a requester id for a DeviceID: with several it could not say whose.
+            if cfg!(feature = "hyp-monitor") && its.len() > 1 {
+                azos_records::kerr!("[ITS] FAILED: {} ITSes, and the split monitor drives one: none is used", its.len());
+                its = &[];
+            }
+            if v3.its.left_out != 0 {
+                azos_records::kwarn!("[ITS] {} more than this kernel holds: no MSI for the functions behind them", v3.its.left_out);
+            }
+            gic::select_v3(v3.gicd, v3.rdist(), v3.stride, its);
+            kprintln!("[GIC] device tree names a GICv3: GICD={:#x} (+{:#x}) GICR={:#x?} stride {:#x} ITS={:#x?}",
+                v3.gicd.0, v3.gicd.1, v3.rdist(), v3.stride, its);
+        }
+        Some(Gic::Refused(why)) => azos_records::kerr!("[GIC] FAILED: the device tree's GICv3 has {}", why),
+        None if cfg!(feature = "qemu") => gic::select_virt(),
+        None => azos_records::kerr!("[GIC] FAILED: the device tree names no interrupt controller this kernel drives"),
     }
 }
 
@@ -293,6 +354,28 @@ pub fn guard_kernel_text() {
 /// Pages of kernel text [`guard_kernel_text`] guarded.
 pub(crate) static BTI_GUARDED_PAGES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+fn errata_build() -> azos_arch::cpu::errata::Build {
+    azos_arch::cpu::errata::Build { compiled_around_835769: azos_limits::A64_ERRATUM_835769, guests: cfg!(feature = "hv") }
+}
+
+/// `errata::open_mask` of the calling CPU.
+pub(crate) fn open_errata() -> u64 {
+    azos_arch::cpu::errata::open_mask(azos_arch::cpu::read_midr(), azos_arch::cpu::read_revidr(), errata_build())
+}
+
+/// The boot CPU's core errata, one line each. Another CPU open to one it is not is told apart when it comes up (`boot::smp`).
+fn report_errata() {
+    use azos_arch::cpu::errata;
+    let midr = azos_arch::cpu::read_midr();
+    kprintln!("[ERRATA] {} {} r{}p{}", midr.implementer_name(), midr.part_name(), midr.variant, midr.revision);
+    for (id, v) in errata::of(midr, azos_arch::cpu::read_revidr(), errata_build()) {
+        match v.open() {
+            Some(what) => azos_records::kwarn!("[ERRATA] {} open: {}", id, what),
+            None => kprintln!("[ERRATA] {}: {}", id, v.label()),
+        }
+    }
+}
+
 /// The `[ISA]` line: each extension's Kconfig choice against the ID
 /// registers (`azos_arch::cpu::features`; the DTB plays no part). The users act
 /// on the same resolution: the vDSO hwcap and the SHA-256 selection
@@ -301,6 +384,7 @@ pub(crate) static BTI_GUARDED_PAGES: core::sync::atomic::AtomicUsize = core::syn
 #[inline(always)]
 pub fn cpu_features(_fw: &Firmware) {
     use azos_arch_api::isa::Ext;
+    report_errata();
     let regs = azos_arch::cpu::features::read_id_regs();
     let f = regs.features();
     // Kconfig A64_MPAM: the ID registers, then one trap-safe touch of the MPAM
@@ -369,6 +453,10 @@ pub fn cpu_features(_fw: &Firmware) {
     // Kconfig KHEAP_MTE_*: this CPU's `MAIR_EL1` already holds the Tagged attribute (`mmu::mte::mair`); the tag controls go on here and `TCR_BOOT_VALUE` carries them to the secondaries.
     // SAFETY: EL1 on the boot CPU, after the MMU is on and `TCR_BOOT_VALUE` is published; the trampoline set `HCR_EL2.ATA` for an image that asks for tags.
     let tags = unsafe { azos_arch::mmu::mte::enable_this_cpu(true) };
+    // Each trap entry resumes the checks and a user-copy window suspends them (`sysregs::UserAccess`). Canaries
+    // `mte-entry-tco-kept` and `mte-user-window-checked` leave each as the hardware has it.
+    azos_arch::mmu::mte::ENTRY_CHECKS.store(tags && !canary!("mte-entry-tco-kept"), core::sync::atomic::Ordering::Relaxed);
+    azos_arch::sysregs::WINDOW_TCO.store(tags && !canary!("mte-user-window-checked"), core::sync::atomic::Ordering::Relaxed);
     if azos_limits::KHEAP_MTE_SYNC || azos_limits::KHEAP_MTE_ASYNC {
         kprintln!("[MM] aarch64 heap tags={} ({})", tags,
             if !tags { "FEAT_MTE2 absent or A64_MTE n: the heap is untagged" } else if azos_limits::KHEAP_MTE_ASYNC { "asynchronous checks" } else { "synchronous checks" });
@@ -437,7 +525,7 @@ pub extern "C" fn azos_spec_apply(boot_cpu: u64) {
     }
 }
 
-/// The vector table this CPU's Spectre-BHB verdict needs (trap_entry.S).
+/// The vector table this CPU's Spectre v2 and Spectre-BHB verdicts need (trap_entry.S).
 pub(crate) fn vectors_for(r: &azos_arch::ext::mitigations::Report) -> usize {
     use azos_arch::ext::mitigations::BhbClear;
     unsafe extern "C" {
@@ -446,8 +534,13 @@ pub(crate) fn vectors_for(r: &azos_arch::ext::mitigations::Report) -> usize {
         static _vectors_bhb_loop: u8;
         static _vectors_bhb_smc: u8;
         static _vectors_bhb_hvc: u8;
+        static _vectors_v2_smc: u8;
+        static _vectors_v2_hvc: u8;
     }
     use azos_arch::firmware::{conduit, Conduit};
+    if r.fw_v2 {
+        return if conduit() == Conduit::Smc { &raw const _vectors_v2_smc as usize } else { &raw const _vectors_v2_hvc as usize };
+    }
     match r.bhb_clear {
         BhbClear::None => &raw const _vectors as usize,
         BhbClear::Insn => &raw const _vectors_clrbhb as usize,
@@ -462,7 +555,7 @@ fn install_vectors(r: &azos_arch::ext::mitigations::Report) {
     if let BhbClear::Loop(k) = r.bhb_clear {
         AZOS_BHB_K.fetch_max(k as u64, core::sync::atomic::Ordering::AcqRel);
     }
-    record_this_cpu(if cfg!(feature = "a64-bhb-guest-exit-skip-canary") { BhbClear::None } else { r.bhb_clear });
+    record_this_cpu(if cfg!(feature = "a64-bhb-guest-exit-skip-canary") { BhbClear::None } else { r.bhb_clear }, r.fw_v2);
     if cfg!(feature = "a64-bhb-vectors-skip-canary") {
         return;
     }
@@ -489,8 +582,8 @@ fn mitigations() {
                                             f.name, f.why, f.symbol));
     }
     let midr = azos_arch::cpu::read_midr();
-    kprintln!("[MITIGATE] cpu {} {} midr {:#x}: csv2={} csv2_3={} ssbs={} ecbhb={} clrbhb={} bhb_loop={} fw(wa1={} wa2={} wa3={})",
-        midr.implementer_name(), midr.part_name(), midr.raw, probe.csv2(), probe.csv2_3(), probe.ssbs(), probe.ecbhb(),
+    kprintln!("[MITIGATE] cpu {} {} midr {:#x}: csv2={} csv2_3={} csv3={} ssbs={} ecbhb={} clrbhb={} bhb_loop={} fw(wa1={} wa2={} wa3={})",
+        midr.implementer_name(), midr.part_name(), midr.raw, probe.csv2(), probe.csv2_3(), probe.csv3(), probe.ssbs(), probe.ecbhb(),
         probe.clrbhb(), m::bhb_loop(probe.implementer, probe.part), probe.fw.wa1.label(), probe.fw.wa2.label(), probe.fw.wa3.label());
     let clear = match r.bhb_clear {
         m::BhbClear::None => "none",
@@ -498,25 +591,25 @@ fn mitigations() {
         m::BhbClear::Loop(_) => "loop",
         m::BhbClear::Fw => "firmware",
     };
-    kprintln!("[MITIGATE] spectre_v2={} ssb={} bhb={} (SSBS cleared: {}, ARCH_WORKAROUND_2: {}, bhb_clear={} k={})",
-        r.spectre_v2.label(), r.ssb.label(), r.bhb.label(), r.clear_ssbs, r.fw_ssbd, clear,
-        m::AZOS_BHB_K.load(core::sync::atomic::Ordering::Acquire));
+    kprintln!("[MITIGATE] spectre_v2={} ssb={} bhb={} meltdown={} (SSBS cleared: {}, ARCH_WORKAROUND_2: {}, bhb_clear={} k={}, ARCH_WORKAROUND_1 per entry: {})",
+        r.spectre_v2.label(), r.ssb.label(), r.bhb.label(), r.meltdown.label(), r.clear_ssbs, r.fw_ssbd, clear,
+        m::AZOS_BHB_K.load(core::sync::atomic::Ordering::Acquire), r.fw_v2);
     for (name, v) in r.rows() {
-        if let m::Verdict::Vulnerable(why) = v {
-            azos_records::kwarn!("[MITIGATE] {} is vulnerable: {}", name, why);
+        if let Some(why) = v.open() {
+            azos_records::kwarn!("[MITIGATE] {} is {}: {}", name, v.label(), why);
         }
     }
 }
 
-/// RAM from the DTB's `/memory` node, or the platform fallback, and the
+/// RAM from the DTB's `/memory` banks, or Kconfig's (`BOOT_RAM_FALLBACK`), and the
 /// logical-CPU map (`/cpus`; the boot core is CPU 0, boot.S: `TPIDR_EL1` = 0).
 #[inline(always)]
 pub fn firmware_memory(fw: &Firmware) -> FirmwareMemory {
-    let (mem_start, mem_size, from_firmware) = match &fw.info {
+    let (mem_start, mem_size, source) = match &fw.info {
         // RAM may start at 0 (a Raspberry Pi 3): only the size says the
         // node was read.
-        Some(i) if i.mem_size != 0 => (i.mem_base, i.mem_size, true),
-        _ => (hw::RAM_BASE, crate::FALLBACK_MEM_SIZE, false),
+        Some(i) if i.mem_size != 0 => (i.mem_base, i.mem_size, MemorySource::Firmware),
+        _ => MemorySource::without_firmware(azos_limits::BOOT_RAM_FALLBACK, hw::RAM_BASE, azos_limits::RAM_SIZE),
     };
     // Kconfig KASLR: the linear map reaches `LINEAR_MAP_BYTES` of physical
     // address (256 GiB at a 4 KiB granule) and the image window begins where
@@ -532,7 +625,7 @@ pub fn firmware_memory(fw: &Firmware) -> FirmwareMemory {
         Some(i) => (i.num_cpus, "DTB"),
         None => (0, "none"),
     };
-    FirmwareMemory { mem_start, mem_size, from_firmware, cpu_count, cpu_map: fw.cpus, cpu_source }
+    FirmwareMemory { mem_start, mem_size, source, cpu_count, cpu_map: fw.cpus, cpu_source }
 }
 
 /// Where the PMM's frame descriptors start. The boot maps (the alias in
@@ -762,15 +855,16 @@ pub fn irqchip_init(_hart_id: usize, dtb_ptr: usize) {
     // anything below can take an interrupt — same ordering
     // constraint riscv64's `irq_stacks_arm()` documents.
     crate::aarch64_irq_stacks_arm();
+    timer_line(dtb_ptr);
 
     if bcm2836::active() {
         let [(local, _), (armctrl, _)] = bcm2836::windows();
         gic::init_distributor();
         gic::init_cpu_interface();
-        gic::enable_ppi(0, crate::entry::aarch64::TIMER_PPI_ENABLED);
-        gic::enable_ppi(0, 0);
+        gic::enable_ppi(crate::entry::aarch64::timer_ppi());
+        gic::enable_ppi(0);
         kprintln!("[IRQ] BCM2836 local={:#x} + armctrl={:#x} initialized, PPI {} (timer) + SGI 0 (mailbox 0) enabled",
-            local, armctrl, crate::entry::aarch64::TIMER_PPI_ENABLED);
+            local, armctrl, crate::entry::aarch64::timer_ppi());
         return;
     }
     if gicv2::active() {
@@ -778,60 +872,100 @@ pub fn irqchip_init(_hart_id: usize, dtb_ptr: usize) {
         let rev = gicv2::hardware_arch_rev();
         kprintln!("[GIC] GICv2 MMIO mapped: GICD={:#x} GICC={:#x}, GICD_PIDR2 architecture revision {}",
             gicd, gicc, rev);
-        if rev != 2 {
-            azos_records::kerr!("[GIC] FAILED: the device tree names a GICv2 but GICD_PIDR2 says \
-                architecture revision {}", rev);
-        }
+        gic_named_or_halt(2, rev);
         gic::init_distributor();
         gic::init_cpu_interface();
-        gic::enable_ppi(0, crate::entry::aarch64::TIMER_PPI_ENABLED);
-        gic::enable_ppi(0, 0);
+        gic::enable_ppi(crate::entry::aarch64::timer_ppi());
+        gic::enable_ppi(0);
         kprintln!("[GIC] GICv2 distributor + CPU interface initialized, PPI {} + SGI 0 enabled",
-            crate::entry::aarch64::TIMER_PPI_ENABLED);
+            crate::entry::aarch64::timer_ppi());
         pmu_irq(dtb_ptr);
         return;
     }
 
+    if !gic::v3_selected() {
+        azos_records::kerr!("[GIC] FAILED: no interrupt controller: no timer tick can arrive; halting");
+        azos_arch::Cpu::halt(&ARCH);
+    }
     kprintln!("[GIC] MMIO mapped: GICD={:#x} GICR={:#x} (x{} frames)",
-        gic::GICD_BASE, gic::GICR_BASE, crate::MAX_HARTS);
+        gic::gicd_base(), gic::gicr_base(), crate::MAX_HARTS);
+    // SAFETY: the distributor window is mapped (the line above), and a GICv3 one spans GICD_PIDR2.
+    let rev = gicv2::pidr2_arch_rev(unsafe { azos_arch_api::mmio::read32(gic::gicd_base() + gicv2::GICD_PIDR2_V3) });
+    gic_named_or_halt(3, rev);
 
     if canary!("mmio-writeback") {
         // SAFETY: GICD_CTLR rewritten with its own value by a post-indexed store
         // of offset 0, a plain store but for its encoding.
         unsafe {
-            let ctlr = azos_arch_api::mmio::read32(gic::GICD_BASE);
-            core::arch::asm!("str {v:w}, [{a}], #0", a = inout(reg) gic::GICD_BASE => _, v = in(reg) ctlr,
+            let ctlr = azos_arch_api::mmio::read32(gic::gicd_base());
+            core::arch::asm!("str {v:w}, [{a}], #0", a = inout(reg) gic::gicd_base() => _, v = in(reg) ctlr,
                 options(nostack, preserves_flags));
         }
     }
     gic::init_distributor();
-    gic::init_redistributor(0);
+    if gic::init_boot_redistributor().is_none() {
+        azos_records::kerr!("[GIC] FAILED: no redistributor has the boot CPU's affinity; halting");
+        azos_arch::Cpu::halt(&ARCH);
+    }
     // Also sets ICC_SRE_EL1.SRE=1 — task 2's EL1-path requirement.
     // On the EL2 crate::entry path `_azos_drop_to_el1` already granted EL1
     // permission to touch that bit (ICC_SRE_EL2.SRE+Enable); this is
     // what actually turns the EL1 system-register interface on,
     // needed on BOTH crate::entry paths.
     gic::init_cpu_interface();
-    gic::enable_ppi(0, crate::entry::aarch64::TIMER_PPI_ENABLED); // EL1 virtual timer, PPI 27
+    gic::enable_ppi(crate::entry::aarch64::timer_ppi());
     // SGI 0 — this kernel's cross-core IPI (Phase 4). Enabled on hart 0
     // here, on every secondary inside `smp::secondary_init`'s caller
     // (`secondary_main`) — see `crate::entry::aarch64::irq::handle_irq`
     // for the receive side.
-    gic::enable_ppi(0, 0);
+    gic::enable_ppi(0);
     kprintln!("[GIC] distributor + redistributor(0) + CPU interface \
-               initialized, PPI {} + SGI 0 enabled", crate::entry::aarch64::TIMER_PPI_ENABLED);
+               initialized, PPI {} + SGI 0 enabled", crate::entry::aarch64::timer_ppi());
     pmu_irq(dtb_ptr);
+}
+
+/// The controller the device tree named, and so the driver the boot took, is the one the distributor says it is; else
+/// the boot stops with both names. Runtime canary `canary=gic-named-wrong`: the tree is read as naming the other one.
+fn gic_named_or_halt(named: u32, rev: u32) {
+    let named = if canary!("gic-named-wrong") { 5 - named } else { named };
+    if gicv2::revision_fits(named, rev) {
+        kprintln!("[GIC] GICD_PIDR2 architecture revision {} fits the GICv{} the device tree names", rev, named);
+        return;
+    }
+    azos_records::kerr!("[GIC] FAILED: the device tree names a GICv{} but GICD_PIDR2 says architecture revision {}; halting",
+        named, rev);
+    azos_arch::Cpu::halt(&ARCH);
+}
+
+/// The INTID of a line each CPU has its own of, as the tree wires it to the controller the boot drives.
+fn cpu_line(dtb_ptr: usize, what: azos_dtb::CpuLine) -> Option<u32> {
+    if dtb_ptr == 0 {
+        return None;
+    }
+    let cells = if bcm2836::active() { 2 } else { 3 };
+    // SAFETY: the firmware's DTB, mapped at its linear-map address (as `console_irq` reads it).
+    match unsafe { azos_dtb::dtb_cpu_line(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, what, cells) }? {
+        azos_dtb::LineId::Ppi(intid) => Some(intid),
+        azos_dtb::LineId::Local(source) => bcm2836::local_intid(source),
+    }
+}
+
+/// The tick's line, from the timer node, before any CPU enables it.
+fn timer_line(dtb_ptr: usize) {
+    let found = cpu_line(dtb_ptr, azos_dtb::CpuLine::VirtTimer);
+    if dtb_ptr != 0 && !found.is_some_and(gic::set_virt_timer_ppi) {
+        azos_records::kwarn!("[TIMER] the device tree gives no line for the virtual timer: INTID {}, the architecture's",
+            gic::virt_timer_ppi());
+    }
 }
 
 /// Nothing yet: `timer_init` unmasks IRQs once the tick is armed.
 #[inline(always)]
 pub fn irq_enable_early() {}
 
-/// The GIC INTID of virtio-mmio transport `slot`, whatever the device:
-/// QEMU `virt` wires slot `n` to SPI 16 + n, INTID `VIRTIO_IRQ_BASE + n`.
-#[inline(always)]
-pub fn virtio_mmio_line(slot: usize, _base: usize) -> Option<u32> {
-    Some(hw::VIRTIO_IRQ_BASE + slot as u32)
+/// The virtio-mmio transports of the machine.
+pub fn firmware_virtio(dtb_ptr: usize, sink: &mut dyn FnMut(azos_drv_virtio::virtio::slots::Window)) {
+    crate::boot::hwbus::tree_virtio(dtb_ptr, sink)
 }
 
 /// Enable a kernel driver's line (`boot::blk_irq`): the SPI routed to this
@@ -868,17 +1002,10 @@ fn pmu_irq(dtb_ptr: usize) {
     if !azos_limits::PROFILER_PMU {
         return;
     }
-    let found = if dtb_ptr != 0 {
-        // SAFETY: the firmware's DTB, mapped at its linear-map address (as
-        // `console_irq` reads it).
-        unsafe { azos_dtb::dtb_pmu_ppi(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }
-    } else {
-        None
-    };
-    match found {
+    match cpu_line(dtb_ptr, azos_dtb::CpuLine::Pmu) {
         Some(intid) => {
             azos_arch::pmu::set_irq(intid);
-            gic::enable_ppi(0, intid);
+            gic::enable_ppi(intid);
             kprintln!("[PMU] overflow interrupt: DTB PPI INTID {} (profiler sampling)", intid);
         }
         None => kprintln!("[PMU] overflow interrupt: none in the DTB (the profiler samples on the tick)"),
@@ -895,9 +1022,7 @@ pub fn console_line() -> bool {
 pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
     // PL011 console RX on interrupts, the riscv64 PLIC/APLIC
     // UART path's twin. The INTID comes from the DTB's PL011 node (QEMU
-    // `virt`: `interrupts = <0 1 4>`, SPI 1 level -> INTID 33), never
-    // from `uart::console_irq()`, which is only printed next to it so a
-    // disagreement shows. Wired only when that node's `reg` is the UART
+    // `virt`: `interrupts = <0 1 4>`, SPI 1 level -> INTID 33). Wired only when that node's `reg` is the UART
     // this kernel drives; otherwise the console stays polled (the
     // shell's 20 ms `readline` poll of the FIFO), exactly as before.
     //
@@ -916,18 +1041,18 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
             None
         };
         match found {
-            Some(p) if p.base == hw::UART_BASE => {
+            Some(p) if p.base == azos_console::uart::mmio_base() => {
                 if !crate::boot::line_handlers::bind(p.intid, crate::boot::line_handlers::console, azos_irq::desc::THREADABLE) {
                     return;
                 }
+                azos_console::uart::set_console_irq(p.intid);
                 crate::entry::aarch64::PL011_RX_INTID.store(p.intid, AOrdering::Release);
                 let mpidr = azos_arch::cpu::read_mpidr().raw;
                 gic::route_spi(p.intid, mpidr, p.edge);
                 let (router, edge, enabled) = gic::spi_state(p.intid);
-                kprintln!("[IRQ] PL011 {:#x}: DTB INTID {} ({}) (platform const {}), \
+                kprintln!("[IRQ] PL011 {:#x}: DTB INTID {} ({}), \
                            IROUTER={:#x} (MPIDR {:#x}) enabled={}",
-                    p.base, p.intid, if edge { "edge" } else { "level" },
-                    azos_console::uart::console_irq(), router, mpidr, enabled);
+                    p.base, p.intid, if edge { "edge" } else { "level" }, router, mpidr, enabled);
                 #[cfg(not(feature = "pl011-rx-irq-canary"))]
                 {
                     azos_console::uart::enable_irq();
@@ -945,7 +1070,7 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
                 kprintln!("[IRQ] PL011 RX interrupt LEFT MASKED (pl011-rx-irq-canary): console polled");
             }
             Some(p) => kprintln!("[IRQ] PL011 in DTB at {:#x}, not the console at {:#x}: \
-                                  RX interrupt not wired, console polled", p.base, hw::UART_BASE),
+                                  RX interrupt not wired, console polled", p.base, azos_console::uart::mmio_base()),
             None => kprintln!("[IRQ] no PL011 interrupt in the DTB (dtb={:#x}): \
                                RX interrupt not wired, console polled", dtb_ptr),
         }
@@ -1000,19 +1125,61 @@ pub fn irq_triggers(found: Option<azos_dtb::IrqTriggers>) {
     }
 }
 
-/// The GICv3 ITS is not exposed to ring 3: no MSI for it here.
-#[inline(always)]
-pub fn msi_hooks() -> azos_arch_api::MsiHooks {
-    azos_arch_api::MsiHooks {
-        supported: || false,
-        alloc: || None,
-        free: |_| {},
-        enable: |_, _| false,
-        message: |_, _, _| None,
+/// Where function `rid` writes its messages: the translation page of its ITS, which has no other register and raises only what was
+/// mapped for the DeviceID the bus gives the function.
+#[cfg(feature = "iommu-smmuv3")]
+pub fn msi_doorbell(rid: u32) -> Result<Option<azos_iommu::domain::Region>, azos_iommu::IommuError> {
+    #[cfg(not(feature = "hyp-monitor"))]
+    {
+        let page = crate::entry::aarch64::ext::its_route::ring3::doorbell(rid);
+        Ok(page.map(|(pa, len)| azos_iommu::domain::Region::doorbell(pa, len)))
+    }
+    #[cfg(feature = "hyp-monitor")]
+    {
+        let _ = rid;
+        Ok(None)
     }
 }
 
-/// The ITS on hart 0's redistributor.
+/// A ring-3 driver's message is an LPI of its function's ITS.
+#[inline(always)]
+pub fn msi_hooks() -> azos_arch_api::MsiHooks {
+    #[cfg(all(feature = "pci", not(feature = "hyp-monitor")))]
+    {
+        use crate::entry::aarch64::ext::its_route::ring3;
+        // An LPI is enabled with its mapping, once `message` knows the function.
+        azos_arch_api::MsiHooks {
+            supported: ring3::supported,
+            alloc: ring3::alloc,
+            free: ring3::free,
+            enable: |_, _| true,
+            message: ring3::message,
+        }
+    }
+    // No PCI host, or a monitor that takes no mapping back.
+    #[cfg(not(all(feature = "pci", not(feature = "hyp-monitor"))))]
+    {
+        azos_arch_api::MsiHooks {
+            supported: || false,
+            alloc: || None,
+            free: |_| {},
+            enable: |_, _| false,
+            message: |_, _, _| None,
+        }
+    }
+}
+
+/// The device tree names memory and the platform's registers.
+pub const FIRMWARE_WINDOWS: Option<fn(&mut dyn FnMut(azos_drv_bus::hwbus::WindowRefusal, u64, u64)) -> bool> = None;
+
+/// No firmware service in ring 3 here.
+pub const FIRMWARE_OFFER: Option<fn()> = None;
+
+/// The device tree says nothing of whose the errors of PCI Express are.
+#[cfg(feature = "pci")]
+pub(crate) const FIRMWARE_ERRORS: Option<crate::boot::pci_errors::Firmware> = None;
+
+/// Every ITS, on hart 0's redistributor.
 #[inline(always)]
 pub fn irq_routing_init(hart_id: usize) {
     // The boot CPU's affinity, for `PORT_SRC_IRQ`'s routing to a CPU by
@@ -1029,21 +1196,29 @@ pub fn irq_routing_init(hart_id: usize) {
         kprintln!("[ITS] none: the BCM2836 pair has no ITS");
         return;
     }
-    // Bring the ITS up and enable LPIs on hart 0's
-    // redistributor. `rd_base` here is EXACTLY the frame
-    // `init_redistributor(0)` two lines up already programmed
-    // (`gic::GICR_BASE + 0 * gic::GICR_STRIDE`) — same frame, not a
-    // second lookup. Kept fallible and non-fatal: a board/QEMU config
-    // without `its=on` must still boot everything ELSE this hook does
-    // (PCI enumeration, PSCI, timer) — only the ITS-dependent PCI IRQ
-    // path (A2-main.diff) is unavailable if this errors.
-    let its_rd_base = gic::GICR_BASE; // cpu_id 0 * GICR_STRIDE
-    use azos_arch::irq::its::ITS_BASE;
+    if gic::its_window(0).is_none() {
+        kprintln!("[ITS] none: the device tree names no ITS (PCI MSI-X stays unrouted)");
+        return;
+    }
+    for i in 0..gic::MAX_ITS {
+        if let Some((its_base, _)) = gic::its_window(i) {
+            its_up(i, its_base);
+        }
+    }
+    #[cfg(feature = "pci")]
+    if its_ready() {
+        crate::entry::aarch64::ext::its_route::open_lpi_pool();
+    }
+}
+
+/// LPIs on the frame `init_boot_redistributor` programmed. Not fatal: only the PCI MSI-X path of the functions behind this ITS needs it.
+fn its_up(i: usize, its_base: usize) {
+    let its_rd_base = gic::boot_redistributor();
     #[cfg(not(feature = "hyp-monitor"))]
-    let Some(owner) = azos_arch::irq::its::DirectIts::take() else { return };
+    let Some(owner) = azos_arch::irq::its::DirectIts::take(i) else { return };
     #[cfg(not(feature = "hyp-monitor"))]
     // SAFETY: PMM hands out exclusive, zeroed, physically contiguous and aligned RAM.
-    let mut its = unsafe { owner.bind(ITS_BASE, its_rd_base, azos_arch::irq::its::ItsMemory {
+    let mut its = unsafe { owner.bind(its_base, its_rd_base, azos_arch::irq::its::ItsMemory {
         allocate: |bytes, align| {
             let page = azos_arch::PAGE_SIZE;
             let pa = azos_mm::pmm::alloc_contiguous_aligned(bytes.div_ceil(page), align.max(page)).ok()?;
@@ -1058,18 +1233,16 @@ pub fn irq_routing_init(hart_id: usize) {
     }) };
     #[cfg(feature = "hyp-monitor")]
     let mut its = azos_arch::irq::its::ItsDriver::with_remote(
-        ITS_BASE, &crate::entry::aarch64::ext::hyp_monitor::ItsCalls,
+        its_base, &crate::entry::aarch64::ext::hyp_monitor::ItsCalls,
     );
     match its.init(its_rd_base) {
         Ok(()) => {
-            *ITS.lock() = Some(its);
-            #[cfg(feature = "pci")]
-            crate::entry::aarch64::ext::its_route::open_lpi_pool();
+            *ITS[i].lock() = Some(its);
             ITS_READY.store(true, core::sync::atomic::Ordering::Release);
             kprintln!("[ITS] enabled: base={:#x} rd_base(cpu0)={:#x}",
-                azos_arch::irq::its::ITS_BASE, its_rd_base);
+                its_base, its_rd_base);
         }
-        Err(e) => azos_records::kwarn!("[ITS] init failed: {:?} (PCI MSI-X stays unrouted)", e),
+        Err(e) => azos_records::kwarn!("[ITS] {:#x}: init failed: {:?} (PCI MSI-X behind it stays unrouted)", its_base, e),
     }
 }
 
@@ -1132,9 +1305,8 @@ pub fn timer_init() {
     // are per-PE registers.
     azos_arch::sysregs::init_el0_state();
     azos_arch::cpu::features::init_ras();
-    let period_ticks = if live_hz == 0 { 1 } else { core::cmp::max(1, live_hz / AARCH64_SCHED_HZ) };
-    crate::entry::aarch64::irq::arm_periodic_timer(period_ticks);
-    kprintln!("[TIMER] periodic tick armed: period={} ticks (~{} Hz)", period_ticks, AARCH64_SCHED_HZ);
+    crate::entry::aarch64::irq::arm_periodic_timer();
+    kprintln!("[TIMER] periodic tick armed: period={} ticks (~{} Hz)", azos_time::tick_period(), azos_time::sched_hz_get());
 
     ARCH.enable_all();
     kprintln!("[TRAP] IRQs unmasked (DAIF.I clear)");
@@ -1146,24 +1318,11 @@ pub fn timer_init() {
 /// this window during its own early VMM bring-up — see
 /// `entry::riscv64::boot_hooks::arch_map_late_mmio`.
 ///
-/// Only where the windows exist: a device tree that names no `virtio,mmio`
-/// node (a Raspberry Pi 3, whose RAM is where QEMU `virt` has them) gets no
-/// mapping, which would alias RAM as Device memory; no tree at all (an ELF
-/// boot on QEMU `virt`) keeps the fixed window.
+/// This runs after `install_device_only_ttbr0`, writing new PTEs into the
+/// table already live in `TTBR0_EL1`: `map_mmio_region` ends with the
+/// barrier and TLB invalidate the next access needs.
 pub fn arch_map_late_mmio() {
-    use azos_drv_base::platform::hw;
-    if !crate::boot::hwbus::virtio_mmio_windows_exist() {
-        return;
-    }
-    let len = hw::VIRTIO_MMIO_STRIDE * hw::VIRTIO_MMIO_COUNT;
-    // Unmapped, the first virtio probe takes a kernel data abort (the fatal
-    // path) with nothing to say why: name it here.
-    if !crate::boot::map_mmio_region(hw::VIRTIO_MMIO_BASE, len) {
-        azos_records::kwarn!("[MM] virtio-mmio {:#x} (+{:#x}) not mapped", hw::VIRTIO_MMIO_BASE, len);
-    }
-    // This runs after `install_device_only_ttbr0`, writing new PTEs into the
-    // table already live in `TTBR0_EL1`: `map_mmio_region` ends with the
-    // barrier and TLB invalidate the next access needs.
+    crate::boot::hwbus::map_virtio_windows();
 }
 
 /// Final hand-off to the scheduler: the shared "[SCHED] Starting
@@ -1188,33 +1347,36 @@ pub fn arch_enter_scheduler(_hart_id: usize) -> ! {
     azos_sched::start()
 }
 
-// Publish the boot controller only after initialization succeeds.
-static ITS: azos_sync::SpinLock<Option<azos_arch::irq::its::ItsDriver>> = azos_sync::SpinLock::new(None);
+// Each is published only after its initialization succeeds, by its place in the tree (`gic::its_window`).
+static ITS: [azos_sync::SpinLock<Option<azos_arch::irq::its::ItsDriver>>; gic::MAX_ITS] =
+    [const { azos_sync::SpinLock::new(None) }; gic::MAX_ITS];
 static ITS_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "pci")]
-pub fn with_its<R>(f: impl FnOnce(&mut azos_arch::irq::its::ItsDriver) -> R) -> Option<R> {
-    ITS.lock().as_mut().map(f)
+pub fn with_its<R>(i: usize, f: impl FnOnce(&mut azos_arch::irq::its::ItsDriver) -> R) -> Option<R> {
+    ITS.get(i)?.lock().as_mut().map(f)
 }
 
-/// This PE gets a collection of its own, so a queue's vector may land here. A refusal leaves every vector on the boot CPU.
+/// This PE gets a collection of its own in every ITS, so a queue's vector may land here. A refusal leaves every vector on the boot CPU.
 pub fn its_attach_cpu(_cpu: usize, _rd_base: usize) {
     #[cfg(feature = "pci")]
     if its_ready() && _rd_base != 0 {
-        if let Some(Err(e)) = with_its(|its| its.attach_cpu(_cpu, _rd_base)) {
-            azos_records::kwarn!("[ITS] CPU {} has no collection ({:?}): no vector moves there", _cpu, e);
+        for i in 0..gic::MAX_ITS {
+            if let Some(Err(e)) = with_its(i, |its| its.attach_cpu(_cpu, _rd_base)) {
+                azos_records::kwarn!("[ITS] CPU {} has no collection in ITS {} ({:?}): no vector moves there", _cpu, i, e);
+            }
         }
     }
 }
 
-/// Message vector `vec` of the function mapped in ITS slot `route` lands on `cpu` from now on. The message in the device stays: the ITS
+/// Message vector `vec` of the function at `route` (`ItsRoute::its_slot`) lands on `cpu` from now on. The message in the device stays: the ITS
 /// translates it.
 #[cfg(feature = "nvme")]
 pub fn retarget_vector(route: u32, vec: u16, _token: u32, cpu: u32) -> Option<Option<(u64, u32)>> {
-    with_its(|its| its.move_event(route as usize, u32::from(vec), cpu))?.ok().map(|()| None)
+    with_its(route as usize >> 16, |its| its.move_event(route as usize & 0xffff, u32::from(vec), cpu))?.ok().map(|()| None)
 }
 
-/// Did `ItsDriver::init` succeed? `false` on a machine without an ITS.
+/// Did `ItsDriver::init` succeed for one ITS at least? `false` on a machine without one.
 pub fn its_ready() -> bool {
     ITS_READY.load(core::sync::atomic::Ordering::Acquire)
 }

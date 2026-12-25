@@ -68,6 +68,23 @@ fn the_boot_cpu_and_the_last_cpu_stay() {
     assert_eq!(check_offline(&last, 1, 0), Err(HotplugReason::LastCpu));
 }
 
+/// The boot CPU's timer feeds the hardware watchdog and is the first of the two that stop a stalled control loop
+/// (`actuation/src/watchdog.rs`): no set of CPUs and no caller takes it away.
+///
+/// Mutant `hotplug-takes-boot-cpu`.
+#[test]
+fn first_stop_watcher_never_leaves() {
+    for n in 2..=N {
+        let all = (1u64 << n) - 1;
+        for alive in (1..=all).filter(|a| a & 1 != 0) {
+            for caller in (0..n).filter(|c| alive >> c & 1 != 0) {
+                let m = Machine { num_cpus: n, caller, stopped: set(!alive & all), ..machine(alive) };
+                assert_eq!(check_offline(&m, 0, 0), Err(HotplugReason::BootCpu), "{n} CPUs, up {alive:#b}, asked from CPU {caller}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_callers_cpu_stays() {
     let mut m = machine(0b1111);
@@ -292,8 +309,12 @@ fn stuck_interrupt_ends_offline() {
     let code = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
     let body = &code[code.find("unsafefnoffline_here(").expect("offline_here")..code.find("pubfncpu_online(").expect("cpu_online")];
     let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
-    assert!(at("interrupts_leave(cpu,to)?;") < at("tlb_leave(cpu);"));
-    assert!(at("interrupts_return(cpu,true);") > at("stop_current()"));
+    let asked = at("offline_steps::leave_all(&steps,cpu,to).map_err(");
+    let ends = asked + body[asked..].find("why})?;").expect("a step's refusal does not end the change");
+    assert!(ends < at("tlb_leave(cpu);"));
+    assert!(at("offline_steps::back_all(&steps,cpu,offline_steps::Back::Undone);") > at("stop_current()"));
+    assert!(code.contains("leave:interrupts_leave,back:interrupts_return}") && code.contains("offline_steps::register(offline_steps::Rank::Interrupts,&INTERRUPTS_STEP);"));
+    assert!(code.contains("offline_steps::Back::Undone=>true,"), "an undo leaves the bound lines where they went");
     let leave = &code[code.find("fninterrupts_leave(").expect("interrupts_leave")..code.find("fninterrupts_return(").expect("interrupts_return")];
     assert!(leave.contains("ifr.is_ok(){returnOk(());}") && leave.ends_with("Err(Why::InterruptStays)}"), "a refusal is answered as a success");
 }
@@ -306,9 +327,19 @@ fn stopped_cpu_caches_no_frame() {
     let code = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
     let body = &code[code.find("unsafefnoffline_here(").expect("offline_here")..code.find("pubfncpu_online(").expect("cpu_online")];
     let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
-    assert!(at("interrupts_leave(cpu,to)?;") < at("pmm::cpu_cache_stop();") && at("pmm::cpu_cache_stop();") < at("stop_current()"));
-    let start = at("pmm::cpu_cache_start();");
-    assert!(at("stop_current()") < start && start < at("returnOk(());"), "one of the ways back leaves the cache off");
+    assert!(at("offline_steps::leave_all(&steps,cpu,to)") < at("stop_current()"));
+    let resumed = at("offline_steps::back_all(&steps,cpu,offline_steps::Back::Resumed);");
+    assert!(at("stop_current()") < resumed && resumed < at("returnOk(());"), "the CPU comes back with its cache off");
+    let undone = at("offline_steps::back_all(&steps,cpu,offline_steps::Back::Undone);");
+    assert!(resumed < undone && undone < at("Err(Why::FirmwareRefused)"), "a refused stop leaves the cache off");
+    for s in [
+        "leave:frame_cache_leave,back:frame_cache_return}",
+        "offline_steps::register(offline_steps::Rank::FrameCache,&FRAME_CACHE_STEP);",
+        "fnframe_cache_leave(_cpu:usize,_to:usize)->Result<(),Why>{azos_mm::pmm::cpu_cache_stop();Ok(())}",
+        "ifhow!=offline_steps::Back::Online{azos_mm::pmm::cpu_cache_start();}",
+    ] {
+        assert!(code.contains(s), "smp.rs lost `{s}`");
+    }
 }
 
 /// A CPU never stops with a reservation admitted since the request was checked: the stop cuts the prefix and then reads the load under the

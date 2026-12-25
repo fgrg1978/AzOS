@@ -8,7 +8,7 @@
 //! third; `spec-hold-safe-canary` the fourth; `spec-limit-canary` the fifth;
 //! `spec-no-abort-canary` the sixth.
 
-use crate::effect_gate::{self, Class, Effect, Timing, Why, KIND_CLOCK, KIND_CONFIG_WRITE, KIND_MOTOR, KIND_NET_EGRESS, KIND_OTA_APPLY, KIND_RT_TIME, KIND_STORAGE_DELETE};
+use crate::effect_gate::{self, Class, Effect, Standing, Timing, Why, KIND_CLOCK, KIND_CONFIG_WRITE, KIND_MOTOR, KIND_NET_EGRESS, KIND_OTA_APPLY, KIND_RT_TIME, KIND_STORAGE_DELETE};
 use crate::effect_spec::{self, HoldError, Replay, HELD_MAX, WINDOW_MS};
 use crate::logger::*;
 use crate::safe_state;
@@ -31,8 +31,8 @@ fn probe(_tid: u32) -> (u32, u8) {
     (if m != 0 { AGENT } else { 0 }, m)
 }
 
-fn row_probe(_tid: u32, _kind: u8) -> u8 {
-    ROW.load(Ordering::SeqCst)
+fn row_probe(_tid: u32, _kind: u8) -> Standing {
+    Standing::Row(ROW.load(Ordering::SeqCst))
 }
 
 fn drive(subject: u16, _op: u8) -> bool {

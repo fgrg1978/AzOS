@@ -13,7 +13,6 @@ pub enum KernelError {
     PermissionDenied,
     IoError,
     EncodeFailed,
-    QuotaRefused,
 }
 
 pub type KResult<T> = Result<T, KernelError>;

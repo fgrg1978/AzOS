@@ -70,7 +70,8 @@
 //! ([`Service::take_focus`]). The drivers' stream counts events it dropped
 //! while full. If that count moved and the stream has been drained, a release
 //! may have been lost. Everything still held is let go, and the holder is
-//! told with releases.
+//! told with releases, and by its ring's own count for the keys this server
+//! does not track.
 //!
 //! Every focus move and every refusal is a [`Record`] (newest kept over
 //! oldest, and written to the console), in the shape of the kernel's
@@ -87,6 +88,8 @@ use azos_input_wire::event::*;
 /// Most events one [`Service::pump`] takes, so a flood cannot hold the lock a
 /// request waits for.
 pub const BATCH: usize = 64;
+/// Batches that empty a full stream.
+const STREAM_BATCHES: usize = (STREAM_CAP as usize).div_ceil(BATCH);
 
 /// Records kept (the newest overwrite the oldest); the count is not bounded.
 pub const RECORDS_KEPT: usize = 8;
@@ -148,6 +151,8 @@ pub trait Host {
     /// Put one event word into the ring; `false` when it is full (the host
     /// also counts the drop in the ring).
     fn push(&mut self, ring: &Ring, word: u64) -> bool;
+    /// Events meant for this ring were lost before it: count one in the ring, so its reader looks at its state again.
+    fn note_loss(&mut self, ring: &Ring);
     /// The ring will not be written again: say so in it.
     fn close_ring(&mut self, ring: &Ring);
     /// Take back what was lent from the ring. The holder's copy is revoked,
@@ -275,7 +280,11 @@ impl<H: Host> Service<H> {
         // A server that started again finds the word of the one before it: the
         // holder it named is gone with that server.
         self.host.set_focus(0);
-        while self.host.pop().is_some() {}
+        for _ in 0..STREAM_CAP {
+            if self.host.pop().is_none() {
+                break;
+            }
+        }
         self.drops_seen = self.host.stream_drops();
         self.reserving = true;
         self.restock();
@@ -395,6 +404,11 @@ impl<H: Host> Service<H> {
         if drained && drops != self.drops_seen {
             self.lost = self.lost.wrapping_add(drops.wrapping_sub(self.drops_seen));
             self.drops_seen = drops;
+            // The server knows the modifiers and the buttons only. Any other key may be down for the holder with its release
+            // lost, and only the holder can tell.
+            if let Some(h) = self.holder {
+                self.host.note_loss(&h.ring);
+            }
             self.let_go();
         }
         any
@@ -456,7 +470,14 @@ impl<H: Host> Input for Service<H> {
     fn take_focus(&mut self) -> Out<FocusLease> {
         // Events already queued were routed for focus as it stands. Deliver
         // them before focus moves. A chord in that batch closes the gate first.
-        while self.pump() {}
+        // The stream holds no more than these batches. The pass after them sees
+        // it empty, and tells a loss then. A stream that fills as fast as it is
+        // read does not hold the caller (the compositor, with its banner up).
+        for _ in 0..=STREAM_BATCHES {
+            if !self.pump() {
+                break;
+            }
+        }
         let trusted = self.caller == input::TRUSTED_BADGE;
         if self.pending && !trusted {
             // The chord took the focus; only the trusted surface hands it on.
@@ -543,14 +564,21 @@ impl<H: Host> Input for Service<H> {
     }
 
     fn status(&self) -> Out<Status> {
+        // `events` and `lost` move with every key: read in a loop they time what is typed for somebody else. The rest tells
+        // when the user goes from one program to another.
+        let sees = self.caller == input::TRUSTED_BADGE
+            || input::generation_of(self.caller).is_some_and(|g| self.holder.is_some_and(|h| h.generation == g));
+        let public = Status { sak: self.sak, pending: self.pending as u32, ..Status::default() };
+        if !sees {
+            return Out::ok(public);
+        }
         Out::ok(Status {
             holder: self.holder(),
             grants: self.grants,
-            sak: self.sak,
             events: self.events,
             lost: self.lost,
             refused: self.refused,
-            pending: self.pending as u32,
+            ..public
         })
     }
 }

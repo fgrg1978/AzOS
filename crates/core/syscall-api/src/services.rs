@@ -4,6 +4,9 @@
 
 use core::fmt;
 
+use azos_abi::exit_note::{ExitNote, FaultKind};
+use azos_arch_api::ras::HwError;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
     Native,
@@ -23,8 +26,8 @@ pub enum Cow {
 pub enum Demand {
     /// Also when another install already mapped the page. The access retries.
     Resolved,
-    /// The Domain is at its limit. The task did nothing wrong with a pointer.
-    QuotaRefused,
+    /// The task did nothing wrong. The allocator was empty.
+    OutOfMemory,
     No,
 }
 
@@ -33,7 +36,7 @@ pub enum Disposition {
     Resume,
     Default,
     Fatal,
-    Kill(i32),
+    Kill(ExitNote),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,8 +52,6 @@ pub trait SyscallServices<F> {
     type Entry;
     type Exec;
 
-    /// The `irq-in-syscall-probe` build's reserved number.
-    fn probe(num: u64) -> Option<u64>;
     fn interrupts_on();
     fn census_enter();
     fn census_exit();
@@ -92,7 +93,9 @@ pub trait FaultServices<F> {
     /// A write fault after COW and demand declined, before [`Self::accessed`]: set the dirty state of the leaf where the CPU keeps none (`Mmu::resolve_dirty_fault`). `false` when no leaf here reads clean, or the CPU keeps the state itself.
     fn dirty(space: Self::Space, va: u64) -> bool;
     fn cow_oom(va: u64);
-    fn mm_quota(va: u64);
+    fn demand_oom(va: u64);
+    /// A hardware integrity check ends the task: what a supervisor must not restart blindly. `cause` is the frame's `fault_cause`.
+    fn integrity_fault(kind: FaultKind, pc: u64, cause: u32);
     fn in_null_guard(va: u64) -> bool;
     /// A fault here that nothing resolved outgrew the image's request. There is no growth.
     fn in_stack_area(va: u64) -> bool;
@@ -116,6 +119,10 @@ pub trait FaultServices<F> {
     fn stop_actuators();
     /// Other CPUs' timer interrupts then park without feeding the watchdog.
     fn fatal_halt() -> !;
+    /// A hardware error the kernel goes on from: record it and see to the frame it names, before the task ends if it does.
+    fn hw_error(cause: u32, e: &HwError);
+    /// Where the kernel's copy out of a user's frame goes on from an error its load at `pc` met. `None`: `pc` is not one of its loads, or the build does not give copies up.
+    fn user_copy_recovery(pc: u64) -> Option<u64>;
     fn arch_page_fault(frame: &mut F) -> bool;
     fn arch_exception(frame: &mut F) -> Disposition;
 }
@@ -126,7 +133,7 @@ pub trait IrqServices<F> {
     type ExitGuard;
     fn exit_guard(user: bool) -> Self::ExitGuard;
     fn cpu() -> usize;
-    /// A .bss stack has no guard page. `true` on an ISA that keeps none.
+    /// The word at the bottom of this CPU's interrupt stack. Below it lies the CPU's boot stack or a static, not a guard page.
     fn irq_stack_intact(cpu: usize) -> bool;
     fn isr_enter(cpu: usize);
     fn isr_exit(cpu: usize);

@@ -13,6 +13,7 @@ use super::events;
 use super::i8042::{self, Fail, Found, PORT_CMD, PORT_DATA, ST_AUX, ST_OBF};
 use super::keymap::{pack, BTN_MOUSE, EV_KEY, EV_REL};
 use super::stream::{Out, Stream};
+use super::vouch;
 
 /// The PC's ports. On another ISA the bus floats high.
 struct Hw;
@@ -144,8 +145,12 @@ pub fn irq(line: u32) -> Option<bool> {
         return Some(false);
     }
     IRQS.fetch_add(1, Ordering::Relaxed);
+    Some(drain(&Hw))
+}
+
+/// Take what the controller at `hw` has, and deliver it. True when the parked reader is owed a wake.
+pub(crate) fn drain(hw: &impl PortIo) -> bool {
     let mut st = STREAM.lock();
-    let hw = Hw;
     let mut wake = false;
     for _ in 0..IRQ_BATCH {
         let status = hw.inb(PORT_CMD);
@@ -161,7 +166,10 @@ pub fn irq(line: u32) -> Option<bool> {
         }
         // Read per byte. The previous byte's attention chord may have moved the focus.
         let console = events::console_holds();
+        // The byte comes right after the key that made it.
+        let mut eaten = false;
         st.feed(aux, b, console, |o| match o {
+            Out::Byte(_) if eaten => {}
             Out::Byte(c) => {
                 if azos_console::uart::rx_push(c) {
                     KEY_BYTES.fetch_add(1, Ordering::Relaxed);
@@ -171,10 +179,21 @@ pub fn irq(line: u32) -> Option<bool> {
                 }
             }
             // The console took this key. The input stream gets it; the terminal ring does not.
-            Out::Taken(code, value) => events::observe(pack(EV_KEY, code, value), true),
+            Out::Taken(code, value) => {
+                eaten = vouch::KEYS.key(EV_KEY, code, value);
+                if !eaten {
+                    events::observe(pack(EV_KEY, code, value), true)
+                }
+            }
             // A task holds the focus. This goes to that holder, through the stream.
-            Out::Withheld(ty, code, value) => events::observe(pack(ty, code, value), false),
+            Out::Withheld(ty, code, value) => {
+                if !vouch::KEYS.key(ty, code, value) {
+                    events::observe(pack(ty, code, value), false)
+                }
+            }
             Out::Attention => events::attention(),
+            // A key with no byte is no digit, but it may be Ctrl or Alt.
+            Out::Event(ty, code, value) if vouch::KEYS.key(ty, code, value) => {}
             Out::Event(ty, code, value) => {
                 if ty == EV_REL {
                     MOUSE_REL.fetch_add(1, Ordering::Relaxed);
@@ -185,5 +204,5 @@ pub fn irq(line: u32) -> Option<bool> {
             }
         });
     }
-    Some(wake)
+    wake
 }

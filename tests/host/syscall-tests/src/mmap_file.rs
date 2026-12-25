@@ -8,6 +8,7 @@ use crate::file_ops::FileMapSource;
 use azos_abi::error::Status;
 use azos_arch::mmu::PAGE_SIZE;
 use azos_arch_api::PagePerms;
+use azos_abi::cap::DirRights;
 use azos_caps::cap::CapPerms;
 use azos_mm::pager::{PageBacking, PageIoError, PageKey, PAGE_KEY_LEN};
 use std::sync::Mutex;
@@ -75,6 +76,9 @@ impl PageBacking for Backing {
         if let Some(f) = sibling {
             f();
         }
+        if REFUSE_WRITES.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(PageIoError::Io);
+        }
         let f = &FILES[key.0[0] as usize];
         f.writes.lock().unwrap().push((off, src.len()));
         let mut d = f.data.lock().unwrap();
@@ -94,6 +98,9 @@ impl PageBacking for Backing {
 }
 
 static BACKING: Backing = Backing;
+
+/// The device refuses every write while set.
+static REFUSE_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a sibling thread does while the next write waits for the device.
 static AT_WRITE: Mutex<Option<fn()>> = Mutex::new(None);
@@ -206,7 +213,7 @@ fn task(tid: u32, slot: usize) -> Task {
     azos_sched::shim_set_brk(0x10_0000);
     crate::file_ops::set_file_ops(&DISK);
     azos_caps::file_cap::reset_for_tests();
-    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", CapPerms::RW).expect("tree grant");
+    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/fat", DirRights::WORK).expect("tree grant");
     Task { tid, pt, path_page, dir: dir.raw().user_word(tid) }
 }
 
@@ -272,6 +279,7 @@ fn obj_at(t: &Task, va: usize) -> u32 {
 /// cache's use counts with them.
 fn clean() {
     azos_mm::pager::set_private_lease_hook(crate::file_map::private_lease);
+    REFUSE_WRITES.store(false, std::sync::atomic::Ordering::SeqCst);
     crate::file_map::__reset_for_tests();
     for p in &PINNED {
         p.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -353,6 +361,38 @@ fn shared_mappers_get_one_frame() {
     assert!(azos_mm::shim_pages_in_use() < open, "closing the cache gave its frames back");
 }
 
+/// A page another Domain brought into the cache looks to a second mapper exactly as one nobody brought: no leaf until its own
+/// touch, and that touch answers the same. What is left is the time of the fault (the documented residual channel).
+#[test]
+fn residency_hidden_across_domains() {
+    let _g = serial();
+    clean();
+    fill_file(0, 4 * PAGE_SIZE);
+    let (a, b) = (task(7111, 61), task(7112, 62));
+    let (fa, fb) = (open_as(&a, b'A', READ), open_as(&b, b'A', READ));
+    let va = mmap_ok(&a, fa, 4 * PAGE_SIZE, 0, RO, SHARED);
+    fault(&a, va + PAGE_SIZE);
+    fault(&a, va + 3 * PAGE_SIZE);
+    let cached = frame(&a, va + PAGE_SIZE);
+    let reads = FILES[0].reads.lock().unwrap().len();
+
+    let vb = mmap_ok(&b, fb, 4 * PAGE_SIZE, 0, RO, SHARED);
+    for p in 0..4 {
+        assert!(azos_mm::vmm::translate(b.pt, vb + p * PAGE_SIZE).is_none(), "page {p}: the map showed a leaf before the touch");
+    }
+    assert_eq!(FILES[0].reads.lock().unwrap().len(), reads, "the map read the file");
+    fault(&b, vb + 2 * PAGE_SIZE);
+    for p in [1, 3] {
+        assert!(azos_mm::vmm::translate(b.pt, vb + p * PAGE_SIZE).is_none(), "page {p}, cached by the other Domain, came with a touch of page 2");
+    }
+    fault(&b, vb + PAGE_SIZE);
+    assert_eq!(frame(&b, vb + PAGE_SIZE), cached, "one frame for both mappers");
+    assert_eq!(munmap_as(&b, vb, 4 * PAGE_SIZE), 0);
+    assert_eq!(munmap_as(&a, va, 4 * PAGE_SIZE), 0);
+    drop((a, b));
+    clean();
+}
+
 #[test]
 fn a_shared_store_reaches_the_file_at_fsync_and_at_unmap() {
     let _g = serial();
@@ -385,6 +425,31 @@ fn a_shared_store_reaches_the_file_at_fsync_and_at_unmap() {
     // window maps again, and nothing of the task is left in the object.
     let again = mmap_ok(&a, fa, PAGE_SIZE, 0, RO, SHARED);
     assert_eq!(munmap_as(&a, again, PAGE_SIZE), 0);
+    drop(a);
+    clean();
+}
+
+/// **A write-back the device refuses at `munmap` loses nothing.** The page stays dirty with no mapping left, the next sync writes it
+/// again and answers `Io` while the device refuses, and once the device takes it the bytes reach the file.
+/// Mutants `paged-failed-write-cleaned`, `fsync-map-error-dropped`.
+#[test]
+fn next_sync_reports_refused_unmap() {
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let a = task(7150, 56);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
+    fault(&a, va);
+    azos_sched::UserSlice::new((va + 5) as u64, 1).write_from(&[0xC5u8]).expect("shared store");
+    REFUSE_WRITES.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(munmap_as(&a, va, 2 * PAGE_SIZE), 0, "munmap answers for the range, not for the device");
+    assert_ne!(bytes_of(0)[5], 0xC5);
+    enter(&a);
+    assert_eq!(super::sys_fsync_typed(fa), Status::Io.to_syscall_ret(), "the sync after a refused write-back said nothing");
+    REFUSE_WRITES.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(super::sys_fsync_typed(fa), 0);
+    assert_eq!(bytes_of(0)[5], 0xC5, "the page kept for the retry never reached the file");
     drop(a);
     clean();
 }
@@ -688,7 +753,7 @@ fn a_mapping_pins_its_file_through_map_munmap_fork_and_exit() {
 
     let private = mmap_ok(&parent, fp, 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW, PRIVATE);
     assert_eq!(pinned(0), 1);
-    azos_mm::pager::fork_clone(azos_sched::shim_space(parent.pt), azos_sched::shim_space(child.pt)).expect("fork_clone");
+    azos_mm::pager::fork_clone(&azos_sched::group::mm_lock(), azos_sched::shim_space(parent.pt), azos_sched::shim_space(child.pt)).expect("fork_clone");
     assert_eq!(munmap_as(&parent, private, 2 * PAGE_SIZE), 0);
     assert_eq!(pinned(0), 1, "the child's copy of the region still pins it");
     exit_of(&child);
@@ -726,7 +791,7 @@ fn a_fork_child_gets_the_private_regions_only() {
     let private = mmap_ok(&parent, fp, 2 * PAGE_SIZE, 2 * PAGE_SIZE, RW, PRIVATE);
     let _ = shared;
 
-    let owed = azos_mm::pager::fork_clone(azos_sched::shim_space(parent.pt), azos_sched::shim_space(child.pt)).expect("fork_clone");
+    let owed = azos_mm::pager::fork_clone(&azos_sched::group::mm_lock(), azos_sched::shim_space(parent.pt), azos_sched::shim_space(child.pt)).expect("fork_clone");
     assert_eq!(owed, 2, "the child owes the private region's pages, nothing for the shared one");
     let mut out = [azos_mm::pager::FileRegion::NONE; 8];
     let n = azos_mm::pager::file_regions_in(azos_sched::shim_space(child.pt), 0, azos_sched::user_mmap_area().1, &mut out).unwrap();
@@ -774,7 +839,7 @@ fn a_refused_fork_leaves_the_parents_file_counts() {
     for at in [Inject::PoolShare, Inject::Slots] {
         let used = azos_mm::shim_pages_in_use();
         shim_inject(Some(at));
-        let r = azos_mm::pager::fork_clone(azos_sched::shim_space(parent.pt), azos_sched::shim_space(child.pt));
+        let r = azos_mm::pager::fork_clone(&azos_sched::group::mm_lock(), azos_sched::shim_space(parent.pt), azos_sched::shim_space(child.pt));
         shim_inject(None);
         assert!(r.is_err(), "the clone was not refused");
         assert_eq!(azos_ipc::memobj::memobj_paged_users_ref(obj), users, "the file's users moved");

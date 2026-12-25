@@ -146,7 +146,9 @@ with `make defconfig PRESET=desktop ARCH=aarch64` selecting a preset without que
 `make build` builds the native Rust
 standard library for the selected ISA's SDK, the kernel, the ring-3 images
 the `.config` enables and the system volume that
-carries exactly those, then prints where they are. An image is enabled by its Kconfig
+carries exactly those, then prints where they are. For a board that is not
+`BOARD_QEMU` the volume is signed with the machine's own key: set `TOPOLOGY_PRIVKEY_PATH` and
+`TOPOLOGY_PUBKEY_PATH`, or the volume is refused; the test key signs for QEMU alone. An image is enabled by its Kconfig
 symbol `USERSPACE_<NAME>` (generated from the program metadata under `userspace/` by
 `tools/build/gen_userspace_kconfig.py`): the console program, the images the topology starts and what
 `make config` adds. One that is off is left out of the build, is not on the volume and is not in the
@@ -158,17 +160,26 @@ builds"); the kernel boots without it. The gate asks for all of them
 |---|---|---|---|
 | Kernel | `$AZOS_OUT/target/riscv64imac-unknown-none-elf/release/kernel` | `$AZOS_OUT/build/kernel-aarch64.img`, the arm64 Image (`-16k`/`-64k` with another granule) | `$AZOS_OUT/build/kernel-x86_64.elf` |
 | System volume | `$AZOS_OUT/build/disk-system.img` | `$AZOS_OUT/build/disk-aarch64-system.img` | `$AZOS_OUT/build/disk-x86_64-system.img` |
-| SDK target, built SDK | `sdk/targets/riscv64imac-unknown-azos.json`, `$AZOS_OUT/sdk/riscv64` | `sdk/targets/aarch64-unknown-azos.json`, `$AZOS_OUT/sdk/aarch64` | `sdk/targets/x86_64-unknown-azos.json`, `$AZOS_OUT/sdk/x86_64` |
-| `make qemu` (a copy of the system volume on virtio-blk or NVMe (EFI x86_64), `-m` from Kconfig `RAM_SIZE`, `-smp` from `QEMU_SMP`; a desktop or server image also gets a virtio NIC with its ssh port forwarded to `QEMU_SSH_PORT` on the host (2222), and an image with a framebuffer source a display window with virtio keyboard and mouse; x86_64 defaults to a headless microvm) | QEMU `virt` | QEMU `virt`, GICv3, entered at EL1 (`qemu-aarch64-el2`: at EL2) | QEMU `microvm`, PVH entry (or q35 + OVMF with `X86_BOOT_EFI`) |
+| SDK target, built SDK | `sdk/targets/riscv64imac-unknown-azos.json` (`riscv64gc-unknown-azos.json` with `RV_USER_LP64D`), `$AZOS_OUT/sdk/riscv64` | `sdk/targets/aarch64-unknown-azos.json`, `$AZOS_OUT/sdk/aarch64` | `sdk/targets/x86_64-unknown-azos.json`, `$AZOS_OUT/sdk/x86_64` |
+| `make qemu` (a copy of the system volume on virtio-blk, or of the whole GPT disk on NVMe (EFI x86_64), `-m` from Kconfig `RAM_SIZE`, `-smp` from `QEMU_SMP`; a desktop or server image also gets a virtio NIC with its ssh port forwarded to `QEMU_SSH_PORT` on the host (2222), and an image with a framebuffer source a display window with virtio keyboard and mouse; x86_64 defaults to a headless microvm) | QEMU `virt` | QEMU `virt`, GICv3, entered at EL1 (`qemu-aarch64-el2`: at EL2) | QEMU `microvm`, PVH entry (or q35 + OVMF with `X86_BOOT_EFI`) |
 | Variants | `build-rvv`, `build-pci`, `qemu-smp`, `qemu-full-smp`, `qemu-rvv`, `qemu-full-smp-rvv`, `qemu-pci` | | `qemu-pci-x86_64`, `run-x86-pc` (each from its own defconfig; q35 with OVMF, booted by Limine; needs `LIMINE_DIR`, `OVMF_CODE`, `OVMF_VARS`) |
 | Type-check only | `make ARCH=riscv64 check` | `make ARCH=aarch64 check` | `make ARCH=x86_64 check` |
+
+With Kconfig `PKG_VOLUME` (on by default in the desktop and server presets) the build also makes the
+disk the system boots from, `$AZOS_OUT/build/system-disk-<isa>.img`: a GPT of the system volume, the
+records partition and the package volume, `PKG_VOLUME_MIB` large. `make qemu` boots a copy of it. The
+UEFI disk below carries the same partition. `make build PKG_SOURCE=FILE` puts FILE on that volume as
+the installer's `SOURCE.CFG` ([services.md](services.md)).
 
 For the native EFI path, select `X86_BOOT_EFI` in `make config` and build
 with `make build`. The x64 PE/COFF application contains the kernel's measured
 load segments, including its embedded image ID. The build stages it as
 `x86-efi-esp/EFI/BOOT/BOOTX64.EFI` under the build output directory. `make qemu`
-uses q35, `OVMF_CODE` and a private copy of `OVMF_VARS`, with the system volume
-on NVMe. The EFI choice turns the PCI and NVMe drivers on for QEMU unless the
+uses q35, `OVMF_CODE` and a private copy of `OVMF_VARS`, and boots one NVMe disk,
+`x86-efi-disk.img`: a GPT whose EFI system partition is the system volume with
+the application on it. The kernel mounts the partition it was loaded from
+([storage.md](storage.md), "The boot partition"), so on a machine the system's
+files go on the partition that holds `BOOTX64.EFI`, not on another one. The EFI choice turns the PCI and NVMe drivers on for QEMU unless the
 configuration says otherwise; without NVMe `make qemu` refuses to start. The stub reserves
 the kernel at its linked physical address, validates the memory map and RSDP,
 obtains optional GOP, SMBIOS and RNG data (mixed with zero entropy credit),
@@ -176,6 +187,46 @@ and retries ExitBootServices with a fresh map if the key changes. Firmware
 must be able to allocate the linked extent at 16 MiB. The EFI interface is
 64-bit only. Initrd and firmware command-line loading are unsupported.
 This QEMU firmware setup has no enrolled Secure Boot keys.
+
+On aarch64, `A64_EFI_ENTRY` also builds the Image as `kernel-aarch64.efi` and
+stages it as `a64-efi-esp/EFI/BOOT/BOOTAA64.EFI`. The application
+(`arch/uefi/boot/aarch64.rs`) takes the device tree from the firmware's
+configuration table, puts the Image in the first gigabyte of RAM, adds every
+range the UEFI memory map keeps to the tree's reservation block, leaves boot
+services and enters the Image at the firmware's exception level with the MMU and
+the data cache off. With `KASLR_PHYSICAL` it draws the Image's place from the
+firmware's random numbers. It reads no load options and uses no runtime
+service.
+
+`/chosen` gets what only the application knows. `kaslr-seed` comes from
+`EFI_RNG_PROTOCOL` mixed with the one the firmware's tree has, if any, and
+`rng-seed`, where the tree has none, from other bytes of the same generator. The
+Image's SHA-256 is in `azos,image-sha256`, by which the kernel finds the slot
+that holds the same image. The firmware's framebuffer (GOP) is a
+`simple-framebuffer` node. The server and desktop hardware classes build the
+application by default. The riscv64 application does the same.
+
+Firmware that publishes no device tree (QEMU without `acpi=off`) gets one made
+from its static ACPI tables: CPUs, GIC and ITS from the MADT, the timer from the
+GTDT, the PSCI conduit from the FADT, the console from the SPCR and PCIe from
+the MCFG, with the memory windows the firmware's PCI root bridges report. The
+IORT gives the SMMUv3 nodes and each host bridge's `iommu-map` and `msi-map`. The
+kernel keeps one parser. AML is never run: `/chosen/azos,missing` names what
+only AML describes, and `/chosen/azos,described-by` marks such a tree. Each
+table's length and checksum are checked, a device window over RAM is refused,
+and a table that is damaged or unclear refuses the boot by name.
+
+On riscv64, `RV_EFI_ENTRY` stages `rv-efi-esp/EFI/BOOT/BOOTRISCV64.EFI`
+(`arch/uefi/boot/riscv64.rs`). It differs from the aarch64 one where the ISA
+does: the boot hart comes from `RISCV_EFI_BOOT_PROTOCOL`, and the kernel runs
+only at the address it is linked at (`RISCV_DRAM_BASE` plus 2 MiB), so it is
+copied there after boot services are left, and the application refuses to start
+it when the firmware keeps memory there. The application is linked as a
+static-pie ELF and `arch/uefi/boot/elf_to_pe.py` turns it into PE32+, one
+section per permission. Firmware with ACPI tables only is translated as on
+aarch64: harts and PLIC, or IMSIC and APLIC, from the MADT, the ISA string and
+the timebase from the RHCT. What the applications of the three ISAs share is
+`arch/uefi`.
 
 The development-only `X86_EFI_CORRUPT_MAP_CANARY` truncates a descriptor and
 must print `[EFI] refusing to boot: invalid memory map` before the kernel starts.
@@ -204,7 +255,7 @@ prints, and embeds the table of image hashes the seccomp profiles are bound to. 
 | Variable | Meaning |
 |---|---|
 | `ARCH=riscv64\|aarch64\|x86_64` | The ISA of `make check`, `make doc` and `make azos-guest`; the default is the one `.config` selects |
-| `AARCH64_PAGE_SIZE=4096\|16384\|65536` | The aarch64 translation granule of the kernel and the programs |
+| `AARCH64_PAGE_SIZE=4096\|16384\|65536` | The aarch64 translation granule of the kernel; one program image runs on all three |
 | `QEMU_LOG_LEVEL=err\|warn\|info\|debug` | Log level of the QEMU kernels (default `debug`) |
 | `CHECK_SELECT=...` | A selection on the cell `make check` type-checks (`tools/build/kconfig_to_cargo.py --select`), for example `ktest` |
 | `CHECK_DEFCONFIG_<isa>=...` | A different defconfig for `make check` |
@@ -486,10 +537,37 @@ boot, trap, `kernel/src/smokes/`), then the other glob hits; at most `GATE_N1_MA
 (default 16) run, and the rest are named for `make ci`. The diff is the working tree against
 `GATE_BASE` (default `HEAD`); `GATE_DRY=1` prints what would run.
 Knobs of the full gate: `CI_TIER=fast` (every build, host and lint row, one QEMU row per
-subsystem per ISA) or `CI_TIER=rows` with `CI_ROWS` (the rows named); `CI_JOBS` or
+subsystem per ISA), `CI_TIER=rows` with `CI_ROWS` (the rows named) or `CI_TIER=core` (below); `CI_JOBS` or
 `GATE_JOBS` (jobs at once, default 4); `CI_SKIP_QEMU=1`; `CI_SKIP_FUZZ=1`; `CI_INJECT_FAIL=<row>` (a
 canary: that row must fail). Per-row timing goes to `$AZOS_OUT/build/ci-logs/timing.tsv`. The
 gate is run by hand; there is no hosted CI.
+
+One gate uses an output directory at a time: a second one on the same `$AZOS_OUT` is refused before it writes
+there, with the pid of the first (`CI_GATE_WAIT=<seconds>` waits for it, another `AZOS_OUT` runs beside it).
+The short tiers (`make check0`, `check1`, `check-compile`, `check-contracts`, `check-fast`) take the directory in the
+same way. A `make` that builds or boots, and the lints, share it with each other but not with a gate: each refuses the
+other while it runs, and `make qemu` runs until its QEMU ends.
+
+A rows run makes only what its rows read: the image table and the volumes of their ISA, and the kernels
+they boot. Of the lints it runs one, that aarch64 rows boot the Image; `make check0` runs the others.
+
+`CI_FAST=1` with `CI_TIER=rows` boots named rows again after a repair (`tools/gate/ci/fast.sh`). It runs no lint
+and no host suite, and it keeps the image table a kernel was built with: a changed test program costs its own
+build, its volume and the boot. Its kernels do not check the digest of a program (the test hook
+`image-digest-skip-canary`, which only a QEMU build with the test keys takes): a program with other bytes runs
+under the row of its name, and the console says so. The signatures of the topology and of updates are checked as
+ever. A fast repeat is no evidence: a green one exits 10, says FAST and keeps its logs in
+`$AZOS_OUT/build/ci-logs-fast`, every other run fails on the line its kernel prints, and the rows that test the
+digest refuse it.
+
+`CI_TIER=core` with `CI_CORE_ISA=<aarch64|riscv64|x86_64>` boots what people use on one ISA: the console,
+`abitest`, `ntest`, a package installed and upgraded, a file kept over a power-off, a network lease, the
+stop and a lost link, an update and its rollback, memory pressure, races on four CPUs, a SATA and an NVMe
+disk. Its rows are in `tools/gate/core_rows.tsv`, at most 15 for an ISA. A listed row that is skipped,
+for whatever reason, fails the run, and an opt-in variable does not keep one out. The run ends with the
+seconds of each row. The lint `core tier rows` (`tools/gate/core_rows.py check`) refuses a topic that has
+neither a row nor a reason on an ISA, and a feature that a preset turns on by default and
+`tools/gate/core_features.tsv` does not place under a topic, or under `-` with the reason.
 
 Every aarch64 row starts QEMU through `tools/gate/qemu_a64.py`, which chooses the accelerator:
 HVF on an Apple silicon host whose QEMU can use it, TCG otherwise (`ACCEL=tcg` forces TCG, `ACCEL=hvf`
@@ -523,6 +601,10 @@ PRESET=<preset>`, `make build` and `make qemu` do (from a config of their own, `
 configuration selected to answer on a clean console. The cells `tools/gate/preset_boot_green.tsv` marks green run;
 `PRESET_BOOT_ALL=1` runs the others.
 
+`tools/gate/preset_release.tsv` names, for each preset and ISA a release is tested on, what a person does with it and
+the gate row that does it, or that there is none. `python3 tools/build/defconfig_menu.py --release` prints the rows a
+release needs green, then what has no row or a row the gate skips, and exits 1 while there is any.
+
 The image's RAM region is the configuration's `RAM_SIZE` (`kernel/build.rs` writes it as `azos_ram.ld`, which the
 riscv64 and aarch64 linker scripts include), and `azos_limits` refuses a configuration whose kernel heap and
 per-task kernel stacks (`MAX_TASKS` x `KERNEL_STACK_SIZE_KB`) alone do not fit it, naming the limits to lower. An
@@ -552,10 +634,12 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Service hot lanes | `python3 tools/lint/service_hot_lint.py` | `dyn` and function-pointer calls reachable by name from the trap, syscall, fault and IRQ lanes, ratcheted in `tools/lint/service_hot.baseline` |
 | Maintainers | `python3 tools/lint/maintainers_lint.py` | every tracked file has exactly one owning subsystem in `MAINTAINERS.d/<area>.tsv`; the most specific glob decides, a tie or no match fails |
 | Hooks | `python3 tools/lint/hooks_lint.py` | every runtime hook (`set_*hook`, `set_*sink`, `install_*hooks`, a `ro_hook!` static) is in `tools/lint/areas/*/hooks.tsv` with its installer files and what it becomes |
+| Driver matrix | `python3 tools/lint/driver_matrix.py` | every device interface the kernel hosts names a reference driver and the gate row or host test that runs it, or why it has none (`tools/lint/areas/devhost/driver_matrix.tsv`); the table in [drivers.md](drivers.md#reference-drivers) is that list |
 | Arch layout | `python3 tools/lint/arch_layout_lint.py` | the three ISAs share one file layout; ISA-only code is under `ext/` |
 | Kconfig | `python3 tools/lint/kconfig_lint.py` | Kconfig is the only source of the feature set ([config.md](config.md)) |
 | Unsafe budget | `make unsafe-budget` (`python3 tools/lint/unsafe_budget.py`) | a crate carries no more `unsafe` than `tools/lint/areas/*/unsafe_budget.tsv` says, keeps its `#![forbid(unsafe_code)]`, and a kernel crate's share of code lines in files with `unsafe` (and the kernel's total) does not rise; `--report` prints the shares |
 | Size budget | `make size-check` | the riscv64 QEMU defconfig kernel's `.text`/`.rodata`/`.data`/`.bss` stay within 0.25% of `tools/lint/size_budget.tsv`; `make size-update REASON=".."` moves it in the commit that changes the image; `python3 tools/lint/size_budget.py --memory [LABEL=ELF[,CONFIG]]` prints an ELF's static memory (sections, per crate, large buffers, board fit) |
+| Program memory | `make size-check-programs-<isa>` | each ring-3 program zeroes and covers what its line in `tools/lint/size_programs.tsv` says, and a static over 64 KiB has its reason there ([image-budgets.md](image-budgets.md#memory-at-launch)) |
 | Presets | `python3 tools/lint/check_presets.py` | every preset expands on every ISA |
 | Domain matrix | `python3 tools/build/gen_domain_matrix.py --check` | `Documentation/domain-matrix.md` is what the Kconfig tree yields for each domain (the canary moves an option to another domain) |
 | Feature matrix | `python3 tools/build/gen_feature_matrix.py --check` | `Documentation/os-feature-matrix.md` is what the Kconfig tree and the defconfigs yield |
@@ -566,6 +650,7 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Negative claims | `python3 tools/lint/neg_claims.py` | a public line that denies a feature is a row of `tools/lint/neg_claims.tsv`, which names the file that backs it |
 | Comment ratio | `python3 tools/lint/comment_ratio.py` | the `//`, `///` and `//!` lines of a crate stay under the per-mille target or its baseline in `tools/lint/comment_ratio.tsv` |
 | Requirement trace | `python3 tools/lint/req_trace.py` | the `// REQ-nnn` tags in the code agree with `formal/INVARIANTS.md` |
+| Test table | `python3 tools/lint/test_table.py` | every command, service, default option, syscall, operation, right, Kconfig feature, invariant and safety rule read from the code has a check for each case it needs, or its empty cell is in `tools/lint/test_table.tsv`, which only shrinks. `--show ITEM` lists the cells of an item; the module text says how a check is linked |
 | Gate rows manifest | `python3 tools/gate/gate_rows.py --check` | The area manifests name exactly the gate's keyed rows, and each row's globs cover what it reads; `tools/gate/rows_for_diff.py --self-test` runs first |
 | SPDX headers | `python3 tools/lint/spdx_headers.py --check` | every tracked source file carries its licence header |
 | Conflict markers | `git grep` | no tracked file outside `third_party/` holds a merge-conflict marker line |

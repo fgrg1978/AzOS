@@ -112,23 +112,20 @@ fn registered_console() -> Option<&'static dyn Console> {
     unsafe { CONSOLE_IMPL }
 }
 
-/// The console interrupt on riscv64. The node's, from `select_console`, or
-/// QEMU `virt`'s external interrupt 10 (`hw/riscv/virt.c`, `VIRT_UART0_IRQ`).
-#[cfg(target_arch = "riscv64")]
-pub(super) static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(10);
+#[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
+static CONSOLE_IRQ: AtomicU32 = AtomicU32::new(0);
 
-/// The console UART's interrupt line.
-#[cfg(target_arch = "riscv64")]
+/// The console UART's interrupt line, the one its node gives. 0: polled.
+#[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
 #[inline(always)]
 pub fn console_irq() -> u32 {
     CONSOLE_IRQ.load(Ordering::Relaxed)
 }
-/// aarch64, GICv3. QEMU `virt` wires the PL011 to SPI 1. INTID 33 is
-/// 32 (first SPI) plus 1, the usual `virt` mapping.
-#[cfg(all(target_arch = "aarch64", target_os = "none"))]
-#[inline(always)]
-pub const fn console_irq() -> u32 {
-    33
+
+/// Boot CPU only, before the line is enabled.
+#[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
+pub fn set_console_irq(irq: u32) {
+    CONSOLE_IRQ.store(irq, Ordering::Relaxed);
 }
 /// x86_64. COM1 is ISA IRQ 4. The boot hook routes it through the IOAPIC to
 /// the GSI a MADT override names, for RX and for the THR-empty TX interrupt.
@@ -344,8 +341,21 @@ pub fn set_console_tee(f: fn(&[u8])) {
     TEE.set(f);
 }
 
-/// Hand `bytes` to the mirror and the tap, when either is registered and no
-/// halt owns the console.
+#[cfg(feature = "console-mirror")]
+azos_common::ro_hook! {
+    /// The tap under a halt, where [`TEE`] is not called: `bytes` go out before
+    /// it returns, or not at all. On any CPU, in any context, with any lock held.
+    static HALT_TEE: fn(&[u8]);
+}
+
+/// Register the tap under a halt. Once, at boot, before the hooks are sealed.
+#[cfg(feature = "console-mirror")]
+pub fn set_console_halt_tee(f: fn(&[u8])) {
+    HALT_TEE.set(f);
+}
+
+/// Hand `bytes` to the mirror and the tap, or to the tap for a halt when one
+/// owns the console.
 #[inline]
 fn mirror(bytes: &[u8]) {
     #[cfg(feature = "console-mirror")]
@@ -360,6 +370,8 @@ fn mirror(bytes: &[u8]) {
             if let Some(t) = TEE.get() {
                 t(bytes);
             }
+        } else if let Some(t) = HALT_TEE.get() {
+            t(bytes);
         }
     }
     #[cfg(not(feature = "console-mirror"))]
@@ -789,6 +801,18 @@ pub fn console_write_ring3(bytes: &[u8]) {
     ring3_probe::end_call(t_call);
 }
 
+/// Put `bytes` on the board's UART and nowhere else: not on the screen mirror, the USB console tap, the kernel log or a
+/// registered console. For what only a person at the board may read. One piece on the wire, kernel lines wait behind it.
+/// `false`, with nothing written, before the UART is programmed or once a halt or panic owns it. Task context only.
+pub fn trusted_write(bytes: &[u8]) -> bool {
+    if !HW_INIT_DONE.load(Ordering::Acquire) || BYPASS.load(Ordering::Relaxed) {
+        return false;
+    }
+    let _line = CONSOLE_LINE_LOCK.lock();
+    crate::console_defer::owner_alone(&KernelDeferLock::<true>, &mut |b: &[u8]| tx_write_wait(b, true), |wire| wire(bytes));
+    true
+}
+
 /// Hold the console the way a ring-3 writer does between two of its lines
 /// (the line lock, then ownership) while `f` runs, then drain what was
 /// deferred and give it back, the same way [`console_write_ring3`] ends.
@@ -796,12 +820,7 @@ pub fn console_write_ring3(bytes: &[u8]) {
 /// under this. Task context only. It waits for the line lock.
 pub fn console_hold<R>(f: impl FnOnce() -> R) -> R {
     let _line = CONSOLE_LINE_LOCK.lock();
-    if crate::console_defer::DeferLock::with(&KernelDeferLock::<true>, |st| st.take()) {
-        crate::console_defer::owner_drain(&KernelDeferLock::<true>, &mut |d: &[u8]| tx_write_wait(d, true), false);
-    }
-    let r = f();
-    crate::console_defer::owner_drain(&KernelDeferLock::<true>, &mut |d: &[u8]| tx_write_wait(d, true), true);
-    r
+    crate::console_defer::owner_alone(&KernelDeferLock::<true>, &mut |d: &[u8]| tx_write_wait(d, true), |_| f())
 }
 
 /// Bytes the deferred buffer can still take before a line is dropped, and

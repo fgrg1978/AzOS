@@ -32,8 +32,12 @@ pub struct Config {
     /// PAGESIZE register: bit n = 2^(n+12).
     pub pagesize: u32,
     pub reset_us: u64,
-    /// The firmware owns the controller at power-on (USB Legacy Support).
+    /// The firmware owns the controller at power-on (USB Legacy Support) and runs it.
     pub bios_owned: bool,
+    /// ... and does not answer the OS-owned semaphore.
+    pub bios_stuck: bool,
+    /// How long the controller runs on after Run/Stop is cleared.
+    pub halt_us: u64,
     /// The controller does not snoop the CPU's caches.
     pub noncoherent: bool,
     /// The DMA domain refuses to translate ([`Memory::enable`] fails).
@@ -46,12 +50,31 @@ pub struct Config {
     pub legacy_next: u32,
     /// A short packet on a non-last TRB is followed by an event for the descriptor's last TRB (xHCI 1.2 4.10.1.1). NEC and Etron parts omit it.
     pub trailing_short: bool,
+    /// HCCPARAMS1.MaxPSASize. 0: a controller without streams.
+    pub max_psa: u32,
+    /// A Debug Capability follows USB Legacy Support in the list (`legacy_next` is then its own).
+    pub dbc: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, noncoherent: false, refuse_dma: false, window: WINDOW, xecp: XECP, legacy_next: 0, trailing_short: true }
+        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, bios_stuck: false, halt_us: 0, noncoherent: false, refuse_dma: false, window: WINDOW, xecp: XECP, legacy_next: 0, trailing_short: true, max_psa: 7, dbc: false }
     }
+}
+
+/// The Debug Capability, 16 bytes past Legacy Support, and the machine at the other end of its cable.
+#[derive(Default)]
+pub struct Debug {
+    regs: [u32; 16],
+    /// Where the controller stands: event ring (index, cycle), then the ring to that machine and the one from it (pointer, cycle).
+    ev: (usize, bool),
+    rings: [(u64, bool); 2],
+    /// What that machine received, and what it has not been able to send.
+    pub received: Vec<u8>,
+    pub unsent: Vec<Vec<u8>>,
+    /// It asks for nothing.
+    pub deaf: bool,
+    pub starts: u32,
 }
 
 struct Region {
@@ -122,6 +145,8 @@ struct EpState {
     mps: u16,
     interval: u8,
     ctx: [u32; 8],
+    /// Entries of the stream context array `ptr` is then the address of. 0: no streams.
+    streams: u16,
 }
 
 #[derive(Default)]
@@ -140,6 +165,8 @@ struct RootPort {
     ccs: bool,
     ped: bool,
     pp: bool,
+    /// Link state while enabled: 0 U0, 3 U3, 15 Resume.
+    link: u32,
     reset_done_at: Option<u64>,
     changes: u32,
 }
@@ -151,6 +178,10 @@ pub struct St {
     next_high: u64,
     usbcmd: u32,
     usbsts: u32,
+    /// When a stop still under way ends.
+    halt_at: Option<u64>,
+    /// Regions given back while the controller was not halted.
+    freed_unhalted: u32,
     crcr: u64,
     cmd_ptr: u64,
     cmd_ccs: bool,
@@ -169,11 +200,17 @@ pub struct St {
     ports: Vec<RootPort>,
     legsup: u32,
     legctl: u32,
+    pub debug: Debug,
     inject: Vec<(usize, usize, u8)>,
     /// Commands the controller takes off its ring and never answers.
     lose_commands: u32,
     /// HCRST never completes (the bit stays set).
     hcrst_stuck: bool,
+    /// The card was pulled out: every register reads all ones.
+    absent: bool,
+    /// How long HCRST stays set, and when the one under way ends.
+    hcrst_us: u64,
+    hcrst_until: Option<u64>,
     /// The command the ring is stopped at: its device does not answer.
     held_command: Option<u64>,
     /// Host controller resets done (HCRST writes that completed).
@@ -182,6 +219,9 @@ pub struct St {
     pub commands: Vec<u8>,
     /// Interrupts the controller raised (an event posted with EHB clear).
     pub interrupts_raised: u32,
+    pub imod: u32,
+    /// Post one port event at the driver's next acknowledge: it comes after the last read of the ring.
+    pub late_event: bool,
     pub fault: Option<String>,
     /// The next command of a type is answered with this code and does nothing.
     refuse: Vec<(u8, u8)>,
@@ -301,7 +341,11 @@ impl St {
             self.ev_enq = 0;
             self.ev_cycle = !self.ev_cycle;
         }
-        // Event Handler Busy: an interrupt only when the handler was idle.
+        self.interrupt();
+    }
+
+    /// Event Handler Busy: an interrupt only when the handler was idle.
+    fn interrupt(&mut self) {
         if !self.ehb {
             self.interrupts_raised += 1;
             self.iman |= 1;
@@ -488,6 +532,7 @@ impl St {
                     mps: (ep0[1] >> 16) as u16,
                     interval: 0,
                     ctx: ep0,
+                    streams: 0,
                 };
                 (OK, slot)
             }
@@ -509,6 +554,11 @@ impl St {
                         if (c[1] >> 3) & 7 == 0 {
                             return (PARAM_ERR, slot);
                         }
+                        // MaxPStreams, on a bulk endpoint, with a linear array and no cycle state of its own.
+                        let pstreams = (c[0] >> 10) & 0x1f;
+                        if pstreams != 0 && (pstreams > self.cfg.max_psa || c[0] & 1 << 15 == 0 || c[2] & 1 != 0 || !matches!((c[1] >> 3) & 7, 2 | 6)) {
+                            return (PARAM_ERR, slot);
+                        }
                         c[0] = (c[0] & !7) | 1;
                         self.put_ctx(out, d as u64, &c);
                         self.slots[slot].eps[d] = EpState {
@@ -519,6 +569,7 @@ impl St {
                             mps: (c[1] >> 16) as u16,
                             interval: (c[0] >> 16) as u8,
                             ctx: c,
+                            streams: if pstreams != 0 { 2 << pstreams } else { 0 },
                         };
                     }
                 }
@@ -576,8 +627,12 @@ impl St {
                 if ep.state != 1 {
                     return (CTX_STATE, slot);
                 }
-                // The descriptor it was on reports, before the command does.
-                if let Some(td) = self.read_td(ep.ptr, ep.ccs) {
+                // The descriptor it was on reports, before the command does: with streams, the first that has one.
+                let on = self.stream_ids(slot, dci).into_iter().find_map(|s| {
+                    let (ptr, ccs) = self.ring_at(slot, dci, s)?;
+                    self.read_td(ptr, ccs)
+                });
+                if let Some(td) = on {
                     self.post_xfer(slot, dci, td.trbs[0].0, 26, 0);
                 }
                 self.set_ep_state(slot, dci, 3);
@@ -587,20 +642,63 @@ impl St {
                 if !valid || dci < 1 {
                     return (SLOT_NOT_ENABLED, slot);
                 }
-                let e = &mut self.slots[slot].eps[dci];
+                let e = self.slots[slot].eps[dci];
                 if e.state != 3 {
                     return (CTX_STATE, slot);
                 }
-                e.ptr = param & !0xf;
-                e.ccs = param & 1 != 0;
-                self.set_ep_state(slot, dci, 1);
+                let stream = (t[2] >> 16) as u16;
+                if e.streams != 0 && (stream == 0 || stream >= e.streams || (param >> 1) & 7 != 1) {
+                    return (PARAM_ERR, slot);
+                }
+                self.move_ring(slot, dci, if e.streams != 0 { stream } else { 0 }, param & !0xf, param & 1 != 0);
+                // It stays stopped until a doorbell, which one with streams may need more of these before.
+                if e.streams == 0 {
+                    self.set_ep_state(slot, dci, 1);
+                }
                 (OK, slot)
             }
             _ => (PARAM_ERR, slot),
         }
     }
 
+    /// The streams an endpoint has: 0 alone for a plain one.
+    fn stream_ids(&self, slot: usize, dci: usize) -> Vec<u16> {
+        match self.slots[slot].eps[dci].streams {
+            0 => vec![0],
+            n => (1..n).collect(),
+        }
+    }
+
+    /// Where the controller stands on a ring. A stream's place is in its context, which must be a transfer ring's.
+    fn ring_at(&mut self, slot: usize, dci: usize, stream: u16) -> Option<(u64, bool)> {
+        let ep = self.slots[slot].eps[dci];
+        if stream == 0 {
+            return Some((ep.ptr, ep.ccs));
+        }
+        let c = self.rd64(ep.ptr + 16 * stream as u64);
+        ((c >> 1) & 7 == 1).then_some((c & !0xf, c & 1 != 0))
+    }
+
+    fn move_ring(&mut self, slot: usize, dci: usize, stream: u16, ptr: u64, ccs: bool) {
+        if stream == 0 {
+            let e = &mut self.slots[slot].eps[dci];
+            (e.ptr, e.ccs) = (ptr, ccs);
+        } else {
+            let at = self.slots[slot].eps[dci].ptr + 16 * stream as u64;
+            self.wr(at, &(ptr | 1 << 1 | ccs as u64).to_le_bytes());
+        }
+    }
+
     fn process_ring(&mut self, slot: usize, dci: usize) {
+        if slot >= self.slots.len() || !self.slots[slot].enabled || dci >= 32 {
+            return;
+        }
+        for s in self.stream_ids(slot, dci) {
+            self.process_stream(slot, dci, s);
+        }
+    }
+
+    fn process_stream(&mut self, slot: usize, dci: usize, stream: u16) {
         if self.fault.is_some() || slot >= self.slots.len() || !self.slots[slot].enabled || dci >= 32 {
             return;
         }
@@ -609,7 +707,8 @@ impl St {
             if ep.state != 1 {
                 return;
             }
-            let Some(td) = self.read_td(ep.ptr, ep.ccs) else { return };
+            let Some((ptr, ccs)) = self.ring_at(slot, dci, stream) else { return };
+            let Some(td) = self.read_td(ptr, ccs) else { return };
             // The 64 KiB rule is the controller's: a TRB may not cross one.
             for (bus, t) in &td.trbs {
                 let ty = (t[3] >> 10) & 0x3f;
@@ -626,25 +725,21 @@ impl St {
                 if ep.ep_type == 5 {
                     // An isochronous endpoint does not halt on an error. The interval's descriptor completes with the code and the ring moves on.
                     self.post_xfer(slot, dci, td.trbs.last().unwrap().0, code, 0);
-                    let e = &mut self.slots[slot].eps[dci];
-                    e.ptr = td.end_ptr;
-                    e.ccs = td.end_ccs;
+                    self.move_ring(slot, dci, stream, td.end_ptr, td.end_ccs);
                     continue;
                 }
                 self.post_xfer(slot, dci, td.trbs[0].0, code, 0);
                 self.set_ep_state(slot, dci, 2);
                 return;
             }
-            match self.exec_td(slot, dci, &td) {
+            match self.exec_td(slot, dci, stream, &td) {
                 Exec::Pending => return,
                 Exec::Halted => return,
                 Exec::Done => {
                     if dci != 1 {
                         self.td_first.push((slot as u8, dci as u8, td.trbs[0].1));
                     }
-                    let e = &mut self.slots[slot].eps[dci];
-                    e.ptr = td.end_ptr;
-                    e.ccs = td.end_ccs;
+                    self.move_ring(slot, dci, stream, td.end_ptr, td.end_ccs);
                 }
             }
         }
@@ -665,6 +760,13 @@ impl St {
                 if hops > 4 {
                     return None;
                 }
+                // A Link inside a descriptor is chained like the TRB before it, or the controller ends the descriptor there.
+                if let Some((_, prev)) = trbs.last() {
+                    if (prev[3] ^ t[3]) & 1 << 4 != 0 {
+                        self.fault(format!("the Link at {p:#x} is not chained as its descriptor is"));
+                        return None;
+                    }
+                }
                 p = (t[0] as u64 | (t[1] as u64) << 32) & !0xf;
                 if t[3] & 2 != 0 {
                     c = !c;
@@ -681,7 +783,7 @@ impl St {
         }
     }
 
-    fn exec_td(&mut self, slot: usize, dci: usize, td: &Td) -> Exec {
+    fn exec_td(&mut self, slot: usize, dci: usize, stream: u16, td: &Td) -> Exec {
         let dev = self.slots[slot].dev.clone();
         let Some(dev) = dev else { return Exec::Halted };
         let first = td.trbs[0].1;
@@ -777,7 +879,7 @@ impl St {
             let epnum = (dci / 2) as u8;
             if matches!(ep.ep_type, 5 | 6 | 7) {
                 let is_hub_status = dev.borrow().hub.is_some() && epnum == 1;
-                let data = dev.borrow_mut().poll_in(epnum, is_hub_status);
+                let data = dev.borrow_mut().poll_in(epnum, stream, is_hub_status);
                 let Some(data) = data else { return Exec::Pending };
                 if data.len() > total {
                     self.post_xfer(slot, dci, td.trbs[0].0, 3, 0);
@@ -794,7 +896,10 @@ impl St {
                 }
             } else {
                 let out = gather(self);
-                dev.borrow_mut().out_log.push((epnum, out));
+                match stream {
+                    0 => dev.borrow_mut().out_log.push((epnum, out)),
+                    s => dev.borrow_mut().stream_out.push((epnum, s, out)),
+                }
                 self.post_xfer(slot, dci, last.0, 1, 0);
             }
             Exec::Done
@@ -827,7 +932,7 @@ impl St {
         if p.reset_done_at.is_some() {
             v |= 1 << 4;
         }
-        let pls = if p.ped { 0 } else if p.ccs { 7 } else { 5 };
+        let pls = if p.ped { p.link } else if p.ccs { 7 } else { 5 };
         v |= pls << 5;
         if p.pp {
             v |= 1 << 9;
@@ -840,16 +945,23 @@ impl St {
     }
 
     fn read(&mut self, off: usize) -> u32 {
+        if self.absent {
+            return u32::MAX;
+        }
         let cfg = &self.cfg;
         match off {
             0x00 => CAPLENGTH as u32 | 0x0120 << 16,
             0x04 => cfg.max_slots | 1 << 8 | cfg.ports << 24,
             0x08 => ((cfg.scratch >> 5) & 0x1f) << 21 | (cfg.scratch & 0x1f) << 27,
             0x0c => 0,
-            0x10 => cfg.ac64 as u32 | (cfg.csz64 as u32) << 2 | (cfg.ppc as u32) << 3 | ((cfg.xecp / 4) as u32) << 16,
+            0x10 => cfg.ac64 as u32 | (cfg.csz64 as u32) << 2 | (cfg.ppc as u32) << 3 | cfg.max_psa << 12 | ((cfg.xecp / 4) as u32) << 16,
             0x14 => DBOFF as u32,
             0x18 => RTSOFF as u32,
-            o if o == cfg.xecp => self.legsup,
+            o if cfg.dbc && (cfg.xecp + 0x10..cfg.xecp + 0x50).contains(&o) => {
+                let r = (o - cfg.xecp - 0x10) / 4;
+                if r == 0 { 10 } else { self.debug.regs[r] }
+            }
+            o if o == cfg.xecp => self.legsup | if cfg.dbc { 4 << 8 } else { 0 },
             o if o == cfg.xecp + 4 => self.legctl,
             o if o == OP => self.usbcmd,
             o if o == OP + 0x04 => self.usbsts,
@@ -874,11 +986,19 @@ impl St {
     }
 
     fn write(&mut self, off: usize, v: u32) {
+        let acks = off == OP + 4 && v & 1 << 3 != 0 || off == IR0 + 0x18 && v & 8 != 0;
+        if acks && core::mem::take(&mut self.late_event) {
+            self.post_psc(0);
+        }
         match off {
+            o if self.cfg.dbc && (self.cfg.xecp + 0x10..self.cfg.xecp + 0x50).contains(&o) => {
+                let r = (o - self.cfg.xecp - 0x10) / 4;
+                self.debug_write(r, v);
+            }
             o if o == self.cfg.xecp => {
-                // The OS-owned semaphore: the firmware lets go at once.
+                // The OS-owned semaphore: the firmware lets go at once, or only when the OS clears its bit.
                 self.legsup = (self.legsup & !(1 << 24)) | (v & 1 << 24);
-                if v & 1 << 24 != 0 {
+                if v & 1 << 24 != 0 && (!self.cfg.bios_stuck || v & 1 << 16 == 0) {
                     self.legsup &= !(1 << 16);
                 }
             }
@@ -893,6 +1013,11 @@ impl St {
                         self.usbcmd |= 2;
                         return;
                     }
+                    if self.hcrst_us != 0 {
+                        self.usbcmd |= 2;
+                        self.hcrst_until = Some(u64::MAX); // armed, and the clock fills in the time
+                        return;
+                    }
                     self.hc_reset();
                     return;
                 }
@@ -903,7 +1028,7 @@ impl St {
                     }
                     self.start();
                 }
-                if v & 1 == 0 && was & 1 != 0 {
+                if v & 1 == 0 && was & 1 != 0 && self.cfg.halt_us == 0 {
                     self.usbsts |= 1;
                 }
             }
@@ -939,6 +1064,7 @@ impl St {
                 }
                 self.iman = (self.iman & !2) | (v & 2);
             }
+            o if o == IR0 + 0x04 => self.imod = v,
             o if o == IR0 + 0x08 => self.erstsz = v,
             o if o == IR0 + 0x10 => self.erstba = (self.erstba & !0xffff_ffff) | v as u64,
             o if o == IR0 + 0x14 => {
@@ -953,24 +1079,111 @@ impl St {
                 self.ev_cycle = true;
             }
             o if o == IR0 + 0x18 => {
+                self.erdp = (self.erdp & !0xffff_ffff) | (v & !0xf) as u64;
                 if v & 8 != 0 {
                     self.ehb = false;
+                    // An event the driver has not read interrupts again.
+                    if self.ev_size != 0 && self.erdp != self.ev_base + (self.ev_enq * 16) as u64 {
+                        self.interrupt();
+                    }
                 }
-                self.erdp = (self.erdp & !0xffff_ffff) | (v & !0xf) as u64;
             }
             o if o == IR0 + 0x1c => self.erdp = (self.erdp & 0xffff_ffff) | (v as u64) << 32,
             _ => {}
         }
     }
 
+    fn debug_write(&mut self, r: usize, v: u32) {
+        const CTRL: usize = 8;
+        const PORT: usize = 10;
+        match r {
+            // Doorbells do nothing until the change to configured was written back.
+            1 if self.debug.regs[CTRL] & (1 << 31 | 1 << 4 | 1) == 1 << 31 | 1 => self.debug_run((v >> 8 & 1) as usize),
+            1 => {}
+            CTRL => {
+                let was = self.debug.regs[CTRL];
+                // Run belongs to the other machine, its change bit clears when written, the burst size is fixed.
+                self.debug.regs[CTRL] = v & (1 << 31 | 2) | 7 << 16 | was & 1 | was & !v & 1 << 4;
+                if v & 1 << 31 == 0 {
+                    self.debug.regs[CTRL] = 7 << 16;
+                } else if was & 1 << 31 == 0 {
+                    self.debug_start();
+                }
+            }
+            PORT => self.debug.regs[PORT] &= !(v & 0x00e2_0000),
+            _ => self.debug.regs[r] = v,
+        }
+    }
+
+    fn debug_reg64(&self, r: usize) -> u64 {
+        self.debug.regs[r] as u64 | (self.debug.regs[r + 1] as u64) << 32
+    }
+
+    fn debug_start(&mut self) {
+        self.debug.starts += 1;
+        self.debug.ev = (0, true);
+        let ctx = self.debug_reg64(12);
+        // Endpoint context 1 is from the other machine, 2 is to it.
+        for (n, want) in [(1u64, 2u32), (2, 6)] {
+            let kind = self.rd32(ctx + 64 * n + 4);
+            if (kind >> 3) & 7 != want || kind >> 16 != 1024 {
+                return self.fault(format!("debug endpoint context {n} is {kind:#x}"));
+            }
+            let deq = self.rd64(ctx + 64 * n + 8);
+            self.debug.rings[n as usize - 1] = (deq & !0xf, deq & 1 != 0);
+        }
+        let (name, lengths) = (self.rd64(ctx), self.rd32(ctx + 32));
+        for i in 0..4 {
+            let at = self.rd64(ctx + 8 * i);
+            if at == 0 || self.rd(at, 1).is_none_or(|b| b[0] as u32 != lengths >> (8 * i) & 0xff) {
+                return self.fault(format!("debug string {i} at {name:#x}"));
+            }
+        }
+    }
+
+    /// Run the ring to the other machine (`to` 1) or from it (0).
+    fn debug_run(&mut self, to: usize) {
+        while !(to == 1 && self.debug.deaf || to == 0 && self.debug.unsent.is_empty()) {
+            let (ptr, ccs) = self.debug.rings[to];
+            let Some(t) = self.read_trb(ptr) else { return };
+            if (t[3] & 1 != 0) != ccs {
+                return;
+            }
+            if (t[3] >> 10) & 0x3f == 6 {
+                self.debug.rings[to] = ((t[0] as u64 | (t[1] as u64) << 32) & !0xf, ccs ^ (t[3] & 2 != 0));
+                continue;
+            }
+            let (buf, len) = (t[0] as u64 | (t[1] as u64) << 32, (t[2] & 0x1_ffff) as usize);
+            let left = if to == 1 {
+                let data = self.rd(buf, len).unwrap_or_default();
+                self.debug.received.extend(data);
+                0
+            } else {
+                let data = self.debug.unsent.remove(0);
+                self.wr(buf, &data);
+                len - data.len()
+            };
+            self.debug.rings[to].0 += 16;
+            let (base, (i, cycle)) = (self.debug_reg64(4), self.debug.ev);
+            let seg = self.rd64(base);
+            let event = [ptr as u32, (ptr >> 32) as u32, (if left == 0 { 1 } else { 13 }) << 24 | left as u32, 32 << 10 | (to as u32) << 16 | cycle as u32];
+            let bytes: Vec<u8> = event.iter().flat_map(|w| w.to_le_bytes()).collect();
+            self.wr(seg + 16 * i as u64, &bytes);
+            self.debug.ev = if i + 1 == 256 { (0, !cycle) } else { (i + 1, cycle) };
+        }
+    }
+
     fn hc_reset(&mut self) {
+        self.debug.regs = [0; 16];
         self.hc_resets += 1;
         self.held_command = None;
         self.usbcmd = 0;
         self.usbsts = 1;
+        self.halt_at = None;
         self.ev_size = 0;
         self.ehb = false;
         self.iman = 0;
+        self.imod = 4000;
         for s in &mut self.slots {
             *s = Slot::default();
         }
@@ -1007,6 +1220,9 @@ impl St {
     fn write_portsc(&mut self, i: usize, v: u32) {
         let now = 0;
         let _ = now;
+        if v & 1 << 16 != 0 {
+            self.write_link(i, v >> 5 & 0xf);
+        }
         let p = &mut self.ports[i];
         p.changes &= !(v & 0x00fe_0000);
         if v & 2 != 0 {
@@ -1020,15 +1236,52 @@ impl St {
         }
     }
 
+    /// Slots of the devices on root port `i`.
+    fn slots_on(&self, i: usize) -> Vec<usize> {
+        (1..self.slots.len()).filter(|&s| self.slots[s].enabled && (self.slots[s].slot_ctx[1] >> 16) & 0xff == i as u32 + 1).collect()
+    }
+
+    fn write_link(&mut self, i: usize, to: u32) {
+        let from = self.ports[i].link;
+        let usb3 = self.ports[i].dev.as_ref().is_some_and(|d| d.borrow().speed_psiv >= 4);
+        match (from, to) {
+            (0, 3) => {
+                if self.slots_on(i).iter().any(|&s| self.slots[s].eps.iter().any(|e| e.state == 1)) {
+                    return self.fault("a port is suspended with an endpoint running".into());
+                }
+            }
+            (3, 15) if !usb3 => {}
+            (15, 0) => {}
+            (3, 0) if usb3 => {}
+            _ => return self.fault(format!("link state {from} to {to}")),
+        }
+        self.ports[i].link = to;
+        if to == 0 {
+            self.ports[i].changes |= 1 << 22;
+            self.post_psc(i);
+        }
+    }
+
     fn doorbell(&mut self, n: usize, value: u32) {
+        if self.ports.iter().enumerate().any(|(i, p)| p.link != 0 && self.slots_on(i).contains(&n)) {
+            return self.fault(format!("doorbell for slot {n}, whose port sleeps"));
+        }
         if self.fault.is_some() {
             return;
         }
         if n == 0 {
-            self.commands();
-        } else {
-            self.process_ring(n, value as usize);
+            return self.commands();
         }
+        let (dci, stream) = ((value & 0xff) as usize, (value >> 16) as u16);
+        let Some(ep) = self.slots.get(n).and_then(|s| s.eps.get(dci)).copied() else { return };
+        if (stream == 0) != (ep.streams == 0) || stream > 0 && stream >= ep.streams {
+            return self.fault(format!("doorbell for stream {stream} of an endpoint with {}", ep.streams));
+        }
+        // A stopped endpoint goes on at its doorbell.
+        if ep.state == 3 {
+            self.set_ep_state(n, dci, 1);
+        }
+        self.process_stream(n, dci, stream);
     }
 }
 
@@ -1042,8 +1295,10 @@ impl Hw {
                 regions: Vec::new(),
                 next_low: 0x0010_0000,
                 next_high: 0x20_0000_0000,
-                usbcmd: 0,
-                usbsts: 1,
+                usbcmd: bios_owned as u32,
+                usbsts: !bios_owned as u32,
+                halt_at: None,
+                freed_unhalted: 0,
                 crcr: 0,
                 cmd_ptr: 0,
                 cmd_ccs: true,
@@ -1062,13 +1317,19 @@ impl Hw {
                 ports: (0..ports).map(|_| RootPort { pp, ..RootPort::default() }).collect(),
                 legsup: 1 | cfg.legacy_next << 8 | if bios_owned { 1 << 16 } else { 0 },
                 legctl: if bios_owned { 1 | 1 << 4 | 1 << 13 } else { 0 },
+                debug: Debug::default(),
                 inject: Vec::new(),
                 lose_commands: 0,
                 hcrst_stuck: false,
+                absent: false,
+                hcrst_us: 0,
+                hcrst_until: None,
                 held_command: None,
                 hc_resets: 0,
                 commands: Vec::new(),
                 interrupts_raised: 0,
+                imod: 0,
+                late_event: false,
                 fault: None,
                 refuse: Vec::new(),
                 quarantined: false,
@@ -1112,6 +1373,7 @@ impl Hw {
         p.dev = None;
         p.ccs = false;
         p.ped = false;
+        p.link = 0;
         p.changes |= 1 << 17;
         st.post_psc(port - 1);
     }
@@ -1171,6 +1433,45 @@ impl Hw {
         self.kick_dev(dev);
     }
 
+    /// Another machine at the end of the debug cable: it configures the device, or goes away.
+    pub fn debug_cable(&self, there: bool) {
+        let mut st = self.st.borrow_mut();
+        st.debug.regs[10] = if there { 3 | 1 << 17 | 1 << 21 } else { 1 << 17 };
+        if there {
+            st.debug.regs[8] |= 1 | 1 << 4;
+        } else {
+            st.debug.regs[8] &= !1;
+        }
+    }
+
+    /// That machine sends `data`.
+    pub fn debug_send(&self, data: &[u8]) {
+        let mut st = self.st.borrow_mut();
+        st.debug.unsent.push(data.to_vec());
+        st.debug_run(0);
+    }
+
+    /// Link state of root port `port`.
+    pub fn link(&self, port: usize) -> u32 {
+        self.st.borrow().ports[port - 1].link
+    }
+
+    /// The device on root port `port` has something to say and wakes it, if it was asked to.
+    pub fn remote_wake(&self, port: usize) {
+        let mut st = self.st.borrow_mut();
+        let (wakes, usb3) = st.ports[port - 1].dev.as_ref().map(|d| (d.borrow().wakes, d.borrow().speed_psiv >= 4)).expect("a device");
+        assert!(wakes && st.ports[port - 1].link == 3, "nobody asked it to wake the port");
+        st.ports[port - 1].link = if usb3 { 0 } else { 15 };
+        st.ports[port - 1].changes |= 1 << 22;
+        st.post_psc(port - 1);
+    }
+
+    /// `data` from the device on `stream` of IN endpoint `ep`.
+    pub fn inject_stream(&self, dev: &DevRef, ep: u8, stream: u16, data: &[u8]) {
+        dev.borrow_mut().stream_in.push((ep, stream, data.to_vec()));
+        self.kick_dev(dev);
+    }
+
     pub fn inject_error(&self, slot: usize, dci: usize, code: u8) {
         self.st.borrow_mut().inject.push((slot, dci, code));
     }
@@ -1190,8 +1491,20 @@ impl Hw {
     pub fn live_regions(&self) -> usize {
         self.st.borrow().regions.len()
     }
+    pub fn freed_unhalted(&self) -> u32 {
+        self.st.borrow().freed_unhalted
+    }
     pub fn leaked(&self) -> u32 {
         self.st.borrow().leaked
+    }
+
+    /// Map memory that is not this controller's own, as a slice of a shared region is.
+    pub fn map(&self, cpu: *mut u8, len: usize) -> u64 {
+        let mut st = self.st.borrow_mut();
+        let bus = st.next_high.next_multiple_of(65536);
+        st.next_high = bus + len as u64;
+        st.regions.push(Region { bus, ptr: cpu, len, ram: None, synced: None });
+        bus
     }
 
     pub fn mapped(&self, bus: u64) -> bool {
@@ -1205,6 +1518,13 @@ impl Hw {
         st.usbsts |= 1 << 2 | 1;
     }
 
+    /// The next resets take `us` microseconds.
+    pub fn slow_hcrst(&self, us: u64) {
+        self.st.borrow_mut().hcrst_us = us;
+    }
+    pub fn pull_card(&self) {
+        self.st.borrow_mut().absent = true;
+    }
     pub fn stick_hcrst(&self) {
         self.st.borrow_mut().hcrst_stuck = true;
     }
@@ -1219,6 +1539,12 @@ impl Hw {
     }
     pub fn commands(&self) -> Vec<u8> {
         self.st.borrow().commands.clone()
+    }
+    pub fn iman(&self) -> u32 {
+        self.st.borrow().iman
+    }
+    pub fn usbcmd(&self) -> u32 {
+        self.st.borrow().usbcmd
     }
     pub fn interrupts(&self) -> u32 {
         self.st.borrow().interrupts_raised
@@ -1271,6 +1597,9 @@ impl MockRegs {
             st.fault(format!("register read at {off:#x}, past the {window:#x}-byte window"));
             return 0;
         }
+        if st.hcrst_until.is_some() && off != OP && off != OP + 0x04 {
+            st.fault(format!("register read at {off:#x} in a reset"));
+        }
         st.read(off)
     }
     fn wr(&self, off: usize, val: u32) {
@@ -1280,14 +1609,24 @@ impl MockRegs {
             st.fault(format!("register write at {off:#x}, past the {window:#x}-byte window"));
             return;
         }
+        if st.hcrst_until.is_some() {
+            st.fault(format!("register write at {off:#x} in a reset"));
+        }
         if off >= DBOFF {
             st.doorbell((off - DBOFF) / 4, val);
             return;
         }
         // A port reset armed by this write completes `reset_us` from now.
         let armed_before: Vec<bool> = st.ports.iter().map(|p| p.reset_done_at.is_some()).collect();
+        let ran = st.usbcmd & 1 != 0;
         st.write(off, val);
         let now = self.0.now.get();
+        if ran && st.usbcmd & 1 == 0 && st.usbsts & 1 == 0 {
+            st.halt_at = Some(now.saturating_add(st.cfg.halt_us));
+        }
+        if st.hcrst_until == Some(u64::MAX) {
+            st.hcrst_until = Some(now + st.hcrst_us);
+        }
         let reset_us = st.cfg.reset_us;
         for (p, was) in st.ports.iter_mut().zip(armed_before) {
             if !was && p.reset_done_at == Some(u64::MAX) {
@@ -1307,10 +1646,19 @@ impl Clock for MockClock {
         let now = self.0.now.get() + us as u64;
         self.0.now.set(now);
         let mut st = self.0.st.borrow_mut();
+        if st.halt_at.is_some_and(|t| t <= now) {
+            st.halt_at = None;
+            st.usbsts |= 1;
+        }
+        if st.hcrst_until.is_some_and(|t| t <= now) {
+            st.hcrst_until = None;
+            st.hc_reset();
+        }
         for i in 0..st.ports.len() {
             if st.ports[i].reset_done_at.is_some_and(|t| t <= now) {
                 let p = &mut st.ports[i];
                 p.reset_done_at = None;
+                p.link = 0;
                 if p.ccs {
                     p.ped = true;
                     p.changes |= 1 << 21 | 1 << 18;
@@ -1322,6 +1670,10 @@ impl Clock for MockClock {
 }
 
 impl Memory for MockMem {
+    fn aim(&mut self, _index: u8) -> Option<u64> {
+        Some(u64::MAX)
+    }
+
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
         let mut st = self.0.st.borrow_mut();
         let align = align.max(4096);
@@ -1363,6 +1715,7 @@ impl Memory for MockMem {
             st.leaked += 1;
             return;
         }
+        st.freed_unhalted += (st.usbsts & 1 == 0) as u32;
         st.regions.retain(|r| r.bus != b.bus());
     }
 

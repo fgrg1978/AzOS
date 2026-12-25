@@ -18,7 +18,9 @@ ISAS = ("riscv64", "aarch64", "x86_64")
 # A program some ISAs have no use for (and the placement it depends on): the ISAs without it, and why.
 NO_X86_RTC = (("x86_64",), "x86_64's clock stays in the kernel: its index port also masks the NMI (crates/drivers/rtc/Kconfig.rtc)")
 X86_KEYBOARD = (("riscv64", "aarch64"), "the robot cell has a USB keyboard only on x86_64 (config/fragments/overlays/gui-x86_64.frag)")
+X86_ACPI = (("riscv64", "aarch64"), "the service that runs the firmware's AML exists only on x86_64 (config/arch/Kconfig.isa-x86_64)")
 ONLY = {
+    "X86_ACPI_SERVICE": X86_ACPI, "USERSPACE_ACPID": X86_ACPI,
     "DRV_RTC_PLACEMENT_RING3": NO_X86_RTC, "USERSPACE_RTCDRV": NO_X86_RTC,
     "DRV_USB_HID_PLACEMENT_RING3": X86_KEYBOARD, "USERSPACE_HIDDRV": X86_KEYBOARD,
 }

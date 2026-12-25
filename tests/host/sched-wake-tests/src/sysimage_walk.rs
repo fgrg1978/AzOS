@@ -7,7 +7,7 @@
 
 use super::elf_bounds::{
     parse_header, sysimage_file, sysimage_note, SegWalk, SysImage, SysImageFile, SysImageFileRefusal, SysImageRefusal,
-    WalkEnd, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, PT_LOAD, PT_NOTE,
+    SysImages, WalkEnd, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, PT_LOAD, PT_NOTE,
 };
 use super::elf_walk::{image, params, Ph};
 
@@ -49,10 +49,14 @@ const TEXT: Ph = (PT_LOAD, 5, 0x1000, 0x20_1000, 0x100, 0x100);
 const DATA: Ph = (PT_LOAD, 6, 0x2000, 0x34_0000, 0x100, 0x100);
 
 fn run(m: u16, img: &[u8], loaded: Option<SysImage>) -> Result<WalkEnd, WalkReject> {
+    run_on(m, img, [loaded, None])
+}
+
+fn run_on(m: u16, img: &[u8], images: SysImages) -> Result<WalkEnd, WalkReject> {
     let hdr = parse_header(img, m).expect("the header parses");
     let mut p = params(m, true);
     p.sysimage_note_type = SYSIMAGE_TYPE;
-    p.sysimage = loaded;
+    p.sysimages = images;
     let mut w = SegWalk::new(img, img.len(), hdr, p);
     for s in &mut w {
         s?;
@@ -98,6 +102,41 @@ fn another_image_is_refused() {
     }
 }
 
+/// The image of the programs on `std`: its window comes before the client's own code.
+const STD: SysImage = SysImage { digest: [0xa5; 32], base: 0x10_0000, len: 0x4_0000 };
+
+fn std_client(m: u16) -> Vec<u8> {
+    let notes = [(SYSIMAGE_TYPE, desc(STD, 0))];
+    let headers = (PT_LOAD, 4, 0, STD.base - 0x1000, 0x200, 0x200);
+    client(m, &[note_ph(&notes), headers, TEXT, DATA], &notes)
+}
+
+/// Each client gets the image it names, in either order.
+///
+/// Mutant `sysimage-first-served`.
+#[test]
+fn two_images_served_by_digest() {
+    for m in MACHINES {
+        for images in [[Some(IMG), Some(STD)], [Some(STD), Some(IMG)]] {
+            assert_eq!(run_on(m, &bound(m, IMG), images).map(|e| e.sysimage), Ok(Some(IMG)));
+            assert_eq!(run_on(m, &std_client(m), images).map(|e| (e.sysimage, e.entry_ok)), Ok((Some(STD), true)));
+        }
+    }
+}
+
+/// A kernel that maps the other image alone does not lend it.
+///
+/// Mutant `sysimage-other-lent`.
+#[test]
+fn missing_twin_refuses_its_client() {
+    for m in MACHINES {
+        for images in [[Some(IMG), None], [None, Some(IMG)]] {
+            assert_eq!(run_on(m, &std_client(m), images).err(), Some(WalkReject::SysImage(SysImageRefusal::Mismatch)));
+            assert!(run_on(m, &bound(m, IMG), images).is_ok());
+        }
+    }
+}
+
 // Canary `sysimage-overlap-canary`: the segment loads.
 #[test]
 fn segment_on_window_is_refused() {
@@ -126,6 +165,20 @@ fn malformed_notes_are_refused() {
 }
 
 // Canary `note-unknown-ignored-canary`: the critical one loads.
+/// The kernel judges a streamed image from the first bytes of its file.
+#[test]
+fn unread_note_is_refused() {
+    for m in MACHINES {
+        let img = bound(m, IMG);
+        let hdr = parse_header(&img, m).expect("the header parses");
+        let mut p = params(m, true);
+        p.sysimage_note_type = SYSIMAGE_TYPE;
+        p.sysimages = [Some(IMG), None];
+        let refused = SegWalk::new(&img[..NOTE_AT], img.len(), hdr, p).any(|s| s == Err(WalkReject::ProgramTable));
+        assert!(refused, "a client whose note was not read ran as a static program");
+    }
+}
+
 #[test]
 fn unknown_critical_note_is_refused() {
     for m in MACHINES {
@@ -183,6 +236,18 @@ fn writable_image_is_refused() {
     for m in MACHINES {
         for (ro, rx) in [(6, 5), (5, 5), (4, 7), (4, 4)] {
             assert_eq!(boot(&sysimage(m, ro, rx), [7; 32], Some([7; 32]), m), Err(SysImageFileRefusal::Layout), "{ro} {rx}");
+        }
+    }
+}
+
+/// The note is read whatever else the image carries, and an image without it does not ask.
+#[test]
+fn wide_address_note_is_read() {
+    for m in MACHINES {
+        for (ty, want) in [(azos_abi::WIDE_VA_NOTE_TYPE, true), (azos_abi::WIDE_VA_NOTE_TYPE + 1, false)] {
+            let notes = [(ty, Vec::new())];
+            let img = client(m, &[note_ph(&notes), TEXT], &notes);
+            assert_eq!(run(m, &img, None).map(|e| e.wide_va), Ok(want), "{ty:#x}");
         }
     }
 }

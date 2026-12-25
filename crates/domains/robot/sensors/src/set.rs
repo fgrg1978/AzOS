@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-use azos_abi::sensor_sample::{instance, SENSOR_SAMPLE_FLAG_SYNTHETIC};
+use azos_abi::sensor_sample::SENSOR_SAMPLE_FLAG_SYNTHETIC;
 use azos_drv_base::sensors::{
-    self, stream, Channel, Quantity as Q, Sample, Sensor, Source, Stream, Unit as U,
+    self, instance, stream, Channel, Quantity as Q, Sample, Sensor, Source, Stream, Unit as U,
 };
 
 pub use instance::{BATTERY, CAMERA, ENCODER, FLAGS, GPS, IMU, IMU_TEMP, LIDAR, ODOM, RANGE};
@@ -94,17 +94,17 @@ pub fn register() {
 /// Distances are simulated, so a sample is never presented as a device measurement.
 pub fn range_sample(front: Option<u32>, right: Option<u32>, acq_ns: u64) -> Option<Sample> {
     let front = front?;
-    Some(RANGE_SENSOR.pack(&[front as i64, right.unwrap_or(0) as i64], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns))
+    Some(RANGE_SENSOR.pack(&[front as i64, right.unwrap_or(0) as i64], SENSOR_SAMPLE_FLAG_SYNTHETIC, acq_ns))
 }
 
 /// Dead reckoning integrates the commanded speed, so it is never presented as a device measurement.
 pub fn odom_sample(dist_mm: i64, heading_cdeg: i64, acq_ns: u64) -> Sample {
-    ODOM_SENSOR.pack(&[dist_mm, heading_cdeg], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns)
+    ODOM_SENSOR.pack(&[dist_mm, heading_cdeg], SENSOR_SAMPLE_FLAG_SYNTHETIC, acq_ns)
 }
 
 /// The counts are the integral of the command, not a quadrature reading: flagged until a measured source feeds them.
 pub fn encoder_sample(left: i64, right: i64, acq_ns: u64) -> Sample {
-    ENCODER_SENSOR.pack(&[left, right], SENSOR_SAMPLE_FLAG_SYNTHETIC as u32, acq_ns)
+    ENCODER_SENSOR.pack(&[left, right], SENSOR_SAMPLE_FLAG_SYNTHETIC, acq_ns)
 }
 
 /// `None` when the converter gave no reading. No battery stays unknown. A made-up voltage under the thresholds would look like a flat pack.

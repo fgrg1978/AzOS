@@ -386,9 +386,13 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             // `relay` copies its input to its output, both of them pipes.
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME,
+            // `foreign-fork` copies itself and tries its parent's region and port in the copy.
+            SYS_MO_CREATE,
+            #[cfg(any(feature = "personality-foreign", feature = "native-profile-foreign-canary"))]
+            SYS_FOREIGN_FORK,
         ],
         audit: false,
-        ops: inv_ops![DOMAIN_TASKINFO, DOMAIN_LABEL, MEMOBJ_ACQUIRE, MEMOBJ_END_DROP, LOG_CONSOLE_WRITE, NODE_WRITE, NODE_OPENAT, NODE_READ, NET_DGRAM, NET_RECVFROM, NET_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE, DOMAIN_VDSO_MAP, DOMAIN_PLEDGE, DOMAIN_UPTIME],
+        ops: inv_ops![DOMAIN_TASKINFO, DOMAIN_CREATE_PORT, PORT_POLL, DOMAIN_CHILD_CAP, DOMAIN_LABEL, MEMOBJ_ACQUIRE, MEMOBJ_END_DROP, LOG_CONSOLE_WRITE, NODE_WRITE, NODE_OPENAT, NODE_READ, NET_DGRAM, NET_RECVFROM, NET_SENDTO, DOMAIN_WAIT, DEVICE_IOPORT_ENABLE, DOMAIN_VDSO_MAP, DOMAIN_PLEDGE, DOMAIN_UPTIME],
         ifaces: &[azos_devif::key::ENTROPY],
     },
     // The benchmark's server, `endpoint.bench`.
@@ -450,7 +454,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         image: "COMPCLI.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE, SYS_CAP_INFO, SYS_IPC_CALL,
-            SYS_CAP_CLOSE,
+            SYS_CAP_CLOSE, SYS_YIELD,
             SYS_RING_SETUP, SYS_RING_ENTER,
             SYS_MO_CREATE, SYS_MO_MAP,
             // `SYS_IPC_CALL` on two kernel-hosted endpoints: `link_key_init`
@@ -500,7 +504,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             azos_devif::key::GPIO, azos_devif::key::I2C, azos_devif::key::PWM,
             azos_devif::key::MOTOR, azos_devif::key::SENSOR,
             // The partition block, issued only where the
-            // topology grants `block.part.1` (the `disk-part-row` boot).
+            // topology grants a partition (the `disk-part-row` boot).
             azos_devif::key::BLOCK,
             // The camera's frames, a robot image's: the endpoint is granted
             // only there, and `frame_reads` returns where it is not.
@@ -568,25 +572,22 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         // the pledge check drops.
         ops: inv_ops![
             LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_CREATE_ENDPOINT, DOMAIN_WAIT, DOMAIN_LABEL, DOMAIN_INFO,
-            DOMAIN_PLEDGE, DOMAIN_VDSO_MAP, MEMOBJ_RESTORE,
+            DOMAIN_PLEDGE, DOMAIN_VDSO_MAP, MEMOBJ_RESTORE, DOMAIN_MEMORY,
+            // The directory checks, on the row's own tree.
+            NODE_OPENAT, NODE_SUBDIR, NODE_STATAT, NODE_READDIR, NODE_READ, NODE_WRITE,
+            NODE_MKDIRAT, NODE_UNLINKAT, NODE_RENAMEAT, NODE_TRUNCATEAT, NODE_MMAP,
         ],
         // The `time` warrant of the scheduling checks.
         ifaces: &[azos_devif::key::TIME],
     },
-    // `SYS_FOREIGN_FORK` is issued as raw asm (`spawn`, the register canary),
-    // not through libsys, after the foreign entry that allows it is registered.
     // The mailbox and phase C are typed now: the untyped
     // IPC/shm/port/io_ring/channel calls were retired with the move to generation-stamped handles.
     ImageProfile {
         image: "IPCTEST.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE,
-            // Phases B and E reach their peer through the
-            // fork-inherited capability instead of a raw TID. The endpoint's
-            // SERVER creates it (`DOMAIN_CREATE_ENDPOINT`, making itself
-            // `owner_tid`) before forking the client, so the client inherits a
-            // capability to something its own parent owns; the CLIENT calls
-            // through it (`SYS_IPC_CALL`).
+            // Its peers are this image started again, each lent a badged call right on the endpoint root serves.
+            SYS_SPAWN_EX, SYS_CAP_DERIVE,
             SYS_IPC_CALL,
             SYS_IPC_REPLY, SYS_IPC_ACCEPT,
             SYS_IPC_REPLY_ACCEPT,
@@ -598,8 +599,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_CAP_REVOKE,
             // `cap_lookup` finds the endpoint handles the image holds.
             SYS_CAP_INFO,
-            // Plan item 7, phase K: force-kill its own children blocked in
-            // the waits above.
+            // Phase K: force-kill its own children blocked in the waits above.
             SYS_STOP,
             // D4/L6, phase R: the v2 call is how a `Cap<Shm>` is SHARED (a DUP
             // entry: the sender's capability needs `DUP` and `TRANSFER`) while
@@ -610,17 +610,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             // Phase V: two threads serve one endpoint, by a derived copy that names the serve class.
             SYS_THREAD_CREATE, SYS_THREAD_EXIT,
-            // Its children are copies of it: it registers a foreign entry to be
-            // allowed to fork (`SYS_FOREIGN_FORK`).
-            #[cfg(any(feature = "personality-foreign", feature = "native-profile-foreign-canary"))]
-            SYS_FOREIGN_ENTRY,
-            #[cfg(any(feature = "personality-foreign", feature = "native-profile-foreign-canary"))]
-            SYS_FOREIGN_FORK,
         ],
         audit: false,
-        // Phase K stops a forked child through the handle `DOMAIN_CHILD_CAP`
-        // gives its parent (an `ADMIN` op: it acts on another task).
-        ops: inv_ops![DOMAIN_TASKINFO, LOG_CONSOLE_WRITE, DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT, DOMAIN_UPTIME, DOMAIN_WAIT, PORT_POLL, PORT_BIND, MEMOBJ_ACQUIRE, DOMAIN_CHILD_CAP, QUEUE_RING_RESTRICT, ENDPOINT_JOIN, ENDPOINT_DERIVE],
+        ops: inv_ops![DOMAIN_TASKINFO, LOG_CONSOLE_WRITE, DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT, DOMAIN_UPTIME, DOMAIN_WAIT, PORT_POLL, PORT_BIND, MEMOBJ_ACQUIRE, QUEUE_RING_RESTRICT, ENDPOINT_JOIN, ENDPOINT_DERIVE],
         ifaces: NO_IFACES,
     },
     // The reclaim rows' memory pressure driver: anonymous memory, a volatile
@@ -708,7 +700,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ],
         audit: false,
         // `NODE_MKDIRAT`: the `tmp-ord` and `uaccess-read` lanes make their scratch directory when the tree has none.
-        ops: inv_ops![DOMAIN_TASKINFO, LOG_CONSOLE_WRITE, DOMAIN_CREATE_PORT, PORT_BIND, DOMAIN_UPTIME, NODE_OPENAT, NODE_MKDIRAT, NET_CONNECT, NET_DGRAM, NET_GETIP, NET_RECVFROM, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_ACQUIRE],
+        ops: inv_ops![DOMAIN_TASKINFO, LOG_CONSOLE_WRITE, DOMAIN_CREATE_PORT, PORT_BIND, DOMAIN_UPTIME, NODE_OPENAT, NODE_MKDIRAT, NET_CONNECT, NET_DGRAM, NET_GETIP, NET_RECVFROM, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_ACQUIRE, QUEUE_NICQ_ATTACH, QUEUE_NICQ_KICK],
         ifaces: &[azos_devif::key::ENTROPY, azos_devif::key::SENSOR],
     },
     // The ring-3 buzzer driver: the v2 accept and reply of the `Buzzer`
@@ -776,14 +768,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`DEVICE_DMA_MAP`) and the line to a port (`DOMAIN_CREATE_PORT`,
     // `PORT_BIND`), waits on the port (`SYS_PORT_WAIT`), acknowledges the
     // line (`DEVICE_IRQ_ACK`), feeds the pool (`SYS_IPC_CALL` to the entropy
-    // endpoint) and sleeps until the next feed (`DOMAIN_UPTIME`: the clock
-    // where the kernel publishes no vDSO one).
+    // endpoint) and answers `DevicePower` until the next feed
+    // (`SYS_IPC_ACCEPT`, `SYS_IPC_REPLY`; `DOMAIN_UPTIME`: the clock where the
+    // kernel publishes no vDSO one).
     ImageProfile {
         image: "RNGDRV.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL,
+            SYS_EXIT, SYS_INVOKE,
             SYS_CAP_INFO,
-            SYS_IPC_CALL,
+            SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
             SYS_MO_CREATE, SYS_MO_MAP,
             SYS_PORT_WAIT,
             // The interrupt port is a held handle: closed if the driver drops it.
@@ -871,6 +864,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
             SYS_CAP_CLOSE,
+            // `take %JOB`: a folder it lent to a job, back.
+            SYS_CAP_REVOKE,
             SYS_CAP_INFO,
             SYS_SPAWN_EX, SYS_STOP, SYS_IPC_CALL,
             // A pipe is a byte ring in a shared region (`azos_bytepipe`): the
@@ -881,7 +876,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
         ],
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_SUBDIR, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_END_DROP, DOMAIN_UPTIME],
+        // `DOMAIN_NARROW`: `limit --mem`, on the handle of a child the shell just started.
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_SUBDIR, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_END_DROP, DOMAIN_UPTIME, DOMAIN_NARROW],
         ifaces: NO_IFACES,
     },
     // The Terminal object's server. The ONLY profile that lists the console
@@ -972,8 +968,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_MO_UNMAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],
         audit: false,
-        ops: inv_ops![DOMAIN_LABEL, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, NODE_OPENAT, NODE_READ, NODE_WRITE, MEMOBJ_ACQUIRE, NODE_SWAP_ON, NODE_SWAP_OFF],
-        ifaces: &[azos_devif::key::NET, azos_devif::key::CLOCK, azos_devif::key::SOUND, azos_devif::key::VOLUME],
+        ops: inv_ops![DOMAIN_LABEL, LOG_CONSOLE_WRITE, DOMAIN_UPTIME, NODE_OPENAT, NODE_READ, NODE_WRITE, MEMOBJ_ACQUIRE, NODE_SWAP_ON, NODE_SWAP_OFF, DOMAIN_INFO],
+        ifaces: &[azos_devif::key::NET, azos_devif::key::CLOCK, azos_devif::key::SOUND, azos_devif::key::VOLUME, azos_devif::key::SENSOR],
     },
     // The basic utilities' image (`azos_coreutils`): files and text only. It
     // opens, reads, lists and stats beneath its root directory and, in the
@@ -1019,7 +1015,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ifaces: &[azos_devif::key::BLOCK],
     },
     // The shell's power tool, the first privileged family with a
-    // ring-3 form. The ONLY profile whose interfaces list `power`;
+    // ring-3 form. The ONLY profile whose interfaces list `power` and `energypolicy`;
     // `SYS_CAP_INFO` finds the endpoint its row grants and `SYS_IPC_CALL`
     // calls it (every refusal is recorded by the op). `NODE_WRITE` is libsys
     // `write` on an fd the shell moved to it (a redirected stdout).
@@ -1041,7 +1037,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ],
         audit: false,
         ops: inv_ops![DOMAIN_LABEL, LOG_CONSOLE_WRITE, NODE_WRITE, MEMOBJ_ACQUIRE],
-        ifaces: &[azos_devif::key::POWER, azos_devif::key::SENSOR],
+        ifaces: &[azos_devif::key::POWER, azos_devif::key::ENERGY_POLICY, azos_devif::key::SENSOR],
     },
     // The other privileged families' tools, the POWER.ELF shape:
     // each the ONLY profile whose interfaces list its family's endpoint,
@@ -1125,6 +1121,33 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE],
         ifaces: NO_IFACES,
+    },
+    // The ACPI service (Kconfig X86_ACPI_SERVICE), which runs the firmware's
+    // AML: one thread on one port (`DOMAIN_CREATE_PORT`, `PORT_BIND` for the
+    // calls on `endpoint.acpi` and for the events' line, `SYS_PORT_WAIT`), the
+    // poll accept and the reply. Finds what its row grants (`SYS_CAP_INFO`),
+    // maps the tables (`MEMOBJ_ACQUIRE`, `SYS_MO_MAP`) and the firmware's
+    // memory (`DEVICE_MMIO_MAP`), opens ports (`DEVICE_IOPORT_ENABLE`; the
+    // handles close with `SYS_CAP_CLOSE`), gives the line back
+    // (`DEVICE_IRQ_ACK`), sleeps when AML does and after a refused wait
+    // (`SYS_SLEEP_UNTIL`), and links the allocator (`SYS_MO_MAP`,
+    // `SYS_MO_UNMAP`; its lock sleeps on `SYS_FUTEX_WAIT`, its heap key comes
+    // from `entropy` by `SYS_IPC_CALL`). No spawn, no file, no network, no call
+    // to another service.
+    ImageProfile {
+        image: "ACPID.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE,
+            SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_PORT_WAIT,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+        ],
+        audit: false,
+        ops: inv_ops![
+            LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME, DOMAIN_CREATE_PORT, PORT_BIND,
+            DEVICE_MMIO_MAP, DEVICE_IOPORT_ENABLE, DEVICE_IRQ_ACK,
+        ],
+        ifaces: &[azos_devif::key::ENTROPY],
     },
     // The Input object's server (Kconfig INPUTD): one thread on one port
     // (`azos_srv`: `DOMAIN_CREATE_PORT`, `PORT_BIND` for the calls on
@@ -1266,6 +1289,22 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_MKDIRAT, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
         ifaces: &[azos_devif::key::ENTROPY],
     },
+    // The installer (Kconfig USERSPACE_INSTALL): it asks the kernel for a disk
+    // and reads and writes sectors through the io_ring's block entries, as
+    // EXT4D.ELF reads them; the disk's names come from `entropy`. `NODE_WRITE`
+    // and the region calls are a redirected or piped stdout, as POWER.ELF's.
+    // No spawn, no file, no network.
+    ImageProfile {
+        image: "INSTALL.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_YIELD, SYS_IPC_CALL,
+            SYS_RING_SETUP, SYS_RING_ENTER, SYS_SLEEP_UNTIL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_WRITE, MEMOBJ_ACQUIRE, DOMAIN_UPTIME],
+        ifaces: &[azos_devif::key::BLOCK, azos_devif::key::ENTROPY],
+    },
     // The package installer. Serves `endpoint.packages` (the v2 accept/reply),
     // copies the package out of the memory object a client hands it (acquire,
     // map, release), reads the volume (open, stat, readdir, read of typed files: the signed
@@ -1287,6 +1326,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`crates/core/stdrt`) can reach whatever the program does (the allocator's
     // mappings, the clock, the console, threads and futexes) and the socket
     // layer's other ops, which a `std::net` program can reach (UDP, multicast).
+    // Each request works in a region of its own (create, map, unmap).
     // `tests/host/seccomp-tests` derives this from the sources (`STDRT`,
     // `STDRT_NET`). Which objects a program may make is its row's grant.
     ImageProfile {
@@ -1294,7 +1334,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_YIELD,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
-            SYS_CAP_CLOSE, SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL,
+            SYS_CAP_CLOSE, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL,
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
         ],
         audit: false,
@@ -1314,7 +1354,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // prints is what the installer answered. Its stat is a `Node` op beneath
     // its root directory, so it lists no Domain `READ` op.
     ImageProfile {
-        image: "PKG.ELF",
+        image: "AZPKG.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_IPC_CALL,
             SYS_CAP_CLOSE, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
@@ -1397,7 +1437,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // join the PTP group, send, receive; `NET_GETIP` for the
     // address its clock identity is made of), or the NIC queue its row grants:
     // the two ring regions it makes (`SYS_MO_CREATE`, `SYS_MO_MAP`; closed
-    // with the queue, `SYS_CAP_CLOSE`), the attach, the transmit kick, the
+    // with the queue, `SYS_CAP_CLOSE`), the attach, its PTP group (`QUEUE_NICQ_FILTER`), the transmit kick, the
     // detach when it lets the queue go, and the wait on the receive ring
     // (`SYS_FUTEX_WAIT`). Each measurement is one call on the kernel's
     // `clock` interface (`SYS_IPC_CALL` through the endpoint `SYS_CAP_INFO`
@@ -1414,7 +1454,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ops: inv_ops![MEMOBJ_ACQUIRE, 
             LOG_CONSOLE_WRITE, DOMAIN_UPTIME, DOMAIN_PLEDGE,
             NET_DGRAM, NET_GETIP, NET_SENDTO,
-            QUEUE_NICQ_ATTACH, QUEUE_NICQ_KICK, QUEUE_NICQ_DETACH,
+            QUEUE_NICQ_ATTACH, QUEUE_NICQ_KICK, QUEUE_NICQ_FILTER, QUEUE_NICQ_DETACH,
         ],
         ifaces: &[azos_devif::key::CLOCK],
     },
@@ -1535,7 +1575,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // message goes in a one-page memory object made for the call
     // (`SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP`; `azos_libsys::dev::keys_sign`).
     // `DOMAIN_LABEL` is the pipes' lock owner. `SYS_SLEEP_UNTIL`
-    // is the loop's pause. One port, made at start (`DOMAIN_CREATE_PORT`) and
+    // is the loop's pause, `SYS_YIELD` the wait of the lock over the logins view. One port, made at start (`DOMAIN_CREATE_PORT`) and
     // bound to the Domain's memory pressure (`PORT_BIND`), is drained
     // (`PORT_POLL`) where the allocator is about to map a block, to give its
     // quarantine back first; it is never destroyed. No device,
@@ -1544,7 +1584,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "SSHD.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL,
+            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
             SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_IPC_CALL,
             SYS_SPAWN_EX, SYS_STOP,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
@@ -1769,7 +1809,7 @@ mod riscv64_image_table {
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 pub use riscv64_image_table::{COMPMGR_LAYOUT, IMAGE_SHA256};
 #[cfg(all(target_arch = "riscv64", target_os = "none", feature = "sysimage"))]
-use riscv64_image_table::SYSIMAGE_SHA256;
+use riscv64_image_table::{STDIMAGE_SHA256, SYSIMAGE_SHA256};
 #[cfg(not(all(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
 include!(concat!(env!("AZOS_OUT"), "/build/image_hashes.rs")); // host builds: the riscv64 (QEMU) table
 // Host builds (`cargo test` on aarch64-apple-darwin, `target_arch =
@@ -1784,13 +1824,10 @@ include!(concat!(env!("AZOS_OUT"), "/build/image_hashes.rs")); // host builds: t
 // preserves the ENTIRE pre-existing host behavior (the `include!` was
 // unconditional before this task).
 //
-// **One aarch64 table per translation granule.** A user image is linked for
-// one page size (`-z max-page-size`: lld starts each segment on a page of
-// it) and the 16/64 KiB builds come from
-// `make AARCH64_PAGE_SIZE=16384|65536`, into their own directory and table.
-// The kernel binds the table of the granule it was built for, so an image
-// linked for another page size is refused by digest rather than loaded with
-// segment boundaries that do not fall on its pages.
+// **One aarch64 table per translation granule.** One user image runs on every
+// granule, but the kernel binds the images of its own configuration, and a
+// 16/64 KiB build is another one: `make AARCH64_PAGE_SIZE=16384|65536`, into
+// its own directory and table.
 //
 // The granule selection sits inside a module that only exists on bare-metal
 // aarch64, so the host crates that `#[path]`-pull this file (and declare no
@@ -1807,7 +1844,7 @@ mod aarch64_image_table {
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub use aarch64_image_table::{COMPMGR_LAYOUT, IMAGE_SHA256};
 #[cfg(all(target_arch = "aarch64", target_os = "none", feature = "sysimage"))]
-use aarch64_image_table::SYSIMAGE_SHA256;
+use aarch64_image_table::{STDIMAGE_SHA256, SYSIMAGE_SHA256};
 
 // **x86_64: its own table** (`make $AZOS_OUT/build/image_hashes_x86_64.rs`, from the
 // `$AZOS_OUT/build/x86_64/*.elf` the x86_64 disk images carry), for the same reason the
@@ -1821,7 +1858,7 @@ mod x86_64_image_table {
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
 pub use x86_64_image_table::{COMPMGR_LAYOUT, IMAGE_SHA256};
 #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sysimage"))]
-use x86_64_image_table::SYSIMAGE_SHA256;
+use x86_64_image_table::{STDIMAGE_SHA256, SYSIMAGE_SHA256};
 
 // ── Third-party images (`make lxthreads`, `make relibc`) ─────────────────────
 //
@@ -1991,17 +2028,17 @@ pub fn image_digest(elf: &[u8]) -> [u8; 32] {
     sha256::sha256(elf)
 }
 
-/// The SHA-256 the build compiled in for SYSIMG.ELF, the sealed system image
-/// (Kconfig SHARED_SYSIMAGE); `None` when the build has none. Never a
-/// program's digest: no exec site finds a profile for it.
-/// Only a `sysimage` build reads the table's constant: a table made before it
-/// existed still builds every other kernel.
-pub fn sysimage_digest() -> Option<[u8; 32]> {
+/// The SHA-256 the build compiled in for SYSIMG.ELF and STDIMG.ELF, the sealed
+/// system images (Kconfig SHARED_SYSIMAGE); `None` for one the build has not.
+/// Never a program's digest: no exec site finds a profile for it.
+/// Only a `sysimage` build reads the table's constants: a table made before them
+/// still builds every other kernel.
+pub fn sysimage_digests() -> [Option<[u8; 32]>; 2] {
     #[cfg(all(feature = "sysimage", target_os = "none"))]
-    let digest = SYSIMAGE_SHA256;
+    let digests = [SYSIMAGE_SHA256, STDIMAGE_SHA256];
     #[cfg(not(all(feature = "sysimage", target_os = "none")))]
-    let digest = None;
-    digest
+    let digests = [None, None];
+    digests
 }
 
 /// The profile of the image whose bytes have SHA-256 `digest`, or `None` when

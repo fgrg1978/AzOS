@@ -233,19 +233,6 @@ index edfd609..00eb8c4 100644
  const SEPARATOR: char = ':';
  
  /// cbindgen:ignore
-diff --git a/src/header/limits/mod.rs b/src/header/limits/mod.rs
-index cfc5a32..28549a9 100644
---- a/src/header/limits/mod.rs
-+++ b/src/header/limits/mod.rs
-@@ -77,7 +77,7 @@ pub const LLONG_MIN: c_longlong = -LLONG_MAX - 1;
- 
- // TODO: 4096 for most architectures as determined by a quick grep of musl's source; need a better
- // way to determine it for other archs or to hard code a value.
--#[cfg(target_os = "linux")]
-+#[cfg(any(target_os = "linux", target_os = "azos"))]
- pub const PAGE_SIZE: usize = 4096;
- 
- // These POSIX symbols must have these values regardless of OS
 diff --git a/src/header/netdb/mod.rs b/src/header/netdb/mod.rs
 index 315a063..3f482ae 100644
 --- a/src/header/netdb/mod.rs

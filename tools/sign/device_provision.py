@@ -6,7 +6,7 @@
 The kernel binds a signed CONFIG.INI to ONE device and refuses an older one
 (CONFIG.SIG format v2, `crates/core/topology/src/verify.rs`). Both facts live
 in a reserved sector past the end of the FAT32 volume
-(`kernel/src/reserved_tail.rs`: the last TAIL_SECTORS = 8 sectors of
+(`kernel/src/reserved_tail.rs`: the last TAIL_SECTORS sectors of
 the medium, or the AzOS records partition of a GPT medium,
 `tools/image/azos_records.py`; `DEVICE` = 2 is the sector this tool touches),
 which the USB mass-storage export cannot address:
@@ -57,9 +57,9 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402,F401  (every tools/ module directory on sys.path)
-from azos_records import SECTOR, records_start  # noqa: E402
+from azos_records import (  # noqa: E402
+    DEVICE_COPIES, FLOOR_COPY, SECTOR, TAIL_SECTORS, change_pair, read_pair, records_start, write_pair)
 
-DEVICE_SECTOR = 2
 # `crates/core/topology/src/first_user.rs`: sealed with the board seed, so it is kept, not written, here.
 FIRST_USER_AT = 128
 FIRST_USER_BYTES = 92
@@ -87,11 +87,10 @@ def decode(sector: bytes):
 def read_record(image: str):
     """The `(device_id, floor)` on `image`, or None. For gen_config_sig.py."""
     with open(image, "rb") as f:
-        f.seek((records_start(image) + DEVICE_SECTOR) * SECTOR)
-        return decode(f.read(SECTOR))
+        cur = read_pair(f, records_start(image), DEVICE_COPIES)
+    return decode(cur[0]) if cur else None
 
 
-TAIL_SECTORS = 8
 MARKS_MAGIC = b"KPIX"
 MARKS_VERSION = 3
 MARKS_DIGEST = 8
@@ -117,9 +116,9 @@ def marks_bank(sectors: int, gen: int = 1) -> bytes:
 
 def marks_first(index_sectors: int, topo_sector: int):
     """The first tail sector of the marks, or None when the banks would reach
-    the device record or the topology floor."""
+    the device record or the topology floor, their second copies included."""
     first = TAIL_SECTORS - 2 * index_sectors
-    if not 1 <= index_sectors <= 2 or first <= max(DEVICE_SECTOR, topo_sector):
+    if not 1 <= index_sectors <= 2 or not 3 <= topo_sector <= 7 or first <= FLOOR_COPY:
         return None
     return first
 
@@ -141,8 +140,8 @@ def read_topo_floor(image: str, sector: int = 3):
     """The topology counter floor on `image` (`device_record.rs`
     `topo_floor_decode`), or None for no valid record."""
     with open(image, "rb") as f:
-        f.seek((records_start(image) + sector) * SECTOR)
-        s = f.read(SECTOR)
+        cur = read_pair(f, records_start(image), (sector, FLOOR_COPY))
+    s = cur[0] if cur else b""
     if len(s) < TOPO_RECORD_BYTES or s[:4] != TOPO_MAGIC or s[4] != 1:
         return None
     body = s[:TOPO_RECORD_BYTES - 4]
@@ -155,6 +154,12 @@ def topo_floor_record(floor: int) -> bytes:
     """`device_record.rs` `topo_floor_encode`."""
     body = TOPO_MAGIC + bytes([1]) + struct.pack("<Q", floor)
     return body + hashlib.sha256(body).digest()[:4]
+
+
+def write_topo_floor(f, start: int, sector: int, floor: int) -> None:
+    """Both copies hold `floor`; the accounts and the operator's record beside it stay."""
+    new = topo_floor_record(floor)
+    change_pair(f, start, (sector, FLOOR_COPY), lambda s: new + s[len(new):])
 
 
 def main() -> int:
@@ -181,8 +186,8 @@ def main() -> int:
     # Never the link key, the entropy seed, the device record or the topology floor.
     first = marks_first(a.index_sectors, a.topo_sector)
     if first is None and not a.show:
-        print(f"--index-sectors {a.index_sectors} would reach tail sector {max(DEVICE_SECTOR, a.topo_sector)} "
-              f"(the device record or the topology floor): refused", file=sys.stderr)
+        print(f"--index-sectors {a.index_sectors} (1 or 2) or --topo-sector {a.topo_sector} (3 to 7) is out of range: "
+              f"refused", file=sys.stderr)
         return 2
     if a.clear_index_marks:
         start = records_start(a.image, check_fat=True)
@@ -193,9 +198,13 @@ def main() -> int:
     if a.clear_accounts:
         start = records_start(a.image, check_fat=True)
         with open(a.image, "r+b") as f:
-            f.seek((start + a.topo_sector) * SECTOR + ACCOUNTS_AT)
-            f.write(b"\0" * ACCOUNTS_BYTES)
-        print(f"{a.image}: account record cleared (tail sector {a.topo_sector})")
+            copies = (a.topo_sector, FLOOR_COPY)
+            cur = read_pair(f, start, copies)
+            s = bytearray(cur[0] if cur else SECTOR)
+            s[ACCOUNTS_AT:ACCOUNTS_AT + ACCOUNTS_BYTES] = bytes(ACCOUNTS_BYTES)
+            write_pair(f, start, copies, bytes(s), cur[1] if cur else 0)
+        print(f"{a.image}: account record cleared (tail sectors {copies[0]} and {copies[1]})"
+              + ("" if cur else "; no copy was whole, so the topology counter floor starts again at 0"))
         return 0
     if a.set_topo_floor is not None:
         old = read_topo_floor(a.image, a.topo_sector)
@@ -205,9 +214,8 @@ def main() -> int:
             return 2
         start = records_start(a.image, check_fat=True)
         with open(a.image, "r+b") as f:
-            f.seek((start + a.topo_sector) * SECTOR)
-            f.write(topo_floor_record(a.set_topo_floor))
-        print(f"{a.image}: topology counter floor {a.set_topo_floor} (tail sector {a.topo_sector})")
+            write_topo_floor(f, start, a.topo_sector, a.set_topo_floor)
+        print(f"{a.image}: topology counter floor {a.set_topo_floor} (tail sectors {a.topo_sector} and {FLOOR_COPY})")
         return 0
     if a.show and a.topo_floor:
         f = read_topo_floor(a.image, a.topo_sector)
@@ -234,17 +242,14 @@ def main() -> int:
             print(f"--device-id must be {2 * ID_BYTES} hex digits", file=sys.stderr)
             return 2
     start = records_start(a.image, check_fat=True)
-    lba = start + DEVICE_SECTOR
     with open(a.image, "r+b") as f:
-        f.seek(lba * SECTOR + FIRST_USER_AT)
-        first_user = f.read(FIRST_USER_BYTES)
-        f.seek(lba * SECTOR)
-        f.write(record(dev, 0).ljust(FIRST_USER_AT, b"\0") + first_user.ljust(SECTOR - FIRST_USER_AT, b"\0"))
+        change_pair(f, start, DEVICE_COPIES, lambda s: (
+            record(dev, 0).ljust(FIRST_USER_AT, b"\0") + s[FIRST_USER_AT:FIRST_USER_AT + FIRST_USER_BYTES]))
         write_empty_marks(f, start, first, a.index_sectors)
         if read_topo_floor(a.image, a.topo_sector) is None:
-            f.seek((start + a.topo_sector) * SECTOR)
-            f.write(topo_floor_record(0))
-    print(f"{a.image}: device {dev.hex()} provisioned at sector {lba} (floor 0, empty index marks)")
+            write_topo_floor(f, start, a.topo_sector, 0)
+    print(f"{a.image}: device {dev.hex()} provisioned at sectors {start + DEVICE_COPIES[0]} and "
+          f"{start + DEVICE_COPIES[1]} (floor 0, empty index marks)")
     return 0
 
 

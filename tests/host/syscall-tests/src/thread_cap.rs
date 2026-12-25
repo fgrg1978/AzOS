@@ -118,7 +118,7 @@ fn the_process_id_is_no_handle_of_any_call() {
         assert_eq!(crate::domain_cap::resolve_alert(me, pid), Err(errno(Status::CapStale)), "alert");
     }
     let mut out = SyscallOut::new();
-    assert_eq!(sys_invoke(pid, INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out), errno(Status::CapKind), "invoke");
+    assert_eq!(sys_invoke(pid, INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out), errno(Status::CapStale), "invoke");
     assert!(crate::handlers::sys_close_typed(pid) < 0, "close");
     const NO_CLASS: u64 = 99;
     let own = crate::schedctl::sys_schedctl(0, NO_CLASS, 0, 0, 0, 0);

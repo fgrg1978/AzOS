@@ -104,6 +104,7 @@ name = "azos_term_tests"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "azos_crng",
  "azos_idl",
  "azos_input_wire",
  "azos_login",

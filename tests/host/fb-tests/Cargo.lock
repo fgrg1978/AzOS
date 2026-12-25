@@ -11,6 +11,20 @@ name = "azos_abi"
 version = "1.0.0"
 
 [[package]]
+name = "azos_arch_api"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+ "azos_common",
+ "azos_limits_core",
+ "azos_percpu",
+]
+
+[[package]]
+name = "azos_common"
+version = "0.1.0"
+
+[[package]]
 name = "azos_devif"
 version = "0.1.0"
 dependencies = [
@@ -23,6 +37,7 @@ dependencies = [
 name = "azos_fb"
 version = "0.1.0"
 dependencies = [
+ "azos_arch_api",
  "azos_devif",
  "azos_input_wire",
  "azos_limits_drivers",
@@ -79,6 +94,13 @@ name = "azos_limits_drivers"
 version = "0.1.0"
 dependencies = [
  "azos-config",
+ "azos_limits_core",
+]
+
+[[package]]
+name = "azos_percpu"
+version = "0.1.0"
+dependencies = [
  "azos_limits_core",
 ]
 

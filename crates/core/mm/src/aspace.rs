@@ -90,21 +90,52 @@ impl Space {
     }
 
     /// `obj` was named by a record this call chain just took out. Private: asked twice, it would hand the object out twice.
-    fn orphan(&self, obj: usize) -> Option<Owned> {
+    fn orphan(&mut self, obj: usize) -> Option<Owned> {
         if self.set.naming(obj) != 0 {
             return None;
         }
-        // SAFETY: the records of one space name an object, their lock is held, and the last one is out.
-        unsafe { Owned::adopt(obj) }
+        // SAFETY: the callers read `obj` from a record they took out under this hold, and ask once for it.
+        unsafe { Owned::adopt(self, obj) }
     }
 
     #[inline]
     pub(crate) fn anon_at(&self, va: usize) -> Option<(&Mapping, &AnonObj)> {
         let m = self.set.find(va)?;
-        // SAFETY: a mapping of this set names a live object (above).
-        Some((m, unsafe { anon_obj::get(m.anon_obj()?) }))
+        let obj = m.anon_obj()?;
+        // SAFETY: the name in a record of this space.
+        Some((m, unsafe { anon_obj::get(self, obj) }))
     }
 }
+
+// SAFETY: only the records of one space name an object, and it is freed by who takes the last one out, under the lock whose guard
+// gives the borrow.
+unsafe impl crate::cache::Keeps<AnonObj> for Space {}
+
+/// A group's address-space lock (sched `group::mm_lock`): while its guard lives no other task of the group cuts, maps or
+/// forks the group's space.
+///
+/// # Safety
+/// The lock is held for as long as a value of the type lives, whatever other guards of it are dropped before.
+pub unsafe trait MmLock {}
+
+/// The caller's space's objects stay named for `'a`: [`MmHeld::of`] a guard of [`MmLock`].
+#[derive(Clone, Copy)]
+pub struct MmHeld<'a>(core::marker::PhantomData<&'a ()>);
+
+impl<'a> MmHeld<'a> {
+    pub fn of(_guard: &'a impl MmLock) -> Self {
+        MmHeld(core::marker::PhantomData)
+    }
+
+    /// # Safety
+    /// The caller holds its group's `mm_lock` for `'a`, or the space it works on runs in no task.
+    pub(crate) unsafe fn assume() -> Self {
+        MmHeld(core::marker::PhantomData)
+    }
+}
+
+// SAFETY: made from a guard of the lock that every cut of the space takes, for as long as that guard is borrowed, or by `assume`.
+unsafe impl crate::cache::Keeps<AnonObj> for MmHeld<'_> {}
 
 #[repr(C)]
 pub struct AddressSpace {
@@ -117,7 +148,23 @@ pub struct AddressSpace {
     root: AtomicUsize,
     /// Where the space has the vDSO data page (`azos_abi::vdso::is_vdso_base`).
     vdso: AtomicUsize,
+    /// `[HIGH_FLOOR, high_end)` is the space's high area, and nothing is placed in it below `high_low`. Both 0: none.
+    /// Written before the space runs and under the thread group's layout lock after.
+    high_end: AtomicUsize,
+    high_low: AtomicUsize,
     st: SpinLock<Space>,
+}
+
+/// Where the area above the board's user ceiling begins: past every such ceiling, so an address says by itself which
+/// area it is in.
+pub const HIGH_FLOOR: usize = 1 << 32;
+
+/// The end of a new space's high area: `half_end`, the end of what the machine leaves ring 3, and no address of more than
+/// [`azos_abi::USER_VA_BITS`] bits unless `wide`. 0 (none) when nothing is left above [`HIGH_FLOOR`].
+pub const fn high_end(half_end: usize, wide: bool) -> usize {
+    let narrow = 1 << azos_abi::USER_VA_BITS;
+    let end = if !wide && half_end > narrow { narrow } else { half_end };
+    if end > HIGH_FLOOR { end } else { 0 }
 }
 
 static SPACES: Cache<AddressSpace> = Cache::retained();
@@ -205,6 +252,41 @@ impl SpaceRef {
     #[inline(always)]
     pub(crate) fn stale_seen(self) -> &'static AtomicU64 {
         &tag_obj(self.tag).stale_seen
+    }
+
+    /// Give the space a high area up to `end` ([`high_end`]), before its first thread runs.
+    pub fn open_high(self, end: usize) {
+        let a = tag_obj(self.tag);
+        a.high_end.store(end, Ordering::Relaxed);
+        a.high_low.store(end, Ordering::Relaxed);
+    }
+
+    /// A fork's child: the parent's high area with what is placed in it.
+    pub fn inherit_high(self, parent: SpaceRef) {
+        let (a, p) = (tag_obj(self.tag), tag_obj(parent.tag));
+        a.high_end.store(p.high_end.load(Ordering::Relaxed), Ordering::Relaxed);
+        a.high_low.store(p.high_low.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn high_end(self) -> usize {
+        tag_obj(self.tag).high_end.load(Ordering::Relaxed)
+    }
+
+    /// The lowest address handed out in the high area; its end while nothing is.
+    #[inline]
+    pub fn high_low(self) -> usize {
+        tag_obj(self.tag).high_low.load(Ordering::Relaxed)
+    }
+
+    pub fn set_high_low(self, low: usize) {
+        tag_obj(self.tag).high_low.store(low, Ordering::Relaxed);
+    }
+
+    /// Does `[start, end)` lie in the high area?
+    #[inline]
+    pub fn in_high(self, start: usize, end: usize) -> bool {
+        start >= HIGH_FLOOR && start <= end && end <= self.high_end()
     }
 
     #[inline]
@@ -324,6 +406,8 @@ pub fn create(root: usize) -> Option<SpaceRef> {
             addr_of_mut!((*p).root).write(AtomicUsize::new(0));
             addr_of_mut!((*p).stale_seen).write(AtomicU64::new(0));
             addr_of_mut!((*p).vdso).write(AtomicUsize::new(azos_abi::vdso::VDSO_USER_BASE));
+            addr_of_mut!((*p).high_end).write(AtomicUsize::new(0));
+            addr_of_mut!((*p).high_low).write(AtomicUsize::new(0));
             addr_of_mut!((*p).st).write(SpinLock::new(Space::new()));
             (*p).born.store(true, Ordering::Release);
         }
@@ -332,6 +416,8 @@ pub fn create(root: usize) -> Option<SpaceRef> {
         let _g = (*p).st.lock_irqsave();
         (*p).vdso.store(azos_abi::vdso::VDSO_USER_BASE, Ordering::Relaxed);
         (*p).root.store(root.get(), Ordering::Relaxed);
+        (*p).high_end.store(0, Ordering::Relaxed);
+        (*p).high_low.store(0, Ordering::Relaxed);
         (*p).gen.load(Ordering::Relaxed)
     };
     Some(SpaceRef { root, tag: tag_of(p as usize, gen) })
@@ -340,7 +426,13 @@ pub fn create(root: usize) -> Option<SpaceRef> {
 /// Canary `as-stale-root-canary` (host suites), runtime canary `as-stale-root`
 /// ([`CANARY_STALE_ROOT`]): the records are not dropped, so the next space made
 /// from the object starts with them.
+/// For a space no program ran in: a refused free is the kernel's.
 pub fn destroy(r: SpaceRef) -> crate::vmm::CpuMask {
+    destroy_of(r, crate::pmm::Books::Kernel)
+}
+
+/// [`destroy`] of a space the program of `books` ran in.
+pub fn destroy_of(r: SpaceRef, books: crate::pmm::Books) -> crate::vmm::CpuMask {
     if !cfg!(feature = "as-stale-root-canary") && !CANARY_STALE_ROOT.load(Ordering::Relaxed) {
         crate::pager::forget(r);
     }
@@ -352,5 +444,5 @@ pub fn destroy(r: SpaceRef) -> crate::vmm::CpuMask {
     }
     // SAFETY: the object came from this cache and is no space any more.
     unsafe { SPACES.free(a as *const AddressSpace as *mut AddressSpace) };
-    crate::vmm::destroy_user_pagetable(r.root())
+    crate::vmm::destroy_user_pagetable_of(r.root(), books)
 }

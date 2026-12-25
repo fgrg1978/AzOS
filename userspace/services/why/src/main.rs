@@ -20,6 +20,7 @@
 //!
 //! `crash` reads dump files under the row's `/fat`. `woke` maps `inspect.public`,
 //! plus `inspect.admin` when it needs task ids. Neither calls the decision server.
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -92,7 +93,7 @@ impl crash::Dumps for DirDumps {
 
 /// Endpoint capability `n` on this row. The local server comes first, then the peer's proxy.
 fn find_endpoint(n: usize) -> Option<sys::HandleWord> {
-    (0..16u32)
+    (0..azos_limits::IPC_ENDPOINTS as u32)
         .filter_map(|i| sys::caps::find::<sys::targets::Endpoint>(i).ok().map(|h| h.raw()))
         .nth(n)
 }
@@ -116,8 +117,7 @@ fn woke_main(args: &[&[u8]], remote: bool) -> ExitCode {
     };
     // Without the admin region the log has no task IDs.
     let admin = sys::inspect_map(azos_abi::cap::SHM_INSPECT_ADMIN).ok();
-    // SAFETY: read-only mappings held for the life of the task; the reader only loads.
-    let Ok(mut view) = (unsafe { azos_inspect_lib::Inspector::from_mapped(public, admin) }) else {
+    let Ok(mut view) = azos_inspect_lib::Inspector::from_words(public, admin) else {
         let _ = write!(err, "why: the region is not a tree this build reads\n");
         return ExitCode::from(1);
     };

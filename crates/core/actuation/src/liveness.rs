@@ -189,6 +189,70 @@ pub fn act(v: Verdict, cut_dead_flight: bool) -> Act {
     }
 }
 
+/// The loops have beaten without a stall since `calm_since` (a real count, never 0) for at least `calm` ticks.
+#[inline]
+pub fn calm_enough(calm_since: u64, now: u64, calm: u64) -> bool {
+    cfg!(feature = "land-cancel-uncalm-canary") || now.saturating_sub(calm_since) >= calm
+}
+
+/// The pilot's deliberate gesture, from the three stick offsets (microseconds from centre, -500..=500): roll full right, pitch full back, yaw full left, each past 90 %.
+#[inline]
+pub fn land_cancel_sticks(roll: i32, pitch: i32, yaw: i32) -> bool {
+    const FULL: i32 = 450;
+    roll >= FULL && pitch <= -FULL && yaw <= -FULL
+}
+
+/// Holding the gesture: `since` is when it first held (0 = not holding). Returns the new `since` and whether it has held for `need` ticks. Any tick it does not hold starts over.
+#[inline]
+pub fn gesture_hold(since: u64, held: bool, now: u64, need: u64) -> (u64, bool) {
+    if !held {
+        return (0, false);
+    }
+    let since = if since == 0 { now.max(1) } else { since };
+    #[cfg(feature = "land-cancel-no-hold-canary")]
+    {
+        let _ = need;
+        return (since, true);
+    }
+    #[cfg(not(feature = "land-cancel-no-hold-canary"))]
+    (since, now.saturating_sub(since) >= need)
+}
+
+/// The pilot's cancel of a stall landing: the held gesture arms it, and the controls change hands only once the sticks match what the landing holds.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Cancel {
+    since: u64,
+    armed: bool,
+}
+
+/// What one flight tick sees of the pilot and the loops.
+#[derive(Clone, Copy)]
+pub struct Pilot {
+    /// The loops have beaten without a stall for the calm time.
+    pub calm: bool,
+    /// A receiver frame no older than the freshness bound, not a failsafe frame.
+    pub fresh: bool,
+    pub gesture: bool,
+    /// Roll, pitch and yaw at centre and the throttle where the landing holds it.
+    pub matched: bool,
+}
+
+/// One tick. Returns the new state and whether the controls go to the pilot now. Losing calm or the link starts over; a gesture that arms the cancel hands nothing over, because its own sticks are at full deflection.
+pub fn cancel_step(c: Cancel, p: Pilot, now: u64, need: u64) -> (Cancel, bool) {
+    if !p.calm || !p.fresh {
+        return (Cancel::default(), false);
+    }
+    if c.armed {
+        #[cfg(feature = "land-cancel-uncentred-canary")]
+        let matched = true;
+        #[cfg(not(feature = "land-cancel-uncentred-canary"))]
+        let matched = p.matched;
+        return if matched { (Cancel::default(), true) } else { (c, false) };
+    }
+    let (since, fire) = gesture_hold(c.since, p.gesture, now, need);
+    (Cancel { since, armed: fire }, false)
+}
+
 impl Feed {
     pub const fn new() -> Self {
         Self {

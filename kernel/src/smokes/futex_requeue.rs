@@ -125,7 +125,7 @@ fn look_task(_: usize) {
             0
         })();
         azos_sched::scheduler::set_current_user_info(satp, None, 0);
-        azos_sched::process::destroy_user_address_space(space);
+        azos_sched::process::destroy_user_address_space(space, azos_mm::pmm::Books::Kernel);
         Ok::<u32, u32>(r)
     })();
     LOOK_VERDICT.store(verdict.unwrap_or_else(|e| e), Ordering::Release);

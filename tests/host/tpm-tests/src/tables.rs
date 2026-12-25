@@ -74,6 +74,26 @@ fn tpm2_table_selects_the_interface() {
 }
 
 #[test]
+fn log_area_needs_long_table() {
+    let with_log = |len: usize, base: u64, bytes: u32| {
+        let mut t = table(7, 0xFED4_0040);
+        t.resize(len, 0);
+        t[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        if len >= 76 {
+            t[64..68].copy_from_slice(&bytes.to_le_bytes());
+            t[68..76].copy_from_slice(&base.to_le_bytes());
+        }
+        t[9] = 0;
+        t[9] = 0u8.wrapping_sub(t.iter().fold(0u8, |a, b| a.wrapping_add(*b)));
+        Tpm2Table::parse(&t).unwrap().log
+    };
+    assert_eq!(with_log(76, 0x7FE0_0000, 0x1_0000), Some((0x7FE0_0000, 0x1_0000)));
+    for (len, base, bytes) in [(52, 1, 1), (75, 1, 1), (76, 0, 0x1_0000), (76, 0x7FE0_0000, 0), (76, u64::MAX, 2)] {
+        assert_eq!(with_log(len, base, bytes), None, "{len} {base:#x} {bytes}");
+    }
+}
+
+#[test]
 fn tpm2_table_rejects_bad_tables() {
     let good = table(6, 0);
     let mut sig = good.clone();
@@ -154,23 +174,41 @@ fn release_policy_matches_wire_vectors() {
 #[test]
 fn approval_requires_exact_record() {
     use azos_tpm::approval::*;
-    let a = Approval { epoch: NO_EPOCH, image_id: [0x12; 32], signature: [0x34; 64] };
-    let bytes = a.to_bytes();
-    assert_eq!(&bytes[..12], b"TPOL\x01\0\0\0\xff\xff\xff\xff");
+    let mut a = Approval::new(NO_EPOCH, [0x12; 32], &[[0x56; 32], [0x78; 32]]).unwrap();
+    a.signature = [0x34; 64];
+    let full = a.to_bytes();
+    let bytes = &full[..a.wire_len()];
+    assert_eq!(bytes.len(), HEAD_BYTES + 64);
+    assert_eq!(&bytes[..12], b"TPOL\x02\0\x02\0\xff\xff\xff\xff");
     assert_eq!(&bytes[12..44], &a.image_id);
-    assert_eq!(&bytes[44..], &a.signature);
-    assert_eq!(Approval::parse(&bytes), Ok(a));
+    assert_eq!(&bytes[44..108], &a.signature);
+    assert_eq!(a.boot_code(), &[[0x56; 32], [0x78; 32]]);
+    assert_eq!(Approval::parse(bytes), Ok(a));
     assert_eq!(a.floor_epoch(), None);
-    let mut epoch = bytes;
+    let mut epoch = bytes.to_vec();
     epoch[8..12].copy_from_slice(&64u32.to_le_bytes());
     assert_eq!(Approval::parse(&epoch).unwrap().floor_epoch(), Some(64));
     epoch[8] += 1;
     assert_eq!(Approval::parse(&epoch), Err(Error::BadApproval));
-    assert_eq!(Approval::parse(&bytes[..BYTES - 1]), Err(Error::Malformed));
-    assert_eq!(Approval::parse(&[0; BYTES + 1]), Err(Error::Malformed));
+    assert_eq!(Approval::parse(&full[..HEAD_BYTES + 32]), Err(Error::Malformed), "a count past the bytes");
+    assert_eq!(Approval::parse(&full), Err(Error::Malformed), "a count short of the bytes");
+    assert_eq!(Approval::parse(&[0; MAX_BYTES + 1]), Err(Error::Malformed));
     for field in [0, 4, 6] {
-        let mut bad = bytes;
+        let mut bad = bytes.to_vec();
         bad[field] ^= 1;
         assert_eq!(Approval::parse(&bad), Err(Error::Malformed));
     }
+}
+
+#[test]
+fn device_tree_tis_mmio_node() {
+    use azos_tpm::mmio::{dt_node, DtNode};
+    // QEMU's tpm-tis-device on the virt machines: one compatible, five locality pages.
+    assert_eq!(dt_node(b"tcg,tpm-tis-mmio\0", 0x0c00_0000, 0x5000), DtNode::Window(0x0c00_0000));
+    assert_eq!(dt_node(b"vendor,tpm\0tcg,tpm-tis-mmio\0", 0x1000_0000, 0x1000), DtNode::Window(0x1000_0000));
+    assert_eq!(dt_node(b"tcg,tpm_tis-spi\0", 0x0c00_0000, 0x5000), DtNode::Other);
+    assert_eq!(dt_node(b"tcg,tpm-tis-mmio-x\0", 0x0c00_0000, 0x5000), DtNode::Other);
+    assert_eq!(dt_node(b"tcg,tpm-tis-mmio\0", 0x0c00_0800, 0x5000), DtNode::Unusable);
+    assert_eq!(dt_node(b"tcg,tpm-tis-mmio\0", 0x0c00_0000, 0xFFF), DtNode::Unusable);
+    assert_eq!(dt_node(b"tcg,tpm-tis-mmio\0", u64::MAX & !0xFFF, 0x1000), DtNode::Unusable);
 }

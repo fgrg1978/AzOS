@@ -59,6 +59,8 @@ mod domain_receipts;
 #[cfg(test)]
 mod domain_nodump;
 #[cfg(test)]
+mod domain_objects;
+#[cfg(test)]
 mod cpu_share_tests;
 
 // The rule a copy helper applies to a task with no user page table: a kernel
@@ -2508,6 +2510,8 @@ mod foreign_dyn;
 mod sysimage_walk;
 #[cfg(test)]
 mod relro_tests;
+#[cfg(test)]
+mod zero_run_tests;
 #[cfg(test)]
 #[path = "../../../../crates/core/sched/src/aslr.rs"]
 mod aslr;

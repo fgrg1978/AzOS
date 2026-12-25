@@ -8,6 +8,7 @@
 #[test]
 fn rt_block_entries_refused() {
     use super::queued_blocks::{device, done as end_scene, scene};
+    use super::super::block_guards::part;
     use azos_drv_block::blkdev::raw_queued;
     use azos_ipc::io_ring::{OP_BLOCK_READ, OP_BLOCK_WRITE};
     if !azos_limits::IORING_ASYNC { return; }
@@ -29,8 +30,8 @@ fn rt_block_entries_refused() {
     scene();
     let (s, pt) = ring3();
     let (cap, _va, ring) = create(pt);
-    grant_dev(s.tid, azos_devif::key::BLOCK, 1, CapPerms::RW);
-    let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: 1, param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
+    grant_dev(s.tid, azos_devif::key::BLOCK, part(0), CapPerms::RW);
+    let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: part(0), param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
     let refused = Status::RtProxy.to_syscall_ret() as i32;
     let thread = 0x0B5E_0002;
     let _rt = Realtime(vec![s.tid, thread]);

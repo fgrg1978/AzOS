@@ -117,6 +117,7 @@ pub fn refusal_code(e: azos_caps::cap::CapError, otherwise: i64) -> i64 {
 
 const _: () = {
     assert!(azos_common::devgen::KEY_MOTOR == azos_devif::key::MOTOR);
+    assert!(azos_common::devgen::KEY_BLOCK == azos_devif::key::BLOCK);
 };
 
 /// Is op `op` of interface `key` an effect behind the effect gate, so that
@@ -151,6 +152,7 @@ const HOSTED: &[Hosted] = {
         hosted!(k::ENTROPY, EntropyIdl, crate::entropy::Server),
         hosted!(k::LINK_KEY, LinkKeyIdl, crate::link_key::Server),
         hosted!(k::POWER, PowerIdl, crate::power::Server),
+        hosted!(k::ENERGY_POLICY, EnergyPolicyIdl, crate::power::Server),
         hosted!(k::POWER_ASSERT, PowerAssertIdl, crate::power_assert::Server),
         hosted!(k::FLIGHT, FlightIdl, crate::families::FlightServer),
         hosted!(k::BEHAVIOR, BehaviorIdl, crate::families::BehaviorServer),

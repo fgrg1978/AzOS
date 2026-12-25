@@ -6,13 +6,15 @@
 use super::*;
 use azos_decision::{ProvenanceRecord, Rule, Verdict, PROVENANCE_SIZE};
 use azos_idl::{Cap, MsgDesc, Transport};
+use azos_packages::service::REQUEST_MAX;
 use azos_packages::update::{FileHandle, IoErr, Source, Store, NAME_BUF};
 use azos_packages::{
     id_words, step, step_name, status, FetchErr, Packages, PackagesClient, PackagesIdl, PkgMem, Read, Remote, Service,
     VolErr, Volume, Work,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 #[derive(Default)]
 pub struct MemVol {
@@ -37,6 +39,29 @@ pub struct MemVol {
     pub unlisted_from: Option<usize>,
     /// A file that is there and cannot be read.
     pub unread: Option<Vec<u8>>,
+    /// A request gets no memory.
+    pub no_memory: bool,
+    /// The bytes each request took, and those not given back yet.
+    pub taken: Vec<usize>,
+    pub held: Rc<Cell<usize>>,
+}
+
+/// The memory of a request, counted until it is dropped.
+pub struct Lent {
+    bytes: Vec<u8>,
+    held: Rc<Cell<usize>>,
+}
+
+impl AsMut<[u8]> for Lent {
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.bytes
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        self.held.set(self.held.get() - self.bytes.len());
+    }
 }
 
 impl MemVol {
@@ -55,7 +80,7 @@ impl MemVol {
     pub fn staged(&self) -> Vec<String> {
         self.files
             .keys()
-            .filter(|k| k.starts_with(b"/fat/PKG/") && k.ends_with(b".PKG"))
+            .filter(|k| k.starts_with(b"/fat/PKG/") && k.ends_with(b".AZP"))
             .map(|k| String::from_utf8_lossy(k).into_owned())
             .collect()
     }
@@ -171,8 +196,19 @@ impl Store for Shared<'_> {
 }
 
 impl<'a> Volume for Shared<'a> {
+    type Memory = Lent;
     type Bundle = MemBundle;
     type Reader = Shared<'a>;
+
+    fn memory(&mut self, bytes: usize) -> Option<Lent> {
+        let mut v = self.0.borrow_mut();
+        if v.no_memory {
+            return None;
+        }
+        v.taken.push(bytes);
+        v.held.set(v.held.get() + bytes);
+        Some(Lent { bytes: vec![0; bytes], held: v.held.clone() })
+    }
 
     fn reader(&mut self) -> Shared<'a> {
         Shared(self.0)
@@ -290,7 +326,7 @@ fn install_stages_the_package_and_journals_the_decision() {
     assert_eq!(reply[2], 1, "one row");
     let staged = r.vol.borrow().staged();
     assert_eq!(staged.len(), 1);
-    assert!(staged[0].starts_with("/fat/PKG/") && staged[0].ends_with(".PKG"));
+    assert!(staged[0].starts_with("/fat/PKG/") && staged[0].ends_with(".AZP"));
     assert_eq!(r.vol.borrow().files[staged[0].as_bytes()], bytes, "the whole signed package is what is staged");
     assert!(r.vol.borrow().caps.is_empty(), "the capability is the installer's, and is closed");
     let j = r.vol.borrow().journal();
@@ -429,7 +465,7 @@ fn a_package_whose_name_is_taken_by_another_package_is_staged_elsewhere() {
     let aid = azos_pkg::Package::parse(&attacker).unwrap().id();
     assert_ne!(azos_pkg::Package::parse(&victim).unwrap().id(), aid);
     let hex: String = aid[..4].iter().map(|b| format!("{b:02X}")).collect();
-    let taken = format!("/fat/PKG/{hex}.PKG").into_bytes();
+    let taken = format!("/fat/PKG/{hex}.AZP").into_bytes();
     r.vol.borrow_mut().files.insert(taken.clone(), victim.clone());
 
     let (cap, len) = r.put(1, &attacker);
@@ -443,7 +479,7 @@ fn a_package_whose_name_is_taken_by_another_package_is_staged_elsewhere() {
     assert_eq!(v.files[other.as_bytes()], attacker);
     // Its name is the next four bytes of its id.
     let next: String = aid[4..8].iter().map(|b| format!("{b:02X}")).collect();
-    assert_eq!(*other, format!("/fat/PKG/{next}.PKG"));
+    assert_eq!(*other, format!("/fat/PKG/{next}.AZP"));
     drop(v);
     // A second request for the same package is a duplicate, whichever name it
     // is under, and the journal holds the one install.
@@ -456,7 +492,7 @@ fn a_package_whose_name_is_taken_by_another_package_is_staged_elsewhere() {
     let third = build(&s, &author());
     let tid = azos_pkg::Package::parse(&third).unwrap().id();
     let thex: String = tid[..4].iter().map(|b| format!("{b:02X}")).collect();
-    let tpath = format!("/fat/PKG/{thex}.PKG").into_bytes();
+    let tpath = format!("/fat/PKG/{thex}.AZP").into_bytes();
     r.vol.borrow_mut().files.insert(tpath.clone(), victim.clone());
     r.vol.borrow_mut().fail_append = true;
     let (cap, len) = r.put(3, &third);
@@ -750,7 +786,7 @@ fn files_that_are_not_staged_packages_are_ignored() {
     {
         let mut v = r.vol.borrow_mut();
         v.files.insert(b"/fat/PKG/README.TXT".to_vec(), b"hello".to_vec());
-        v.files.insert(b"/fat/PKG/DEADBEEF.PKG".to_vec(), b"not a package".to_vec());
+        v.files.insert(b"/fat/PKG/DEADBEEF.AZP".to_vec(), b"not a package".to_vec());
         v.files.insert(b"/fat/PKG/deadbeef.pkg".to_vec(), b"x".to_vec());
     }
     assert_eq!(r.service().installed(0), [0; 4]);
@@ -793,17 +829,87 @@ fn the_interface_carries_the_package_as_a_capability() {
     assert!(PackagesIdl::OPS[3].idempotent());
 }
 
-/// The installer's static buffers are resident while it allocates its TLS heap.
+/// Each request of the interface over `r`, by name, with its reply. `id` is a staged package's.
+fn every_request(r: &mut Rig, bytes: &[u8], id: [u64; 4]) -> Vec<(&'static str, [u64; 4])> {
+    let source = || Fake::repository(&[]);
+    let file = azos_packages::staged_file_words(b"00000000.AZP").unwrap();
+    let mut out = Vec::new();
+    let (cap, len) = r.put(90, bytes);
+    out.push(("admit", r.service().admit(cap, len)));
+    let (cap, len) = r.put(91, bytes);
+    out.push(("install", r.service().install(cap, len)));
+    let (cap, len) = r.put(92, bytes);
+    out.push(("update", r.service().update(cap, len)));
+    out.push(("fetch", r.service_with(source()).fetch()));
+    out.push(("fetch_update", r.service_with(source()).fetch_update()));
+    out.push(("refresh", r.service_with(source()).refresh()));
+    out.push(("installed", r.service().installed(0)));
+    out.push(("listed", r.service().listed(0, 0)));
+    out.push(("remove a file", r.service().remove(file)));
+    out.push(("remove", r.service().remove(id)));
+    out
+}
+
+/// A rig with a source and one package staged, and the package's id.
+fn rig_with_one() -> (Rig, Vec<u8>, [u64; 4]) {
+    let mut r = rig();
+    r.vol.borrow_mut().files.insert(b"/fat/PKG/SOURCE.CFG".to_vec(), SOURCE_ROWS.to_vec());
+    let bytes = build(&Spec::acme(), &author());
+    let (cap, len) = r.put(1, &bytes);
+    assert_eq!(r.service().install(cap, len)[0], 0);
+    let id = id_words(&azos_pkg::Package::parse(&bytes).unwrap().id());
+    (r, bytes, id)
+}
+
+#[test]
+fn no_memory_refuses_every_request() {
+    let (mut r, bytes, id) = rig_with_one();
+    let before = r.vol.borrow().files.clone();
+    r.vol.borrow_mut().no_memory = true;
+    for (name, reply) in every_request(&mut r, &bytes, id) {
+        assert_eq!(reply, [status(step::NO_MEMORY, 0), 0, 0, 0], "{name}");
+        assert_eq!(step_name(reply[0]), "not enough memory for the request, nothing changed");
+    }
+    assert!(r.vol.borrow().files == before, "neither the packages nor the journal changed");
+    // The same request is served once there is memory.
+    r.vol.borrow_mut().no_memory = false;
+    assert_eq!(r.service().remove(id)[0], 0);
+    let (cap, len) = r.put(2, &bytes);
+    assert_eq!(r.service().install(cap, len)[0], 0);
+}
+
+#[test]
+fn requests_give_their_memory_back() {
+    let (mut r, bytes, id) = rig_with_one();
+    r.vol.borrow_mut().taken.clear();
+    let replies = every_request(&mut r, &bytes, id);
+    assert_eq!(r.vol.borrow().taken.len(), replies.len(), "each request takes its memory once");
+    assert_eq!(r.vol.borrow().held.get(), 0, "every byte is back when the reply is made");
+    let taken = r.vol.borrow().taken.clone();
+    assert!(taken.iter().all(|&n| n <= REQUEST_MAX), "{taken:?}");
+    let ceiling = azos_packages::service::PKG_BUF;
+    assert_eq!(taken[1], REQUEST_MAX - ceiling + bytes.len(), "an install takes the size of its package, not of the largest");
+    // A length past the ceiling is refused for its length, and takes no more than the ceiling.
+    let (cap, _) = r.put(3, &bytes);
+    assert_eq!(azos_packages::step_of(r.service().install(cap, u32::MAX)[0]), 1);
+    assert_eq!(r.vol.borrow().taken.last(), Some(&REQUEST_MAX));
+    assert_eq!(r.vol.borrow().held.get(), 0);
+}
+
+/// The static buffers, a request's memory and the TLS heap are resident at once.
 #[test]
 fn the_installers_row_budgets_its_working_set() {
     // A small board has neither row (the budget below is then not spent).
     if !azos_topology::builder::PKGD_ROW {
         let topo = azos_topology::default_minimal();
         assert!(topo.find_task(&azos_topology::MaybeStr::from_bytes(b"PKGD.ELF")).is_none());
-        assert!(topo.find_task(&azos_topology::MaybeStr::from_bytes(b"PKG.ELF")).is_none());
+        assert!(topo.find_task(&azos_topology::MaybeStr::from_bytes(b"AZPKG.ELF")).is_none());
         return;
     }
-    let working_set = std::mem::size_of::<Work>() + std::mem::size_of::<Topology<'static>>();
+    assert!(std::mem::size_of::<Work>() <= 32 * 1024, "{} bytes kept between requests", std::mem::size_of::<Work>());
+    let request = azos_topology::builder::PKGD_REQUEST_PAGES as usize * 4096;
+    assert!(request >= REQUEST_MAX, "{request} bytes budgeted for a request, {REQUEST_MAX} taken");
+    let working_set = std::mem::size_of::<Work>() + std::mem::size_of::<Topology<'static>>() + REQUEST_MAX;
     let budget = azos_topology::builder::PKGD_MEM_PAGES as usize * 4096;
     let heap = azos_limits::PKGD_WORK_PAGES * 4096;
     assert!(budget >= working_set + heap, "{budget} bytes budgeted, {working_set} resident and {heap} for TLS");
@@ -827,7 +933,7 @@ fn the_installers_row_budgets_its_working_set() {
     // The boot slots are read, never switched: the switch is the kernel's.
     let ota = caps.iter().find(|c| c.target.as_bytes() == b"ota").expect("the ota status grant");
     assert!(ota.perms.contains(azos_abi::cap::CapPerms::READ) && !ota.perms.contains(azos_abi::cap::CapPerms::WRITE));
-    let tool = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"PKG.ELF")).expect("the tool's row");
+    let tool = topo.find_task(&azos_topology::MaybeStr::from_bytes(b"AZPKG.ELF")).expect("the tool's row");
     // The tool holds the file it installs whole (a memory object it creates),
     // up to the installer's ceiling, beyond its small image. The budget was 32
     // pages and refused any file past ~30 KiB.

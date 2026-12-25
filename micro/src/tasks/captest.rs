@@ -17,6 +17,8 @@ struct Run {
 }
 
 impl abi_cases::Env for Run {
+    const NO_EXCHANGE: isize = -(azos_abi::error::Status::Over as isize);
+
     fn close_typed(&mut self, handle: usize) -> isize {
         sys::syscall(SYS_CAP_CLOSE, [handle, 0, 0, 0, 0, 0])
     }

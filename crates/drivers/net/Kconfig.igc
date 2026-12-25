@@ -5,6 +5,7 @@
 config DRV_IGC
     # cargo-feature: igc
     bool "Intel I225/I226 2.5 GbE Ethernet (igc) over PCIe"
+    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
     default n
     depends on DRV_PCI
     help
@@ -22,7 +23,9 @@ config DRV_IGC
       (10/100/1000/2500) read from STATUS. Receive interrupts come as one
       MSI where the machine routes it (riscv64 AIA IMSIC, aarch64 GICv3 ITS,
       x86_64 local APIC) and are polled otherwise. No offloads, no jumbo
-      frames, no RSS, one queue for every CPU. The register offsets and bit
+      frames, one transmit queue for every CPU, and up to IGC_RX_QUEUES
+      receive queues. The 82576 stamps PTP frames
+      (NET_HW_TIMESTAMP). The register offsets and bit
       fields are checked against the Linux igc and igb headers; booted only
       on QEMU's igb model so far. The I225 needs the PHY power-up and
       packet-buffer setup of a real board, which is not done. n: the driver

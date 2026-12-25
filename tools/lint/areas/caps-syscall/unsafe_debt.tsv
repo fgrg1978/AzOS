@@ -13,7 +13,7 @@ crates/core/syscall/src/name_lease.rs	1
 crates/core/syscall/src/vm.rs	4
 kernel/src/boot/seams.rs	1
 userspace/tests/abichild/src/main.rs	22
-userspace/tests/abichild/src/shared.rs	5
+userspace/tests/abichild/src/shared.rs	4
 userspace/tests/abitest/src/fpu.rs	2
 userspace/tests/abitest/src/main.rs	6
 userspace/tests/abitest/src/memory.rs	3
@@ -22,7 +22,7 @@ userspace/tests/abitest/src/process.rs	1
 userspace/tests/abitest/src/syscall_entry.rs	5
 userspace/tests/abitest/src/threads.rs	10
 userspace/tests/abitest/src/vdso.rs	6
-userspace/tests/captest/src/main.rs	23
+userspace/tests/captest/src/main.rs	22
 userspace/tests/hello/src/main.rs	5
 userspace/tests/syscall_test/src/main.rs	15
 userspace/tests/uhello/src/main.rs	2

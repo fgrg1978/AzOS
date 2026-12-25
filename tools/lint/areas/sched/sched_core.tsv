@@ -139,6 +139,7 @@ rt_core::fn rta_response	fn rta_response(fp: &[FpDecl], i: usize, dl: &[Interf],
 rt_core::fn rta_response_within	fn rta_response_within(fp: &[FpDecl], i: usize, dl: &[Interf], blocking: u64, rounds: u32) -> Option<u64>
 rt_core::fn single_class	fn single_class(explicit: bool, mask: u64, class_of: impl Fn(usize) -> u8) -> Result<(), Refusal>
 rt_core::fn sole_hart_pin	const fn sole_hart_pin(cpu_mask: u64) -> i8
+rt_core::fn starts_here	const fn starts_here(itself: bool, booked_on: usize, me: usize) -> bool
 rt_core::fn stop_pick	const fn stop_pick(running: Option<u32>, queued: Option<u32>) -> StopPick
 rt_core::fn stop_preempts	const fn stop_preempts(cur_exempt: bool, queued_exempt: bool) -> bool
 rt_core::fn tick_interferer	fn tick_interferer(cost_us: u64, freq: u64, hz: u64) -> Interf

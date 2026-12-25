@@ -212,6 +212,36 @@ fn a_full_table_is_not_a_duplicate_task() {
     assert_eq!(topo.push_task(MaybeStr::from_bytes(b"T"), MaybeStr::from_bytes(b"c"), 0, &grants), Err(AdmissionError::TooManyCaps));
 }
 
+/// **A row is read into the free end of the pool.** One that fits takes the last slots; one that runs past the end is refused as a
+/// full pool, whatever a single row may hold, and never written past it.
+/// Mutant `parser-row-past-the-pool`.
+#[test]
+fn row_ends_with_the_pool() {
+    let grant = |t: &'static [u8]| CapSpec { kind: CapKind::Endpoint, perms: CapPerms::WRITE, target: MaybeStr::from_bytes(t), transfer: false, actuator: false, ops: 0 };
+    let text = b"[task.x]\ncaps = [\n    { kind = \"memobj\", target = \"a\", perm = \"r\" },\n    { kind = \"memobj\", target = \"b\", perm = \"rw\" },\n]\n";
+    for (left, want) in [(2, Ok(())), (1, Err(ParseError::Admission(AdmissionError::TooManyCaps)))] {
+        let mut topo = Box::new(Topology::empty());
+        let full = vec![grant(b"endpoint.x"); azos_topology::MAX_CAPS_TOTAL - left];
+        topo.push_task(MaybeStr::from_bytes(b"T"), MaybeStr::from_bytes(b"c"), 0, &full).unwrap();
+        assert_eq!(parse_caps(text, &mut topo), want, "{left} slots left");
+        if want.is_ok() {
+            let row = topo.tasks().iter().find(|t| t.name.as_bytes() == b"x").expect("the row");
+            assert_eq!(topo.caps_of(row).iter().map(|c| c.target.as_bytes()).collect::<Vec<_>>(), [b"a", b"b"]);
+        }
+        let first = topo.tasks().iter().find(|t| t.name.as_bytes() == b"T").expect("the row before");
+        assert_eq!(topo.caps_of(first).len(), full.len());
+    }
+}
+
+/// The parser runs on a program's own stack (`pkgd`), of 16 KiB unless it asks: an array of a row's capabilities in a frame of its
+/// own is most of it.
+/// Mutant `parser-row-on-the-stack`.
+#[test]
+fn no_row_on_the_stack() {
+    const PARSER_RS: &str = include_str!("../../../../crates/core/topology/src/parser.rs");
+    assert!(!PARSER_RS.contains("[CapSpec::empty();"), "a frame of the parser holds a row's capabilities");
+}
+
 #[test]
 fn perm_string_combinations() {
     let caps = b"\

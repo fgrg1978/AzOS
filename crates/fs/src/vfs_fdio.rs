@@ -62,13 +62,13 @@ pub fn fd_streams<const N: usize>(table: &FdTableN<N>, fd: i32) -> bool {
     n.backing.streaming && n.backing.fs.map_or(false, |b| b.device_backed())
 }
 
-/// Backing of the file `fd` names, and whether it was opened for writing. `None` if closed, a pipe or a file whose name is gone.
+/// Backing of the file `fd` names, and whether it may write anywhere in it: a descriptor opened to append may not. `None` if closed, a pipe or a file whose name is gone.
 pub fn fd_file_backing<const N: usize>(table: &FdTableN<N>, fd: i32) -> Option<(InodeBacking, bool)> {
     if fd < 0 || fd as usize >= N { return None; }
     let fd = azos_limits::nospec::array_index_nospec(fd as usize, N);
     let e = &table.fds[fd];
     if !e.in_use || e.inode_idx == NO_IDX || e.inode_idx as usize >= MAX_FILES { return None; }
-    let writes = e.flags & (O_WRONLY | O_RDWR) != 0;
+    let writes = e.flags & (O_WRONLY | O_RDWR) != 0 && e.flags & O_APPEND == 0;
     let backing = FS.lock().inodes[e.inode_idx as usize].backing;
     (backing.key != GONE_KEY).then_some((backing, writes))
 }
@@ -222,10 +222,19 @@ impl Io<'_> {
     /// `len` bytes at `offset` from the backend itself. `None`: it only fills a buffer, and this is not one. Nothing moved.
     fn read_raw(&mut self, b: &dyn FileSystem, backing: &InodeBacking, offset: u64, len: usize) -> Result<Option<usize>, FsErr> {
         match self {
-            Io::To(dst) if backing.ro_stream => {
-                b.read_at_handle(&backing.key, backing.handle, backing.size, offset, &mut dst[..len]).map(Some)
+            Io::To(dst) => {
+                let (key, dst) = (&backing.key, &mut dst[..len]);
+                let whole = if backing.ro_stream {
+                    b.read_at_handle(key, backing.handle, backing.size, offset, dst)
+                } else {
+                    b.read_at(key, offset, dst)
+                };
+                // A bad place fails the call that starts there, not one that has bytes before it.
+                match whole {
+                    Err(FsErr::Io) => b.read_before_error(key, offset, dst),
+                    r => r,
+                }.map(Some)
             }
-            Io::To(dst) => b.read_at(&backing.key, offset, &mut dst[..len]).map(Some),
             Io::Caller(_) if backing.ro_stream => Ok(None),
             Io::From(_) => Err(FsErr::Invalid),
             Io::Caller(m) => b.read_with(&backing.key, offset, len, &mut **m).transpose(),
@@ -302,6 +311,7 @@ fn io_at<const N: usize, G>(
             Place::Cursor => {}
         }
         if streams {
+            t.steps[fd as usize] += 1;
             lent = Some((lone, desc));
             return;
         }
@@ -317,6 +327,7 @@ fn io_at<const N: usize, G>(
         vfs_io(&mut lone, 0, write, io, len)
     };
     with_table(&mut |t| {
+        t.steps[fd as usize] -= 1;
         if moves { t.descs[desc as usize].offset = lone.off(0); }
         // The lent inode reference (no device access).
         fd_free(&mut lone, 0);
@@ -707,6 +718,7 @@ fn vfs_open_inner<const N: usize>(table: &mut FdTableN<N>, path: &[u8], flags: u
         crate::census::add(crate::census::FD, t_fd, crate::census::now());
         return fd;
     }
+    if flags & O_EXCL != 0 { return Err(FsErr::Unsupported); }
     let inode_idx;
     if flags & O_CREAT == 0 {
         inode_idx = try_backend_open(path, floor)?;

@@ -2,7 +2,7 @@
 name = "azos_drv_sensor"
 version = "0.1.0"
 edition = "2021"
-description = "Sensors: INA219, ADS1115, LD19 LiDAR, rangefinders, MIPI CSI-2."
+description = "Sensors: INA219, ADS1115, rangefinders, MIPI CSI-2."
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 
@@ -39,3 +39,6 @@ azos_drv_gpio      = { workspace = true }
 azos_records = { workspace = true }
 azos_time = { workspace = true }
 azos_limits        = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
+
+[lints]
+workspace = true

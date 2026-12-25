@@ -211,9 +211,11 @@ fn check_all_r(obj: &[u8], isa: Isa, ld: &Loaded, resolver: &dyn Fn(&[u8]) -> Op
             (Isa::Aarch64, 257) => assert_eq!(u64le(buf, site), v, "ABS64 at {:#x}", r.off),
             (Isa::Aarch64, 282 | 283) => assert_eq!(a64_imm26(w(0)), pc, "CALL26 at {:#x}", r.off),
             (Isa::Aarch64, 275) => {
-                let pages = ((v & !0xfff) as i64 - (p & !0xfff) as i64) >> 12;
-                assert_eq!(a64_adr(w(0)), pages, "ADRP at {:#x}", r.off);
-                assert_eq!(w(0) >> 31, 1, "ADRP opcode bit");
+                // An ADRP, or in the last two words of a page the ADR of the same page address.
+                let page = v & !0xfff;
+                let at = if w(0) >> 31 == 1 { (p & !0xfff) as i64 + (a64_adr(w(0)) << 12) } else { p as i64 + a64_adr(w(0)) };
+                assert_eq!(at as u64, page, "ADRP at {:#x}", r.off);
+                assert_eq!(w(0) >> 31 == 0, p & 0xfff >= 0xff8, "ADRP or ADR at {:#x}", r.off);
             }
             (Isa::Aarch64, 277) => assert_eq!(a64_imm12(w(0)), v & 0xfff, "ADD_LO12 at {:#x}", r.off),
             (Isa::Aarch64, 278 | 284 | 285 | 286 | 299) => {
@@ -286,6 +288,28 @@ fn aarch64_encoders_match_llvm_mc() {
     assert_eq!(imm14(le32([0x00, 0x00, 0x28, 0x36]), -32768), le32([0x00, 0x00, 0x2c, 0x36]));
     assert_eq!(imm16(le32([0x00, 0x00, 0xa0, 0xd2]), 0x1234), le32([0x80, 0x46, 0xa2, 0xd2]));
     assert_eq!(imm16(le32([0x00, 0x00, 0xe0, 0xf2]), 0xbeef), le32([0xe0, 0xdd, 0xf7, 0xf2]));
+}
+
+/// Cortex-A53 erratum 843419: no ADRP in the last two words of a page, the same page address, and a target out of an ADR's
+/// reach refused.
+///
+/// Canary `adrp-843419-canary`: the ADRP stays.
+#[test]
+fn no_adrp_at_page_end() {
+    use encode::aarch64::*;
+    let insn = 0x9000_0007;
+    let decode = |w: u32, p: u64| if w >> 31 == 1 { (p & !0xfff).wrapping_add_signed(a64_adr(w) << 12) } else { p.wrapping_add_signed(a64_adr(w)) };
+    for p in (0x40_0000u64..0x40_1010).step_by(4) {
+        for v in [0x40_0123, 0x48_0000, 0x38_1fff] {
+            let w = adrp(insn, p, v).unwrap();
+            assert_eq!(decode(w, p), v & !0xfff, "{p:#x} to {v:#x}");
+            assert_eq!(w & 0x1f00_001f, 0x1000_0007, "the register and the class stay");
+            assert_eq!(w >> 31 == 0, matches!(p & 0xfff, 0xff8 | 0xffc), "{p:#x}");
+        }
+    }
+    let far = 0x40_0000 + (3 << 20);
+    assert!(adrp(insn, 0x40_0ff4, far).is_some() && adrp(insn, 0x40_0ff8, far).is_none());
+    assert!(adrp(insn, 0x40_0ff4, 1 << 40).is_none());
 }
 
 // ── whole modules ───────────────────────────────────────────────────────────

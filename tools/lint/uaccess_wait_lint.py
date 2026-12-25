@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Lint: nothing inside a user-copy section (`uaccess::enter()`) waits for another CPU.
+"""Lint: nothing inside a user-copy section (`uaccess::enter()`) waits for another CPU, or sleeps.
 
 The CPU that clears or parks a user page-table word shoots it down and then waits for every open section (`wait_readers`).
 A section that waits for that CPU (a walk that spins on a parked word, a fault-in, a shootdown) is waited on in turn: neither moves.
 So from `enter()` to the end of its block the code may call no waiting walk, and the translations a section uses
 (`resident`, `translate_user_{readable,writable}_nofault`) must never reach one. Wait outside the section and retry.
+The window that lets the kernel reach user memory (`user_access()`: SUM, PAN, SMAP) is opened only inside a section: a task that
+sleeps in it hands the CPU over with user memory open. A closure given to `with_frame` runs in the window and is held to the same.
 
   python3 tools/lint/uaccess_wait_lint.py               check
   python3 tools/lint/uaccess_wait_lint.py --self-test   the lint's own canaries
@@ -21,6 +23,12 @@ WAITS = (
     "translate", "translate_user", "user_leaf", "l0_read", "l1_read", "l1_load", "wait_readers", "wait_out_parked_fault", "settled", "user_frame",
     "user_write_would_be_permitted", "user_exec_is_set", "demand_fault", "tlb_shootdown", "user_shootdown", "shootdown_user_range",
 )
+SLEEPS = ("schedule", "do_schedule", "might_sleep", "might_wait_device", "might_fault", "task_yield", r"task_block\w*", r"(?:wq_)?block_current",
+          r"block_until\w*", r"wait_if\w*", "with_frame", "copy_out", "copy_in")
+WAITS += SLEEPS
+# Opens a window by itself to see lockdep report the switch in it.
+WINDOW_TESTS = ("kernel/src/boot/sched/ktests/user_window.rs",)
+WINDOW = re.compile(r"\.\s*user_access\(\)")
 WALKING = re.compile(r"\bwalking\(")
 WAIT_CALL = re.compile(r"\b(" + "|".join(WAITS) + r")\(")
 SECTION = re.compile(r"\buaccess::enter\(\)|\blet\s+_\w+\s*=\s*enter\(\)")
@@ -104,6 +112,41 @@ def sections(path, src):
     return out
 
 
+def closing(src, p):
+    """The end of the bracket group that opens at `p`."""
+    depth, j = 0, p
+    while j < len(src):
+        if src[j] in "([{":
+            depth += 1
+        elif src[j] in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    return j
+
+
+def windows(path, src):
+    """Every window lies in a section, and no closure that runs in one waits or sleeps."""
+    out = []
+    code = strip(src)
+    inside = [(m.end(), m.end() + len(block_after(code, m.end()))) for m in SECTION.finditer(code)]
+    for w in WINDOW.finditer(code):
+        if not any(a <= w.start() < b for a, b in inside):
+            out.append(f"{path}:{line_of(code, w.start())}: user_access() outside a user-copy section: the task can sleep with user memory open")
+    for m in re.finditer(r"(?<!fn )\bwith_frame\(", code):
+        end = closing(code, m.end() - 1)
+        body, at = code[m.end():end], m.end()
+        name = re.search(r",\s*(\w+)\s*$", body)
+        if name:
+            for d in re.finditer(r"\blet\s+" + name.group(1) + r"\s*=\s*\|[^|]*\|\s*\{", code):
+                at = d.end() - 1
+                body = code[at:closing(code, at)]
+        for w in WAIT_CALL.finditer(body):
+            out.append(f"{path}:{line_of(code, at + w.start())}: {w.group(1)}() in a closure that runs inside a user-copy section")
+    return out
+
+
 def walks(path, src):
     out = []
     code = strip(src)
@@ -132,6 +175,8 @@ def check():
             errs += walks(rel, src)
         if "enter()" in src or "walking(" in src:
             errs += sections(rel, src)
+        if ("user_access()" in src or "with_frame(" in src) and rel not in WINDOW_TESTS:
+            errs += windows(rel, src)
     for rel in NOWAIT:
         if not os.path.exists(os.path.join(ROOT, rel)):
             errs.append(f"{rel}: missing")
@@ -147,6 +192,15 @@ def self_test():
     assert sections("x.rs", good) == [], "the wait after the section is accepted"
     assert sections("x.rs", held) == [], "a comment is not a call"
     assert sections("x.rs", other) != [], "a section of another file is found"
+    sleeps = "fn f() {\n    let _s = enter();\n    task_yield();\n}\n"
+    assert sections("x.rs", sleeps) != [], "a sleep in the section is found"
+    bare = "fn f() {\n    { let _s = enter(); }\n    let _ua = ARCH.user_access();\n}\n"
+    assert windows("x.rs", bare) != [], "a window outside a section is found"
+    assert windows("x.rs", "fn f() {\n    let _s = enter();\n    let _ua = ARCH.user_access();\n}\n") == [], "a window in a section is accepted"
+    assert windows("x.rs", "fn f() {\n    with_frame(pt, va, true, |pa| { schedule(); pa });\n}\n") != [], "a sleeping closure is found"
+    named = "fn f() {\n    let cas = |pa: usize| {\n        schedule();\n    };\n    with_frame(pt, va, true, cas).unwrap_or(1);\n}\n"
+    assert windows("x.rs", named) != [], "a sleeping closure given by name is found"
+    assert windows("x.rs", named.replace("schedule()", "store(pa)")) == [], "a closure that does not wait is accepted"
     assert sections("x.rs", "fn f() { walking(|| look(l1_read(p))); }\n") != [], "a wait in a walking() closure is found"
     assert sections("x.rs", "fn f() { walking(|| look(p)); l1_read(p); }\n") == [], "a wait after it is accepted"
     p = "crates/core/mm/src/vmm_walk.rs"

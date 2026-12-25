@@ -55,6 +55,19 @@ pub const fn pidr2_arch_rev(pidr2: u32) -> u32 {
     (pidr2 >> 4) & 0xF
 }
 
+/// `GICD_PIDR2` of a GICv3 distributor.
+pub const GICD_PIDR2_V3: usize = 0xFFE8;
+
+/// The distributor's revision is one the driver of the controller the device tree named can drive: 2 under the GICv2
+/// driver, 3 or 4 (a GICv4 is a GICv3 to it) under the GICv3 one.
+pub const fn revision_fits(named: u32, rev: u32) -> bool {
+    match named {
+        2 => rev == 2,
+        3 => rev == 3 || rev == 4,
+        _ => false,
+    }
+}
+
 pub const fn itargetsr_offset(intid: u32) -> usize {
     GICD_ITARGETSR0 + intid as usize
 }

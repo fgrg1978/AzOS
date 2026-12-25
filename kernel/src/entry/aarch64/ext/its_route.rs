@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One PCI function's MSI vectors as ITS EventIDs. `prepare` takes a block of LPIs from `LPI_DOMAIN` and issues a fresh MAPD.
 
+#[cfg(not(feature = "hyp-monitor"))]
+use azos_arch::irq::gic::MAX_ITS;
 use azos_irq::{MsiDomain, MsiRange};
 
 use crate::boot::line_handlers;
@@ -10,13 +12,14 @@ use crate::boot::line_handlers;
 struct FirmwareMap {
     rows: alloc::vec::Vec<u8>,
     mask: u32,
-    phandle: u32,
+    /// Of each ITS, by its place in the tree; 0: none, so no row can name it.
+    phandles: [u32; MAX_ITS],
 }
 
 #[cfg(not(feature = "hyp-monitor"))]
 static FIRMWARE_MAP: azos_sync::SpinLock<Option<FirmwareMap>> = azos_sync::SpinLock::new(None);
 
-/// Resolve the PCI host selected by boot and the controller this driver owns.
+/// Resolve the PCI host selected by boot and the ITSes the boot brings up.
 #[cfg(all(feature = "fw-device-tree", not(feature = "hyp-monitor")))]
 pub(crate) fn note_firmware(dtb_pa: usize) {
     if dtb_pa == 0 { return; }
@@ -24,21 +27,25 @@ pub(crate) fn note_firmware(dtb_pa: usize) {
     // SAFETY: this is the firmware DTB already validated during early boot.
     let map = unsafe {
         let Some(host) = azos_dtb::dtb_pci_host(blob) else { return };
-        let (mut bridge, mut its) = (None, None);
+        let (mut bridge, mut its) = (None, [None; MAX_ITS]);
         let mut ambiguous = false;
         if azos_dtb::dtb_devices(blob, &mut |d| {
             if d.pci_host && d.base == host.ecam_base {
                 ambiguous |= bridge.replace(d.dt_node).is_some();
             }
-            if d.base == azos_arch::irq::its::ITS_BASE as u64
-                && d.compatible.split(|&b| b == 0).any(|s| s == b"arm,gic-v3-its") {
-                ambiguous |= its.replace(d.dt_node).is_some();
+            if d.compatible.split(|&b| b == 0).any(|s| s == b"arm,gic-v3-its") {
+                if let Some(i) = (0..MAX_ITS).find(|&i| its_base(i).is_some_and(|b| d.base == b as u64)) {
+                    ambiguous |= its[i].replace(d.dt_node).is_some();
+                }
             }
         }).is_none() || ambiguous { return; }
-        let (Some(bridge), Some(its)) = (bridge, its) else { return };
-        let Some(phandle) = azos_dtb::dtb_node_u32(blob, its, b"phandle")
-            .or_else(|| azos_dtb::dtb_node_u32(blob, its, b"linux,phandle")) else { return };
-        if phandle == 0 { return; }
+        let Some(bridge) = bridge else { return };
+        let phandles = its.map(|node| {
+            let node = node?;
+            azos_dtb::dtb_node_u32(blob, node, b"phandle").or_else(|| azos_dtb::dtb_node_u32(blob, node, b"linux,phandle"))
+        }).map(|p| p.unwrap_or(0));
+        // Two nodes of one phandle would share a row.
+        if phandles.iter().enumerate().any(|(i, &p)| p != 0 && phandles[..i].contains(&p)) { return; }
         let Some(rows) = azos_dtb::dtb_node_prop(blob, bridge, b"msi-map") else { return };
         let mask = match azos_dtb::dtb_node_prop(blob, bridge, b"msi-map-mask") {
             Some(v) => match v.try_into() { Ok(v) => u32::from_be_bytes(v), Err(_) => return },
@@ -47,18 +54,27 @@ pub(crate) fn note_firmware(dtb_pa: usize) {
         let mut copy = alloc::vec::Vec::new();
         if copy.try_reserve_exact(rows.len()).is_err() { return; }
         copy.extend_from_slice(rows);
-        FirmwareMap { rows: copy, mask, phandle }
+        FirmwareMap { rows: copy, mask, phandles }
     };
     *FIRMWARE_MAP.lock() = Some(map);
 }
 
-/// LPIs by their distance from `LPI_INTID_BASE`: a block is a function's consecutive EventIDs. The ITS has one translation frame
-/// for every CPU, so the message address does not depend on one.
+fn its_base(i: usize) -> Option<usize> {
+    azos_arch::irq::gic::its_window(i).map(|w| w.0)
+}
+
+/// LPIs by their distance from `LPI_INTID_BASE`: a block is a function's consecutive EventIDs. One pool for every ITS: they all
+/// raise their LPIs on the boot CPU's redistributor. An ITS has one translation frame for every CPU, so the message address
+/// depends on the ITS, not on the CPU.
 pub(crate) static LPI_DOMAIN: azos_irq::msi_domain::PoolDomain<{ azos_limits::IRQ_MSI_IDS_MAX.div_ceil(64) }> =
     azos_irq::msi_domain::PoolDomain::new(azos_irq::desc::LPI_INTID_FIRST, lpi_target, lpi_quiet);
 
+/// `None` with several ITSes: the address is the function's ([`ItsRoute`]), and no one address serves the pool.
 fn lpi_target(_cpu: u32) -> Option<u64> {
-    Some(azos_arch::irq::its::msi_target(azos_arch::irq::its::ITS_BASE, 0).0)
+    if its_base(1).is_some() {
+        return None;
+    }
+    its_base(0).map(|b| azos_arch::irq::its::msi_target(b, 0).0)
 }
 
 fn lpi_quiet(offset: u32) -> bool {
@@ -71,7 +87,8 @@ pub(crate) fn open_lpi_pool() {
 }
 
 pub(crate) struct ItsRoute {
-    dev: Option<u32>,
+    /// The function's ITS and its DeviceID there.
+    dev: Option<(usize, u32)>,
     /// The block's first LPI offset, kept after the block goes back so `delivered` still reads its counters.
     first: u32,
     count: u32,
@@ -81,26 +98,27 @@ pub(crate) struct ItsRoute {
 impl ItsRoute {
     pub(crate) fn new(bdf: azos_pci::Bdf) -> Self {
         #[cfg(feature = "hyp-monitor")]
-        let dev = Some(bdf.requester_id());
+        let dev = Some((0, bdf.requester_id()));
         #[cfg(not(feature = "hyp-monitor"))]
         let dev = FIRMWARE_MAP.lock().as_ref().and_then(|m| {
-            azos_arch::irq::its::msi_map_device(&m.rows, m.mask, m.phandle, bdf.requester_id())
+            azos_arch::irq::its::msi_map_device(&m.rows, m.mask, &m.phandles, bdf.requester_id())
         });
         Self { dev, first: 0, count: 0, slot: None, held: false }
     }
 
-    /// The ITS slot the function is mapped in, while it is.
+    /// The function's ITS, in the high half, and the slot it is mapped in there, while it is.
     #[cfg(feature = "nvme")]
     pub(crate) fn its_slot(&self) -> Option<u32> {
-        self.slot.map(|s| s as u32)
+        let (which, _) = self.dev?;
+        self.slot.map(|s| (which as u32) << 16 | s as u32)
     }
 
     /// Give the vectors back: the device is unmapped, and the pool holds each LPI until it is not pending and no call of its handler is
     /// inside. A refusal keeps the block taken, so no other function is handed an LPI that may still be raised.
     fn give_back(&mut self) {
-        let Some(slot) = self.slot.take() else { return };
+        let (Some(slot), Some((which, _))) = (self.slot.take(), self.dev) else { return };
         (0..self.count).for_each(|i| line_handlers::unbind(line_handlers::vector_hwirq(self.first + i)));
-        if let Some(Err(e)) = crate::boot_hooks::with_its(|its| its.unmap_device(slot)) {
+        if let Some(Err(e)) = crate::boot_hooks::with_its(which, |its| its.unmap_device(slot)) {
             azos_records::kwarn!("[ITS] teardown refused: {:?}: its LPIs are kept", e);
             self.slot = Some(slot);
             return;
@@ -115,7 +133,7 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
         if !crate::boot_hooks::its_ready() {
             return false;
         }
-        let Some(dev) = self.dev else {
+        let Some((which, dev)) = self.dev else {
             azos_records::kwarn!("[ITS] PCI requester has no firmware MSI route");
             return false;
         };
@@ -125,7 +143,7 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
         };
         (self.first, self.count, self.held) = (block.first, block.count, true);
         let off = block.first;
-        let made = crate::boot_hooks::with_its(|its| {
+        let made = crate::boot_hooks::with_its(which, |its| {
             its.map_events(dev, n as usize, azos_arch::irq::gic::LPI_INTID_BASE + off)
         });
         match made {
@@ -158,7 +176,8 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
         self.give_back();
     }
     fn target(&self, vec: u16) -> (u64, u32) {
-        azos_arch::irq::its::msi_target(azos_arch::irq::its::ITS_BASE, vec as u32)
+        // A route exists only once its ITS is up, so there is a base.
+        azos_arch::irq::its::msi_target(self.dev.and_then(|d| its_base(d.0)).unwrap_or(0), vec as u32)
     }
     fn delivered(&self, vec: u16) -> u64 {
         crate::entry::aarch64::LPI_VECTOR_COUNT
@@ -169,6 +188,60 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
         self.first + vec as u32
     }
 }
+/// The messages of the functions ring 3 drives (`MsiHooks`): one LPI a vector, raised by the function the kernel names and no
+/// other. The ITS takes the DeviceID from the bus, so a function that writes another's EventID raises its own or nothing.
+#[cfg(not(feature = "hyp-monitor"))]
+pub(crate) mod ring3 {
+    use super::*;
+    use azos_arch::irq::gic::LPI_INTID_BASE;
+
+    pub(crate) fn supported() -> bool {
+        crate::boot_hooks::its_ready() && FIRMWARE_MAP.lock().is_some()
+    }
+
+    pub(crate) fn alloc() -> Option<u32> {
+        LPI_DOMAIN.alloc(1, 0).map(|r| r.first)
+    }
+
+    /// An LPI some function may still raise is kept.
+    pub(crate) fn free(vector: u32) {
+        for i in 0..MAX_ITS {
+            if let Some(Err(e)) = crate::boot_hooks::with_its(i, |its| its.unroute(LPI_INTID_BASE + vector)) {
+                azos_records::kwarn!("[ITS] vector {} stays with its function: {:?}", vector, e);
+                return;
+            }
+        }
+        LPI_DOMAIN.free(MsiRange { first: vector, count: 1 });
+    }
+
+    /// The ITS of function `rid` and the DeviceID it knows it by.
+    fn place(rid: u32) -> Option<(usize, u32)> {
+        let map = FIRMWARE_MAP.lock();
+        let m = map.as_ref()?;
+        azos_arch::irq::its::msi_map_device(&m.rows, m.mask, &m.phandles, rid)
+    }
+
+    /// The page `rid` writes its messages to.
+    #[cfg(feature = "iommu-smmuv3")]
+    pub(crate) fn doorbell(rid: u32) -> Option<(u64, usize)> {
+        if !crate::boot_hooks::its_ready() {
+            return None;
+        }
+        let (address, _) = azos_arch::irq::its::msi_target(its_base(place(rid)?.0)?, 0);
+        Some((address & !0xfff, 0x1000))
+    }
+
+    /// Every LPI goes to the boot CPU, whatever CPU the driver runs on. `None` for a caller that names no function.
+    pub(crate) fn message(vector: u32, _cpu: u32, rid: u32) -> Option<(u64, u32)> {
+        if rid == azos_arch_api::MSI_RID_NONE {
+            return None;
+        }
+        let (which, dev) = place(rid)?;
+        let event = crate::boot_hooks::with_its(which, |its| its.route(dev, LPI_INTID_BASE + vector))?.ok()?;
+        its_base(which).map(|b| azos_arch::irq::its::msi_target(b, event))
+    }
+}
+
 /// The gate attaches six as-yet unprogrammed MSI-X functions. Keep all six
 /// mappings live together, then remove them while their message sources are disabled.
 #[cfg(all(feature = "boot-selftests", feature = "its-six-device-probe", not(feature = "hyp-monitor")))]

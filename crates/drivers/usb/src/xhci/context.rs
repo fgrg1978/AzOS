@@ -90,8 +90,11 @@ pub struct EpParams {
     pub interval: u8,
     pub max_esit: u32,
     pub avg_trb_len: u16,
+    /// Transfer ring, or with streams the stream context array and `dcs` clear.
     pub deq: u64,
     pub dcs: bool,
+    /// MaxPStreams: the array has `2^(n + 1)` entries. 0: no streams.
+    pub pstreams: u8,
 }
 
 /// Input control context: bit `n` of `drop`/`add` is DCI `n`. Bit 0 of `add` is the slot.
@@ -124,7 +127,9 @@ pub fn write_ep(buf: &DmaBuf, off: usize, l: &Layout, p: &EpParams) {
     for i in (0..l.size).step_by(4) {
         buf.w32(off + i, 0);
     }
-    buf.w32(off, (p.mult as u32 & 3) << 8 | (p.interval as u32) << 16 | ((p.max_esit >> 16) & 0xff) << 24);
+    // Linear Stream Array: every entry is a transfer ring.
+    let streams = if p.pstreams != 0 { (p.pstreams as u32 & 0x1f) << 10 | 1 << 15 } else { 0 };
+    buf.w32(off, streams | (p.mult as u32 & 3) << 8 | (p.interval as u32) << 16 | ((p.max_esit >> 16) & 0xff) << 24);
     // CErr 3: three bus errors before the endpoint halts.
     buf.w32(off + 4, 3 << 1 | (p.ep_type as u32 & 7) << 3 | (p.burst as u32) << 8 | (p.mps as u32) << 16);
     buf.w64(off + 8, (p.deq & !0xf) | p.dcs as u64);

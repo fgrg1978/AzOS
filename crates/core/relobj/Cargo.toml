@@ -20,3 +20,7 @@ Host-tested by tests/host/azmod-tests and tests/host/lx-loader-tests.
 
 [lints]
 workspace = true
+
+[features]
+# An `adrp` in the last two words of a page keeps its form (Cortex-A53 erratum 843419).
+adrp-843419-canary = []

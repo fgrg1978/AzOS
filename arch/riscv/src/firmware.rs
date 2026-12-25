@@ -16,12 +16,17 @@ pub const EXT_RFENCE: usize = 0x5246_4E43; // "RFNC"
 pub const EXT_HSM: usize = 0x0048_534D; // "HSM"
 pub const EXT_SRST: usize = 0x5352_5354; // "SRST"
 pub const EXT_SUSP: usize = 0x5355_5350; // "SUSP"
+pub const EXT_FWFT: usize = 0x4657_4654; // "FWFT", SBI 3.0
+pub const EXT_DBCN: usize = 0x4442_434E; // "DBCN", SBI 2.0
 /// SBI v0.1. `a0` is the byte. Keeps every register but `a0` and `a1`.
 pub const EXT_LEGACY_PUTCHAR: usize = 0x01;
 
 pub const BASE_GET_SPEC_VERSION: usize = 0;
 pub const BASE_GET_IMPL_ID: usize = 1;
 pub const BASE_GET_IMPL_VERSION: usize = 2;
+pub const BASE_GET_MVENDORID: usize = 4;
+pub const BASE_GET_MARCHID: usize = 5;
+pub const BASE_GET_MIMPID: usize = 6;
 pub const BASE_PROBE_EXTENSION: usize = 3;
 
 pub const TIME_SET_TIMER: usize = 0;
@@ -37,6 +42,13 @@ pub const HSM_HART_STOP: usize = 1;
 pub const HSM_HART_GET_STATUS: usize = 2;
 pub const HSM_HART_SUSPEND: usize = 3;
 
+pub const FWFT_SET: usize = 0;
+pub const FWFT_GET: usize = 1;
+/// Per-hart feature: a misaligned load or store of U-mode traps to S-mode instead of being emulated by the firmware. Off at hart reset.
+pub const FWFT_MISALIGNED_EXC_DELEG: u32 = 0;
+/// Per-hart feature: hardware update of the PTE A and D bits. Off at hart reset, kept across a non-retentive suspend.
+pub const FWFT_PTE_AD_HW_UPDATING: u32 = 4;
+
 pub const ERR_FAILED: isize = -1;
 pub const ERR_NOT_SUPPORTED: isize = -2;
 pub const ERR_INVALID_PARAM: isize = -3;
@@ -50,8 +62,8 @@ pub const SUSP_SYSTEM_SUSPEND: usize = 0;
 /// The only `sleep_type` the spec defines.
 pub const SLEEP_TYPE_SUSPEND_TO_RAM: u32 = 0;
 
-/// `major << 24 | minor`. `SUSP` exists from SBI 2.0.
-pub const fn spec_has_system_suspend(spec_version: usize) -> bool {
+/// `major << 24 | minor`. `SUSP` and `DBCN` exist from SBI 2.0.
+pub const fn spec_has_v2(spec_version: usize) -> bool {
     spec_version >= 2 << 24
 }
 
@@ -73,7 +85,7 @@ pub fn system_suspend_available(
     probe: impl FnOnce() -> usize,
     entry: Option<usize>,
 ) -> Result<(), SystemSuspendMissing> {
-    if !spec_has_system_suspend(spec_version) || probe() == 0 {
+    if !spec_has_v2(spec_version) || probe() == 0 {
         return Err(SystemSuspendMissing::Firmware(ERR_NOT_SUPPORTED));
     }
     entry.map(|_| ()).ok_or(SystemSuspendMissing::ResumeEntry)
@@ -149,9 +161,47 @@ pub fn get_impl_version() -> usize {
 }
 
 
+/// `mvendorid`, `marchid` and `mimpid` of this hart; `None` when the firmware does not answer (the base extension has them since SBI 0.2).
+pub fn core_ids() -> Option<[usize; 3]> {
+    let get = |fid| Some(call(EXT_BASE, fid, 0, 0, 0)).filter(|r| r.error == 0).map(|r| r.value as usize);
+    Some([get(BASE_GET_MVENDORID)?, get(BASE_GET_MARCHID)?, get(BASE_GET_MIMPID)?])
+}
+
+
 pub fn probe_extension(ext_id: usize) -> usize {
     let ret = call(EXT_BASE, BASE_PROBE_EXTENSION, ext_id, 0, 0);
     if ret.error == 0 { ret.value as usize } else { 0 }
+}
+
+
+/// This hart's `feature`, unlocked. 0, or the firmware's error with the feature unchanged. Firmware without FWFT answers `ERR_NOT_SUPPORTED`.
+pub fn fwft_set(feature: u32, value: usize) -> isize {
+    call(EXT_FWFT, FWFT_SET, feature as usize, value, 0).error
+}
+
+pub fn fwft_get(feature: u32) -> Result<usize, isize> {
+    let ret = call(EXT_FWFT, FWFT_GET, feature as usize, 0, 0);
+    if ret.error == 0 { Ok(ret.value as usize) } else { Err(ret.error) }
+}
+
+pub const DBCN_WRITE_BYTE: usize = 2;
+
+/// `DBCN` exists from SBI 2.0.
+pub fn debug_console_available() -> bool {
+    spec_has_v2(get_spec_version()) && probe_extension(EXT_DBCN) != 0
+}
+
+/// One byte to the firmware's console. By value: the calls that take a buffer give the firmware a physical address to read.
+pub fn debug_console_byte(b: u8) {
+    call(EXT_DBCN, DBCN_WRITE_BYTE, b as usize, 0, 0);
+}
+
+pub fn ask_misaligned_delegation() -> isize {
+    fwft_set(FWFT_MISALIGNED_EXC_DELEG, 1)
+}
+
+pub fn ask_pte_ad_update() -> isize {
+    fwft_set(FWFT_PTE_AD_HW_UPDATING, 1)
 }
 
 
@@ -160,8 +210,15 @@ pub fn set_timer(stime_value: u64) {
     call(EXT_TIME, TIME_SET_TIMER, stime_value as usize, 0, 0);
 }
 
-/// SBI takes `mhartid`. `ERR_INVALID_PARAM` if the CPU is unmapped.
+/// SBI takes `mhartid`. `ERR_INVALID_PARAM` if the CPU is unmapped. Not asked where the IMSIC sends IPIs.
 pub fn send_ipi(cpu: usize) -> isize {
+    #[cfg(target_arch = "riscv64")]
+    if crate::ipi::on() {
+        crate::ipi::wake(cpu);
+        return 0;
+    }
+    #[cfg(target_arch = "riscv64")]
+    crate::ipi::FIRMWARE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match azos_percpu::hw_id(cpu) {
         Some(hart) => call(EXT_IPI, IPI_SEND, 1, hart, 0).error,
         None => ERR_INVALID_PARAM,
@@ -170,6 +227,8 @@ pub fn send_ipi(cpu: usize) -> isize {
 
 /// Base `usize::MAX` is every hart. Mask and base are hardware ids.
 pub fn remote_fence_i(hart_mask: usize, hart_mask_base: usize) -> isize {
+    #[cfg(target_arch = "riscv64")]
+    crate::ipi::FIRMWARE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     call(EXT_RFENCE, RFENCE_I, hart_mask, hart_mask_base, 0).error
 }
 
@@ -180,6 +239,8 @@ pub fn remote_sfence_vma(
     start_addr: usize,
     size: usize,
 ) -> isize {
+    #[cfg(target_arch = "riscv64")]
+    crate::ipi::FIRMWARE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     sbi_call(EXT_RFENCE, RFENCE_SFENCE_VMA,
         [hart_mask, hart_mask_base, start_addr, size, 0, 0]).error
 }
@@ -192,6 +253,8 @@ pub fn remote_sfence_vma_asid(
     size: usize,
     asid: usize,
 ) -> isize {
+    #[cfg(target_arch = "riscv64")]
+    crate::ipi::FIRMWARE_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     sbi_call(EXT_RFENCE, RFENCE_SFENCE_VMA_ASID,
         [hart_mask, hart_mask_base, start_addr, size, asid, 0]).error
 }

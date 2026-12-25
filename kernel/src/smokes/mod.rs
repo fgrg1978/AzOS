@@ -181,6 +181,8 @@ pub(crate) mod kernel_half_shared;
 // RAM file systems through the VFS: directories at `/` and `/tmp`, and the bounds.
 #[cfg(feature = "ktest")]
 pub(crate) mod ram_fs;
+#[cfg(feature = "ktest")]
+pub(crate) mod mmio_window;
 // A user device window used as a copy buffer is Fault.
 #[cfg(feature = "ktest")]
 pub(crate) mod uaccess_mmio;
@@ -210,11 +212,19 @@ pub(crate) mod cap_generation;
 pub(crate) mod exec_grant;
 #[cfg(feature = "ktest")]
 mod start_seed;
+// What an image's zeroed pages cost: at launch, at a touch, at a refusal and at the end.
+#[cfg(feature = "ktest")]
+mod zero_run;
+#[cfg(feature = "canary-runtime")]
+mod image_rest;
 #[cfg(feature = "ktest")]
 pub(crate) mod copyout_kernel_ctx;
 // The kernel's call to an endpoint a task serves, and its refusal under a spinlock.
 #[cfg(feature = "ktest")]
 pub(crate) mod kcall;
+// A system suspend asks the ring-3 drivers first.
+#[cfg(any(feature = "ktest", all(feature = "canary-runtime", feature = "system-suspend")))]
+pub(crate) mod suspend_notice;
 // An endpoint changes server under load and no call is lost.
 #[cfg(feature = "ktest")]
 pub(crate) mod ipc_handover;
@@ -361,6 +371,16 @@ pub(crate) fn spawn_system_smokes() {
     azos_sched::task_create_affinity(
         "drv-smoke", ring3_drv_smoke::task, 0, azos_sched::DEFAULT_PRIORITY, 1,
     );
+
+    #[cfg(feature = "canary-runtime")]
+    if canary!("image-rest-run") {
+        azos_sched::task_create("image-rest", image_rest::task, 0, azos_sched::DEFAULT_PRIORITY);
+    }
+
+    #[cfg(all(feature = "canary-runtime", feature = "system-suspend"))]
+    if canary!("suspend-notice-run") {
+        azos_sched::task_create("notice-smoke", suspend_notice::round::task, 0, azos_sched::DEFAULT_PRIORITY);
+    }
 
     #[cfg(feature = "supall-smoke")]
     drv_supervisor::start_supall_smoke();

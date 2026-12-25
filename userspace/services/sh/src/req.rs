@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A shell spawn request, kept in caller-owned contiguous storage.
 
-use azos_abi::{cap::{CapPerms, HandleWord}, ushell::{Move, Role, SPAWN_REQ_SIZE}};
+use azos_abi::{cap::{DirRights, HandleWord}, ushell::{Move, Role, SPAWN_REQ_SIZE}};
 use crate::spawn;
 
 const MAX_MOVES: usize = 32;
@@ -14,7 +14,7 @@ pub const REQUEST_CAPACITY: usize = SPAWN_REQ_SIZE + MAX_MOVES * core::mem::size
 pub enum Lend {
     Handle(HandleWord),
     Terminal(HandleWord),
-    Directory(HandleWord, CapPerms),
+    Directory(HandleWord, DirRights),
 }
 
 pub struct ReqBuilder {
@@ -53,7 +53,7 @@ impl ReqBuilder {
         self.insert(match what {
             Lend::Handle(h) => Move::handle(role, h as u64),
             Lend::Terminal(h) => Move::endpoint(role, h as u64, true),
-            Lend::Directory(h, rights) => Move::handle(role, h as u64).with_perms(rights),
+            Lend::Directory(h, rights) => Move::handle(role, h as u64).with_dir_rights(rights),
         })
     }
 
@@ -77,6 +77,7 @@ pub fn failure_reason(rc: isize) -> &'static [u8] {
         r if r == -(azos_abi::error::Status::CapPerms as isize) => b"a redirection asked for rights the shell does not hold",
         r if r == -(azos_abi::error::Status::CapStale as isize) => b"a redirection's handle is stale",
         r if r == -(azos_abi::error::Status::TableFull as isize) => b"too many handles for the child",
+        r if r == -(azos_abi::error::Status::TooDeep as isize) => b"the folder was lent on too many times",
         r if r == -(azos_abi::error::Status::Invalid as isize) => b"bad request",
         r if r == -(azos_abi::error::Status::Quota as isize) => b"image exceeds its topology memory budget",
         r if r == -(azos_abi::error::Status::NoMemory as isize) => b"no room for the arguments",

@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: host_cfg_row 700
+gate_rows_trap_expected_kernel_fault_model_crypto_ota() {
+host_job mutant_row "entropy: jitter cycles dropped canary" jitter-cycles-dropped
+} # gate rows
+
 # gate-slot: crypto_source_lint_ratchet 10
 gate_rows_crypto_source_lint_ratchet() {
 # One source per crypto primitive (tools/lint/crypto_source_lint.py): outside
@@ -128,6 +134,27 @@ host_job process_random_bench_row "bench: process random slot and rekey"
 # gate-slot: host_cfg_row 680
 gate_rows_crypto_jitter_credit_canary() {
 host_job mutant_row "crypto: jitter credit canary" jitter-no-credit
+host_job mutant_row "ecdh: stack left unscrubbed canary" ecdh-no-stack-scrub
+host_job mutant_row "ecdh: refusal keeps the earlier secret canary" ecdh-refusal-keeps-secret
+host_job mutant_row "ecdh: drop keeps the secret canary" ecdh-drop-keeps-secret
+host_job mutant_row "ecdh: scalar range unchecked canary" ecdh-scalar-unchecked
+host_job mutant_row "ecdh: peer point unchecked canary" ecdh-peer-unchecked
+# On a disk of 4 KiB blocks the backup GPT, or a bare volume, is counted in sectors and looks clear of the records.
+host_job mutant_row "crypto: records tail 4Kn gpt canary" seed-tail-gpt-sectors
+host_job mutant_row "crypto: records tail 4Kn volume canary" seed-tail-fat-sectors
+} # gate rows
+
+# gate-slot: host_cfg_row 685
+gate_rows_nic_mac_canaries() {
+# A NIC without an address: never one shared by two boards or two NICs, never a group address, never one from an unseeded pool.
+host_job mutant_row "nic mac: constant canary" nic-mac-constant
+host_job mutant_row "nic mac: unkeyed canary" nic-mac-unkeyed
+host_job mutant_row "nic mac: one per board canary" nic-mac-one-per-board
+host_job mutant_row "nic mac: group bit canary" nic-mac-group-bit
+host_job mutant_row "nic mac: unseeded draw canary" nic-mac-unseeded-draw
+host_job mutant_row "nic mac: invented address canary" nic-mac-dwmac-invented
+host_job mutant_row "nic mac: lost at a reset canary" nic-mac-given-forgotten
+host_job mutant_row "nic mac: unfinished reset canary" nic-mac-reset-unfinished
 } # gate rows
 
 # gate-slot: host_cfg_row 690
@@ -144,6 +171,8 @@ host_job host_canary_row "seclog: tpm latch canary" seclog-tests canary-hw-latch
 host_job host_canary_row "seclog: sink claim canary" seclog-tests canary-sink-claim-unmarked pass_a_sink_loss_says_whether_the_sink_was_running
 host_job host_canary_row "seclog: tpm readback canary" seclog-tests canary-extend-readback pass_an_extend_the_tpm_took_with_its_answer_lost_is_not_taken_again
 host_job mutant_row "seclog: dropped seal published once canary" seclog-publish-once
+host_job mutant_row "seclog: urgent seal waits for the period canary" seclog-urgent-waits-period
+host_job mutant_row "seclog: urgent budget ignored canary" seclog-urgent-budget-ignored
 host_job mutant_row "tpm: kernel measured by its text canary" tpm-image-text
 host_job mutant_row "tpm: measurement method misnamed canary" tpm-image-how
 host_job mutant_row "tpm: build id measured as the image canary" tpm-image-build
@@ -246,6 +275,9 @@ host_job mutant_row "login: no user opens the console canary" first-user-opens-t
 host_job mutant_row "login: first user with any code canary" first-user-any-code
 host_job mutant_row "login: device code tried without end canary" first-user-code-unlimited
 host_job mutant_row "login: first user not on the medium canary" first-user-unwritten
+host_job mutant_row "login: unconfirmed first user logs in canary" first-user-unconfirmed-used
+host_job mutant_row "login: busy records make a user canary" first-user-busy-not-said
+host_job mutant_row "login: busy records a wrong code canary" logind-busy-is-refused
 host_job mutant_row "login: no user is an open console canary" logind-first-user-is-open
 host_job mutant_row "login: lost first user is nobody yet canary" first-user-lost-is-nobody
 host_job mutant_row "login: no login service opens the console canary" console-open-without-login-service
@@ -272,7 +304,7 @@ gate_rows_entropy_policy_row() {
         printf "  %-26s" "${1}..."
         mkdir -p "$CI_LOG_DIR"
         kbuild "$flags,CONFIG_SECURITY_$posture=y,CONFIG_ENTROPY_UNSEEDED_WAIT_MS=50" &&
-            cp "$KERNEL" "$ENTSEED_RV_KERNEL" && make_disk "$src" && cp "$src" "$disk" ||
+            cp "$KERNEL" "$ENTSEED_RV_KERNEL" && row_disk "$src" "$disk" ||
             { bad; echo "      could not prepare $mode image"; return; }
         par_ready
         entseed_boot riscv64 "$disk" "$log" "$rng" 'Starting scheduler on boot CPU' 240 net
@@ -337,18 +369,12 @@ gate_rows_login_row() {
             tisa=riscv64
             KCONFIG_CONFIG="$cfg" kbuild "qemu" || { bad; echo "      riscv64 kernel (console login) did not build"; return; }
             cp "$KERNEL" "$kimg"
-            if [ ! -f "$AZOS_OUT/build/disk-sh.img.pristine" ]; then
-                rm -f $AZOS_OUT/build/disk-drvbase.img "$AZOS_OUT/build/disk-sh.img"; make_disk "$AZOS_OUT/build/disk-sh.img"
-            fi
-            cp "$AZOS_OUT/build/disk-sh.img.pristine" "$img"
+            row_disk "$AZOS_OUT/build/disk-sh.img" "$img"
         else
             tisa=aarch64
             AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 kernel (console login) did not build"; return; }
             cp "$A64_IMG" "$kimg"
-            if [ ! -f "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" ]; then
-                rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img "$AZOS_OUT/build/disk-aarch64-sh.img"; make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
-            fi
-            cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
+            row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
         fi
         # The board seed of this copy (a link-key record in tail sector 0),
         # the topology that enrols alice for it.
@@ -365,7 +391,7 @@ gate_rows_login_row() {
         fi
         if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM" \
            || ! printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM" \
-           || ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
+           || ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --kconfig "$cfg" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
            || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
             bad; echo "      could not enrol alice in the volume's signed topology"; return
         fi
@@ -481,18 +507,12 @@ gate_rows_sshd_row() {
             tisa=riscv64; cfg="$(sshd_cfg rv)" || { bad; echo "      could not make a config with SSHD on"; return; }
             KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
             cp "$KERNEL" "$kimg"
-            if [ ! -f "$AZOS_OUT/build/disk-sh.img.pristine" ]; then
-                rm -f $AZOS_OUT/build/disk-drvbase.img "$AZOS_OUT/build/disk-sh.img"; make_disk "$AZOS_OUT/build/disk-sh.img"
-            fi
-            cp "$AZOS_OUT/build/disk-sh.img.pristine" "$img"
+            row_disk "$AZOS_OUT/build/disk-sh.img" "$img"
         else
             tisa=aarch64; cfg="$(sshd_cfg arm)" || { bad; echo "      could not make a config with SSHD on"; return; }
             AARCH64_CONFIG="$cfg" a64_kbuild "$feats" || { bad; echo "      aarch64 kernel did not build"; return; }
             cp "$A64_IMG" "$kimg"
-            if [ ! -f "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" ]; then
-                rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img "$AZOS_OUT/build/disk-aarch64-sh.img"; make_disk "$AZOS_OUT/build/disk-aarch64-sh.img"
-            fi
-            cp "$AZOS_OUT/build/disk-aarch64-sh.img.pristine" "$img"
+            row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
         fi
         dd if=/dev/urandom of="$work/seed" bs=32 count=1 2>/dev/null \
             && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
@@ -511,7 +531,7 @@ gate_rows_sshd_row() {
         if [ "$mode" = login ] && ! printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM"; then
             bad; echo "      could not enrol alice"; return
         fi
-        if ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
+        if ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --kconfig "$cfg" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
            || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
             bad; echo "      could not sign the volume's topology"; return
         fi

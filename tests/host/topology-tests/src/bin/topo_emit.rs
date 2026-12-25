@@ -111,6 +111,14 @@ fn run(args: Args) -> Result<(), String> {
     };
     let mut caps = String::new();
     emit::emit_caps(&built, &binding, &mut caps).map_err(|e| format!("CAPS.TOM: {e:?}"))?;
+    for (name, text, kib, option) in [
+        ("CAPS.TOM", &caps, azos_limits::TOPOLOGY_CAPS_MAX_KB, "TOPOLOGY_CAPS_MAX_KB"),
+        ("SCHED.TOM", &sched, azos_limits::TOPOLOGY_SCHED_MAX_KB, "TOPOLOGY_SCHED_MAX_KB"),
+    ] {
+        if text.len() > kib * 1024 {
+            return Err(format!("{name} is {} bytes and the boot reads at most {} (Kconfig {option})", text.len(), kib * 1024));
+        }
+    }
 
     let read = azos_topology::parse_binding(caps.as_bytes())
         .map_err(|e| format!("the binding does not parse back: {e:?}"))?;

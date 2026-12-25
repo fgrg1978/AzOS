@@ -134,7 +134,10 @@ fn only_the_ring3_driver_rows_start_and_only_under_qemu() {
     let started: Vec<&str> = topo.tasks().iter().filter(|t| t.start).map(|t| t.name.as_str()).collect();
     // The native shell session is two images (the Terminal object): the
     // shell, and the terminal server that is the console program.
-    let shell: &[&str] = if !azos_limits::CONSOLE_PROGRAM_NONE { &["SH.ELF", "TERMD.ELF", "NAMESD.ELF"] } else { &[] };
+    // The power service's row sits between the two (Kconfig `POWER_SERVICE_START`).
+    let (shell, servers): (&[&str], &[&str]) =
+        if !azos_limits::CONSOLE_PROGRAM_NONE { (&["SH.ELF"], &["TERMD.ELF", "NAMESD.ELF"]) } else { (&[], &[]) };
+    let power: &[&str] = if azos_limits::POWER_SERVICE_START { &["POWER.ELF"] } else { &[] };
     // The decision server starts when the kernel keeps decisions to serve
     // (Kconfig `DECISION_REFUSALS_DURABLE` or `DECISION_RECORDS_DEV`) and its image is on the volume.
     let records = azos_limits::DECISION_REFUSALS_DURABLE || azos_limits::DECISION_RECORDS_DEV;
@@ -181,6 +184,8 @@ fn only_the_ring3_driver_rows_start_and_only_under_qemu() {
     if drivers && azos_topology::builder::RNGDRV_ROW { want.push("RNGDRV.ELF"); }
     if drivers && azos_topology::builder::RTCDRV_ROW { want.push("RTCDRV.ELF"); }
     want.extend_from_slice(shell);
+    want.extend_from_slice(power);
+    want.extend_from_slice(servers);
     want.extend_from_slice(decisions);
     want.extend_from_slice(packages);
     want.extend_from_slice(rpc);
@@ -189,6 +194,7 @@ fn only_the_ring3_driver_rows_start_and_only_under_qemu() {
     for service in [zenoh, ptpd, ntpd, audiod, rpcquic, mcp, sshd, logind, klog] {
         want.extend_from_slice(service);
     }
+    if azos_topology::builder::ACPID_ROW { want.push("ACPID.ELF"); }
     if azos_topology::builder::INPUTD_ROW { want.push("INPUTD.ELF"); }
     if azos_limits::COMPOSITOR { want.push("COMPSRV.ELF"); }
     if azos_topology::builder::EXT4D_ROW { want.push("EXT4D.ELF"); }

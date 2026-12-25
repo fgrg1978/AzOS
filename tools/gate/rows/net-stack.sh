@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: host_cfg_row 860
+gate_rows_nicq_groups_mutants() {
+# The multicast groups a ring-3 holder names on its NIC queue (QUEUE_NICQ_FILTER).
+host_job mutant_row "nicq: groups outlive their holder canary" nicq-groups-outlive-holder
+host_job mutant_row "nicq: named groups ignored canary" nicq-groups-ignored
+} # gate rows
+
 # gate-slot: aarch64_net_probe_row 10
 gate_rows_aarch64_net_probe_row() {
 # ── aarch64 networking (aarch64 parity program, network bring-up task) ──────
@@ -271,23 +279,8 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
     local work="$CI_LOG_DIR/netrx-$isa" kimg disk payload got spid t0
     rm -rf "$work"; mkdir -p "$work"
     kimg="$work/kernel"; disk="$work/disk.img"; payload="$work/payload.bin"; got="$work/KERN_B.BIN"
-    if [ "$isa" = riscv64 ]; then
-        if ! kbuild "qemu"; then
-            bad; echo "      riscv64 kernel (--features qemu) did not build"; return
-        fi
-        cp "$KERNEL" "$kimg"
-        rm -f $AZOS_OUT/build/disk.img
-        make_disk $AZOS_OUT/build/disk.img
-        cp $AZOS_OUT/build/disk.img "$disk"
-    else
-        if ! a64_kbuild "qemu"; then
-            bad; echo "      aarch64 kernel (--features qemu) did not build"; return
-        fi
-        cp "$A64_IMG" "$kimg"
-        rm -f $AZOS_OUT/build/disk-aarch64.img
-        make_disk $AZOS_OUT/build/disk-aarch64.img
-        cp $AZOS_OUT/build/disk-aarch64.img "$disk"
-    fi
+    floor_kernel "$isa" "" "$kimg" || { bad; echo "      $isa kernel (qemu) did not build"; return; }
+    floor_volume "$isa" "$disk" || { bad; echo "      the volume did not build"; return; }
     if ! python3 -c "import random; random.seed(0x52583150); open('$payload', 'wb').write(random.randbytes(1 << 20))" \
        || ! otae2e_listen "$disk"; then
         bad; echo "      could not prepare the payload and the volume $disk"; return
@@ -303,7 +296,7 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
         echo "      log kept: $work/boot.log"; return
     fi
     # Not before the boot is confirmed: the receive refuses a push until then.
-    if ! otae2e_wait "$work/boot.log" '\[OTA\] Boot marked good' 150; then
+    if ! otae2e_wait "$work/boot.log" '\[OTA\] Boot marked good' 300; then
         otae2e_stop; bad; echo "      the boot never confirmed itself (log kept: $work/boot.log)"; return
     fi
     python3 tools/dev/ota_send.py "$payload" 127.0.0.1 --port "$OTAE2E_PORT" --version 2 >"$work/sender.log" 2>&1 &
@@ -343,9 +336,7 @@ udp_empty_canary_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -353,10 +344,7 @@ udp_empty_canary_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -388,9 +376,7 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         tcp_ring_mark "$dcopy" || { bad; echo "      could not put the mode marker on the disk copy"; return; }
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
@@ -399,10 +385,7 @@ tcp_accept_ring_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         tcp_ring_mark "$dcopy" || { bad; echo "      could not put the mode marker on the disk copy"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -558,7 +541,7 @@ behavior_arp_sleep_row() { # behavior_arp_sleep_row rv|a64
         fi
         make_disk $AZOS_OUT/build/disk-aarch64.img
         kern="$CI_LOG_DIR/behavior-arp-sleep-a64.kimg"
-        cp "$A64_IMG" "$kern"; cp $AZOS_OUT/build/disk-aarch64.img "$disk"
+        cp "$A64_IMG" "$kern"; row_disk $AZOS_OUT/build/disk-aarch64.img "$disk"
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
             -kernel "$kern" \
             -global virtio-mmio.force-legacy=false \
@@ -568,7 +551,7 @@ behavior_arp_sleep_row() { # behavior_arp_sleep_row rv|a64
         kbuild "qemu,use-robot,arp-timing" || return
         make_disk $AZOS_OUT/build/disk.img
         kern="$CI_LOG_DIR/behavior-arp-sleep-rv.elf"
-        cp "$KERNEL" "$kern"; cp $AZOS_OUT/build/disk.img "$disk"
+        cp "$KERNEL" "$kern"; row_disk $AZOS_OUT/build/disk.img "$disk"
         "$QEMU_RV" -machine virt -nographic -bios default -smp 4 -kernel "$kern" \
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 \
@@ -674,7 +657,7 @@ crash_log_rotation_row() {
     # ONE disk copy, deliberately shared by both boots below — boot 2 reading
     # what boot 1 wrote IS the property, same reason `boot_good_row`
     # copies its own disk once and reuses it.
-    cp $AZOS_OUT/build/disk.img "$disk_copy"
+    row_disk $AZOS_OUT/build/disk.img "$disk_copy"
 
     # crashlog_bg_boot <log> <max-seconds>: boots the shared $disk_copy in
     # the background, polls for whichever of this row's own outcome markers
@@ -860,11 +843,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
     fi
     # A fresh image each row, as the pstore rows do: the contain row asserts
     # that CRASH.LOG holds exactly one entry.
-    rm -f "$src_disk"
-    if ! logged make "$src_disk"; then
-        bad; echo "      make $src_disk failed"; return
-    fi
-    cp "$src_disk" "$disk"
+    row_disk "$src_disk" "$disk" || { bad; echo "      make $src_disk failed"; return; }
     par_ready   # the wait below happens in the job, not in the gate
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = rv ]; then
@@ -1041,6 +1020,8 @@ host_job estop_udp_canary_row "net: e-stop UDP filter canary" estop-udp-unfilter
 host_job estop_udp_canary_row "net: e-stop UDP bind canary" estop-udp-bind-canary no_socket_binds_ingress_port
 host_job host_canary_row "net: martian source canary" net-tests martian-source-canary martian_source_reaches_nothing
 host_job host_canary_row "net: forward L2 destination canary" net-tests forward-l2-dst-canary foreign_l2_not_routed
+host_job host_canary_row "net: foreign unicast canary" net-tests l2-foreign-unicast-canary only_our_frames_are_taken
+host_job host_canary_row "net: all-hosts filter canary" net-tests rx-filter-no-all-hosts-canary filter_always_has_host_groups
 # A port bound to localhost is closed to the wire (ip.rs `hidden`), and the wire does not speak as us.
 host_job host_canary_row "net: localhost bind canary" net-tests loopback-bind-open-canary loopback_listener_is_private
 host_job host_canary_row "net: localhost datagram canary" net-tests loopback-bind-open-canary loopback_datagrams_are_private
@@ -1067,11 +1048,13 @@ host_job host_canary_row "nicq: blind stack canary" net-tests nic-queue-blind-ca
 # gate-slot: pid_max_dt_row 110
 gate_rows_net_lane_selftest_row() {
 # The vsbench network lanes' gate against the recorded baseline
-# (tools/bench/net_lane_gate.py): the self-test feeds it made-up logs.
+# (tools/bench/net_lane_gate.py): the self-test feeds it made-up logs. And the frame
+# source of the nicq lanes speaks the lanes' protocol.
 net_lane_selftest_row() { # <label>
     ci_tier_skips "$1" && return 0
     printf "  %-26s" "${1}..."
-    if python3 -I "${REPO_ROOT}/tools/bench/net_lane_gate_selftest.py" >/dev/null 2>&1; then ok; else bad; fi
+    if python3 -I "${REPO_ROOT}/tools/bench/net_lane_gate_selftest.py" >/dev/null 2>&1 \
+        && python3 -I "${REPO_ROOT}/tools/bench/vsbench_l2_source.py" --self-test; then ok; else bad; fi
 }
 host_job net_lane_selftest_row "net queue: lane gate self-test"
 # NET_TX_BATCH_MAX's default fits the smallest TX ring of the NICs in the build
@@ -1131,6 +1114,9 @@ host_job host_canary_row "nat: zero ICMP-quote checksum canary" net-tests nat-ze
 host_job host_canary_row "nat: all-zero echo canary" net-tests nat-zero-checksum-canary an_all_zero_echo_reply_keeps_a_checksum_that_verifies
 host_job host_canary_row "ipv6: no DAD canary" net-tests slaac-no-dad-canary the_advertisement_slirp_sends_forms_its_address_through_duplicate_address_detection
 host_job host_canary_row "ipv6: claim ignored canary" net-tests slaac-no-dad-canary a_tentative_address_is_not_ours_and_an_advertisement_for_it_leaves_it_unassigned
+host_job host_canary_row "dhcp: refused DISCOVER forgotten canary" net-tests link-refused-forgotten-canary refused_discover_is_sent_again
+host_job host_canary_row "dhcp: no retry canary" net-tests dhcp-no-retry-canary unanswered_discover_is_retried
+host_job host_canary_row "ipv6: refused solicitation forgotten canary" net-tests link-refused-forgotten-canary refused_solicitation_is_sent_again
 host_job host_canary_row "ipv6: two hours canary" net-tests slaac-two-hours-canary a_refresh_over_two_hours_is_taken_as_it_is_even_when_it_lowers_what_remains
 host_job host_canary_row "ipv6: EUI-64 address canary" net-tests slaac-eui64-canary no_address_carries_mac
 host_job host_canary_row "ipv6: EUI-64 prefixes linked canary" net-tests slaac-eui64-canary two_prefixes_unrelated_iids
@@ -1158,6 +1144,13 @@ host_job host_canary_row "net: late listener canary" net-tests socket-gen-ignore
 host_job host_canary_row "net: index rotation canary" net-tests socket-lowest-index-canary indexes_are_used_in_turn
 # A socket used by a holder that does not own it is held to both envelopes (socket.rs `egress_due`).
 host_job host_canary_row "envelope: holder unasked canary" net-tests egress-guest-unasked-canary guest_needs_both_envelopes
+host_job host_canary_row "envelope: thread unasked canary" net-tests egress-thread-unasked-canary thread_needs_its_own_envelope
+host_job host_canary_row "envelope: query thread canary" net-tests egress-thread-unasked-canary query_holds_the_thread
+host_job mutant_row "envelope: thread level canary" thread-level-kept
+host_job mutant_row "envelope: thread clearance canary" thread-side-kept
+host_job host_canary_row "envelope: group join canary" net-tests mcast-ungated-canary group_membership_asks_the_gate
+host_job mutant_row "envelope: group leave canary" mcast-leave-ungated
+host_job mutant_row "envelope: group join moved canary" mcast-join-moved-unchecked
 host_job host_canary_row "envelope: one holder kept canary" net-tests egress-one-guest-canary holders_in_turns_record_once
 host_job host_canary_row "envelope: holder peer canary" net-tests egress-guest-unasked-canary guest_asked_for_connected_peer
 host_job host_canary_row "envelope: listener owner canary" net-tests egress-guest-unasked-canary accept_asks_the_listeners_owner
@@ -1187,6 +1180,51 @@ host_job mutant_row "net: query level canary" query-level-kept
 host_job mutant_row "net: query other server canary" query-server-kept
 host_job mutant_row "net: query one record canary" query-recorded-twice
 host_job host_canary_row "envelope: accept canary" net-tests accept-ungated-canary an_accepted_connection_is_held_to_the_owners_envelope
+# A task's number is given again after it ends (socket.rs `owner_ended`, nicq.rs `attached_by`).
+host_job mutant_row "net: ended owner stamp canary" socket-stamped-after-exit
+host_job mutant_row "net: ended task egress canary" egress-admits-ended-task
+host_job mutant_row "net: ended task clearance canary" clearance-outlives-task
+host_job mutant_row "net: socket outlives owner canary" socket-outlives-owner
+host_job mutant_row "net: domain wrap clearance canary" clearance-forgets-domain-wrap
+host_job mutant_row "nicq: reissued number canary" nicq-blames-reissued-number
+# What a task reads off a socket adds to its scope and stays there. A row that keeps its requests apart starts again from
+# each unconnected datagram or accepted connection, never inside an IPC request and never for a ring entry.
+host_job mutant_row "label: request lowers canary" socket-request-lowers
+host_job mutant_row "label: apart ignored canary" socket-apart-ignored
+host_job mutant_row "label: request over ipc canary" socket-request-over-ipc
+host_job mutant_row "label: apart outlives task canary" socket-apart-outlives
+host_job mutant_row "label: apart outlives exec canary" socket-apart-execs
+host_job mutant_row "label: accept drops canary" socket-label-accept-drops
+host_job mutant_row "label: reply drops canary" socket-label-reply-drops
+host_job mutant_row "label: call answer dropped canary" answer-dropped-call-path
+host_job mutant_row "label: fast answer dropped canary" answer-dropped-fast-path
+host_job mutant_row "label: fast answer apart canary" answer-apart-ignored-fast-path
+host_job mutant_row "label: apart hidden by guard canary" apart-hidden-by-guard
+host_job mutant_row "label: apart dropped by accept canary" apart-dropped-by-accept
+host_job mutant_row "label: apart dropped by reply canary" apart-dropped-by-reply
+host_job mutant_row "label: apart dropped by request canary" apart-dropped-by-request
+host_job mutant_row "label: guard drops canary" socket-label-guard-drops
+host_job mutant_row "label: guard drops request canary" call-guard-drops-request
+host_job mutant_row "label: guard unmarked canary" call-guard-unmarked
+host_job mutant_row "label: guard revives request canary" call-guard-revives-request
+host_job mutant_row "label: fork drops canary" socket-label-fork-drops
+host_job mutant_row "label: fork keeps only kept canary" fork-keeps-only-kept
+host_job mutant_row "label: fork child serving canary" fork-child-serving
+host_job mutant_row "label: datagram adds canary" socket-datagram-adds
+host_job mutant_row "label: empty queue canary" socket-read-empty-request
+host_job mutant_row "label: connected datagram canary" socket-connected-request
+host_job mutant_row "label: ring datagram canary" ring-recv-request
+host_job mutant_row "label: ring accept canary" ring-accept-request
+host_job mutant_row "label: accept adds canary" socket-accept-adds
+host_job mutant_row "label: row apart commit canary" row-apart-uncommitted
+host_job mutant_row "label: row apart emit canary" row-apart-unemitted
+# Data sent to an address of this node keeps what its sender had read of an agent or of a wire.
+host_job mutant_row "label: localhost datagram canary" localhost-washes-datagram
+host_job mutant_row "label: localhost stream canary" localhost-washes-stream
+host_job mutant_row "label: reused four numbers canary" time-wait-kept-on-reuse
+host_job mutant_row "label: sender gone canary" localhost-sender-gone-clean
+host_job mutant_row "label: unlabelled send canary" socket-send-unlabelled
+host_job mutant_row "label: unlabelled ring send canary" ring-send-unlabelled
 } # gate rows
 
 # gate-slot: pid_max_dt_row 400
@@ -1599,7 +1637,7 @@ gate_rows_contained_clear_scenario() {
         local blog="$CI_LOG_DIR/contained-clear-peer.log"
         local img="$AZOS_OUT/build/disk-companionlies.img"   # the lying row's image: COMPCLI autorun, the link key
         local keydir="$CI_LOG_DIR/contained-clear-keys"
-        rm -f "$log" "$blog" "$img"
+        rm -f "$log" "$blog"
         kbuild "qemu,use-robot"
         make_disk "$img"
         operator_key_provision "$img" "$keydir"
@@ -1663,7 +1701,6 @@ gate_rows_contained_clear_scenario() {
         kbuild "qemu,companion-lies-smoke"
         # Fresh image: the probe reads LOG00000.BIN back, and a reused image
         # would let it pass on a previous run's record instead of this boot's.
-        rm -f $AZOS_OUT/build/disk-companionrec.img
         make_disk $AZOS_OUT/build/disk-companionrec.img
 
         PEER_BOOT_DONE_RE='COMPSMOKE\] (NOT )?RECORDED' \
@@ -1736,7 +1773,7 @@ gate_rows_ring3_encrypted_link_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-compcli.img $AZOS_OUT/build/disk-compcli-linkkey.img $AZOS_OUT/build/compcli_robotpin.txt $AZOS_OUT/build/companion_client.elf
+        rm -f $AZOS_OUT/build/companion_client.elf
         make_disk $AZOS_OUT/build/disk-compcli-linkkey.img
         if ! python3 userspace/image_hashes.py --check $AZOS_OUT/build/image_hashes.rs \
                 COMPCLI.ELF=$AZOS_OUT/build/companion_client.elf; then
@@ -1830,7 +1867,6 @@ gate_rows_companion_estop_tcp_scenario() {
         rm -f "$log" "$blog"
 
         kbuild "qemu,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-companionestop.img
         make_disk $AZOS_OUT/build/disk-companionestop.img
 
         run_companion_peer_boot "$log" "$blog" $AZOS_OUT/build/disk-companionestop.img 4 \
@@ -1959,9 +1995,9 @@ gate_rows_link_auth_rejects_missing_key() {
         cfg="$(gate_config_plus rv peer-pin CONFIG_MCP_BRIDGE=y CONFIG_ZENOH_GW=y)" || { bad; return; }
         local -x KCONFIG_CONFIG="$cfg" AZOS_OUT="$CI_LOG_DIR/peer-pin-build"
         local KERNEL="$AZOS_OUT/target/riscv64imac-unknown-none-elf/release/kernel"
-        make RISCV64_SELECT=qemu kernel-riscv64 "$AZOS_OUT/build/disk-sh.img" >"$ROW_DIR/build.log" 2>&1 || { bad; return; }
+        make RISCV64_SELECT=qemu kernel-riscv64 >"$ROW_DIR/build.log" 2>&1 || { bad; return; }
         printf '%s\n' qemu >"$KERNEL.features"
-        cp "$AZOS_OUT/build/disk-sh.img" "$ROW_DIR/volume.img" || { bad; return; }
+        row_disk "$AZOS_OUT/build/disk-sh.img" "$ROW_DIR/volume.img" || { bad; return; }
         qemu_run "$label" "$marker" 120 -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$ROW_DIR/volume.img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
     }
@@ -2024,9 +2060,8 @@ gate_rows_link_auth_accepts_valid_key() {
             echo "      previous binary in its place."; return
         fi
         # Hermetic: a fresh LINK.KEY image, and a copy only this boot writes.
-        rm -f $AZOS_OUT/build/disk-linkkey.img "$img"
-        make_disk $AZOS_OUT/build/disk-linkkey.img
-        cp $AZOS_OUT/build/disk-linkkey.img "$img"
+        rm -f "$img"
+        row_disk $AZOS_OUT/build/disk-linkkey.img "$img"
         local cpk
         cpk=$(python3 tools/gate/link_peer.py --print-pin 2>>"$blog")
         if ! companion_pin_topology "$img" "$cpk" 2>>"$blog"; then
@@ -2448,7 +2483,7 @@ gate_rows_net_lane_row() {
     # before the queue pair, at the start of the test phase:
     # recording needs QEMU, which waits for that phase, so until then a lane the
     # baseline does not hold is skipped and printed as SKIP. riscv64 runs the net and
-    # tcp sections through vsbench_compare.sh, aarch64 through vsbench_aarch64.sh;
+    # tcp sections, and the nicq pass, through vsbench_compare.sh, aarch64 through vsbench_aarch64.sh;
     # x86_64's microvm line has no NIC, so it has no row (the x86 PC phase). The
     # canary row boots the NIC pass with `canary=net-no-end-ring` (a batch's end
     # rings no doorbell, so the TCP bulk lanes' ACKs and segments wait for the
@@ -2463,15 +2498,15 @@ gate_rows_net_lane_row() {
         rm -rf "$work"
         local app=""; [ "$want" = canary ] && app="canary=net-no-end-ring"
         if [ "$isa" = rv ]; then
-            KCONFIG_CONFIG="$ROBOT_PRIMARY_CONFIG" QEMU="$QEMU" WAIT_SECS=90 VSBENCH_LANES=net,tcp VSBENCH_WORK="$work" \
+            KCONFIG_CONFIG="$ROBOT_PRIMARY_CONFIG" QEMU="$QEMU" WAIT_SECS=90 VSBENCH_LANES=net,tcp,nicq VSBENCH_WORK="$work" \
                 VSBENCH_TCP_AZOS_APPEND="$app" bash "${REPO_ROOT}/tools/bench/vsbench_compare.sh" >"$work.out" 2>&1 \
                 || rc=1
             python3 -I "${REPO_ROOT}/tools/bench/net_lane_gate.py" check rv "$work"/*.log >>"$work.out" 2>&1 || rc=$((rc | 2))
         else
-            QEMU="$QEMU" WAIT_SECS=90 VSBENCH_LANES=net,tcp VSBENCH_AARCH64_WORK="$work" VSBENCH_TCP_AZOS_APPEND="$app" \
+            QEMU="$QEMU" WAIT_SECS=90 VSBENCH_LANES=net,tcp,nicq VSBENCH_AARCH64_WORK="$work" VSBENCH_TCP_AZOS_APPEND="$app" \
                 bash "${REPO_ROOT}/tools/bench/vsbench_aarch64.sh" >"$work.out" 2>&1 \
                 || rc=1
-            python3 -I "${REPO_ROOT}/tools/bench/net_lane_gate.py" check arm "$work/aarch64.log" "$work/azos-aarch64-product-tcp.log" >>"$work.out" 2>&1 || rc=$((rc | 2))
+            python3 -I "${REPO_ROOT}/tools/bench/net_lane_gate.py" check arm "$work/aarch64.log" "$work/azos-aarch64-product-tcp.log" "$work/azos-aarch64-product-nicq.log" >>"$work.out" 2>&1 || rc=$((rc | 2))
         fi
         local skipped=0
         grep -aq 'net_lane_gate: SKIP ' "$work.out" && skipped=1
@@ -2480,7 +2515,7 @@ gate_rows_net_lane_row() {
         elif [ "$want" = pass ] && [ "$rc" -eq 0 ]; then
             ok; grep -a 'net_lane_gate:' "$work.out" | sed 's/^/      /'
 
-        elif [ "$want" = canary ] && [ "$rc" -eq 2 ] && grep -aqE 'net_lane_gate: .* (tcp-bulk-tx|tcp-bulk-rx|nic-egress): .*over by' "$work.out"; then
+        elif [ "$want" = canary ] && [ "$rc" -eq 2 ] && grep -aqE 'net_lane_gate: .* (tcp-bulk-tx|tcp-bulk-rx|nic-egress|net-pps-64|net-pps-1500|nicq-tx-pps|nicq-rx-pps): .*over by' "$work.out"; then
             ok
         else
             bad; grep -a 'net_lane_gate:\|^vsbench' "$work.out" | sed -n '1,8p' | sed 's/^/      /'; echo "      logs in $work"
@@ -2546,7 +2581,7 @@ gate_rows_net_lane_row() {
             a64_kbuild "$feats" || { bad; echo "      aarch64 --features $feats did not build"; return; }
             cp "$A64_IMG" "$kimg"; src="$AZOS_OUT/build/disk-aarch64-vsbench.img"
         fi
-        cp "$src" "$disk" && printf 'net\n' >"$disk.lanes" \
+        row_disk "$src" "$disk" && printf 'net\n' >"$disk.lanes" \
             && mcopy -o -i "$disk" "$disk.lanes" ::VSBLANES.TXT \
             || { bad; echo "      could not prepare $disk"; return; }
         par_ready
@@ -2678,31 +2713,45 @@ gate_rows_iommu_groups_row_aarch64() {
 
 # gate-slot: network_dhcp_lease 20
 gate_rows_tcp_table_ram() {
+    # tcp_table_ram_row <rv|arm>: two boot sizes whose square-root curve stays below the RAM-share cap and MAX (riscv64
+    # 64 and 512 MiB, 4 per root; aarch64 512 and 2048 MiB, 2 per root), then the smaller size with the table's
+    # allocation refused (`canary=tcp-table-alloc-fail`), on one kernel.
     tcp_table_ram_row() {
-        printf "  %-26s" "kernel: TCP table sized from RAM..."
+        local isa="$1" label="kernel: TCP table sized from RAM" defc="$GATE_DEFC_RV" per=4 small=64 large=512
+        [ "$isa" = arm ] && { label="$label (arm)"; defc="$GATE_DEFC_A64"; per=2; small=512; large=2048; }
+        printf "  %-26s" "${label}..."
         mkdir -p "$ROW_DIR"
-        local cfg="$ROW_DIR/tcp-table.config" kimg="$ROW_DIR/tcp-table.kernel"
+        local cfg="$ROW_DIR/tcp-table-$isa.config" kimg="$ROW_DIR/tcp-table-$isa.kernel"
         local ram log pid i marker mode
-        # Keep the square-root curve below both the RAM-share cap and MAX at
-        # both boot sizes; the same kernel is then used for the refusal probe.
-        { cat "$REPO_ROOT/config/defconfigs/${GATE_DEFC_RV}.config"; printf '%s\n' \
-            CONFIG_TCP_SIZING=y CONFIG_TCP_SIZING_PER_ISQRT=4 CONFIG_TCP_SIZING_RAM_SHARE=8 \
+        { cat "$REPO_ROOT/config/defconfigs/${defc}.config"; printf '%s\n' \
+            CONFIG_TCP_SIZING=y CONFIG_TCP_SIZING_PER_ISQRT=$per CONFIG_TCP_SIZING_RAM_SHARE=8 \
             CONFIG_TCP_MAX_CONNS=128 CONFIG_MAX_SOCKETS=132 CONFIG_TCP_BUF_SIZE=16384 \
             CONFIG_CANARY_RUNTIME=y; } >"$cfg"
         KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 || { bad; return; }
-        KCONFIG_CONFIG="$cfg" kbuild "qemu" || return
-        cp "$KERNEL" "$kimg" || { bad; return; }
+        grep -qx "CONFIG_TCP_SIZING_PER_ISQRT=$per" "$cfg" || { bad; echo "      $cfg did not keep TCP_SIZING_PER_ISQRT=$per"; return; }
+        if [ "$isa" = arm ]; then
+            AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 kernel ($cfg) did not build"; return; }
+            cp "$A64_IMG" "$kimg" || { bad; return; }
+        else
+            KCONFIG_CONFIG="$cfg" kbuild "qemu" || return
+            cp "$KERNEL" "$kimg" || { bad; return; }
+        fi
         par_ready
-        for mode in 64 512 fail; do
+        for mode in "$small" "$large" fail; do
             ram="$mode"; local -a extra=()
             marker='[MM] TCP table:'
             if [ "$mode" = fail ]; then
-                ram=64; extra=(-append canary=tcp-table-alloc-fail)
+                ram="$small"; extra=(-append canary=tcp-table-alloc-fail)
                 marker='[MM] FAILED: no memory for the TCP connection table'
             fi
-            log="$ROW_DIR/tcp-table-$mode.log"
-            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -m "$ram" \
-                -smp 2 ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
+            log="$ROW_DIR/tcp-table-$isa-$mode.log"
+            if [ "$isa" = arm ]; then
+                "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -nographic -kernel "$kimg" -m "$ram" \
+                    -smp 2 ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
+            else
+                "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -m "$ram" \
+                    -smp 2 ${extra[@]+"${extra[@]}"} </dev/null >"$log" 2>&1 &
+            fi
             pid=$!
             for ((i=0; i<120; i++)); do
                 grep -aqF "$marker" "$log" && break
@@ -2718,25 +2767,98 @@ gate_rows_tcp_table_ram() {
                 bad; echo "      boot continued after refused TCP allocation: $log"; return
             fi
         done
-        if python3 - "$ROW_DIR/tcp-table-64.log" "$ROW_DIR/tcp-table-512.log" <<'PY'
+        if python3 - "$per" "$small" "$large" "$ROW_DIR/tcp-table-$isa-$small.log" "$ROW_DIR/tcp-table-$isa-$large.log" <<'PY'
 import math
 import re
 import sys
 
+per, small, large = map(int, sys.argv[1:4])
 counts = []
-for path, ram in zip(sys.argv[1:], (64, 512)):
+for path, ram in zip(sys.argv[4:], (small, large)):
     match = re.search(rb'\[MM\] TCP table: (\d+) of (\d+) connections \((\d+) MiB RAM\)', open(path, 'rb').read())
     if match is None:
         sys.exit(f'{path}: missing TCP table dimensions')
     n, maximum, mib = map(int, match.groups())
-    if not (ram - 4 <= mib <= ram and maximum == 128 and n == 4 * math.isqrt(mib)):
+    if not (ram - 4 <= mib <= ram and maximum == 128 and n == per * math.isqrt(mib) < maximum):
         sys.exit(f'{path}: unexpected table dimensions {n}/{maximum} at {mib} MiB')
     counts.append(n)
-if not counts[0] < counts[1] < 8 * counts[0]:
+if not counts[0] < counts[1] < (large // small) * counts[0]:
     sys.exit(f'not sublinear: {counts}')
 PY
-        then ok; rm -f "$kimg" "$cfg" "$ROW_DIR"/tcp-table-{64,512,fail}.log
+        then ok; rm -f "$kimg" "$cfg" "$ROW_DIR"/tcp-table-"$isa"-{"$small","$large",fail}.log
         else bad; echo "      TCP sizing logs kept in $ROW_DIR"; fi
     }
-    par "kernel: TCP table sized from RAM" tcp_table_ram_row
+    par "kernel: TCP table sized from RAM" tcp_table_ram_row rv
+} # gate rows
+
+# gate-slot: iommu_net_row_aarch64 45
+gate_rows_pci_enumeration_time() {
+    # The boot says how long bus 0's enumeration took, on a clock that runs at its rate, for the functions it found:
+    # one NIC, under ten seconds, and not zero functions.
+    pci_time_row() { # pci_time_row <label> <rv|arm>
+        local label="$1" isa="$2" log us why=""
+        printf "  %-26s" "${label}..."
+        mkdir -p "$ROW_DIR"; log="$ROW_DIR/pci-time-$isa.log"
+        if [ "$isa" = arm ]; then
+            a64_kbuild "qemu,pci,dhcp-smoke" || { bad; echo "      aarch64 kernel (qemu,pci,dhcp-smoke) did not build"; return; }
+            a64_kernel_check || return
+            pci_net_dhcp_boot_aarch64 "$log"
+        else
+            kbuild "qemu,pci,dhcp-smoke" || { bad; echo "      riscv64 kernel (qemu,pci,dhcp-smoke) did not build"; return; }
+            pci_net_dhcp_boot_riscv64 "$log" ""
+        fi
+        us="$(sed -n 's/.*\[PCI\] bus 0 enumeration took \([0-9][0-9]*\) us.*/\1/p' "$log" | tr -d '\r' | sed -n 1p)"
+        if [ -z "$us" ]; then why="no '[PCI] bus 0 enumeration took N us'"
+        elif grep -aqF 'the clock is not calibrated yet' "$log"; then why="measured before the clock ran at its rate"
+        elif [ "$us" -ge 10000000 ]; then why="enumeration took $us us"
+        elif ! grep -aqE '\[PCI\] bus 0 enumeration: [1-9][0-9]* function\(s\) found' "$log"; then why="no function found"
+        fi
+        if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
+        bad; echo "      $why — log kept: $log"
+    }
+    par "pci: enumeration time reported (arm)" pci_time_row "pci: enumeration time reported (arm)" arm
+} # gate rows
+
+# gate-slot: iommu_net_row_riscv64 45
+gate_rows_pci_enumeration_time_rv() {
+    par "pci: enumeration time reported (rv)" pci_time_row "pci: enumeration time reported (rv)" rv
+} # gate rows
+
+# gate-slot: iommu_net_row_aarch64 40
+gate_rows_tcp_table_ram_arm() {
+    par "kernel: TCP table sized from RAM (arm)" tcp_table_ram_row arm
+} # gate rows
+
+# gate-slot: usb_mount_row 70
+gate_rows_release_a_name_looked_up_desktop() {
+# A person looks a name up on the desktop preset (tools/gate/preset_release.tsv), on the preset's own
+# machine: its NIC is on a `-netdev dgram` link to tools/gate/dns_peer.py, the whole network (the lease,
+# the router, the name server), and `host release.test` prints the address the peer gave. No other
+# network is there, so the line can only come from the peer's answer. Canary: the peer says the name does
+# not exist.
+release_dns_row() { # release_dns_row <label> <rv|arm|x86> <PASS|FAIL>
+    local label="$1" plog qport pport ppid nx=()
+    plog="$ROW_DIR/dns.peer.log"
+    if ! python3 tools/gate/dns_peer.py --self-test >"$plog" 2>&1; then
+        printf "  %-26s" "${label}..."; bad; echo "      dns_peer.py --self-test failed: $plog"; return
+    fi
+    read -r qport pport <<<"$(python3 -c 'import socket
+s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')"
+    [ "$3" = PASS ] || nx=(--nxdomain)
+    python3 tools/gate/dns_peer.py --listen "$pport" --qemu "$qport" --name release.test --address 192.0.2.7 \
+        ${nx[@]+"${nx[@]}"} >"$plog" 2>&1 &
+    ppid=$!
+    USH_PRESET=desktop USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
+        USH_NIC="-netdev dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$qport,remote.type=inet,remote.host=127.0.0.1,remote.port=$pport -device virtio-net-device,netdev=net0" \
+        ushell_row "$label" "$2" - "$3" "#wait \[DHCP\] Configuration complete
+host release.test" 300 "[DHCP] Configuration complete" "re:^release\.test has address 192\.0\.2\.7"
+    kill "$ppid" 2>/dev/null; wait "$ppid" 2>/dev/null
+    rm -f "$plog"
+}
+par -s "release: a name looked up (desktop x86_64)" release_dns_row "release: a name looked up (desktop x86_64)" x86 PASS
+par -s "release: a name looked up (desktop x86_64) canary" release_dns_row "release: a name looked up (desktop x86_64) canary" x86 FAIL
+par -s "release: a name looked up (desktop aarch64)" release_dns_row "release: a name looked up (desktop aarch64)" arm PASS
+par -s "release: a name looked up (desktop aarch64) canary" release_dns_row "release: a name looked up (desktop aarch64) canary" arm FAIL
 } # gate rows

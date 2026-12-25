@@ -14,6 +14,7 @@ version = "1.0.0"
 name = "azos_arch_api"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_common",
  "azos_limits_core",
  "azos_percpu",
@@ -95,6 +96,7 @@ dependencies = [
  "azos_pcspk",
  "azos_rings",
  "azos_rtc",
+ "azos_virtio_pci",
  "azos_virtio_proto",
  "azos_virtio_rng",
  "cap_test_sync",
@@ -157,6 +159,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_pci"
+version = "0.1.0"
+dependencies = [
+ "azos_drvkit",
+]
+
+[[package]]
 name = "azos_pcspk"
 version = "0.1.0"
 dependencies = [
@@ -203,6 +212,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_virtio_pci"
+version = "0.1.0"
+dependencies = [
+ "azos_dma",
+ "azos_drvkit",
+ "azos_pci",
+ "azos_virtio_proto",
+]
+
+[[package]]
 name = "azos_virtio_proto"
 version = "0.1.0"
 
@@ -212,6 +231,7 @@ version = "0.1.0"
 dependencies = [
  "azos_dma",
  "azos_drvkit",
+ "azos_virtio_pci",
  "azos_virtio_proto",
 ]
 
@@ -292,6 +312,10 @@ dependencies = [
 [[package]]
 name = "drv_test_mm"
 version = "0.1.0"
+dependencies = [
+ "azos_arch_api",
+ "azos_dma",
+]
 
 [[package]]
 name = "generic-array"

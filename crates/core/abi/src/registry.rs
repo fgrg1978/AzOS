@@ -24,7 +24,7 @@ pub const fn tiles(fields: &[(u32, u32)], total: u32) -> bool {
     seen == if total == 64 { u64::MAX } else { (1u64 << total) - 1 }
 }
 
-/// The current handle layout in the low 32 bits: type 26..31, generation 10..25, slot 0..9.
+/// A 32-bit handle layout no kernel uses: type 26..31, generation 10..25, slot 0..9.
 pub mod word32 {
     /// Bits of the word.
     pub const WIDTH: u32 = 32;
@@ -47,8 +47,10 @@ pub mod word32 {
     const _: () = assert!(WIDTH <= 63, "handle_fields_leave_bit_63");
 }
 
-/// The 64-bit handle word: bit 63 is 0, then type 57..62 (in the clear), check 40..56 and generation
+/// The handle word of a 64-bit kernel: bit 63 is 0, then type 57..62 (in the clear), check 40..56 and generation
 /// 24..39 and slot 0..23 under the Domain's mask. The mask covers `0..MASKED_BITS`.
+/// Promised are the width, bit 63 and the place of the type; the rest is the kernel's. The check is 0 under the mask, and so are
+/// the 8 top bits of the slot.
 pub mod word64 {
     /// Bits of the word.
     pub const WIDTH: u32 = 64;
@@ -262,8 +264,12 @@ pub mod op_class {
         pub const WATCH: u8 = 10;
         /// Change several files as one step.
         pub const GROUP: u8 = 11;
-        /// Act on the volume: snapshot, scrub, send.
+        /// Act on the volume: snapshot, scrub, send in the clear.
         pub const VOLUME: u8 = 12;
+        /// Send the volume's sealed blocks, for a copy its holder cannot read. Not `VOLUME`: it is lent without the rest.
+        pub const SEND_SEALED: u8 = 13;
+        /// Undo what one program did in the tree.
+        pub const UNDO: u8 = 14;
     }
 
     /// `Net`: one class per constructor of the
@@ -300,6 +306,8 @@ pub mod op_class {
         (CapKind::Node as u8, node::WATCH, "WATCH"),
         (CapKind::Node as u8, node::GROUP, "GROUP"),
         (CapKind::Node as u8, node::VOLUME, "VOLUME"),
+        (CapKind::Node as u8, node::SEND_SEALED, "SEND_SEALED"),
+        (CapKind::Node as u8, node::UNDO, "UNDO"),
         (CapKind::Net as u8, net::CONNECT, "CONNECT"),
         (CapKind::Net as u8, net::LISTEN, "LISTEN"),
         (CapKind::Net as u8, net::DGRAM, "DGRAM"),
@@ -318,6 +326,39 @@ pub mod op_class {
             i += 1;
         }
         None
+    }
+
+    /// Classes no topology row grants: the escape of each kind and a class no op uses yet.
+    pub fn grantable(kind: u8, class: u8) -> bool {
+        class != crate::invoke::CLASS_ESCAPE && !(kind == CapKind::Queue as u8 && class == queue::PROMISC)
+    }
+
+    /// The classes every kind shares (`invoke::CLASS_READ..=CLASS_DRIVER`), by the name a topology row spells.
+    pub const GLOBAL: &[(u8, &str)] = &[
+        (crate::invoke::CLASS_READ, "READ"),
+        (crate::invoke::CLASS_WRITE, "WRITE"),
+        (crate::invoke::CLASS_WAIT, "WAIT"),
+        (crate::invoke::CLASS_CTL, "CTL"),
+        (crate::invoke::CLASS_ADMIN, "ADMIN"),
+        (crate::invoke::CLASS_FS_OPEN, "FS_OPEN"),
+        (crate::invoke::CLASS_FS_MUTATE, "FS_MUTATE"),
+        (crate::invoke::CLASS_MODULE, "MODULE"),
+        (crate::invoke::CLASS_NET, "NET"),
+        (crate::invoke::CLASS_DRIVER, "DRIVER"),
+    ];
+
+    /// The class `name` is on a capability of `kind`: a global class, or the kind's own. A name of another kind's class is none.
+    pub fn class_of(kind: u8, name: &[u8]) -> Option<u8> {
+        GLOBAL
+            .iter()
+            .find(|(_, n)| n.as_bytes() == name)
+            .map(|(c, _)| *c)
+            .or_else(|| NAMED.iter().find(|(k, _, n)| *k == kind && n.as_bytes() == name).map(|(_, c, _)| *c))
+    }
+
+    /// The name of `class` on a capability of `kind`, global or own.
+    pub fn class_name(kind: u8, class: u8) -> Option<&'static str> {
+        GLOBAL.iter().find(|(c, _)| *c == class).map(|(_, n)| *n).or_else(|| name_of(kind, class))
     }
 
     const _: () = assert!(

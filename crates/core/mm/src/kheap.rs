@@ -374,7 +374,7 @@ pub fn free() -> usize {
 /// Bytes the size-class cache holds free.
 pub fn slab_cached() -> usize { SLAB.cached_bytes() }
 
-/// Boot self-test (`KHEAP_SLAB_DEBUG`, boot hart, before other harts).
+/// Boot self-test (`KHEAP_SLAB_DEBUG`, boot hart; the others are up and idle, and what their magazines hold is theirs).
 /// Each class is filled through its magazines, depot, and a new slab, tagged
 /// at both ends. Half are freed, `reclaim` runs, and they are allocated
 /// again; a live tag that changed was handed out twice. Returns objects
@@ -426,7 +426,7 @@ pub fn slab_selftest() -> Result<(usize, usize), &'static str> {
     let mut c = 0;
     while c < g.n {
         let st = SLAB.stats(c);
-        if st.cpu_objs != 0 || st.depot_objs != 0 { return Err("reclaim left objects in a magazine"); }
+        if SLAB.own_objs(c) != 0 || st.depot_objs != 0 { return Err("reclaim left objects in a magazine"); }
         c += 1;
     }
     Ok((checked, back))

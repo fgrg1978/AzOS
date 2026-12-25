@@ -46,6 +46,9 @@ fn native(m: u16, relas: &[(u64, u64)], relr: &[u64], tags: &[(u64, u64)], sysim
         (PT_NOTE, R, 0x3a00, 0, if sysimage { 44 } else { 24 }, if sysimage { 44 } else { 24 }),
     ];
     let mut img = image(m, TEXT_VA, &phs, 0x4000);
+    for i in 0..phs.len() {
+        img[64 + i * 56 + 48..64 + i * 56 + 56].copy_from_slice(&(PAGE as u64).to_le_bytes());
+    }
     img[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
     for (i, &(offset, addend)) in relas.iter().enumerate() {
         let at = 0x1000 + i * 24;
@@ -79,7 +82,7 @@ fn native(m: u16, relas: &[(u64, u64)], relr: &[u64], tags: &[(u64, u64)], sysim
     img[at + 4..at + 8].copy_from_slice(&4u32.to_le_bytes());
     img[at + 8..at + 12].copy_from_slice(&ABI_TYPE.to_le_bytes());
     img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
-    img[at + 20..at + 24].copy_from_slice(&Version::new(1, 2).to_word().to_le_bytes());
+    img[at + 20..at + 24].copy_from_slice(&Version::new(1, 3).to_word().to_le_bytes());
     if sysimage {
         let at = 0x3a18;
         img[at..at + 4].copy_from_slice(&5u32.to_le_bytes());

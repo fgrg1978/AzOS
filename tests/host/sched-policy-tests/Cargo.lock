@@ -36,6 +36,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_fdt_write"
+version = "0.1.0"
+
+[[package]]
 name = "azos_limits"
 version = "0.1.0"
 dependencies = [
@@ -93,6 +97,7 @@ dependencies = [
  "azos_limits",
  "azos_percpu",
  "azos_sched_core",
+ "azos_uefi",
  "cap_test_sync",
 ]
 
@@ -101,6 +106,13 @@ name = "azos_seclog"
 version = "0.1.0"
 dependencies = [
  "azos_rings",
+]
+
+[[package]]
+name = "azos_uefi"
+version = "0.1.0"
+dependencies = [
+ "azos_fdt_write",
 ]
 
 [[package]]

@@ -15,7 +15,7 @@ use azos_mm::aspace::SpaceRef;
 use azos_mm::pager::{self, Ages, DomainReclaim};
 use azos_mm::zpool::{self, Round, Stages};
 use azos_mm::{assist, budget, compact, pmm, resv};
-use azos_sched::domain;
+use azos_sched::{domain, domain_spaces, ROOTS_PER_DOMAIN};
 use azos_sync::qsbr_core::cpu_in_mask;
 use azos_sync::SpinLock;
 
@@ -24,8 +24,6 @@ use crate::kprintln;
 
 static RT_CPUS: AtomicUsize = AtomicUsize::new(0);
 static RECLAIM_TID: AtomicU32 = AtomicU32::new(0);
-
-const ROOTS_PER_DOMAIN: usize = 16;
 
 static AGES: SpinLock<Ages> = SpinLock::new(Ages::new());
 
@@ -74,9 +72,10 @@ fn each_domain(mut f: impl FnMut(domain::Key)) {
     }
 }
 
-fn domain_over_high() -> bool {
+/// A Domain over its high mark that a pass may still serve ([`azos_mm::budget::PageBudget::wants_pass`]).
+fn domain_wants_pass() -> bool {
     let mut over = false;
-    each_domain(|key| over |= domain::budget(key).is_some_and(|b| b.over_high()));
+    each_domain(|key| over |= domain::budget(key).is_some_and(|b| b.wants_pass()));
     over
 }
 
@@ -154,33 +153,13 @@ fn announce_all() {
     });
 }
 
-/// Address spaces of the Domain's tasks, each once, and how many were stored.
-/// Read from other tasks' slots, so a space can die before anyone uses it.
-/// The pager then finds no records.
-fn spaces_of(key: domain::Key, spaces: &mut [Option<SpaceRef>; ROOTS_PER_DOMAIN]) -> usize {
-    let mut n = 0;
-    for idx in 0..azos_sched::MAX_TASKS {
-        if domain_of(idx) != Some(key) {
-            continue;
-        }
-        let Some(r) = azos_sched::tid_for_idx(idx).and_then(azos_sched::task_aspace) else {
-            continue;
-        };
-        if n < spaces.len() && !spaces[..n].contains(&Some(r)) {
-            spaces[n] = Some(r);
-            n += 1;
-        }
-    }
-    n
-}
-
 /// Age the pages of Domain `key` and note the time. If the table cannot hold
 /// every chunk, say so once per Domain slot. Pages left out are never offered.
 fn age_domain(key: domain::Key, now: u64) {
     let Some(b) = domain::budget(key) else { return };
     let owner = domain::index(key);
     let mut spaces = [None; ROOTS_PER_DOMAIN];
-    let n = spaces_of(key, &mut spaces);
+    let n = domain_spaces(key, &mut spaces);
     let tally = {
         let mut ages = AGES.lock();
         ages.begin(owner);
@@ -237,13 +216,13 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
             TOLD_NOTHING[domain::index(key)].store(false, SeqCst);
             return none;
         }
-        if DEFER[domain::index(key)].load(SeqCst) {
+        if DEFER[domain::index(key)].load(SeqCst) || !b.wants_pass() {
             return none;
         }
     }
     let pinned = pins_memory(key) || canary!("reclaim-pin-storm");
     let mut spaces = [None; ROOTS_PER_DOMAIN];
-    let n = spaces_of(key, &mut spaces);
+    let n = domain_spaces(key, &mut spaces);
     let owner = domain::index(key);
     // The storm already stops at the low watermark or its quota. This only caps a source
     // that keeps offering pages which do not come off: twice what it still has to free.
@@ -279,6 +258,9 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
                 // watermark with nothing to compress. No pages moved, and not a refusal.
                 StormOutcome::NoCandidate => Verdict::Admit,
             };
+            if quota.is_none() && rec.pages == 0 && !rec.full {
+                b.note_dry();
+            }
             let again = rec.outcome() == StormOutcome::NoCandidate && TOLD_NOTHING[domain::index(key)].swap(true, SeqCst);
             if !again {
                 record(Rule::Compress, verdict, key, rec.fields());
@@ -286,6 +268,7 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
             Round { stored: rec.pages, full: rec.full }
         }
         Err(NoStorm::Locked) if quota.is_none() => {
+            b.note_dry();
             if !TOLD_NOTHING[domain::index(key)].swap(true, SeqCst) {
                 record(Rule::Compress, Verdict::Refuse, key, [0; 3]);
             }
@@ -345,7 +328,7 @@ impl Stages for Pass {
             each_domain(|key| add(storm(key, self.rt_hart, None), &mut want));
         } else {
             for &(key, _) in &cold {
-                let own = domain::budget(key).is_some_and(|b| b.over_high());
+                let own = domain::budget(key).is_some_and(|b| b.wants_pass());
                 let r = match (own, want) {
                     (true, _) => storm(key, self.rt_hart, None),
                     (false, 0) => Round::default(),
@@ -366,7 +349,7 @@ impl Stages for Pass {
     }
 
     fn still_low(&mut self) -> bool {
-        system_low() || domain_over_high()
+        system_low() || domain_wants_pass()
     }
 }
 
@@ -459,7 +442,7 @@ fn compact_stage(budget: usize) {
             return;
         }
         let mut roots = [None; ROOTS_PER_DOMAIN];
-        let n = spaces_of(key, &mut roots);
+        let n = domain_spaces(key, &mut roots);
         for r in roots[..n].iter().flatten() {
             if spaces.try_reserve(1).is_ok() && owners.try_reserve(1).is_ok() {
                 spaces.push(*r);
@@ -547,6 +530,7 @@ fn reclaim_task(_: usize) {
         assist::pass_begin();
         note_pinned_domains();
         let mut changed = 0usize;
+        crate::trap::ras::take_deferred();
         azos_mm::scrub::step(|_| changed += 1);
         if changed != 0 {
             azos_records::kwarn!("[MM] {} immutable frame(s) no longer match their hash and were retired", changed);
@@ -555,12 +539,14 @@ fn reclaim_task(_: usize) {
         age_all(aging);
         let before = pmm::free_pages();
         let mut freed = 0;
-        if system_low() || domain_over_high() {
+        let low = system_low();
+        if low || domain_wants_pass() {
             let mut pass = Pass { rt_hart: false, freed: 0 };
             zpool::reclaim_pass(&mut pass, rounds);
             freed = pass.freed;
-        } else {
-            // Free memory is fine. An idle swap file gives back the tail it grew for the last storm.
+        }
+        if assist::upkeep_due(low, freed) {
+            // An idle swap file gives back the tail it grew for the last storm.
             pager::swap_trim();
             if azos_time::now() >= next_compact {
                 next_compact = azos_time::now() + compact_gap;
@@ -578,10 +564,9 @@ fn reclaim_task(_: usize) {
 /// Lowest CPU outside the real-time set (`MM_RECLAIM_COMPRESS`). If every CPU
 /// is real-time, say so once and leave reclaim off for this boot.
 pub(crate) fn create_reclaim_task() {
-    let isolated = azos_topology::get().map_or(0, |t| t.sched_config().isolcpus as usize);
-    let rt = azos_sync::qsbr::NOCBS_CPUS | isolated;
+    let rt = azos_sync::qsbr::rt_cpus();
     let Some(cpu) = azos_sync::qsbr_core::callback_cpu(azos_percpu::nr_cpu_ids(), rt, azos_percpu::cpu_possible) else {
-        azos_records::kwarn!("[RECLAIM] every CPU is real-time (RCU_NOCBS_CPUS {:#x}, isolcpus {:#x}): no reclaim task", azos_sync::qsbr::NOCBS_CPUS, isolated);
+        azos_records::kwarn!("[RECLAIM] every CPU is real-time ({:#x}): no reclaim task", rt);
         return;
     };
     RT_CPUS.store(rt, SeqCst);

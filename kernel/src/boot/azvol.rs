@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The native volumes the topology declares are mounted here.
-//! Each `[volume.NAME]` row names a partition of the boot medium and a mount point.
+//! Each `[volume.NAME]` row names a partition by its GPT GUID, on the boot disk or a data disk, and a mount point.
 //! [`install_azvol`] probes the partition, mounts an azvol volume, and serves it through the VFS.
 //! A task's `Cap<Dir>` on that path reaches the volume like any other tree.
 //! FAT32 remains what the boot, the latch, and `CRASH.LOG` use.
@@ -14,12 +14,13 @@
 //! An unclean mount is checked. Damage serves the volume read-only or refuses it (`FS_CHECK_FAILED`).
 //! The same walk runs by hand, counting only, through the `Volume` interface (the toolbox `fsck`).
 //! [`install_azvol`] installs that hook for every mounted volume, including FAT32.
-//! The row and the `block` endpoint badge number partitions from 1. [`open`] subtracts one for the block table.
+//! A volume's number, in the `Volume` interface and in a record, is its row's place in the topology, from 1.
 
 use azos_decision::numbers::{DeviceBus, VolumeWhy};
 use azos_drv_api::block::{BlockData, BlockDev, BlockError, BlockOp, BlockReq, Geometry, Part, FLAG_PREFLUSH, SECTOR};
-use azos_drv_block::blkdev::Boot;
-use azos_drv_block::partition;
+use azos_drv_api::partition::{Guid, GuidText};
+use azos_drv_block::blkdev::Medium;
+use azos_drv_block::registry;
 use azos_records::{kprintln, kwarn};
 use azos_fs::azvol::key as azvol_key;
 use azos_fs::azvol::verity::{Fail, Tamper};
@@ -32,10 +33,10 @@ const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / SECTOR) as u64;
 /// Most sectors moved by one call to the block layer. It bounds the staging a driver needs, however long a run is.
 const RUN_SECTORS: u64 = 256;
 
-/// A partition of the boot medium as a block device: the boot disk with its checks, windowed to the partition.
+/// A partition as a block device: its disk with its checks, windowed to the partition.
 /// Only whole azvol blocks are used; a trailing partial block is not used.
 pub(super) struct PartDev {
-    part: Part<Boot>,
+    part: Part<Medium>,
 }
 
 impl BlockDev for PartDev {
@@ -68,15 +69,21 @@ impl BlockDev for PartDev {
     fn medium_start(&self) -> Option<u64> {
         self.part.medium_start()
     }
+
+    fn disk_start(&self) -> Option<(u32, u64)> {
+        self.part.disk_start()
+    }
 }
 
-/// The device of the row's partition (`partition_1based` is 1-based, as the row spells it).
-/// Returns `None` for an unavailable partition or a window outside the boot medium.
-pub(super) fn open(partition_1based: u8) -> Option<PartDev> {
-    let (start, sectors) = partition::partition(u32::from(partition_1based).checked_sub(1)?)?;
+/// The device of the partition a row names.
+/// `None` when no disk has it, when two beside the boot disk do, or when its window leaves the disk.
+pub(super) fn open(guid: &Guid) -> Option<PartDev> {
+    let (disk, start, sectors) = registry::find(guid)?;
     let sectors = sectors / SECTORS_PER_BLOCK * SECTORS_PER_BLOCK;
-    Some(PartDev { part: Part::new(Boot::observed(), start, sectors)? })
+    Some(PartDev { part: Part::new(Medium::of(disk)?, start, sectors)? })
 }
+
+const _: () = assert!(azos_topology::MAX_VOLUMES < azos_devif::volume::VOLUMES as usize, "a volume row has no number in the Volume interface");
 
 /// The system around a mounted volume.
 struct KernelEnv;
@@ -167,37 +174,38 @@ pub(crate) fn install_azvol() {
         aead: v.aead,
         verity_root: v.verity_root,
     });
-    mount_rows(table, &mut |p| open(p), &mut |row| volume_key(row.name), &ENV, &mut |row, outcome| {
+    mount_rows(table, &mut |guid| open(guid), &mut |row| volume_key(row.name), &ENV, &mut |row, outcome| {
         let name = core::str::from_utf8(row.name).unwrap_or("?");
         let at = core::str::from_utf8(row.mount).unwrap_or("?");
+        let (guid, volume) = (GuidText(&row.partition), rows.iter().position(|v| v.name.as_bytes() == row.name).map_or(0, |n| n as u8 + 1));
         // Record missing keys, key mismatches, and damage found by the mount-time check.
         let receipt = match outcome {
-            Outcome::Refused(Why::NoKey) => Some(admission_receipt(row.partition, VolumeWhy::NoKey)),
-            Outcome::Refused(Why::Engine(Error::WrongKey)) => Some(admission_receipt(row.partition, VolumeWhy::WrongKey)),
-            Outcome::Refused(Why::CheckFailed(_)) => Some(record_check_failed(row.partition, true)),
-            Outcome::MountedReadOnly(..) => Some(record_check_failed(row.partition, false)),
+            Outcome::Refused(Why::NoKey) => Some(admission_receipt(volume, VolumeWhy::NoKey)),
+            Outcome::Refused(Why::Engine(Error::WrongKey)) => Some(admission_receipt(volume, VolumeWhy::WrongKey)),
+            Outcome::Refused(Why::CheckFailed(_)) => Some(record_check_failed(volume, true)),
+            Outcome::MountedReadOnly(..) => Some(record_check_failed(volume, false)),
             _ => None,
         };
         match outcome {
             Outcome::Mounted(r) => kprintln!(
                 "[AZVOL] {}: partition {} mounted at {}{} (generation {}{})",
-                name, row.partition, at, if row.read_only { " read-only" } else { "" }, r.generation,
+                name, guid, at, if row.read_only { " read-only" } else { "" }, r.generation,
                 if r.bitmap_rebuilt { ", free-space map rebuilt" } else { "" },
             ),
             Outcome::MountedReadOnly(r, d) => kwarn!(
                 "[AZVOL] {}: partition {} mounted at {} READ-ONLY (generation {}): the check after an unclean \
                  mount found {} problem(s), the first: {}{}",
-                name, row.partition, at, r.generation, d.problems, d.first, ReceiptNote(receipt),
+                name, guid, at, r.generation, d.problems, d.first, ReceiptNote(receipt),
             ),
             Outcome::Refused(why) => kprintln!(
-                "[AZVOL] {}: partition {} NOT mounted at {}: {}{}", name, row.partition, at, refusal(why),
+                "[AZVOL] {}: partition {} NOT mounted at {}: {}{}", name, guid, at, refusal(why),
                 ReceiptNote(receipt),
             ),
         }
     });
 }
 
-/// The `Volume` interface's check of volume `n`: the boot volume when `n` is 0, otherwise the row on partition `n`.
+/// The `Volume` interface's check of volume `n`: the boot volume when `n` is 0, otherwise the topology's `n`-th row.
 /// The counts the caller gets are printed too, so a check by hand leaves a trace whoever ran it.
 fn volume_check(n: u32, scrub: bool) -> Result<azos_devif::VolumeReport, u32> {
     use azos_devif::{outcome, volume};
@@ -206,7 +214,7 @@ fn volume_check(n: u32, scrub: bool) -> Result<azos_devif::VolumeReport, u32> {
         ("boot volume", azos_fs::FAT32_FS.check(scrub))
     } else {
         let topo = azos_topology::get().ok_or(outcome::NO_RESOURCE)?;
-        let row = topo.volumes().iter().find(|v| u32::from(v.partition) == n).ok_or(outcome::NO_RESOURCE)?;
+        let row = topo.volumes().get(n as usize - 1).ok_or(outcome::NO_RESOURCE)?;
         (row.name.as_str(), azos_fs::vfs_check(row.mount.as_bytes(), scrub))
     };
     let c = r.map_err(|e| match e {
@@ -235,6 +243,9 @@ fn volume_check(n: u32, scrub: bool) -> Result<azos_devif::VolumeReport, u32> {
 /// What the FAT32 boot volume's mount-time check found: the counts when it ran.
 /// A volume it made read-only or refused is a warning with its record.
 pub(crate) fn fat32_check_report(r: &azos_fs::MountReport) {
+    if r.replay_unfinished {
+        kwarn!("[FAT32] a journal record could not be finished: the boot volume is READ-ONLY for this boot, the next mount replays it");
+    }
     if !r.checked {
         return;
     }
@@ -243,7 +254,7 @@ pub(crate) fn fat32_check_report(r: &azos_fs::MountReport) {
         r.unclean, r.hard_error, r.complete, r.fat_mismatch, r.lost_clusters, r.reclaimed, r.cross_linked,
         r.broken_chains,
     );
-    if r.read_only || r.refused {
+    if r.refused || (r.read_only && (r.failed() || !r.replay_unfinished)) {
         let receipt = record_check_failed(0, r.refused);
         kwarn!(
             "[FAT32] check failed: the boot volume is {}{}",
@@ -254,19 +265,19 @@ pub(crate) fn fat32_check_report(r: &azos_fs::MountReport) {
 }
 
 /// The record of a volume whose mount-time check failed: served read-only, or
-/// `refused`. `partition` is the row's (1-based), 0 for the FAT32 boot volume.
+/// `refused`. `volume` is the row's number, 0 for the FAT32 boot volume.
 /// Returns the receipt (0: decision records are off in this build).
-fn record_check_failed(partition: u8, refused: bool) -> u64 {
-    admission_receipt(partition, if refused { VolumeWhy::DamagedNotMounted } else { VolumeWhy::DamagedReadOnly })
+fn record_check_failed(volume: u8, refused: bool) -> u64 {
+    admission_receipt(volume, if refused { VolumeWhy::DamagedNotMounted } else { VolumeWhy::DamagedReadOnly })
 }
 
-/// Record the admission reason with the partition as both the subject and the device ID.
-fn admission_receipt(partition: u8, why: VolumeWhy) -> u64 {
+/// Record the admission reason with the volume's number as both the subject and the device ID.
+fn admission_receipt(volume: u8, why: VolumeWhy) -> u64 {
     azos_decision::record_receipt(
         azos_decision::Rule::DeviceAdmission,
         azos_decision::Verdict::Refuse,
-        u32::from(partition),
-        [DeviceBus::Volume.code(), u64::from(partition), why.code()],
+        u32::from(volume),
+        [DeviceBus::Volume.code(), u64::from(volume), why.code()],
     )
 }
 
@@ -291,7 +302,7 @@ fn refusal(why: Why) -> &'static str {
         Why::SealedAndHashed => "the row is both sealed (aead) and hash-checked (verity_root), which is not defined",
         Why::Verity(_) => "the partition does not open as the volume the row's verity root names",
         Why::Tampered => "a block read by the mount does not match the verity root",
-        Why::NoDevice => "no such partition on the boot medium",
+        Why::NoDevice => "the partition is on no disk, or on two and not on the boot disk",
         Why::NotAzvol(VolumeKind::Fat32) => "the partition holds a FAT32 volume",
         Why::NotAzvol(VolumeKind::Unknown) => "the partition holds no azvol volume (not formatted here)",
         Why::NotAzvol(VolumeKind::AzvolRefused(_)) => "the partition's azvol superblock is damaged or unsupported",

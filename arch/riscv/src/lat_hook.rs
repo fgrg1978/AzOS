@@ -16,7 +16,7 @@ pub fn site(loc: &'static Location<'static>) -> usize {
 
 #[inline(always)]
 fn now() -> u64 {
-    crate::cpu::now_ticks()
+    crate::timer::now_ticks()
 }
 
 #[inline(always)]

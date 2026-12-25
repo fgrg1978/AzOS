@@ -9,7 +9,9 @@ pub mod edid;
 pub mod font;
 pub mod grid;
 pub mod pixel;
+pub mod plane;
 pub mod scanout;
+pub mod trusted;
 
 #[cfg(feature = "console")]
 pub mod console;
@@ -35,6 +37,14 @@ impl Rect {
             return None;
         }
         Some(Rect { x: self.x, y: self.y, w: self.w.min(width - self.x), h: self.h.min(height - self.y) })
+    }
+
+    /// What `self` and `o` share, if anything.
+    pub fn meet(self, o: Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let end = |at: u32, len: u32| at.saturating_add(len);
+        let (r, b) = (end(self.x, self.w).min(end(o.x, o.w)), end(self.y, self.h).min(end(o.y, o.h)));
+        (x < r && y < b).then(|| Rect { x, y, w: r - x, h: b - y })
     }
 }
 
@@ -76,6 +86,7 @@ static PANICKED: AtomicBool = AtomicBool::new(false);
 static RETIRED: AtomicBool = AtomicBool::new(false);
 static REDRAW: AtomicBool = AtomicBool::new(false);
 static FLIP: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static SERVICE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 fn fmt_pack(f: PixelFormat) -> u64 {
     u64::from_le_bytes([f.bpp, f.r_shift, f.r_size, f.g_shift, f.g_size, f.b_shift, f.b_size, 0])
@@ -100,12 +111,32 @@ pub fn register(info: FbInfo, va: usize) -> bool {
 }
 
 /// Commit hook (`fn(Rect)`) for a source scanning out its own copy. Any context, panic screen included. Once, after [`register`]. A second call, or no framebuffer, is refused.
-/// In task context it may wait on the display, bounded. It must not wait while [`panic_active`]. A rectangle it cannot commit yet stays pending and goes out with the next flip. Only a dead display, or a refusal, drops one.
+/// In task context it may wait on the display, bounded. It must not wait while [`panic_active`]. A rectangle it cannot commit yet stays pending and goes out when the display has room. Only a lost display, or a refusal, drops one.
 pub fn set_flip(f: FlipFn) -> bool {
     if BASE.load(Ordering::Acquire) == 0 {
         return false;
     }
     FLIP.compare_exchange(core::ptr::null_mut(), f as *mut (), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
+/// One look at a display that does not show the CPU's writes by itself, by a task that watches it: `Some(beat)`, the milliseconds a still picture may go before the display is asked whether it is alive (0: never). It answers how many milliseconds from now to look again. `None`: nobody watches any more.
+pub type ServiceFn = fn(Option<u32>) -> Option<u64>;
+
+/// The [`ServiceFn`] of the source, once, after [`register`].
+pub fn set_service(f: ServiceFn) -> bool {
+    BASE.load(Ordering::Acquire) != 0
+        && SERVICE.compare_exchange(core::ptr::null_mut(), f as *mut (), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
+/// `None` when there is nothing to look after.
+pub fn service(beat_ms: Option<u32>) -> Option<u64> {
+    let p = SERVICE.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: only `set_service` stores here, always a `ServiceFn`.
+    let f: ServiceFn = unsafe { core::mem::transmute(p) };
+    f(beat_ms)
 }
 
 /// `r` was drawn. Commit it. No-op when the CPU draws the scanout directly, or `r` is off the screen. Lock-free. The hook knows which caller contexts may block.
@@ -155,6 +186,7 @@ pub fn surface() -> Option<Surface> {
         height: i.height as usize,
         stride: i.stride as usize,
         fmt: i.format,
+        hole: None,
     })
 }
 
@@ -174,6 +206,25 @@ pub fn resume_console() -> bool {
 
 pub fn console_retired() -> bool {
     RETIRED.load(Ordering::Acquire)
+}
+
+/// This build and this screen have a text console.
+fn has_console() -> bool {
+    #[cfg(feature = "console")]
+    return console::active();
+    #[cfg(not(feature = "console"))]
+    false
+}
+
+/// The text console draws its whole grid now, or with its next line if it is busy.
+fn repaint_console() {
+    #[cfg(feature = "console")]
+    console::repaint();
+}
+
+#[cfg(feature = "console")]
+pub(crate) fn owe_redraw() {
+    REDRAW.store(true, Ordering::Release);
 }
 
 /// Whether the console owes a full redraw ([`resume_console`]). Taken once, by whoever redraws.

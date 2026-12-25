@@ -70,6 +70,8 @@ pub struct Surface {
     pub height: usize,
     pub stride: usize,
     pub fmt: PixelFormat,
+    /// Pixels no drawing on this surface touches ([`crate::trusted`]).
+    pub hole: Option<crate::Rect>,
 }
 
 impl Surface {
@@ -79,6 +81,16 @@ impl Surface {
     }
 
     fn put_row(&self, x: usize, y: usize, pixels: &[u32]) {
+        let Some(h) = self.hole.filter(|h| (h.y as usize..(h.y + h.h) as usize).contains(&y)) else {
+            return self.put(x, y, pixels);
+        };
+        let left = (h.x as usize).saturating_sub(x).min(pixels.len());
+        let right = ((h.x + h.w) as usize).saturating_sub(x).min(pixels.len());
+        self.put(x, y, &pixels[..left]);
+        self.put(x + right, y, &pixels[right..]);
+    }
+
+    fn put(&self, x: usize, y: usize, pixels: &[u32]) {
         if y >= self.height || x >= self.width {
             return;
         }

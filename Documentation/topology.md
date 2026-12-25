@@ -6,7 +6,7 @@ S26 is a report surface. Its reservation is the vocabulary below; the
 wire contract will be frozen when its last consumer lands. See
 [static topology](design/static-topology.md) for the existing rows.
 
-The canonical form has a version (`format = "1.12"`, a string, in the CAPS header).
+The canonical form has a version (`format = "1.35"`, a string, in the CAPS header).
 The emitter writes keys and section kinds in schema order, rows of a kind
 and lists in declaration order, decimal integers without leading zeroes, lowercase hexadecimal
 for digests, double-quoted strings without escapes, and LF line endings.
@@ -19,11 +19,9 @@ mark and a plain value; the version written as a number is refused.
 | Reserved name | Meaning |
 | --- | --- |
 | `format` | Canonical grammar version, major.minor. |
-| `[storage]` | Root storage selection. |
-| `root` | `gpt:<GUID>`, `nguid:<hex>`, `eui64:<hex>` or `wwn:<hex>`. |
-| `nicq.<nic>.<q>` | Queue name; `<nic>` is `pci@<path>`, `usb@<port-path>`, `soc@<dt-node>` or `eth<N>`. `<q>` is a decimal queue index. |
-| `ops` | Device, Queue and Net capability operations by the names of their classes: the ones every kind shares (`CLASS_*` in `azos_abi::invoke`, e.g. read, write, ctl, net, driver) and the kind's own (`azos_abi::cap::registry::op_class`, e.g. pm, reset, wake for a device). A class of a kind's own is held only by a row that names it; the name of another kind's class is refused. No new numeric namespace. |
-| `irq.vectors` | Per-function MSI vector ceiling in `[device.NAME]`. |
+| `root` in `[storage]` | `nguid:<hex>`, `eui64:<hex>` or `wwn:<hex>` (`gpt:<GUID>` is read, see [static topology](design/static-topology.md)). |
+| `nicq.<nic>.<q>` | Queue name; `<nic>` is `pci@<path>` or `eth<N>` (both read, see [static topology](design/static-topology.md)), `usb@<port-path>` or `soc@<dt-node>`. `<q>` is a decimal queue index. |
+| `ops` | A `device` grant (`irq.`, `msi.`, `mmio.`, `ioport.`, `nicq.`): a list of op class names, `ops = ["PM", "PCI_CFG"]` (format minor 24). The names are the classes every kind shares (`READ`, `WRITE`, `WAIT`, `CTL`, `ADMIN`, `FS_OPEN`, `FS_MUTATE`, `MODULE`, `NET`, `DRIVER`) and the kind's own (`azos_abi::cap::registry::op_class`: `PM`, `RESET`, `WAKE`, `PCI_CFG`, `IOSPACE`, `FILTER_STEER`). The capability holds exactly the classes listed; the name of another kind's class, an escape class, a repeat and an integer are refused. On a kernel-hosted interface the key stays an integer mask of its ops. |
 | `[image.NAME]` | Image declarations. |
 | `personality` | `native` or `linux`, using the ABI personality registry. |
 | `abi` | Numeric version of the ABI; legacy task rows carrying the personality in `abi` remain readable until migration. |
@@ -31,6 +29,9 @@ mark and a plain value; the version written as a number is refused.
 | `dtb` | `image` or `firmware`. |
 | `floor_now` | `true` in the signed binding: raise the counter floor when the file is admitted instead of at boot-good, where the build honours it (`TOPOLOGY_EARLY_FLOOR`). |
 | `tpm_anchor` | Per-device TPM anchor public key in the device-bound signed configuration. |
+| `closed`, `rehearse` | Task keys: the row is launched so that it can receive no new way out, or with its writes and effects held. Refused. |
+| `stop_bound_ms` | Task key: the longest the row may take to stop. Refused. |
+| `place` | Grant key: `kernel`, `ring3` or `remote` (another machine), where the server of the endpoint must live. Refused. |
 | `sec_epoch` | Security epoch, unsigned 32-bit on every surface. |
 
 ## Device tree by security posture
@@ -54,13 +55,18 @@ DTB parser's 4 MiB total-size limit:
   only valid unicast addresses, with no device discovery from firmware.
 - Seeds: `rng-seed` and `kaslr-seed` only, bounded by 64 bytes and eight bytes respectively; copied once, then erased.
 
-With `TOPOLOGY_FIRMWARE_DTB`, `dtb = firmware` admits the firmware DTB source and the boot
-record will carry the SHA-256 of the received DTB. Legacy files without a
-source retain their current boot behavior pending the platform implementation.
-The platform consumer will enforce these bounds, check the selected DTB and
-record its digest. The existing Kconfig `FW_DEVICE_TREE` selects DTB firmware
-on RISC-V and AArch64. x86-64 uses its PVH/Limine firmware tables; this
-reservation does not introduce a DTB consumer on that ISA. `dtb_sha256` of an entire firmware DTB is retired.
+Kconfig `DTB_SOURCE` is what the kernel does. With `DTB_FROM_IMAGE` it runs on the tree of `DTB_IMAGE_FILE`, which is part of
+the kernel image, joined at the start of the boot with the facts above (`azos_dtb::dt_image::merge`): RAM outside the image's
+`/memory`, a CPU listed twice or no CPU in common stops the boot; a CPU only one of the trees has is not used; a MAC is taken
+only where the image's node has a `local-mac-address`. The firmware's `/chosen/bootargs` is not read, so the command line is
+the image's. `kaslr-seed` is taken and erased earlier, by the slide. It is the default above the General posture once a file is
+given; without one that posture boots on the firmware's tree and warns. With `DTB_FROM_FIRMWARE` the tree is the one handed over.
+
+Either way the boot records (`MeasuredBoot`, marker `0x102`) the source and a SHA-256 of what the tree says of the hardware
+(`dt_image::identity`): every node and property but `/chosen`, `/memory`, `/reserved-memory`, the MAC addresses and the serial
+number, which differ by boot or by unit. A topology whose `dtb` names the other source is refused (`SignedRefusal::DeviceTree`), and `dtb = firmware` at all
+without Kconfig `TOPOLOGY_FIRMWARE_DTB` (off above the General posture).
+x86-64 has no tree: `dtb` says nothing about its PVH and Limine tables. `dtb_sha256` of an entire firmware DTB is retired.
 
 Linux normally discovers devices from firmware's DTB and matches drivers to
 its `compatible` strings. AzOS Hardened puts the device authority in the

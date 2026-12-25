@@ -59,14 +59,8 @@ impl Session {
 }
 
 // .bss, not the 16 KiB user stack: ~5 KiB of buffers plus the link state.
-static mut SESSION: Session = Session::new();
-static mut SESSION_ID_CACHE: sc::SessionIdCache<SESSION_IDS> = sc::SessionIdCache::new();
-
-fn session() -> &'static mut Session {
-    // SAFETY: single-threaded process; no caller holds the reference across
-    // another call that takes it.
-    unsafe { &mut *core::ptr::addr_of_mut!(SESSION) }
-}
+static SESSION: sys::Lock<Session> = sys::Lock::new(Session::new());
+static SESSION_ID_CACHE: sys::Lock<sc::SessionIdCache<SESSION_IDS>> = sys::Lock::new(sc::SessionIdCache::new());
 
 /// The robot's static key as the kernel holds it (`LinkKey::link_dh` behind `ep`): the handshake gets Diffie-Hellman results and the public key, never the key.
 pub struct LinkDh {
@@ -101,13 +95,7 @@ impl StaticDh for LinkDh {
 }
 
 /// Wipe `buf` in a way the optimiser may not drop.
-pub(crate) fn wipe(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid `&mut u8`.
-        unsafe { core::ptr::write_volatile(b, 0) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
+pub(crate) use azos_crng::wipe;
 
 fn recv_exact(sock: azos_abi::cap::HandleWord, buf: &mut [u8]) -> bool {
     let mut got = 0usize;
@@ -160,7 +148,8 @@ fn say_num(prefix: &[u8], v: i64) {
 /// `true` means [`seal_frame`] and [`feed`] may run.
 /// Any failure is `false`: the caller closes the socket. There is no REJECT frame.
 pub fn handshake(sock: azos_abi::cap::HandleWord, entropy_cap: azos_abi::cap::HandleWord, dh: LinkDh, pin: &[u8; 32], rekey_interval_ns: u64) -> bool {
-    let s = session();
+    let mut held = SESSION.lock();
+    let s = &mut *held;
     s.link = None; // Drop wipes the previous session's keys.
     s.carry_len = 0;
 
@@ -224,8 +213,7 @@ pub fn handshake(sock: azos_abi::cap::HandleWord, entropy_cap: azos_abi::cap::Ha
     }
     let Ok(link) = ini.finish() else { return false };
     let sid = link.session_id();
-    // SAFETY: single-threaded; see `session()`.
-    if !unsafe { (*core::ptr::addr_of_mut!(SESSION_ID_CACHE)).insert_if_new(&sid) } {
+    if !SESSION_ID_CACHE.lock().insert_if_new(&sid) {
         say(b"[companion_client] link: session id repeated - refused");
         return false;
     }
@@ -246,8 +234,7 @@ pub fn handshake(sock: azos_abi::cap::HandleWord, entropy_cap: azos_abi::cap::Ha
 }
 
 /// `None` if the session cannot seal, or a message is still owed. A sealed message cannot be dropped: the peer takes the next record counter only.
-fn seal(frame: &[u8]) -> Option<usize> {
-    let s = session();
+fn seal(s: &mut Session, frame: &[u8]) -> Option<usize> {
     let Session { link, wire, rekey_at_ns, rekey_interval_ns, tx, .. } = s;
     if tx.pending() {
         return None;
@@ -273,29 +260,31 @@ fn seal(frame: &[u8]) -> Option<usize> {
 
 /// `false` ends the session.
 pub fn seal_frame(sock: azos_abi::cap::HandleWord, frame: &[u8]) -> bool {
-    match seal(frame) {
-        Some(w) => send_all(sock, &session().wire[..w]),
+    let mut s = SESSION.lock();
+    match seal(&mut s, frame) {
+        Some(w) => send_all(sock, &s.wire[..w]),
         None => false,
     }
 }
 
 /// `Ok(false)` if another message is still owed: dropped, not waited on. `Err` ends the session.
 pub fn queue_frame(frame: &[u8], now_ms: u64) -> Result<bool, ()> {
-    if session().tx.pending() {
-        session().tx.dropped();
+    let mut s = SESSION.lock();
+    if s.tx.pending() {
+        s.tx.dropped();
         return Ok(false);
     }
-    let Some(w) = seal(frame) else { return Err(()) };
-    session().tx.queue(w, now_ms);
+    let Some(w) = seal(&mut s, frame) else { return Err(()) };
+    s.tx.queue(w, now_ms);
     Ok(true)
 }
 
 pub fn tx_pending() -> bool {
-    session().tx.pending()
+    SESSION.lock().tx.pending()
 }
 
 pub fn tx_dropped() -> u32 {
-    session().tx.dropped
+    SESSION.lock().tx.dropped
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,7 +298,8 @@ pub enum Pump {
 }
 
 pub fn pump(sock: azos_abi::cap::HandleWord, now_ms: u64) -> Pump {
-    let s = session();
+    let mut held = SESSION.lock();
+    let s = &mut *held;
     while s.tx.pending() {
         let Ok(n) = sys::net::send(sock, &s.wire[s.tx.off..s.tx.len]) else { return Pump::Failed };
         if n == 0 {
@@ -325,7 +315,8 @@ pub fn pump(sock: azos_abi::cap::HandleWord, now_ms: u64) -> Pump {
 
 /// Each whole message is passed to `on_frame`. `Err` ends the session.
 pub fn feed(input: &[u8], mut on_frame: impl FnMut(&[u8])) -> Result<(), LinkEnd> {
-    let s = session();
+    let mut held = SESSION.lock();
+    let s = &mut *held;
     let Session { link, carry, carry_len, .. } = s;
     let Some(l) = link.as_mut() else { return Err(LinkEnd::Closed) };
     let end = *carry_len + input.len();
@@ -362,7 +353,8 @@ pub fn feed(input: &[u8], mut on_frame: impl FnMut(&[u8])) -> Result<(), LinkEnd
 
 /// `Link`'s `Drop` wipes the keys. The buffers are reset.
 pub fn end() {
-    let s = session();
+    let mut held = SESSION.lock();
+    let s = &mut *held;
     s.link = None;
     s.carry_len = 0;
     s.tx = crate::camera::Tx::new();

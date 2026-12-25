@@ -352,6 +352,25 @@ impl WaitQueue {
         }
     }
 
+    /// [`wait_if_for`](Self::wait_if_for) for a caller that must not spin: with every place of the queue taken it sleeps one slice on the
+    /// timer, listed nowhere, and looks again. Without the timed callbacks this is `wait_if_for`.
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub fn wait_or_nap(&self, site: Site, should_sleep: impl Fn() -> bool) {
+        let nap = WQ_BLOCK_FOR_FN.get().filter(|_| {
+            is_task(caller_tid()) && {
+                let inner = self.inner.lock_irqsave();
+                inner.count >= WAITQUEUE_CAPACITY && should_sleep()
+            }
+        });
+        match nap {
+            Some(block_for) => {
+                crate::lockdep::might_sleep("WaitQueue::wait_or_nap");
+                let _ = block_for(waitstat::SLICE_NS);
+            }
+            None => self.wait_if_for(site, should_sleep),
+        }
+    }
+
     /// Block through the scheduler callback, then take `tid` off the list.
     ///
     /// **Why the second half.** Returning from the block does not mean a wake

@@ -42,7 +42,7 @@ x86-gpr-vmexit-canary = []
 tlb-local-only = []
 
 # Mutating the EFI overlap check must fail the host converter suite.
-x86-efi-overlap-canary = []
+x86-efi-overlap-canary = ["azos_uefi/overlap-canary"]
 # The standalone PE32+ application uses the existing crate's pure boot modules.
 x86-efi-stub = []
 x86-efi-corrupt-map-canary = []
@@ -53,6 +53,9 @@ path = "boot/efi_main.rs"
 required-features = ["x86-efi-stub"]
 test = false
 bench = false
+
+[dependencies]
+azos_uefi = { path = "../uefi" }
 
 [target.'cfg(not(target_os = "uefi"))'.dependencies]
 azos_common = { path = "../../crates/core/common" }

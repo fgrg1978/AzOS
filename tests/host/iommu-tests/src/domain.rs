@@ -3,7 +3,7 @@
 
 use crate::common::{read64, write64, TestMem};
 use azos_dma::{Direction, DmaAddr, DmaError, DomainKind, DomainOps};
-use azos_iommu::domain::IoDomain;
+use azos_iommu::domain::{IoDomain, KeptList, Region, MAX_KEPT};
 use azos_iommu::pgtable::{Perm, PtFormat, PtKind};
 use azos_iommu::{DomainMode, Flavour, IommuError, Invalidation, UnitHandle};
 use std::sync::Mutex;
@@ -16,6 +16,7 @@ pub(crate) struct FakeUnit {
     pub(crate) fail_flushes: Mutex<u32>,
     pub(crate) refuse_attach: Mutex<Vec<u32>>,
     pub(crate) refuse_block: Mutex<Vec<u32>>,
+    pub(crate) refuse_translate: Mutex<Vec<u32>>,
 }
 
 impl FakeUnit {
@@ -28,6 +29,7 @@ impl FakeUnit {
             fail_flushes: Mutex::new(0),
             refuse_attach: Mutex::new(vec![]),
             refuse_block: Mutex::new(vec![]),
+            refuse_translate: Mutex::new(vec![]),
         }))
     }
     pub(crate) fn flushed(&self) -> usize {
@@ -39,6 +41,7 @@ impl UnitHandle for FakeUnit {
     fn attach(&self, dev: u32, mode: DomainMode) -> Result<(), IommuError> {
         if self.refuse_attach.lock().unwrap().contains(&dev)
             || (mode == DomainMode::Block && self.refuse_block.lock().unwrap().contains(&dev))
+            || (matches!(mode, DomainMode::Translate { .. }) && self.refuse_translate.lock().unwrap().contains(&dev))
         {
             return Err(IommuError::Timeout("fake"));
         }
@@ -360,4 +363,50 @@ mod storage {
             assert_eq!(walk(mem, unit.fmt, bus.0), None, "after a failed bring-up the pages are not reachable");
         }
     }
+}
+
+/// What the firmware keeps: a picture that is read, and a page that is read and written.
+const PICTURE: Region = Region { pa: 0x8000_0800, len: 0x1800, perm: RO };
+const SHARED: Region = Region { pa: 0x9000_0000, len: 0x1000, perm: RW };
+
+/// Canary `kept-region-unmapped`: a domain without what the firmware keeps for its device.
+#[test]
+fn kept_memory_outlives_driver_maps() {
+    let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
+    let mut d: IoDomain<4> = domain(unit, mem).with_kept([PICTURE, SHARED, SHARED].into_iter()).unwrap();
+    let at = |iova| walk(mem, unit.fmt, iova);
+    let kept = |d: &IoDomain<4>| {
+        assert!(d.is_empty(), "it is no mapping of a driver's");
+        assert_eq!([0x8000_0000, 0x8000_1000, 0x9000_0000].map(at), [Some((0x8000_0000, RO)), Some((0x8000_1000, RO)), Some((0x9000_0000, RW))]);
+        assert_eq!([0, 0x7fff_f000, 0x8000_2000, 0x9000_1000].map(at), [None; 4], "and nothing else");
+    };
+    kept(&d);
+    let bus = d.map(0x8000_1000, 0x2000, Direction::Bidirectional).unwrap();
+    assert_eq!((at(0x8000_1000), at(0x8000_2000)), (Some((0x8000_1000, RW)), Some((0x8000_2000, RW))));
+    d.unmap(bus, 0x2000).unwrap();
+    kept(&d);
+}
+
+/// Canary `kept-memory-unbounded`: a table that lies gives a device all of memory.
+#[test]
+fn kept_memory_is_bounded() {
+    let mem = TestMem::leak();
+    let unit = FakeUnit::leak(PtKind::RiscvSv, 3);
+    let made = |kept: &[Region]| domain::<4>(unit, mem).with_kept(kept.iter().copied()).err();
+    let at = |pa, len| Region { pa, len, perm: RO };
+    assert_eq!(made(&[at(0, (1 << 30) + 1)]), Some(DmaError::BadRange));
+    assert_eq!(made(&[at(0, 0x1000), at(1 << 30, 1 << 30)]), Some(DmaError::BadRange), "together");
+    assert_eq!(made(&[at(u64::MAX - 0xfff, 0x1000)]), Some(DmaError::BadRange), "off the end");
+    assert_eq!(made(&[at(0x1000, 0)]), Some(DmaError::BadRange));
+    let many: Vec<Region> = (0..=MAX_KEPT as u64).map(|i| at(i << 12, 0x1000)).collect();
+    assert_eq!((made(&many[1..]), made(&many)), (None, Some(DmaError::TableFull)));
+}
+
+/// Canary `kept-function-to-ring3`: a ring-3 driver's device writes memory the firmware reads.
+#[test]
+fn kept_function_stays_kernel() {
+    static ALL: [(u32, Option<Region>); 3] = [(0x10, Some(PICTURE)), (0xa0, None), (0x10, Some(SHARED))];
+    let list = KeptList::new(&ALL);
+    assert_eq!([0x10, 0xa0, 0x300].map(|r| list.open_to_ring3(r)), [false, false, true], "also one whose region was not opened");
+    assert_eq!([0x10, 0xa0, 0x300].map(|r| list.of(r).collect::<Vec<_>>()), [vec![PICTURE, SHARED], vec![], vec![]]);
 }

@@ -2,3 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 lint	req_trace.py	placed	-
+lint	test_table.py	placed	-
+lint	test_table.tsv	placed	-
+lint	test_table_later.tsv	placed	-
+lib	covitems.py	placed	-
+lib	covchecks.py	placed	-

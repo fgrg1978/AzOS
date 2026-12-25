@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+
+# gate-slot: boot_x86_64_desktop_reaches_the_shell 31
+gate_rows_x86_acpi_service_row() {
+    # The ACPI service (Kconfig X86_ACPI_SERVICE) on q35: the kernel hands over QEMU's tables and the event block, the
+    # service runs their AML and binds the events' line, and the power button still answers the kernel. The ISA bridge of q35 is
+    # function 1f.0: its configuration page is the one the row has.
+    x86_acpi_service_row() { # x86_acpi_service_row <label>
+        local def="$CI_LOG_DIR/ush-x86-acpi-service.defconfig"
+        local -a want=("AML table(s), 0 left out" "general-purpose events at port" "[acpid] 1 AML table(s), 0 refused, 0 missing" "1 configuration page(s)" "after-acpi 0")
+        local forbid="$RECOVERY_PROMPT_RE|KERNEL PANIC|the DSDT is refused|turned off: the method failed|looked at each second"
+        mkdir -p "$CI_LOG_DIR"
+        { python3 tools/build/gen_defconfigs.py --print generic-sbc-x86_64-dev+qemu+linux+gui+pci; echo CONFIG_X86_ACPI_SERVICE=y; } >"$def"
+        USH_X86_MACHINE=q35 USH_X86_DEFCONFIG="$def" USH_QEMU_EXTRA="-nic none" USH_FORBID="$forbid" \
+            ushell_row "$1" x86 "" PASS "#wait \[acpid\] [0-9]+ AML
+echo after-acpi \$?" 240 "${want[@]}"
+    }
+    par_row x86_acpi_service_row "x86_64: ACPI service runs the firmware's AML (q35)"
+} # gate rows

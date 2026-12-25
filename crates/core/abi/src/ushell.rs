@@ -10,7 +10,7 @@
 //! [`layout_startup`], `libsys` reads it back with [`StartupBlock::read`],
 //! and `tests/host/abi-tests` checks both against each other.
 
-use crate::cap::{ty, CapHandle, CapPerms, CapType};
+use crate::cap::{ty, CapHandle, CapPerms, CapType, DirRights};
 use crate::version::{check, Header};
 
 // ── SYS_SPAWN_EX ──────────────────────────────────────────────────────
@@ -19,14 +19,16 @@ use crate::version::{check, Header};
 /// the ROLE the child reads the handle by ([`Role`]), never a descriptor
 /// number, and carries the [`Shape`] of what it lends.
 pub const SPAWN_REQ_MAJOR: u16 = 3;
+/// Minor 1: [`MOVE_F_DIR_CLASSES`]. It adds no field.
+pub const SPAWN_REQ_MINOR_DIR_CLASSES: u16 = 1;
 /// `SpawnReq`'s minor.
-pub const SPAWN_REQ_MINOR: u16 = 0;
+pub const SPAWN_REQ_MINOR: u16 = SPAWN_REQ_MINOR_DIR_CLASSES;
 /// The oldest minor the kernel takes.
 pub const SPAWN_REQ_MIN_MINOR: u16 = 0;
 /// The bytes of the fields of [`SPAWN_REQ_MIN_MINOR`]: a number, since [`SPAWN_REQ_SIZE`] grows with a later minor.
 pub const SPAWN_REQ_MIN_SIZE: usize = 64;
 /// The bytes of the fixed fields of each minor: one that adds a field adds its size here.
-const SPAWN_REQ_FIXED: [usize; SPAWN_REQ_MINOR as usize + 1] = [SPAWN_REQ_MIN_SIZE];
+const SPAWN_REQ_FIXED: [usize; SPAWN_REQ_MINOR as usize + 1] = [SPAWN_REQ_MIN_SIZE, 64];
 const _: () = assert!(SPAWN_REQ_FIXED[SPAWN_REQ_MINOR as usize] == SPAWN_REQ_SIZE);
 /// Header of an empty request. A writer sets `size` to include its tails.
 pub const SPAWN_REQ_VERSION: Header = Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE);
@@ -53,7 +55,7 @@ pub const SPAWN_F_CONSOLE_IN: u32 = 4;
 /// user's root (`owner_root`). Without a live grant the spawn is refused with
 /// `Denied` and nothing starts.
 ///
-/// The owner is an opaque, stable account id (`u32`, 0 the system). It is never
+/// The owner is an opaque, stable account id (`u64`, 0 the system), compared for equality only. It is never
 /// a row position, never reused, and carries no meaning a program may compute.
 pub const SPAWN_F_USER: u32 = 8;
 /// `SpawnReq::flags`: put a handle to the child's Domain (`ty::DOMAIN`, `READ |
@@ -216,6 +218,9 @@ pub const MOVE_KIND_ENDPOINT: u8 = 1;
 pub const MOVE_F_OFFER: u8 = 1;
 /// `Move::mflags`: keep the held rights, regardless of the nonzero `perms` mask.
 pub const MOVE_F_SAME_RIGHTS: u8 = 2;
+/// `Move::mflags`, on a [`Role::Dir`] entry alone: `perms` is a [`DirRights`] word. A kernel of minor 0 refuses the entry; with no
+/// flag it would take `READ` for the names too and `WRITE` for every change.
+pub const MOVE_F_DIR_CLASSES: u8 = 4;
 
 /// One entry of the counted move tail of [`SpawnReq`].
 #[repr(C)]
@@ -229,7 +234,7 @@ pub struct Move {
     pub shape: u8,
     /// `MOVE_KIND_*`.
     pub kind: u8,
-    /// Nonzero `CapPerms` bits from the caller, zero only for the console.
+    /// Nonzero `CapPerms` bits from the caller ([`DirRights`] bits with [`MOVE_F_DIR_CLASSES`]), zero only for the console.
     pub perms: u16,
     /// `MOVE_F_*`.
     pub mflags: u8,
@@ -243,8 +248,8 @@ pub struct Move {
 }
 
 impl Move {
-    /// Lend a handle with the caller's rights and expiry. Use `with_perms`
-    /// with explicit read/write rights for `Role::Dir`.
+    /// Lend a handle with the caller's rights and expiry. A directory
+    /// ([`Role::Dir`]) names its rights: [`with_dir_rights`](Self::with_dir_rights).
     pub const fn handle(role: Role, handle: u64) -> Self {
         Self {
             handle, role: role.word(), shape: SHAPE_BYTES, kind: MOVE_KIND_HANDLE,
@@ -252,10 +257,34 @@ impl Move {
         }
     }
 
+    /// Lend a directory with exactly `rights`, which the caller holds. [`DirRights::LEND`] among them lets the child lend it on.
+    pub const fn with_dir_rights(mut self, rights: DirRights) -> Self {
+        self.perms = rights.bits();
+        self.mflags = (self.mflags & !MOVE_F_SAME_RIGHTS) | MOVE_F_DIR_CLASSES;
+        self
+    }
+
+    /// The classes a [`Role::Dir`] entry lends. Without [`MOVE_F_DIR_CLASSES`] it is a writer of minor 0, for whom `READ` was to look
+    /// and read and `WRITE` every change. `None` for a word that names anything else.
+    pub const fn dir_rights(&self) -> Option<DirRights> {
+        const READ: u16 = CapPerms::READ.bits() as u16;
+        const WRITE: u16 = CapPerms::WRITE.bits() as u16;
+        const BOTH: u16 = READ | WRITE;
+        if self.mflags & MOVE_F_DIR_CLASSES != 0 {
+            return DirRights::from_bits(self.perms as u64);
+        }
+        match self.perms {
+            READ => Some(DirRights::VIEW),
+            WRITE => Some(DirRights::CHANGES),
+            BOTH => Some(DirRights::WORK),
+            _ => None,
+        }
+    }
+
     /// Select explicit rights, a subset of those held by the caller.
     pub const fn with_perms(mut self, perms: CapPerms) -> Self {
         self.perms = perms.bits() as u16;
-        self.mflags &= !MOVE_F_SAME_RIGHTS;
+        self.mflags &= !(MOVE_F_SAME_RIGHTS | MOVE_F_DIR_CLASSES);
         self
     }
 
@@ -328,10 +357,11 @@ impl Move {
 
     fn valid(&self) -> bool {
         let Some(role) = self.role() else { return false };
-        let all = CapPerms::ALL.bits() as u16;
+        let dir = role == Role::Dir;
         if self.pad != 0 || Shape::from_word(self.shape).is_none()
-            || CapHandle::from_wire(self.handle).is_none() || self.perms & !all != 0
-            || self.mflags & !(MOVE_F_OFFER | MOVE_F_SAME_RIGHTS) != 0
+            || CapHandle::from_wire(self.handle).is_none() || (!dir && self.perms & !(CapPerms::ALL.bits() as u16) != 0)
+            || self.mflags & !(MOVE_F_OFFER | MOVE_F_SAME_RIGHTS | MOVE_F_DIR_CLASSES) != 0
+            || (!dir && self.mflags & MOVE_F_DIR_CLASSES != 0)
             || (self.kind != MOVE_KIND_HANDLE && !self.is_endpoint())
             || (self.offered() && !self.is_endpoint()) || !start_ok(role, self.handle, self.at)
         {
@@ -347,8 +377,7 @@ impl Move {
         if self.is_endpoint() && (self.same_rights() || self.perms != CapPerms::WRITE.bits() as u16) {
             return false;
         }
-        role != Role::Dir || (!self.is_endpoint() && !self.same_rights()
-            && self.perms & !(CapPerms::RW.bits() as u16) == 0)
+        !dir || (!self.is_endpoint() && !self.same_rights() && self.dir_rights().is_some())
     }
 }
 
@@ -913,6 +942,11 @@ pub const KILL_REQUEST: u64 = 1;
 pub const KILL_FORCE: u64 = 2;
 /// `flags`: the target and every descendant.
 pub const KILL_SUBTREE: u64 = 1;
+/// `flags`: the end of each Domain stopped, and of each one it starts meanwhile, takes back all it lent, as a revoke of every
+/// capability it holds. The first extra result says if that is over, as the one of `SYS_CAP_REVOKE` does: `CAP_REVOKE_PENDING`
+/// while one of them lives or something of it has not ended, 0 when all has, `STOP_LOANS_LEFT` when all has but for what one had closed. Ask again with the same words: a call that finds nobody
+/// left answers 0 tasks told. Without the flag an end is a close, and what was lent stays with what it was lent from.
+pub const STOP_WITHDRAW: u64 = 2;
 /// The parent chain a caller is looked for in, at most this many steps up.
 pub const KILL_MAX_ANCESTRY: usize = 8;
 
@@ -981,11 +1015,12 @@ impl StopReason {
 }
 
 /// Are `SYS_STOP`'s words after the handle and the reason well formed: `how`
-/// one of [`KILL_REQUEST`] / [`KILL_FORCE`], `flags` within [`KILL_SUBTREE`],
+/// one of [`KILL_REQUEST`] / [`KILL_FORCE`], `flags` within [`KILL_SUBTREE`] and
+/// [`STOP_WITHDRAW`],
 /// and `a4` zero. `a4` is the grace deadline a stop will carry; until it has a
 /// meaning a non-zero word is refused, so a program cannot come to depend on
 /// it being ignored.
 pub const fn stop_args_ok(how: u64, flags: u64, a4: u64) -> bool {
     let a4 = if cfg!(feature = "stop-a4-ignored-canary") { 0 } else { a4 };
-    (how == KILL_REQUEST || how == KILL_FORCE) && flags & !KILL_SUBTREE == 0 && a4 == 0
+    (how == KILL_REQUEST || how == KILL_FORCE) && flags & !(KILL_SUBTREE | STOP_WITHDRAW) == 0 && a4 == 0
 }

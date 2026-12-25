@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Slots past `SLOTS_INLINE` live in chunk pages charged against the Domain's kernel-memory limit.
+//! Slots past `SLOTS_INLINE` live in chunk pages the Domain is charged for, past its limit when it has no room.
 //! The space lock is the object's lock. `munmap` of slots no mapping names, and a fork of the child's object, write without it. The object never frees a frame.
 
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch::PAGE_SIZE;
 use azos_common::error::{KResult, KernelError};
 
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
-use crate::cache::Cache;
+use crate::aspace::Space;
+use crate::cache::{Boxed, Cache, Keeps};
 use crate::slot;
 use crate::vmm::{self, TableCharge};
 use crate::pmm;
@@ -54,48 +54,46 @@ enum Place {
     Dir(usize, usize),
 }
 
-/// The object a mapping names.
+/// The object a mapping names: `h` read from a record of a space whose lock `held` is, or of the caller's space under
+/// its group's `mm_lock`.
 ///
 /// # Safety
-/// `h` is the handle of a live object: read from a mapping of its space with
-/// that space's lock held, or the caller's own until it maps it.
+/// `h` is the object's name in a record that `held` keeps, or the twin of one while its fork runs.
 #[inline(always)]
-pub unsafe fn get<'a>(h: usize) -> &'a AnonObj {
-    // SAFETY: per the contract.
-    unsafe { &*(h as *const AnonObj) }
+pub(crate) unsafe fn get<'a>(held: &'a impl Keeps<AnonObj>, h: usize) -> &'a AnonObj {
+    // SAFETY: forwarded.
+    unsafe { OBJS.named(held, h) }
 }
 
 /// An object no mapping names: its holder's alone, to map ([`Self::hand_over`]) or to free ([`Self::destroy`]).
 #[must_use = "an object dropped here is never freed"]
-pub struct Owned(NonNull<AnonObj>);
+pub struct Owned(Boxed<AnonObj>);
 
 impl Owned {
     fn new(ibase: usize, cbase: usize) -> Option<Self> {
-        let p = NonNull::new(OBJS.alloc_zeroed())?;
-        // SAFETY: a whole zeroed object of the cache, ours.
-        unsafe {
-            (*p.as_ptr()).ibase = ibase;
-            (*p.as_ptr()).cbase = cbase;
-        }
-        Some(Self(p))
+        let mut o = OBJS.boxed_zeroed()?;
+        o.ibase = ibase;
+        o.cbase = cbase;
+        Some(Self(o))
     }
 
-    /// The object of a handle whose last mapping is gone.
+    /// The object of a handle the records of `_space`, whose lock its exclusive borrow is, no longer name.
     ///
     /// # Safety
-    /// `h` came from [`Self::hand_over`], no mapping names it, and nobody else adopts it.
-    pub(crate) unsafe fn adopt(h: usize) -> Option<Self> {
-        NonNull::new(h as *mut AnonObj).map(Self)
+    /// `h` was the handle in a record of that space, taken out under this hold of its lock, and this is asked once for it.
+    pub(crate) unsafe fn adopt(_space: &mut Space, h: usize) -> Option<Self> {
+        // SAFETY: only the records of one space name an object, and a reference to it borrows them or the group's `mm_lock`.
+        unsafe { OBJS.adopt(h) }.map(Self)
     }
 
     /// The handle a mapping names the object by.
     pub fn id(&self) -> usize {
-        self.0.as_ptr() as usize
+        self.0.id()
     }
 
     /// A mapping names the object now.
     pub fn hand_over(self) -> usize {
-        self.id()
+        self.0.hand_over()
     }
 
     /// Free the object and its slot pages, returning their charge to `root`. What its slots name is not touched (module doc: the leaf sweep frees frames,
@@ -114,8 +112,7 @@ impl Owned {
     }
 
     fn free(self) {
-        // SAFETY: from this cache, and nobody else has it (the type).
-        unsafe { OBJS.free(self.0.as_ptr()) };
+        self.0.free();
     }
 }
 
@@ -123,8 +120,7 @@ impl core::ops::Deref for Owned {
     type Target = AnonObj;
 
     fn deref(&self) -> &AnonObj {
-        // SAFETY: a live object of the cache until `destroy` takes `self`.
-        unsafe { self.0.as_ref() }
+        &self.0
     }
 }
 
@@ -164,9 +160,8 @@ pub struct Spare {
 }
 
 impl Spare {
-    /// `n` (at most 2) pages charged to `root` within its Domain's limit.
-    /// `QuotaRefused` when the limit refuses one, `OutOfMemory` when the
-    /// allocator has none: nothing is held then.
+    /// `n` (at most 2) pages charged to `root`, whatever its Domain's limit says: the reservation they serve was admitted.
+    /// `OutOfMemory` when the allocator has none: nothing is held then.
     #[inline]
     pub fn take(root: usize, n: usize) -> KResult<Self> {
         let s = Spare { root, pages: [0; 2], n: 0 };
@@ -180,11 +175,10 @@ impl Spare {
     fn fill(mut self, n: usize) -> KResult<Self> {
         let s = &mut self;
         while s.n < n.min(2) {
-            // Canary `slot-chunk-promised-canary`: charged whatever the
-            // Domain's limit says, as a table a first touch needs is.
-            let take = if cfg!(feature = "slot-chunk-promised-canary") { TableCharge::Promised } else { TableCharge::Slot };
+            // Canary `slot-chunk-refused-canary`: past the limit the touch is refused.
+            let take = if cfg!(feature = "slot-chunk-refused-canary") { TableCharge::Take } else { TableCharge::Promised };
             if !vmm::table_charge(s.root, take) {
-                return Err(KernelError::QuotaRefused);
+                return Err(KernelError::OutOfMemory);
             }
             match pmm::alloc_page() {
                 Ok(p) => {
@@ -235,8 +229,7 @@ impl Spare {
 /// The words of the chunk or directory page at `page`: an object installed it and frees it only with itself, or unhooks it first ([`AnonObj::take_chunk`]). `None`: none there.
 #[inline(always)]
 fn words<'a>(page: usize) -> Option<&'a [AtomicU64; PER_CHUNK]> {
-    // SAFETY: a zeroed page of the allocator, `PER_CHUNK` words, live as said above.
-    (page != 0).then(|| unsafe { &*(page as *const [AtomicU64; PER_CHUNK]) })
+    pmm::page_words(page)
 }
 
 #[inline(always)]

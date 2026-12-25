@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One region per placed USB class driver, created before any task is seeded and published for its row (`azos_usb::ring3`).
-//! The window is pages the controller reaches, mapped once, and never handed to ring 3 as an address. Nothing in the region is trusted: every check is `Bridge`'s.
+//! Each slice of the window is pages one controller reaches, mapped once and for it alone, and never handed to ring 3 as an address. Nothing in the region is trusted: every check is `Bridge`'s.
 
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -37,23 +37,26 @@ pub(crate) fn create(which: Region, layout: Layout, what: &str) -> Option<Placed
 }
 
 impl Placed {
-    /// The one mapping of this driver's window in the controller's domain. `None` when the domain refuses or the controller cannot address it.
-    pub(crate) fn window(&self, domain: &dyn DmaDomain, mask: u64, what: &str) -> Option<Window> {
-        let l = self.view.layout;
-        let pa = self.phys + l.window as u64;
-        match domain.map(pa, l.window_len, Direction::Bidirectional) {
-            Ok(bus) if bus.0.checked_add(l.window_len as u64 - 1).is_some_and(|end| end <= mask) => Some(Window {
-                cpu: self.view.window() as *mut u8,
+    /// The one mapping of the slice of controller `index`, in its own domain. `None` when the domain refuses or the controller cannot address it.
+    pub(crate) fn window(&self, index: usize, domain: &dyn DmaDomain, mask: u64, what: &str) -> Option<Window> {
+        let (at, len) = (self.view.slice(index), self.view.layout.slice_len());
+        let pa = self.phys + (at - self.view.base) as u64;
+        match domain.map(pa, len, Direction::Bidirectional) {
+            Ok(bus) if bus.0.checked_add(len as u64 - 1).is_some_and(|end| end <= mask) => Some(Window {
+                cpu: at as *mut u8,
                 bus: bus.0,
-                len: l.window_len,
+                len,
             }),
             Ok(bus) => {
-                let _ = domain.unmap(bus, l.window_len);
-                kwarn!("[USB] the {} driver's window is above what the controller reaches", what);
+                kwarn!("[USB] the {} driver's window is above what controller {} reaches: it serves none of its devices", what, index);
+                // The region is never destroyed, so pages the controller may still reach get no other owner.
+                if let Err(e) = azos_dma::unmap_kept(domain, bus, len) {
+                    kwarn!("[USB] the {} driver's window stays mapped for controller {}: {:?}", what, index, e);
+                }
                 None
             }
             Err(e) => {
-                kwarn!("[USB] the {} driver's window was not mapped for the controller: {:?}", what, e);
+                kwarn!("[USB] the {} driver's window was not mapped for controller {}: {:?}", what, index, e);
                 None
             }
         }

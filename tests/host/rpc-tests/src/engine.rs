@@ -13,12 +13,6 @@ use azos_rpc::wire::{frags_for, get_header, put_desc, put_header, put_token, Hea
 use azos_rpc::{ordered_epoch, unordered_epoch, NodeId, State, EPOCH_ORDERED};
 use std::cell::RefCell;
 
-fn up() -> RefCell<World> {
-    let w = RefCell::new(World::new());
-    w.borrow_mut().establish();
-    w
-}
-
 fn sid(w: &RefCell<World>) -> u32 {
     let w = w.borrow();
     let (a, b) = (w.a.rpc.session_with(B).unwrap().id, w.b.rpc.session_with(A).unwrap().id);
@@ -71,7 +65,7 @@ fn remote_data_carries_label_remote() {
     assert_eq!(local.label, 0);
 }
 
-/// **Canary.** Trust the caller's label instead of stamping the received descriptor.
+/// **Canary.** Leave the crossing out of the received label: the first assertion on it goes red.
 #[test]
 fn caller_cannot_clear_label_remote() {
     let w = up();
@@ -80,9 +74,9 @@ fn caller_cannot_clear_label_remote() {
         msg.label = label;
         w.borrow_mut().call_a(&mut msg);
         assert_eq!(msg.words[0], 0);
-        assert_eq!(msg.label, LABEL_REMOTE);
+        assert_eq!(msg.label, label | LABEL_REMOTE);
+        assert_eq!(w.borrow().b.st.borrow().calls.last().unwrap().label, label | LABEL_REMOTE);
     }
-    assert!(w.borrow().b.st.borrow().calls.iter().all(|c| c.label == LABEL_REMOTE));
 }
 
 /// **Canary.** Drop the `self.cfg.node >= peer` test of `connect`: both dial and the Hello count of B goes non-zero.
@@ -493,6 +487,7 @@ fn only_a_memobj_crosses() {
     let mut m = raw_req(ProbeIdl::ID, ProbeIdl::OP_STORE, &[]);
     m.n_caps = 1;
     m.caps[0] = CapDesc { handle: mem as u64, mode: CAP_MODE_DUP, _pad: 0, rights: 3, _pad2: 0, expiry_ns: 0 };
+    let dup = m;
     w.borrow_mut().call_a(&mut m);
     assert_eq!(m.words[0], IdlError::Refused.status());
     assert_eq!(w.borrow().sent(A, Kind::Req), 0);
@@ -501,7 +496,7 @@ fn only_a_memobj_crosses() {
     let mut f = Forger::dial(&mut wb, A);
     let mut body = vec![0u8; 8192];
     let mut at = 0;
-    put_desc(&m, &mut body, &mut at).unwrap();
+    put_desc(&dup, &mut body, &mut at).unwrap();
     put_token(&f.token(ProbeIdl::ID), &mut body, &mut at).unwrap();
     body[at..at + 4].copy_from_slice(&4096u32.to_le_bytes());
     at += 4 + 4096;

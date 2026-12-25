@@ -9,7 +9,9 @@
 use core::fmt;
 
 /// Size of the full form. Asserted.
-pub const SIZE: usize = 152;
+pub const SIZE: usize = 160;
+/// Size of the full form at minor 0, which has no `launch`.
+pub const SIZE_MINOR_0: usize = 152;
 
 /// `present` bits: which groups of fields the writer captured.
 pub const PRESENT_CLOCK: u16 = 1 << 0;
@@ -27,6 +29,8 @@ pub const PRESENT_BOOT: u16 = 1 << 5;
 pub const PRESENT_CITES: u16 = 1 << 6;
 /// `site`.
 pub const PRESENT_SITE: u16 = 1 << 7;
+/// `launch`.
+pub const PRESENT_LAUNCH: u16 = 1 << 8;
 
 /// Flight-recorder payload code of the compact base (the receipt).
 pub const COMPACT_BASE_CODE: u8 = 0x1B;
@@ -35,7 +39,7 @@ pub const COMPACT_EXT_CODE: u8 = 0x1C;
 /// The compact layout's major.
 pub const COMPACT_MAJOR: u8 = 1;
 /// The compact layout's minor.
-pub const COMPACT_MINOR: u8 = 0;
+pub const COMPACT_MINOR: u8 = 1;
 /// The compact layout's version, in the high nibble of every payload's byte 3.
 pub const COMPACT_VERSION: u8 = COMPACT_MINOR << 2 | COMPACT_MAJOR;
 /// Who caused the decision. Closed list: the renderer sets an element's origin from the capability label it arrived by, never from a claim of the app.
@@ -61,12 +65,13 @@ pub mod tier {
 
 /// A later minor's part with this bit set refuses the receipt; otherwise the reader skips that part.
 pub const PART_CRITICAL: u8 = 8;
-/// Payloads of one compact receipt, at most (the image part is optional).
-pub const COMPACT_PARTS_MAX: usize = 5;
+/// Payloads of one compact receipt, at most (the image and launch parts are optional).
+pub const COMPACT_PARTS_MAX: usize = 6;
 const PART_N1: u8 = 1;
 const PART_N2: u8 = 2;
 const PART_CLOCK: u8 = 3;
 const PART_IMAGE: u8 = 4;
+const PART_LAUNCH: u8 = 5;
 /// Flight-recorder payload size (`azos_actuation::logger::LOG_PAYLOAD_BYTES`, asserted equal there).
 pub const COMPACT_BYTES: usize = 20;
 
@@ -142,6 +147,8 @@ pub struct ProvenanceRecord {
     /// Sensitivity of the content the record points to, one of [`tier`].
     pub tier: u8,
     pub cites: [Cite; 2],
+    /// The launch the subject was, for equality only ([`crate::launch`]); 0 a subject of no Domain, or one already gone.
+    pub launch: u64,
 }
 const _: () = assert!(core::mem::size_of::<ProvenanceRecord>() == SIZE);
 const _: () = assert!(core::mem::align_of::<ProvenanceRecord>() == 8);
@@ -198,11 +205,12 @@ pub const OFF_SITE: usize = 101;
 pub const OFF_ORIGIN: usize = 102;
 pub const OFF_TIER: usize = 103;
 pub const OFF_CITES: usize = 104;
+pub const OFF_LAUNCH: usize = SIZE_MINOR_0;
 
 /// The full form's major.
 pub const FULL_MAJOR: u8 = 1;
 /// The full form's minor.
-pub const FULL_MINOR: u8 = 0;
+pub const FULL_MINOR: u8 = 1;
 /// The full form's version, byte [`OFF_VERSION`].
 pub const FULL_VERSION: u8 = FULL_MINOR << 4 | FULL_MAJOR;
 
@@ -213,7 +221,7 @@ pub const COMPACT_FORM: &str = "decision/compact";
 
 /// Words of the word form: the full form's bytes as little-endian words.
 pub const WORDS: usize = SIZE / 8;
-const _: () = assert!(WORDS == 19 && SIZE % 8 == 0);
+const _: () = assert!(WORDS == 20 && SIZE % 8 == 0);
 
 fn put16(b: &mut [u8], at: usize, v: u16) {
     b[at..at + 2].copy_from_slice(&v.to_le_bytes());
@@ -283,6 +291,7 @@ impl ProvenanceRecord {
             origin: 0,
             tier: 0,
             cites: [Cite { stream: 0, pad0: 0, generation: 0, seq: 0, pad1: 0, ts_ns: 0 }; 2],
+            launch: 0,
         }
     }
 
@@ -292,6 +301,7 @@ impl ProvenanceRecord {
         let mut p = Self::new(r.rule, r.verdict, r.subject, r.n);
         p.seq = r.seq;
         p.set_clock(crate::ticks_to_tai_ns(r.ts));
+        p.set_launch(r.launch);
         if r.rule == crate::Rule::CapDerive as u8 || r.rule == crate::Rule::CapRevoke as u8 {
             p.set_authority(r.n[0], r.n[1]);
             p.n[0] = 0;
@@ -305,6 +315,14 @@ impl ProvenanceRecord {
         self.clock_ns = ns;
         if ns != 0 {
             self.present |= PRESENT_CLOCK;
+        }
+    }
+
+    /// Store the launch and mark it captured; 0 (none is known) is not.
+    pub fn set_launch(&mut self, launch: u64) {
+        self.launch = launch;
+        if launch != 0 {
+            self.present |= PRESENT_LAUNCH;
         }
     }
 
@@ -369,6 +387,7 @@ impl ProvenanceRecord {
         for i in 0..2 {
             self.cites[i].put(&mut b, OFF_CITES + CITE_SIZE * i);
         }
+        put64(&mut b, OFF_LAUNCH, self.launch);
         b
     }
 
@@ -379,7 +398,7 @@ impl ProvenanceRecord {
                 && OFF_WARRANT == 56 && OFF_PARENT == 64 && OFF_IMAGE == 72 && OFF_SESSION == 80
                 && OFF_TOPOLOGY_ROW == 88 && OFF_NODE == 92 && OFF_SIGNER == 96 && OFF_PRESENT == 98
                 && OFF_CITE_COUNT == 100 && OFF_SITE == 101 && OFF_ORIGIN == 102 && OFF_TIER == 103 && OFF_CITES == 104
-                && CITE_SIZE == 24
+                && CITE_SIZE == 24 && OFF_LAUNCH == 152
         );
         let mut w = [0u64; WORDS];
         w[0] = self.rule as u64
@@ -414,6 +433,7 @@ impl ProvenanceRecord {
             w[at + 1] = c.seq as u64 | (c.pad1 as u64) << 32;
             w[at + 2] = c.ts_ns;
         }
+        w[OFF_LAUNCH / 8] = self.launch;
         w
     }
 
@@ -459,20 +479,25 @@ impl ProvenanceRecord {
             origin: b[OFF_ORIGIN],
             tier: b[OFF_TIER],
             cites: [Cite::get(b, OFF_CITES), Cite::get(b, OFF_CITES + CITE_SIZE)],
+            launch: get64(b, OFF_LAUNCH),
         }
     }
 
-    /// First [`SIZE`] bytes. Another major is refused; an origin or tier outside its list is refused only at this minor.
+    /// First [`SIZE`] bytes, or [`SIZE_MINOR_0`] of a minor-0 record, whose launch is not known. Another major is refused; an origin or
+    /// tier outside its list is refused only up to this minor.
     pub fn from_bytes(b: &[u8]) -> Result<Self, ProvError> {
-        if b.len() < SIZE || (cfg!(feature = "canary-decision-exact-length") && b.len() != SIZE) {
+        if b.len() < SIZE_MINOR_0 || (cfg!(feature = "canary-decision-exact-length") && b.len() != SIZE) {
             return Err(ProvError::Short);
         }
         let v = b[OFF_VERSION];
         if !cfg!(feature = "provenance-version-skip-canary") {
             check_version(FULL_FORM, (FULL_MAJOR, FULL_MINOR), (v & 0xF, v >> 4))?;
         }
-        let mut p = Self::decode(b);
-        if v >> 4 == FULL_MINOR {
+        let own = if v >> 4 == 0 { SIZE_MINOR_0 } else { SIZE };
+        let mut whole = [0u8; SIZE];
+        whole[..own].copy_from_slice(b.get(..own).ok_or(ProvError::Short)?);
+        let mut p = Self::decode(&whole);
+        if v >> 4 <= FULL_MINOR {
             if p.origin > origin::LAST {
                 return Err(ProvError::Origin(p.origin));
             }
@@ -501,7 +526,7 @@ impl ProvenanceRecord {
         self.rule == crate::Rule::RefusalLimited as u8 && self.n[2] == crate::LIMITED_BY_RECORDER
     }
 
-    /// Four compact payloads, plus an image part when `image_hash_prefix` is set. The recorder queues them as one unit.
+    /// Four compact payloads, plus an image part when `image_hash_prefix` is set and a launch part when `launch` is. The recorder queues them as one unit.
     pub fn to_compact(&self) -> Compact {
         let mut c = Compact { len: 0, parts: [[0; COMPACT_BYTES]; COMPACT_PARTS_MAX] };
         let (mut n0, mut n1, mut n2) = (self.n[0], self.n[1], self.n[2]);
@@ -539,10 +564,15 @@ impl ProvenanceRecord {
             put64(&mut p, 8, me.image_hash_prefix);
             c.push(p);
         }
+        if me.launch != 0 {
+            let mut p = part_header(COMPACT_EXT_CODE, me, PART_LAUNCH, key);
+            put64(&mut p, 8, me.launch);
+            c.push(p);
+        }
         c
     }
 
-    /// Payloads of one receipt, in any order. The head and parts 1..=3 are required; the image part is not.
+    /// Payloads of one receipt, in any order. The head and parts 1..=3 are required; the image and launch parts are not.
     /// A foreign payload is [`ProvError::Mismatch`]. Fields the receipt does not carry come back 0.
     pub fn from_compact(parts: &[&[u8]]) -> Result<Self, ProvError> {
         let mut head = None;
@@ -593,6 +623,7 @@ impl ProvenanceRecord {
                     seq_hi = get32(b, 16) as u64;
                 }
                 PART_IMAGE => p.image_hash_prefix = get64(b, 8),
+                PART_LAUNCH => p.launch = get64(b, 8),
                 0 => return Err(ProvError::Code(b[0])),
                 _ if part & PART_CRITICAL != 0 && !cfg!(feature = "canary-decision-critical-skipped") => {
                     return Err(ProvError::Critical(part))
@@ -606,8 +637,9 @@ impl ProvenanceRecord {
         }
         p.seq = seq_hi << 32 | key as u64;
         // What the receipt carried is captured; the parts left it as 0 values.
-        let (clock, boot, row, image) = (p.clock_ns, p.session_id, p.topology_row_id, p.image_hash_prefix);
+        let (clock, boot, row, image, launch) = (p.clock_ns, p.session_id, p.topology_row_id, p.image_hash_prefix, p.launch);
         p.set_clock(clock);
+        p.set_launch(launch);
         if boot != 0 {
             p.set_boot(boot);
         }
@@ -694,6 +726,9 @@ impl ProvenanceRecord {
         }
         if self.image_hash_prefix != 0 {
             write!(w, " image={:016x}", self.image_hash_prefix)?;
+        }
+        if self.launch != 0 {
+            write!(w, " launch={:016x}", self.launch)?;
         }
         if self.node_id != 0 {
             write!(w, " node={}", self.node_id)?;
@@ -790,6 +825,7 @@ impl ProvenanceRecord {
         } else {
             write!(w, "  image     {:016x}\n", self.image_hash_prefix)?;
         }
+        hex(w, "launch", self.launch != 0, self.launch)?;
         if self.clock_ns == 0 {
             write!(w, "  clock     -\n")
         } else {
@@ -869,7 +905,8 @@ mod tests {
         p.image_hash_prefix = 0x7777_8888_9999_AAAA;
         p.session_id = 0xBBBB;
         p.clock_ns = 0xDDDD_EEEE;
-        p.present = 0x00FF;
+        p.present = 0x01FF;
+        p.launch = 0x1234_5678_9ABC_DEF0;
         p.cite_count = 3;
         p.site = 9;
         p.cites[0] = Cite { stream: 1, pad0: 0, generation: 2, seq: 3, pad1: 0, ts_ns: 0xAAAA_BBBB_CCCC };
@@ -901,12 +938,13 @@ mod tests {
         assert_eq!(get64(&b, OFF_IMAGE), 0x7777_8888_9999_AAAA);
         assert_eq!(get64(&b, OFF_SESSION), 0xBBBB);
         assert_eq!((get32(&b, OFF_TOPOLOGY_ROW), get32(&b, OFF_NODE)), (0x55, 0x66));
-        assert_eq!((get16(&b, OFF_SIGNER), get16(&b, OFF_PRESENT)), (0x77, 0xFF));
+        assert_eq!((get16(&b, OFF_SIGNER), get16(&b, OFF_PRESENT)), (0x77, 0x1FF));
         assert_eq!((b[OFF_CITE_COUNT], b[OFF_SITE], b[OFF_ORIGIN], b[OFF_TIER]), (3, 9, 0, 0));
         assert_eq!((get16(&b, OFF_CITES), get32(&b, OFF_CITES + 4), get32(&b, OFF_CITES + 8)), (1, 2, 3));
         assert_eq!(get64(&b, OFF_CITES + 16), 0xAAAA_BBBB_CCCC);
         assert_eq!((get16(&b, OFF_CITES + CITE_SIZE), get64(&b, OFF_CITES + CITE_SIZE + 16)), (4, 0x1234));
-        assert_eq!(OFF_CITES + 2 * CITE_SIZE, SIZE);
+        assert_eq!((OFF_CITES + 2 * CITE_SIZE, OFF_LAUNCH + 8), (OFF_LAUNCH, SIZE));
+        assert_eq!(get64(&b, OFF_LAUNCH), 0x1234_5678_9ABC_DEF0);
         use core::mem::offset_of as off;
         assert_eq!(off!(ProvenanceRecord, version), OFF_VERSION);
         assert_eq!(off!(ProvenanceRecord, slack_unit), OFF_SLACK_UNIT);
@@ -928,6 +966,7 @@ mod tests {
         assert_eq!(off!(ProvenanceRecord, origin), OFF_ORIGIN);
         assert_eq!(off!(ProvenanceRecord, tier), OFF_TIER);
         assert_eq!(off!(ProvenanceRecord, cites), OFF_CITES);
+        assert_eq!(off!(ProvenanceRecord, launch), OFF_LAUNCH);
     }
 
     /// **Canary.** Drop the length test in `from_bytes`: the short inputs
@@ -952,18 +991,18 @@ mod tests {
         let mut p = full();
         p.session_id = 0xBBBB; // a boot counter fits 32 bits
         let c = p.to_compact();
-        assert_eq!(c.as_slice().len(), 5, "four parts and the image");
+        assert_eq!(c.as_slice().len(), 6, "four parts, the image and the launch");
         assert_eq!(c.as_slice()[0][0], COMPACT_BASE_CODE);
         assert_eq!(c.as_slice()[1][0], COMPACT_EXT_CODE);
         let q = ProvenanceRecord::from_compact(&slices(&c)).unwrap();
         assert_eq!((q.rule, q.verdict, q.subject, q.seq, q.clock_ns, q.session_id), (4, 3, 0x0A0B_0C0D, p.seq, 0xDDDD_EEEE, 0xBBBB));
-        assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n), (p.image_hash_prefix, 0x55, p.n));
+        assert_eq!((q.image_hash_prefix, q.topology_row_id, q.n, q.launch), (p.image_hash_prefix, 0x55, p.n, p.launch));
         // Dropped, by design (do not fit 20 bytes):
         assert_eq!((q.warrant, q.parent, q.node_id, q.signer, q.site, q.slack, q.cite_count), (0, 0, 0, 0, 0, 0, 0));
-        assert_eq!(q.present, PRESENT_CLOCK | PRESENT_BOOT | PRESENT_ROW | PRESENT_IMAGE, "what the receipt carried is captured");
+        assert_eq!(q.present, PRESENT_CLOCK | PRESENT_BOOT | PRESENT_ROW | PRESENT_IMAGE | PRESENT_LAUNCH, "what the receipt carried is captured");
     }
 
-    /// No image part when there is no image; the order of the parts does not
+    /// No image or launch part when there is none; the order of the parts does not
     /// matter to the reader.
     #[test]
     fn no_image_part_without_an_image() {
@@ -1004,7 +1043,7 @@ mod tests {
         let mut head = ca.as_slice()[0];
         let other_major = COMPACT_MAJOR ^ 1;
         head[3] = other_major << 4;
-        assert!(matches!(ProvenanceRecord::from_compact(&[&head[..]]), Err(ProvError::Version { record: (m, 0), .. }) if m == other_major));
+        assert!(matches!(ProvenanceRecord::from_compact(&[&head[..]]), Err(ProvError::Version { record: (m, _), .. }) if m == other_major));
         assert_eq!(ProvenanceRecord::from_compact(&[&ca.as_slice()[0][..19]]), Err(ProvError::Short));
     }
 
@@ -1033,7 +1072,7 @@ mod tests {
         p.seq = 12;
         p.write_line(&mut s).unwrap();
         assert!(s.starts_with("12 cap-denial deny tid=9 kind=1 reason=2 rejected="), "{s}");
-        for k in [" warrant=", " parent=", " row=", " signer=", " site=", " slack=", " image=", " node=", " session="] {
+        for k in [" warrant=", " parent=", " row=", " signer=", " site=", " slack=", " image=", " launch=", " node=", " session="] {
             assert!(!s.contains(k), "{k} printed for a record without it: {s}");
         }
         p.set_authority(0xAB, 0x1);
@@ -1060,6 +1099,7 @@ mod tests {
             subject: 9,
             n: [warrant_ref(9, 4, 2), warrant_ref(7, 1, 5), 0],
             ts: 0,
+            launch: 0,
         };
         let p = ProvenanceRecord::from_record(&r);
         assert_eq!((p.warrant, p.parent), (warrant_ref(9, 4, 2), warrant_ref(7, 1, 5)));

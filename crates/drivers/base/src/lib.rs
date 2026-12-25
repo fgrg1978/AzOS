@@ -11,6 +11,10 @@ pub mod platform;
 
 pub mod window;
 
+/// Only an x86_64 build asks for the feature: no other ISA has I/O ports.
+#[cfg(feature = "pc-ports")]
+pub mod ports;
+
 pub mod instances;
 
 pub mod sensors;

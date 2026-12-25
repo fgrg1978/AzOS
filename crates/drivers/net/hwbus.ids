@@ -20,31 +20,8 @@
 # 82574L: the controller QEMU's `-device e1000e` models (QEMU hw/net/e1000e.c,
 # E1000E_DEV_ID).
 e1000e           pci:8086:10d3   dma if=DRV_E1000E
-# The PCH LAN generations (I217, I218, I219) from the Linux e1000e PCI table.
-# NOT checked against the pinned Linux tree: its sparse checkout
-# (tools/build/third_party_fetch.sh linux) does not carry drivers/net/ethernet/intel/e1000e.
-# Verify each id against e1000_pci_tbl before a board relies on it.
-e1000e           pci:8086:153a   dma if=DRV_E1000E
-e1000e           pci:8086:153b   dma if=DRV_E1000E
-e1000e           pci:8086:1559   dma if=DRV_E1000E
-e1000e           pci:8086:155a   dma if=DRV_E1000E
-e1000e           pci:8086:156f   dma if=DRV_E1000E
-e1000e           pci:8086:1570   dma if=DRV_E1000E
-e1000e           pci:8086:15a0   dma if=DRV_E1000E
-e1000e           pci:8086:15a1   dma if=DRV_E1000E
-e1000e           pci:8086:15a2   dma if=DRV_E1000E
-e1000e           pci:8086:15a3   dma if=DRV_E1000E
-e1000e           pci:8086:15b7   dma if=DRV_E1000E
-e1000e           pci:8086:15b8   dma if=DRV_E1000E
-e1000e           pci:8086:15b9   dma if=DRV_E1000E
-e1000e           pci:8086:15bb   dma if=DRV_E1000E
-e1000e           pci:8086:15bc   dma if=DRV_E1000E
-e1000e           pci:8086:15bd   dma if=DRV_E1000E
-e1000e           pci:8086:15be   dma if=DRV_E1000E
-e1000e           pci:8086:15d6   dma if=DRV_E1000E
-e1000e           pci:8086:15d7   dma if=DRV_E1000E
-e1000e           pci:8086:15d8   dma if=DRV_E1000E
-e1000e           pci:8086:15e3   dma if=DRV_E1000E
+# No PCH LAN id (I217, I218, I219): those parts need a PHY and management-engine
+# bring-up this driver does not do, and `identify` refuses them.
 
 # Intel igc (crates/drivers/net/src/igc.rs). Vendor 8086. The I220/I221/I225/
 # I226 ids are the IGC_DEV_ID_* of the Linux igc_hw.h; the pinned checkout

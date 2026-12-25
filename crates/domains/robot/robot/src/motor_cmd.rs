@@ -46,3 +46,18 @@ pub fn read_command(cmd: (i32, i32), cmd_ts: u64, zero_at: u64, granted: u64, no
     let cmd = resolve_arming(cmd, granted, now, (0, 0));
     (resolve(cmd.0, cmd_ts, wheel_zero_at[0], 0), resolve(cmd.1, cmd_ts, wheel_zero_at[1], 0))
 }
+
+/// A stick within this many percent of centre is neutral.
+pub const RC_NEUTRAL_PCT: i32 = 2;
+
+/// After a stop, and after its signed release, both wheels stay at 0 under a manual override until both sticks are neutral: sticks held off centre through the release must not drive the robot at once. `held` is whether the hold stands. Returns the speeds to drive and whether it still stands.
+#[inline]
+pub fn rc_after_release(sticks: (i32, i32), held: bool) -> ((i32, i32), bool) {
+    #[cfg(feature = "rc-stop-ignored-canary")]
+    {
+        let _ = held;
+        return (sticks, false);
+    }
+    #[cfg(not(feature = "rc-stop-ignored-canary"))]
+    if held && (sticks.0.abs() > RC_NEUTRAL_PCT || sticks.1.abs() > RC_NEUTRAL_PCT) { ((0, 0), true) } else { (sticks, false) }
+}

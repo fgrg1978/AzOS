@@ -2,53 +2,46 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The account record beside the topology counter floor (`azos_topology::accounts`): read and completed once the topology is in, erased from only when the boot is confirmed.
 
-use azos_crypto::ct::secure_zero;
 use azos_drv_api::block::Durability;
-use azos_topology::accounts::{Accounts, Record};
-use azos_topology::first_user;
+use azos_topology::accounts::{Accounts, Record, Refused, MAX_HELD};
+use azos_topology::first_user::{self, Made};
+use azos_topology::paired::Fault;
 
 use crate::kprintln;
-
-const SECTOR: u32 = azos_limits::TOPOLOGY_FLOOR_SECTOR as u32;
-
-/// The one way to write the floor sector (`reserved_tail::write` does not name it): the other record's bytes stay.
-pub(super) fn rewrite_sector(change: impl FnOnce(&mut [u8; 512])) -> Durability {
-    if !super::config_auth::tail_writable() {
-        return Durability::Failed;
-    }
-    crate::reserved_tail::rewrite_floor_sector(change)
-}
+use super::record_pair::{finish_pair, make_first_user, read_pair, records, rewrite_claimed, Paired};
 
 /// `None` without a store that reads.
 fn read() -> Option<Record> {
-    let mut sector = [0u8; 512];
-    if !super::config_auth::tail_writable() || crate::reserved_tail::read(SECTOR, &mut sector).is_err() {
-        return None;
+    match read_pair(Paired::TopologyFloor) {
+        Ok(cur) => Some(Accounts::decode(&cur.sector)),
+        Err(Fault::Damaged | Fault::Conflict) => Some(Record::Damaged),
+        Err(Fault::Unreadable) => None,
     }
-    let r = Accounts::decode(&sector);
-    secure_zero(&mut sector);
-    Some(r)
 }
 
 fn draw(secret: &mut [u8; azos_topology::accounts::SECRET_LEN]) -> bool {
     azos_crypto::entropy::seeded() && azos_crypto::entropy::fill(secret)
 }
 
-/// The account first: a record that names no account opens nothing, and the person asks again.
-fn keep_first_user(accounts: &Accounts, record: &[u8; first_user::LEN]) -> bool {
-    if rewrite_sector(|s| accounts.encode(s)) == Durability::Failed {
-        return false;
+/// The accounts handed back hold no entry the topology erases: the medium keeps it until the boot is confirmed, the keystore not.
+fn keep_first_user(add: &mut dyn FnMut(&mut Accounts) -> Option<[u8; first_user::LEN]>) -> Made {
+    let mut made = make_first_user(add);
+    if matches!(made, Made::Now(_) | Made::NextBoot) {
+        super::identity::user_made();
     }
-    let Some(mut sector) = super::config_auth::read_device_sector() else { return false };
-    first_user::into_sector(&mut sector, record);
-    let wrote = crate::reserved_tail::write(crate::reserved_tail::Whole::Device, &sector).is_ok();
-    let kept = wrote && Durability::of(true, azos_drv_block::blkdev::flush()) != Durability::Failed;
-    if kept {
-        kprintln!("[ACCOUNTS] the device's first user was made on the console");
-    } else {
-        azos_records::kerr!("[ACCOUNTS] the first user could not be written: nobody was made");
+    match &mut made {
+        Made::Now(held) => {
+            if let Some(topo) = azos_topology::get() {
+                held.erase(topo.erased_logins());
+            }
+            kprintln!("[ACCOUNTS] the device's first user was made on the console");
+        }
+        Made::NextBoot => azos_records::kwarn!("[ACCOUNTS] the first user was written, durability unconfirmed: it logs in from \
+                                                the next boot"),
+        Made::Not => azos_records::kerr!("[ACCOUNTS] the first user could not be written: nobody was made"),
+        Made::Busy => {}
     }
-    kept
+    made
 }
 
 /// A console nobody can use says why. After [`settle`]: the user's account counts.
@@ -67,19 +60,37 @@ pub(super) fn say_console_shut() {
 /// Give the accounts the signed topology names their entries, and hand the record to the keystore.
 /// The topology is installed and the entropy pool is up.
 pub(super) fn settle() {
+    finish_cut_erase();
+    settle_rows();
+    if !cfg!(feature = "boot-slots") {
+        erase_retired();
+    }
+}
+
+/// An erase cut between its two writes left the secret in the older copy. A confirmed boot ordered it, so this boot finishes it,
+/// whatever the topology says now.
+fn finish_cut_erase() {
+    if matches!(read(), Some(Record::Whole(_))) && finish_pair(Paired::TopologyFloor) == Durability::Failed {
+        azos_records::kerr!("[ACCOUNTS] the older copy of the record could not be written over: it may hold the secret of an \
+                             erased account until a boot can");
+    }
+}
+
+fn settle_rows() {
     let Some(topo) = azos_topology::get() else { return };
     if azos_limits::CONSOLE_FIRST_USER {
-        let record = super::config_auth::read_device_sector().map_or([0; first_user::LEN], |s| first_user::of_sector(&s));
+        let record = read_pair(Paired::Device).map_or([0; first_user::LEN], |cur| first_user::of_sector(&cur.sector));
         azos_syscall::first_user::install(record, keep_first_user);
     } else if topo.logins().is_empty() && topo.erased_logins().is_empty() {
         return;
     }
+    let writing = records();
     let held = match read() {
         Some(Record::Whole(a)) => a,
         Some(Record::Absent) => Accounts::new(),
         Some(Record::Damaged) => {
-            azos_records::kerr!("[ACCOUNTS] the record in reserved sector {} is damaged: users log in and get no \
-                       persistent key until tools/sign/device_provision.py --clear-accounts starts it again", SECTOR);
+            azos_records::kerr!("[ACCOUNTS] the record beside the topology floor is damaged in both copies: users log in and get no \
+                       persistent key until tools/sign/device_provision.py --clear-accounts starts it again");
             return;
         }
         None => {
@@ -87,42 +98,80 @@ pub(super) fn settle() {
             return;
         }
     };
-    let write = |next: &Accounts| match rewrite_sector(|s| next.encode(s)) {
+    let write = |next: &Accounts| match rewrite_claimed(&writing, Paired::TopologyFloor, false, |s| next.encode(s)) {
         Durability::Failed => {
             azos_records::kerr!("[ACCOUNTS] the record could not be written: the new accounts do not log in");
             false
         }
         Durability::Durable => true,
+        // A secret the medium may still lose must not key anything yet: the next boot reads it back and uses it.
         Durability::Unconfirmed => {
-            azos_records::kwarn!("[ACCOUNTS] new accounts written, durability unconfirmed");
-            true
+            azos_records::kwarn!("[ACCOUNTS] new accounts written, durability unconfirmed: they log in from the next boot");
+            false
         }
     };
     let (held, settled) = held.at_boot(topo.logins(), topo.erased_logins(), draw, write);
+    drop(writing);
     for (row, why) in topo.logins().iter().zip(settled.refused) {
-        if let Some(why) = why {
-            azos_records::kerr!("[ACCOUNTS] login {} (id {}) refused: {:?}; a new account takes an id above {}",
-                       row.name.as_str(), row.id, why, held.last_id());
+        match why {
+            Some(Refused::Full) => azos_records::kerr!(
+                "[ACCOUNTS] login {} (id {}) refused: the record holds {} accounts and the new ones enter together or not at \
+                 all; only an erased row frees an entry (the ids no row names follow)", row.name.as_str(), row.id, MAX_HELD),
+            Some(why) => azos_records::kerr!("[ACCOUNTS] login {} (id {}) refused: {:?}; a new account takes an id above {}",
+                                             row.name.as_str(), row.id, why, held.last_id()),
+            None => {}
         }
     }
+    held.unnamed(topo.logins(), topo.erased_logins(), |id, name| {
+        azos_records::kwarn!("[ACCOUNTS] id {} ({}) is held and no row names it: its keys stay derivable; a row with this name \
+                              and another id is a mistyped id; [login.{}] with id = {} and erased = true in the signed \
+                              topology frees its entry and destroys its keys for good", id, name, name, id);
+    });
     azos_syscall::keys::install_accounts(held);
-    if !cfg!(feature = "boot-slots") {
-        erase_retired();
-    }
 }
 
-/// Destroy the secrets of the accounts the topology lists as erased. Called when the boot is confirmed: a topology that never
-/// reaches it destroys nothing, so the one before still finds its users' keys.
+/// Destroy the secrets of the accounts the topology lists as erased, and give the new accounts that found the record full at
+/// boot the room of those. Called when the boot is confirmed: a topology that never reaches it destroys nothing, so the one
+/// before still finds its users' keys.
 pub(super) fn erase_retired() {
-    let Some(topo) = azos_topology::get().filter(|t| !t.erased_logins().is_empty()) else { return };
+    let Some(topo) = azos_topology::get() else { return };
+    let writing = records();
     let Some(Record::Whole(mut held)) = read() else { return };
-    let n = held.erase(topo.erased_logins());
-    if n == 0 {
+    for row in topo.erased_logins().iter().filter(|r| held.held_by_other_name(r)) {
+        azos_records::kerr!("[ACCOUNTS] erase of {}: id {} is held under another name: NOT erased", row.name.as_str(), row.id);
+    }
+    let done = held.at_confirm(topo.logins(), topo.erased_logins(), draw);
+    if done.full {
+        azos_records::kerr!("[ACCOUNTS] the new accounts still find the record full: none was added");
+    }
+    if !done.changed() {
         return;
     }
-    match rewrite_sector(|s| held.encode(s)) {
-        Durability::Durable => kprintln!("[ACCOUNTS] {} account(s) erased: their persistent keys cannot be made again", n),
-        Durability::Unconfirmed => azos_records::kwarn!("[ACCOUNTS] {} account(s) erased, durability unconfirmed", n),
-        Durability::Failed => azos_records::kerr!("[ACCOUNTS] {} account(s) NOT erased: the record could not be written", n),
+    let n = done.erased;
+    let durable = match rewrite_claimed(&writing, Paired::TopologyFloor, true, |s| held.encode(s)) {
+        Durability::Durable => {
+            if n > 0 {
+                kprintln!("[ACCOUNTS] {} account(s) erased: their persistent keys cannot be made again", n);
+            }
+            true
+        }
+        Durability::Unconfirmed => {
+            azos_records::kwarn!("[ACCOUNTS] {} account(s) erased, {} added, durability unconfirmed: the added ones \
+                                  log in from the next boot", n, done.added);
+            false
+        }
+        Durability::Failed if n > 0 && matches!(read(), Some(Record::Whole(now)) if now.none_held(topo.erased_logins())) => {
+            azos_records::kerr!("[ACCOUNTS] {} account(s) erased in the current copy; the older copy could not be written over: \
+                                 the next boot finishes it", n);
+            return;
+        }
+        Durability::Failed => {
+            azos_records::kerr!("[ACCOUNTS] {} account(s) NOT erased: the record could not be written", n);
+            return;
+        }
+    };
+    if done.added > 0 && durable {
+        kprintln!("[ACCOUNTS] {} new account(s) written once the boot was confirmed: they log in", done.added);
+        azos_syscall::keys::install_accounts(held);
     }
 }

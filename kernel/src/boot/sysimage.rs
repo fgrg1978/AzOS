@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Read `SYSIMG.ELF`, hash it, and admit it only as the image this build sealed. A missing or refused file leaves no image: every client is refused by name and the static programs run.
+//! Read `SYSIMG.ELF` and `STDIMG.ELF`, hash each, and admit it only as the image this build sealed. A missing or refused file leaves that image out: its clients are refused by name and every other program runs.
 //! Every outcome is a `Rule::BootChain` record, subject [`STAGE`]: the first 8 bytes of the file's SHA-256 (0 if it did not read), the first 8 of the sealed digest, and [`reason`] (0 when admitted). A refusal is `Refuse`, so it reaches the durable sink.
 
 use azos_arch::PAGE_SIZE;
 use azos_decision::numbers::BootStage;
 use azos_decision::Verdict;
-use azos_sched::sysimage::SysImageFileRefusal;
+use azos_sched::sysimage::{SysImageFileRefusal, SYSIMAGES};
 use crate::*;
 
-const PATH: &[u8] = b"/fat/SYSIMG.ELF";
-/// The window ends where the program's first 2 MiB leaf span does: no file
+/// In the order of `azos_caps::seccomp::sysimage_digests`.
+const PATHS: [&str; SYSIMAGES] = ["/fat/SYSIMG.ELF", "/fat/STDIMG.ELF"];
+/// A window ends inside the program's first 2 MiB leaf span: no file
 /// past that and its header page is an image.
 const MAX_FILE: usize = 0x20_0000 + PAGE_SIZE;
 /// The boot-chain stage a system-image record names (CPU microcode is 6).
@@ -30,18 +31,27 @@ fn head(d: &[u8; 32]) -> u64 {
 }
 
 pub(crate) fn install_sysimage() {
-    let Some(expected) = azos_caps::seccomp::sysimage_digest() else { return };
-    let (res, got) = load(expected);
+    let sealed: [Option<[u8; 32]>; SYSIMAGES] = azos_caps::seccomp::sysimage_digests();
+    for (which, expected) in sealed.into_iter().enumerate() {
+        if let Some(expected) = expected {
+            install(which, expected);
+        }
+    }
+}
+
+fn install(which: usize, expected: [u8; 32]) {
+    let path = PATHS[which];
+    let (res, got) = load(which, expected);
     match res {
         Ok(len) => {
             azos_decision::numbers::record_boot_stage(Verdict::Admit, BootStage::SystemImage, [head(&got), head(&expected), 0]);
             kprintln!(
                 "[SYSIMG] {} sealed: {} KiB, sha256 {:02x}{:02x}{:02x}{:02x}",
-                core::str::from_utf8(PATH).unwrap_or("?"), len / 1024, expected[0], expected[1], expected[2], expected[3],
+                path, len / 1024, expected[0], expected[1], expected[2], expected[3],
             );
         }
         Err(r) => {
-            azos_records::kwarn!("[SYSIMG] REFUSED: {}; its clients are refused", r);
+            azos_records::kwarn!("[SYSIMG] {} REFUSED: {}; its clients are refused", path, r);
             // Runtime canary `sysimage-unrecorded`: the refusal leaves no record.
             let receipt = if canary!("sysimage-unrecorded") {
                 0
@@ -58,8 +68,9 @@ pub(crate) fn install_sysimage() {
 }
 
 /// The outcome and the file's SHA-256 (zeros when it did not read).
-fn load(expected: [u8; 32]) -> (Result<usize, SysImageFileRefusal>, [u8; 32]) {
-    let Some(size) = azos_fs::vfs_stat(PATH).map(|s| s.size as usize) else {
+fn load(which: usize, expected: [u8; 32]) -> (Result<usize, SysImageFileRefusal>, [u8; 32]) {
+    let path = PATHS[which].as_bytes();
+    let Some(size) = azos_fs::vfs_stat(path).map(|s| s.size as usize) else {
         return (Err(SysImageFileRefusal::Missing), [0; 32]);
     };
     if size == 0 || size > MAX_FILE {
@@ -71,13 +82,13 @@ fn load(expected: [u8; 32]) -> (Result<usize, SysImageFileRefusal>, [u8; 32]) {
     // kernel's map of RAM and freed below before anything else sees it.
     let buf = unsafe { core::slice::from_raw_parts_mut(azos_mm::addr::phys_to_virt(pa.as_usize()) as *mut u8, size) };
     let mut digest = [0u8; 32];
-    let res = match super::topology::read_whole(PATH, buf) {
+    let res = match super::topology::read_whole(path, buf) {
         super::topology::FileRead::Read(n) if n == size => {
             digest = azos_caps::seccomp::image_digest(buf);
-            azos_sched::sysimage::admit(buf, &digest, Some(expected)).map(|f| f.len)
+            azos_sched::sysimage::admit(which, buf, &digest, Some(expected)).map(|f| f.len)
         }
         _ => Err(SysImageFileRefusal::Missing),
     };
-    let _ = azos_mm::pmm::free_run(pa, pages);
+    azos_mm::pmm::free_run(pa, pages);
     (res, digest)
 }

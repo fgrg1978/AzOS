@@ -34,9 +34,11 @@ pub enum Point {
     VirtioNetTxWedge = 7,
     /// An xHCI command is queued with no doorbell, so the controller never answers.
     XhciCommandDrop = 8,
+    /// The answer of a USB Attached SCSI command is thrown away, so the command runs out of its budget.
+    UasAnswerDrop = 9,
 }
 
-pub const N: usize = 9;
+pub const N: usize = 10;
 pub const POINTS: [Point; N] = [
     Point::FrameAlloc,
     Point::HeapAlloc,
@@ -47,6 +49,7 @@ pub const POINTS: [Point; N] = [
     Point::NvmeCompletionDrop,
     Point::VirtioNetTxWedge,
     Point::XhciCommandDrop,
+    Point::UasAnswerDrop,
 ];
 /// Command-line name of each point, by index.
 pub const NAMES: [&str; N] = [
@@ -59,6 +62,7 @@ pub const NAMES: [&str; N] = [
     "nvme-completion-drop",
     "virtio-net-tx-wedge",
     "xhci-command-drop",
+    "uas-answer-drop",
 ];
 
 impl Point {

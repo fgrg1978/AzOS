@@ -161,6 +161,7 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status
         (N::LinkLoop, ELOOP),
         (N::PeerReset, ECONNRESET),
         (N::Unreachable, EHOSTUNREACH),
+        (N::TooDeep, EMFILE),
     ]
 };
 

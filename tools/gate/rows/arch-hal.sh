@@ -1,6 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: aarch64_kernel_boots_gicv2 10
+gate_rows_aarch64_kernel_boots_gicv2_arch_hal() {
+host_job mutant_row "uefi: PCI offset canary" pci-offset-ignored
+host_job mutant_row "uefi: PCI window guessed canary" pci-window-guessed
+host_job mutant_row "uefi: PSCI conduit canary" arm-conduit-swapped
+host_job mutant_row "uefi: redistributor form canary" arm-gicr-form-dropped
+host_job mutant_row "uefi: damaged table canary" acpi-damage-is-absence
+host_job mutant_row "uefi: device over RAM canary" acpi-device-over-ram
+host_job mutant_row "uefi: MADT length canary" madt-length-lie-ignored
+host_job mutant_row "uefi: firmware seed kept canary" efi-seed-overwritten
+host_job mutant_row "uefi: one seed for two uses canary" efi-seeds-shared
+host_job mutant_row "uefi: drawn kaslr-seed replaces the firmware one canary" efi-kaslr-seed-kept
+host_job mutant_row "uefi: ids past the SMMU canary" iort-smmu-skipped
+host_job mutant_row "uefi: IORT count canary" iort-count-trusted
+host_job mutant_row "uefi: IORT overlap canary" iort-overlap-accepted
+host_job host_canary_row "uefi: runtime memory given away canary" uefi-tests runtime-is-free-canary firmware_memory_kept
+host_job host_canary_row "uefi: lowest place canary" uefi-tests place-lowest-canary every_place_drawn
+} # gate rows
+
 # gate-slot: arch_cfg_lint_ratchet 10
 gate_rows_arch_cfg_lint_ratchet() {
 # Arch contract lint (tools/lint/arch_cfg_lint.py): every `cfg(target_arch)` in
@@ -9,6 +29,7 @@ gate_rows_arch_cfg_lint_ratchet() {
 # else). Ratchet: per-file counts in tools/lint/arch_cfg_lint.baseline may only
 # fall. The row also runs the lint's own canaries (`--self-test`): a new
 # violation must fail, a fixed one pass, a malformed baseline error out.
+if ci_row_begin "arch cfg lint (ratchet)"; then
 printf "  %-26s" "arch cfg lint (ratchet)..."
 if acl_out="$(python3 "${REPO_ROOT}/tools/lint/arch_cfg_lint.py" --self-test 2>&1)" \
    && acl_out="$(python3 "${REPO_ROOT}/tools/lint/arch_cfg_lint.py" 2>&1)"; then
@@ -16,9 +37,8 @@ if acl_out="$(python3 "${REPO_ROOT}/tools/lint/arch_cfg_lint.py" --self-test 2>&
 else
     bad; printf '%s\n' "$acl_out" | sed 's/^/      /'
 fi
+fi; ci_row_end
 
-# A rows run keeps four lints (arch cfg, boot seq, the rows manifest, aarch64
-# boots the Image); the others below are rows, run when listed or needed.
 # MMIO accessor lint (tools/lint/mmio_accessors.py): on every ISA a raw volatile
 # access, a register trait outside the driver kit and arch/, and a driver's direct
 # azos_arch_api::mmio call are counted by hand or they fail, so a driver reaches
@@ -42,6 +62,7 @@ gate_rows_boot_seq_lint_ratchet() {
 # `// boot-seq:` comment says why that ISA runs one elsewhere; a step present
 # in neither is lost. Ratchet in tools/lint/boot_seq_lint.baseline. The row also
 # runs the lint's own canaries (`--self-test`).
+if ci_row_begin "boot seq lint (ratchet)"; then
 printf "  %-26s" "boot seq lint (ratchet)..."
 if bsl_out="$(python3 "${REPO_ROOT}/tools/lint/boot_seq_lint.py" --self-test 2>&1)" \
    && bsl_out="$(python3 "${REPO_ROOT}/tools/lint/boot_seq_lint.py" 2>&1)"; then
@@ -49,6 +70,7 @@ if bsl_out="$(python3 "${REPO_ROOT}/tools/lint/boot_seq_lint.py" --self-test 2>&
 else
     bad; printf '%s\n' "$bsl_out" | sed -n 1,10p | sed 's/^/      /'
 fi
+fi; ci_row_end
 } # gate rows
 
 # gate-slot: elfperm_row 20
@@ -59,7 +81,8 @@ gate_rows_elf_user_images_one_mapping_per_page() {
 if ci_row_begin "elf: user images, one mapping per page"; then
     printf "  %-26s" "elf: user images, one mapping per page..."
     if epp_out="$(python3 "${REPO_ROOT}/tools/lint/elf_page_perms.py" --self-test 2>&1)" \
-       && epp_out="$(python3 "${REPO_ROOT}/tools/lint/elf_page_perms.py" $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf | grep -v '/kernel-[^/]*\.elf$') 2>&1)"; then
+       && epp_out="$(python3 "${REPO_ROOT}/tools/lint/elf_page_perms.py" $(ls $AZOS_OUT/build/*.elf $AZOS_OUT/build/aarch64/*.elf | grep -v '/kernel-[^/]*\.elf$') 2>&1)" \
+       && epp_out="$(python3 "${REPO_ROOT}/tools/lint/a53_843419.py" $AZOS_OUT/build/aarch64/*.elf 2>&1)"; then
         ok
     else
         bad; printf '%s\n' "$epp_out" | sed -n 1,8p | sed 's/^/      /'
@@ -93,6 +116,8 @@ host_job host_canary_row "tlb: rollover unseen canary" arch-api-tests tlb-reset-
 
 # The user FP state machine every ISA shares (arch/api/src/lazy_fp.rs): each
 # canary puts back the hole one test of arch-api-tests `lazy_fp` closes.
+# `its-first-only-canary`: with two ITSes every function goes to the first (`its_layout::msi_map_device`).
+host_job host_canary_row "its: first ITS only canary" arch-api-tests its-first-only-canary function_reaches_its_own_its
 host_job host_canary_row "lazy fp: stale slot tag canary" arch-api-tests lazy-fp-stale-tag-canary a_reused_slot_starts_from_the_initial_state
 host_job host_canary_row "lazy fp: snapshot registers canary" arch-api-tests lazy-fp-snapshot-regs-canary a_snapshot_reads_the_registers_only_where_the_state_is_live
 host_job host_canary_row "lazy fp: exec discard canary" arch-api-tests lazy-fp-discard-canary an_exec_discards_the_state
@@ -113,12 +138,17 @@ host_job host_canary_row "qos: unfit tag masked canary" arch-api-tests qos-tag-m
 host_job host_canary_row "qos: rdt clos unchecked canary" arch-tests rdt-clos-unchecked-canary rdt_tag_refuses_past_max
 host_job mutant_row "arch-hal: lpi tables pending unchecked canary" lpi-tables-pending-unchecked
 host_job mutant_row "arch-hal: lpi tables whole register canary" lpi-tables-whole-register
+host_job mutant_row "asid: first entry walks unordered canary" first-entry-unordered
+host_job mutant_row "asid: riscv64 root walks unordered canary" rv-root-walks-unordered
 host_job host_canary_row "qos: cbqri status ignored canary" arch-tests cbqri-status-ignored-canary cbqri_failed_request_refuses
 host_job host_canary_row "qos: mpam trapped probe canary" arch-tests mpam-probe-trap-ignored-canary mpam_trapped_probe_is_absent
 host_job host_canary_row "irq: ITS BASER readback canary" arch-api-tests its-baser-no-readback-canary readonly_page_refused
 host_job host_canary_row "irq: ITS DeviceID range canary" arch-api-tests its-devid-skip-canary geometry_checks_device_id
 host_job host_canary_row "irq: ITS free before sync canary" arch-api-tests its-free-before-sync-canary teardown_waits_before_release
 host_job host_canary_row "irq: ITS stalled queue canary" arch-api-tests its-stalled-skip-canary stalled_queue_refused
+# A ring-3 driver's vectors are events of its own function's table.
+host_job host_feature_row "irq: ITS one event per vector" arch-api-tests "" one_event_per_vector
+host_job mutant_row "irq: ITS event asked twice canary" its-event-asked-twice
 host_job host_canary_row "irq: ITS pending LPI canary" arch-api-tests its-lpi-pending-skip-canary pending_lpi_blocks_release
 host_job host_canary_row "irq: ITS LPI disable canary" arch-api-tests its-lpi-disable-skip-canary lpi_disabled_before_discard
 } # gate rows
@@ -130,6 +160,29 @@ host_job host_feature_row "trap: expected kernel fault (model)" trap-tests ktest
 # (kernel/src/trap/foreign.rs): reflect and resume on a fake frame. The canary
 # validates a resumed frame and never loads it.
 host_job host_group_row "trap: foreign reflect and resume" trap-tests foreign_tests::
+# Kconfig A64_VA_48: what each input range walks, and how far the boot tables reach in it.
+host_job host_feature_row "aarch64 va: wide range adds a level" arch-tests "" wide_range_adds_a_level
+host_job host_feature_row "aarch64 va: boot tables stop" arch-tests "" boot_tables_stop_three_levels
+host_job mutant_row "aarch64 va: boot reach whole range canary" a64-boot-reach-whole-range
+# RAM the firmware did not name: the boot stops, or takes Kconfig's and checks it.
+host_job host_group_row "boot: RAM nobody named" arch-api-tests memory_source::
+host_job mutant_row "boot: unnamed RAM assumed canary" ram-unnamed-assumed
+host_job mutant_row "boot: assumed RAM unchecked canary" ram-assumed-unvetted
+# Jitter on a slow clock is credited from the core's cycles; a sleep with user memory open is reported.
+host_job host_feature_row "entropy: jitter counts core cycles" crypto-tests "" slow_clock_credits_core_cycles
+host_job host_feature_row "lockdep: sleep in a user window" sync-tests "" sleep_in_user_window_reported
+host_job mutant_row "lockdep: user window ignored canary" lockdep-window-ignored
+host_job host_feature_row "lockdep: switch in a user window" sync-tests "" switch_in_user_window_reported
+host_job mutant_row "lockdep: window switch ignored canary" lockdep-switch-window-ignored
+host_job mutant_row "lockdep: planted window reported canary" lockdep-planted-window-reported
+host_job host_feature_row "trap: integrity kill is recorded" trap-tests "" integrity_kill_is_recorded
+host_job mutant_row "trap: integrity kill unrecorded canary" fault-integrity-unrecorded
+# A memory error the kernel's copy out of a user's frame meets ends the copy, not the kernel.
+host_job host_group_row "ras: a user copy given up" trap-tests hw_error_fails_user_copy
+host_job mutant_row "ras: copy not given up canary" ras-copy-not-given-up
+host_job mutant_row "ras: copy without address canary" ras-copy-without-address
+host_job host_feature_row "uaccess: bad user byte fails reads" syscall-tests "" bad_user_byte_fails_reads
+host_job mutant_row "uaccess: lost copy unseen canary" ras-copy-loss-unseen
 host_job host_canary_row "trap: foreign resume skips the load canary" trap-tests foreign-resume-skips-load-canary \
     a_resume_loads_the_frame_it_names
 } # gate rows
@@ -199,12 +252,11 @@ host_job host_canary_row "pledge: first refusal never paced canary" trap-tests p
 } # gate rows
 
 # gate-slot: domain_host_row 1190
-gate_rows_fault_memory_limit_kill_canary() {
-# A ring-3 fault the Domain's limit refused (a slot chunk) is killed with
-# SIGKILL's status and a SAFETY_MM_QUOTA_FAULT record, not as a bad pointer
-# (trap/fault.rs). mm-quota-as-segv-canary: SIGSEGV, no record.
-host_job host_canary_row "fault: memory limit kill canary" trap-tests mm-quota-as-segv-canary \
-    a_demand_fault_at_the_memory_limit_is_named_and_killed_as_such
+gate_rows_fault_demand_oom_canary() {
+# A first touch that finds no free frame is killed as a memory death, with its record, not as a bad pointer
+# (trap/fault.rs). demand-oom-as-segv-canary: the death of a bad pointer.
+host_job host_canary_row "fault: first touch without frames canary" trap-tests demand-oom-as-segv-canary \
+    first_touch_without_frames_named
 } # gate rows
 
 # gate-slot: asym_row 20
@@ -250,6 +302,7 @@ gate_rows_asym_build_row() {
     # record, and the machine goes on; the canary lets it up.
     asym_refuse_row() { # asym_refuse_row <label> <rv|arm|x86> <PASS|FAIL> <canaries> [fact, "ASID bits"]
         local label="$1" isa="$2" expect="$3" can="$4" fact="${5:-ASID bits}" log kimg i=0 pid
+        case "$can" in *asym-cpu-feature-last*) fact="a selected feature" ;; esac
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; kimg="$log.kernel"; rm -f "$log"
@@ -291,6 +344,11 @@ gate_rows_asym_build_row() {
 gate_rows_asym_cpu_refused_asym_isa() {
         par "asym cpu refused ($asym_isa)" asym_refuse_row "asym cpu refused ($asym_isa)" "$asym_isa" PASS "asym-cpu-mismatch-last"
         par "asym cpu refused canary ($asym_isa)" asym_refuse_row "asym cpu refused canary ($asym_isa)" "$asym_isa" FAIL "asym-cpu-mismatch-last,asym-cpu-refusal-off"
+        # riscv64 commits to no extension word yet.
+        if [ "$asym_isa" != rv ]; then
+            par "cpu lacks a feature refused ($asym_isa)" asym_refuse_row "cpu lacks a feature refused ($asym_isa)" "$asym_isa" PASS "asym-cpu-feature-last"
+            par "cpu lacks a feature canary ($asym_isa)" asym_refuse_row "cpu lacks a feature canary ($asym_isa)" "$asym_isa" FAIL "asym-cpu-feature-last,asym-cpu-refusal-off"
+        fi
 } # gate rows
 
 # gate-slot: asym_y_asym_isa 30
@@ -430,12 +488,11 @@ gate_rows_vdso_only_row() {
             if [ "$isa" = rv ]; then
                 KCONFIG_CONFIG="$cfg" kbuild "qemu${feats:+,$feats}" || { bad; echo "      riscv64 kernel did not build"; return; }
                 cp "$KERNEL" "$kimg"
-                make_disk $AZOS_OUT/build/disk-abitest.img; cp $AZOS_OUT/build/disk-abitest.img "$disk"
+                row_disk $AZOS_OUT/build/disk-abitest.img "$disk"
             else
                 AARCH64_CONFIG="$cfg" a64_kbuild "qemu${feats:+,$feats}" || { bad; echo "      aarch64 kernel did not build"; return; }
                 cp "$A64_IMG" "$kimg"
-                make_disk $AZOS_OUT/build/disk-aarch64-abitest.img || return
-                cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
+                row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk" || { bad; return; }
             fi
             par_ready
             while [ $(qemu_count) -ge 4 ]; do sleep 2; done
@@ -458,8 +515,7 @@ gate_rows_vdso_only_row() {
             X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg.def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-vdso-$mode.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-vdso-$mode X86_64_IMG=$AZOS_OUT/build/kernel-x86_64-vdso.elf" \
                 x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
             grep -qxF "$line" "$AZOS_OUT/build/x86_64-vdso-$mode.config" || { bad; echo "      the x86_64 config lost: $line"; return; }
-            make_disk $AZOS_OUT/build/disk-x86_64-abitest.img || return
-            cp $AZOS_OUT/build/disk-x86_64-abitest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-x86_64-abitest.img "$disk" || { bad; return; }
             par_ready
             x86_qemu "$kimg" "$log" 300 'ABITEST\] [0-9]+ check\(s\) run|Killing user|KERNEL PANIC' -smp 2 \
                 -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
@@ -655,9 +711,25 @@ ram_sweep_log() { # <log> <firmware markers> <managed MiB> <page shift> <refusal
             echo "      expected $pages PMM pages ($mib MiB) with balanced accounting"; return 1; }
     fi
 }
+# The preset's cell with its system volume on a PCI disk behind the machine's IOMMU (make qemu QEMU_DISK): the driver binds,
+# the unit translates it, and the shell answers. `off`: no unit on the machine, and DMA_MASTER_NEEDS_IOMMU must refuse the
+# driver (the canary of the rule; the boot then has no volume and is not judged further).
+preset_disk_row() { # preset_disk_row <preset> <isa> <nvme|sata> [off]
+    local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}"
+    preset_boot_row "$1" "$2"
+}
+# The preset's cell with config lines on top (`make olddefconfig` after them), e.g. the release posture on a QEMU cell.
+preset_lines_row() { # preset_lines_row <preset> <isa> <tag> <CONFIG_X=y>...
+    local preset="$1" isa="$2" PRESET_BOOT_TAG="$3"; shift 3
+    local PRESET_BOOT_LINES="$*"
+    preset_boot_row "$preset" "$isa"
+}
 preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [accelerator, default tcg] [canary] [RAM MiB|min|below-min]
     local preset="$1" isa="$2" accel="${3:-tcg}" label="preset boot: $1 $2" status run_accel="${3:-tcg}"
+    local disk="${PRESET_BOOT_DISK:-}" unit="${PRESET_BOOT_IOMMU:-on}" tag="${PRESET_BOOT_TAG:-}" lines="${PRESET_BOOT_LINES:-}"
     [ "$accel" = tcg ] || label="$label ($accel)"
+    if [ -n "$disk" ] && [ "$unit" = off ]; then label="$label ($disk, no IOMMU)"; elif [ -n "$disk" ]; then label="$label ($disk)"; fi
+    [ -z "$tag" ] || label="$label ($tag)"
     if [ "${4:-}" = canary ]; then label="$label canary"; run_accel=tcg; fi
     local sweep="${5:-}" ram="" minimum="" cap="" expected_ram="" refusal="" markers="" page_shift="" source=DTB base span
     if [ -n "$sweep" ]; then label="ram sweep: $isa $sweep"; fi
@@ -665,33 +737,33 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     if [ "$accel" = hvf ] && ! hvf_host; then
         skip_row; echo "skipped (this host has no HVF)"; return
     fi
-    if ! status="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --status "$preset" "$isa" 2>&1)"; then
+    if [ -z "$sweep" ]; then
+        preset_gated "$preset" "$isa" || return
+    elif ! status="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --status "$preset" "$isa" 2>&1)"; then
         bad; echo "      $status"; return
     fi
-    if [ -z "$sweep" ] && [ "$status" != green ] && [ "${PRESET_BOOT_ALL:-0}" != 1 ]; then
-        skip_row; echo "skipped (experimental in tools/gate/preset_boot_green.tsv; PRESET_BOOT_ALL=1 runs it)"
-        return
-    fi
-    local slug="$1-$2${3:+-$3}${4:+-$4}${sweep:+-ram-$sweep}" cfg log fifo pid limit="${PRESET_BOOT_LIMIT:-240}"
+    local slug="$1-$2${3:+-$3}${4:+-$4}${sweep:+-ram-$sweep}${disk:+-$disk-$unit}${tag:+-$tag}" cfg log fifo pid limit="${PRESET_BOOT_LIMIT:-240}"
     local prog="" prompt cmd want verdict=""
     cfg="$AZOS_OUT/build/preset-$slug.config"; log="$CI_LOG_DIR/preset-$slug.log"; fifo="$CI_LOG_DIR/preset-$slug.fifo"
     [ -z "$sweep" ] || cfg="$AZOS_OUT/build/preset-$preset-$isa-ram.config"
     mkdir -p "$AZOS_OUT/build" "$CI_LOG_DIR"; rm -f "$log" "$fifo" "$log.make"
     local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
-    if ! "${mk[@]}" defconfig ARCH="$isa" PRESET="$preset" </dev/null >"$log.make" 2>&1; then
-        bad; echo "      make defconfig ARCH=$isa PRESET=$preset failed:"; grep -a -m3 -iE 'error|refus' "$log.make" | sed 's/^/        /'
-        echo "      log kept: $log.make"; return
+    preset_cell_config "$preset" "$isa" "$cfg" "$log.make" || { bad; echo "      $PRESET_WHY"; return; }
+    if [ -n "$lines" ]; then
+        local line
+        for line in $lines; do printf '%s\n' "$line" >>"$cfg"; done
+        if ! "${mk[@]}" olddefconfig </dev/null >"$log.make" 2>&1; then
+            bad; echo "      make olddefconfig after $lines failed"; echo "      log kept: $log.make"; return
+        fi
+        for line in $lines; do
+            grep -qx -- "$line" "$cfg" || { bad; echo "      $line did not stay in $cfg"; return; }
+        done
     fi
-    grep -qx "CONFIG_PRESET_$(printf '%s' "$preset" | tr a-z A-Z)=y" "$cfg" \
-        || { bad; echo "      the expanded config does not select the preset $preset"; return; }
-    case "$preset" in
-        desktop|server)
-            if ! grep -qx 'CONFIG_USERLAND_NATIVE=y' "$cfg" ||
-               ! grep -qx 'CONFIG_CONSOLE_PROGRAM_SH=y' "$cfg" ||
-               grep -qx 'CONFIG_PERSONALITY_LINUX=y' "$cfg"; then
-                bad; echo "      $preset must select the native shell without the Linux personality"; return
-            fi ;;
-    esac
+    if [ -n "$disk" ]; then
+        local want_sym; want_sym="$( [ "$disk" = nvme ] && echo DRV_NVME || echo DRV_AHCI )"
+        grep -qx "CONFIG_${want_sym}=y" "$cfg" && grep -qx 'CONFIG_DMA_MASTER_NEEDS_IOMMU=y' "$cfg" \
+            || { bad; echo "      $preset on $isa lacks CONFIG_${want_sym}=y or CONFIG_DMA_MASTER_NEEDS_IOMMU=y"; return; }
+    fi
     if [ -n "$sweep" ]; then
         minimum="$(kconf_val "$cfg" BOOT_MIN_RAM_MIB)" && cap="$(kconf_val "$cfg" FW_MEM_CEILING_MIB)" &&
             page_shift="$(kconf_val "$cfg" PAGE_SHIFT)" &&
@@ -737,6 +809,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     fi
     local ram_override=()
     [ -z "$sweep" ] || ram_override=(QEMU_RAM="${ram}M")
+    [ -z "$disk" ] || ram_override+=(QEMU_DISK="$disk" QEMU_IOMMU="$unit")
     mkfifo "$fifo" || { bad; echo "      mkfifo failed: $fifo"; return; }
     : >"$log"
     while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
@@ -765,15 +838,19 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         code="$(sed -n "s/^\[QEMU\] this device's label, asked of its first user: //p" "$log" | tr -d '\r')"
         [ -n "$code" ] || { verdict="no label was printed"; return 1; }
         printf '\035' >&8
-        preset_boot_wait 'device code: ' 30 && preset_boot_type "$code" &&
-            preset_boot_wait 'new user: ' 30 && preset_boot_type gate &&
-            preset_boot_wait 'passphrase: ' 30 && preset_boot_type 'the gate row' &&
-            preset_boot_wait 'passphrase again: ' 30 && preset_boot_type 'the gate row'
+        first_user_answers preset_boot_wait preset_boot_type "$code"
     }
+    local drv="" drv_tag=""
+    case "$disk" in nvme) drv=nvme drv_tag=NVME ;; sata) drv=ahci drv_tag=AHCI ;; esac
     if [ -n "$refusal" ]; then
         if preset_boot_wait 'boot refused: .* RAM below minimum' "$limit"; then
             sleep 1
             verdict=pass
+        fi
+    elif [ "$unit" = off ] && [ -n "$disk" ]; then
+        if preset_boot_wait 'not probed: no IOMMU unit confines its DMA \(DMA_MASTER_NEEDS_IOMMU\)' "$limit"; then
+            sleep 2
+            if grep -aqF "[$drv_tag] completions by" "$log"; then verdict="the $drv driver ran with no IOMMU"; else verdict=pass; fi
         fi
     elif { ! grep -qx 'CONFIG_CONSOLE_FIRST_USER=y' "$cfg" || preset_boot_first_user; } && preset_boot_wait "$prompt" "$limit"; then
         sleep 2
@@ -786,6 +863,10 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     exec 8>&-; rm -f "$fifo"
     if [ -n "$sweep" ] && [ "$verdict" = pass ]; then
         if ! ram_sweep_log "$log" "$markers" "$expected_ram" "$page_shift" "$refusal"; then verdict="RAM sweep assertions failed"; fi
+    fi
+    if [ -n "$disk" ] && [ "$unit" = on ] && [ "$verdict" = pass ]; then
+        if ! grep -aqF "[$drv_tag] completions by" "$log"; then verdict="the shell answered but the volume is not on $disk"
+        elif ! tr -d '\r\0' <"$log" | grep -aqE "^\[IOMMU\] [^ ]+ $drv: translating$"; then verdict="$drv is not translated by the IOMMU"; fi
     fi
     local wrong="booted under another accelerator than $accel"
     if [ "$verdict" = pass ] && [ "$isa" = aarch64 ] && ! grep -aq -- "-accel $accel " "$log"; then verdict="$wrong"; fi
@@ -805,6 +886,23 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
 # gate-slot: preset_boot_pb_preset_pb_isa 10
 gate_rows_preset_boot_pb_preset_pb_isa() {
         par -s "preset boot: $pb_preset $pb_isa" preset_boot_row "$pb_preset" "$pb_isa"
+} # gate rows
+
+# gate-slot: preset_boot_robot_pb_isa_hardened 10
+gate_rows_preset_boot_robot_pb_isa_hardened() {
+# The robot's release posture on its QEMU cell: a released robot is Hardened (config/axes/Kconfig.security).
+        par -s "preset boot: robot $pb_isa (hardened)" preset_lines_row robot "$pb_isa" hardened CONFIG_SECURITY_HARDENED=y
+} # gate rows
+
+# gate-slot: preset_disk_pd_preset_pd_isa 10
+gate_rows_preset_disk_pd_preset_pd_isa() {
+        par -s "preset boot: $pd_preset $pd_isa (nvme)" preset_disk_row "$pd_preset" "$pd_isa" nvme
+        par -s "preset boot: $pd_preset $pd_isa (sata)" preset_disk_row "$pd_preset" "$pd_isa" sata
+} # gate rows
+
+# gate-slot: preset_disk_desktop_pd_isa_canary 10
+gate_rows_preset_disk_desktop_pd_isa_canary() {
+        par -s "preset boot: desktop $pd_isa (nvme, no IOMMU)" preset_disk_row desktop "$pd_isa" nvme off
 } # gate rows
 
 # gate-slot: hvf_writeback_canary_row 10
@@ -857,3 +955,21 @@ hvf_writeback_canary_row() {
 par "aarch64 hvf: a writeback store on a device aborts" hvf_writeback_canary_row
 } # gate rows
 
+# gate-slot: ktest_row 36
+gate_rows_riscv64_uefi_boot_arch_hal() {
+    efi_packer_row() {
+        printf '  %-26s' "$1..."
+        local out
+        if out="$(python3 -BI "$REPO_ROOT/tests/host/uefi-tests/test_elf_to_pe.py" 2>&1)"; then ok
+        else bad; printf '%s\n' "$out" | sed 's/^/      /'; fi
+    }
+    host_job mutant_row "uefi: PLIC context canary" riscv-context-shifted
+    host_job mutant_row "uefi: IMSIC order canary" imsic-order-ignored
+    host_job mutant_row "uefi: RHCT processor canary" rhct-uid-ignored
+    ci_row "uefi: ELF to PE packer" efi_packer_row "uefi: ELF to PE packer"
+    host_job mutant_row "uefi: kernel over firmware memory canary" efi-kernel-over-firmware
+    host_job mutant_row "uefi: Image header canary" efi-image-header-unchecked
+    host_job mutant_row "uefi: ACPI checksum canary" acpi-checksum-ignored
+    host_job mutant_row "uefi: ACPI length canary" acpi-length-unbounded
+    host_job mutant_row "uefi: RAM bank dropped canary" acpi-bank-dropped
+} # gate rows

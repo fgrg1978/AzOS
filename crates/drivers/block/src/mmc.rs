@@ -411,25 +411,9 @@ impl DmaMem {
 
 static DMA: [DmaMem; 2] = [DmaMem::new(), DmaMem::new()];
 
-struct Pmm;
-
-impl azos_dma::PageSource for Pmm {
-    fn alloc(&self, len: usize) -> Option<u64> {
-        debug_assert_eq!(len, PAGE);
-        azos_mm::pmm::alloc_page().ok().map(|p| p.0 as u64)
-    }
-    fn alloc_within(&self, len: usize, top: u64) -> Option<Option<u64>> {
-        debug_assert_eq!(len, PAGE);
-        Some(azos_mm::pmm::alloc_contiguous_below(1, top).ok().map(|p| p.0 as u64))
-    }
-    fn free(&self, pa: u64, _len: usize) {
-        let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(pa as usize));
-    }
-}
-
 /// One zeroed page a 32-bit ADMA2 descriptor can name: `(CPU address, bus address)`.
 fn alloc_dma_page() -> Option<(usize, u64)> {
-    let pa = azos_dma::alloc_below(&Pmm, DMA_MASK_32, PAGE).ok()?;
+    let pa = azos_dma::alloc_below(&azos_mm::dma_pages::DmaPages, DMA_MASK_32, PAGE).ok()?;
     let va = azos_mm::addr::phys_to_virt(pa as usize);
     // SAFETY: a page the allocator just handed out, mapped in the kernel's
     // direct map; nothing else refers to it.
@@ -448,9 +432,9 @@ fn dma_prepare(idx: usize) -> bool {
     for p in 0..XFER_PAGES {
         let Some((va, pa)) = alloc_dma_page() else {
             for q in 0..p {
-                let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(d.page_pa[q].load(Ordering::Relaxed) as usize));
+                azos_dma::PageSource::free(&azos_mm::dma_pages::DmaPages, d.page_pa[q].load(Ordering::Relaxed), PAGE);
             }
-            let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr(tpa as usize));
+            azos_dma::PageSource::free(&azos_mm::dma_pages::DmaPages, tpa, PAGE);
             return false;
         };
         d.page_va[p].store(va, Ordering::Relaxed);

@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
+crates/core/devhost/src/block_host.rs	ERASED	-	trait-pending	DeviceHost
+crates/core/devhost/src/block_host.rs	LOOK	-	trait-pending	DeviceHost
+crates/core/devhost/src/block_host.rs	SHOW	-	trait-pending	DeviceHost
+crates/core/devhost/src/block_host.rs	set_install_hooks	kernel/src/boot/install_target.rs	trait-pending	DeviceHost
 crates/core/devhost/src/authority_host.rs	HANDLER	-	extension	robot effect provider through azos_ext_api
 crates/core/devhost/src/denial.rs	SINK	-	trait-pending	DeviceHost
 crates/core/devhost/src/denial.rs	UNTYPED	-	trait-pending	DeviceHost

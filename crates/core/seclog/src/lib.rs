@@ -338,6 +338,9 @@ fn classes_at(p: &[u8], at: usize) -> [u32; CLASSES] {
 /// Set when losing this class would hide spyware. A reader that does not know the class still sees the bit.
 pub const EVENT_HIGH_VALUE: u8 = 1;
 
+/// [`Event::verdict`] of a request that was admitted (the decision layer's `Verdict::Admit`).
+pub const VERDICT_ADMIT: u8 = 0;
+
 /// One security event. It copies a decision, and the subject's lineage when that subject is a task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Event {
@@ -373,6 +376,12 @@ impl Event {
             EventClass::Known(c) => c.high_value(),
             EventClass::Other(_) => self.flags & EVENT_HIGH_VALUE != 0,
         }
+    }
+
+    /// Whether it may spend a seal of the day's urgent budget. A login that was refused may not: anyone who reaches the device makes one,
+    /// as often as they like.
+    pub const fn urgent(&self) -> bool {
+        self.high_value() && !(matches!(self.class, EventClass::Known(Class::Login)) && self.verdict != VERDICT_ADMIT)
     }
 
     pub fn encode(&self) -> [u8; Self::LEN] {

@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 
 #[path = "../../../../crates/core/ota/src/pkg_apply.rs"]
 pub(crate) mod pkg_apply;
-use pkg_apply::{apply, undo, Applied, Boot, Sink};
+use pkg_apply::{apply, undo, Applied, Boot, Sink, Stock};
 
 const SECTOR: usize = 512;
 
@@ -165,7 +165,7 @@ pub(crate) fn boot(prior: u32) -> Boot<'static> {
         count.set(count.get() + u32::from(prior == 0));
         count.get()
     });
-    Boot { device: device(), now_ns: 7_000, good, prior_unconfirmed: prior, max_attempts: 3, sec_floor_enforce: false, marks: &azos_pkg::index::NoMarks, shipped: |_| false }
+    Boot { device: device(), now_ns: 7_000, good, had: 0, log_seen: 0, prior_unconfirmed: prior, max_attempts: 3, sec_floor_enforce: false, marks: &azos_pkg::index::NoMarks, shipped: |_| false }
 }
 
 pub(crate) fn volume() -> Volume<MemDev> {
@@ -176,7 +176,7 @@ pub(crate) fn volume() -> Volume<MemDev> {
 /// The staged file name of a package: the first four bytes of its id.
 pub(crate) fn staged_name_of(bytes: &[u8]) -> String {
     let id = Package::parse(bytes).expect("a package").id();
-    format!("{:02X}{:02X}{:02X}{:02X}.PKG", id[0], id[1], id[2], id[3])
+    format!("{:02X}{:02X}{:02X}{:02X}.AZP", id[0], id[1], id[2], id[3])
 }
 
 /// What pkgd leaves: the package as a file in the volume root, committed.
@@ -507,6 +507,47 @@ fn unread_package_keeps_its_programs() {
     v.device_mut().bad.clear();
     let (_, a, _) = run(&mut v, d, 0);
     assert_eq!((a.packages, a.fresh.len()), (3, 1), "all three once the medium reads");
+}
+
+/// A volume that opens is not a volume with its packages: a formatted one has none, and one whose state does not read was never asked.
+/// What the installer removed is not missed, once.
+#[test]
+fn fewer_packages_than_before_are_told() {
+    let d = signed_device();
+    let go = |v: &mut Volume<MemDev>, had, log_seen| apply(v, &mut topo(d), &Boot { had, log_seen, ..boot(0) }, &mut Log::default());
+    let mut v = volume();
+    stage(&mut v, &acme());
+    let gone = stage(&mut v, &other());
+    let a = go(&mut v, 0, 0);
+    assert_eq!((a.packages, a.stock, a.log), (2, Stock::Whole, 2));
+    let seen = a.log;
+    assert_eq!(go(&mut v, 2, seen).stock, Stock::Whole);
+
+    let root = v.root();
+    v.unlink(root, gone.as_bytes()).unwrap();
+    v.commit().unwrap();
+    let a = go(&mut v, 2, seen);
+    assert_eq!((a.packages, a.stock), (1, Stock::Fewer), "a file went and nothing says who took it");
+    let mut rec = ProvenanceRecord::new(Rule::PackageInstall as u8, Verdict::Deny as u8, 1, [1, 0, 0]);
+    rec.image_hash_prefix = 1;
+    let e = v.lookup(root, proto::JOURNAL).unwrap();
+    let end = v.stat(e.ino).unwrap().size;
+    v.write(e.ino, end, &rec.to_bytes()).unwrap();
+    v.commit().unwrap();
+    let a = go(&mut v, 2, seen);
+    assert_eq!((a.stock, a.log), (Stock::Whole, seen + 1), "removed by the installer");
+    assert_eq!(go(&mut v, 2, seen + 1).stock, Stock::Fewer, "a removal explains one boot's difference");
+
+    let a = go(&mut volume(), 2, seen);
+    assert_eq!((a.packages, a.stock), (0, Stock::Fewer), "a blank volume in its place");
+    assert_eq!(go(&mut volume(), 0, 0).stock, Stock::Whole, "blank, and nothing to miss");
+
+    let e = v.lookup(root, proto::TABLE).unwrap();
+    let mut bytes = vec![0u8; v.stat(e.ino).unwrap().size as usize];
+    v.read(e.ino, 0, &mut bytes).unwrap();
+    v.device_mut().fail_reads_of(&bytes);
+    let a = go(&mut v, 1, seen);
+    assert_eq!((a.packages, a.stock), (0, Stock::Unread));
 }
 
 /// Without the table an open trial would pass for a restore point.
@@ -1271,7 +1312,7 @@ fn floors_come_only_from_a_verified_index_and_only_when_enforced() {
     }
 }
 
-/// The step after `pkg upgrade`: the staging directory holds the new version
+/// The step after `azpkg upgrade`: the staging directory holds the new version
 /// only (its programs have the old one's names), and the boot replaces `APPS/`'s
 /// copy under a snapshot, as a trial.
 #[test]

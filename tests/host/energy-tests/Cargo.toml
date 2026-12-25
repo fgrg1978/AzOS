@@ -15,6 +15,7 @@ azos_dtb = { path = "../../../crates/drivers/dtb" }
 # The parser of the signed SCHED.TOML, with its energy sections; `dev-key`
 # because a host build names no production key (see topology-tests).
 azos_topology = { path = "../../../crates/core/topology", features = ["energy", "dev-key"] }
+azos_limits = { package = "azos_limits_core", path = "../../../crates/core/limits/core" }
 
 [features]
 # `arch/x86_64/src/cpu/features.rs` (pulled in for the CPUID decode)

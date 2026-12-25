@@ -59,3 +59,37 @@ i2c-lpss-cnl     pci:8086:02ea   boot   if=I2C_DESIGNWARE if=DRV_PCI
 i2c-lpss-cnl     pci:8086:02eb   boot   if=I2C_DESIGNWARE if=DRV_PCI
 i2c-lpss-cnl     pci:8086:02c5   boot   if=I2C_DESIGNWARE if=DRV_PCI
 i2c-lpss-cnl     pci:8086:02c6   boot   if=I2C_DESIGNWARE if=DRV_PCI
+
+# The SMBus host controller of Intel chipsets (crates/drivers/bus/src/smbus_i801.rs),
+# the bus of the memory modules' configuration EEPROMs and the board's
+# monitors. Ids from Linux's drivers/i2c/busses/i2c-i801.c, in its order of
+# generations: ICH9 (QEMU's q35) and ICH10, 6 Series, Lynx Point-LP, Wildcat
+# Point, Lewisburg, Sunrise Point, Kaby Lake-H, Cannon Lake, Comet Lake, Ice
+# Lake-LP, Jasper Lake, Tiger Lake, Alder Lake, Raptor Lake-S, Emmitsburg,
+# Meteor Lake-P, Arrow Lake-H. AMD's FCH has its own controller behind
+# `1022:790b`, which its watchdog's driver binds.
+smbus-i801       pci:8086:2930   boot   if=SMBUS_I801
+smbus-i801       pci:8086:3a30   boot   if=SMBUS_I801
+smbus-i801       pci:8086:3a60   boot   if=SMBUS_I801
+smbus-i801       pci:8086:1c22   boot   if=SMBUS_I801
+smbus-i801       pci:8086:9c22   boot   if=SMBUS_I801
+smbus-i801       pci:8086:8ca2   boot   if=SMBUS_I801
+smbus-i801       pci:8086:a1a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:9d23   boot   if=SMBUS_I801
+smbus-i801       pci:8086:a123   boot   if=SMBUS_I801
+smbus-i801       pci:8086:a2a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:a323   boot   if=SMBUS_I801
+smbus-i801       pci:8086:9da3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:02a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:06a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:34a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:4da3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:a0a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:43a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:7aa3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:51a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:54a3   boot   if=SMBUS_I801
+smbus-i801       pci:8086:7a23   boot   if=SMBUS_I801
+smbus-i801       pci:8086:1bc9   boot   if=SMBUS_I801
+smbus-i801       pci:8086:7e22   boot   if=SMBUS_I801
+smbus-i801       pci:8086:7722   boot   if=SMBUS_I801

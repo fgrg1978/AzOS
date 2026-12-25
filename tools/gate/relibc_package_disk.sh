@@ -64,7 +64,7 @@ fi
 cat >>"$work/caps" <<'EOF'
 
 [volume.pkg]
-partition = 2
+partition = "gpt:40e71ca6-7360-5493-8fa9-468140fbf1b4"
 mount = "/pkg"
 [signer.random]
 EOF
@@ -83,4 +83,4 @@ id=$(pkg verify "$work/probe.pkg" --signer "$signer" | awk '{print $NF}')
 mkdir "$work/stage"
 mv "$work/probe.pkg" "$work/stage/$(printf '%.8s' "$id" | tr a-f A-F).PKG"
 python3 tools/image/mkazvol.py create "$work/volume" --size 16M --root "$work/stage"
-python3 tools/image/make_parted_disk.py --part1 "$work/volume" "$fat" "$output"
+python3 tools/image/make_parted_disk.py --gpt --id relibc-pkg --vol "$work/volume" "$fat" "$output"

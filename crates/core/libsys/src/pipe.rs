@@ -5,9 +5,8 @@
 //! A pipe is a `Cap<Shm>` region with a byte ring, mapped by every process that holds an end. A program names an end by a [`PipeEnd`], which is no capability handle. Blocking is the call ([`read`] or [`try_read`]): the pipe keeps no mode, and a C runtime's `O_NONBLOCK` is its own descriptor's flag. The kernel is entered only to create, map, sleep, wake, and drop an end. Reading and writing is a memory copy.
 //! Who holds which end is the kernel's record (`MEMOBJ_END_DROP`). A region from a spawn move list or a fork arrives already counted. This module counts nothing. [`adopt`] takes an end the sender already counted. In a lend list, `In` is the read end and any other role is the write end.
 
-use super::{domain::self_label, mem, Lock};
+use super::{domain::self_label, mem, page_size, Lock};
 use azos_abi::invoke::{SHM_END_READ, SHM_END_WRITE};
-use azos_abi::vdso::PAGE_FLOOR as PAGE_SIZE;
 use azos_rt_core::futex;
 pub use azos_bytepipe::End;
 pub use azos_rt_core::pipe_end::{PipeEnd, MAX_PIPES};
@@ -55,26 +54,36 @@ fn my_owner() -> u32 {
     azos_rt_core::identity::cached(|| self_label().map_or(0, azos_bytepipe::owner_of))
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Rec {
     used: bool,
     /// The `Cap<Shm>` naming the region.
-    cap: Option<CapRef<'static, Shm>>,
-    pipe: Option<BytePipe>,
+    cap: azos_abi::cap::HandleWord,
+    base: usize,
+    capacity: u32,
     /// Which ends this process holds (an end is held until it is closed).
     open: [bool; 2],
 }
 
-const FREE: Rec = Rec { used: false, cap: None, pipe: None, open: [false; 2] };
+const FREE: Rec = Rec { used: false, cap: 0, base: 0, capacity: 0, open: [false; 2] };
 
+#[cfg_attr(feature = "rustc-dep-of-std", linkage = "weak")]
+#[export_name = "azos_pipe_table_1"]
 static TABLE: Lock<[Rec; MAX_PIPES]> = Lock::new([FREE; MAX_PIPES]);
 
+extern "Rust" {
+    #[link_name = "azos_pipe_table_1"]
+    static SHARED_TABLE: Lock<[Rec; MAX_PIPES]>;
+}
+
 fn with<R>(f: impl FnOnce(&mut [Rec; MAX_PIPES]) -> R) -> R {
-    f(&mut TABLE.lock())
+    // SAFETY: the two runtime copies use this one lock with the same C layout.
+    f(&mut unsafe { &SHARED_TABLE }.lock())
 }
 
 fn region_pages() -> usize {
-    (TARGET_DATA + HEADER_BYTES).div_ceil(PAGE_SIZE)
+    (TARGET_DATA + HEADER_BYTES).div_ceil(page_size())
 }
 
 /// A mapped pipe with this process holding both ends: `[read, write]`. `Cap(NoSpace)` when the process already holds [`MAX_PIPES`].
@@ -92,11 +101,12 @@ pub fn create() -> Result<[PipeEnd; 2], MemError> {
         Err(e) => return fail(e),
     };
     // SAFETY: a fresh region this process just mapped, `pages` pages long, at a page-aligned address. Nobody else holds it yet.
-    let Some(pipe) = BytePipe::cap_for(pages * PAGE_SIZE).and_then(|ring| unsafe { BytePipe::init(va.as_ptr() as usize, ring) }) else {
+    let Some(pipe) = BytePipe::cap_for(pages * page_size()).and_then(|ring| unsafe { BytePipe::init(va.as_ptr() as usize, ring) }) else {
         let _ = mem::release(cap);
         return fail(MemError::Invalid);
     };
-    with(|t| t[i] = Rec { used: true, cap: Some(cap.leak()), pipe: Some(pipe), open: [true; 2] });
+    let (base, capacity) = pipe.flat_parts().expect("flat pipe");
+    with(|t| t[i] = Rec { used: true, cap: cap.leak().raw(), base, capacity, open: [true; 2] });
     Ok(ends)
 }
 
@@ -104,7 +114,7 @@ pub fn create() -> Result<[PipeEnd; 2], MemError> {
 pub fn adopt(handle: azos_abi::cap::HandleWord, end: End) -> Option<PipeEnd> {
     let cap = CapRef::<Shm>::from_raw(handle)?;
     if let Some(t) = with(|t| {
-        t.iter().position(|r| r.used && r.cap.is_some_and(|c| c.raw() == handle)).map(|i| {
+        t.iter().position(|r| r.used && r.cap == handle).map(|i| {
             t[i].open[slot(end)] = true;
             end_at(i, end)
         })
@@ -118,14 +128,15 @@ pub fn adopt(handle: azos_abi::cap::HandleWord, end: End) -> Option<PipeEnd> {
         return None;
     };
     // SAFETY: `va` is the start of this process's mapping of `pages` pages.
-    let Some(pipe) = (unsafe { BytePipe::open(va.as_ptr() as usize, pages * PAGE_SIZE) }) else {
+    let Some(pipe) = (unsafe { BytePipe::open(va.as_ptr() as usize, pages * page_size()) }) else {
         let _ = mem::release(cap.raw());
         with(|t| t[i] = FREE);
         return None;
     };
     let mut open = [false; 2];
     open[slot(end)] = true;
-    with(|t| t[i] = Rec { used: true, cap: Some(cap), pipe: Some(pipe), open });
+    let (base, capacity) = pipe.flat_parts().expect("flat pipe");
+    with(|t| t[i] = Rec { used: true, cap: cap.raw(), base, capacity, open });
     end_at(i, end)
 }
 
@@ -138,9 +149,11 @@ fn lookup(p: PipeEnd) -> Option<(BytePipe, End)> {
     let (i, end) = (p.entry(), which(p));
     with(|t| {
         let r = &t[i];
-        (r.used && r.open[slot(end)]).then_some((r.pipe, end))
+        (r.used && r.open[slot(end)]).then(|| {
+            // SAFETY: the entry was created or adopted from a live flat mapping.
+            (unsafe { BytePipe::from_flat_parts(r.base, r.capacity) }, end)
+        })
     })
-    .and_then(|(p, e)| p.map(|p| (p, e)))
 }
 
 fn io_error(e: PipeError) -> IoError {
@@ -224,7 +237,8 @@ pub fn close(p: PipeEnd) -> Result<(), IoError> {
         }
         Some((cap, gone))
     });
-    let Some((Some(cap), gone)) = got else { return Err(IoError::BadHandle) };
+    let Some((cap, gone)) = got else { return Err(IoError::BadHandle) };
+    let cap = CapRef::<Shm>::from_raw(cap).ok_or(IoError::BadHandle)?;
     // The kernel counts the ends: it drops this process's hold on `end` and wakes the peers when it was the last.
     let _ = mem::end_drop(cap, if end == End::Write { SHM_END_WRITE } else { SHM_END_READ });
     if gone {
@@ -236,5 +250,6 @@ pub fn close(p: PipeEnd) -> Result<(), IoError> {
 /// The region behind `p` and which end it is, for a spawn move list. The kernel copies the capability for the child and counts the end that fd names. This process keeps its own end.
 pub fn region_of(p: PipeEnd) -> Result<(azos_abi::cap::HandleWord, End), IoError> {
     let Some((_, end)) = lookup(p) else { return Err(IoError::BadHandle) };
-    Ok((with(|t| t[p.entry()].cap).ok_or(IoError::BadHandle)?.raw(), end))
+    let cap = CapRef::<Shm>::from_raw(with(|t| t[p.entry()].cap)).ok_or(IoError::BadHandle)?;
+    Ok((cap.raw(), end))
 }

@@ -8,7 +8,7 @@
 #[path = "../../../../crates/core/image/src/elf_bounds.rs"]
 mod elf_bounds;
 
-use elf_bounds::{entry_align, DynPlacement, fill_runs, page_copy, page_up, parse_header, ImageParams, PageCopy, SegLimits, SegWalk, EM_AARCH64, EM_RISCV, EM_X86_64};
+use elf_bounds::{entry_align, DynPlacement, fill_runs, landing_pads, page_copy, page_up, parse_header, ImageParams, PageCopy, SegLimits, SegWalk, EM_AARCH64, EM_RISCV, EM_X86_64};
 use libfuzzer_sys::fuzz_target;
 
 const PAGE_SIZE: usize = 4096;
@@ -19,13 +19,14 @@ const PF_W: u32 = 2;
 fuzz_target!(|elf: &[u8]| {
     for machine in [EM_RISCV, EM_AARCH64, EM_X86_64] {
         for refuse_exec_headers in [false, true] {
-            walk(elf, ImageParams { machine, limits: LIM, refuse_exec_headers, abi_note_type: 2, abi_note_type_pre_v1: 1, abi: azos_abi::version::ABI_V1, sysimage_note_type: 3, sysimage: None, foreign_dyn: Some(DynPlacement { base: 0x40_0000, ceiling: 0x0200_0000 }), aslr_delta: 0 });
+            walk(elf, ImageParams { machine, isa_flags: 0x5, limits: LIM, refuse_exec_headers, abi_note_type: 2, abi_note_type_pre_v1: 1, abi: azos_abi::version::ABI_V1, sysimage_note_type: 3, sysimages: [None; 2], foreign_dyn: Some(DynPlacement { base: 0x40_0000, ceiling: 0x0200_0000 }), aslr_delta: 0 });
         }
     }
 });
 
 fn walk(elf: &[u8], params: ImageParams) {
     let Some(hdr) = parse_header(elf, params.machine) else { return };
+    let _ = landing_pads(elf, hdr);
     let mut w = SegWalk::new(elf, elf.len(), hdr, params);
     let mut prev_seg_end = 0usize;
     let mut prev_page_end = 0usize;

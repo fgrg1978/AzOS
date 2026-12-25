@@ -12,7 +12,6 @@ use azos_arch_api::{Exit, GuestCtx, HypercallHost, HypercallOutcome};
 use super::clock::VmClocks;
 use super::inject::GuestIrq;
 use super::vgic::nr_lrs_from_vtr;
-use super::vtimer::VTIMER_PPI;
 use super::world::{self, Block, Start, Step};
 use super::{cfg_of, serve, stub};
 use crate::irq::gic;
@@ -89,18 +88,19 @@ fn read_cntpct() -> u64 {
 }
 
 fn id_reg_features() -> u64 {
-    let (isar1, pfr0, pfr1): (u64, u64, u64);
+    let (isar1, isar2, pfr0, pfr1): (u64, u64, u64, u64);
     // SAFETY: reads of ID registers.
     unsafe {
         core::arch::asm!(
             "mrs {0}, ID_AA64ISAR1_EL1",
             "mrs {1}, ID_AA64PFR0_EL1",
             "mrs {2}, ID_AA64PFR1_EL1",
-            out(reg) isar1, out(reg) pfr0, out(reg) pfr1,
+            "mrs {3}, S3_0_C0_C6_2", // ID_AA64ISAR2_EL1, 0 on a core that predates it
+            out(reg) isar1, out(reg) pfr0, out(reg) pfr1, out(reg) isar2,
             options(nomem, nostack, preserves_flags),
         );
     }
-    world::features_from_ids(isar1, pfr0, pfr1)
+    world::features_from_ids(isar1, isar2, pfr0, pfr1)
 }
 
 /// GICv3 virtual CPU interface. A GICv2 machine refuses the guest.
@@ -164,7 +164,7 @@ fn redistributor() -> Option<usize> {
     if known != 0 {
         return Some(known);
     }
-    let rd = gic::find_redistributor(crate::cpu::read_mpidr().affinity_key(), gic::GICR_WALK_MAX_FRAMES)?;
+    let rd = gic::find_redistributor(crate::cpu::read_mpidr().affinity_key())?;
     // The EL2 physical timer carries the host's deadline while a guest runs (the stub programs it). Its PPI must reach this CPU or a run that never exits misses the tick.
     gic::enable_ppi_at(rd, PPI_HYP_TIMER);
     slot.store(rd, Ordering::Relaxed);
@@ -204,8 +204,9 @@ pub(super) fn enter(ctx: &mut GuestCtx) -> Exit {
         b.bhb = bhb;
         let n = b.nlr as usize;
         b.lr[..n].copy_from_slice(&st.irq.lrs()[..n]);
+        let tick = gic::virt_timer_ppi();
         if plan.silence_ppi {
-            gic::disable_ppi_at(rd, VTIMER_PPI);
+            gic::disable_ppi_at(rd, tick);
         }
         // SAFETY: the block is in the kernel's own memory (mapped, and the linear map reaches it from its physical address); EL2 is resident (`can_enter`); interrupts are masked on the CPU the entry was prepared on.
         unsafe {
@@ -214,7 +215,7 @@ pub(super) fn enter(ctx: &mut GuestCtx) -> Exit {
             crate::cache::dcache_clean_and_invalidate(b as *mut Block as usize, core::mem::size_of::<Block>());
         }
         if plan.silence_ppi {
-            gic::enable_ppi_at(rd, VTIMER_PPI);
+            gic::enable_ppi_at(rd, tick);
         }
         // A physical interrupt that ended the run is taken here, on the way out.
         crate::sysregs::write_daif(daif);

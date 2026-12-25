@@ -8,10 +8,10 @@ aarch64_file_map_canary_group() {
     local log="$CI_LOG_DIR/aarch64-file-map-canary.log" img="$CI_LOG_DIR/kernel-aarch64-file-map-canary.img" disk="$CI_LOG_DIR/disk-aarch64-file-map-canary.img"
     rm -f "$log"
     printf "  %-26s" "aarch64 file mapping canary boot..."
-    if ! a64_kbuild "qemu,captest-row" || ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
+    if ! a64_kbuild "qemu,captest-row" || ! try_disk $AZOS_OUT/build/disk-aarch64-captest.img; then
         bad; echo "      the aarch64 captest kernel or disk did not build"; return
     fi
-    cp "$A64_IMG" "$img"; cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
+    cp "$A64_IMG" "$img"; row_disk $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$img" \
         -append canary=file-lease-revoke-skip -global virtio-mmio.force-legacy=false \

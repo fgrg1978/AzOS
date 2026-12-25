@@ -34,14 +34,31 @@ pub fn set_provenance_probe(f: ProvenanceProbe) {
     PROVENANCE.set(f);
 }
 
-/// Row level for `kind` in `tid`'s Domain, or [`ENVELOPE_FULL`] when that row does not exist.
-pub type EnvelopeProbe = fn(tid: u32, kind: u8) -> u8;
+/// Who the task of an effect is when the effect is judged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// The level its Domain's row sets for the kind.
+    Row(u8),
+    /// No task, a live task seeded from no row, or a row that sets no level for the kind: held to nothing.
+    NoRow,
+    /// The task has ended.
+    Gone,
+    /// The task ended and its slot went to another one while it was looked at.
+    Reissued,
+}
+
+/// The third number of a [`Why::Ended`] receipt.
+pub const ENDED_GONE: u64 = 1;
+pub const ENDED_REISSUED: u64 = 2;
+
+/// Asked for every kind: a task that has ended has no level for any.
+pub type EnvelopeProbe = fn(tid: u32, kind: u8) -> Standing;
 
 azos_common::ro_hook! {
     static ENVELOPE: EnvelopeProbe;
 }
 
-/// Boot, once. Unset, no storage delete or network egress is held to a row.
+/// Boot, once. Unset, no effect is held to a row and no task has ended.
 pub fn set_envelope_probe(f: EnvelopeProbe) {
     ENVELOPE.set(f);
 }
@@ -57,20 +74,20 @@ const fn row_kind(kind: u8) -> bool {
 }
 
 /// [`ENVELOPE_FULL`] for a kind no row holds, with no probe, or when the row-canary asks the gate to ignore rows.
-fn row_level(e: &Effect) -> u8 {
+/// The level of `e`'s row. `Err`: its task has ended, and the number says how.
+fn row_level(e: &Effect) -> Result<u8, u64> {
     #[cfg(feature = "envelope-row-canary")]
     {
         let _ = e;
-        return ENVELOPE_FULL;
+        return Ok(ENVELOPE_FULL);
     }
     #[cfg(not(feature = "envelope-row-canary"))]
     {
-        if !row_kind(e.kind) {
-            return ENVELOPE_FULL;
-        }
-        match ENVELOPE.get() {
-            Some(f) => f(e.tid, e.kind),
-            None => ENVELOPE_FULL,
+        match ENVELOPE.get().map_or(Standing::NoRow, |f| f(e.tid, e.kind)) {
+            Standing::Row(level) if row_kind(e.kind) => Ok(level),
+            Standing::Row(_) | Standing::NoRow => Ok(ENVELOPE_FULL),
+            Standing::Gone => Err(ENDED_GONE),
+            Standing::Reissued => Err(ENDED_REISSUED),
         }
     }
 }
@@ -210,6 +227,8 @@ pub enum Why {
     RecorderBusy = 7,
     /// The record could not be made durable: the caller may not block, the flush or its fsync failed, or there is no recorder.
     NotDurable = 8,
+    /// The task the effect is for has ended: it has no envelope, and its number may be another task's.
+    Ended = 9,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -233,7 +252,7 @@ fn unrecorded(e: &Effect) {
     }
 }
 
-/// `at` for `RingFull` is the queue index in bits 32.. and the length in bits 0..31. One site, so [`issue`] and [`dry_run`] name the same record.
+/// `at` for `RingFull` is the queue index in bits 32.. and the length in bits 0..31, for `Envelope` the level that refused, for `Ended` how the task ended ([`ENDED_GONE`]). One site, so [`issue`] and [`dry_run`] name the same record.
 // REQ: SC-GATE-005 SC-GATE-006 SC-GATE-007
 fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64; 3]) {
     let effect = (e.kind as u64) << 8 | e.class as u64;
@@ -248,7 +267,7 @@ fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64;
             (Rule::ProvenanceMeet, e.tid, [label.count_ones() as u64, label as u64, meet as u64])
         }
         Why::Envelope => {
-            let level = row_level(e) as u64;
+            let level = at;
             let n = match e.kind {
                 KIND_STORAGE_DELETE => (Rule::EnvelopeDelete, [e.subject as u64, e.a0 as u64, level]),
                 KIND_CONFIG_WRITE => {
@@ -264,7 +283,7 @@ fn refusal_parts(e: &Effect, t: &Timing, why: Why, at: u64) -> (Rule, u32, [u64;
             (n.0, e.tid, n.1)
         }
         Why::NoWatch => (Rule::EffectRecord, e.tid, [effect, why as u64, logger::logger_ring_len() as u64]),
-        Why::RingFull | Why::RecorderBusy | Why::NotDurable => (Rule::EffectRecord, e.tid, [effect, why as u64, at]),
+        Why::RingFull | Why::RecorderBusy | Why::NotDurable | Why::Ended => (Rule::EffectRecord, e.tid, [effect, why as u64, at]),
     }
 }
 
@@ -354,10 +373,10 @@ fn receipt_after_move(payload: &[u8; logger::LOG_PAYLOAD_BYTES], committed: bool
 #[cfg(not(target_os = "none"))]
 pub static WMB_CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The tighter of the data's meet and the Domain's row. A cached admission is stale once this rises.
+/// The tighter of the data's meet and the Domain's row, the tightest there is for a task that has ended. A cached admission is stale once this rises.
 pub fn level_of(tid: u32, kind: u8) -> u8 {
     let e = Effect { kind, class: Class::Reversible, subject: 0, tid, a0: 0, a1: 0 };
-    provenance(tid).1.max(row_level(&e))
+    provenance(tid).1.max(row_level(&e).unwrap_or(azos_common::envelope::LEVELS - 1))
 }
 
 /// Queue the record, or refuse, for a device write the caller runs next. [`Class::Safe`] is never refused.
@@ -395,7 +414,7 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
     #[cfg(not(feature = "effect-issue-before-commit-canary"))]
     {
         let payload = e.payload();
-        match judge(e, t).map_err(|why| refuse(e, t, why, 0))? {
+        match judge(e, t).map_err(|(why, at)| refuse(e, t, why, at))? {
             Route::Safe => {
                 let committed = matches!(commit_for_op(payload, false), EffectCommit::Committed(_));
                 device_order();
@@ -496,17 +515,18 @@ pub enum Route {
     Durable,
 }
 
-/// No side effect. Watch and queue slots are taken later, in `issue`.
-fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
+/// No side effect. Watch and queue slots are taken later, in `issue`. A refusal comes with its `at` ([`refusal_parts`]).
+fn judge(e: &Effect, t: &Timing) -> Result<Route, (Why, u64)> {
     match e.class {
         Class::Safe => Ok(Route::Safe),
         Class::Reversible | Class::Irreversible => {
             let (label, meet) = provenance(e.tid);
             // The tighter of the row and the provenance meet wins. A tie is the data's.
-            let row = row_level(e);
+            // After the label: that of a task ending meanwhile may already be taken from it.
+            let row = row_level(e).map_err(|how| (Why::Ended, how))?;
             let level = meet.max(row);
             if level != 0 && !within(e, level) {
-                return Err(if meet >= row { Why::Provenance } else { Why::Envelope });
+                return Err(if meet >= row { (Why::Provenance, 0) } else { (Why::Envelope, row as u64) });
             }
             let irreversible = e.class == Class::Irreversible;
             let agent = label & LABEL_AGENT != 0 && !cfg!(feature = "agent-bare-canary");
@@ -518,10 +538,10 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, Why> {
                 return Ok(Route::Bare);
             }
             if safe_state::held(e.kind, e.subject) {
-                return Err(Why::Held);
+                return Err((Why::Held, 0));
             }
             if t.deadline_ns != 0 && t.needed_ns() > t.deadline_ns {
-                return Err(Why::Deadline);
+                return Err((Why::Deadline, 0));
             }
             if irreversible {
                 return Ok(Route::Durable);
@@ -562,7 +582,7 @@ pub fn dry_run(e: &Effect, t: &Timing) -> Receipt {
         return admit(2);
     }
     match judge(e, t) {
-        Err(why) => refuse(why, 0),
+        Err((why, at)) => refuse(why, at),
         Ok(Route::Safe) => admit(0),
         Ok(Route::Bare) => admit(1),
         Ok(Route::Recorded { watched }) => {

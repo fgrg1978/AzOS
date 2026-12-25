@@ -148,9 +148,9 @@ pub trait Keys {
     fn destroy(&mut self, key: u32) -> Out<()>;
 
     /// Log `user` in on the console with `credential`: 32 bytes the caller made of what was typed. The terminal server hashes the line. The typed text never reaches here. The `[login.NAME]` row of the signed topology lists the public part of the Ed25519 key that credential derives on this board (`azos_crypto::keystore::login_public`: the board's root, the user's root and name, the credential). No secret and no hash of one is stored.
-    /// The answer is the user's root (`owner_root`, never 0): the opaque, stable id of the account, not a position and never reused. The caller's Domain holds a one-shot login grant: the next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts that session and spends the grant, which also lapses with time. With no `[login.NAME]` row nobody is enrolled, the console session is the system's, and an empty `user` is admitted with root 0 and recorded. Once any user is enrolled an empty `user` is refused.
+    /// The answer is the user's root (`owner_root`, never 0): the principal, 64 opaque bits compared for equality only, stable, not a position and never reused. The caller's Domain holds a one-shot login grant: the next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts that session and spends the grant, which also lapses with time. With no `[login.NAME]` row nobody is enrolled, the console session is the system's, and an empty `user` is admitted with root 0 and recorded. Once any user is enrolled an empty `user` is refused.
     /// `DENIED`: unknown user, an account this device does not hold, or a credential that does not verify (the same answer, the same work), or locked after too many failures. A `login` record (`Rule::Login`, method 4 local console) is written for every call, a refusal durably. `BAD_ARGUMENT`: not a login name. `NOT_READY`: the board holds no root, or no signed topology is loaded. A table that cannot be read is not one with nobody in it. Needs `EXEC`.
-    fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u32>;
+    fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u64>;
 
     /// A decision the SSH server took, recorded as the kernel's own `login` record (`Rule::Login`) in the sealed security log, as the console's is. `kind` is [`report_kind::KEY`] (a public-key login: the signature verified against an authorized key, or not), [`report_kind::KEX`] (a key exchange refused) or [`report_kind::REQUEST`] (a request refused).
     /// `admitted` non-zero means admitted, and only a key login can be. `attempt` is the refusals before it on the connection. `reason` is 0 admitted, 1 wrong secret, 2 locked out, 3 the method is not allowed. A key exchange or request refusal is always 3. `user` is the login name, or zero when there is none. A name that is not a login name counts as none.
@@ -159,7 +159,7 @@ pub trait Keys {
 
     /// Arm the one-shot grant of the caller's Domain for `user`, the user of the open key session ([`Keys::login_report`] admitted). The next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts an image as that user's session and spends it, as the console login's does. The answer is the user's root. One command, one grant.
     /// `DENIED`: no session is open for that user (never reported admitted, another user's, dropped, or opened by another task). `BAD_ARGUMENT`: not a login name. `NOT_READY`: the Domain cannot hold a grant. Needs `WRITE`.
-    fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u32>;
+    fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u64>;
 
     /// Drop the caller's unspent Domain grant (a spawn that failed after the credential was admitted must not leave it). A non-zero `end_session` also closes its key session and discards any pending exchange or proof. Always `ok` for a holder of `WRITE` or `EXEC`.
     fn login_drop(&mut self, end_session: u32) -> Out<()>;
@@ -176,7 +176,7 @@ pub trait Keys {
 
     /// Make `user` the first user of a device whose topology lists none, with `credential` as [`Keys::login`] takes it and `code`, the code on the device's label. The answer is the user's root and the caller's Domain holds the one-shot grant, as after a login.
     /// An empty `user` asks: 0, a first user can be made. `UNSUPPORTED`: the build opens a console with no user (Kconfig `CONSOLE_FIRST_USER` off). `NO_RESOURCE`: there is a user already. `DENIED`: a wrong code, or locked after too many. `NOT_READY`: the board has no root, its record of the first user is not one it sealed, or it could not keep the user. Needs `EXEC`.
-    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u32>;
+    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64>;
 }
 
 pub use azos_abi::keys_ops::{op, LOGIN_OPS, SIGNER_OPS, SSH_OPS};

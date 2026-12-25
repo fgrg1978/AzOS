@@ -10,6 +10,11 @@ variants, consts, statics, type aliases, `pub use` and `pub mod` lines, and the
 trait impls of the crate's own public types. A crate's `pub const API_LEVEL`
 is recorded in the snapshot header.
 
+A signature says nothing of the bytes a function reads. The functions of FORMATS
+decide a format that outlives the tree (a module's ELF note, a selector or a
+target of a signed row, the badge a built program asks for), so their bodies are
+rows too, `format NAME`: another body is a change, with its API_LEVEL and reason.
+
   api_surface.py                       the tree equals every snapshot, the source level equals
                                        the snapshot level, and, against git BASE (default HEAD), a
                                        removed or changed item, or a required trait member added to
@@ -52,11 +57,23 @@ CRATES = {
     "devif": "crates/core/devif",
     "drvkit": "crates/drivers/kit",
     "hwbus": "crates/drivers/hwbus",
+    "hwbus_match": "crates/core/hwbus-match",
     "idl": "crates/core/idl",
     "relobj": "crates/core/relobj",
     "topology": "crates/core/topology",
     "time": "crates/core/time",
     "sched_core": "crates/core/sched-core",
+}
+# Functions, private ones too, whose body is a format: `module::[Type::]name`, `crate::name` at the root.
+FORMATS = {
+    "drvkit": ["az::Note::decode"],
+    "hwbus_match": ["pattern::Pattern::parse", "pattern::hex", "pattern::hex_or_any", "pattern::dec"],
+    "devif": ["crate::" + f for f in (
+        "parse_target", "no_resource", "number", "index_below", "gpio_pin", "pwm_channel", "motor_wheel", "sensor_instance",
+        "clock_source", "frame_camera", "block_partition", "i2c_device", "spi_device", "can_controller", "uart_port",
+        "adc_channel", "display_connector", "sound_device", "volume_index", "vm_index", "vcpu_index")]
+    + ["gpio::badge", "i2c::badge", "spi::badge", "volume::badge", "vm::vm_badge", "vm::vcpu_badge",
+       "display::connector_badge", "sound::device_badge"],
 }
 LEVEL = re.compile(r"\bpub\s+const\s+API_LEVEL\s*:\s*u16\s*=\s*(\d+)\s*;")
 KW = re.compile(r"(?:(?:const|unsafe|async|default)\s+|extern\s+\"[^\"]*\"\s+)*"
@@ -185,8 +202,9 @@ def split_top(mask, a, b):
 
 
 class Crate:
-    def __init__(self, root):
+    def __init__(self, root, formats=()):
         self.root = root
+        self.formats = set(formats)
         self.rows = []          # (key, sig, owner_type or None, kind, name)
         self.pubtypes = set()
         self.alltypes = set()
@@ -332,6 +350,9 @@ class Crate:
                 name = fm.group(2)
                 dflt = mask[j:j + 1] == "{"
                 i = match_close(mask, j) if dflt else j + 1
+                full = f"{owner[0]}::{name}" if ctx == "impl" else name
+                if not test and f"{mpath or 'crate'}::{full}" in self.formats:
+                    self.add(mpath, "format", full, code[j:i])
                 if test or not visible or (ctx == "mod" and not public and owner is None):
                     continue
                 if ctx == "trait":
@@ -456,9 +477,9 @@ class Crate:
         return rows
 
 
-def scan(root, crate_dir):
+def scan(root, crate_dir, formats=()):
     """(rows, level) of the crate under root/crate_dir."""
-    c = Crate(root)
+    c = Crate(root, formats)
     c.file(f"{crate_dir}/src/lib.rs", "", f"{crate_dir}/src")
     level = None
     try:
@@ -467,6 +488,20 @@ def scan(root, crate_dir):
     except OSError:
         pass
     return c.finish(), level
+
+
+def tree_of(root, name):
+    """scan() of a contract crate, and what is wrong with the scan itself."""
+    formats = FORMATS.get(name, ())
+    rows, level = scan(root, CRATES[name], formats)
+    errs = []
+    if level is None:
+        errs.append(f"{name}: {CRATES[name]}/src/lib.rs has no `pub const API_LEVEL: u16 = N;`")
+    for f in formats:
+        mpath, _, fn = f.partition("::")
+        if not any(k == f"{mpath}::format {fn}" or k == f"{f.rpartition('::')[0]}::format {f.rpartition('::')[2]}" for k in rows):
+            errs.append(f"{name}: FORMATS names {f}, which the crate does not have")
+    return rows, level, errs
 
 
 def load_snap(text):
@@ -568,9 +603,9 @@ def check(names, base, root=REPO):
     errs = []
     rtext = read_reasons(root)
     for n in names:
-        tree, level = scan(root, CRATES[n])
-        if level is None:
-            errs.append(f"{n}: {CRATES[n]}/src/lib.rs has no `pub const API_LEVEL: u16 = N;`")
+        tree, level, bad = tree_of(root, n)
+        if bad:
+            errs += bad
             continue
         text = read(snapshot_path(root, n))
         if text is None:
@@ -605,9 +640,9 @@ def update(names, reason, root=REPO):
     rtext = read_reasons(root)
     lines, errs = [], []
     for n in names:
-        tree, level = scan(root, CRATES[n])
-        if level is None:
-            errs.append(f"{n}: no `pub const API_LEVEL: u16 = N;` in {CRATES[n]}/src/lib.rs")
+        tree, level, bad = tree_of(root, n)
+        if bad:
+            errs += bad
             continue
         text = read(snapshot_path(root, n))
         slevel, snap = load_snap(text) if text else (None, {})
@@ -645,9 +680,9 @@ def update(names, reason, root=REPO):
 
 def regen(names, root=REPO):
     for n in names:
-        tree, level = scan(root, CRATES[n])
-        if level is None:
-            return [f"{n}: no API_LEVEL"]
+        tree, level, bad = tree_of(root, n)
+        if bad:
+            return bad
         path = snapshot_path(root, n)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(render(n, level, tree), encoding="utf-8")
@@ -732,6 +767,21 @@ def self_test():
         dr = diff(base, mut(lambda s: s.replace("pub a: u8", "pub a: u16")))
         ok(dr[1] == ["crate::field S.a"], "a field type change is a change")
         mut(lambda s: s)
+        # a format is a body: of a private function, of a method, of a module's function
+        names = ["crate::private", "crate::S::hid", "a::deep"]
+        body = lambda f: (mut(f), scan(td, "c", names)[0])[1]
+        fmt = body(lambda s: s)
+        ok({"crate::format private", "crate::format S::hid", "a::format deep"} <= set(fmt), "format bodies are rows")
+        ok(set(fmt) - set(base) == {"crate::format private", "crate::format S::hid", "a::format deep"}, "only the named bodies")
+        dr = diff(fmt, body(lambda s: s.replace("fn private() {}", "fn private() { shift(4); }")))
+        ok(dr[1] == ["crate::format private"] and breaking(dr), "canary: another body of a format must be breaking")
+        said = body(lambda s: s.replace("fn private() {}", "fn private() { shift(4); }"))
+        dr = diff(said, body(lambda s: s.replace("fn private() {}", "fn private() { // why\n shift(4); }")))
+        ok(not (dr[0] or dr[1] or dr[2]), "a comment in a format's body is no change")
+        CRATES["c"], FORMATS["c"] = "c", ["crate::gone"]
+        ok(any("crate::gone" in e for e in tree_of(td, "c")[2]), "canary: a format no function has must be reported")
+        del CRATES["c"], FORMATS["c"]
+        mut(lambda s: s)
         # the policy end to end, in a scratch repo
         os.makedirs(os.path.join(td, DIR))
         CRATES["c"] = "c"
@@ -748,9 +798,9 @@ def self_test():
         finally:
             del CRATES["c"]
     # the real crates parse and carry a level
-    for n, p in CRATES.items():
-        rows, level = scan(REPO, p)
-        ok(len(rows) > 3 and level is not None, f"the real {n} has rows and an API_LEVEL")
+    for n in CRATES:
+        rows, _, errs = tree_of(REPO, n)
+        ok(len(rows) > 3 and not errs, f"the real {n} has rows, an API_LEVEL and its formats: {errs}")
     for b in bad:
         print("api_surface self-test FAIL:", b)
     if not bad:

@@ -11,7 +11,7 @@ use azos_abi::call_error::{FsError, IoError, TableError};
 use azos_abi::cap::{
     rights::{Has, Read, Rights, Write},
     targets::{Dir, File},
-    Cap, CapPerms, CapRef,
+    Cap, CapRef, DirRights,
 };
 use azos_abi::invoke::{
     NODE_FSYNC, NODE_MKDIRAT, NODE_OPENAT, NODE_READ, NODE_READDIR, NODE_RENAMEAT, NODE_SETTIMESAT, NODE_STAT, NODE_STATAT, NODE_STATFS,
@@ -59,7 +59,7 @@ pub fn own_dir() -> Result<CapRef<'static, Dir>, FsError> {
     let d = pick_root(startup_dir(), || {
         sole_dir((1..SEEDED_TREES).map(|i| {
             let d = caps::lookup::<Dir>(ROOT_DIR_RESOURCE + i).ok()?.leak();
-            let writes = caps::info(d).map_or(true, |c| CapPerms::from_bits_truncate(c.rights).contains(CapPerms::WRITE));
+            let writes = caps::info(d).map_or(true, |c| c.dir.changes());
             Some((d, writes))
         }))
     })?;
@@ -157,11 +157,11 @@ pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Ca
     }
 }
 
-/// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir` (`NODE_SUBDIR`), with `rights` a subset of `dir`'s, or of those of
+/// Mint a `Cap<Dir>` for the strict subdirectory `name` of `dir` (`NODE_SUBDIR`), with `rights` classes `dir` has, or classes of
 /// another tree of the row that covers it, where the row granted `dir`. Caveats, deadline and revocation stay the source's. Hand it to a child as `Role::Dir` and keep it until spawn answers.
 /// Then `into_raw` on success, because the child owns the handle, or drop it if spawn refuses.
 #[inline(always)]
-pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: CapPerms) -> Result<Cap<Dir>, FsError> {
+pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: DirRights) -> Result<Cap<Dir>, FsError> {
     if !has_nul(name) {
         return Err(FsError::Invalid);
     }

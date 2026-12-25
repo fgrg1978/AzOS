@@ -4,11 +4,8 @@
 //! One image has one topology row. `READ` serves. Register-form `SYS_IPC_ACCEPT` blocks until this server is called, so an image that is not the server wedges.
 //! One accept, then exit. A second accept blocks on a call that never comes.
 //!
-//! A real server loops forever and that is correct for a real server. The
-//! thing neither shape can express today is a server that polls, times out or
-//! shuts down, because that needs a non-blocking accept the ABI does not have.
-//! That gap is known; it is not needed
-//! to demonstrate capability-addressed IPC, so it is not closed here.
+//! It exits 0 only when the exchange was answered once: a second answer is
+//! refused, and a poll finds no call that nobody made.
 
 #![no_std]
 #![no_main]
@@ -18,6 +15,7 @@
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_libsys as sys;
+use sys::ipc_msg_abi::MsgDesc;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
@@ -56,6 +54,16 @@ pub extern "C" fn _start() -> ! {
             let reply = [req.words[0].wrapping_add(1), 0, 0, 0];
             if sys::ipc::reply(req.handle, reply).is_err() {
                 sys::println(b"[epsrv] FAILED: reply refused");
+                sys::exit(1);
+            }
+            if sys::ipc::reply(req.handle, reply).is_ok() {
+                sys::println(b"[epsrv] FAILED: one call was answered twice");
+                sys::exit(1);
+            }
+            // The client makes one call and then waits for this exit.
+            let mut none = MsgDesc::default();
+            if sys::ipc::accept_msg_poll(&mut none) != Ok(None) {
+                sys::println(b"[epsrv] FAILED: a poll found a call nobody made");
                 sys::exit(1);
             }
             sys::println(b"[epsrv] served 1 exchange");

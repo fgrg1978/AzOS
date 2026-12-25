@@ -123,6 +123,93 @@ fn resume_hook(hart: usize) {
     crate::boot::smp::secondary_hw_init(hart);
 }
 
+/// Run `off`, which may power the hart down, with the calling task's F/D and vector registers in the task's own areas, and
+/// load them back after it. [`SaveArea`] holds none of them: a hart that goes idle or stops has switched to a task that
+/// has none, but a system suspend powers down under the task that asked for it.
+#[cfg(any(feature = "system-suspend", feature = "ktest"))]
+pub(crate) fn keep_user_state<R>(off: impl FnOnce() -> R) -> R {
+    use azos_arch::{Interrupts, ARCH};
+    let irq = ARCH.disable_all();
+    // The order of a switch: F/D, then V.
+    azos_sched::fp::park();
+    #[cfg(feature = "rvv")]
+    super::fp::park_current(false);
+    let r = off();
+    if !canary!("suspend-fp-dropped") {
+        azos_sched::fp::unpark();
+        #[cfg(feature = "rvv")]
+        super::fp::park_current(true);
+    }
+    ARCH.restore(irq);
+    r
+}
+
+// The registers a task has loaded are zero while the hart may be off, and its own again after. Canary
+// `canary=suspend-fp-dropped`: they stay zero.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn rv_suspend_keeps_user_registers() {
+        use azos_arch::user_fp::{fd_load, fd_save, FdState, SSTATUS_FS_DIRTY};
+        use azos_arch::{Interrupts, ARCH};
+        if !azos_arch::ext::user_isa::has_fd() {
+            return azos_ktest::skip!("no F and D on this hart");
+        }
+        let want = FdState(core::array::from_fn(|i| if i < 32 { 0x4000_0000_0000_0001 + i as u64 } else { 0x1f }));
+        let (mut off, mut back) = (want, FdState([0; 33]));
+        // SAFETY: a trap frame is integers: zero is one.
+        let mut frame: azos_arch::trap::TrapFrame = unsafe { core::mem::zeroed() };
+        let irq = ARCH.disable_all();
+        // The task takes the file as ring 3 does; the frame lives until it is given up below, with interrupts off.
+        let at = &raw mut frame;
+        let took = azos_sched::fp::first_use(at as usize, 0);
+        if took {
+            // SAFETY: F and D exist; aligned states of 33 words.
+            unsafe { fd_load(want.0.as_ptr()) };
+            // SAFETY: `frame` lives, and the scheduler reads it through this same pointer.
+            unsafe { (&raw mut (*at).sstatus).write_volatile((*at).sstatus | SSTATUS_FS_DIRTY) };
+            // SAFETY: as the load.
+            keep_user_state(|| unsafe { fd_save(off.0.as_mut_ptr()) });
+            // SAFETY: as above.
+            unsafe { fd_save(back.0.as_mut_ptr()) };
+            azos_sched::fp::exec_reset();
+        }
+        ARCH.restore(irq);
+        if !took {
+            return Err("the running task did not get the F/D file");
+        }
+        if off.0 != [0; 33] {
+            return Err("the registers were not saved and cleared before the hart could go off");
+        }
+        if back.0 != want.0 {
+            return Err("the F/D registers did not come back");
+        }
+        #[cfg(feature = "rvv")]
+        vector_comes_back()?;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "ktest", feature = "rvv"))]
+fn vector_comes_back() -> Result<(), &'static str> {
+    use azos_arch::fp;
+    if fp::area_layout().0 == 0 {
+        return Ok(());
+    }
+    if !super::fp::attach_current(true) {
+        return Err("the running task got no vector area");
+    }
+    let mut buf = alloc::vec![0u8; 2 * fp::probe_len()];
+    let Some(on) = fp::VectorAccess::enable() else { return Err("no region with an area") };
+    if !fp::probe_fill_pattern(&on, 0x5A, &mut buf) {
+        return Err("the probe buffer is short");
+    }
+    keep_user_state(|| ());
+    if !fp::probe_check_pattern(&on, 0x5A, &mut buf) {
+        return Err("the vector registers did not come back");
+    }
+    Ok(())
+}
+
 /// Give the arch crate the resume entry (the secondary entry), the hook and the
 /// slots. Boot CPU, before the idle states are used and before a hart can be
 /// taken offline.

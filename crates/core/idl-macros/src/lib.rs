@@ -270,6 +270,10 @@ fn parse_method(tf: &syn::TraitItemFn, errs: &mut Vec<syn::Error>) -> Option<Met
                 }
                 continue;
             }
+            Some("dry") => {
+                errs.push(syn::Error::new_spanned(a, "azos_interface: `#[dry(..)]` is reserved for what a method does in a rehearsal and is refused until rehearsals are served"));
+                continue;
+            }
             Some(n @ ("on_failure" | "deadline_ns" | "budget_us" | "effect" | "unstable")) => {
                 if seen_contract.iter().any(|c| c == n) {
                     errs.push(syn::Error::new_spanned(a, format!("azos_interface: method `{}` has `#[{n}]` twice", sig.ident)));

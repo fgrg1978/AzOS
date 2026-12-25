@@ -14,7 +14,7 @@ use crate::addr::{self, PhysAddr};
 use crate::aging;
 use crate::anon_obj::{self, Spare};
 use crate::aspace::Space;
-pub use crate::aspace::SpaceRef;
+pub use crate::aspace::{MmHeld, MmLock, SpaceRef};
 pub use crate::mapping::{Backing, LeaseOp, MapError, MapSet, Mapping, NO_LEASE};
 use crate::slot::{self, PageMarker, Resolve, SlotWords};
 // Core-only, so a host suite can `#[path]` this sibling.
@@ -31,6 +31,10 @@ use crate::vmm;
 
 pub const DEMAND_PAGING: bool = azos_limits::MM_DEMAND_PAGING;
 pub const PRECOMMIT_RT: bool = azos_limits::MM_PRECOMMIT_RT;
+/// Is a program's memory taken whole when it is given, so that no later touch faults? The other programs' is taken page by page.
+pub const fn taken_whole(locked: bool, realtime: bool) -> bool {
+    !DEMAND_PAGING || locked || (PRECOMMIT_RT && realtime)
+}
 /// 64 MiB. One `mmap` may not promise more, slot chunks and page tables included.
 pub const MAX_MAP_BYTES: usize = 64 * 1024 * 1024;
 pub const MAPPINGS_PER_SPACE: usize = azos_limits::MM_REGIONS_PER_SPACE as usize;
@@ -273,19 +277,43 @@ impl swap::Locked<KernelSwap> for SwapLock {
     }
 }
 
-/// Once at boot, before the first task. 0 leaves swap off.
-pub fn swap_attach(dev: &'static dyn swap::SwapDev, area_sectors: u64, key: &[u8; 32], policy: swap::Policy) -> usize {
+/// Once at boot, before the first task: the slots of the area. An error leaves swap off, and says why.
+pub fn swap_attach(
+    dev: &'static dyn swap::SwapDev, area_sectors: u64, key: &[u8; 32], policy: swap::Policy,
+) -> Result<usize, swap_extents::AttachError> {
+    use swap_extents::AttachError;
     if !zpool::SWAP {
-        return 0;
+        return Err(AttachError::Off);
     }
     let slots = swap::slots_for(area_sectors, zpool::SEGMENT_BYTES, zpool::SWAP_SEGMENTS);
-    let mut st = SWAP.lock();
-    if slots == 0 || st.0.is_some() || !with_pool(|p| p.swap_attach(slots)) {
-        return 0;
+    if slots == 0 {
+        return Err(AttachError::Empty);
     }
-    st.0 = Some(swap::Swap::new(dev, policy, key));
+    let reader = reader().ok_or(AttachError::NoMemory)?;
+    let mut st = SWAP.lock();
+    if st.0.is_some() || !with_pool(|p| p.swap_attach(slots)) {
+        drop(st);
+        zpool::Backing::free(&PmmBacking, reader);
+        return Err(AttachError::Busy);
+    }
+    let mut area = swap::Swap::new(dev, policy, key);
+    let _ = area.set_reader(Some(reader));
+    st.0 = Some(area);
     SWAP_ON.store(true, Ordering::Release);
-    slots
+    Ok(slots)
+}
+
+/// The buffer an attached area keeps for [`swap::swap_read`].
+fn reader() -> Option<&'static mut [u8]> {
+    zpool::Backing::alloc(&PmmBacking, zpool::SEGMENT_BYTES)
+}
+
+/// The area has `new` for its buffer, or none; the one it had goes back to the allocator.
+fn change_reader(new: Option<&'static mut [u8]>) {
+    let old = SWAP.lock().0.as_mut().and_then(|s| s.set_reader(new));
+    if let Some(buf) = old {
+        zpool::Backing::free(&PmmBacking, buf);
+    }
 }
 
 /// Attach the extents an azvol mount handed over, the boot's one caller. The key is drawn here, once per attach: a re-attach after [`swap_detach_extents`] restarts the nonce, so a key from an earlier attach would repeat every counter block.
@@ -304,11 +332,16 @@ pub fn swap_attach_extents<const N: usize, I: swap_extents::RunIo + 'static>(
         return Err(AttachError::Busy);
     }
     let sectors = swap_extents::load(grant, ext, area)?;
+    let Some(reader) = reader() else {
+        area.clear();
+        return Err(AttachError::NoMemory);
+    };
     let first = SWAP.lock().0.is_none();
     let r = if first {
         let mut key = [0u8; 32];
         if !draw(&mut key) {
             area.clear();
+            zpool::Backing::free(&PmmBacking, reader);
             return Err(AttachError::NoKey);
         }
         let slots = swap::slots_for(sectors, zpool::SEGMENT_BYTES, zpool::SWAP_SEGMENTS);
@@ -324,8 +357,14 @@ pub fn swap_attach_extents<const N: usize, I: swap_extents::RunIo + 'static>(
         swap::swap_reattach(&PoolLock, &SwapLock, area, sectors, &|k| draw(k)).map_err(|()| AttachError::Busy)
     };
     match r {
-        Ok(_) => SWAP_ON.store(true, Ordering::Release),
-        Err(_) => area.clear(),
+        Ok(_) => {
+            change_reader(Some(reader));
+            SWAP_ON.store(true, Ordering::Release);
+        }
+        Err(_) => {
+            area.clear();
+            zpool::Backing::free(&PmmBacking, reader);
+        }
     }
     r
 }
@@ -341,6 +380,7 @@ pub fn swap_detach_extents<const N: usize, I: swap_extents::RunIo>(
     }
     swap::swap_detach(&PoolLock, &SwapLock, idle, &|| {
         SWAP_ON.store(false, Ordering::Release);
+        change_reader(None);
         area.clear();
         release();
     })
@@ -411,26 +451,64 @@ fn retag(key: usize, va: usize, from: PageMarker, to: PageMarker, gen: u32) -> b
     })
 }
 
-/// Bring back the segment holding the page `(obj, pg)`, if swap has it. Any
-/// failure is the faulting task's: the page is not replaced by zeros. A step
-/// of the same kind in flight (`Busy`) is waited for, with no lock held, on
-/// the count of steps that have ended: it cannot be missed (the count is read
-/// before the attempt, and the sleep tests it). A page-in that meets a running
-/// detach (`Busy`) waits the same way: it is never failed for it.
-fn swap_bring_in(obj: u64, pg: u64) -> KResult<()> {
+/// Bring back the segment holding the page `(obj, pg)`, if swap has it. `true`:
+/// there is no room for it, and the page has to be read out of it
+/// ([`swap_read_page`]). A failure is the faulting task's: the page is not
+/// replaced by zeros. A step of the same kind in flight (`Busy`) is waited for,
+/// with no lock held, on the count of steps that have ended: it cannot be missed
+/// (the count is read before the attempt, and the sleep tests it). A page-in
+/// that meets a running detach (`Busy`) waits the same way: it is never failed
+/// for it.
+fn swap_bring_in(obj: u64, pg: u64) -> KResult<bool> {
     if !zpool::SWAP {
-        return Ok(());
+        return Ok(false);
     }
     loop {
         let seen = SWAP_STEPS.load(Ordering::Acquire);
-        let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { return Ok(()) };
+        let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { return Ok(false) };
         if !SWAP_ON.load(Ordering::Acquire) {
             return Err(KernelError::IoError);
         }
         match swap::swap_in(&PoolLock, &SwapLock, &PmmBacking, &sw) {
-            Err(swap::SwapError::Busy) => SWAP_WAIT.wait_if_for(azos_sync::waitstat::Site::PagerSwap, || SWAP_STEPS.load(Ordering::Acquire) == seen),
-            r => return r.map_err(|_| KernelError::IoError),
+            Err(swap::SwapError::Busy) => swap_step_wait(seen),
+            Ok(()) => return Ok(false),
+            // Canary `swap-fault-dies-when-full-canary`: the program ends for its own page.
+            Err(e) if e.page_is_there() && !cfg!(feature = "swap-fault-dies-when-full-canary") => return Ok(true),
+            Err(_) => return Err(KernelError::IoError),
         }
+    }
+}
+
+/// Sleep until a swap step ends after the count was `seen`.
+fn swap_step_wait(seen: u32) {
+    SWAP_WAIT.wait_if_for(azos_sync::waitstat::Site::PagerSwap, || SWAP_STEPS.load(Ordering::Acquire) == seen);
+}
+
+/// The compressed bytes of the page `(obj, pg)` into `out`, from the pool or straight from its segment on swap, which stays
+/// there: it needs room in neither. Never [`Lookup::Parked`]. A step in flight is waited for as in [`swap_bring_in`].
+fn swap_read_page(obj: u64, pg: u64, gen: Option<u32>, out: &mut [u8]) -> KResult<Lookup> {
+    loop {
+        let seen = SWAP_STEPS.load(Ordering::Acquire);
+        let here = with_pool(|p| zpool_look(p, obj, pg, gen, out));
+        if !matches!(here, Lookup::Parked) {
+            return Ok(here);
+        }
+        let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { continue };
+        match swap::swap_read(&PoolLock, &SwapLock, &sw, |p: &KernelPool, img: &[u8]| p.fetch_parked(&sw, img, obj, pg, gen, out)) {
+            // It moved meanwhile.
+            Ok(None | Some(Lookup::Parked)) => {}
+            Ok(Some(found)) => return Ok(found),
+            Err(swap::SwapError::Busy) => swap_step_wait(seen),
+            Err(_) => return Err(KernelError::IoError),
+        }
+    }
+}
+
+/// `gen`: the entry a marker names, or whatever is stored for the page's only mover.
+fn zpool_look(p: &KernelPool, obj: u64, pg: u64, gen: Option<u32>, out: &mut [u8]) -> Lookup {
+    match gen {
+        Some(g) => p.fetch_named(obj, pg, g, out),
+        None => p.fetch_current(obj, pg, out),
     }
 }
 
@@ -526,11 +604,12 @@ fn zpool_restore(space: usize, va: usize, kind: PageMarker, gen: u32) -> KResult
 /// page's only mover.
 fn zpool_restore_at(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> KResult<Option<(PhysAddr, u32, usize)>> {
     // The segment that was brought back can be written out again by a storm
-    // before this fault fetches its page: ask again (it is hot now, so a few
-    // rounds are plenty), never take "gone" for "zero".
+    // before this fault fetches its page: ask again, never take "gone" for
+    // "zero". The last round reads the page out of the segment, which no storm
+    // can take from it.
     let mut kind = kind;
-    for _ in 0..4 {
-        match zpool_restore_once(obj, pg, kind, gen)? {
+    for round in 0..RESTORE_ROUNDS {
+        match zpool_restore_once(obj, pg, kind, gen, round + 1 == RESTORE_ROUNDS)? {
             Restored::Again => kind = PageMarker::Swapped,
             Restored::Gone => return Ok(None),
             Restored::Page(f, gen, owner) => return Ok(Some((f, gen, owner))),
@@ -538,6 +617,9 @@ fn zpool_restore_at(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> KR
     }
     Err(KernelError::IoError)
 }
+
+/// Times a restore looks for its page before it gives up.
+const RESTORE_ROUNDS: u32 = 4;
 
 enum Restored {
     Gone,
@@ -547,16 +629,15 @@ enum Restored {
     Again,
 }
 
-fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> KResult<Restored> {
+/// `last`: the segment stays out, and the page alone is read.
+fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>, last: bool) -> KResult<Restored> {
     if !zpool::ENABLED {
         // A marker with no pool behind it: nothing in this build writes one.
         return Err(KernelError::InvalidArg);
     }
     // A `Swapped` marker says the entry's segment is out: no look at the pool
     // first, straight to the swap step.
-    if kind == PageMarker::Swapped {
-        swap_bring_in(obj, pg)?;
-    }
+    let alone = zpool::SWAP && kind == PageMarker::Swapped && (last || swap_bring_in(obj, pg)?);
     let alloc = || match NewFrames::one() {
         // The allocator ran dry: reservations hold frames no page uses yet.
         Err(KernelError::OutOfMemory) if resv::ENABLED && reclaim_reservation() => NewFrames::one(),
@@ -565,10 +646,8 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>) -> 
     // Every byte of the page is written below before it is returned.
     let (mut dst, mut scratch) = (alloc()?, alloc()?);
     let (page, buf) = (dst.bytes(), scratch.bytes());
-    let restored = match with_pool(|p| match gen {
-        Some(g) => p.fetch_named(obj, pg, g, buf),
-        None => p.fetch_current(obj, pg, buf),
-    }) {
+    let found = if alone { swap_read_page(obj, pg, gen, buf)? } else { with_pool(|p| zpool_look(p, obj, pg, gen, buf)) };
+    let restored = match found {
         Lookup::Page(Fetched::Fill(w), g, o) => {
             zpool::fill_page(w, page);
             Ok(Some((g, o)))
@@ -620,11 +699,13 @@ pub fn shim_marker_seq() -> u32 {
     MARKER_SEQ.load(Ordering::Acquire)
 }
 
-/// Host suites only: the pool starts empty again. A test's arena is given back
+/// Host suites only: the pool starts empty again, with no swap area. A test's arena is given back
 /// whole between tests (`shim_reset`), frames of the pool's retained segment
 /// with it, so the pool must not keep a pointer into them.
 #[cfg(not(target_os = "none"))]
 pub fn shim_forget_pool() {
+    SWAP_ON.store(false, Ordering::Release);
+    SWAP.lock().0 = None;
     let mut p = ZPOOL.lock();
     // The segment's frames are the arena's again: nothing to give back.
     core::mem::forget(core::mem::replace(&mut *p, KernelPool::new(PmmBacking)));
@@ -638,6 +719,13 @@ pub(crate) fn forget_object(container: u64) {
         return;
     }
     with_pool(|p| p.remove_obj(container));
+}
+
+/// The object's pages in the pool or on swap count for no Domain from now on: who paid for them stopped.
+pub(crate) fn disown_object(container: u64) {
+    if zpool::ENABLED && ZSTORED.load(Ordering::Relaxed) != 0 {
+        with_pool(|p| p.disown_obj(container));
+    }
 }
 
 /// The pages of `[s, e)` stop existing (`munmap`, `mprotect(PROT_NONE)`).

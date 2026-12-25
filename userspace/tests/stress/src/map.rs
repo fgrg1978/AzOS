@@ -68,6 +68,7 @@ unsafe fn check(what: &[u8], page: usize, want: impl Fn(usize) -> u64) {
     }
 }
 
+// covers: DOMAIN_MPROTECT good
 extern "C" fn worker(_z: u64, _top: u64, me: u64) -> ! {
     let mut rng = Rng::new(SEED.load(Ordering::Acquire), me);
     let page = sys::page_size();
@@ -94,7 +95,8 @@ extern "C" fn worker(_z: u64, _top: u64, me: u64) -> ! {
         let one = base + rng.below(n as u64) as usize * page;
         let at_one = NonNull::new(one as *mut u8).unwrap_or(at);
         for prot in [Prot::READ, Prot::READ_WRITE] {
-            if let Err(e) = sys::mem::protect(at_one, page, prot) {
+            // SAFETY: the worker owns the page and controls all accesses.
+            if let Err(e) = unsafe { sys::mem::protect(at_one, page, prot) } {
                 bad(b"FAIL protect", &[(b"rc", e.code() as u64), (b"page", one as u64)]);
             }
             // SAFETY: readable under both.
@@ -106,7 +108,8 @@ extern "C" fn worker(_z: u64, _top: u64, me: u64) -> ! {
         // Cut one page out; what is left keeps its bytes.
         let unmap = |from: usize, bytes: usize| {
             let Some(p) = NonNull::new(from as *mut u8).filter(|_| bytes != 0) else { return };
-            if let Err(e) = sys::mem::unmap_anon(p, bytes) {
+            // SAFETY: the worker returns its own unused range.
+            if let Err(e) = unsafe { sys::mem::unmap_anon(p, bytes) } {
                 bad(b"FAIL unmap", &[(b"rc", e.code() as u64), (b"at", from as u64), (b"bytes", bytes as u64)]);
             }
         };
@@ -163,6 +166,7 @@ extern "C" fn hammer(_z: u64, _top: u64, page: u64) -> ! {
     }
 }
 
+// covers: SYS_MO_UNMAP race
 pub fn late(seed: u64, ms: u64) -> ! {
     let mut rng = Rng::new(seed, 0);
     let page = sys::page_size();
@@ -172,7 +176,8 @@ pub fn late(seed: u64, ms: u64) -> ! {
         bad(b"FAIL late: the store thread does not run", &[]);
     }
     sys::sleep(rng.below(ms));
-    if let Err(e) = sys::mem::unmap_anon(at, page) {
+    // SAFETY: the worker has finished with the page.
+    if let Err(e) = unsafe { sys::mem::unmap_anon(at, page) } {
         bad(b"FAIL late: unmap", &[(b"rc", e.code() as u64)]);
     }
     let from = STORES.load(Ordering::Acquire);

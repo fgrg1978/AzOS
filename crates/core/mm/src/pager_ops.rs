@@ -96,8 +96,12 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
             Backing::Anon { obj } => {
                 // The pages of the pool in the piece are gone with it.
                 zpool_discard(r.key(), a, b);
-                // SAFETY: destroyed below, or still named by a mapping only this caller's `mm_lock` lets anybody cut. No mapping names these pages, so nothing else reaches their slots.
-                let o = unsafe { anon_obj::get(obj) };
+                // SAFETY: destroyed below, or still named by a mapping only this caller's `mm_lock` lets anybody cut, or of a space no task runs. No mapping names these pages, so nothing else reaches their slots.
+                let held;
+                let o = unsafe {
+                    held = MmHeld::assume();
+                    anon_obj::get(&held, obj)
+                };
                 let (mut here, mut out) = (0usize, 0usize);
                 let lifted = committed;
                 o.for_each(off, off + n, |_, slot| match slot::decode(slot.swap(slot::EMPTY, Ordering::AcqRel)) {
@@ -274,8 +278,9 @@ pub(super) fn held_hook() {}
 
 /// One read of each parent slot, so a sibling's commit is shared or a zero page of the child's own. Returns the child's uncommitted reserved pages.
 /// The caller holds `mm_lock`. The child's tables are charged by `take_current_pt_build`, not built under the running task's root.
-pub fn fork_clone(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
-    let r = fork_clone_twinned(parent, child);
+pub fn fork_clone(mm: &impl MmLock, parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
+    let held = MmHeld::of(mm);
+    let r = fork_clone_twinned(&held, parent, child);
     if r.is_ok() {
         inherit_seals(parent, child);
     }
@@ -296,8 +301,8 @@ pub fn fork_clone(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> 
     r
 }
 
-fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
-    // Batches move under one space's lock at a time, so no path holds two. The caller holds `mm_lock`, so the parent's objects live.
+fn fork_clone_twinned(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef) -> Result<usize, MapError> {
+    // Batches move under one space's lock at a time, so no path holds two. `held`: the parent's objects live.
     let mut buf = [Mapping::anon(0, 0, false, 0, 0); FORK_BATCH];
     let mut reserved = 0;
     let mut copied_any = false;
@@ -324,8 +329,8 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
             }
             let mut made = None;
             if let Backing::Anon { obj } = m.backing {
-                // SAFETY: a mapping of the parent names it (above).
-                let o = unsafe { anon_obj::get(obj) };
+                // SAFETY: the name in a record of the parent, whose group's `mm_lock` `held` stands for.
+                let o = unsafe { anon_obj::get(held, obj) };
                 if o.twin() == 0 {
                     let Some(t) = anon_obj::create_twin(o) else {
                         drop_records(child);
@@ -382,7 +387,7 @@ fn fork_clone_twinned(parent: SpaceRef, child: SpaceRef) -> Result<usize, MapErr
         return Err(MapError::Full);
     }
     let mut c = Cloned { frames: 0, marked: 0, downgraded: false };
-    let r = clone_objects(parent, child, &mut buf, &mut c);
+    let r = clone_objects(held, parent, child, &mut buf, &mut c);
     // No hart may keep a writable translation of a frame the child now shares, including a clone that is about to be refused.
     if c.downgraded {
         vmm::user_shootdown(parent.root(), 0, azos_arch_api::TLB_ALL);
@@ -467,7 +472,7 @@ struct Cloned {
 }
 
 /// Charged mappings into the child's twins. Anonymous slots via [`clone_slots`]. Private file pages are leaves the walk already shared.
-fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BATCH], c: &mut Cloned) -> Result<(), MapError> {
+fn clone_objects(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BATCH], c: &mut Cloned) -> Result<(), MapError> {
     let mut at = 0;
     loop {
         let n = mappings_from(parent, at, buf);
@@ -477,8 +482,12 @@ fn clone_objects(parent: SpaceRef, child: SpaceRef, buf: &mut [Mapping; FORK_BAT
         for m in buf[..n].iter().filter(|m| m.charged()) {
             match m.backing {
                 Backing::Anon { obj } => {
-                    // SAFETY: the caller holds `mm_lock`, so the object lives. Its twin is the child's, which has not run.
-                    let (po, co) = unsafe { (anon_obj::get(obj), anon_obj::get(anon_obj::get(obj).twin())) };
+                    // SAFETY: the name in a record of the parent, whose group's `mm_lock` `held` stands for, and its twin, which
+                    // a record of the child names and the child has not run.
+                    let (po, co) = unsafe {
+                        let po = anon_obj::get(held, obj);
+                        (po, anon_obj::get(held, po.twin()))
+                    };
                     clone_slots(parent, child, m, po, co, c)?;
                 }
                 Backing::File { .. } => {
@@ -917,7 +926,56 @@ pub fn space_pages(r: SpaceRef) -> (usize, usize) {
     r.lock().filter(|sp| sp.recorded).map_or((0, 0), |sp| (sp.set.reserved_pages(), sp.committed))
 }
 
+/// Pages of `r` its Domain is charged for that no touch took yet. The pages of the compressed pool and of swap are neither
+/// charged nor counted here.
+pub fn untouched_pages(r: SpaceRef) -> usize {
+    let (mut empty, mut taken, mut files, mut at) = (0usize, 0usize, 0usize, 0usize);
+    loop {
+        // One chunk of slots per hold: interrupts are off under the space's lock.
+        let Some(sp) = r.lock().filter(|sp| sp.recorded) else { return empty };
+        let maps = sp.set.as_slice();
+        let Some(m) = maps.get(maps.partition_point(|m| m.end <= at)) else {
+            return empty + files.saturating_sub(sp.committed.saturating_sub(taken));
+        };
+        let from = m.start.max(at);
+        at = m.end;
+        if let Some((m, o)) = sp.anon_at(from) {
+            at = at.min(from + anon_obj::PER_CHUNK * PAGE_SIZE);
+            for i in m.page_index(from)..m.page_index(at) {
+                match slot::decode(o.look(i).0) {
+                    Some(slot::Slot::Empty) => empty += 1,
+                    Some(slot::Slot::Frame(_) | slot::Slot::Marker(PageMarker::InTransit, _)) => taken += 1,
+                    _ => {}
+                }
+            }
+        } else if m.charged() {
+            files += (at - from) / PAGE_SIZE;
+        }
+    }
+}
+
+/// User pages of `[lo, hi)` with a frame in `r`, a leaf table per hold of the space's lock: a space that ended has none.
+pub fn user_leaves(r: SpaceRef, lo: usize, hi: usize) -> usize {
+    let (mut n, mut at) = (0, lo);
+    while at < hi {
+        let end = (at | (vmm::MEGA_SIZE - 1)).saturating_add(1).min(hi);
+        let Some(_sp) = r.lock() else { return n };
+        for va in (at..end).step_by(PAGE_SIZE) {
+            let leaf = crate::uaccess::walking(|| vmm::look(r.root(), va));
+            n += usize::from(leaf.is_ok_and(|l| ARCH.pte_perms(l.pte).user));
+        }
+        at = end;
+    }
+    n
+}
+
 #[cfg(not(target_os = "none"))]
 pub fn shim_mappings(r: SpaceRef) -> usize {
     r.lock().filter(|sp| sp.recorded).map_or(0, |sp| sp.set.len())
+}
+
+/// The anonymous object the record of `va` in `r` names.
+#[cfg(not(target_os = "none"))]
+pub fn shim_object_at(r: SpaceRef, va: usize) -> Option<usize> {
+    r.lock().filter(|sp| sp.recorded).and_then(|sp| sp.set.find(va).and_then(|m| m.anon_obj()))
 }

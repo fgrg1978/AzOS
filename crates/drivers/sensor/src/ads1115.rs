@@ -115,9 +115,23 @@ impl Ads1115State {
         };
         CONFIG_OS_START | mux | self.gain | MODE_SINGLE | self.rate | COMP_DISABLE
     }
+}
 
-    fn pga_index(&self) -> usize {
-        ((self.gain >> GAIN_SHIFT) & 0b111) as usize
+/// One conversion, with the voltage the gain it ran at gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Counts {
+    raw: i16,
+    mv: i32,
+}
+
+impl Counts {
+    /// `cfg` is the config word read back with the result, so a gain set since the start does not rescale it. `None` for a
+    /// gain code the part does not have.
+    fn new(cfg: u16, raw: i16) -> Option<Counts> {
+        let fsr_uv = *FSR_UV.get(((cfg & GAIN_MASK) >> GAIN_SHIFT) as usize)?;
+        // Multiply in i64 before dividing. `raw * fsr_uv` does not fit in i32.
+        let uv = raw as i64 * fsr_uv as i64 / ADC_MAX as i64;
+        Some(Counts { raw, mv: (uv / 1000) as i32 })
     }
 }
 
@@ -169,12 +183,12 @@ enum Unit {
 }
 
 /// Return the sample only when the config word that showed ready, read in this unit, still names the channel.
-fn checked(channel: u8, cfg_readback: u16, v: Option<u16>) -> Option<i16> {
-    if cfg_readback & MUX_MASK == mux_of(channel) { v.map(|v| v as i16) } else { None }
+fn checked(channel: u8, cfg_readback: u16, v: Option<u16>) -> Option<Counts> {
+    if cfg_readback & MUX_MASK == mux_of(channel) { Counts::new(cfg_readback, v? as i16) } else { None }
 }
 
 /// Run one unit on a copy of the device state. The queue turn is already held.
-fn run_unit<B: I2cCall>(st: &mut Ads1115State, bus: &mut B, unit: Unit) -> Option<i16> {
+fn run_unit<B: I2cCall>(st: &mut Ads1115State, bus: &mut B, unit: Unit) -> Option<Counts> {
     match unit {
         Unit::Blocking(ch) => {
             // A blocking conversion replaces one a pipelined unit left in flight.
@@ -209,7 +223,7 @@ fn run_unit<B: I2cCall>(st: &mut Ads1115State, bus: &mut B, unit: Unit) -> Optio
 }
 
 /// Take the queue turn, run `unit`, return the sample. `None` until `ads1115_init`.
-fn submit(unit: Unit) -> Option<i16> {
+fn submit(unit: Unit) -> Option<Counts> {
     // Gate canary: the unit runs outside the queue, so another caller's unit can land between the ready check and the result read.
     let queued = !cfg!(feature = "ads1115-queue-canary");
     if queued {
@@ -258,6 +272,10 @@ pub const fn read_may_sleep() -> bool {
 
 /// Signed counts for single-ended channel 0–3. One blocking unit on the device queue.
 pub fn ads1115_read_raw(channel: u8) -> Option<i16> {
+    convert(channel).map(|c| c.raw)
+}
+
+fn convert(channel: u8) -> Option<Counts> {
     if channel > 3 { return None; }
     submit(Unit::Blocking(channel))
 }
@@ -265,31 +283,23 @@ pub fn ads1115_read_raw(channel: u8) -> Option<i16> {
 /// Periodic sampler. Take the conversion the previous unit of this channel started, then start the next. Does not poll (three I2C transactions at most). The sample is one period old (1.2–125 ms, by rate).
 /// `None` when this channel has nothing in flight (first call, a channel switch, or a blocking unit in between), the conversion is unfinished, the mux is a different channel, or the bus failed. Never another channel's sample.
 pub fn ads1115_read_raw_pipelined(channel: u8) -> Option<i16> {
+    convert_pipelined(channel).map(|c| c.raw)
+}
+
+fn convert_pipelined(channel: u8) -> Option<Counts> {
     if channel > 3 { return None; }
     if cfg!(feature = "ads1115-pipeline-canary") {
         // Gate canary: the blocking start-and-poll read this replaced.
-        return ads1115_read_raw(channel);
+        return convert(channel);
     }
     submit(Unit::Pipelined(channel))
 }
 
-fn raw_to_mv(raw: i16) -> Option<i32> {
-    let pga_idx = {
-        let state = ADC.lock();
-        state.pga_index()
-    };
-    if pga_idx >= FSR_UV.len() { return None; }
-    let fsr_uv = FSR_UV[pga_idx];
-    // Multiply in i64 before dividing. `raw * fsr_uv` does not fit in i32.
-    let uv = (raw as i64 * fsr_uv as i64) / ADC_MAX as i64;
-    Some((uv / 1000) as i32)
-}
-
 pub fn ads1115_read_mv(channel: u8) -> Option<i32> {
-    raw_to_mv(ads1115_read_raw(channel)?)
+    convert(channel).map(|c| c.mv)
 }
 
-/// Set the PGA. Pass a `GAIN_*` constant.
+/// Set the PGA for the conversions started from now on. Pass a `GAIN_*` constant.
 pub fn ads1115_set_gain(gain: u16) {
     let mut state = ADC.lock();
     state.gain = gain & GAIN_MASK;
@@ -310,7 +320,7 @@ pub fn ads1115_rate() -> u16 {
 /// Kconfig `ADS1115_PIPELINE` uses [`ads1115_read_raw_pipelined`]: one period older, and it does not poll. Otherwise the blocking read.
 pub fn ads1115_read_battery_mv(channel: u8, divider_ratio: u32) -> Option<u32> {
     let mv = if azos_limits::ADS1115_PIPELINE {
-        raw_to_mv(ads1115_read_raw_pipelined(channel)?)?
+        convert_pipelined(channel)?.mv
     } else {
         ads1115_read_mv(channel)?
     };
@@ -384,8 +394,7 @@ impl AdcPort {
         if !self.batch.due(now_ns) {
             return false;
         }
-        let Some(raw) = ads1115_read_raw_pipelined(self.channel) else { return false };
-        let mv = raw_to_mv(raw).unwrap_or(0);
+        let Some(Counts { raw, mv }) = convert_pipelined(self.channel) else { return false };
         let record = self.batch.record(now_ns, self.channel, raw, mv);
         let delivered = sink.push(&record);
         self.batch.done(now_ns, delivered);
@@ -401,8 +410,8 @@ impl azos_devif::Adc for AdcPort {
         if let Err(c) = self.check() {
             return Out::err(c);
         }
-        match ads1115_read_raw(self.channel).and_then(|raw| Some((raw, raw_to_mv(raw)?))) {
-            Some((raw, mv)) => Out::ok(iface::Reading { raw: raw as i32, mv }),
+        match convert(self.channel) {
+            Some(Counts { raw, mv }) => Out::ok(iface::Reading { raw: raw as i32, mv }),
             None => Out::err(outcome::FAULT),
         }
     }

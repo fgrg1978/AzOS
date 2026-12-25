@@ -5,7 +5,8 @@
 gate_rows_x86_intr_remap_require() {
     # Hardened defaults X86_INTR_REMAP to `require`. An IOMMU that offers
     # interrupt remapping (intel-iommu intremap=on sets the DMAR flag, amd-iommu
-    # adds an IVRS unit) makes the kernel, which enables none, refuse to boot.
+    # adds an IVRS unit) makes a kernel that cannot take it (no IOMMU_VTD; an
+    # amd-iommu without intremap=on, whose IVRS then names no IOAPIC) refuse to boot.
     # The canary selects probe: the same machine boots on with a warning.
     x86_ir_row() { # x86_ir_row <label> <qemu IOMMU device, empty for none> <want> <stop ERE> [select]
         local X86_MACHINE=q35 X86_QEMU_EXTRA=(-nic none)
@@ -15,10 +16,12 @@ gate_rows_x86_intr_remap_require() {
     }
     local refuse='refusing to boot|KERNEL PANIC'
     par "x86_64: Hardened refuses VT-d without remapping" x86_ir_row "x86_64: Hardened refuses VT-d without remapping" \
-        intel-iommu,intremap=on '[IR] FATAL: interrupt remapping offered by the DMAR is `require`' "$refuse"
+        intel-iommu,intremap=on '[IR] FATAL: interrupt remapping offered by the DMAR is `require`' "$refuse" CONFIG_IOMMU_VTD=n
     # The unit takes the offer: the IOAPIC pins and every MSI go through the table, then the compatibility format is refused.
     par "x86_64: interrupt remapping on" x86_ir_row "x86_64: interrupt remapping on" \
         intel-iommu,intremap=on '[IR] interrupt remapping on: compatibility-format interrupts refused' "interrupt remapping on|$refuse"
+    par "x86_64: AMD-Vi interrupt remapping on" x86_ir_row "x86_64: AMD-Vi interrupt remapping on" \
+        amd-iommu,intremap=on,dma-remap=on '[IR] interrupt remapping on: compatibility-format interrupts refused' "interrupt remapping on|$refuse"
     par "x86_64: Hardened refuses AMD-Vi without remapping" x86_ir_row "x86_64: Hardened refuses AMD-Vi without remapping" \
         amd-iommu,dma-remap=on '[IR] FATAL: interrupt remapping offered by the IVRS is `require`' "$refuse"
     # An IOMMU whose tables offer no remapping is an IOMMU without remapping: refused, as with DMA. No IOMMU boots and says so.
@@ -33,5 +36,5 @@ gate_rows_x86_intr_remap_require() {
         '' '[IR] FATAL: the firmware tables list no IOMMU' "$refuse" CONFIG_X86_IOMMU_REQUIRED=y
     par "x86_64: remapping probe canary" x86_ir_row "x86_64: remapping probe canary" \
         intel-iommu,intremap=on '[IR] interrupt remapping offered by the DMAR is not enabled' \
-        "is not enabled|$refuse" CONFIG_X86_INTR_REMAP_PROBE=y
+        "is not enabled|$refuse" CONFIG_IOMMU_VTD=n,CONFIG_X86_INTR_REMAP_PROBE=y
 } # gate rows

@@ -60,6 +60,8 @@ pub enum SegReject {
     FileRangeOutOfBlob,
     /// Starts below the previous segment's end.
     Descending,
+    /// `p_align` is below the kernel's page: linked for a smaller granule.
+    UnderAligned,
     /// Shares the previous segment's last page, with different [`seg_perms`].
     /// One page-table entry cannot hold both. Their union would make
     /// read-only data executable or writable.
@@ -95,6 +97,16 @@ pub fn seg_perms(p_flags: u32) -> SegPerms {
     } else {
         SegPerms::ReadOnly
     }
+}
+
+/// Was a segment laid out for pages of `page_size` or larger? An image linked
+/// for a smaller page is refused even where its segments happen not to share
+/// one: whether it loads must not depend on the sizes of its sections.
+pub fn check_align(p_align: u64, page_size: usize) -> Result<(), SegReject> {
+    if p_align < page_size as u64 && !cfg!(feature = "elf-under-aligned-canary") {
+        return Err(SegReject::UnderAligned);
+    }
+    Ok(())
 }
 
 /// May a segment mapped `perms` at `p_vaddr` follow one mapped `prev` that
@@ -237,6 +249,27 @@ impl core::fmt::Display for AbiRefusal {
     }
 }
 
+/// The `e_flags` bits of an image that ring 3 of this machine cannot run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IsaRefusal(pub u32);
+
+impl core::fmt::Display for IsaRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "compiled for ISA features this machine does not give ring 3 (e_flags {:#x})", self.0)
+    }
+}
+
+/// Whether a machine whose images may carry `allowed` runs one built with
+/// `e_flags`. A bit nobody defined is refused like one that is missing. The
+/// RISC-V float ABI is a two-bit field: soft is 0, so it always passes, and
+/// quad (6) keeps a bit over an allowed double (4).
+pub const fn isa_served(e_flags: u32, allowed: u32) -> Result<(), IsaRefusal> {
+    match e_flags & !allowed {
+        0 => Ok(()),
+        more => Err(IsaRefusal(more)),
+    }
+}
+
 /// ABI note in the `PT_NOTE` at byte `ph` of `elf`, when some note named
 /// `AZOS` has type `note_type` or `pre_v1_type`. `None` if that note is
 /// absent or the segment does not parse. Every offset is checked: the
@@ -352,23 +385,30 @@ pub fn sysimage_note(desc: &[u8]) -> Option<SysImage> {
     (rd32(desc, 44) == 0).then_some(SysImage { digest, base, len })
 }
 
+/// The system images one build may seal: one for the programs on the leaf
+/// crates, one for the programs on `std`.
+pub const SYSIMAGES: usize = 2;
+
+/// The images a kernel maps. `None` is one it does not.
+pub type SysImages = [Option<SysImage>; SYSIMAGES];
+
 /// May an image whose note names `named` run on a kernel that maps `loaded`?
+/// It gets the one it names, never another.
 /// Canaries: `sysimage-note-ignored-canary` lets a client run on a kernel
 /// that maps no image; `sysimage-digest-unchecked-canary` takes the note's
 /// window without comparing the digest.
-pub fn sysimage_served(named: SysImage, loaded: Option<SysImage>) -> Result<SysImage, SysImageRefusal> {
-    let Some(have) = loaded else {
+pub fn sysimage_served(named: SysImage, loaded: SysImages) -> Result<SysImage, SysImageRefusal> {
+    if loaded.iter().all(|i| i.is_none()) {
         return if cfg!(feature = "sysimage-note-ignored-canary") { Ok(named) } else { Err(SysImageRefusal::NoImage) };
-    };
-    let digest_ok = named.digest == have.digest || cfg!(feature = "sysimage-digest-unchecked-canary");
-    if digest_ok && named.base == have.base && named.len == have.len && have.window().is_some() {
-        Ok(have)
-    } else {
-        Err(SysImageRefusal::Mismatch)
     }
+    let served = |have: &SysImage| {
+        let digest_ok = named.digest == have.digest || cfg!(feature = "sysimage-digest-unchecked-canary");
+        digest_ok && named.base == have.base && named.len == have.len && have.window().is_some()
+    };
+    loaded.into_iter().flatten().find(served).ok_or(SysImageRefusal::Mismatch)
 }
 
-/// SYSIMG.ELF as the kernel maps it. Read-only data from `base`, text from
+/// A system image's file as the kernel maps it. Read-only data from `base`, text from
 /// `text` through `base + len`, both whole pages. The window's file bytes
 /// start at offset `page`, one page of file per page of VA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,13 +418,13 @@ pub struct SysImageFile {
     pub len: usize,
 }
 
-/// Why boot refused SYSIMG.ELF. The kernel then maps nothing, and every
-/// client is refused ([`SysImageRefusal::NoImage`]).
+/// Why boot refused a system image's file. The kernel then does not map that
+/// image, and every client of it is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SysImageFileRefusal {
     /// The build compiled in no digest, so it has no system image.
     NotBuilt,
-    /// The volume has no SYSIMG.ELF, or the file does not read whole.
+    /// The volume has no such file, or it does not read whole.
     Missing,
     /// SHA-256 is not the digest the build compiled in.
     Digest,
@@ -397,9 +437,9 @@ impl core::fmt::Display for SysImageFileRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
             SysImageFileRefusal::NotBuilt => "the build has no system image",
-            SysImageFileRefusal::Missing => "SYSIMG.ELF is missing or unreadable",
-            SysImageFileRefusal::Digest => "SYSIMG.ELF is not the image this build sealed",
-            SysImageFileRefusal::Layout => "SYSIMG.ELF is not laid out as a system image",
+            SysImageFileRefusal::Missing => "the file is missing or unreadable",
+            SysImageFileRefusal::Digest => "the file is not the image this build sealed",
+            SysImageFileRefusal::Layout => "the file is not laid out as a system image",
         })
     }
 }
@@ -603,6 +643,8 @@ pub const fn entry_align(machine: u16) -> u64 {
 pub struct ImageParams {
     /// `e_machine` of this kernel build.
     pub machine: u16,
+    /// `e_flags` bits an image may carry here ([`isa_served`]).
+    pub isa_flags: u32,
     pub limits: SegLimits,
     /// Kconfig `ELF_REFUSE_EXEC_HEADERS`. See [`check_exec_headers`].
     pub refuse_exec_headers: bool,
@@ -611,10 +653,10 @@ pub struct ImageParams {
     pub abi_note_type: u32,
     pub abi_note_type_pre_v1: u32,
     pub abi: Version,
-    /// System-image note type, and the image this kernel maps. `None` means
-    /// it maps none and refuses every image that names one.
+    /// System-image note type, and the images this kernel maps. With none it
+    /// refuses every image that names one.
     pub sysimage_note_type: u32,
-    pub sysimage: Option<SysImage>,
+    pub sysimages: SysImages,
     /// Placement of a foreign `ET_DYN` image. `None`: the Linux personality is
     /// off, and such an image stays refused at the null guard.
     pub foreign_dyn: Option<DynPlacement>,
@@ -654,6 +696,7 @@ pub const fn span_ceiling(mmap_floor: usize, stack_floor: usize, vdso_base: usiz
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ElfHeader {
     pub e_type: u16,
+    pub e_flags: u32,
     pub entry: u64,
     pub phoff: usize,
     pub phentsize: usize,
@@ -687,6 +730,7 @@ pub fn parse_header(elf: &[u8], machine: u16) -> Option<ElfHeader> {
     }
     let hdr = ElfHeader {
         e_type: rd16(elf, 16),
+        e_flags: rd32(elf, 48),
         entry: rd64(elf, 24),
         phoff: rd64(elf, 32) as usize,
         phentsize: rd16(elf, 54) as usize,
@@ -814,10 +858,12 @@ pub struct Segment {
 /// Why the header walk refused an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkReject {
-    /// A program header falls outside the blob, or `e_phoff + i * e_phentsize`
+    /// A program header or a note falls outside the blob, or `e_phoff + i * e_phentsize`
     /// overflows. The image is refused whole. Loading only the headers that
     /// happened to fit would leave a half-built address space.
     ProgramTable,
+    /// Compiled for something this machine lacks. Said before any segment.
+    Isa(IsaRefusal),
     /// The ABI note names a version this build does not serve.
     Abi(AbiRefusal),
     /// Names a system image this kernel does not map, or overlaps its window.
@@ -845,6 +891,8 @@ pub struct WalkEnd {
     /// The system image the note names, as this kernel maps it. The loader
     /// maps that window.
     pub sysimage: Option<SysImage>,
+    /// The image carries [`azos_abi::WIDE_VA_NOTE_TYPE`]: it takes addresses past [`azos_abi::USER_VA_BITS`].
+    pub wide_va: bool,
     /// Load bias of the segments and the entry ([`load_bias`]); 0 for every
     /// image the walk does not place.
     pub bias: usize,
@@ -873,6 +921,7 @@ pub struct SegWalk<'a> {
     stack_req: usize,
     native: bool,
     sysimage: Option<SysImage>,
+    wide_va: bool,
     bias: usize,
     unplaced: Option<SegReject>,
 }
@@ -905,6 +954,7 @@ impl<'a> SegWalk<'a> {
             stack_req: 0,
             native: false,
             sysimage: None,
+            wide_va: false,
             bias,
             unplaced,
         }
@@ -917,6 +967,7 @@ impl<'a> SegWalk<'a> {
             stack_req: self.stack_req,
             native: self.native,
             sysimage: self.sysimage,
+            wide_va: self.wide_va,
             bias: self.bias,
             entry: self.hdr.entry.saturating_add(self.bias as u64),
         }
@@ -938,7 +989,11 @@ impl<'a> SegWalk<'a> {
                 return Err(WalkReject::SysImage(SysImageRefusal::AfterLoad));
             }
             let named = sysimage_note(desc).ok_or(WalkReject::SysImage(SysImageRefusal::Malformed))?;
-            self.sysimage = Some(sysimage_served(named, p.sysimage).map_err(WalkReject::SysImage)?);
+            self.sysimage = Some(sysimage_served(named, p.sysimages).map_err(WalkReject::SysImage)?);
+            return Ok(());
+        }
+        if ty == azos_abi::WIDE_VA_NOTE_TYPE {
+            self.wide_va = true;
             return Ok(());
         }
         if ty & azos_abi::NOTE_TYPE_OPTIONAL == 0 && !cfg!(feature = "note-unknown-ignored-canary") {
@@ -949,6 +1004,9 @@ impl<'a> SegWalk<'a> {
 
     fn advance(&mut self) -> Result<Option<Segment>, WalkReject> {
         let elf = self.elf;
+        if self.next == 0 {
+            isa_served(self.hdr.e_flags, self.p.isa_flags).map_err(WalkReject::Isa)?;
+        }
         if let Some(r) = self.unplaced.take() {
             return Err(WalkReject::Segment(r));
         }
@@ -968,6 +1026,11 @@ impl<'a> SegWalk<'a> {
             // by name: its calls would mean something else. No note is fine.
             // A Linux program or a hand-assembled test has none.
             if p_type == PT_NOTE {
+                // A note past the bytes at hand may name a system image or a critical type: it is never skipped.
+                let (at, len) = (rd64(elf, ph + 8), rd64(elf, ph + 32));
+                if at.checked_add(len).is_none_or(|end| end > elf.len() as u64) {
+                    return Err(WalkReject::ProgramTable);
+                }
                 let note = abi_note(elf, ph, self.p.abi_note_type, self.p.abi_note_type_pre_v1);
                 if let Some(n) = note {
                     abi_served(n, self.p.abi).map_err(WalkReject::Abi)?;
@@ -1000,6 +1063,7 @@ impl<'a> SegWalk<'a> {
                     return Err(WalkReject::SysImage(SysImageRefusal::Overlap));
                 }
             }
+            check_align(rd64(elf, ph + 48), self.p.limits.page_size).map_err(WalkReject::Segment)?;
             let perms = seg_perms(flags);
             check_page_sharing(self.prev_seg_end, self.prev_perms, vaddr, perms, self.p.limits.page_size)
                 .map_err(WalkReject::Segment)?;
@@ -1242,6 +1306,72 @@ fn ph_at(elf: &[u8], hdr: ElfHeader, i: usize) -> Option<usize> {
     (ph.checked_add(56)? <= elf.len()).then_some(ph)
 }
 
+/// `p_type` of the GNU properties: one note of type [`NT_GNU_PROPERTY`].
+pub const PT_GNU_PROPERTY: u32 = 0x6474_e553;
+const NT_GNU_PROPERTY: u32 = 5;
+
+/// The property whose bit 0 says that every object of the image carries landing pads: the linker keeps only the bits all of them
+/// have (aarch64 BTI, x86_64 IBT, riscv64 unlabeled landing pads).
+const fn feature_1_and(machine: u16) -> u32 {
+    if machine == EM_X86_64 { 0xc000_0002 } else { 0xc000_0000 }
+}
+
+/// Did the linker mark the whole image as built with landing pads? `None` for properties that do not read: present, and outside
+/// `elf`, cut short or repeated.
+pub fn landing_pads(elf: &[u8], hdr: ElfHeader) -> Option<bool> {
+    let mut found = None;
+    for i in 0..hdr.phnum {
+        let ph = ph_at(elf, hdr, i)?;
+        if rd32(elf, ph) != PT_GNU_PROPERTY {
+            continue;
+        }
+        let (off, len) = (usize::try_from(rd64(elf, ph + 8)).ok()?, usize::try_from(rd64(elf, ph + 32)).ok()?);
+        let note = elf.get(off..off.checked_add(len)?)?;
+        if found.is_some() || note.len() < 16 || rd32(note, 0) != 4 || rd32(note, 8) != NT_GNU_PROPERTY || note[12..16] != *b"GNU\0" {
+            return None;
+        }
+        let mut props = note.get(16..16usize.checked_add(rd32(note, 4) as usize)?)?;
+        let mut pads = false;
+        while !props.is_empty() {
+            if props.len() < 8 {
+                return None;
+            }
+            let size = rd32(props, 4) as usize;
+            let data = props.get(8..8usize.checked_add(size)?)?;
+            if rd32(props, 0) == feature_1_and(rd16(elf, 18)) {
+                if size != 4 {
+                    return None;
+                }
+                pads = rd32(data, 0) & 1 != 0;
+            }
+            // Each property is padded to 8 bytes; the last one's padding may be left out.
+            props = props.get(8 + size.checked_next_multiple_of(8)?..).unwrap_or(&[]);
+        }
+        found = Some(pads);
+    }
+    Some(found.unwrap_or(false))
+}
+
+/// What the loader does with the text of an image, by its landing pads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadsVerdict {
+    Guard,
+    Plain,
+    /// The properties do not read, so they claim nothing: unguarded, and said so.
+    PlainUnread,
+    /// The same with Kconfig `ELF_REFUSE_BAD_PROPERTIES`.
+    Refuse,
+}
+
+pub fn pads_verdict(elf: &[u8], hdr: ElfHeader, refuse_unread: bool) -> PadsVerdict {
+    match landing_pads(elf, hdr) {
+        Some(true) => PadsVerdict::Guard,
+        Some(false) => PadsVerdict::Plain,
+        None if refuse_unread => PadsVerdict::Refuse,
+        None => PadsVerdict::PlainUnread,
+    }
+}
+
 /// No image has a `PT_INTERP`, and a native one is `ET_DYN` or `ET_EXEC`. Canaries: `elf-etype-canary` (any
 /// `e_type`), `foreign-interp-canary` (a foreign image may ask for a linker).
 pub fn check_native_layout(elf: &[u8], hdr: ElfHeader, native: bool) -> Result<(), RelocReject> {
@@ -1332,6 +1462,32 @@ impl RelroRange {
         }
         Ok((self.start.checked_add(delta).ok_or(RelocReject::Relro)?, self.end.checked_add(delta).ok_or(RelocReject::Relro)?))
     }
+}
+
+/// The longest run of whole pages that hold no file byte: a writable segment's pages past its last file byte, without those
+/// another segment or the sealed RELRO has a part in. `(0, 0)`: none.
+pub fn zero_run(elf: &[u8], file_len: usize, hdr: ElfHeader, p: ImageParams) -> (usize, usize) {
+    let relro = relro_range(elf, hdr, p.limits.page_size, true).ok().flatten();
+    let relro = relro.and_then(|r| r.placed(load_bias(elf, hdr, &p).ok()?).ok()).unwrap_or((0, 0));
+    let segments = || SegWalk::new(elf, file_len, hdr, p).map_while(Result::ok).enumerate();
+    let mut best = (0, 0);
+    for (i, s) in segments().filter(|(_, s)| seg_perms(s.flags) == SegPerms::ReadWrite) {
+        let filled = page_up(s.vaddr.saturating_add(s.filesz), p.limits.page_size);
+        let taken = segments().filter(|&(j, _)| j != i).map(|(_, o)| (o.range.va_start, o.range.va_end)).chain([relro]);
+        let run = taken.fold((filled, s.range.va_end), |(lo, hi), (from, to)| {
+            if from >= hi || to <= lo {
+                (lo, hi)
+            } else if from > lo {
+                (lo, from)
+            } else {
+                (to, hi)
+            }
+        });
+        if run.1.saturating_sub(run.0) > best.1 - best.0 {
+            best = run;
+        }
+    }
+    best
 }
 
 /// `[at, at + len)` sits in a writable `PT_LOAD` of `elf`.

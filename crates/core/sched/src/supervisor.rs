@@ -33,19 +33,7 @@ impl SupPolicy {
     pub(crate) fn charge_restart(
         &self, window: &mut [u64; SUP_BURST_MAX], window_n: &mut u8, now: u64,
     ) -> Option<u8> {
-        let n = *window_n as usize;
-        let kept = window[..n]
-            .iter()
-            .filter(|&&t| self.interval == u64::MAX || now.saturating_sub(t) < self.interval)
-            .count();
-        window.copy_within(n - kept..n, 0);
-        *window_n = kept as u8;
-        if kept >= self.burst_limit() {
-            return None;
-        }
-        window[kept] = now;
-        *window_n += 1;
-        Some(*window_n)
+        azos_common::window::charge(window, window_n, self.burst_limit(), self.interval, now)
     }
 }
 

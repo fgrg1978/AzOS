@@ -23,6 +23,7 @@ const INCOMPAT_LARGEDIR: u32 = 0x4000;
 /// `ea_inode` is read: extended attributes are not, so where their values live
 /// changes nothing here.
 const INCOMPAT_READ: u32 = INCOMPAT_FILETYPE
+    | INCOMPAT_RECOVER
     | INCOMPAT_EXTENTS
     | INCOMPAT_64BIT
     | INCOMPAT_FLEX_BG
@@ -86,6 +87,9 @@ pub struct Super {
     /// The seed every metadata checksum starts from.
     pub csum_seed: u32,
     pub uuid: [u8; 16],
+    /// The volume was not unmounted: its journal holds changes that may not be in place.
+    pub recover: bool,
+    pub journal_inum: u32,
 }
 
 impl Super {
@@ -95,16 +99,18 @@ impl Super {
             return Err(MountError::Geometry);
         }
         src.read_at(SB_OFFSET, &mut b).map_err(|_| MountError::Io)?;
+        Self::parse(&b, src.len())
+    }
+
+    /// The superblock in `b`, of a volume on a medium of `medium` bytes.
+    fn parse(b: &[u8; SB_BYTES], medium: u64) -> Result<Super, MountError> {
         // Fixed offsets inside a 1 KiB array: the reads below cannot miss.
-        let r16 = |o| le16(&b, o).unwrap_or(0);
-        let r32 = |o| le32(&b, o).unwrap_or(0);
+        let r16 = |o| le16(b, o).unwrap_or(0);
+        let r32 = |o| le32(b, o).unwrap_or(0);
         if r16(0x38) != MAGIC {
             return Err(MountError::BadMagic);
         }
         let features = Features { compat: r32(0x5C), incompat: r32(0x60), ro_compat: r32(0x64) };
-        if features.incompat & INCOMPAT_RECOVER != 0 {
-            return Err(MountError::NeedsRecovery);
-        }
         let unread = features.incompat & !INCOMPAT_READ;
         if unread != 0 {
             return Err(MountError::Incompat(unread));
@@ -155,7 +161,7 @@ impl Super {
         let blocks_per_group = r32(0x20);
         let inodes_per_group = r32(0x28);
         let bits = block_size * 8;
-        let medium_blocks = src.len() / block_size as u64;
+        let medium_blocks = medium / block_size as u64;
         if blocks_count == 0
             || blocks_count > medium_blocks
             || first_data_block as u64 >= blocks_count
@@ -195,6 +201,8 @@ impl Super {
             features,
             csum_seed,
             uuid,
+            recover: features.incompat & INCOMPAT_RECOVER != 0,
+            journal_inum: r32(0xE0),
         })
     }
 
@@ -216,6 +224,14 @@ impl Group {
 }
 
 impl<S: BlockSource> Volume<S> {
+    /// The superblock again, as the journal leaves it.
+    pub(crate) fn reread_super(&mut self) -> Result<Super, MountError> {
+        let bs = self.sb.block_size as u64;
+        let mut b = [0u8; SB_BYTES];
+        self.read_blocks(SB_OFFSET / bs, (SB_OFFSET % bs) as usize, &mut b).map_err(|_| MountError::Io)?;
+        Super::parse(&b, self.src.len())
+    }
+
     pub(crate) fn group(&mut self, g: u32) -> Result<Group, Error> {
         if g >= self.sb.groups {
             return Err(Corrupt::InodeRange.into());

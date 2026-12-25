@@ -50,6 +50,11 @@ class AbitestVerdict(unittest.TestCase):
             self.assertIn("ran %d checks" % ran, self.verdict(ran))
             self.assertIn("ran %d checks" % ran, self.verdict(ran, isa="arm"))
 
+    def test_a_seeded_pool_runs_four_more(self):
+        end = "[ABITEST] entropy pool: seeded on this boot\r\n[ABITEST] ALL PASSED"
+        for ran in range(self.want, self.want + 6):
+            self.assertEqual(self.verdict(ran, end) == "", ran == self.want + 4, ran)
+
     def test_no_failure_is_forgiven(self):
         self.assertIn("rdtime native", self.verdict(self.want, "[ABITEST] FAILED: 1 check(s)", "vdso flags bit 0: rdtime native"))
 

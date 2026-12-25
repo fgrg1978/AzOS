@@ -11,10 +11,14 @@ pub use azos_limits::{MAX_TASKS, MAX_CAPS_TOTAL};
 pub use crate::install::{deferred_allowed, FilledBy, InstallMode};
 use crate::placement::PlaceSpec;
 use crate::{AdmissionError, RowKind};
+use azos_crypto::key_handover::Rotation;
 
+mod grant_target;
 mod irq_thread;
+mod package;
 mod pressure;
 pub use irq_thread::{IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS};
+pub use package::{PackageKey, PACKAGE_CPU_WEIGHT_MAX};
 pub use pressure::{PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -355,7 +359,8 @@ pub struct CapSpec<'a> {
     /// the capability (`azos_caps::cap::caveat::OP_MASK`), so the holder of a
     /// right on an interface calls only the ops the row lists, whatever the
     /// right would otherwise reach. Only a grant of a kernel-hosted interface
-    /// carries one.
+    /// carries one, and a grant of a directory, where it is the `DirRights` a
+    /// [`CapPerms`] has no bit for ([`CapSpec::folder`]).
     pub ops: u64,
     /// `class = "actuator"` on a grant of an I2C or SPI device (`i2c.<bus>.<address>`,
     /// `spi.<bus>.<chip select>`): the device moves something in the world (a motor
@@ -395,11 +400,6 @@ impl<'a> CapSpec<'a> {
             ops: 0,
             actuator: false,
         }
-    }
-
-    /// Is this a grant of one I2C or SPI device (`i2c.<bus>.<address>`, `spi.<bus>.<chip select>`)?
-    pub fn is_bus_device(&self) -> bool {
-        self.kind == CapKind::Endpoint && bus_device_target(self.target.as_bytes())
     }
 
     /// The rights the minted capability carries: `perms`, plus `DELEGATE`
@@ -592,6 +592,10 @@ pub struct TaskSpec<'a> {
     /// scheduling class of its own. Consumed by `apply_principal`
     /// (`crates/core/syscall/src/topo_sched.rs`), at the spawn of the row.
     pub principal: Option<PrincipalKind>,
+    /// `requests_apart = true` in the row: the task keeps one socket request's data from the next, so a datagram on a
+    /// socket with no peer, or a new connection, starts its scope again outside an IPC request. Off, socket reads add to
+    /// the scope. Consumed by `apply_principal`.
+    pub requests_apart: bool,
     /// `security_boundary = true` in the row: the row's
     /// Domain is a security boundary, not only a grouping. Its memory and its
     /// authority are isolated from the other Domains by the hardware's
@@ -613,6 +617,8 @@ pub struct TaskSpec<'a> {
     /// declared. The scheduler's predictor barrier runs between Domains of
     /// different classes (`azos_sched::domain::set_trust`).
     pub trust_class: u8,
+    /// The signer whose package brought the row, its index plus one; 0 for a row of the topology's own. No key of a file.
+    pub package_of: u8,
     /// `cpu_weight = N` in the row, 1 to [`CPU_WEIGHT_MAX`]: how much CPU the row's Domain gets against the other fair work of a CPU,
     /// 100 being one task of the default priority, however many tasks it has. The Domains beneath it that declare none share it.
     /// 0 (absent): its tasks compete one by one (`azos_sched::domain::set_cpu_weight`).
@@ -643,6 +649,9 @@ pub struct TaskSpec<'a> {
     /// Domain that does not say so keeps its records on the machine. `false`
     /// unless declared.
     pub export_decisions: bool,
+    /// `sees_origin = true` in the row: an accept of the row's server says which launch the message acts for
+    /// (`MsgDesc::origin`). It attributes and never authorises. Without it the server reads 0, "not told".
+    pub sees_origin: bool,
     /// `nodump = true` in the row (format minor 18): a fault of the row's
     /// Domain, or of a Domain it creates, writes no crash dump and no core file.
     pub nodump: bool,
@@ -660,6 +669,9 @@ pub struct TaskSpec<'a> {
     /// ([`crate::builder::missing_boot_start`]). Only a row of platform code the
     /// component manager starts at boot may say it (rule `required-row-system`).
     pub required: bool,
+    /// `wide_va = true` in the row: an image that carries `azos_abi::WIDE_VA_NOTE_TYPE` gets user addresses past
+    /// `azos_abi::USER_VA_BITS`. Without the row's word the note changes nothing. `false` unless the row says so.
+    pub wide_va: bool,
 }
 
 /// Images that may carry `safe = true`: the name server and the log sink.
@@ -744,7 +756,7 @@ pub const fn foreign_row_may_hold(kind: CapKind) -> bool {
 pub const LX_SERVER_READS: &[&str] = &["entropy", "sensor", "clock", "time"];
 
 /// Is `target` one of [`LX_SERVER_READS`], spelled as the registry spells it
-/// (`azos_devif::parse_target`: `sensor.<n>` below `azos_devif::sensor::TYPES`)?
+/// (`azos_devif::parse_target`: `sensor.<n>` below `azos_devif::sensor::INSTANCES_MAX`)?
 #[cfg(feature = "foreign-drivers-lx")]
 pub fn lx_server_reads(target: &str) -> bool {
     azos_devif::parse_target(target).is_some_and(|(i, _)| LX_SERVER_READS.contains(&i.name))
@@ -761,7 +773,7 @@ pub fn lx_server_reads(target: &str) -> bool {
 #[cfg(feature = "foreign-drivers-lx")]
 fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
     match c.kind {
-        CapKind::Node => c.target.as_bytes().starts_with(b"/"),
+        CapKind::Node => c.is_folder(),
         CapKind::Endpoint => {
             !c.perms.contains(CapPerms::WRITE)
                 && lx_server_reads(c.target.as_str())
@@ -861,20 +873,24 @@ impl<'a> TaskSpec<'a> {
             isolated: false,
             kmem_kib: 0,
             principal: None,
+            requests_apart: false,
             security_boundary: false,
             partition_id: 0,
             time_protection: false,
             trust_class: 0,
+            package_of: 0,
             cpu_weight: 0,
             cpu_max_us: 0,
             cpu_period_us: 0,
             mem_pages_max: 0,
             auditor: false,
             export_decisions: false,
+            sees_origin: false,
             nodump: false,
             lazy: false,
             safe: false,
             required: false,
+            wide_va: false,
         }
     }
 
@@ -951,6 +967,10 @@ pub struct Topology<'a> {
     /// until a signed loader replaces `fill_default_minimal`, still has)
     /// no signature at all.
     operator_pubkey: [u8; 32],
+    /// `[storage] root`: a GPT GUID in on-disk byte order.
+    storage_root: Option<[u8; 16]>,
+    /// The change of key that brought it, when `[operator]` declares one.
+    operator_rotation: Option<Rotation>,
     /// `[pipeline.NAME]` sections of `CAPS.TOML`: the DMA pool
     /// each declared pipeline needs. The boot pool is the larger of their sum
     /// and the Kconfig floor ([`Topology::dma_pool_pages`]).
@@ -1058,6 +1078,8 @@ pub struct Topology<'a> {
     models: Table<ModelSpec<'a>, MAX_MODELS>,
     /// `[usb.NAME]` rows, in rule order.
     usbs: Table<UsbSpec<'a>, MAX_USB_RULES>,
+    /// `[sensor.NAME]` rows.
+    sensors: Table<SensorSpec<'a>, MAX_SENSORS>,
     /// `[irq_thread.CLASS]` rows.
     irq_threads: Table<IrqThreadSpec, MAX_IRQ_THREADS>,
     device_allows: Table<DeviceAllowSpec<'a>, MAX_DEVICE_ALLOW>,
@@ -1151,11 +1173,6 @@ pub const MAX_ROUTES: usize = azos_limits::TOPOLOGY_MAX_ROUTES;
 pub const MAX_FIREWALL_ROWS: usize = azos_limits::TOPOLOGY_MAX_FIREWALL_ROWS;
 const _: () = assert!(MAX_ROUTES <= u8::MAX as usize && MAX_FIREWALL_ROWS <= u8::MAX as usize, "kept in a u8");
 
-/// The highest partition number a row may name: the block layer's partition
-/// table holds 16 entries (`azos_drv_block::partition::MAX_PARTS`); partitions
-/// are numbered from 1, as in the `block.part.N` grant targets.
-pub const PARTITION_MAX: u8 = 16;
-
 /// `[degrade.NAME]` rows in one topology: one per level below
 /// [`Envelope::Full`], so three.
 pub const MAX_DEGRADE_ROWS: usize = 3;
@@ -1239,7 +1256,12 @@ pub struct SignerSpec<'a> {
     pub auditor: bool,
     warrants_start: u32,
     warrants_count: u32,
+    classes_start: u32,
+    classes_count: u32,
 }
+
+/// The class of a row that names none, and the only one of a signer that names none.
+pub const DEFAULT_CLASS: &[u8] = b"best_effort";
 
 impl<'a> SignerSpec<'a> {
     /// Construct an empty placeholder.
@@ -1252,6 +1274,8 @@ impl<'a> SignerSpec<'a> {
             auditor: false,
             warrants_start: 0,
             warrants_count: 0,
+            classes_start: 0,
+            classes_count: 0,
         }
     }
 }
@@ -1386,6 +1410,11 @@ pub const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool {
     !matches!((axis, fallback), (Axis::Gravity, LeaseFallback::Coast))
 }
 
+/// The largest `irq.vectors`: the entries an MSI-X table can have.
+pub const DEVICE_VECTORS_MAX: u16 = 2048;
+/// What a function has with no `irq.vectors`: one, as it would have one line.
+pub const DEVICE_VECTORS_DEFAULT: u16 = 1;
+
 /// One `[device.NAME]` row: a selector for hardware the
 /// bus detects and what the topology says about it.
 #[derive(Clone, Copy, Debug)]
@@ -1399,6 +1428,9 @@ pub struct DeviceSpec<'a> {
     /// `driver`: the native driver to bind instead of the table's choice;
     /// empty for none.
     pub driver: MaybeStr<'a>,
+    /// `irq.vectors = N`: how many MSI-X vectors, from the first of its table, the ring-3 driver of a function of this row may
+    /// bind. `None`: not said ([`Topology::vector_ceiling`]).
+    pub irq_vectors: Option<u16>,
     /// `safe_state = "<op>"`: the operation of the device's
     /// interface that drives it to its safe state (a wheel: `coast`, `stop` or
     /// `brake`; 1 to 24 bytes of `[A-Za-z0-9_-]`). When a commit deadline
@@ -1441,6 +1473,7 @@ impl<'a> DeviceSpec<'a> {
             select: MaybeStr::from_bytes(&[]),
             admit: true,
             driver: MaybeStr::from_bytes(&[]),
+            irq_vectors: None,
             safe_state: MaybeStr::from_bytes(&[]),
             commit_ns: 0,
             compensate: MaybeStr::from_bytes(&[]),
@@ -1746,9 +1779,10 @@ impl ClockSpec {
 pub struct SwapSpec<'a> {
     /// Row name, unique in the topology.
     pub name: MaybeStr<'a>,
-    /// `partition = N`: 1 to [`PARTITION_MAX`], used by this row only; 0 when
-    /// `volume` is set.
-    pub partition: u8,
+    /// `partition = "gpt:<GUID>"`: the partition with that GPT GUID, on
+    /// whichever disk it is, as on the medium. No other swap or volume row
+    /// names it. Zeros when `volume` is set.
+    pub partition: [u8; 16],
     /// `volume = "NAME"`: the `[volume.NAME]` row whose extents hold the area
     /// ([`Topology::swap_volume`]); empty for the partition form.
     pub volume: MaybeStr<'a>,
@@ -1757,7 +1791,7 @@ pub struct SwapSpec<'a> {
 impl<'a> SwapSpec<'a> {
     /// An empty placeholder.
     pub const fn empty() -> Self {
-        Self { name: MaybeStr::from_bytes(&[]), partition: 0, volume: MaybeStr::from_bytes(&[]) }
+        Self { name: MaybeStr::from_bytes(&[]), partition: [0; 16], volume: MaybeStr::from_bytes(&[]) }
     }
 }
 
@@ -1851,8 +1885,8 @@ impl<'a> LoginSpec<'a> {
 pub struct VolumeSpec<'a> {
     /// Row name, unique in the topology.
     pub name: MaybeStr<'a>,
-    /// `partition = N`: 1 to [`PARTITION_MAX`]; used by this row only.
-    pub partition: u8,
+    /// `partition = "gpt:<GUID>"`, as in [`SwapSpec`]; used by this row only.
+    pub partition: [u8; 16],
     /// `mount = "/path"`: absolute, no trailing slash, no empty, `.` or `..`
     /// component, at most `MAX_TARGET_LEN` bytes, never `/` itself nor `/fat`
     /// (the boot volume) or anything beneath it; unique among the rows.
@@ -1889,7 +1923,7 @@ impl<'a> VolumeSpec<'a> {
     pub const fn empty() -> Self {
         Self {
             name: MaybeStr::from_bytes(&[]),
-            partition: 0,
+            partition: [0; 16],
             mount: MaybeStr::from_bytes(&[]),
             read_only: false,
             aead: false,
@@ -2485,7 +2519,7 @@ word_enum! {
         /// Deleting stored data.
         Delete = "delete",
         /// Asking for real-time time: a deadline reservation (`rt::reserve`),
-        /// bounded by the share of a hart one reservation may take.
+        /// bounded by the share of a hart a Domain's tasks may have booked together.
         RtTime = "rt_time",
         /// Capturing audio: opening a `Sound` capture stream (`azos_devif::sound`).
         Mic = "mic",
@@ -2542,6 +2576,9 @@ word_enum! {
         Deny = "deny",
     }
 }
+
+mod sensor;
+pub use sensor::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, SHUNT_DROP_UV};
 
 /// A fixed table of at most `N` rows, `N` at most 255.
 #[derive(Clone, Copy)]
@@ -2627,6 +2664,8 @@ table_limits! {
     MAX_MODELS = TOPOLOGY_MAX_MODELS;
     /// `[usb.NAME]` rows (Kconfig `TOPOLOGY_MAX_USB_RULES`).
     MAX_USB_RULES = TOPOLOGY_MAX_USB_RULES;
+    /// `[sensor.NAME]` rows (Kconfig `TOPOLOGY_MAX_SENSORS`).
+    MAX_SENSORS = TOPOLOGY_MAX_SENSORS;
     /// Devices one guest row may pass through (Kconfig
     /// `TOPOLOGY_GUEST_PASSTHROUGH`).
     GUEST_PASSTHROUGH = TOPOLOGY_GUEST_PASSTHROUGH;
@@ -3165,6 +3204,25 @@ impl<'a> ModelSpec<'a> {
     }
 }
 
+/// Longest [`UsbSpec::hc`].
+pub const USB_CONTROLLER_MAX: usize = 47;
+
+/// Does `at` say where a USB controller is, in the one spelling the kernel writes? Its registers, `mmio:0x1f00200000`, or the way
+/// to its PCI function from bus 0, `pci:02.0/00.0`: device and function of each bridge and of the controller, in hex. A bus number
+/// says nothing here: firmware gives it, and one more card changes it.
+pub fn usb_controller_ok(at: &[u8]) -> bool {
+    let hex = |b: &u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    if at.len() > USB_CONTROLLER_MAX {
+        return false;
+    }
+    if let Some(base) = at.strip_prefix(b"mmio:0x") {
+        return (1..=16).contains(&base.len()) && base[0] != b'0' && base.iter().all(hex);
+    }
+    at.strip_prefix(b"pci:").is_some_and(|path| {
+        path.split(|&b| b == b'/').all(|step| matches!(step, [b'0' | b'1', d, b'.', b'0'..=b'7'] if hex(d)))
+    })
+}
+
 /// One `[usb.NAME]` row: whether a USB interface may bind
 /// a driver. Rows are tried in file order and the first match wins; a row with
 /// no selector matches every interface and ends the list. An interface no row
@@ -3187,24 +3245,29 @@ pub struct UsbSpec<'a> {
     /// `port`: the root port (1-based) the device hangs below, if the row
     /// selects one: the physical port of an on-board device.
     pub port: Option<u8>,
+    /// `hc`: the USB controller, by where it is ([`usb_controller_ok`]), if the row selects one. A `port` without it is a port of the
+    /// first controller. Empty for none.
+    pub hc: MaybeStr<'a>,
     /// `authorize`: what happens to a device the row matches.
     pub authorize: UsbAuthorize,
+    /// `transport = "bulk-only"`: a disk behind a bridge whose USB Attached SCSI is known to be bad is never driven by it.
+    pub bulk_only: bool,
 }
 
 impl<'a> UsbSpec<'a> {
     /// An empty placeholder.
     pub const fn empty() -> Self {
-        Self { name: MaybeStr::from_bytes(&[]), vid: None, pid: None, class: None, port: None, authorize: UsbAuthorize::Allow }
+        Self { name: MaybeStr::from_bytes(&[]), vid: None, pid: None, class: None, port: None, hc: MaybeStr::from_bytes(&[]), authorize: UsbAuthorize::Allow, bulk_only: false }
     }
 
     /// Does the row match every device?
     pub const fn is_catch_all(&self) -> bool {
-        self.vid.is_none() && self.class.is_none() && self.port.is_none()
+        self.vid.is_none() && self.class.is_none() && self.port.is_none() && self.hc.is_empty()
     }
 
     /// Do `self` and `o` select the same devices?
     fn same_selector(&self, o: &Self) -> bool {
-        self.vid == o.vid && self.pid == o.pid && self.class == o.class && self.port == o.port
+        self.vid == o.vid && self.pid == o.pid && self.class == o.class && self.port == o.port && self.hc == o.hc
     }
 }
 
@@ -3821,13 +3884,13 @@ impl<'a> Topology<'a> {
         self.usbs.as_slice()
     }
 
-    /// What the `[usb.NAME]` rows decide for a device: the first row that
-    /// matches, or [`UsbAuthorize::Deny`] when none does.
+    /// What the `[usb.NAME]` rows decide for a device on the first controller, wherever that is: the first row that
+    /// matches, or [`UsbAuthorize::Deny`] when none does. A row with an `hc` is of a controller this does not know.
     pub fn usb_decision(&self, port: u8, vid: u16, pid: u16, class: u8) -> UsbAuthorize {
         self.usb_rules()
             .iter()
             .find(|r| {
-                (cfg!(feature = "usb-port-ignored-canary") || r.port.is_none_or(|n| n == port)) && r.vid.is_none_or(|v| v == vid) && r.pid.is_none_or(|p| p == pid) && r.class.is_none_or(|c| c == class)
+                r.hc.is_empty() && (cfg!(feature = "usb-port-ignored-canary") || r.port.is_none_or(|n| n == port)) && r.vid.is_none_or(|v| v == vid) && r.pid.is_none_or(|p| p == pid) && r.class.is_none_or(|c| c == class)
             })
             .map_or(UsbAuthorize::Deny, |r| r.authorize)
     }
@@ -3835,9 +3898,13 @@ impl<'a> Topology<'a> {
     /// Append a `[usb.NAME]` row. `Err(DuplicateRow(Usb))` for a repeated name,
     /// a row that an earlier one with the same selector or a catch-all makes
     /// unreachable, or a full table; `Err(BadRow(Usb))` for a name outside the
-    /// endpoint alphabet, a `pid` without a `vid` or `port = 0`.
+    /// endpoint alphabet, a `pid` without a `vid`, `port = 0`, an `hc` [`usb_controller_ok`] refuses, or a `transport`
+    /// on a row that refuses the device or names no `vid`.
     pub fn push_usb(&mut self, spec: UsbSpec<'a>) -> Result<(), AdmissionError> {
-        if !import_name_ok(spec.name.as_bytes()) || (spec.pid.is_some() && spec.vid.is_none()) || spec.port == Some(0) {
+        if !import_name_ok(spec.name.as_bytes()) || (spec.pid.is_some() && spec.vid.is_none()) || spec.port == Some(0)
+            || !(spec.hc.is_empty() || usb_controller_ok(spec.hc.as_bytes()))
+            || spec.bulk_only && (spec.authorize != UsbAuthorize::Allow || spec.vid.is_none())
+        {
             return Err(AdmissionError::BadRow(RowKind::Usb));
         }
         if self.usb_rules().iter().any(|r| r.name == spec.name || r.is_catch_all() || r.same_selector(&spec))
@@ -3897,6 +3964,8 @@ impl<'a> Topology<'a> {
             caps_pool_len: 0,
             sched_config: SchedConfig::DEFAULT,
             operator_pubkey: [0u8; 32],
+            storage_root: None,
+            operator_rotation: None,
             pipelines: [PipelineSpec::empty(); MAX_PIPELINES],
             pipelines_len: 0,
             fills: [(0, TaskSpec::empty()); FILLS_MAX],
@@ -3955,6 +4024,7 @@ impl<'a> Topology<'a> {
             nics: Table::new(NicSpec::empty()),
             models: Table::new(ModelSpec::empty()),
             usbs: Table::new(UsbSpec::empty()),
+            sensors: Table::new(SensorSpec::EMPTY),
             irq_threads: Table::new(IrqThreadSpec::EMPTY),
             device_allows: Table::new(DeviceAllowSpec::empty()),
             #[cfg(feature = "energy")]
@@ -3971,7 +4041,7 @@ impl<'a> Topology<'a> {
         // No `..`: a field added to `Topology` does not compile until it is reset here.
         let Topology {
             classes: _, classes_len, tasks: _, tasks_len, caps_pool: _, caps_pool_len,
-            sched_config, operator_pubkey, pipelines: _, pipelines_len, fills: _, fills_len, imports_pool: _,
+            sched_config, operator_pubkey, operator_rotation, storage_root, pipelines: _, pipelines_len, fills: _, fills_len, imports_pool: _,
             imports_pool_len, devices: _, devices_len, signers: _, signers_len,
             warrants_pool: _, warrants_pool_len, exports_pool: _, exports_pool_len,
             peers: _, peers_len, policies: _, policies_len, livepatches: _, livepatches_len,
@@ -3979,7 +4049,7 @@ impl<'a> Topology<'a> {
             erased_logins: _, erased_logins_len, parsed, volumes: _, volumes_len, guests: _, guests_len, routes: _, routes_len,
             firewalls: _, firewalls_len, tsns, fieldbuses, audios, displays, users, keys,
             mission, pressure, geofence, boot_chain, islands, activities, wakes, closures, numas,
-            envelopes, rtc, nics, models, usbs, irq_threads, device_allows,
+            envelopes, rtc, nics, models, usbs, sensors, irq_threads, device_allows,
             #[cfg(feature = "energy")]
             energy,
         } = self;
@@ -3993,6 +4063,8 @@ impl<'a> Topology<'a> {
         *peers_len = 0;
         *sched_config = SchedConfig::DEFAULT;
         *operator_pubkey = [0u8; 32];
+        *storage_root = None;
+        *operator_rotation = None;
         *pipelines_len = 0;
         *fills_len = 0;
         *devices_len = 0;
@@ -4029,6 +4101,7 @@ impl<'a> Topology<'a> {
         nics.clear();
         models.clear();
         usbs.clear();
+        sensors.clear();
         irq_threads.clear();
         device_allows.clear();
         #[cfg(feature = "energy")]
@@ -4158,6 +4231,16 @@ impl<'a> Topology<'a> {
         &self.devices[..self.devices_len as usize]
     }
 
+    /// The most MSI-X vectors the ring-3 driver of a function may bind, the first of its table: the lowest `irq.vectors` of the
+    /// rows whose selector `matches` it, [`DEVICE_VECTORS_DEFAULT`] when none says.
+    pub fn vector_ceiling(&self, matches: impl Fn(&azos_hwbus_match::Pattern<'_>) -> bool) -> u16 {
+        self.devices().iter()
+            .filter(|d| azos_hwbus_match::Pattern::parse(d.select.as_str()).is_some_and(|p| matches(&p)))
+            .filter_map(|d| d.irq_vectors)
+            .min()
+            .unwrap_or(DEVICE_VECTORS_DEFAULT)
+    }
+
     /// Append a `[device.NAME]` row. `Err(DuplicateDevice)` for a repeated
     /// name or a full table; `Err(BadDevice)` for a selector the hardware bus
     /// cannot read, a driver name that is empty-but-present or too long, an
@@ -4175,6 +4258,7 @@ impl<'a> Topology<'a> {
             // commit time and nothing to compensate.
             || (!spec.admit
                 && (!spec.safe_state.is_empty()
+                    || spec.irq_vectors.is_some()
                     || spec.commit_ns != 0
                     || !spec.compensate.is_empty()
                     || spec.max_age_us != 0
@@ -4412,9 +4496,17 @@ impl<'a> Topology<'a> {
         Ok(())
     }
 
-    /// Does a swap or volume row already use partition `n`?
-    fn partition_taken(&self, n: u8) -> bool {
-        self.swaps().iter().any(|s| s.partition == n) || self.volumes().iter().any(|v| v.partition == n)
+    /// Does a swap or volume row already use partition `guid`?
+    fn partition_taken(&self, guid: &[u8; 16]) -> bool {
+        self.swaps().iter().any(|s| s.partition == *guid) || self.volumes().iter().any(|v| v.partition == *guid)
+    }
+
+    /// Does a signed row use the partition `guid`: swap, a volume, the root, or a grant of `block.gpt.<GUID>`?
+    pub fn uses_partition(&self, guid: &[u8; 16]) -> bool {
+        let granted = |c: &CapSpec<'_>| c.target.as_bytes().strip_prefix(b"block.gpt.").and_then(crate::guid_from_text) == Some(*guid);
+        self.partition_taken(guid)
+            || self.storage_root == Some(*guid)
+            || self.tasks().iter().any(|t| self.caps_of(t).iter().any(granted))
     }
 
     /// Borrow the declared `[swap.NAME]` rows, in file order.
@@ -4425,22 +4517,21 @@ impl<'a> Topology<'a> {
     /// Append a `[swap.NAME]` row. `Err(DuplicateRow(Swap))` for a repeated
     /// name, a partition another swap or volume row uses, a volume another
     /// swap row names, or a full table; `Err(BadRow(Swap))` for a name outside
-    /// the endpoint alphabet, not exactly one of `partition` and `volume`, or
-    /// a partition outside 1..=[`PARTITION_MAX`]. The volume row itself is
-    /// checked by `admission_check`, which sees the whole file.
+    /// the endpoint alphabet, or not exactly one of `partition` and `volume`.
+    /// The volume row itself is checked by `admission_check`, which sees the
+    /// whole file.
     pub fn push_swap(&mut self, spec: SwapSpec<'a>) -> Result<(), AdmissionError> {
         let on_volume = !spec.volume.as_bytes().is_empty();
-        let form_ok = if on_volume {
-            spec.partition == 0 && import_name_ok(spec.volume.as_bytes())
-        } else {
-            (1..=PARTITION_MAX).contains(&spec.partition)
-        };
-        if !import_name_ok(spec.name.as_bytes()) || !form_ok {
+        let on_partition = spec.partition != [0; 16];
+        if !import_name_ok(spec.name.as_bytes())
+            || on_volume == on_partition
+            || (on_volume && !import_name_ok(spec.volume.as_bytes()))
+        {
             return Err(AdmissionError::BadRow(RowKind::Swap));
         }
         if self.swaps_len as usize >= MAX_SWAPS
             || self.swaps().iter().any(|s| s.name == spec.name || (on_volume && s.volume == spec.volume))
-            || (!on_volume && self.partition_taken(spec.partition))
+            || (on_partition && self.partition_taken(&spec.partition))
         {
             return Err(AdmissionError::DuplicateRow(RowKind::Swap));
         }
@@ -4527,14 +4618,14 @@ impl<'a> Topology<'a> {
     /// Append a `[volume.NAME]` row. `Err(DuplicateRow(Volume))` for a
     /// repeated name or mount point, a partition another swap or volume row
     /// uses, or a full table; `Err(BadRow(Volume))` for a name outside the
-    /// endpoint alphabet, a partition outside 1..=[`PARTITION_MAX`], a mount
+    /// endpoint alphabet, the all-zero partition GUID, a mount
     /// point [`mount_path_ok`] refuses, an all-zero `verity_root`, a
     /// `verity_root` on a volume that is not read-only, or an ext4 row that is
     /// not read-only or asks for `aead` or `verity_root` (azvol's own).
     pub fn push_volume(&mut self, spec: VolumeSpec<'a>) -> Result<(), AdmissionError> {
         let ext4_bad = spec.format == VolumeFormat::Ext4 && (!spec.read_only || spec.aead || spec.verity_root.is_some());
         if !import_name_ok(spec.name.as_bytes())
-            || !(1..=PARTITION_MAX).contains(&spec.partition)
+            || spec.partition == [0; 16]
             || !mount_path_ok(spec.mount.as_bytes())
             || spec.verity_root == Some([0u8; 32])
             || (spec.verity_root.is_some() && !spec.read_only)
@@ -4544,7 +4635,7 @@ impl<'a> Topology<'a> {
         }
         if self.volumes_len as usize >= MAX_VOLUMES
             || self.volumes().iter().any(|v| v.name == spec.name || v.mount == spec.mount)
-            || self.partition_taken(spec.partition)
+            || self.partition_taken(&spec.partition)
         {
             return Err(AdmissionError::DuplicateRow(RowKind::Volume));
         }
@@ -4624,10 +4715,32 @@ impl<'a> Topology<'a> {
         self.operator_pubkey != [0u8; 32]
     }
 
+    /// The partition `[storage] root` signs these files for, a GPT GUID in
+    /// on-disk byte order. The boot checks it and never searches by it.
+    #[inline]
+    pub fn storage_root(&self) -> Option<[u8; 16]> {
+        self.storage_root
+    }
+
+    /// Set by the parser for `[storage] root`.
+    pub fn set_storage_root(&mut self, guid: [u8; 16]) {
+        self.storage_root = Some(guid);
+    }
+
     /// Set the operator public key (called by the parser when `CAPS.TOML`
     /// declares an `[operator]` section).
     pub fn set_operator_pubkey(&mut self, key: [u8; 32]) {
         self.operator_pubkey = key;
+    }
+
+    /// The change of key `[operator]` declares. Parsed, not judged: `azos_actuation::operator_rotation` does that.
+    pub fn operator_rotation(&self) -> Option<&Rotation> {
+        self.operator_rotation.as_ref()
+    }
+
+    /// Set by the parser with the key.
+    pub fn set_operator_rotation(&mut self, rotation: Option<Rotation>) {
+        self.operator_rotation = rotation;
     }
 
     /// Number of classes parsed.
@@ -4695,6 +4808,21 @@ impl<'a> Topology<'a> {
         &self.warrants_pool[start..start + s.warrants_count as usize]
     }
 
+    /// The classes signer `s` lists (`classes`); empty when it lists none.
+    pub fn classes_of(&self, s: &SignerSpec<'a>) -> &[MaybeStr<'a>] {
+        let start = s.classes_start as usize;
+        &self.warrants_pool[start..start + s.classes_count as usize]
+    }
+
+    /// May a row of signer `s`'s packages be of class `class`: one it lists, or [`DEFAULT_CLASS`] alone when it lists none?
+    pub fn signer_covers_class(&self, s: &SignerSpec<'a>, class: &MaybeStr<'_>) -> bool {
+        let listed = self.classes_of(s);
+        if listed.is_empty() {
+            return class.as_bytes() == DEFAULT_CLASS;
+        }
+        listed.iter().any(|c| c.as_bytes() == class.as_bytes())
+    }
+
     /// Does a ceiling of signer `s` cover grant `c`: an entry whose kind word
     /// is the grant's and whose prefix starts the grant's target?
     pub fn signer_covers(&self, s: &SignerSpec<'a>, c: &CapSpec<'_>) -> bool {
@@ -4720,7 +4848,8 @@ impl<'a> Topology<'a> {
     /// Declare a package signer. Refused (`TooManySigners`, `BadSigner`) and
     /// nothing recorded for a full table or pool, a name or key id already
     /// declared, an entry that is not `kind:prefix` with a kind a grant can
-    /// have, or a signer with no frame ceiling.
+    /// have, a signer with no frame ceiling, or the TEST key in a build that
+    /// does not trust it ([`crate::test_signer`]).
     pub fn push_signer(
         &mut self,
         name: MaybeStr<'a>,
@@ -4739,6 +4868,7 @@ impl<'a> Topology<'a> {
             // to take another's slot.
             || self.signers().iter().any(|s| s.name == name || same_index_slot(&s.key_id, &key_id))
             || !warrants.iter().all(|w| warrant_ok(w.as_bytes()))
+            || !crate::test_signer::allowed(&key_id, crate::test_signer::key_id_of_test(), crate::test_signer::TRUSTED)
         {
             return Err(AdmissionError::BadSigner);
         }
@@ -4753,6 +4883,8 @@ impl<'a> Topology<'a> {
             auditor: false,
             warrants_start: start as u32,
             warrants_count: warrants.len() as u32,
+            classes_start: 0,
+            classes_count: 0,
         };
         self.signers_len += 1;
         Ok(())
@@ -5065,28 +5197,25 @@ impl<'a> Topology<'a> {
         caps: &[CapSpec<'a>],
         profile: crate::deadline::SchedProfile,
     ) -> Result<(), AdmissionError> {
-        self.push_task_row(name, class_name, priority, caps, profile, false)
+        if let Some(open) = self.open_caps().get_mut(..caps.len()) {
+            open.copy_from_slice(caps);
+        }
+        self.push_open_task(name, class_name, priority, caps.len(), profile, false)
     }
 
-    /// [`push_task_profiled`](Self::push_task_profiled) for a row that carries the name of a deferred
-    /// row and takes its place at [`Topology::finish_fill`]: the repeated name is not refused here.
-    pub fn push_task_filling(
+    /// The free end of the pool: where the capabilities of the row to push next are written.
+    pub(crate) fn open_caps(&mut self) -> &mut [CapSpec<'a>] {
+        &mut self.caps_pool[self.caps_pool_len..]
+    }
+
+    /// Push a row whose `caps` capabilities are the first of [`open_caps`](Self::open_caps). `filling`: it carries the name of a
+    /// deferred row and takes its place at [`Topology::finish_fill`], so the repeated name is not refused here.
+    pub(crate) fn push_open_task(
         &mut self,
         name: MaybeStr<'a>,
         class_name: MaybeStr<'a>,
         priority: u8,
-        caps: &[CapSpec<'a>],
-        profile: crate::deadline::SchedProfile,
-    ) -> Result<(), AdmissionError> {
-        self.push_task_row(name, class_name, priority, caps, profile, true)
-    }
-
-    fn push_task_row(
-        &mut self,
-        name: MaybeStr<'a>,
-        class_name: MaybeStr<'a>,
-        priority: u8,
-        caps: &[CapSpec<'a>],
+        caps: usize,
         profile: crate::deadline::SchedProfile,
         filling: bool,
     ) -> Result<(), AdmissionError> {
@@ -5096,28 +5225,27 @@ impl<'a> Topology<'a> {
         if !filling && self.find_task(&name).is_some() {
             return Err(AdmissionError::DuplicateTask);
         }
-        let new_pool_len = self.caps_pool_len + caps.len();
+        let new_pool_len = self.caps_pool_len + caps;
         if new_pool_len > MAX_CAPS_TOTAL {
             return Err(AdmissionError::TooManyCaps);
         }
         // `caps_start` is a u32 in `TaskSpec`; the assert above the struct
         // keeps every pool index representable, so this cast cannot truncate.
         let caps_start = self.caps_pool_len as u32;
-        for (i, c) in caps.iter().enumerate() {
-            if matches!(c.kind, CapKind::Null) {
-                return Err(AdmissionError::UnknownCapKind);
-            }
-            self.caps_pool[caps_start as usize + i] = *c;
+        let row = &self.caps_pool[self.caps_pool_len..new_pool_len];
+        if row.iter().any(|c| matches!(c.kind, CapKind::Null)) {
+            return Err(AdmissionError::UnknownCapKind);
         }
+        let kernel_proxy = row.iter().any(crate::builder::serves_kernel_proxy);
         self.caps_pool_len = new_pool_len;
         self.tasks[self.tasks_len as usize] = TaskSpec {
             name,
             class_name,
             priority,
             caps_start,
-            caps_count: caps.len() as u32,
+            caps_count: caps as u32,
             profile,
-            kernel_proxy: caps.iter().any(crate::builder::serves_kernel_proxy),
+            kernel_proxy,
             // No limit unless the row says otherwise — see
             // `set_last_task_mem_pages`, which is how every caller declares
             // one without this function growing a seventh parameter it would
@@ -5157,6 +5285,7 @@ impl<'a> Topology<'a> {
             // The class's principal unless the row declares one
             // (`set_last_task_principal`).
             principal: None,
+            requests_apart: false,
             // No Linux class unless the row declares one
             // (`set_last_task_lx_class`).
             #[cfg(feature = "foreign-drivers-lx")]
@@ -5196,6 +5325,7 @@ impl<'a> Topology<'a> {
             partition_id: 0,
             time_protection: false,
             trust_class: 0,
+            package_of: 0,
             cpu_weight: 0,
             cpu_max_us: 0,
             cpu_period_us: 0,
@@ -5205,12 +5335,14 @@ impl<'a> Topology<'a> {
             auditor: false,
             // No record leaves the machine unless the row says so.
             export_decisions: false,
+            sees_origin: false,
             nodump: false,
             // Started at boot as `start` says, unless the row says
             // `start = "lazy"` (`set_last_task_lazy`).
             lazy: false,
             safe: false,
             required: false,
+            wide_va: false,
         };
         self.tasks_len += 1;
         Ok(())
@@ -5386,6 +5518,21 @@ impl<'a> Topology<'a> {
         true
     }
 
+    /// Let the most recently pushed task keep its socket requests apart
+    /// ([`TaskSpec::requests_apart`]). `false` when no task has been pushed.
+    pub fn set_last_task_requests_apart(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].requests_apart = on;
+        true
+    }
+
+    /// Does the row named `name` say `requests_apart = true` ([`TaskSpec::requests_apart`])? `false` for a name no row has.
+    pub fn row_requests_apart(&self, name: &[u8]) -> bool {
+        self.tasks().iter().any(|t| t.requests_apart && t.name.as_bytes() == name)
+    }
+
     /// The principal the row named `name` declares for itself
     /// ([`TaskSpec::principal`]); `None` for a row that declares none and for a
     /// name no row has.
@@ -5457,21 +5604,13 @@ impl<'a> Topology<'a> {
     /// Run the most recently pushed task in observe-only mode
     /// ([`TaskSpec::shadow`]). `false` when no task has been pushed.
     pub fn set_last_task_shadow(&mut self, on: bool) -> bool {
-        if self.tasks_len == 0 {
-            return false;
-        }
-        self.tasks[self.tasks_len as usize - 1].shadow = on;
-        true
+        self.last_task().map(|t| t.shadow = on).is_some()
     }
 
     /// Let the most recently pushed task be lent a directory
     /// ([`TaskSpec::receives_dir`]). `false` when no task has been pushed.
     pub fn set_last_task_receives_dir(&mut self, on: bool) -> bool {
-        if self.tasks_len == 0 {
-            return false;
-        }
-        self.tasks[self.tasks_len as usize - 1].receives_dir = on;
-        true
+        self.last_task().map(|t| t.receives_dir = on).is_some()
     }
 
     /// Declare the most recently pushed task a periodic actuator ([`TaskSpec::periodic`]). Refused for a zero period,
@@ -5678,11 +5817,13 @@ impl<'a> Topology<'a> {
     /// Make the most recently pushed task one a confirmed boot needs
     /// ([`TaskSpec::required`]). `false` when no task has been pushed.
     pub fn set_last_task_required(&mut self, on: bool) -> bool {
-        if self.tasks_len == 0 {
-            return false;
-        }
-        self.tasks[self.tasks_len as usize - 1].required = on;
-        true
+        self.last_task().map(|t| t.required = on).is_some()
+    }
+
+    /// Let the most recently pushed task's image take wide addresses ([`TaskSpec::wide_va`]). `false` when no task has
+    /// been pushed.
+    pub fn set_last_task_wide_va(&mut self, on: bool) -> bool {
+        self.last_task().map(|t| t.wide_va = on).is_some()
     }
 
     /// Give the most recently pushed task the auditor role
@@ -5698,22 +5839,25 @@ impl<'a> Topology<'a> {
     /// Set whether the most recently pushed task's Domain and its descendants
     /// suppress crash dumps and core files. `false` when no task has been pushed.
     pub fn set_last_task_nodump(&mut self, on: bool) -> bool {
-        if self.tasks_len == 0 {
-            return false;
-        }
-        self.tasks[self.tasks_len as usize - 1].nodump = on;
-        true
+        self.last_task().map(|t| t.nodump = on).is_some()
+    }
+
+    /// The most recently pushed task.
+    fn last_task(&mut self) -> Option<&mut TaskSpec<'a>> {
+        self.tasks.get_mut((self.tasks_len as usize).checked_sub(1)?)
+    }
+
+    /// Let the most recently pushed task's server be told whose work a message is ([`TaskSpec::sees_origin`]). `false` when no task has
+    /// been pushed.
+    pub fn set_last_task_sees_origin(&mut self, on: bool) -> bool {
+        self.last_task().map(|t| t.sees_origin = on).is_some()
     }
 
     /// Let the decision records of the most recently pushed task's Domain be
     /// exported ([`TaskSpec::export_decisions`]). `false` when no task has
     /// been pushed.
     pub fn set_last_task_export_decisions(&mut self, on: bool) -> bool {
-        if self.tasks_len == 0 {
-            return false;
-        }
-        self.tasks[self.tasks_len as usize - 1].export_decisions = on;
-        true
+        self.last_task().map(|t| t.export_decisions = on).is_some()
     }
 
     /// Certify the auditors of the most recently pushed signer
@@ -5724,6 +5868,22 @@ impl<'a> Topology<'a> {
         }
         self.signers[self.signers_len as usize - 1].auditor = on;
         true
+    }
+
+    /// Set the classes of the most recently pushed signer ([`Topology::classes_of`]); they take entries of the warrant pool.
+    /// `Err` and nothing recorded for no signer or an empty name (`BadSigner`), or a full pool (`TooManySigners`).
+    pub fn set_last_signer_classes(&mut self, classes: &[MaybeStr<'a>]) -> Result<(), AdmissionError> {
+        if self.signers_len == 0 || classes.iter().any(|c| c.is_empty()) {
+            return Err(AdmissionError::BadSigner);
+        }
+        let start = self.warrants_pool_len;
+        let end = start + classes.len();
+        self.warrants_pool.get_mut(start..end).ok_or(AdmissionError::TooManySigners)?.copy_from_slice(classes);
+        self.warrants_pool_len = end;
+        let signer = &mut self.signers[self.signers_len as usize - 1];
+        signer.classes_start = start as u32;
+        signer.classes_count = classes.len() as u32;
+        Ok(())
     }
 
     /// Declare how far requests may grow the most recently pushed task's budget
@@ -5880,6 +6040,12 @@ impl<'a> Topology<'a> {
         for task in self.tasks() {
             if self.find_class(&task.class_name).is_none() {
                 return Err(AdmissionError::UnknownClass);
+            }
+        }
+        // A class misspelt in a signer's ceiling would refuse its packages for good.
+        for class in self.signers().iter().flat_map(|s| self.classes_of(s)) {
+            if self.find_class(class).is_none() {
+                return Err(AdmissionError::BadSigner);
             }
         }
         // A lazy row's class may not have been known at its commit: ask again.

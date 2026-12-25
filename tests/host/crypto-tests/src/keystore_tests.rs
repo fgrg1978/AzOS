@@ -496,3 +496,20 @@ fn delayed_child_keeps_parent_deadline() {
     assert!(ks.admit(&OWNER_A, 99, key, purpose::SEAL, true).is_ok());
     assert_eq!(ks.admit(&OWNER_A, 100, key, purpose::SEAL, true).err(), Some(Refusal::Refused(Reason::Expired)));
 }
+
+/// **Every bit of the principal counts**: two owners that differ only above the low half share no key, no login verifier and no handle.
+///
+/// **Canary (mutant `owner-low-half`).** The keys of one open for the other.
+#[test]
+fn whole_principal_owns_a_key() {
+    let p = named(purpose::SIGN, Backend::Boot, Envelope::Owner);
+    let who = |owner_root: u64| Principal { owner_root, measurement: [0; 32] };
+    let owners = [5, 5 | 1 << 32, 5 << 32 | 5, 5 << 32];
+    let keys = owners.map(|o| derive_persistent(&ROOT, &who(o), &p, &name(b"k")).unwrap());
+    let logins = owners.map(|o| login_public(&ROOT, o, &name(b"alice"), &[0x5a; 32]).unwrap());
+    for i in 0..owners.len() {
+        for j in 0..i {
+            assert!(keys[i] != keys[j] && logins[i] != logins[j], "{:#x} and {:#x}", owners[i], owners[j]);
+        }
+    }
+}

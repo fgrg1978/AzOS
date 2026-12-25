@@ -190,10 +190,10 @@ pub mod feat {
     pub const SME: u64 = 1 << 2;
 }
 
-/// [`feat`] bits from `ID_AA64ISAR1_EL1`, `ID_AA64PFR0_EL1` and `ID_AA64PFR1_EL1`.
-pub const fn features_from_ids(isar1: u64, pfr0: u64, pfr1: u64) -> u64 {
-    // APA [7:4], API [11:8]: address authentication; GPA [27:24], GPI [31:28]: generic.
-    let pauth = (isar1 & 0xFF0) != 0 || (isar1 & 0xFF00_0000) != 0;
+/// [`feat`] bits from `ID_AA64ISAR1_EL1`, `ID_AA64ISAR2_EL1`, `ID_AA64PFR0_EL1` and `ID_AA64PFR1_EL1`.
+pub const fn features_from_ids(isar1: u64, isar2: u64, pfr0: u64, pfr1: u64) -> u64 {
+    // APA [7:4], API [11:8]: address authentication; GPA [27:24], GPI [31:28]: generic. ISAR2: GPA3 [11:8], APA3 [15:12].
+    let pauth = isar1 & 0xFF00_0FF0 != 0 || isar2 & 0xFF00 != 0;
     let sve = (pfr0 >> 32) & 0xF != 0;
     let sme = (pfr1 >> 24) & 0xF != 0;
     (pauth as u64) * feat::PAUTH | (sve as u64) * feat::SVE | (sme as u64) * feat::SME

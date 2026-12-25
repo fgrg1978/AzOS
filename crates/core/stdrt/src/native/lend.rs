@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What this process can pass on to a child: a stream it was lent itself, and a directory beneath its own root.
 
-use azos_abi::cap::{targets::Endpoint, CapPerms, HandleWord};
+use azos_abi::cap::{targets::Endpoint, DirRights, HandleWord};
 use azos_abi::error::Status;
 use azos_abi::invoke::NODE_SUBDIR;
 
@@ -37,19 +37,19 @@ pub fn stream(from: Role) -> Result<Shared, Status> {
     }
 }
 
-/// A handle on the directory `path` to lend as [`Role::Dir`], and the rights it carries: read and write, or read alone where this process holds no more. `None` for this process's own root, which every child of it can already be given by its row.
+/// A handle on the directory `path` to lend as [`Role::Dir`], and the rights to lend it with: all it takes to work there, or to look where this process may change nothing, and to give it to children of its own. A refusal where this process may lend nothing. `None` for this process's own root, which every child of it can already be given by its row.
 /// The child's names are beneath it. The caller closes the handle when no child took it.
-pub fn directory(path: &[u8]) -> Result<Option<(HandleWord, CapPerms)>, Status> {
+pub fn directory(path: &[u8]) -> Result<Option<(HandleWord, DirRights)>, Status> {
     crate::fs::with_abs(path, |abs| {
         if abs == b"/\0" {
             return Ok(None);
         }
         let (dir, name) = crate::fs::beneath(abs)?;
-        let mint = |rights: CapPerms| {
+        let mint = |rights: DirRights| {
             answer(invoke(dir, NODE_SUBDIR, [name.as_ptr() as u64, u64::from(rights.bits()), 0, 0]).0).map(|h| Some((h, rights)))
         };
-        match mint(CapPerms::RW) {
-            Err(Status::Denied | Status::CapPerms) => mint(CapPerms::READ),
+        match mint(DirRights::ALL) {
+            Err(Status::Denied | Status::CapPerms) => mint(DirRights::VIEW | DirRights::LEND),
             made => made,
         }
     })

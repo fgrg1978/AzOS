@@ -12,11 +12,9 @@ use azos_sync::SpinLock;
 
 pub mod kernel_host;
 use kernel_host::KernelPowerMon;
-/// The chip's bus and address, which the ring-0 host of `INA219.AZ` grants it.
-#[cfg(feature = "kmodule")]
-pub use azos_ina219::{INA219_ADDR, INA219_BUS};
+pub use azos_ina219::Calibration;
 
-/// Bytes of one power record: voltage_mv u16, current_ma u16, mah_used u32, capacity_pct u8, sag u8, failsafe u8, pad u8 (all LE).
+/// Bytes of one power record (`azos_devif::powermon::Record`).
 pub const POWER_DATA_SIZE: usize = RECORD_BYTES;
 
 /// How often either host samples the chip.
@@ -109,7 +107,7 @@ impl SensorChip for PowerChip {
         let mut rec = [0u8; POWER_DATA_SIZE];
         match ina219_read_power_stamped(&mut rec) {
             (0, _) => Err(ReadError::NotReady),
-            (n, acq_ns) => Ok(Sample::new(&rec[..n], 0, acq_ns)),
+            (_, acq_ns) => Ok(azos_devif::powermon::sample(&rec, acq_ns)),
         }
     }
 
@@ -119,7 +117,7 @@ impl SensorChip for PowerChip {
     }
 }
 
-/// Instance 9 of the sensor class (`azos_abi::sensor_sample::instance::POWER`).
+/// Instance 9 of the sensor class (`azos_devif::sensor::instance::POWER`).
 pub static POWER_SENSOR: Sensor = Sensor::new(&POWER_CHANNELS, Source::Chip(&PowerChip));
 
 /// The monitor's counters, `None` without an answering host.

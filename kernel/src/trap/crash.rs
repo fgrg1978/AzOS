@@ -12,7 +12,7 @@ use azos_decision::numbers::CoreWhy;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
-use azos_abi::cap::{ty, CapPerms};
+use azos_abi::cap::{ty, CapHandle, DirRights};
 use azos_caps::file_cap::{self, TREE_PATH_MAX};
 use azos_recovery::coredump as core_elf;
 use azos_recovery::crashdump as cd;
@@ -210,22 +210,17 @@ fn image_digest(name: &str) -> [u8; 32] {
     azos_caps::seccomp::digest_named(name.as_bytes()).unwrap_or([0; 32])
 }
 
-/// Root path of the first write tree (`Cap<Dir>`) `tid`'s Domain holds, or `None`.
-/// Live slots only, by the authority a use resolves with. The path, not the resource, is what
-/// the dump keeps: it names the same directory whatever happens to the capability afterwards.
+/// Root path of the first directory of `tid`'s row it may make files in, or `None`.
+/// Live slots only, by the authority a use resolves with. The dump keeps the path the directory has now.
 fn write_tree(tid: u32, out: &mut [u8; TREE_PATH_MAX]) -> Option<usize> {
-    let mut found = 0u32;
-    let _ = azos_caps::cap_store::with_table(tid, |t| {
-        t.lookup_where(ty::FILE, |r, _badge, perms| {
-            let hit = file_cap::is_tree_resource(r) && perms.contains(CapPerms::WRITE);
-            if hit {
-                found = r;
-            }
-            hit
-        })
-    });
-    // Outside the capability table's lock: the tree table is a lock of its own.
-    file_cap::tree_path(found, out)
+    azos_caps::cap_store::with_table(tid, |t| {
+        let makes = |h: &CapHandle| t.dir_rights(*h).is_some_and(|d| d.meets(DirRights::CREATE)) && !t.is_void(*h);
+        // One its row granted: a lent folder is somebody else's, and may have moved when the dump is written.
+        t.handles_where(ty::FILE, |r, _, _| file_cap::is_tree_resource(r) && !file_cap::is_minted_resource(r))
+            .filter(makes)
+            .find_map(|h| t.peek_raw(h).and_then(|(_, _, r)| file_cap::tree_path(r, out)))
+    })
+    .flatten()
 }
 
 /// Newest decisions about the dying task, oldest first. Only a TID subject

@@ -6,7 +6,7 @@
 use crate::common::{read64, TestMem};
 use crate::units::{amd_model, cmds};
 use azos_iommu::amdvi::{self, AmdVi};
-use azos_iommu::{DomainMode, IntrMsi, IommuError, IommuUnit};
+use azos_iommu::{ApicIds, DomainMode, IntrMsi, IommuError, IommuUnit};
 
 #[test]
 fn entry_and_command_values() {
@@ -56,20 +56,48 @@ fn table_survives_mode_changes() {
     unit.attach(0x18, DomainMode::Translate { root_pa: 0x8020_0000 }).unwrap();
     assert_eq!(read64(dte, 2), on);
     unit.attach(0x18, DomainMode::Block).unwrap();
-    assert_eq!(read64(dte, 2), on & 0x000f_ffff_ffff_ffde, "blocked: no valid bit, interrupts aborted, the table is remembered");
+    assert_eq!(read64(dte, 2), on & 0x000f_ffff_ffff_ffdf, "blocked: valid and IntCtl 0, so aborted; the table is remembered");
     unit.attach(0x18, DomainMode::Bypass).unwrap();
     assert_eq!(read64(dte, 2), on);
 }
 
+/// An IOAPIC does no DMA, so its entry blocks, and the interrupts it is routed must pass. A function blocked after its route is cut
+/// off until the next one.
 #[test]
-fn blocked_device_table_is_off() {
+fn blocked_requester_is_routed() {
     let mem = TestMem::leak();
     let mut unit = AmdVi::new(amd_model(), mem, 0xff).unwrap();
-    unit.enable_intr_table(0x20).unwrap();
-    let q2 = read64(mem.page(0) + 0x20 * 32, 2);
-    assert_eq!(q2, mem.page(5) | (9 << 1));
-    unit.attach(0x20, DomainMode::Bypass).unwrap();
-    assert_eq!(read64(mem.page(0) + 0x20 * 32, 2), amdvi::dte_intr_table(mem.page(5), 9));
+    unit.intr_route(0xA0, 0x31, 1).unwrap();
+    let q2 = || read64(mem.page(0) + 0xA0 * 32, 2);
+    assert_eq!(q2(), amdvi::dte_intr_table(mem.page(5), 9));
+    unit.attach(0xA0, DomainMode::Block).unwrap();
+    assert_eq!(q2(), mem.page(5) | 9 << 1 | 1);
+    unit.intr_route(0xA0, 0x32, 1).unwrap();
+    assert_eq!(q2(), amdvi::dte_intr_table(mem.page(5), 9), "the table it had, open again");
+}
+
+/// Interrupts of a requester with no table are aborted once sealed, whatever its DMA does, before the seal and after it. An entry
+/// with IV clear forwards the message as it came: any vector, on any CPU.
+///
+/// **Mutation.** `amdvi-seal-forwards`, `amdvi-attach-forwards`, `amdvi-seal-uncovered-tail`.
+#[test]
+fn seal_leaves_no_way_through() {
+    let mem = TestMem::leak();
+    let mut unit = AmdVi::new(amd_model(), mem, 0x11).unwrap();
+    let q2 = |dev: u64| read64(mem.page(0) + dev * 32, 2);
+    unit.attach(0x10, DomainMode::Bypass).unwrap();
+    unit.intr_route(0x11, 0x41, 1).unwrap();
+    assert_eq!(q2(0x10) & 1, 0, "not sealed: the old format still passes");
+    unit.intr_remap_seal().unwrap();
+    let table = amdvi::dte_intr_table(mem.page(5), 9);
+    for dev in 0..4096 / 32 {
+        assert_eq!(q2(dev), if dev == 0x11 { table } else { amdvi::DTE_INTR_ABORT }, "{dev:#x}");
+    }
+    assert_eq!(amdvi::DTE_INTR_ABORT, 1, "valid, IntCtl 0, no pass bit");
+    for mode in [DomainMode::Bypass, DomainMode::Translate { root_pa: 0x8020_0000 }, DomainMode::Block] {
+        unit.attach(0x10, mode).unwrap();
+        assert_eq!(q2(0x10), amdvi::DTE_INTR_ABORT, "{mode:?}");
+    }
 }
 
 #[test]
@@ -100,6 +128,6 @@ fn route_puts_entry_at_vector() {
     assert_eq!(read64(table, 0x20), 0);
     assert_eq!(read64(table, 0x21) as u32, amdvi::irte(0x42, 4, false));
     assert_eq!(unit.intr_route(0x18, 0x41, 300), Err(IommuError::DeviceOutOfRange), "a legacy entry holds an 8-bit id");
-    assert!(matches!(unit.intr_remap_enable(true), Err(IommuError::Unsupported(_))));
-    assert!(unit.intr_remap_enable(false).is_ok() && unit.intr_remap_seal().is_ok());
+    assert!(unit.intr_remap_enable(ApicIds { x2apic: true, above_255: false }).is_ok(), "x2APIC mode with ids of 8 bits");
+    assert!(matches!(unit.intr_remap_enable(ApicIds { x2apic: true, above_255: true }), Err(IommuError::Unsupported(_))));
 }

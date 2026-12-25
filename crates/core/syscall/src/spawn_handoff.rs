@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Endpoint entries move. Call right only, badged, no `READ`. The child keeps the spawner's place in the warrant tree.
+//! A directory and an endpoint are lent: the child gets a child of the spawner's capability, and the spawner keeps its own, whose
+//! revoke takes back this launch's loan and no other's. An open file moves, since it is never copied. An endpoint goes as a call right
+//! only, badged, no `READ`.
 //! Only a row's `receives` list accepts one. `Warrant::STAMPED` stays on every copy, so a seeded badge is not handed on.
 
-use azos_abi::cap::{ty, CapHandle, CapPerms, CapType};
+use azos_abi::cap::{ty, CapHandle, CapPerms, CapType, DirRights};
 use azos_abi::error::Status;
 use azos_sched::spawn::SpawnBuffer;
 use azos_abi::ushell::{role_set, Move, Role, RoleEntry};
@@ -20,6 +22,18 @@ pub fn copy_request(mut read: impl FnMut(&mut [u8]) -> Result<(), Status>) -> Re
     let mut bytes = SpawnBuffer::new(len).ok_or(Status::NoMemory)?;
     read(&mut bytes)?;
     Ok(bytes)
+}
+
+/// The child `tid` has a reference on the region `r`, and the pipe ends `ends`. `Quota`: the row it starts under may not borrow
+/// the region; `TableFull`: the region has no place for another holder.
+///
+/// Mutant `spawn-region-quota-hidden`.
+pub fn region_to_child(tid: u32, r: u32, ends: u8) -> Result<(), Status> {
+    use azos_ipc::memobj::{memobj_acquire_ref, memobj_pipe_hold, MemObjError};
+    memobj_acquire_ref(tid, r).and_then(|_| memobj_pipe_hold(tid, r, ends)).map_err(|e| match e {
+        MemObjError::Quota => Status::Quota,
+        _ => Status::TableFull,
+    })
 }
 
 /// Each argv or envp entry occupies one word on the 64-bit startup stack.
@@ -120,7 +134,7 @@ pub fn row_receives_dir(row: Option<usize>) -> bool {
     row.and_then(|r| topo.tasks().get(r)).is_some_and(|t| t.receives_dir)
 }
 
-/// Destroyed, not returned. Returned, it would be a WRITE-only copy under a handle the caller was never told.
+/// Destroyed, not returned: the spawner has its own.
 pub fn drop_handed(child: u32, moved: CapHandle) {
     let _ = azos_caps::cap_store::delete_moved(child, moved);
 }
@@ -143,6 +157,8 @@ pub struct Moving {
     pub handle: CapHandle,
     pub kind: CapType,
     pub rights: CapPerms,
+    /// The classes of a directory, which say its `rights` too.
+    pub dir: DirRights,
     pub resource: u32,
     pub expiry_ns: u64,
     /// [`RoleEntry::at`]. One open file has one place, so every role it is lent as says the same.
@@ -155,18 +171,25 @@ pub struct Moving {
     pub offered: bool,
     /// Offered, and the row does not receive it. The child starts without the role.
     pub skipped: bool,
-    /// Minted by the spawner. The kernel moves it. No descriptor, no owner.
+    /// Minted by the spawner. The kernel lends it. No descriptor, no owner.
     pub tree: bool,
 }
 
 impl Moving {
+    /// Does the spawner keep its own, with the child's beneath it?
+    fn is_lent(&self) -> bool {
+        self.tree || self.kind == ty::ENDPOINT
+    }
+
     pub fn transfer(self, caller: u32, child: u32) -> Result<CapHandle, azos_caps::cap::CapError> {
         use azos_caps::cap_store::{move_caps, move_kernel, CapXfer};
-        let mut x = CapXfer::new(self.handle, self.kind == ty::SHM);
+        let mut x = CapXfer::new(self.handle, self.kind == ty::SHM || self.is_lent());
         x.rights = Some(self.rights);
+        x.dir = self.tree.then_some(self.dir);
         x.expiry_ns = self.expiry_ns;
         let mut out = [azos_abi::cap::CAP_NULL];
-        if self.tree {
+        if self.is_lent() {
+            // `plan` asked the right to lend of each.
             move_kernel(caller, child, &[x], &mut out)?;
         } else {
             move_caps(caller, child, &[x], true, &mut out)?;
@@ -176,19 +199,22 @@ impl Moving {
 }
 
 const NOT_MOVING: Moving = Moving {
-    handle: azos_abi::cap::CAP_NULL, kind: CapType::NULL, rights: CapPerms::NONE, resource: 0, expiry_ns: 0, at: 0, moved: azos_abi::cap::CAP_NULL, back: azos_abi::cap::CAP_NULL, ends: 0, offered: false,
+    handle: azos_abi::cap::CAP_NULL, kind: CapType::NULL, rights: CapPerms::NONE, dir: DirRights::NONE, resource: 0, expiry_ns: 0, at: 0, moved: azos_abi::cap::CAP_NULL, back: azos_abi::cap::CAP_NULL, ends: 0, offered: false,
     skipped: false, tree: false,
 };
 
-/// Only `Role::Dir`, and only a directory the spawner minted. A tree its row granted is the row's.
-fn dir_entry(role: Role, handle: CapHandle, resource: u32, want: CapPerms) -> Result<Moving, Status> {
+/// Only `Role::Dir`, and only a directory the spawner minted and may lend. A tree its row granted is the row's.
+fn dir_entry(role: Role, handle: CapHandle, resource: u32, held: DirRights, want: DirRights) -> Result<Moving, Status> {
     if role != Role::Dir {
         return Err(Status::CapKind);
+    }
+    if !held.meets(DirRights::LEND) || !held.allows(want) {
+        return Err(Status::CapPerms);
     }
     if !azos_caps::file_cap::is_minted_resource(resource) && !cfg!(feature = "lend-seeded-dir-canary") {
         return Err(Status::CapPerms);
     }
-    Ok(Moving { handle, kind: ty::FILE, rights: want, resource, tree: true, ..NOT_MOVING })
+    Ok(Moving { handle, kind: ty::FILE, rights: want.perms(), dir: want, resource, tree: true, ..NOT_MOVING })
 }
 
 
@@ -222,10 +248,18 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
         let h = crate::caps::open_handle(me, m.handle).map_err(|_| Status::CapStale)?;
         let (kind, held, resource) = azos_caps::cap_store::with_table(me, |t| t.peek_raw(h))
             .flatten().ok_or(Status::CapStale)?;
-        if m.perms == 0 || m.perms & !u16::from(CapPerms::ALL.bits()) != 0 {
+        let dir = azos_caps::cap_store::with_table(me, |t| t.dir_rights(h)).flatten().map(|d| (d, m.dir_rights().unwrap_or(DirRights::NONE)));
+        if role == Role::Dir && dir.is_none() {
+            return Err(Status::CapKind);
+        }
+        if m.perms == 0 || (dir.is_none() && m.perms & !u16::from(CapPerms::ALL.bits()) != 0) {
             return Err(Status::CapPerms);
         }
-        let want = if m.same_rights() { held } else { CapPerms::from_bits_truncate(m.perms as u8) };
+        let want = match dir {
+            Some((_, want)) => want.perms(),
+            None if m.same_rights() => held,
+            None => CapPerms::from_bits_truncate(m.perms as u8),
+        };
         if !held.contains(want) { return Err(Status::CapPerms); }
         let slot = |moving: usize| Slot { role, shape: m.shape, moving };
         if let Some(i) = p.moving[..p.n].iter().position(|x| x.handle == h) {
@@ -247,16 +281,13 @@ pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
             .unwrap_or((0, true));
             check_held(kind, held, badge, stamped)?;
             Moving { handle: h, kind, rights: HANDED_RIGHTS, resource, offered: m.offered(), ..NOT_MOVING }
-        } else if kind == ty::FILE && azos_caps::file_cap::is_tree_resource(resource) {
-            dir_entry(role, h, resource, want)?
+        } else if let Some((held, want)) = dir {
+            dir_entry(role, h, resource, held, want)?
         } else {
             match kind {
                 ty::SHM => {}
                 ty::FILE => {}
                 _ => return Err(Status::CapKind),
-            }
-            if role == Role::Dir {
-                return Err(Status::CapKind);
             }
             let needs = if kind == ty::SHM { CapPerms::DELEGATE } else { CapPerms::TRANSFER };
             if !held.contains(needs) || !held.contains(want) {
@@ -312,8 +343,8 @@ impl Plan {
         Ok(())
     }
 
-    /// Last first. A pipe's copy drops in the child. `me` never lost its own. A second undo does nothing.
-    /// A file or directory comes back under a new handle, for [`Plan::tell_back`].
+    /// Last first. What was lent and a pipe's copy drop in the child: `me` never lost its own. A second undo does nothing.
+    /// A file comes back under a new handle, for [`Plan::tell_back`].
     pub fn undo(&mut self, me: u32, ctid: u32) {
         let (order, n) = self.order();
         for &i in order[..n].iter().rev() {
@@ -323,7 +354,7 @@ impl Plan {
             }
             let h = m.moved;
             match m.kind {
-                ty::ENDPOINT => drop_handed(ctid, h),
+                _ if m.is_lent() => drop_handed(ctid, h),
                 ty::SHM => {
                     let _ = azos_caps::cap_store::with_table(ctid, |t| t.delete_raw(h));
                     azos_ipc::memobj::memobj_pipe_drop_all_ref(ctid, m.resource);
@@ -348,7 +379,7 @@ impl Plan {
         for m in self.moving[..self.n].iter().filter(|m| !m.back.is_null()) {
             let word = crate::caps::seal_handle(me, m.back);
             let mut wrote = true;
-            for (i, _) in moves.iter().enumerate().filter(|(_, e)| crate::caps::open_handle(me, e.handle) == Ok(m.handle)) {
+            for (i, _) in moves.iter().enumerate().filter(|(_, e)| crate::caps::peek_handle(me, e.handle) == Some(m.handle)) {
                 wrote &= write(i, word);
             }
             if !wrote {

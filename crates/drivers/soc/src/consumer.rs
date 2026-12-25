@@ -121,3 +121,52 @@ pub fn phandles<'a>(fdt: &'a Fdt<'a>, node: NodeId, prop: &str) -> impl Iterator
         fdt.by_phandle(ph).ok_or(Error::NotFound)
     })
 }
+
+/// The properties that name what a node needs: the name (or its end, after `*`) and the provider's `#*-cells`, "" for a list of
+/// bare phandles.
+const NEEDS: [(&str, &str); 14] = [
+    ("clocks", "#clock-cells"),
+    ("resets", "#reset-cells"),
+    ("power-domains", "#power-domain-cells"),
+    ("phys", "#phy-cells"),
+    ("dmas", "#dma-cells"),
+    ("pwms", "#pwm-cells"),
+    ("mboxes", "#mbox-cells"),
+    ("interrupts-extended", "#interrupt-cells"),
+    ("gpios", "#gpio-cells"),
+    ("*-gpios", "#gpio-cells"),
+    ("*-gpio", "#gpio-cells"),
+    ("*-supply", ""),
+    ("interrupt-parent", ""),
+    ("pinctrl-0", ""),
+];
+
+/// Every node that `node` names as something it needs, with the nodes above each (a rail is a child of its PMIC, a pin state of
+/// its controller), and the nodes above `node`, the buses it hangs from. The root is nobody's supplier. A node can come more than
+/// once; a list that cannot be read is followed as far as it can.
+pub fn suppliers(fdt: &Fdt<'_>, node: NodeId, mut f: impl FnMut(NodeId)) {
+    let above = |n: NodeId, f: &mut dyn FnMut(NodeId)| {
+        if let Some(a) = fdt.ancestors(n) {
+            a.as_slice().iter().skip(1).for_each(|&n| f(n));
+        }
+    };
+    above(node, &mut f);
+    for (name, list) in fdt.props(node) {
+        let named = |want: &str| want.strip_prefix('*').map_or(name == want, |end| name.ends_with(end));
+        let Some(&(_, width)) = NEEDS.iter().find(|(want, _)| named(want)) else { continue };
+        let mut at = 0;
+        while let Some(ph) = cell(list, at) {
+            at += 1;
+            if ph == 0 {
+                continue;
+            }
+            let Some(provider) = fdt.by_phandle(ph) else { break };
+            f(provider);
+            above(provider, &mut f);
+            if !width.is_empty() {
+                let Some(n) = fdt.u32_prop(provider, width) else { break };
+                at = at.saturating_add(n as usize);
+            }
+        }
+    }
+}

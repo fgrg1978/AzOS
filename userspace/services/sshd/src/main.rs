@@ -4,6 +4,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -53,12 +54,7 @@ static PRESSURE: policy::Pressure = policy::Pressure::new();
 
 /// Next queued pressure level, or `None` when the port is empty. Do not allocate: the allocator calls this with its lock held.
 fn next_pressure_level() -> Option<u8> {
-    let word = PRESSURE_PORT.load(Ordering::Relaxed);
-    if word == 0 {
-        return None;
-    }
-    // SAFETY: a port word `watch_memory` gave up for the task's life. The view never closes it.
-    let port = unsafe { sys::CapRef::<sys::targets::Port>::from_raw_unchecked(word) };
+    let port = sys::CapRef::<sys::targets::Port>::from_raw(PRESSURE_PORT.load(Ordering::Relaxed))?;
     while let Ok(Some(event)) = sys::port::poll(port) {
         if let Some(level) = sys::port::pressure_level(&event) {
             return Some(level);
@@ -373,21 +369,16 @@ fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
 }
 
 /// Logins view, mapped on first use. A task maps a region once, so later connections re-read this mapping.
-struct ViewCell(core::cell::UnsafeCell<Option<Inspector<'static>>>);
-// SAFETY: only the main thread reads the logins.
-unsafe impl Sync for ViewCell {}
-static LOGINS_VIEW: ViewCell = ViewCell(core::cell::UnsafeCell::new(None));
+static LOGINS_VIEW: sys::Lock<Option<Inspector<'static>>> = sys::Lock::new(None);
 
 /// Keys from the signed topology, `inspect.logins` at `logins/<n>/{user, key}`. Read again on every connection.
 fn load_keys() -> auth::Parsed {
     let mut out = auth::Parsed::default();
-    // SAFETY: the main thread's alone (see `ViewCell`).
-    let cell = unsafe { &mut *LOGINS_VIEW.0.get() };
+    let mut cell = LOGINS_VIEW.lock();
     if cell.is_none() {
         let tree = sys::inspect_map(azos_abi::cap::SHM_INSPECT_LOGINS)
             .map_err(|e| e.word())
-            // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
-            .and_then(|m| unsafe { Inspector::from_mapped(m, None) }.map_err(|_| -1));
+            .and_then(|m| Inspector::from_words(m, None).map_err(|_| -1));
         match tree {
             Ok(t) => *cell = Some(t),
             Err(rc) => {

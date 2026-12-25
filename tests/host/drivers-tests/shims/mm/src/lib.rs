@@ -13,6 +13,10 @@ pub mod addr {
     pub fn virt_to_phys(va: usize) -> usize { va }
 }
 
+/// The real `azos_mm::dma_pages`, over this stand-in's `pmm`.
+#[path = "../../../../../../crates/core/mm/src/dma_pages.rs"]
+pub mod dma_pages;
+
 pub mod pmm {
     pub use crate::addr::PhysAddr;
     use std::cell::{Cell, RefCell};
@@ -49,9 +53,8 @@ pub mod pmm {
     }
 
     /// Records the page and leaks it. The host has no real free.
-    pub fn free_page(pa: PhysAddr) -> Result<(), ()> {
+    pub fn free_page(pa: PhysAddr) {
         FREED.with(|f| f.borrow_mut().push(pa.0));
-        Ok(())
     }
 
     /// Records the run, and each of its 4 KiB pages in `freed_pages`.
@@ -98,7 +101,10 @@ pub mod pmm {
         ASKED.with(|a| a.borrow().clone())
     }
 
-    /// `n` consecutive pages from one leaked slab, under one lock. The slab is never reused.
+    /// The memory of one frame: a driver built with the 16 KiB granule writes that much.
+    const FRAME: usize = 16 * 1024;
+
+    /// `n` consecutive frames from one leaked slab, under one lock. The slab is never reused.
     fn carve(n: usize) -> Result<PhysAddr, ()> {
         const SLAB_PAGES: usize = 64;
         static SLAB: Mutex<(usize, usize)> = Mutex::new((0, 0));
@@ -107,11 +113,11 @@ pub mod pmm {
         }
         let mut g = SLAB.lock().unwrap();
         if g.0 == 0 || g.1 + n > SLAB_PAGES {
-            let raw = vec![0u8; PAGE * (SLAB_PAGES + 1)].leak();
-            let base = (raw.as_ptr() as usize + PAGE - 1) & !(PAGE - 1);
+            let raw = vec![0u8; FRAME * (SLAB_PAGES + 1)].leak();
+            let base = (raw.as_ptr() as usize + FRAME - 1) & !(FRAME - 1);
             *g = (base, 0);
         }
-        let addr = g.0 + g.1 * PAGE;
+        let addr = g.0 + g.1 * FRAME;
         g.1 += n;
         Ok(PhysAddr(addr))
     }

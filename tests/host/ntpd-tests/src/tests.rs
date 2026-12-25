@@ -56,7 +56,7 @@ fn asked(s: &mut Servers, i: usize, origin: u64) {
 }
 
 fn hear(s: &mut Servers, from: [u8; 4], buf: &[u8]) -> Heard {
-    s.hear(from, 123, buf, NOW + 21 * MS, 1_000_000_000 + 21_000_000)
+    s.hear(from, 123, buf, 1_000_000_000 + 21_000_000)
 }
 
 #[test]
@@ -203,7 +203,7 @@ fn reply_from_stranger_is_ignored() {
     let mut s = Servers::new(&[ONE, TWO]);
     asked(&mut s, 0, ORIGIN);
     assert_eq!(hear(&mut s, [10, 0, 0, 9], &good(ORIGIN)), Heard::Stray, "not a server we asked");
-    assert_eq!(s.hear(ONE, 124, &good(ORIGIN), NOW, 2_000_000_000), Heard::Stray, "not from port 123");
+    assert_eq!(s.hear(ONE, 124, &good(ORIGIN), 2_000_000_000), Heard::Stray, "not from port 123");
     assert_eq!(hear(&mut s, TWO, &good(ORIGIN)), Heard::Stray, "nothing is in flight to the second server");
     match hear(&mut s, ONE, &good(ORIGIN)) {
         Heard::Measured { id: 0, offset_ns, delay_ns } => {

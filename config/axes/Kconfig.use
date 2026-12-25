@@ -128,9 +128,12 @@ config CONTROL_DOMAIN
       tools/lint/domain_scope_safety.tsv gives its reason.
 
 config USE_DESKTOP
-    def_bool PRESET_DESKTOP
+    def_bool PRESET_DESKTOP || PRESET_LAPTOP || PRESET_IA
     help
-      An interactive machine with a display and input. Starts on by
+      An interactive machine with a display and input, in the desktop
+      preset, the laptop preset (the desktop on a battery) and the ia preset
+      (the desktop plus accelerators); tools/lint/check_presets.py
+      LAPTOP_ALLOWED and IA_ALLOWED name every difference from the desktop. Starts on by
       default: FS_EXT4_RING3, MM_THP_RESV, compressed reclaim
       (MM_RECLAIM_COMPRESS) with a swap file, system suspend
       (SYSTEM_SUSPEND, SUSPEND_FREEZER, SUSPEND_TO_IDLE), CPU hotplug and

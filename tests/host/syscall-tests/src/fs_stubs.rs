@@ -11,7 +11,7 @@ fn root(tid: u32) -> u64 {
     ipc_task_pool::shim_bind(tid, 58);
     azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
-    azos_caps::file_cap::file_tree_grant_cap(tid, "/", azos_abi::cap::CapPerms::RW)
+    azos_caps::file_cap::file_tree_grant_cap(tid, "/", azos_abi::cap::DirRights::WORK)
         .expect("tree grant")
         .raw()
         .user_word(tid)
@@ -108,7 +108,7 @@ fn stat_writes_the_documented_layout() {
 /// **Canary** `rights-always-rw-canary`: every name reports `READ | WRITE`, so the first assertion fails.
 #[test]
 fn a_stat_reports_what_the_trees_allow() {
-    use azos_abi::cap::CapPerms;
+    use azos_abi::cap::{CapPerms, DirRights};
     let _g = serial();
     let _u = Uninstall;
     azos_sched::set_current_user_pt(0);
@@ -116,8 +116,8 @@ fn a_stat_reports_what_the_trees_allow() {
     ipc_task_pool::shim_bind(tid, 58);
     azos_caps::cap_store::reset(tid);
     azos_sched::set_current_task_tid(tid);
-    let grant = |root: &str, p: CapPerms| azos_caps::file_cap::file_tree_grant_cap(tid, root, p).expect("tree grant").raw().user_word(tid);
-    let d = grant("/", CapPerms::READ);
+    let grant = |root: &str, r: DirRights| azos_caps::file_cap::file_tree_grant_cap(tid, root, r).expect("tree grant").raw().user_word(tid);
+    let d = grant("/", DirRights::VIEW);
     crate::file_ops::set_file_ops(&STATTER);
     let name = b"x/y\0";
     let mut out = [0u8; azos_abi::syscall_nr::STAT_BYTES];
@@ -129,9 +129,9 @@ fn a_stat_reports_what_the_trees_allow() {
     };
     assert_eq!(stat(name), CapPerms::READ, "a read-only root");
     assert_eq!(stat(dir), CapPerms::READ, "a read-only root");
-    grant("/x/y", CapPerms::RW);
+    grant("/x/y", DirRights::WORK);
     assert_eq!(stat(name), CapPerms::READ, "a tree on the file itself writes nothing of it");
-    grant("/x", CapPerms::RW);
+    grant("/x", DirRights::WORK);
     assert_eq!(stat(name), CapPerms::RW, "a write tree above the file");
     assert_eq!(stat(dir), CapPerms::RW, "a write tree on the directory itself");
 }

@@ -28,7 +28,7 @@ azos_cam_ring = { workspace = true, optional = true }
 azos_inspect = { workspace = true, optional = true }
 # The device timeout policy a command that goes unanswered follows.
 azos_drv_api = { workspace = true }
-# Kconfig CHAOS: the `xhci-command-drop` injection point (off: a constant false).
+# Kconfig CHAOS: the `xhci-command-drop` and `uas-answer-drop` injection points (off: a constant false).
 azos_chaos = { workspace = true }
 # The decision record of every admission (`usb-authorize`).
 azos_decision = { workspace = true }
@@ -71,10 +71,14 @@ canary-xhci-hse-latches = []
 # A reset leaves the event ring's cursor where it was, while the controller
 # starts writing at the first entry: the reset's own command never completes.
 canary-xhci-reset-event-ring = []
+# A stream context says its pointer is a secondary array's, not a transfer ring's.
+canary-xhci-stream-type = []
 # A transfer event that names no queued descriptor completes the oldest one.
 canary-xhci-stray-completes = []
 # The controller's own capability offsets are trusted: no bound by the size of its window.
 canary-xhci-window-unbounded = []
+# Firmware that never gives the controller up reads as one that did.
+canary-xhci-handoff-unheard = []
 # Mass storage: a transport error fails the disk, no Reset Recovery.
 canary-msc-no-recovery = []
 # A medium change under an I/O is retried like a reset (USB_MSC_MEDIUM_CHANGE is ignored).
@@ -90,6 +94,12 @@ canary-window-unchecked = []
 canary-claim-unchecked = []
 # The bridge skips the cache maintenance of a transfer's range.
 canary-bridge-no-sync = []
+# A ring-3 driver's transfers on an unplugged device's pipes are dropped, never completed.
+canary-unplug-drops-transfers = []
+# A removed device's pipe and claim slot wait for ever on a driver that reads none of its completions.
+canary-gone-pins-slots = []
+# A transfer queued for an earlier open of a pipe id runs on the pipe that has the id now.
+canary-stale-sub-runs = []
 # The strike, window and ban limits are the constants of the default Kconfig.
 canary-limits-fixed = []
 # Mass storage charges the port for a unit that never becomes ready.

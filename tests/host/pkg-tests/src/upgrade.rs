@@ -329,7 +329,7 @@ fn a_full_size_index_is_stored_and_still_guards_the_serial() {
     assert_eq!(r.vol.borrow().files[&slot_path(&author())[..]], before, "restored, not removed");
 }
 
-/// While the new version verifies, protect the old version from `pkg remove`;
+/// While the new version verifies, protect the old version from `azpkg remove`;
 /// if the new version stops verifying, the old one becomes the package again.
 #[test]
 fn the_old_version_of_an_upgrade_is_removable_only_when_the_new_one_is_not_there() {

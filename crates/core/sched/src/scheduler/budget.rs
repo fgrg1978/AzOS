@@ -152,8 +152,9 @@ pub fn current_aspace() -> Option<azos_mm::aspace::SpaceRef> {
     if idx == usize::MAX { None } else { TASKS[idx].aspace.get_own() }
 }
 
+/// The Domain of `tid`, never that of a task that took its slot meanwhile. `None` when it is gone or in no Domain. No lock is taken.
 pub fn tid_domain(tid: u32) -> Option<crate::domain::Key> {
-    idx_for_tid(tid).map(task_domain).filter(|&k| k != crate::domain::NONE)
+    crate::tid_scan::read_held(&lifecycle::Pool, idx_for_tid(tid)?, tid, task_domain).filter(|&k| k != crate::domain::NONE)
 }
 
 pub fn task_space_root(tid: u32) -> usize {
@@ -190,6 +191,30 @@ pub fn task_domain(idx: usize) -> crate::domain::Key {
     } else {
         crate::domain::NONE
     }
+}
+
+/// Most address spaces of one Domain that [`domain_spaces`] finds.
+pub const ROOTS_PER_DOMAIN: usize = 16;
+
+/// Address spaces of the Domain's tasks, each once, and how many were stored. Read from other tasks' slots, so a space can
+/// die before anyone uses it. The pager then finds no records.
+pub fn domain_spaces(key: crate::domain::Key, spaces: &mut [Option<azos_mm::aspace::SpaceRef>; ROOTS_PER_DOMAIN]) -> usize {
+    let mut n = 0;
+    for idx in (0..MAX_TASKS).filter(|&i| key != crate::domain::NONE && task_domain(i) == key) {
+        let Some(r) = tid_for_idx(idx).and_then(task_aspace) else { continue };
+        if n < spaces.len() && !spaces[..n].contains(&Some(r)) {
+            spaces[n] = Some(r);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Pages the Domain is charged for that none of its programs touched yet: charged less this is what it has in frames.
+pub fn domain_untouched(key: crate::domain::Key) -> u32 {
+    let mut spaces = [None; ROOTS_PER_DOMAIN];
+    let n = domain_spaces(key, &mut spaces);
+    spaces[..n].iter().flatten().map(|r| azos_mm::pager::untouched_pages(*r)).sum::<usize>() as u32
 }
 
 /// An exiting task keeps the answer `depart` gave it, so of members exiting at once exactly one is unshared.
@@ -298,11 +323,6 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
     // A frame and kernel memory (`kmem_kib`). Either refusal fails the mapping. A frame charged first goes back. The ledger records a refusal without the durable sink: the path may hold a spinlock.
     let page = azos_arch_api::PAGE_SIZE as u64;
     let d = task.domain();
-    if what == TableCharge::Slot {
-        let Some(used) = crate::domain::charge_slot_frame(d, page) else { return false };
-        MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
-        return true;
-    }
     if what != TableCharge::Return {
         // The first touch of a reserved page cannot be refused: charged past the limit, as a restore is.
         if what == TableCharge::Promised {
@@ -525,7 +545,7 @@ pub fn row_arena_reserve(row: u16, bytes: usize) -> azos_common::error::KResult<
 fn unpin_and_free(pa: usize, bytes: usize) {
     for off in (0..bytes).step_by(azos_arch::PAGE_SIZE) {
         let _ = azos_mm::pmm::set_frame_modifier(pa + off, azos_mm::frame::F_PINNED, false);
-        let _ = azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa + off));
+        azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(pa + off));
     }
 }
 

@@ -76,6 +76,7 @@ impl crate::IrqChip for Gic {
         }
     }
 
+    /// A pending edge is kept while the line is masked.
     fn loses_masked_edge(&self, _line: u32) -> bool {
         false
     }

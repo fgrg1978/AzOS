@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Machine without the Robot domain, imported as `azos_robot`. Answers match a robot image before `robot_init`: every motor id is refused, nothing is bound, encoder and odometry read zero with a zero stamp, and a vDSO bind is refused so the interrupt never publishes the zeros.
+//! Machine without the Robot domain, imported as `azos_robot`. Answers match a robot image before `robot_init`: every motor id is refused, nothing is bound, and the encoder reads zero.
 
 pub mod robot {
     /// Same discriminants as `azos_robot::MotorDir`.
@@ -49,12 +49,6 @@ pub mod robot {
     pub fn motor_release(_id: u32) -> bool { false }
 
     pub fn encoder_read() -> (i64, i64) { (0, 0) }
-
-    /// No encoder: zero ticks, stamp 0 (never acquired).
-    pub fn encoder_read_stamped() -> ((i64, i64), u64) { ((0, 0), 0) }
-
-    /// No odometry: zero distance, zero heading, stamped 0 (never integrated).
-    pub fn odom_get_stamped() -> ((i64, i64), u64) { ((0, 0), 0) }
 
     pub mod motor {
         pub fn pwm_channel_motor_id(_ch: u32) -> Option<u32> { None }

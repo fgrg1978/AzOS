@@ -9,6 +9,6 @@ pub mod rst;
 
 pub use clk::{Jh7110Clk, SYSCRG_COMPATIBLE};
 pub use pll::{Jh7110Pll, PLL_COMPATIBLE};
-pub use iomux::{Jh7110Iomux, AON_IOMUX_COMPATIBLE, SYS_IOMUX_COMPATIBLE};
+pub use iomux::{Jh7110Iomux, PadWords, AON_IOMUX_COMPATIBLE, SYS_IOMUX_COMPATIBLE};
 pub use pmu::{Jh7110Pmu, PMU_COMPATIBLE};
 pub use rst::Jh7110Reset;

@@ -26,6 +26,8 @@ pub const SOURCE_PTP_PINNED: u32 = 3;
 pub const ROLE_RTC: u32 = 4;
 /// The badge of `clock.step`: the right to step the wall clock as the operator. Badge 0, `clock`, only reads.
 pub const ROLE_STEP: u32 = 5;
+/// [`Status::source`]: a satellite receiver the kernel reads (`[sensor.NAME]`, `azos,nmea-gnss`). No capability carries it.
+pub const SOURCE_GNSS: u32 = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Status {

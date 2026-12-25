@@ -81,3 +81,35 @@ fn single_phandles_and_lists() {
     assert_eq!(l, [Ok(fdt.by_phandle(UART0_PINS).unwrap())]);
     assert_eq!(consumer::phandles(&fdt, u, "pinctrl-1").count(), 0);
 }
+
+/// What a node needs, by every property that says so, with the device above a rail or a pin state. **Mutation.** Leave a
+/// provider's cells unread (its argument is then a phandle), or the nodes above out.
+#[test]
+fn suppliers_follow_every_named_node() {
+    let mut b = Builder::new();
+    b.begin("clk").cells("#clock-cells", &[1]).ph(1).end();
+    b.begin("rst").cells("#reset-cells", &[1]).ph(2).end();
+    b.begin("pmic").begin("rails").begin("buck").ph(3).end().end().end();
+    b.begin("pins").begin("state").ph(4).end().end();
+    b.begin("gpio").cells("#gpio-cells", &[2]).ph(5).end();
+    b.begin("odd").ph(6).end();
+    b.begin("i2c").begin("dev")
+        .cells("clocks", &[1, 2, 0, 1, 5])
+        .cells("resets", &[2, 6])
+        .cells("vdd-supply", &[3])
+        .cells("pinctrl-0", &[4])
+        .cells("reset-gpios", &[5, 6, 1])
+        .cells("dmas", &[6, 5])
+        .cells("clock-frequency", &[2])
+        .end().end();
+    let blob = b.finish();
+    let fdt = Fdt::parse(&blob).unwrap();
+    let mut got = Vec::new();
+    consumer::suppliers(&fdt, by_path(&fdt, "/i2c/dev").unwrap(), |n| got.push(n));
+    got.sort_by_key(|n| n.0);
+    got.dedup();
+    let mut want: Vec<_> = ["/clk", "/rst", "/pmic", "/pmic/rails", "/pmic/rails/buck", "/pins", "/pins/state", "/gpio", "/odd", "/i2c"]
+        .iter().map(|p| by_path(&fdt, p).unwrap()).collect();
+    want.sort_by_key(|n| n.0);
+    assert_eq!(got, want, "the root names nobody, and a number is no phandle");
+}

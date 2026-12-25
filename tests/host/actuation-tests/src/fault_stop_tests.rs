@@ -170,7 +170,7 @@ fn refused_wheel_stop_is_answered() {
     assert_eq!(tick.matches('{').count(), tick.matches('}').count(), "the brake is put back in some modes only");
     assert!(!["continue;", "return;", "break;"].iter().any(|out| tick.contains(out)), "a mode leaves the tick before the brake is put back");
     assert!(!tick.contains(".fetch_add(1,") && after.contains(".fetch_add(1,"), "the loop beats before the brake is put back");
-    assert!(wheels.contains("matchheld_op(KIND_MOTOR,id){Some(op)=>(azos_syscall::motor_host::rest_of(op),0),None=>(dir,speed_pct),}"));
+    assert!(wheels.contains("matchheld_op(KIND_MOTOR,id){Some(op)ifazos_syscall::motor_host::rests_at_brake(op)=>(azos_robot::MotorDir::Brake,0),Some(_)=>(azos_robot::MotorDir::Coast,0),None=>(dir,speed_pct),}"));
     let wire = code(include_str!("../../../../crates/domains/robot/safety-core/src/actuation.rs"));
     assert!(wire.contains("BootHook::Tasks(|_|{azos_syscall::motor_host::say_unknown_safe_states();}),"), "an unknown safe state is found at the first miss");
 }

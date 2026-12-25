@@ -2436,9 +2436,10 @@ static GUARD_PAGES_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// is mapped there below an unmapped guard, so an overflow faults instead of
 /// corrupting silently. After `vmm::enable_paging()` and before the first
 /// task. `guard_too` (runtime canary `stack-guard-skip`) maps the guards as
-/// well. False: the window could not be set up, and no task can be made.
-pub fn setup_stack_guard_pages(guard_too: bool) -> bool {
-    let ok = azos_mm::kstack::init(guard_too);
+/// well. `area` picks where in the window the stacks lie.
+/// False: the window could not be set up, and no task can be made.
+pub fn setup_stack_guard_pages(guard_too: bool, area: Option<u64>) -> bool {
+    let ok = azos_mm::kstack::init(guard_too, area);
     GUARD_PAGES_ACTIVE.store(ok && !guard_too, Ordering::Release);
     ok
 }

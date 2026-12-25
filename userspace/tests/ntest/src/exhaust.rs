@@ -9,7 +9,7 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use azos_libsys as sys;
 
-use crate::memory::{fill, holds, map, pages_used, tables_between, unmap, PAGE};
+use crate::memory::{fill, holds, map, page, pages_used, tables_between, unmap};
 use crate::{st, Deadline, Tap};
 
 /// One create past the most this build allows: its limit counts the first thread.
@@ -66,7 +66,8 @@ fn start(slot: usize) -> isize {
     GO[slot].store(0, Ordering::Release);
     CTID[slot].store(u32::MAX, Ordering::Release);
     let top = addr_of_mut!(STACKS) as usize + (slot + 1) * STACK;
-    match sys::thread::create(parked, top, slot as u64, CTID[slot].as_ptr()) {
+    // SAFETY: the slot's stack is free until `stop` saw its word cleared; the word is a static.
+    match unsafe { sys::thread::create_with_tls(parked, top, slot as u64, CTID[slot].as_ptr(), 0) } {
         Ok(_) => 0,
         Err(e) => {
             CTID[slot].store(0, Ordering::Release);
@@ -111,6 +112,7 @@ fn fill_threads() -> (usize, isize) {
 /// second fill reaches the same number. Kernel faults: a thread past the limit, a group slot an exit does not give
 /// back, a refused create that keeps a slot. Canary `threads-no-cleartid-canary` (no join), mutant: the group's
 /// `live` not decremented at a thread's exit.
+// covers: SYS_THREAD_CREATE good err:Again
 fn threads(t: &mut Tap) {
     let again = st(sys::Status::Again);
     let first = members();
@@ -187,7 +189,8 @@ fn memory_objects(t: &mut Tap) -> usize {
     n
 }
 
-/// Pages this Domain may still be charged.
+/// Pages this Domain may still be charged. The row's kernel memory outlasts them (`frames_first_kmem_kib`): a table the soak
+/// left takes more of that than one object does.
 fn room() -> usize {
     let own = sys::domain::own().ok();
     own.and_then(|o| Some(o.page_limit?.saturating_sub(o.pages_used) as usize)).unwrap_or(usize::MAX)
@@ -197,7 +200,7 @@ fn room() -> usize {
 fn cycle(i: u64, at: &mut usize) -> bool {
     let mut ok = match map(2) {
         Some(p) => {
-            *at = p + PAGE;
+            *at = p + page();
             fill(p, 2, i);
             holds(p, 2, i) && unmap(p, 2) == 0
         }

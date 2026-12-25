@@ -4,7 +4,7 @@
 //! [`Sensor::producer`] returns the one writer once. Publish leaves preemption on: with two slots or more no reader waits for a store in progress.
 
 use crate::instances::{Instances, Lease, RegisterError};
-use azos_abi::sensor_sample::instance;
+pub use azos_devif::sensor::instance;
 pub use azos_devif::sensor::Sample;
 use azos_rings::{Log, Next, Reader, Writer};
 
@@ -37,6 +37,28 @@ pub enum Quantity {
     Image,
 }
 
+impl Quantity {
+    /// `azos_abi::sensor_sample::quantity`.
+    pub const fn number(self) -> u16 {
+        use azos_abi::sensor_sample::quantity as q;
+        match self {
+            Quantity::Acceleration => q::ACCELERATION,
+            Quantity::AngularRate => q::ANGULAR_RATE,
+            Quantity::Distance => q::DISTANCE,
+            Quantity::Angle => q::ANGLE,
+            Quantity::Count => q::COUNT,
+            Quantity::Voltage => q::VOLTAGE,
+            Quantity::Current => q::CURRENT,
+            Quantity::Charge => q::CHARGE,
+            Quantity::Ratio => q::RATIO,
+            Quantity::Temperature => q::TEMPERATURE,
+            Quantity::Coordinate => q::COORDINATE,
+            Quantity::Flags => q::FLAGS,
+            Quantity::Image => q::OPAQUE,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
     MilliG,
@@ -53,6 +75,20 @@ pub enum Unit {
     CentiDegC,
     Bits,
     None,
+}
+
+impl Unit {
+    /// The fraction that takes a value to its quantity's base unit. A standard gravity is 9.80665 m/s^2 by definition, so
+    /// a milli-g is exact.
+    pub const fn scale(self) -> (i32, i32) {
+        match self {
+            Unit::MilliG => (980_665, 100_000_000),
+            Unit::MilliDegPerSec | Unit::Millimeter | Unit::MilliVolt | Unit::MilliAmp | Unit::MilliAmpHour | Unit::MilliDegC => (1, 1_000),
+            Unit::CentiDegree | Unit::CentiDegC | Unit::Percent => (1, 100),
+            Unit::DegreeE7 => (1, 10_000_000),
+            Unit::Ticks | Unit::Bits | Unit::None => (1, 1),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,27 +113,30 @@ impl Channel {
     pub const fn admits(&self, v: i64) -> bool {
         self.min <= v && v <= self.max
     }
+
+    /// The channel as the `Sensor` interface describes it.
+    pub const fn describe(&self) -> azos_devif::sensor::Channel {
+        let (num, den) = self.unit.scale();
+        azos_devif::sensor::Channel {
+            quantity: self.quantity.number(),
+            width: self.width,
+            signed: self.signed,
+            rate_hz: self.rate_hz,
+            num,
+            den,
+            min: self.min,
+            max: self.max,
+        }
+    }
 }
 
 /// Channel `idx` of `sample`, laid out as `chans` say. `None` when the record does not reach it.
 pub fn value(chans: &[Channel], sample: &Sample, idx: usize) -> Option<i64> {
     let ch = chans.get(idx)?;
     let off: usize = chans[..idx].iter().map(|c| c.width as usize).sum();
-    let end = off + ch.width as usize;
-    if end > sample.len as usize {
-        return None;
-    }
     let mut all = [0u8; azos_devif::sensor::SAMPLE_BYTES];
-    sample.copy_to(&mut all);
-    let mut raw = [0u8; 8];
-    raw[..ch.width as usize].copy_from_slice(&all[off..end]);
-    let v = u64::from_le_bytes(raw);
-    Some(if ch.signed {
-        let shift = 64 - 8 * ch.width as u32;
-        ((v << shift) as i64) >> shift
-    } else {
-        v as i64
-    })
+    let len = sample.copy_to(&mut all);
+    azos_devif::sensor::raw_value(all[..len].get(off..off + ch.width as usize)?, ch.signed)
 }
 
 /// A sample of `vals` in channel order, each little-endian and as wide as its channel (the inverse of [`value`]).
@@ -168,7 +207,7 @@ impl Sensor {
         }
     }
 
-    fn stream(&self) -> Option<&'static Stream> {
+    pub fn stream(&self) -> Option<&'static Stream> {
         match self.source {
             Source::Stream(s) => Some(s),
             Source::Chip(_) | Source::Unsupported => None,
@@ -286,6 +325,7 @@ pub fn attach_board(n: u32, sensor: &'static Sensor) -> Result<(), RegisterError
 }
 
 const _: () = assert!(INSTANCES >= instance::COUNT, "Kconfig SENSOR_INSTANCES is below the board's own sensors");
+const _: () = assert!(INSTANCES <= azos_devif::sensor::INSTANCES_MAX as usize, "Kconfig SENSOR_INSTANCES is past what a topology can name");
 
 /// Thermal-zone temperature in milli-degrees Celsius, wider than any part can measure.
 /// A reading past the range is a transport fault, not a temperature to act on.
@@ -297,13 +337,13 @@ pub fn temperature_sample(mdeg: i32, acq_ns: u64) -> Sample {
     pack(&TEMPERATURE_CHANNELS, &[mdeg as i64], 0, acq_ns)
 }
 
-/// Power-monitor record: voltage (mV), current (mA), charge used (mAh), percent, sag, failsafe.
-pub static POWER_CHANNELS: [Channel; 6] = [
-    Channel::new(Quantity::Voltage, Unit::MilliVolt, 2, false, 0, u16::MAX as i64, 0),
-    Channel::new(Quantity::Current, Unit::MilliAmp, 2, false, 0, u16::MAX as i64, 0),
-    Channel::new(Quantity::Charge, Unit::MilliAmpHour, 4, false, 0, u32::MAX as i64, 0),
-    Channel::new(Quantity::Ratio, Unit::Percent, 1, false, 0, 100, 0),
-    Channel::new(Quantity::Flags, Unit::Bits, 1, false, 0, 1, 0),
+/// The channels of `azos_abi::sensor_sample::power_record`: voltage, current into the load, net charge, the count it belongs
+/// to, status.
+pub static POWER_CHANNELS: [Channel; 5] = [
+    Channel::new(Quantity::Voltage, Unit::MilliVolt, 4, false, 0, u32::MAX as i64, 0),
+    Channel::new(Quantity::Current, Unit::MilliAmp, 4, true, i32::MIN as i64, i32::MAX as i64, 0),
+    Channel::new(Quantity::Charge, Unit::MilliAmpHour, 4, true, i32::MIN as i64, i32::MAX as i64, 0),
+    Channel::new(Quantity::Count, Unit::None, 4, false, 0, u32::MAX as i64, 0),
     Channel::new(Quantity::Flags, Unit::Bits, 1, false, 0, 1, 0),
 ];
 

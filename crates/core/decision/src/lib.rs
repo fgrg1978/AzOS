@@ -9,6 +9,8 @@
 mod deny;
 mod journal;
 pub mod numbers;
+mod launch;
+pub use launch::set_launch_of;
 pub mod owned;
 mod query;
 pub mod receipt;
@@ -26,9 +28,10 @@ pub use prov::{
 };
 pub use short::set_irqs_off;
 pub use slack::Slack;
-pub use gate::{record_dma_gate, DmaGate};
+pub use gate::{record_dma_gate, record_pcie_error, DmaGate};
 pub use prov::{
-    COMPACT_FORM, COMPACT_MAJOR, COMPACT_MINOR, FULL_FORM, FULL_MAJOR, FULL_MINOR, OFF_VERSION as PROVENANCE_OFF_VERSION, PART_CRITICAL,
+    COMPACT_FORM, COMPACT_MAJOR, COMPACT_MINOR, FULL_FORM, FULL_MAJOR, FULL_MINOR, OFF_LAUNCH as PROVENANCE_OFF_LAUNCH,
+    OFF_VERSION as PROVENANCE_OFF_VERSION, PART_CRITICAL, PRESENT_LAUNCH, SIZE_MINOR_0 as PROVENANCE_SIZE_MINOR_0,
 };
 pub use query::{for_each_held, lookup, query, Filter};
 pub use owned::{Owned, OWNED_ROWS, OWNED_SIZE};
@@ -282,6 +285,12 @@ pub enum Rule {
     VdsoPlace,
     /// A native image's stack and mmap area were placed below their fixed tops (Kconfig `USER_ASLR`), or stayed there for want of a seed.
     AslrAreas,
+    /// A task was ended by a control-flow or data-integrity check of the hardware: a landing pad, a shadow stack, a signed pointer, a memory tag.
+    HwIntegrity,
+    /// A sensor answers with what cannot be a reading: its consumers get none.
+    SensorFault,
+    /// A PCI Express function reported an error that nothing mended.
+    PcieError,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -345,7 +354,7 @@ impl Rule {
         }
         matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::WaitDepth | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
-            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest)
+            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest | Rule::HwIntegrity)
     }
 }
 
@@ -355,8 +364,10 @@ impl Rule {
 pub enum MemKillReason {
     /// The page allocator was empty when the task broke copy-on-write.
     CowOom = 1,
-    /// The first touch of a reserved page needed kernel memory the Domain had no room for.
+    /// Reserved: the Domain's limit refused the first touch of a reserved page. No fault is refused so.
     Quota = 2,
+    /// The page allocator was empty at the first touch of a page the task may use.
+    DemandOom = 3,
 }
 
 /// The subject of a [`Rule::HardeningFallback`]: which defence the boot goes on without. One list, so no two share a number.
@@ -392,6 +403,8 @@ pub enum Guard {
     KeyFloorOnVolume = 16,
     /// x86_64 PCID, off for the INVLPG erratum.
     PcidErratum = 17,
+    /// A grant may name a NIC queue by the order the NICs came up in (Kconfig `NET_NICQ_ETH_NAMES` above the General level).
+    NicByOrder = 22,
     /// A trust policy set weaker than the SECURITY posture's default (`kernel/src/boot/weaker.rs`): the posture, then how many.
     BelowLevel = 23,
 }
@@ -511,7 +524,8 @@ pub const RULES: &[RuleInfo] = &[
     },
     RuleInfo {
         // Subject is the bus handle. `bus` 0 PCI, 1 device tree, 2 virtio-mmio, 3 platform. `id` is vendor<<16|device, the virtio id, or FNV-1a of the first `compatible`. `why` 1 no row, 2 a row refuses it, 3 a Linux driver and the device may master the bus, 4 another device of its class has the one server (`LX_SERVER_PER_DEVICE`), 5 the module list is longer than one server (`LX_MODULES_PER_SERVER`).
-        // Bus 4 is a `[volume.NAME]` row (subject and `id` are its partition, 0 the FAT32 boot volume). `why` is [`numbers::VolumeWhy`].
+        // Bus 4 is a `[volume.NAME]` row (subject and `id` are its place in the topology, from 1, and 0 the FAT32 boot volume). `why` is [`numbers::VolumeWhy`].
+        // Bus 5 is the blank disk an installer asked for: `id` is the digest of its path and serial number, and the subject its low half. `why` is [`numbers::InstallWhy`].
         name: "device-admission",
         subject: "device",
         fields: ["bus", "id", "why"],
@@ -689,12 +703,12 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the output's own label: the inputs' labels bound what it may be trusted for",
     },
     RuleInfo {
-        // `effect` is `kind << 8 | class` (kind 1 a motor, class 1 reversible). `reason` 1 queue at its effect limit, 4 the deadline-watch table is full, 7 every recorder queue's writer stayed taken. `ring_len` for reason 1 is the refusing queue in bits 32.. and its records in bits 0..31. For reason 4 it is the records the recorder holds.
+        // `effect` is `kind << 8 | class` (kind 1 a motor, class 1 reversible). `reason` 1 queue at its effect limit, 4 the deadline-watch table is full, 7 every recorder queue's writer stayed taken, 8 the record could not be made durable, 9 the task has ended. `ring_len` for reason 1 is the refusing queue in bits 32.. and its records in bits 0..31. For reason 4 it is the records the recorder holds, for reason 9 1 for a task that is gone and 2 for one whose slot was given to another while it was looked at. A task's number is given again: the subject of reason 9 names the task that ended.
         name: "effect-record",
         subject: "tid",
         fields: ["effect", "reason", "ring_len"],
         rejected_if_yes: "-",
-        rejected_if_no: "issue the effect: its record would not be committed first, so a fault or a power cut could leave an effect nobody can account for",
+        rejected_if_no: "issue the effect: its record would not be committed first, so a fault or a power cut could leave an effect nobody can account for, or its task has ended and has no envelope",
     },
     RuleInfo {
         // Subject is the PCR. `stage` 1 kernel image, 2 signed configuration, 3 topology. `digest` is the first eight bytes of the SHA-256, big endian. On an admit, `how` is the stage's detail (kernel: 0 build-id, 1 the text as it stands; topology: 0 the signed file, 1 the built-in). On a refuse it is the driver's error code.
@@ -769,7 +783,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the data: the Domain's delete row (or the provenance of its data) does not allow an op that destroys this much",
     },
     RuleInfo {
-        // Subject is the task (`rt_time`, `rt::reserve`). `asked_ppm` is the density in parts per million of a hart, `ceiling_ppm` the most the Domain's `rt_time` row lets one reservation take. `level` 1 cautious, 2 slow, 3 contained.
+        // Subject is the task (`rt_time`, `rt::reserve`). `asked_ppm` is the density with what the Domain has booked already, in parts per million of a hart, `ceiling_ppm` the most the Domain's `rt_time` row lets it book. `level` 1 cautious, 2 slow, 3 contained.
         name: "envelope-rt-time",
         subject: "tid",
         fields: ["asked_ppm", "ceiling_ppm", "level"],
@@ -865,7 +879,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "give no quote: a quote of a state that does not match, or to a caller without the right, would vouch for a machine it should not",
     },
     RuleInfo {
-        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many.
+        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many. Stage `BootPartition`: `version` and `floor` are the halves of the partition's GPT GUID as on the medium, `reason` 0 the loader named it, 1 the loader named none, 2 it named something that is no GUID (1 and 2: the first disk was searched), 3 no disk has it.
         name: "boot-chain",
         subject: "stage",
         fields: ["version", "floor", "reason"],
@@ -873,7 +887,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "do not run the stage: the chain is broken, and everything after it would run on trust nobody checked",
     },
     RuleInfo {
-        // Subject is the CPU that took the report (or the device). `kind` 1 corrected memory, 2 uncorrected, 3 cache, 4 bus or link, 5 device. `addr` is the physical address or 0. `action` 1 logged, 2 page retired, 3 task killed, 4 device reset, 5 system stopped.
+        // Subject is the CPU that took the report (or the device). `kind` 1 corrected memory, 2 uncorrected, 3 cache, 4 bus or link, 5 device. `addr` is the page of the user address that reported it, or 0; never a physical address. `action` 1 logged, 2 page retired, 3 task killed, 4 device reset, 5 system stopped.
         name: "ras",
         subject: "cpu",
         fields: ["kind", "addr", "action"],
@@ -993,7 +1007,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "grant it, or keep it past its timeout: one task could keep the machine awake for ever",
     },
     RuleInfo {
-        // Subject is the task. `ifindex` 1 is eth0. `why` is `azos_net::nic_queue::Refusal::code`: 1 the primary interface, 2 the route to the link peer leaves by it.
+        // Subject is the task. `ifindex` 1 is eth0. `why` is `azos_net::nic_queue::Refusal::code`: 1 the primary interface, 2 the route to the link peer leaves by it. `deny` with 3 (`WHY_AUTHORITY_GONE`): the holder's capability was revoked or moved.
         name: "nic-queue",
         subject: "tid",
         fields: ["ifindex", "queue", "why"],
@@ -1278,7 +1292,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "claim the partition isolated: the hardware cannot keep another Domain out of its cache share",
     },
     RuleInfo {
-        // Subject is the requester id. `gate` 0 bus master cleared before the drivers bind, 1 after they settled, 2 placed into IOMMU Block, 3 (Admit) left mastering with nothing to confine it, 4 (Admit) left unconfined by a signed allowance. `why` is `azos_iommu::Why` for gate 2, else 0. `standing` (gates 0, 1, 3, 4) bit 0 an IOMMU unit is up, bit 1 the unit holds it blocked or translating, bit 2 a kernel driver bound it.
+        // Subject is the requester id. `gate` 0 bus master cleared before the drivers bind, 1 after they settled, 2 placed into IOMMU Block, 3 (Admit) left mastering with nothing to confine it, 4 (Admit) left unconfined by a signed allowance, 5 (the subject is the place in the list of a unit) an IOMMU unit the firmware lists did not start. `why` is `azos_iommu::Why` for gate 2, 1 at gate 0 when the firmware did not give the function up, why the unit is not driven at gate 5, else 0. `standing` (gates 0, 1, 3, 4) bit 0 an IOMMU unit is up, bit 1 the unit holds it blocked or translating, bit 2 a kernel driver bound it.
         name: "dma-gate",
         subject: "rid",
         fields: ["gate", "why", "standing"],
@@ -1318,7 +1332,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "start the row from an image that is not there: the plan would list a component nothing can run",
     },
     RuleInfo {
-        // Subject is the Domain that holds the frame, 0 for none or for a free frame. offset is bytes from the managed RAM base, never an address. total is the frames retired so far. cause is 0 reported, 1 patrol, 2 immutable frame changed. Deny is the first retirement refused at the cap (`MM_RETIRE_MAX`): an alarm, recorded once.
+        // Subject is the Domain that holds the frame, 0 for none or for a free frame. offset is bytes from the managed RAM base, never an address. total is the frames retired so far. cause is 0 reported, 1 patrol, 2 immutable frame changed, 3 corrected too often. Deny is the first retirement refused at the cap (`MM_RETIRE_MAX`): an alarm, recorded once.
         name: "frame-retired",
         subject: "domain",
         fields: ["offset", "total", "cause"],
@@ -1373,6 +1387,30 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_yes: "-",
         rejected_if_no: "place the stack and the mmap area from a seeded draw: without it they sit at known addresses",
     },
+    RuleInfo {
+        // Subject is the task. kind is the exit note's `FaultKind`: 64 landing pad, 65 shadow stack, 66 signed pointer, 67 memory tag. pc is the user address that faulted. cause is the ISA's own word (scause, ESR_EL1, vector).
+        name: "hw-integrity",
+        subject: "tid",
+        fields: ["kind", "pc", "cause"],
+        rejected_if_yes: "-",
+        rejected_if_no: "let the task go on, or restart it as after a crash: a failed integrity check is what an exploit attempt looks like",
+    },
+    RuleInfo {
+        // Subject is the I2C bus << 8 | address. why is 1 the calibration gives no answer (the sensor stays bad until it is probed again), 2 the value is outside what the part measures. value is that one, in the quantity's unit.
+        name: "sensor-fault",
+        subject: "bus<<8|addr",
+        fields: ["why", "value", "-"],
+        rejected_if_yes: "-",
+        rejected_if_no: "publish the number: a barometer's 0 Pa reads as a real, extreme altitude",
+    },
+    RuleInfo {
+        // Subject is the requester id. `severity` 1 a transaction was lost, 2 the link or the function is not to be trusted. The two status words hold the bits that are not masked.
+        name: "pcie-error",
+        subject: "rid",
+        fields: ["severity", "uncorrectable", "corrected"],
+        rejected_if_yes: "take the function out of service: its driver recovers it, or gives it up",
+        rejected_if_no: "-",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1384,6 +1422,8 @@ pub struct Record {
     pub n: [u64; 3],
     /// Timebase ticks when written ([`ticks_to_ns`]). 0 means no clock was installed.
     pub ts: u64,
+    /// [`ProvenanceRecord::launch`].
+    pub launch: u64,
 }
 
 /// Numbers from [`reserved_rule::FIRST`] for move, lend, confirm, forget and handover (`Declassify` already has its number). No variant and no [`RULES`] row yet, so [`rule_info`] is `None`.
@@ -1658,10 +1698,10 @@ fn view(seq: u64) {
 
 /// Ring-only: the hook gets the widened words [`lookup`] would return, and does not read the ring back.
 #[inline(never)]
-fn view_ring(seq: u64, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], ts: u64) {
+fn view_ring(seq: u64, rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], (ts, launch): (u64, u64)) {
     if let Some(f) = VIEW.get() {
         let ts = if cfg!(feature = "view-record-no-clock-canary") { 0 } else { ts };
-        let r = Record { seq, rule: rule as u8, verdict: verdict as u8, subject, n, ts };
+        let r = Record { seq, rule: rule as u8, verdict: verdict as u8, subject, n, ts, launch };
         f(seq, false, Some(&ProvenanceRecord::from_record(&r).to_words()));
     }
 }
@@ -1863,9 +1903,10 @@ fn record_full(r: Receipt) -> u64 {
     }
     // An id is claimed only when the record is stored (the ring's index claims it).
     // `SKIP` (gate canary) claims none, so nothing is stored.
-    let (seq, ts) = if ON { write(rule, verdict, subject, n) } else if to_sink { (claim(), 0) } else { (0, 0) };
+    let launch = if ON || to_sink { launch::of(rule as u8, subject) } else { 0 };
+    let (seq, ts) = if ON { write(rule, verdict, subject, n, launch) } else if to_sink { (claim(), 0) } else { (0, 0) };
     if to_sink {
-        durable(&r, n, seq);
+        durable(&r, n, seq, launch);
     }
     // A held-back record is not copied. Its `RefusalLimited` report is, so a flood cannot push another record out of the security ring.
     #[cfg(feature = "security")]
@@ -1880,7 +1921,7 @@ fn record_full(r: Receipt) -> u64 {
         if to_sink {
             view(seq);
         } else {
-            view_ring(seq, rule, verdict, subject, n, ts);
+            view_ring(seq, rule, verdict, subject, n, (ts, launch));
         }
     }
     seq
@@ -1896,9 +1937,10 @@ pub fn image_admitted(digest: &[u8; 32], basis: u8, about: impl FnOnce() -> ([u8
 }
 
 #[inline(never)]
-fn durable(r: &Receipt, n: [u64; 3], seq: u64) {
+fn durable(r: &Receipt, n: [u64; 3], seq: u64, launch: u64) {
     let mut p = ProvenanceRecord::new(r.rule as u8, r.verdict as u8, r.subject, n);
     p.seq = seq;
+    p.set_launch(launch);
     if r.row != 0 || r.signer != 0 {
         p.set_row(r.row, r.signer);
     }
@@ -1939,7 +1981,7 @@ fn claim() -> u64 {
 
 /// Store in the ring and return the id (0 under `decision-skip`). With no ring, only the id is claimed.
 #[inline(never)]
-fn write(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> (u64, u64) {
+fn write(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3], launch: u64) -> (u64, u64) {
     if SKIP.load(Ordering::Relaxed) {
         return (0, 0);
     }
@@ -1960,10 +2002,11 @@ fn write(rule: Rule, verdict: Verdict, subject: u32, n: [u64; 3]) -> (u64, u64) 
             p.word(8, n[0]);
             p.word(16, n[1]);
             p.word(24, n[2]);
+            p.word(32, launch);
         });
         return (i + 1, ts);
     }
-    let _ = (rule, verdict, subject, n);
+    let _ = (rule, verdict, subject, n, launch);
     (claim(), 0)
 }
 
@@ -2007,6 +2050,7 @@ pub fn read_ring(seq: u64) -> Result<Record, rec_ring::Read> {
         subject: w(0) as u32,
         n: [w(8), w(16), w(24)],
         ts: env.ts,
+        launch: w(32),
     })
 }
 

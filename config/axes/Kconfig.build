@@ -538,7 +538,7 @@ config CHAOS
     depends on BUILD_TYPE_DEV && !SECURE_BOOT_ENFORCED
     help
       Compiles the fault-injection registry (crates/core/chaos) and its
-      nine named injection points: frame-alloc (the page allocator answers
+      ten named injection points: frame-alloc (the page allocator answers
       out of memory), heap-alloc (the kernel heap answers null; test scope
       only, the kernel's heap allocations are infallible), ipc-send (a
       pipe write is refused), timer-wake (the timer sweep wakes
@@ -547,8 +547,9 @@ config CHAOS
       answers an I/O error), and the device timeouts the drivers' reset
       policy (DEVICE_TIMEOUT_RESETS) answers: nvme-completion-drop (an NVMe
       completion is lost), virtio-net-tx-wedge (the NIC gives no transmitted
-      frame back until it is reset) and xhci-command-drop (an xHCI command
-      is never answered). A point is armed from the kernel command line,
+      frame back until it is reset), xhci-command-drop (an xHCI command
+      is never answered) and uas-answer-drop (a USB Attached SCSI drive's
+      answer is lost). A point is armed from the kernel command line,
       `chaos=<point>:<rate>[:<times>][,...]` (one failure in <rate> calls,
       at most <times> of them, applied once boot init is done) with
       `chaos_seed=<n>`, or from a ktest; the `chaos_*` ktests check that

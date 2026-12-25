@@ -9,10 +9,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 /// The host key of the Motor interface (`azos_devif::key::MOTOR`).
 pub const KEY_MOTOR: u16 = 11;
 
+/// The host key of the Block interface (`azos_devif::key::BLOCK`): a disk taken out ends the capabilities of its partitions.
+pub const KEY_BLOCK: u16 = 14;
+
 /// Any other key never looks at the table.
 #[inline(always)]
 pub const fn tracked(key: u16) -> bool {
-    key == KEY_MOTOR
+    key == KEY_MOTOR || key == KEY_BLOCK
 }
 
 pub const SLOTS: usize = 64;

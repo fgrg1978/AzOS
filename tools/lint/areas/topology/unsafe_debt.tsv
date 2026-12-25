@@ -7,4 +7,3 @@
 crates/core/topology/src/state.rs	5
 kernel/src/boot/topology.rs	3
 kernel/src/tasks/loader.rs	3
-userspace/services/compmgr/src/main.rs	1

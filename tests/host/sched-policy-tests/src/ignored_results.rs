@@ -82,6 +82,33 @@ fn overcharged_fork_abandons_child() {
     assert!(f[charge..gate].contains("MemRefusal::OverBudget => ForkRefusalSite::MemBudget"));
 }
 
+/// The old space of an exec and the space of an exit go in the books of the Domain that ran there; the undo of an exec, a spawn or a
+/// fork in the kernel's, as every `destroy` that names nobody.
+#[test]
+fn teardowns_name_their_books() {
+    let p = process();
+    let handoff = body(&p, "fn take_current_task_exec_ctx_slow(");
+    assert!(handoff.contains("destroy_user_address_space(old, azos_mm::pmm::Books::of(crate::scheduler::current_domain()))"));
+    assert!(body(&p, "pub fn destroy_user_address_space(").contains("aspace::destroy_of(space, books)"));
+    let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+    let exit = body(&l, "unsafe fn release_address_space_at_exit(");
+    assert!(exit.contains("reclaim_stale_spaces(space, exec_old, azos_mm::pmm::Books::of(Some(task.domain())))"));
+    for undo in ["pub fn exec_abort(", "fn exec_admit(", "fn fork_hooked_inner("] {
+        let b = body(&p, undo);
+        assert!(b.contains("aspace::destroy(") && !b.contains("destroy_of("), "{undo} blames a program that never ran the image");
+    }
+}
+
+/// The objects of a program go with it when it execs another, after its share is a new one.
+#[test]
+fn exec_moves_its_share() {
+    let p = process();
+    let commit = body(&p, "pub fn exec_commit(");
+    let alone = commit.find("count_objects_alone(d)").expect("an exec keeps the share of the copies");
+    assert!(alone < commit.find("memobj_share_moved(d)").expect("the objects stay in the old share"));
+    assert!(commit.find("if row_change").unwrap() < alone, "the same program again gets no new share");
+}
+
 #[test]
 fn exec_without_stack_is_refused() {
     let p = process();
@@ -113,4 +140,15 @@ fn adoption_charge_precedes_swap() {
     let leave = refused.find("domain::leave(key)").expect("a refused charge keeps the joined domain");
     assert!(leave < refused.find("return false").unwrap());
     assert!(charge < f.find(".domain.swap(key").unwrap(), "the task moves before its pages are charged");
+}
+
+/// A guard of `mm_lock` stands for a held lock, so the one with the mutex goes last or the machine stops: the look comes
+/// before the mutex is let go. Mutant `mm-outer-guard-first`.
+#[test]
+fn mm_lock_outer_goes_last() {
+    let g = strip(include_str!("../../../../crates/core/sched/src/group.rs"));
+    let b = body(&g[g.find("impl Drop for MmGuard").expect("the guard's end")..], "fn drop(");
+    let look = b.find("assert!(self.held.is_none() || inner.unwrap_or(0) == 0").expect("an outer guard goes before an inner one");
+    assert!(look < b.find("self.held.take()").expect("the mutex goes"), "looked at once the mutex is free");
+    assert!(g.contains("unsafe impl azos_mm::pager::MmLock for MmGuard"));
 }

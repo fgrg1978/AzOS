@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Class-driver IDL, kernel or ring 3. The driver holds only the interface it claimed.
-//! A claim is `slot << 40 | interface << 32 | generation`. A stale generation names nothing.
+//! A claim is `controller generation << 56 | controller << 48 | slot << 40 | interface << 32 | device generation`. A stale generation names nothing.
 //! [`WHOLE_DEVICE`] (`0xff`) may only read descriptors. Data moves on the pipe rings, not these calls.
 
 use azos_devif::Out;
 use azos_idl::azos_interface;
 
 use crate::hw::Memory;
+use crate::usbcore::Text;
 use crate::MAX_CLASS_DRIVERS;
 
 pub mod cdc;
@@ -28,9 +29,22 @@ pub const WHOLE_DEVICE: u8 = 0xff;
 pub struct Claim(pub u64);
 
 impl Claim {
+    /// On the first controller, as it first came up. See [`Claim::on`].
     pub const fn new(slot: u8, iface: u8, generation: u32) -> Claim {
         let generation = if cfg!(feature = "canary-gen-u16") { generation as u16 as u32 } else { generation };
-        Claim((slot as u64) << 40 | (iface as u64) << 32 | generation as u64)
+        Claim((slot as u64) << 40 | (iface as u64) << 32 | generation as u64).on(0, 1)
+    }
+    /// The same claim on controller `index`, which is the `generation`th there (never 0).
+    pub const fn on(self, index: u8, generation: u8) -> Claim {
+        Claim(self.0 & 0x0000_ffff_ffff_ffff | (index as u64) << 48 | (generation as u64) << 56)
+    }
+    pub const fn controller(self) -> u8 {
+        (self.0 >> 48) as u8
+    }
+    /// Both are claims on one device.
+    pub const fn same_device(self, other: Claim) -> bool {
+        const IFACE: u64 = 0xff << 32;
+        self.0 & !IFACE == other.0 & !IFACE
     }
     pub const fn slot(self) -> u8 {
         (self.0 >> 40) as u8
@@ -57,22 +71,29 @@ pub trait UsbClass {
 }
 
 /// One claim, served by the core. `READ` observes. `EXEC` opens and closes pipes.
-#[azos_interface(id = 0x5553_4244, level = 1)]
+#[azos_interface(id = 0x5553_4244, level = 2)]
 pub trait UsbDevice {
     /// 0 `vendor << 16 | product`, 1 `class << 16 | subclass << 8 | protocol` (device descriptor at device scope), 2 speed, 3 `bcdUSB << 16 | bcdDevice`.
+    /// 8 where it is plugged in: `root port | route << 8`, the route as in [`DeviceFacts::route`].
+    /// 10 what the signed row that admitted the interface asks of its driver: bit 0, drive a disk as Bulk-Only.
     /// 4 endpoint count, 5 interface number, 6 the alternate setting the endpoints belong to (0, or the first with endpoints when 0 has none; SET_INTERFACE before a pipe).
     #[idempotent]
     fn info(&self, what: u32) -> Out<u64>;
-    /// Endpoint `index`: `address | attributes << 8 | max packet << 16 | interval << 32 | burst << 40`.
+    /// Endpoint `index` (bits 15:8 the alternate, 0 the interface table): `address | attributes << 8 | max packet << 16 | interval << 32 | burst << 40 | streams << 48 | usage << 56`.
+    /// The device has `2^streams` streams there (0: none). `usage`: [`crate::usbcore::desc::EndpointDesc::usage`].
     #[idempotent]
     fn endpoint(&self, index: u32) -> Out<u64>;
-    /// Open endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8 are the alternate (0: the interface table, [`info`](UsbDevice::info) 6). Returns the pipe number; the driver then takes that pipe's ring ends.
+    /// Open endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8 are the alternate (0: the interface table, [`info`](UsbDevice::info) 6). Bits 31:16: how many streams the pipe carries (a bulk endpoint of USB 3; 0: none), `UNSUPPORTED` when the device or the controller has fewer. Returns the pipe number; the driver then takes that pipe's ring ends.
     fn pipe_open(&mut self, ep: u32) -> Out<u32>;
     /// Close one pipe of this claim. Transfers still queued are dropped.
     fn pipe_close(&mut self, pipe: u32) -> Out<u32>;
-    /// Strike the device's physical port. Strikes survive replug. Enough of them ignore the port.
+    /// The driver gives up on the device: a strike against its physical port, and a reset of the device in the next pass, a few times at most ([`crate::usbcore::Usb::start_over`]). Strikes survive replug. Enough of them ignore the port.
     /// 1 when the port is now ignored, otherwise 0. Also 0 when `USB_FAULT_BAN` is off. A device-scope claim is refused.
     fn misbehaved(&mut self) -> Out<u32>;
+    /// End the transfer on `stream` of a pipe with streams. It completes, as stopped unless it had finished. The other streams go on.
+    fn stream_cancel(&mut self, pipe: u32, stream: u32) -> Out<u32>;
+    /// `on` 1: the driver waits for nothing but the device's next word on this interface, so the device may be suspended (`USB_AUTOSUSPEND_MS`) with what is queued left as it is. 0, as an interface begins: it may not.
+    fn idle(&mut self, on: u32) -> Out<u32>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +103,14 @@ pub struct DeviceFacts {
     pub tier: u8,
     /// Another interface has a class the caller listed as conflicting.
     pub composite_conflict: bool,
+    /// What the device was before a reset, its own or the controller's, when it never left its root port. Behind a hub nobody can tell, so never there.
+    pub before: Option<Claim>,
+    /// The hub ports between the root port and the device, four bits each, the first lowest.
+    pub route: u32,
+    /// [`crate::usbcore::Device::serial`].
+    pub serial: Text,
+    /// A signed row names its vendor, its product and this interface's class.
+    pub named: bool,
 }
 
 /// Session, DMA memory, and admission, aside from the pipes. `Usb` hosts a kernel driver. `ring3::Port` hosts a ring-3 one.
@@ -91,11 +120,26 @@ pub trait Host<'q> {
     where
         Self: 'a;
     fn session(&mut self, claim: Claim) -> Self::Session<'_>;
-    fn mem(&self) -> &Self::Mem;
+    /// Memory the controller of `claim` reaches.
+    fn mem(&self, claim: Claim) -> &Self::Mem;
     /// Highest bus address the controller can reach.
     fn dma_mask(&self) -> u64;
     /// The device behind `claim`, when that claim still names it.
     fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts>;
+    /// `claim` is on this host's controller.
+    fn drives(&self, claim: Claim) -> bool;
+}
+
+/// The controllers under a class driver that takes devices of any. Each call goes to the one `claim` is on.
+pub trait Controllers {
+    /// Run `f` on the device behind `claim`. `false`: its controller is gone.
+    fn with(&mut self, claim: Claim, f: &mut dyn FnMut(&mut dyn UsbDevice)) -> bool;
+    /// [`crate::usbcore::Usb::start_over`].
+    fn start_over(&mut self, claim: Claim) -> bool;
+    /// [`Host::facts`].
+    fn facts(&self, claim: Claim, conflicting: fn(u8) -> bool) -> Option<DeviceFacts>;
+    /// The memory its DMA reaches.
+    fn mem(&self, claim: Claim) -> Option<&dyn Memory>;
 }
 
 /// A strike owed to [`UsbDevice::misbehaved`]. Noted where the driver drops the device, often with no session. Paid on the next turn that has one.

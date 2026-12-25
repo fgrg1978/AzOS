@@ -30,12 +30,21 @@ mod rv {
 
     #[test]
     fn susp_exists_from_sbi_2_0() {
-        assert!(!spec_has_system_suspend(0), "the base call failed");
-        assert!(!spec_has_system_suspend(V1 | 0x03));
-        assert!(!spec_has_system_suspend(V2 - 1));
-        assert!(spec_has_system_suspend(V2));
-        assert!(spec_has_system_suspend(V2 | 1));
-        assert!(spec_has_system_suspend(3 << 24));
+        assert!(!spec_has_v2(0), "the base call failed");
+        assert!(!spec_has_v2(V1 | 0x03));
+        assert!(!spec_has_v2(V2 - 1));
+        assert!(spec_has_v2(V2));
+        assert!(spec_has_v2(V2 | 1));
+        assert!(spec_has_v2(3 << 24));
+    }
+
+    /// SBI 2.0 §12 and SBI 3.0 FWFT. The host has no firmware: every call answers `NOT_SUPPORTED`.
+    #[test]
+    fn dbcn_and_fwft_ids() {
+        assert_eq!(EXT_DBCN, u32::from_be_bytes(*b"DBCN") as usize);
+        assert_eq!((DBCN_WRITE_BYTE, FWFT_MISALIGNED_EXC_DELEG, FWFT_PTE_AD_HW_UPDATING), (2, 0, 4));
+        assert!(!debug_console_available());
+        assert_eq!(ask_misaligned_delegation(), ERR_NOT_SUPPORTED);
     }
 
     #[test]

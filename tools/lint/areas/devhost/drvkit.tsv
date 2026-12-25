@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # drvkit: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 2
+# api_level 4
 az::class::const BEFORE_DEVHOST	const BEFORE_DEVHOST: u8 = 2
 az::class::const NORMAL	const NORMAL: u8 = 0
 az::class::const RT	const RT: u8 = 1
 az::class::const SAFETY_READ	const SAFETY_READ: u8 = 3
 az::const ABI_MAJOR	const ABI_MAJOR: u16 = 0
-az::const ABI_MINOR	const ABI_MINOR: u16 = 1
+az::const ABI_MINOR	const ABI_MINOR: u16 = 2
 az::const ENTRY	const ENTRY: &str = "azmod_entry"
 az::const NAME_MAX	const NAME_MAX: usize = 16
 az::const NOTE_DESC_LEN	const NOTE_DESC_LEN: usize = 24 + NAME_MAX
 az::const NOTE_OWNER	const NOTE_OWNER: &[u8] = b"AzOS\0"
 az::const NOTE_SECTION	const NOTE_SECTION: &str = ".note.azos.module"
 az::const NOTE_TYPE	const NOTE_TYPE: u32 = 0x415a_0001
-az::const SYMBOLS	const SYMBOLS: &[Symbol] = &[sym("azk_i2c_write", 1, grant::I2C), sym("azk_i2c_read", 1, grant::I2C)...#07052f6a5c
+az::const SYMBOLS	const SYMBOLS: &[Symbol] = &[sym("azk_i2c_write", 1, grant::I2C), sym("azk_i2c_read", 1, grant::I2C)...#67a8f79d1e
 az::field Grant.handle	u32
 az::field Grant.kind	u32
 az::field Note.caps	u32
@@ -33,6 +33,7 @@ az::fn Note::allows	fn allows(&self, placement: u8) -> bool
 az::fn Note::decode	fn decode(desc: &[u8]) -> Option<Note>
 az::fn Note::name	fn name(&self) -> &[u8]
 az::fn lookup	fn lookup(name: &[u8]) -> Option<&'static Symbol>
+az::format Note::decode	{ if desc.len() != NOTE_DESC_LEN { return None; } let mut name = [0u8; NAME_MAX]; name.copy_from_sli...#584078ab87
 az::grant::const DMA	const DMA: u32 = 1 <<3
 az::grant::const I2C	const I2C: u32 = 1 <<0
 az::grant::const IRQ	const IRQ: u32 = 1 <<2
@@ -52,7 +53,7 @@ az::place::const STATIC	const STATIC: u8 = 1 <<0
 az::struct Grant	#[repr(C)] struct Grant
 az::struct Note	struct Note @opaque
 az::struct Symbol	struct Symbol
-crate::const API_LEVEL	const API_LEVEL: u16 = 2
+crate::const API_LEVEL	const API_LEVEL: u16 = 4
 crate::enum Width	enum Width
 crate::enum Width/W16	
 crate::enum Width/W32	
@@ -86,7 +87,7 @@ crate::trait Ticks/fn ticks_for_us	fn ticks_for_us(&self, us: u64) -> u64 @dflt
 crate::trait Ticks/fn wait_us	fn wait_us(&self, us: u64, mut done: impl FnMut() -> bool) -> bool @dflt
 crate::use dma::{Direction, Dma, DmaBuf, DmaError}	
 crate::use irq::{Ack, Irq}	
-crate::use pci::PciConfig	
+crate::use pci::{rmw_command, PciConfig}	
 crate::use window::Window	#[cfg(feature = "window")]
 fake::const FakeBuf::IDLE	const IDLE: FakeBuf = FakeBuf { cpu: core::ptr::null_mut(), bus: 0, len: 0, log: core::ptr::null() }
 fake::enum Access	enum Access
@@ -143,6 +144,7 @@ fake::struct FakePci	struct FakePci @opaque
 fake::struct FakePorts	struct FakePorts @opaque
 fake::struct FakeTicks	struct FakeTicks @opaque
 module::fn KitI2c::of	fn of(g: &Grant) -> Option<Self>
+module::fn KitI2c::row	fn row(&self) -> Option<[u32; 3]>
 module::fn abort	fn abort(code: u32) -> !
 module::fn grants	unsafe fn grants<'a>(grants: *const Grant, n: usize) -> &'a [Grant]
 module::fn log	fn log(msg: &[u8])
@@ -201,11 +203,13 @@ ring3::trait IrqSys/fn now_ns	fn now_ns(&self) -> u64 @req
 ~irq::trait Irq/fn mask	fn mask(&self) @req
 ~irq::trait Irq/fn unmask	fn unmask(&self) @req
 ~irq::trait Irq/fn wait	fn wait(&self, timeout_us: u64) -> bool @req
+~pci::fn rmw_command	fn rmw_command<P: PciConfig + ?Sized>(f: &mut P, set: u16, clear: u16)
 ~pci::impl impl<T: PciConfig + ?Sized> PciConfig for &mut T	
 ~pci::trait PciConfig	trait PciConfig
 ~pci::trait PciConfig/fn read16	fn read16(&self, off: u16) -> u16 @dflt
 ~pci::trait PciConfig/fn read32	fn read32(&self, off: u16) -> u32 @req
 ~pci::trait PciConfig/fn read8	fn read8(&self, off: u16) -> u8 @dflt
+~pci::trait PciConfig/fn update_command	fn update_command(&mut self, set: u16, clear: u16) @dflt
 ~pci::trait PciConfig/fn write32	fn write32(&mut self, off: u16, val: u32) @req
 ~window::fn Window::new	const unsafe fn new(base: usize) -> Self
 ~window::impl impl Mmio for Window	

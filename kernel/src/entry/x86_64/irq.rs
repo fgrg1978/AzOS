@@ -16,7 +16,7 @@ const _: () = assert!(azos_limits::IRQ_DESC_MAX >= encode::SYSTEM_VECTOR_FLOOR a
 
 pub static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static TICK_PER_HART: [AtomicU64; crate::MAX_HARTS] = [const { AtomicU64::new(0) }; crate::MAX_HARTS];
-pub static TICK_PERIOD: AtomicU64 = AtomicU64::new(0);
+pub static TICK_ARMED: AtomicBool = AtomicBool::new(false);
 pub static IPI_RECEIVED: [AtomicU64; crate::MAX_HARTS] = [const { AtomicU64::new(0) }; crate::MAX_HARTS];
 pub static CORE_ONLINE: [AtomicBool; crate::MAX_HARTS] = [const { AtomicBool::new(false) }; crate::MAX_HARTS];
 pub static STRAY: AtomicU64 = AtomicU64::new(0);
@@ -30,11 +30,11 @@ pub fn set_tlb_ipi_handler(f: fn()) {
     TLB_IPI_HANDLER.set(f);
 }
 
-pub fn arm_periodic_timer(period: u64) {
+pub fn arm_periodic_timer() {
     use azos_arch::{Cpu, ARCH};
-    TICK_PERIOD.store(period, Ordering::Relaxed);
+    TICK_ARMED.store(true, Ordering::Relaxed);
     let now = ARCH.now_ticks();
-    azos_time::program_at(0, now.wrapping_add(period));
+    azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
 }
 
 /// Out of line so the syscall path's frame does not grow with the guard's registers.
@@ -107,6 +107,11 @@ pub fn dispatch(vector: u8) -> bool {
             false
         }
 
+        encode::CMCI_VECTOR => {
+            super::ext::mca::corrected(azos_sched::smp::current_cpu_id());
+            apic::eoi();
+            false
+        }
         encode::CALL_VECTOR => {
             #[cfg(all(feature = "energy", not(feature = "thermal-smoke")))]
             super::ext::thermal_hw::call_ipi();
@@ -191,21 +196,22 @@ fn device(cpu: u32, gsi: u32) -> bool {
 /// A nearer sleeper deadline is armed ahead of the next tick.
 fn timer_tick() {
     use azos_arch::{Cpu, ARCH};
-    let period = TICK_PERIOD.load(Ordering::Relaxed);
+    let armed = TICK_ARMED.load(Ordering::Relaxed);
     let now = ARCH.now_ticks();
-    if period != 0 {
-        azos_time::program_at(0, now.wrapping_add(period));
+    if armed {
+        azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
     if let Some(slot) = TICK_PER_HART.get(azos_sched::smp::current_cpu_id()) {
         slot.fetch_add(1, Ordering::Release);
     }
 
+    super::ext::mca::tick(azos_sched::smp::current_cpu_id(), now);
     let hz = azos_arch::timer::TICK_HZ;
     let uptime_ms = (hz >= 1000).then(|| now / (hz / 1000));
     azos_syscall::trap::irq::tick_work::<Kernel, TrapFrame>(now, Some(ticks), uptime_ms);
 
-    if period != 0 {
+    if armed {
         if let Some(d) = azos_sched::nearest_timer_deadline() {
             azos_time::arm_if_earlier(d);
         }

@@ -46,6 +46,7 @@ azos_dma = { path = "../../../crates/drivers/dma" }
 # The wire constants virtio/mod.rs and virtio/pci.rs (pulled in by #[path]) compile.
 azos_virtio_proto = { path = "../../../crates/drivers/virtio-proto" }
 azos_virtio_rng = { path = "../../../crates/drivers/virtio-rng" }
+azos_virtio_pci = { path = "../../../crates/drivers/virtio-pci" }
 
 # **Reproduce the kernel's release profile, specifically `overflow-checks`.**
 # Without this the suite compiles arithmetic that silently wraps, so a test
@@ -88,7 +89,12 @@ rtc-efi-zone-sign-canary = ["azos_rtc/rtc-efi-zone-sign-canary"]
 badge-from-pid-canary = []
 # can.rs's backends (Kconfig CAN_LOOPBACK, CAN_MCP2515): both on by default;
 # `--no-default-features` is the row without them.
-default = ["can-loopback", "can-mcp2515", "spi-masters"]
+default = ["can-loopback", "can-mcp2515", "spi-masters", "i2c-sim"]
+# Kconfig I2C_SIM (crates/drivers/bus/src/i2c.rs): the simulated I2C devices;
+# `--no-default-features` is the build without them.
+i2c-sim = []
+i2c-sim-always-canary = []
+pl061-mask-canary = []
 can-loopback = []
 can-mcp2515 = []
 # The SPI master drivers (crates/drivers/bus/src/spi_ctl.rs, spi_pl022.rs,
@@ -147,9 +153,11 @@ can-hw-filter-only-canary = []
 can-rx-unstamped-canary = []
 # instances.rs (pulled via #[path]): a freed number goes to another device
 # (`a_freed_number_is_never_another_devices` goes red); an unregistration does
-# not wait for the ops in flight (`an_unbind_waits_for_the_op_inside_the_controller`).
+# not wait for the ops in flight (`an_unbind_waits_for_the_op_inside_the_controller`);
+# a place is free before the ops inside it left (`a_place_waits_for_the_drain`).
 instances-reuse-canary = []
 instances-no-drain-canary = []
+arena-free-before-drain-canary = []
 # instances.rs: the board block reserves no slot
 # (`the_board_block_is_reserved_and_the_thermal_sensors_follow_it` goes red).
 sensor-reserve-canary = []
@@ -159,15 +167,42 @@ sensor-drop-canary = []
 # virtio/mod.rs (pulled via #[path]) gates its PCI transport on `pci`; declared
 # here so the cfg is a known value on the host build (never enabled).
 pci = []
+# The queues of a virtio-iommu (virtio/iommu.rs), built with the kernel only.
+iommu = []
 # virtio/blk.rs's canaries (never enabled here; declared so the cfg
 # is a known value).
 blk-poll-canary = []
+boot-part-silent-function-canary = []
 blk-irq-open-canary = []
 blk-stall-canary = []
 blk-discard-unmap-canary = []
 blk-short-len-canary = []
 queue-foreign-tag-canary = []
 queue-bind-overwrite-canary = []
+blk-ignore-logical-size-canary = []
+blk-rmw-unclaimed-canary = []
+boot-part-any-disk-canary = []
+boot-part-first-copy-canary = []
+blk-no-retry-canary = []
+blk-single-dispatch-lock-canary = []
+blk-freed-tag-missed-canary = []
+blk-self-wait-canary = []
+nvme-reset-first-canary = []
+ahci-crc-as-disk-canary = []
+ahci-shared-fis-page-canary = []
+ahci-first-disk-only-canary = []
+registry-handles-outlive-disk-canary = []
+registry-twin-first-canary = []
+data-disk-shared-queue-canary = []
+data-disk-any-life-canary = []
+swap-any-type-canary = []
+install-target = []
+install-open-unasked-canary = ["install-target"]
+install-any-disk-canary = ["install-target"]
+install-twin-named-canary = ["install-target"]
+install-erase-mounted-canary = ["install-target"]
+install-open-outlives-holder-canary = ["install-target"]
+question-open-digits-canary = []
 # virtio/blk.rs's F1 probe and its canary: known values, never enabled.
 blk-wait-probe = []
 blk-lock-wait-canary = []
@@ -185,6 +220,9 @@ e1000e = []
 igc = []
 input-rx-canary = []
 virtio-cap-bounds-canary = []
+features-ok-unread-canary = ["azos_virtio_proto/features-ok-unread-canary"]
+platform-access-optional-canary = ["azos_virtio_proto/platform-access-optional-canary"]
+config-torn-canary = ["azos_virtio_proto/config-torn-canary"]
 virtio-reset-nowait-canary = []
 snd-no-reset-canary = []
 virtio-map-fault-canary = []
@@ -202,13 +240,46 @@ net-queue-drop-canary = []
 net-queue-no-end-ring = []
 net-queue-no-full-ring = []
 net-queue-gated-end = []
+# net_queue.rs canary (only the first NIC of a driver gets a number): the gate's host row only.
+net-queue-one-a-driver-canary = []
+# net_queue.rs canary (a NIC whose task wakes the poller costs the poll period too): the gate's host row only.
+net-queue-global-poll-canary = []
 # dwmac.rs canary (the transmit reclaim frees a completion on a frame never announced to the device): the gate's host row only.
 dwmac-tx-announced-canary = []
+# dwmac.rs canary (bring-up waits for the link): the gate's host row only.
+dwmac-link-wait-canary = []
 net-queue-no-slot-reset = []
 # e1000e.rs canary (the transmit reclaim frees a completion on a descriptor never handed to the controller): the gate's host row only.
 nic-tx-announced-canary = []
+# e1000e.rs canary (every device id passes for the 82574L): the gate's host row only.
+e1000e-any-id-canary = []
 # pci_nic.rs canary (a send that finds the transmit ring wedged resets the controller in its own call): the gate's host row only.
 nic-tx-reset-inline-canary = []
+# pci_nic.rs canary (bring-up spins until the link is up): the gate's host row only.
+nic-link-wait-canary = []
+# pci_nic.rs canaries (receive interrupts stay armed during a drain; the throttle register is not written): the gate's host rows only.
+nic-no-rx-mask-canary = []
+nic-no-throttle-canary = []
+# pci_nic.rs canary (a reset leaves the PCIe master running): the gate's host row only.
+nic-no-master-stop-canary = []
+# pci_nic.rs canary (a received frame is copied before the stack sees it): the gate's host row only.
+nic-rx-copy-canary = []
+# pci_nic.rs canary (a reset forgets the multicast filter): the gate's host row only.
+nic-filter-lost-canary = []
+# stamp.rs canary (what the controller latched for a frame is not read): the gate's host row only.
+nic-stamp-unread-canary = []
+# stamp.rs canary (a received stamp goes to the frame at hand, whosever it is), pci_nic.rs canary (a frame asks for a departure stamp while
+# another's is due): the gate's host rows only.
+nic-stamp-unmatched-canary = []
+nic-stamp-latch-shared-canary = []
+# pci_nic.rs canary (a reset leaves every flow on receive queue 0): the gate's host row only.
+nic-spread-lost-canary = []
+# pci_nic.rs canary (a reset does not wait for another queue's consumer to finish its frame): the gate's host row only.
+nic-reset-under-reader-canary = []
+# pci_nic.rs canaries (a reset lets interrupts come before frames are lent again; every receive queue reads the one stamp latch): the gate's
+# host rows only.
+nic-lending-late-canary = []
+nic-stamp-any-queue-canary = []
 # mmc.rs's gate canaries (never enabled on the host; known values).
 mmc-flush-canary = []
 mmc-poll-canary = []
@@ -239,8 +310,9 @@ ahci-late-enable-canary = []
 ahci-free-mapped-canary = []
 # A bus address past the HBA's limit (4 GiB without `CAP.S64A`) is kept.
 ahci-bus-limit-canary = []
-# dma_pages.rs counts the frame allocator in 4 KiB pages, not the kernel granule.
-dma-pages-4k-unit-canary = []
+# azos_mm's dma_pages.rs counts the frame allocator in 4 KiB pages, not the kernel granule.
+dma-pages-4k-unit-canary = ["azos_mm/dma-pages-4k-unit-canary"]
+dma-frame-per-structure-canary = []
 # The aarch64 16 KiB granule: `azos_arch_api::PAGE_SIZE` is 16 KiB.
 page-16k = ["azos_arch_api/page-16k"]
 # S2 canary: the pipelined ADS1115 read is the blocking one again.
@@ -249,6 +321,17 @@ ads1115-pipeline-canary = []
 ads1115-queue-canary = []
 # A refused rangefinder writes no decision record.
 rangefinder-record-canary = []
+# gps nmea.rs (pulled via #[path]): digits accumulate unchecked
+# (`oversized_digits_reject_sentence` panics); a non-hex checksum digit is 0
+# (`a_checksum_that_is_not_hex_rejects_sentence` goes red).
+nmea-unchecked-canary = []
+nmea-hex-zero-canary = []
+# fuzz.rs: one target does not run (`every_sensor_parser_survives_seeded_input`
+# counts them and goes red).
+fuzz-target-skipped-canary = []
+# baro chip.rs (pulled via #[path]): the pressure steps multiply unchecked
+# (`corrupt_calibration_is_no_reading` panics).
+bmp280-unchecked-canary = []
 # motor_pid.rs (pulled via #[path]): a gap past MAX_DT_MS is not re-baselined
 # (`a_gap_past_the_maximum_...` go red); MAX_DT_MS ignores Kconfig (`max_dt_is_...`).
 pid-no-rebaseline-canary = []
@@ -261,5 +344,11 @@ clock-pending-reset-canary = []
 pid-max-dt-fixed-canary = []
 # Pulled in by #[path] from crates/drivers/gpio/src/gpio.rs.
 gpio-count-canary = []
+jh7110-panic-rmw-canary = []
+# crates/drivers/bus/src/smbus_i801.rs
+smbus-no-start-canary = []
+i2c-detect-write-canary = []
+smbus-i801 = []
+simulated-fix = []
 # Pulled in by #[path] from crates/drivers/virtio/src/virtio/pci.rs.
 virtio-64-whole-canary = []

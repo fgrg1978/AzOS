@@ -23,14 +23,20 @@ override CHECK_SELECT += pci,boot-selftests,$(CHECK_IOMMU_$(ARCH))
 endif
 CHECK_OVERLAYS_microvm := qemu
 CHECK_OVERLAYS_server := qemu+linux
+# What an installed system is: on PCI, without the boot self-tests, which the cells above that have PCI turn on.
+ifneq ($(filter desktop-pci server-pci,$(CHECK_PRESET)),)
+CHECK_BASE_PRESET := $(CHECK_PRESET:-pci=)
+endif
+CHECK_OVERLAYS_desktop-pci := qemu+gui+pci
+CHECK_OVERLAYS_server-pci := qemu+pci+install
 CHECK_OVERLAYS = $(or $(CHECK_OVERLAYS_$(CHECK_PRESET)),qemu+linux+gui)
-ifeq ($(filter desktop server,$(CHECK_PRESET)),)
+ifeq ($(filter desktop server,$(CHECK_BASE_PRESET)),)
 CHECK_DEFCONFIG_$(ARCH) ?= config/defconfigs/$(CHECK_BASE_PRESET)-sbc-$(ARCH)-dev+$(CHECK_OVERLAYS).config
 endif
 ifneq ($(CHECK_DEFCONFIG_$(ARCH)),)
 check_seed = cp "$(CHECK_DEFCONFIG_$(ARCH))" "$(CHECK_KCONFIG)"
 else
-check_seed = $(PYTHON) tools/build/gen_defconfigs.py --print "$(CHECK_PRESET)-$(CHECK_PRESET)-$(ARCH)-dev+$(CHECK_OVERLAYS)" > "$(CHECK_KCONFIG)"
+check_seed = $(PYTHON) tools/build/gen_defconfigs.py --print "$(CHECK_BASE_PRESET)-$(CHECK_BASE_PRESET)-$(ARCH)-dev+$(CHECK_OVERLAYS)" > "$(CHECK_KCONFIG)"
 endif
 CHECK_KCONFIG := $(OUT_BUILD)/check-$(ARCH)-$(CHECK_PRESET).config
 # The image table the kernel `include!`s. A type-check builds no userspace image: a missing table is made from the ELFs that
@@ -330,6 +336,21 @@ size-update-microvm: size-kernel-microvm
 	@test -n "$(REASON)" || { echo 'make size-update-microvm REASON="why the image moved"'; exit 1; }
 	@$(PYTHON) tools/lint/size_budget.py --report $(SIZE_MV_LABELS)
 	@$(PYTHON) tools/lint/size_budget.py --update --reason "$(REASON)" $(SIZE_MV_LABELS)
+
+# What each ring-3 program takes at launch (`size_budget.py --programs`, numbers in tools/lint/size_programs.tsv):
+# every program $(KCONFIG_CONFIG) enables, one ISA a target. The numbers are of the gate's generic cells
+# (tools/gate/ci_check.sh, PRIMARY_CONFIG): another configuration measures other programs.
+SIZE_PROGRAMS_riscv64 := $(IMAGE_ELF_PATHS_ON)
+SIZE_PROGRAMS_aarch64 := $(IMAGE_ELF_PATHS_AARCH64_ON)
+SIZE_PROGRAMS_x86_64  := $(IMAGE_ELF_PATHS_X86_64_ON)
+define size_programs
+.PHONY: size-check-programs-$(1) size-update-programs-$(1)
+size-check-programs-$(1): $$(SIZE_PROGRAMS_$(1))
+	@$$(PYTHON) tools/lint/size_budget.py --programs $(1) $$(SIZE_PROGRAMS_$(1))
+size-update-programs-$(1): $$(SIZE_PROGRAMS_$(1))
+	@$$(PYTHON) tools/lint/size_budget.py --programs $(1) --update $$(if $$(REASON),--reason "$$(REASON)") $$(SIZE_PROGRAMS_$(1))
+endef
+$(foreach isa,riscv64 aarch64 x86_64,$(eval $(call size_programs,$(isa))))
 
 # The native-not-Unix ratchets (tools/lint/native_not_unix.py): the symbol and data denylist
 # reads the USERLAND_NATIVE kernel of each ISA. x86_64 and aarch64 are the microvm size cells

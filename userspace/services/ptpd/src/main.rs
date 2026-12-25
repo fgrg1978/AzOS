@@ -5,6 +5,7 @@
 
 #![no_std]
 #![no_main]
+#![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -16,16 +17,16 @@ mod link;
 mod masters;
 mod port;
 mod queue;
+mod row;
 mod wire;
 
 use azos_abi::invoke::{pledge_case, pledge_class, CLASS_NET, CLASS_READ, CLASS_WRITE};
 use azos_abi::syscall_nr::CASE_BLOCK_WAKE;
 use azos_abi::time::ClockId;
-use azos_inspect_lib::Inspector;
 use azos_libsys as sys;
 use core::fmt::Write;
-use masters::Masters;
 use port::{Config, Event, Host, Port, Sampled};
+use row::Row;
 use sys::dev::{ClockCall, ClockClient, Ep};
 
 const IDLE_MS: u64 = 1;
@@ -57,37 +58,6 @@ fn say(args: core::fmt::Arguments<'_>) {
     let _ = l.write_fmt(args);
     let _ = l.write_str("\n");
     let _ = sys::console_write(sys::STDOUT, &l.b[..l.n]);
-}
-
-/// `ptp_domain` from the `[clock]` row (`MemObj inspect.clock`). `None` when the row declares none, or the view cannot be read.
-fn read_domain() -> Option<u64> {
-    let m = sys::inspect_map(azos_abi::cap::SHM_INSPECT_CLOCK).ok()?;
-    // SAFETY: the mapping lives as long as the task, read-only, and the kernel writes it only with aligned 64-bit stores.
-    let mut tree = unsafe { Inspector::from_mapped(m, None) }.ok()?;
-    tree.read_u64("clock/ptp_domain").ok()?
-}
-
-/// A list of grandmaster identities from the `[clock]` view: empty when the row lists none, `None` when the node is there and holds no readable identity.
-fn read_identities(tree: &mut Inspector<'_>, path: &str) -> Option<([masters::Identity; masters::MAX], usize)> {
-    let mut out = [[0u8; 8]; masters::MAX];
-    match tree.read(path) {
-        Ok(None) => Some((out, 0)),
-        Ok(Some((_, azos_inspect_lib::Value::Str(s)))) => match masters::parse_list(s.as_bytes(), &mut out) {
-            0 => None,
-            n => Some((out, n)),
-        },
-        _ => None,
-    }
-}
-
-/// `clock/masters` and `clock/trusted` of the `[clock]` view. A list that is declared and cannot be read follows no grandmaster and trusts none.
-fn read_masters() -> Masters {
-    let Ok(m) = sys::inspect_map(azos_abi::cap::SHM_INSPECT_CLOCK) else { return Masters::NONE };
-    // SAFETY: as in `read_domain`.
-    let Ok(mut tree) = (unsafe { Inspector::from_mapped(m, None) }) else { return Masters::NONE };
-    let Some((listed, n)) = read_identities(&mut tree, "clock/masters") else { return Masters::NONE };
-    let (trusted, t) = read_identities(&mut tree, "clock/trusted").unwrap_or(([[0; 8]; masters::MAX], 0));
-    Masters::new(&listed[..n], &trusted[..t])
 }
 
 enum Link {
@@ -214,7 +184,8 @@ fn drain(env: &mut Env, port: &mut Port) -> bool {
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
     say(format_args!("[ptpd] AzOS PTP daemon"));
-    let Some(domain) = link::domain_of(read_domain()) else {
+    let view = sys::inspect_map(azos_abi::cap::SHM_INSPECT_CLOCK);
+    let Some(Row { domain, masters }) = view.ok().and_then(Row::of) else {
         say(format_args!("[ptpd] the [clock] row declares no ptp_domain: this node takes no part in PTP"));
         sys::exit(0);
     };
@@ -225,8 +196,8 @@ fn main() -> ! {
     let (link, identity) = match queue::Queue::open(azos_limits::PTPD_RING_SLOTS as u32) {
         Ok(q) => {
             say(format_args!(
-                "[ptpd] domain {}, IEEE 1588 over Ethernet on the row's NIC queue ({:02x?}), stamped at the driver",
-                domain, q.mac
+                "[ptpd] domain {}, IEEE 1588 over Ethernet on the row's NIC queue ({:02x?}), stamped {}",
+                domain, q.mac, if q.nic_stamps() { "by the NIC" } else { "at the driver" }
             ));
             let id = l2::mac_identity(q.mac);
             (Link::Eth(q), id)
@@ -244,7 +215,7 @@ fn main() -> ! {
     };
     let pinned = sys::dev::lookup(sys::dev::key::CLOCK, sys::dev::clock::SOURCE_PTP_PINNED).map(|ep| ClockClient::new(Ep(ep)));
     let mut env = Env { clock: ClockClient::new(Ep(ep)), pinned, link };
-    let mut port = Port::new(Config { domain, identity, masters: read_masters() });
+    let mut port = Port::new(Config { domain, identity, masters });
     // Setup is done: queue or sockets, the clock endpoint, the console. Narrow to `STEADY`. A failed pledge leaves the call set as wide as it was.
     if sys::domain::pledge(STEADY).is_err() {
         say(format_args!("[ptpd] cannot narrow to the steady state: running with the full call set"));

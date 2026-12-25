@@ -19,6 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("lent-dir") {
+        return std::process::ExitCode::from(if lent_dir_child() { 0 } else { 1 });
+    }
     println!("[sdktest] std on AzOS");
     std::process::ExitCode::from(azos::utest::run())
 }
@@ -311,11 +314,11 @@ fn process_id_and_parallelism() -> Result<(), &'static str> {
     }
 }
 
-/// Test stat, directory listing and open through the kernel. Without a root grant, expect `PermissionDenied`.
+/// Test stat, directory listing and open through the kernel. The row grants the root read-only, so a refusal is a failure.
 /// Invalid open options must be rejected before any kernel call.
 #[azos::test]
 fn fs_reaches_the_kernel_and_holds_its_edges() -> Result<(), &'static str> {
-    use std::io::{ErrorKind::{InvalidInput, PermissionDenied, Unsupported}, Read};
+    use std::io::{ErrorKind::{InvalidInput, Unsupported}, Read};
     match std::fs::OpenOptions::new().write(true).create_new(true).open("/fat/X") {
         Err(e) if e.kind() == Unsupported => {}
         _ => return Err("create_new is not Unsupported"),
@@ -347,15 +350,7 @@ fn fs_reaches_the_kernel_and_holds_its_edges() -> Result<(), &'static str> {
                 return Err("an empty image");
             }
         }
-        Err(e) if e.kind() == PermissionDenied => {
-            if std::fs::metadata("/fat/SDKTEST.ELF").map(|_| ()).err().map(|e| e.kind()) != Some(PermissionDenied) {
-                return Err("a stat without a root directory is not PermissionDenied");
-            }
-            if std::fs::read_dir("/fat").map(|_| ()).err().map(|e| e.kind()) != Some(PermissionDenied) {
-                return Err("a listing without a root directory is not PermissionDenied");
-            }
-        }
-        _ => return Err("an open is neither served nor refused for want of authority"),
+        Err(_) => return Err("the read-only root was refused"),
     }
     Ok(())
 }
@@ -488,5 +483,46 @@ fn net_edges_and_udp_timeouts() -> Result<(), &'static str> {
     if std::net::ToSocketAddrs::to_socket_addrs(&("no-such-host.invalid", 80)).err().map(|e| e.kind()) != Some(Unsupported) {
         return Err("name lookup is offered now: test it");
     }
+    Ok(())
+}
+
+fn lent_dir_child() -> bool {
+    let Some(dir) = azos::fs::startup_dir() else { return false };
+    if azos::arg(1) != Some(&b"lent-dir"[..]) || azos::fs::root().ok().map(|d| d.raw()) != Some(dir.raw()) {
+        return false;
+    }
+    let Ok(native) = azos::fs::open_root(b"/CONFIG.INI\0", azos::OpenFlags::READ) else { return false };
+    let mut native_bytes = [0; 16];
+    let Ok(n) = azos::fs::read_at(native.as_ref(), 0, &mut native_bytes) else { return false };
+    use std::io::Read;
+    let mut std_bytes = [0; 16];
+    let Ok(mut file) = std::fs::File::open("/CONFIG.INI") else { return false };
+    if n == 0 || n > std_bytes.len() || file.read_exact(&mut std_bytes[..n]).is_err() || native_bytes[..n] != std_bytes[..n] {
+        return false;
+    }
+    if std::env::args().nth(2).as_deref() == Some("pipe") {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        if out.write_all(b"std ").is_err() || out.flush().is_err() { return false; }
+        if azos::roles::write_all(azos::Role::Out, b"native").is_err() { return false; }
+    }
+    true
+}
+
+#[azos::test]
+fn std_sees_lent_directory() -> Result<(), &'static str> {
+    if azos::caps::launch(b"SDKTEST.ELF").is_err() { return Ok(()) }
+    use std::process::{Command, Stdio};
+    let out = Command::new("/fat/SDKTEST.ELF")
+        .args(["lent-dir", "pipe"])
+        .current_dir("/fat")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn().map_err(|_| "spawn")?
+        .wait_with_output().map_err(|_| "wait")?;
+    if !out.status.success() || out.stdout != b"std native" {
+        return Err("lent directory, arguments or pipe missing in the child");
+    }
+    println!("[sdktest] lent directory visible");
     Ok(())
 }

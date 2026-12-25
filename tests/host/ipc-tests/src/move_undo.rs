@@ -31,22 +31,16 @@ fn full_sender_move_undo() {
     let objects = caps.map(|c| cap_store::get(SENDER, c, CapPerms::READ).unwrap());
     let xs = caps.map(|c| CapXfer::new(c.raw(), false));
     let mut out = [CAP_NULL; 2];
-    azos_sched::shim_set_limit(SENDER, 2);
-    azos_sched::shim_set_limit(RECEIVER, 1);
-    // A competing allocation takes any room the first MOVE gave up. Unmapping
-    // the second object puts this exactly before its receiver admission.
+    // The second object has no place for one more holder, and its mapping goes before it is refused.
+    let crowd = RECEIVER + 1..RECEIVER + MAX_MEMOBJ_HOLDERS as u32;
+    crowd.clone().for_each(|t| assert!(memobj_acquire_ref(t, objects[1]).is_ok()));
     let space = crate::aspace::create(0x1000).unwrap();
     assert_eq!(memobj_note_mapping_ref(SENDER, objects[1], space, 0x6000_0000, 1, MapAccess::RW), Ok(true));
-    set_unmap_hook(|_, _, _| {
-        let _ = azos_sched::mm_charge_domain(azos_sched::tid_domain(SENDER).unwrap(), 1);
-        assert_eq!(azos_sched::shim_charged(SENDER), 2);
-    });
 
-    assert_eq!(cap_store::move_caps(SENDER, RECEIVER, &xs, false, &mut out), Err(CapError::OverQuota));
+    assert_eq!(cap_store::move_caps(SENDER, RECEIVER, &xs, false, &mut out), Err(CapError::NoSpace));
     for r in objects {
         let d = memobj_describe_ref(r).unwrap();
         assert_eq!((d.owner_key, d.charge_key), (sender, sender), "owner and frame charge after refusal");
-        assert_eq!(memobj_info(objref::SHM.idx(r)).unwrap().1, 1);
         assert_eq!(memobj_release_ref(RECEIVER, r), Err(MemObjError::Closed), "no receiver reference");
     }
     assert_eq!((azos_sched::shim_charged(SENDER), azos_sched::shim_charged(RECEIVER)), (2, 0));
@@ -55,16 +49,17 @@ fn full_sender_move_undo() {
         assert_eq!(cap_store::get(SENDER, cap, CapPerms::READ), Ok(r));
     }
 
-    azos_sched::shim_set_limit(RECEIVER, 2);
+    crowd.for_each(|t| assert_eq!(memobj_release_ref(t, objects[1]), Ok(())));
     assert_eq!(cap_store::move_caps(SENDER, RECEIVER, &xs, false, &mut out), Ok(2));
     assert_eq!((cap_store::occupied(SENDER), cap_store::occupied(RECEIVER)), (0, 2));
-    assert_eq!((azos_sched::shim_charged(SENDER), azos_sched::shim_charged(RECEIVER)), (0, 2));
+    assert_eq!((azos_sched::shim_charged(SENDER), azos_sched::shim_borrowed(RECEIVER)), (2, 0), "until the receiver takes them");
     for (h, r) in out.into_iter().zip(objects) {
+        memobj_acquire_ref(RECEIVER, r).expect("taken");
         let d = memobj_describe_ref(r).unwrap();
-        assert_eq!((d.owner_key, d.charge_key), (receiver, receiver));
+        assert_eq!((d.owner_key, d.charge_key), (receiver, 0));
         assert_eq!(cap_store::get(RECEIVER, crate::cap::Cap::<crate::cap::targets::Shm>::from_raw(h), CapPerms::READ), Ok(r));
         assert_eq!(memobj_release_ref(SENDER, r), Err(MemObjError::Closed));
-        assert_eq!(memobj_release_ref(RECEIVER, r), Ok(()));
+        assert_eq!(memobj_release_holder_ref(RECEIVER, r), Ok(()));
     }
-    assert_eq!(azos_sched::shim_charged(RECEIVER), 0);
+    assert_eq!((azos_sched::shim_charged(SENDER), azos_sched::shim_borrowed(RECEIVER)), (0, 0));
 }

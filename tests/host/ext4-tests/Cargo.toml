@@ -46,10 +46,28 @@ seen-budget-canary = []
 #     (`refuse::a_slow_symlink_under_sixty_bytes_is_not_read_as_a_fast_one`)
 symlink-blocks-canary = ["azos_ext4/symlink-blocks-canary"]
 hole-walk-canary = ["azos_ext4/hole-walk-canary"]
+#   jbd2-revoke-ignored-canary: a revoked block is read from its old copy
+#     (`journal::revoked_copy_is_not_read`)
+#   jbd2-uncommitted-canary: a transaction without its commit block is replayed
+#     (`journal::log_cut_at_every_block`)
+#   jbd2-copy-csum-canary: a copy is not checked against its tag
+#     (`journal::a_damaged_copy_is_refused`)
+#   jbd2-damage-is-end-canary: a damaged transaction ends the log
+#     (`journal::damage_before_the_end_refuses`)
+#   owed-lane-reused-canary: a lane that still owes an answer takes the next request
+#     (`gather::late_answer_is_not_next`)
+owed-lane-reused-canary = []
+#   ring-pool-greedy-canary: a long read takes the last rings of the system
+#     (`gather::a_short_pool_is_left`)
+ring-pool-greedy-canary = []
+jbd2-revoke-ignored-canary = ["azos_ext4/jbd2-revoke-ignored-canary"]
+jbd2-uncommitted-canary = ["azos_ext4/jbd2-uncommitted-canary"]
+jbd2-copy-csum-canary = ["azos_ext4/jbd2-copy-csum-canary"]
+jbd2-damage-is-end-canary = ["azos_ext4/jbd2-damage-is-end-canary"]
 
 [dependencies]
 azos_ext4 = { path = "../../../userspace/lib/ext4" }
-# The server's protocol (userspace/services/ext4d/src/service.rs and lane.rs, pulled by
+# The server's protocol (userspace/services/ext4d/src/service.rs, gather.rs and lane.rs, pulled by
 # `#[path]`) and the generated client it is checked against.
 azos_abi = { path = "../../../crates/core/abi" }
 azos_devif = { path = "../../../crates/core/devif" }

@@ -25,7 +25,8 @@ fn control_apply_wheel(permit: azos_common::order::Permit, id: u32, dir: azos_ro
 /// The hold outlasts every stop and lifts only with the operator's release. Writing the command again each tick would undo the safe-state drive.
 pub fn control_command(id: u32, dir: azos_robot::MotorDir, speed_pct: u32) -> (azos_robot::MotorDir, u32) {
     match held_op(KIND_MOTOR, id) {
-        Some(op) => (azos_syscall::motor_host::rest_of(op), 0),
+        Some(op) if azos_syscall::motor_host::rests_at_brake(op) => (azos_robot::MotorDir::Brake, 0),
+        Some(_) => (azos_robot::MotorDir::Coast, 0),
         None => (dir, speed_pct),
     }
 }
@@ -116,6 +117,8 @@ pub fn rt_motor_task(_: usize) {
     const MOTOR_ID_RIGHT: u32 = 1;
 
     let mut seen_arming = azos_robot::motor_arming();
+    // A stop, or its release, holds both wheels at 0 under a manual override until both sticks are neutral: from boot, across a stop or a containment, and after the signed release. The companion's own zeros never do: the sticks stay above the engine.
+    let mut sticks_held = true;
     loop {
         #[cfg(feature = "loop-stall-smoke")]
         while STALLED.load(Ordering::Acquire) {
@@ -128,9 +131,17 @@ pub fn rt_motor_task(_: usize) {
         if arming != seen_arming || azos_behavior::safety::estop_is_active() {
             azos_drv_actuator::motor_pid::motor_pid_reset();
             seen_arming = arming;
+            sticks_held = true;
+        }
+        if azos_robot::motor_halted() {
+            sticks_held = true;
         }
         let now = azos_time::now();
-        let rc = crate::enforce::rc_override(now);
+        let rc = crate::enforce::rc_override(now).map(|sticks| {
+            let (cmd, held) = azos_robot::motor_cmd::rc_after_release(sticks, sticks_held);
+            sticks_held = held;
+            cmd
+        });
         let fired = rc.is_none() && azos_robot::motor_watchdog_fired();
 
         if fired && !safe_mode {

@@ -94,11 +94,11 @@ fn inherit_charges(child: u32, space: pager::SpaceRef, pieces: usize) -> bool {
         &mut overflow[..]
     };
     let Ok(n) = pager::file_regions_in(space, 0, usize::MAX, files) else { return false };
-    let owner = crate::caps::domain_key_of(child);
+    let share = memobj::memobj_share_of(crate::caps::domain_key_of(child));
     let mut reg = REG.lock_irqsave();
     for file in &files[..n] {
         let Some(i) = reg.iter().position(|e| e.used && e.obj == file.obj) else { return false };
-        if charge(&mut reg[..], i, owner, space).is_err() {
+        if charge(&mut reg[..], i, share, space).is_err() {
             return false;
         }
     }
@@ -122,7 +122,8 @@ pub const MUNMAP_FILES: usize = 2 * MAX_PIECES;
 
 struct Mapper {
     space: pager::SpaceRef,
-    owner: u32,
+    /// The share of memory objects it was charged to.
+    share: u64,
     refs: usize,
 }
 
@@ -170,11 +171,11 @@ const MEMOBJ_RESERVE: usize = 1;
 const MMAP_OBJECTS: usize = MAX_MEMOBJS - CACHE_OBJECTS - MEMOBJ_RESERVE;
 const _: () = assert!(MMAP_OBJECTS > 0);
 
-/// The only way a mapper leaves its entry: a Domain's last one gives the window back to its share.
+/// The only way a mapper leaves its entry: the last one of a share gives the window back to it.
 fn drop_mapper(e: &mut Entry, i: usize) {
-    let owner = e.mappers.swap_remove(i).owner;
-    if !e.mappers.iter().any(|m| m.owner == owner) {
-        memobj::memobj_window_uncharge(owner);
+    let share = e.mappers.swap_remove(i).share;
+    if !e.mappers.iter().any(|m| m.share == share) {
+        memobj::memobj_window_uncharge(share);
     }
 }
 
@@ -184,9 +185,10 @@ fn drop_mappers(e: &mut Entry, gone: impl Fn(&Mapper) -> bool) {
     }
 }
 
-fn charge(reg: &mut [Entry], i: usize, owner: u32, space: pager::SpaceRef) -> Result<(), i64> {
+/// A window is one slot of the table however many spaces map it, so a share pays for it once: a fork's copy pays nothing.
+fn charge(reg: &mut [Entry], i: usize, share: u64, space: pager::SpaceRef) -> Result<(), i64> {
     let full = Status::NoMemory.to_syscall_ret();
-    if let Some(m) = reg[i].mappers.iter_mut().find(|m| m.owner == owner && m.space == space) {
+    if let Some(m) = reg[i].mappers.iter_mut().find(|m| m.space == space) {
         m.refs += 1;
         return Ok(());
     }
@@ -198,10 +200,10 @@ fn charge(reg: &mut [Entry], i: usize, owner: u32, space: pager::SpaceRef) -> Re
     }
     let mappers = &mut reg[i].mappers;
     mappers.try_reserve(1).map_err(|_| full)?;
-    if !mappers.iter().any(|m| m.owner == owner) && !memobj::memobj_window_charge(owner) {
+    if !mappers.iter().any(|m| m.share == share) && !memobj::memobj_window_charge(share) {
         return Err(full);
     }
-    mappers.push(Mapper { space, owner, refs: 1 });
+    mappers.push(Mapper { space, share, refs: 1 });
     Ok(())
 }
 
@@ -218,12 +220,12 @@ fn uncharge(obj: u32, space: pager::SpaceRef) {
 }
 
 /// One registry charge and one temporary object reference per piece.
-fn object_of(src: &FileMapSource, window: u64, owner: u32, space: pager::SpaceRef) -> Result<u32, i64> {
+fn object_of(src: &FileMapSource, window: u64, share: u64, space: pager::SpaceRef) -> Result<u32, i64> {
     let limit = if cfg!(all(test, feature = "mmap-global-bound-canary")) { MAX_MEMOBJS } else { MMAP_OBJECTS };
     let get = || {
         let (i, obj) = object_for(src.backing, &src.key, src.size, window, 0..limit)?;
         let mut reg = REG.lock_irqsave();
-        if let Err(e) = charge(&mut reg[..], i, owner, space) {
+        if let Err(e) = charge(&mut reg[..], i, share, space) {
             drop(reg);
             memobj::memobj_paged_users_drop_ref(obj);
             return Err(e);
@@ -242,7 +244,6 @@ fn object_of(src: &FileMapSource, window: u64, owner: u32, space: pager::SpaceRe
     Ok(obj)
 }
 
-/// `NoMemory` once the registry holds `limit` objects and the window is not there, `TableFull` when the table of memory objects is full.
 fn object_for(
     backing: &'static dyn PageBacking,
     key: &PageKey,
@@ -446,9 +447,9 @@ pub fn sys_file_mmap(cap_raw: u64, len: u64, off: u64, prot: u64, flags: u64) ->
     // Finding a window's object can write back and wait; the address space is not involved yet.
     let first_window = (first_page / window) as u64;
     let mut objs = [0u32; MAX_PIECES];
-    let owner = crate::caps::domain_key_of(proc_tid());
+    let share = memobj::memobj_share_of(crate::caps::domain_key_of(proc_tid()));
     for k in 0..npieces {
-        match object_of(&src, first_window + k as u64, owner, space) {
+        match object_of(&src, first_window + k as u64, share, space) {
             Ok(o) => objs[k] = o,
             Err(e) => {
                 for &o in &objs[..k] {
@@ -910,8 +911,9 @@ pub fn cache_forget(backing: &'static dyn PageBacking, key: Option<&PageKey>, fr
 
 
 #[cfg(test)]
-pub fn __charged_for_tests(owner: u32) -> usize {
-    REG.lock_irqsave().iter().filter(|e| e.mappers.iter().any(|m| m.owner == owner)).count()
+pub fn __charged_for_tests(key: u32) -> usize {
+    let share = memobj::memobj_share_of(key);
+    REG.lock_irqsave().iter().filter(|e| e.mappers.iter().any(|m| m.share == share)).count()
 }
 
 #[cfg(test)]

@@ -4,5 +4,3 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-userspace/lib/tls-probe/src/main.rs	2
-userspace/services/sshd/src/main.rs	4

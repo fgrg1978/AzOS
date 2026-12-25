@@ -7,7 +7,7 @@
 use libfuzzer_sys::fuzz_target;
 use azos_dtb::{
     decode_gic_spi, decode_pci_ranges, decode_reg_first, dtb_compatible_str, dtb_cpu_regs,
-    dtb_irq_triggers, dtb_parse, dtb_pci_host, dtb_pl011_irq, dtb_probe, IrqController,
+    dtb_irq_triggers, dtb_mem_map, dtb_parse, dtb_pci_host, dtb_pl011_irq, dtb_probe, BootMemMap, IrqController,
 };
 
 /// `FDT_HEADER_SIZE`: bytes read before the header is trusted.
@@ -43,5 +43,12 @@ fuzz_target!(|data: &[u8]| {
         let _ = dtb_irq_triggers(p, IrqController::GicV2);
         let _ = dtb_irq_triggers(p, IrqController::AplicS);
         let _ = dtb_pl011_irq(p);
+        let mut map = BootMemMap::EMPTY;
+        if dtb_mem_map(p, 4096, &mut map).is_ok() {
+            for r in [map.ram(), map.reserved(), map.no_map()] {
+                assert!(r.iter().all(|r| r.0 < r.1) && r.windows(2).all(|w| w[0].1 < w[1].0), "sorted and disjoint");
+            }
+            assert!(map.no_map().iter().all(|r| map.keeps(r.0, r.1)));
+        }
     }
 });

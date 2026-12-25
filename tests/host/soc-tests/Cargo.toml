@@ -24,6 +24,7 @@ azos_thermal = { path = "../../../crates/drivers/thermal" }
 azos_energy = { path = "../../../crates/core/energy" }
 
 [features]
+i2c-detect-write-canary = []
 # Mirrors azos_soc's gate canary so the host rows can show they bite.
 effect-after-write-canary = ["azos_soc/effect-after-write-canary"]
 # Mirrors azos_soc's bind canary: `bind` leaves out the pin state.

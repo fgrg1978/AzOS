@@ -11,6 +11,9 @@ pub const PCI_DEVICE: u16 = 0x1050;
 /// Feature word 0, bit 1: the device answers `GET_EDID`.
 pub const F_EDID: u32 = 1 << 1;
 
+/// `VIRTIO_GPU_FLAG_FENCE`: the device answers once it has finished the request, and the answer carries the flag and the id back.
+pub const FLAG_FENCE: u32 = 1;
+
 /// `struct virtio_gpu_ctrl_hdr`: type, flags, fence id, context, ring index, pad.
 pub const HDR_LEN: usize = 24;
 
@@ -76,6 +79,19 @@ fn hdr<const N: usize>(ty: u32) -> [u8; N] {
     let mut b = [0u8; N];
     put32(&mut b, 0, ty);
     b
+}
+
+/// The request `b`, fenced with `id`.
+pub fn fenced<const N: usize>(mut b: [u8; N], id: u64) -> [u8; N] {
+    put32(&mut b, 4, FLAG_FENCE);
+    put64(&mut b, 8, id);
+    b
+}
+
+/// The fence a request asks for or an answer carries.
+pub fn fence_of(b: &[u8]) -> Option<u64> {
+    let id = u64::from(get32(b, 8)?) | u64::from(get32(b, 12)?) << 32;
+    (get32(b, 4)? & FLAG_FENCE != 0).then_some(id)
 }
 
 pub fn get_display_info() -> [u8; LEN_GET_DISPLAY_INFO] {

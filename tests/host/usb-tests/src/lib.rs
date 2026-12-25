@@ -22,6 +22,9 @@
 //! | `canary-64k` | a TRB crossing a 64 KiB boundary | `transfer_across_a_64k_boundary_is_split` |
 //! | `canary-route` | route string of a device behind a hub | `route_string_names_the_hub_ports` |
 //! | `canary-unplug` | device kept after the port says gone | `unplug_removes_the_device` |
+//! | `canary-unplug-drops-transfers` | a ring-3 driver's transfers on an unplugged device never complete | `ring3::unplug_fails_queued_transfers` |
+//! | `canary-gone-pins-slots` | a ring-3 driver that reads nothing keeps an unplugged device's pipe and claim slot | `ring3::stuck_driver_frees_gone_pipe` |
+//! | `canary-stale-sub-runs` | a transfer queued for an earlier device runs on the pipe that took its id | `ring3::stale_transfer_skips_reused_pipe` |
 //! | `canary-msc-no-recovery` | a mass-storage transport error fails the disk (no Reset Recovery) | `msc::a_phase_error_is_recovered_and_the_command_runs_again` |
 //! | `canary-msc-medium-retried` | a medium change under an I/O is retried like a reset | `msc::a_medium_change_under_an_io_re_identifies_the_unit` |
 //! | `canary-msc-look-ignores-failure` | a ready disk that fails or re-identifies retires nothing | `msc::a_disk_that_stops_being_ready_retires_its_volume` |
@@ -30,8 +33,10 @@
 //! | `canary-xhci-reset-keeps-devices` | the core keeps the devices a reset controller forgot | `a_command_timeout_resets_the_controller_and_the_device_comes_back` |
 //! | `canary-xhci-reset-event-ring` | a reset keeps the event ring's old cursor | `a_command_timeout_resets_the_controller_and_the_device_comes_back` |
 //! | `canary-xhci-hse-latches` | a host system error latches the controller, no reset | `a_host_system_error_resets_the_controller_and_a_second_latches_it` |
+//! | `canary-xhci-stream-type` | a stream context does not say its pointer is a transfer ring's | `streams::streams_complete_out_of_order` |
 //! | `canary-xhci-stray-completes` | a transfer event naming no queued descriptor completes the oldest one | `short::trailing_event_completes_nothing` |
 //! | `canary-xhci-window-unbounded` | capability offsets past the controller's window are used | `window::no_room_means_no_start`, `window::xecp_past_window_refused` |
+//! | `canary-xhci-handoff-unheard` | firmware that never gives the controller up reads as one that did | `stuck_firmware_is_reported` |
 //! | `canary-dwc2-hprt-w1c` | HPRT0 written back as read (the port disabled) | `dwc2::a_full_speed_device_on_the_root_port_is_addressed_and_configured` |
 //! | `canary-dwc2-toggle` | the data toggle never read back | `dwc2::consecutive_bulk_transfers_keep_the_data_toggle` |
 //! | `canary-dwc2-no-bounce` | an IN tail received in place | `dwc2::an_in_shorter_than_a_packet_is_bounced_and_never_overruns` |
@@ -45,6 +50,8 @@
 
 pub mod devices;
 #[cfg(any(test, fuzzing))]
+pub mod fuzz_class;
+#[cfg(any(test, fuzzing))]
 pub mod fuzz_entry;
 pub mod dwc2_mock;
 pub mod harness;
@@ -56,21 +63,39 @@ mod abort;
 #[cfg(test)]
 mod admission;
 #[cfg(test)]
+mod controllers;
+#[cfg(test)]
+mod dbc;
+#[cfg(test)]
 mod counters;
 #[cfg(test)]
 mod dwc2;
+#[cfg(test)]
+mod flood;
+#[cfg(test)]
+mod irq;
 
 #[cfg(test)]
 mod msc;
 #[cfg(test)]
+mod job;
+#[cfg(test)]
 mod ports;
 #[cfg(test)]
+mod rest;
+#[cfg(test)]
 mod ring3;
+#[cfg(test)]
+mod power;
 #[cfg(test)]
 mod reset;
 #[cfg(test)]
 mod short;
 #[cfg(test)]
+mod streams;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod uas;
 #[cfg(test)]
 mod window;

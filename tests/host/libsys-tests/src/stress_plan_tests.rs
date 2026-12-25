@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `STRESS.ELF`'s arguments and seed: a run named by a log line is the run that is made.
 
-use crate::stress_plan::{sum, Books, CHANGES_MAX, Ledger, Look, Others, Plan, Rng, ALL};
+use crate::stress_plan::{sum, Books, CHANGES_MAX, Ledger, Look, Others, Plan, Quiet, Rng, ALL, QUIET_MS};
 
 const IMAGE: Plan = Plan { phases: ALL, seconds: 40, seed: 1 };
 
@@ -144,6 +144,31 @@ fn stress_restless_books_fail() {
     assert_eq!(judged(&phase(12, 30)), Books::Short, "a leak behind a change in each round");
     assert_eq!(judged(&phase(u64::from(CHANGES_MAX), 0)), Books::Even);
     assert_eq!(judged(&phase(u64::from(CHANGES_MAX) + 1, 0)), Books::Short);
+}
+
+/// Six services start at boot, one each 300 ms after the run: the first look waits for them, and the healthy phase that
+/// follows sees no change. Opened on the first of them, the same phase counts five and goes red.
+/// Mutation `stress-quiet-ignored`.
+#[test]
+fn stress_first_look_awaits_boot() {
+    let boot = |n: u64| running(&(0..n).map(|i| ("SVC.ELF", 200 + i)).collect::<Vec<_>>());
+    let mut quiet = Quiet::new();
+    let mut opened = None;
+    for ms in (0..10_000).step_by(100) {
+        let now = boot((ms / 300).min(6));
+        if quiet.see(now, ms) {
+            opened = Some((ms, now));
+            break;
+        }
+    }
+    let (at, first) = opened.expect("the services stood still and the look never came");
+    assert!(at >= 1_800 + QUIET_MS, "the first look came at {at} ms, before the last service started");
+    assert_eq!(first, boot(6));
+    let phase = |others: &[Others]| -> Vec<Look> { others.iter().map(|&o| Look { free: 120_000, domains: 30, others: o }).collect() };
+    assert_eq!(judged(&phase(&[first; 8])), Books::Even);
+    let early: Vec<Others> = (1..=6).map(boot).collect();
+    assert_eq!(judged(&phase(&early)), Books::Short, "the burst alone must be past CHANGES_MAX, or this test shows nothing");
+    assert!(!quiet.see(boot(5), at + 100), "a program that ended is a change too");
 }
 
 /// A program that starts is seen in parts: its Domain, its place in the list, its pages. No two looks before the last agree.

@@ -464,3 +464,18 @@ fn crb_is_a_transport() {
     assert!(via(t.transport()).is_ok());
     assert_clean(&d);
 }
+
+/// Only the CRB answers from the die: a TIS on any bus is mixed without credit unless the board trusts its bus.
+#[test]
+fn only_on_die_earns_credit() {
+    use azos_tpm::Bus;
+    let (mut crb, _, _) = crb_rig(StartMethod::Crb);
+    assert_eq!(crb.transport().bus(), Bus::OnDie);
+    for k in crate::ALL {
+        let (mut tis, _) = crate::rig(k, 0);
+        assert_eq!(tis.transport().bus(), Bus::Discrete, "{k:?}");
+    }
+    assert!(Bus::OnDie.credits(false) && Bus::OnDie.credits(true));
+    assert!(!Bus::Discrete.credits(false), "a TPM on a board bus is credited by default");
+    assert!(Bus::Discrete.credits(true));
+}

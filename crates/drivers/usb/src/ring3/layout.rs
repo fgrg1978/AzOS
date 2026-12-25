@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Layout compiled by both sides: header page, then request, reply, event and per-pipe rings, class rings (`upper`), then the DMA window.
+//! Layout compiled by both sides: header page, then request, reply, event and per-pipe rings, class rings (`upper`), then the DMA window: one slice per controller, each mapped for its own controller and no other, so none writes what another's devices report.
 //! Each ring is a [`SpscSlots`] with free-running masked indices: a bad write can reorder or drop but cannot land outside the ring.
 
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -8,12 +8,12 @@ use core::sync::atomic::{fence, AtomicU32, Ordering};
 use azos_rings::region::{atomic_at, SpscSlots};
 
 use super::wire::{COMP_W, EVT_W, REP_W, REQ_W, SUB_W};
-use crate::{MAX_PIPES, PIPE_DEPTH};
+use crate::{HC_MAX, MAX_PIPES, PIPE_DEPTH};
 
 /// "USBR3RNG": the header's first word.
 pub const MAGIC: u64 = 0x5553_4252_3352_4e47;
 /// Bumped when a ring, a slot format or the header changes.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 3;
 /// Slots of the request and reply rings: requests outstanding at once.
 pub const CTL_CAP: u32 = 16;
 pub const EVT_CAP: u32 = 16;
@@ -21,9 +21,9 @@ pub const EVT_CAP: u32 = 16;
 /// The largest window a region carries (the header is not trusted with more).
 pub const MAX_WINDOW: usize = 1 << 28;
 const PAGE: usize = 4096;
-/// Window and class-ring alignment: the largest IOMMU page (aarch64's 64 KiB granule), so the window is one mapping.
+/// Window and class-ring alignment: the largest IOMMU page (aarch64's 64 KiB granule), so a slice is one mapping.
 pub const ALIGN: usize = 65536;
-const HEADER_WORDS: usize = 8;
+const HEADER_WORDS: usize = 9;
 const K_DOOR: usize = 128;
 const K_SLEEP: usize = 192;
 const D_DOOR: usize = 256;
@@ -46,12 +46,14 @@ pub struct Layout {
     pub upper: usize,
     pub upper_len: usize,
     pub window: usize,
+    /// Of all the slices together.
     pub window_len: usize,
     pub total: usize,
 }
 
 impl Layout {
-    pub const fn new(upper_bytes: usize, window_bytes: usize) -> Layout {
+    /// `slice_bytes`: the window of one controller.
+    pub const fn new(upper_bytes: usize, slice_bytes: usize) -> Layout {
         let req = PAGE;
         let rep = req + up(SpscSlots::<REQ_W>::bytes(CTL_CAP), 64);
         let evt = rep + up(SpscSlots::<REP_W>::bytes(CTL_CAP), 64);
@@ -59,8 +61,12 @@ impl Layout {
         let upper = up(pipes + MAX_PIPES * Self::pipe_stride(), ALIGN);
         let upper_len = up(upper_bytes, ALIGN);
         let window = upper + upper_len;
-        let window_len = up(window_bytes, ALIGN);
+        let window_len = HC_MAX * up(slice_bytes, ALIGN);
         Layout { req, rep, evt, pipes, upper, upper_len, window, window_len, total: window + window_len }
+    }
+
+    pub const fn slice_len(&self) -> usize {
+        self.window_len / HC_MAX
     }
 
     const fn pipe_stride() -> usize {
@@ -110,8 +116,9 @@ impl View {
     pub fn upper(&self) -> usize {
         self.base + self.layout.upper
     }
-    pub fn window(&self) -> usize {
-        self.base + self.layout.window
+    /// The slice of controller `index`, which is less than [`HC_MAX`].
+    pub fn slice(&self, index: usize) -> usize {
+        self.base + self.layout.window + index * self.layout.slice_len()
     }
 
     fn door(&self, off: usize) -> &'static AtomicU32 {
@@ -210,6 +217,7 @@ impl View {
             layout.window as u64,
             layout.window_len as u64,
             layout.total as u64,
+            HC_MAX as u64,
         ];
         for (i, w) in words.iter().enumerate() {
             // SAFETY: inside the header page, which the caller owns.
@@ -242,11 +250,12 @@ impl View {
         if w[0] != MAGIC || w[1] != (VERSION as u64 | (MAX_PIPES as u64) << 32) || w[2] != PIPE_DEPTH as u64 {
             return None;
         }
-        if w[6] > MAX_WINDOW as u64 || upper_bytes > MAX_WINDOW {
+        if w[6] > MAX_WINDOW as u64 || upper_bytes > MAX_WINDOW || w[8] != HC_MAX as u64 {
             return None;
         }
-        let layout = Layout::new(upper_bytes, w[6] as usize);
-        let same = w[3] as usize == layout.upper
+        let layout = Layout::new(upper_bytes, w[6] as usize / HC_MAX);
+        let same = w[6] as usize == layout.window_len
+            && w[3] as usize == layout.upper
             && w[4] as usize == layout.upper_len
             && w[5] as usize == layout.window
             && w[7] as usize == layout.total;

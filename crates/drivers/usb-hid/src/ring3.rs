@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Ring-3 HID events. [`crate::HidClass`] stays as it is. [`RingSink`] is its [`Sink`]: one word per event. The kernel drains those words into the kernel sink.
-//! Admission stays in the kernel (`usb-authorize`). Only a claim the kernel authorized is offered.
+//! Admission stays in the kernel (`usb-authorize`). Only a claim the kernel authorized is offered, and the driver says which claim each interface number is, so the kernel can hold one's keys.
 
 use azos_devif::outcome::{NO_RESOURCE, OK, UNSUPPORTED};
 use azos_devif::Out;
 use azos_rings::region::{RingStep, SpscRing};
-use azos_usb::class::{Claim, Host, Match, UsbClass};
-use azos_usb::hw::{Clock, Memory, Regs};
+use azos_usb::class::{Claim, Controllers, Match, UsbClass};
+use azos_usb::confirm::Subject;
 use azos_usb::ring3::{Bridge, View, Window};
-use azos_usb::usbcore::Usb;
 
 use crate::authorize::{conflicting_class, decide, record, Facts, Policy, Reason};
 use crate::driver::{HidClass, Sink, MAX_BINDS};
@@ -20,11 +19,14 @@ pub const EVENT_CAP: u32 = 256;
 pub const UPPER_BYTES: usize = SpscRing::bytes(EVENT_CAP);
 /// Type byte: the interface is gone.
 const GONE: u64 = 0xff;
+/// Type byte: the interface number names a claim. Code: it has keys. Value: slot, interface, controller.
+const BOUND: u64 = 0xfe;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Item {
     Event { dev: u8, ty: u16, code: u16, value: u32 },
     Gone { dev: u8 },
+    Bound { dev: u8, controller: u8, slot: u8, iface: u8, keys: bool },
 }
 
 fn pack(dev: u8, ty: u64, code: u16, value: u32) -> u64 {
@@ -37,7 +39,11 @@ pub fn unpack(w: u64) -> Option<Item> {
     if dev as usize >= MAX_BINDS && !cfg!(feature = "canary-ring3-event-dev") {
         return None;
     }
-    Some(if ty as u64 == GONE { Item::Gone { dev } } else { Item::Event { dev, ty: ty as u16, code, value } })
+    Some(match ty as u64 {
+        GONE => Item::Gone { dev },
+        BOUND => Item::Bound { dev, controller: (value >> 16) as u8, slot: value as u8, iface: (value >> 8) as u8, keys: code != 0 },
+        _ => Item::Event { dev, ty: ty as u16, code, value },
+    })
 }
 
 pub struct RingSink {
@@ -66,7 +72,7 @@ impl RingSink {
 
 impl Sink for RingSink {
     fn event(&mut self, dev: u8, ty: u16, code: u16, value: u32) {
-        if ty < GONE as u16 {
+        if ty < BOUND as u16 {
             self.put(pack(dev, ty as u64, code, value));
         }
     }
@@ -74,10 +80,14 @@ impl Sink for RingSink {
     fn gone(&mut self, dev: u8) {
         self.put(pack(dev, GONE, 0, 0));
     }
+
+    fn bound(&mut self, dev: u8, claim: Claim, keys: bool) {
+        self.put(pack(dev, BOUND, keys as u16, claim.slot() as u32 | (claim.iface() as u32) << 8 | (claim.controller() as u32) << 16));
+    }
 }
 
-/// The driver's own words. One that names no interface counts in `strikes` and is dropped.
-pub fn drain(ring: &SpscRing, sink: &mut dyn Sink, strikes: &mut u32) -> u32 {
+/// The driver's own words. One that names no interface counts in `strikes` and is dropped. A claim `offered` does not know has just left.
+pub fn drain(ring: &SpscRing, sink: &mut dyn Sink, strikes: &mut u32, offered: impl Fn(u8, u8, u8) -> Option<Claim>) -> u32 {
     let mut n = 0;
     while n < EVENT_CAP {
         let (step, w) = ring.try_pop();
@@ -88,6 +98,11 @@ pub fn drain(ring: &SpscRing, sink: &mut dyn Sink, strikes: &mut u32) -> u32 {
         match unpack(w) {
             Some(Item::Event { dev, ty, code, value }) => sink.event(dev, ty, code, value),
             Some(Item::Gone { dev }) => sink.gone(dev),
+            Some(Item::Bound { dev, controller, slot, iface, keys }) => {
+                if let Some(claim) = offered(controller, slot, iface) {
+                    sink.bound(dev, claim, keys);
+                }
+            }
             None => *strikes += 1,
         }
     }
@@ -103,6 +118,8 @@ enum Stage {
     Offered,
     /// Policy refused it. Held here until the device leaves.
     Refused,
+    /// The device left. The sink is told on the next turn.
+    Left,
 }
 
 #[derive(Clone, Copy)]
@@ -121,6 +138,8 @@ pub struct Turn {
     /// Address of the word a sleeping driver waits on (`SYS_FUTEX_WAKE`'s kernel twin).
     pub wake_driver: Option<usize>,
     pub events: u32,
+    /// Answers for a removed device dropped this turn: the driver made no room for them.
+    pub lost: u32,
     /// Cut off this turn after breaking the region contract. Pipes are closed, and nothing more is offered.
     pub cut_off: bool,
 }
@@ -148,9 +167,10 @@ impl<'q> Proxy<'q> {
         &self.bridge
     }
 
-    pub fn arm(&mut self, view: View, window: Window) {
+    /// `window` is the slice of the region `view` that is mapped for controller `index`.
+    pub fn arm(&mut self, view: View, index: u8, window: Window) {
         self.view = view;
-        self.bridge.arm(window);
+        self.bridge.arm(index, window);
     }
 
     pub fn offered(&self) -> usize {
@@ -158,10 +178,14 @@ impl<'q> Proxy<'q> {
     }
 
     /// After the core's service. A cut-off driver is left alone.
-    pub fn poll<R: Regs, M: Memory, C: Clock>(&mut self, usb: &mut Usb<'q, R, M, C>, sink: &mut dyn Sink) -> Turn {
+    pub fn poll(&mut self, usb: &mut dyn Controllers, sink: &mut dyn Sink) -> Turn {
         let mut turn = Turn::default();
         if self.cut {
             return turn;
+        }
+        for e in self.entries.iter_mut().filter(|e| e.stage == Stage::Left) {
+            sink.left(e.claim);
+            *e = FREE;
         }
         for e in self.entries.iter_mut().filter(|e| e.stage == Stage::New) {
             let Some(d) = usb.facts(e.claim, conflicting_class) else {
@@ -170,19 +194,34 @@ impl<'q> Proxy<'q> {
             };
             let facts = Facts { root_port: d.root_port, vid_pid: e.vid_pid, triple: e.triple, tier: d.tier, composite_conflict: d.composite_conflict };
             let reason = if cfg!(feature = "canary-ring3-no-admission") { Reason::Authorized } else { decide(&self.policy, &facts) };
-            record(&facts, reason);
+            record(e.claim.controller(), &facts, reason);
+            if reason == Reason::Authorized {
+                sink.seen(&Subject {
+                    claim: e.claim,
+                    root_port: d.root_port,
+                    vid_pid: e.vid_pid,
+                    triple: e.triple,
+                    before: d.before,
+                    named: d.named,
+                });
+            }
             e.stage = if reason == Reason::Authorized && self.bridge.offer(e.claim, e.vid_pid, e.triple, e.speed_port) {
                 Stage::Offered
             } else {
                 Stage::Refused
             };
         }
+        let lost = self.bridge.lost();
         let pump = self.bridge.pump(usb, &self.view);
+        turn.lost = self.bridge.lost() - lost;
         if pump.to_driver {
             turn.wake_driver = self.view.ring_driver();
         }
         let ring = SpscRing { base: self.view.upper(), cap: EVENT_CAP };
-        turn.events = drain(&ring, sink, &mut self.strikes);
+        let entries = &self.entries;
+        turn.events = drain(&ring, sink, &mut self.strikes, |controller, slot, iface| {
+            entries.iter().find(|e| e.stage == Stage::Offered && (e.claim.controller(), e.claim.slot(), e.claim.iface()) == (controller, slot, iface)).map(|e| e.claim)
+        });
         if self.bridge.faulted() || self.strikes >= MAX_STRIKES {
             self.bridge.reset(usb, &self.view);
             self.bridge.cut_off();
@@ -211,11 +250,11 @@ impl UsbClass for Proxy<'_> {
 
     fn detach(&mut self, claim: u64) -> Out<u32> {
         let c = Claim(claim);
-        if let Some(e) = self.entries.iter_mut().find(|e| e.stage != Stage::Free && e.claim == c) {
+        if let Some(e) = self.entries.iter_mut().find(|e| !matches!(e.stage, Stage::Free | Stage::Left) && e.claim == c) {
             if e.stage == Stage::Offered {
                 self.bridge.retire(c);
             }
-            *e = FREE;
+            e.stage = Stage::Left;
         }
         Out::new(OK, 0)
     }

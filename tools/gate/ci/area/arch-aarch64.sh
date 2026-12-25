@@ -82,8 +82,8 @@ hyp_halt_row() { # hyp_halt_row <label> <fake> <want: pass|canary> <marker>
 
 # ── Updates and advisories on the device (QEMU rows, written, NOT RUN) ───────
 #
-#   <isa>: pkg outdated and upgrade   `pkg outdated` reports an installed package
-#                          behind and below its security floor, `pkg upgrade`
+#   <isa>: azpkg outdated and upgrade   `azpkg outdated` reports an installed package
+#                          behind and below its security floor, `azpkg upgrade`
 #                          installs the fixed build through the signed path, the
 #                          next boot applies it (the old build stays staged until
 #                          the boot confirms) and starts it, and the report says
@@ -109,25 +109,31 @@ hyp_halt_row() { # hyp_halt_row <label> <fake> <want: pass|canary> <marker>
 # names `ACMEV1.PKG`, and `INDEX.AZX` (`azpkg.py index`, build 2.0.0 offered, floor
 # 1.5.0) and `ACMEV2.PKG` sit beside it.
 #
-# UNVERIFIED, because nothing in the gate installs a package in QEMU yet and these
-# rows were written without running them: that the gate's topology volume carries
-# the native `/pkg` volume row the installer stages on (the installer refuses to
-# stage without it); that `make topo-volume`'s CAPS.TOM accepts the appended
-# `[signer]` section the way the host fixture's does; that the package row's
-# program is admitted under its signer's ceiling; and the exact console text of the
-# two apply lines the rows grep. Every decision they observe is covered by host
+# The kernel's configuration and the topology have the package volume (Kconfig PKG_VOLUME, off in the gate's cells): the
+# signed topology names its partition and gives the installer to write it, as the built-in one does. The disk is the one
+# `make build` makes for such a system: the boot volume, and an azvol volume on the partition the topology names. The
+# installer's files under /fat/PKG are at that volume's root, SOURCE.CFG among them.
+#
+# UNVERIFIED, written without a run: that the package row's program is admitted under its signer's ceiling,
+# and the exact console text of the apply lines the rows grep. Every decision they observe is covered by host
 # rows (`pkg: outdated, upgrade and security floors` and its canaries).
 pkgup_volume() { # <isa> <disk> <work>
     local isa="$1" disk="$2" work="$3" k="$3/tftp" tisa=riscv64 v elf="$AZOS_OUT/build/hello.elf"
-    [ "$isa" = aarch64 ] && { tisa=aarch64; elf="$AZOS_OUT/build/aarch64/hello.elf"; }
+    local -a xcell=()
+    [ "$isa" = riscv64 ] || { tisa="$isa"; elf="$AZOS_OUT/build/$isa/hello.elf"; }
+    # The cell x86_kbuild builds from: another one would make the images again after the kernel took their digests.
+    [ "$isa" = x86_64 ] && xcell=("X86_64_DEFCONFIG=$GATE_CELLS/$GATE_DEFC_X86.config" "X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config"
+        "TOPO_KCONFIG_X86_64=$AZOS_OUT/build/x86_64-$GATE_DEFC_X86.config")
     [ -f "$elf" ] || { echo "missing $elf"; return 1; }
     par_shared "make topo-volume" || return 1
     make topo-volume TOPO_IMAGE="$disk" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$PRIMARY_CONFIG" \
-        TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" TOPO_SELECT="${PKGUP_SELECT:-}" >"$work/topo.log" 2>&1 || { tail -5 "$work/topo.log"; return 1; }
+        TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" ${xcell[@]+"${xcell[@]}"} TOPO_SELECT="$PKGUP_SELECT" >"$work/topo.log" 2>&1 || { tail -5 "$work/topo.log"; return 1; }
     pkgup_tool tools/image/azpkg.py keygen "$work/author" >"$work/author.id" || return 1
     local kid; kid="$(sed -n 's/.*"\([0-9a-f]\{64\}\)".*/\1/p' "$work/author.id" | sed -n 1p)"
     [ -n "$kid" ] || { echo "azpkg keygen returned no author id"; return 1; }
     mcopy -n -i "$disk" ::CAPS.TOM "$work/CAPS.TOM" || return 1
+    local part; part="$(awk '/^\[/ { v = ($0 == "[volume.pkg]") } v && sub(/^partition = "gpt:/, "") { sub(/"$/, ""); print }' "$work/CAPS.TOM")"
+    [ -n "$part" ] || { echo "the topology declares no package volume"; return 1; }
     printf '\n[signer.acme]\nkey_id = "%s"\nmem_pages_max = 64\nwarrants = ["endpoint:endpoint.acme"]\n' "$kid" >>"$work/CAPS.TOM"
     pkgup_tool tools/sign/gen_config_sig.py "$work/CAPS.TOM" --priv "$OTAE2E_PRIV" --out "$work/CAPS.SIG" || return 1
     mcopy -o -i "$disk" "$work/CAPS.TOM" ::CAPS.TOM && mcopy -o -i "$disk" "$work/CAPS.SIG" ::CAPS.SIG || return 1
@@ -142,5 +148,8 @@ pkgup_volume() { # <isa> <disk> <work>
     cp "$work/p1.0.0/p.azpkg" "$k/ACMEV1.PKG" && cp "$work/p2.0.0/p.azpkg" "$k/ACMEV2.PKG" || return 1
     pkgup_tool tools/image/azpkg.py index "$k/ACMEV2.PKG" --key "$work/author.priv" --serial 1 --floor pkg-hello=1.5.0 -o "$k/INDEX.AZX" || return 1
     printf 'tftp=10.0.2.2\nfile=ACMEV1.PKG\n' >"$work/SOURCE.CFG"
-    mcopy -o -i "$disk" "$work/SOURCE.CFG" ::PKG/SOURCE.CFG
+    mkdir -p "$work/stage" && cp "$work/SOURCE.CFG" "$work/stage/" && mv "$disk" "$ROW_DIR/fat.img" || return 1
+    pkgup_tool tools/image/mkazvol.py create "$work/pkg.azvol" --size 16M --root "$work/stage" \
+      && pkgup_tool tools/image/make_parted_disk.py --gpt --packages "$part" "$work/pkg.azvol" "$ROW_DIR/fat.img" "$disk" || return 1
+    rm -f "${ROW_DIR:?}/fat.img" "${work:?}/pkg.azvol"
 }

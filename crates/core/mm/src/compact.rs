@@ -11,6 +11,9 @@ use crate::addr::PhysAddr;
 use crate::frame::{Pfn, F_ALLOCATED, F_FREE, F_RESERVED};
 use crate::pmm;
 
+/// Does this build compact at all?
+pub const ENABLED: bool = crate::resv::ENABLED && azos_limits::MM_RECLAIM_COMPRESS && azos_limits::MM_COMPACT_BUDGET_PAGES != 0;
+
 /// Blocks one scan keeps for the holders to look at.
 pub const CANDIDATES: usize = 8;
 /// Frames in the largest block this moves (`resv::MAX_BLOCK_PAGES`).

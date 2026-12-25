@@ -373,14 +373,17 @@ ipc_group_cfg() { # ipc_group_cfg <config> <expanded file>: the same kernel with
 # `make x86_64` expands, and what a row adds its own lines to), <expanded file> what olddefconfig makes of it.
 gate_config() { # gate_config <defconfig name> <expanded file> <line it must hold>
     local cell="$GATE_CELLS/$1.config" tmp rc
+    [ -s "$cell" ] && ci_fast_kept "$2" "$1" "$3" && return 0
     mkdir -p "$GATE_CELLS" "${2%/*}" || return 1
     tmp="$(mktemp -d)" || return 1
     cat "${REPO_ROOT}/config/defconfigs/$1.config" >"$tmp/cell" && echo "$GATE_KCONFIG_EXTRA" >>"$tmp/cell" \
       && { cmp -s "$tmp/cell" "$cell" || cp "$tmp/cell" "$cell"; } && cp "$tmp/cell" "$tmp/c.config" \
       && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$tmp/c.config" python3 -m olddefconfig >/dev/null 2>&1) \
       && grep -q "^$3\$" "$tmp/c.config" && grep -q '^CONFIG_BOOT_SELFTESTS=y$' "$tmp/c.config" \
-      && { cmp -s "$tmp/c.config" "$2" || cp "$tmp/c.config" "$2"; }
-    rc=$?; rm -rf "${tmp:?}"; return $rc
+      && { cmp -s "$tmp/c.config" "$2" || cp "$tmp/c.config" "$2"; } && { [ -z "${CI_FAST:-}" ] || ci_fast_note "$2" "$1" "$3"; }
+    rc=$?
+    rm -rf "${tmp:?}"
+    return $rc
 }
 
 # The board rows (vf2/k1): each expands ITS OWN defconfig the way
@@ -976,6 +979,7 @@ a64_kbuild_out() { # a64_kbuild_out <features>: builds into A64_KERNEL_OUT / A64
         return 1
     fi
     [ -f "$A64_KERNEL_OUT" ] || return 1
+    python3 tools/lint/a53_843419.py --quiet "$A64_KERNEL_OUT" || return 1
     local a64_objcopy
     a64_objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
     [ -x "$a64_objcopy" ] || return 1

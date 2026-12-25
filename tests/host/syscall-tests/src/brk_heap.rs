@@ -255,7 +255,7 @@ fn a_fork_childs_growth_past_its_base_is_its_own() {
     azos_sched::shim_forget_space(child);
     azos_sched::shim_set_other_task(2, child, 4);
     azos_sched::shim_set_other_ceiling(16);
-    assert!(fork_regions_to_child(2));
+    assert!(fork_regions_to_child(&azos_sched::group::mm_lock(), 2));
     assert_eq!(azos_sched::shim_other_limit_grown(), (8, 4), "the child grew from its base");
     assert_eq!(azos_mm::budget::growth_pool(), pool - 4, "from the pool");
     azos_sched::shim_forget_space(child);

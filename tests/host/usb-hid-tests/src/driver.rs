@@ -19,6 +19,8 @@ const ADMIT: Policy = Policy { admit_hid: true, max_tier: 5, refuse_composite: t
 
 #[derive(Default)]
 struct TestSink {
+    /// The keyboard is still asked for its code.
+    pending: bool,
     events: Vec<(u8, u16, u16, u32)>,
     gone: Vec<u8>,
 }
@@ -29,6 +31,9 @@ impl Sink for TestSink {
     }
     fn gone(&mut self, dev: u8) {
         self.gone.push(dev);
+    }
+    fn trusted(&mut self, _dev: u8) -> bool {
+        !self.pending
     }
 }
 
@@ -105,10 +110,14 @@ fn set_idle(r: &[[u8; 8]]) -> bool {
 
 /// The HID driver's `usb-authorize` records (reasons 0 to 3) of the device `vid_pid`.
 fn records(vid_pid: u32) -> Vec<ProvenanceRecord> {
+    all_records(vid_pid).into_iter().filter(|r| r.n[2] < 4).collect()
+}
+
+pub(crate) fn all_records(vid_pid: u32) -> Vec<ProvenanceRecord> {
     let mut ids = vec![0u64; 1024];
     let f = Filter { rule: Some(azos_decision::Rule::UsbAuthorize as u8), verdict: None, subject: None, after: 0 };
     let n = azos_decision::query(&f, &mut ids);
-    ids[..n].iter().filter_map(|&i| azos_decision::lookup(i)).filter(|r| r.n[0] == vid_pid as u64 && r.n[2] < 4).collect()
+    ids[..n].iter().filter_map(|&i| azos_decision::lookup(i)).filter(|r| r.n[0] == vid_pid as u64).collect()
 }
 
 #[test]
@@ -200,6 +209,9 @@ fn failing_interface_given_up_freed() {
     }
     // The mock polls an endpoint when it is kicked; the real one does every interval.
     for _ in 0..2_000 {
+        if b.hid.0.state(0) == State::Failed {
+            break;
+        }
         b.rig.hw.kick_dev(&kb);
         b.tick();
     }
@@ -207,6 +219,38 @@ fn failing_interface_given_up_freed() {
     assert_eq!(b.events().last(), Some(&(0, EV_KEY, KEY_A, 0)));
     assert_eq!(b.sink.gone, vec![0]);
     assert!(no_pipe_in_use(&b), "a failed interface holds no pipe");
+}
+
+impl Bench {
+    /// Up to the turn the driver gives up in. The next one resets the device.
+    fn run_to_failure(&mut self, ms: u32) {
+        for _ in 0..ms {
+            if self.hid.0.state(0) == State::Failed {
+                break;
+            }
+            self.tick();
+        }
+    }
+}
+
+/// Nobody can type "unplug me". It comes back by itself, and as the device it was.
+#[test]
+fn given_up_keyboard_comes_back() {
+    let mut b = Bench::new(ADMIT);
+    let kb = keyboard_with_descriptor(0x1111, 0x0009);
+    kb.borrow_mut().nak_requests.push((0x81, 6));
+    b.rig.hw.attach_root(1, kb.clone());
+    b.settle();
+    let first = b.rig.claim(b.rig.slot_of(&kb), 0);
+    b.run_to_failure(5_100);
+    assert_eq!(b.hid.0.state(0), State::Failed);
+    kb.borrow_mut().nak_requests.clear();
+    b.settle();
+    assert_eq!(b.hid.0.state(0), State::Running);
+    let now = b.rig.claim(b.rig.slot_of(&kb), 0);
+    assert_ne!(first, now);
+    let before = b.rig.usb.device(now.slot()).and_then(|d| d.was());
+    assert_eq!(before.map(|c| c.same_device(first)), Some(true), "whoever trusted it asks for a code");
 }
 
 /// Keyboard whose transfers fail until give-up. Returns the core's count of devices its class driver reported.
@@ -221,6 +265,9 @@ fn wear_out_a_keyboard(fault_ban: bool) -> u32 {
         b.rig.hw.inject_error(slot, 3, 4);
     }
     for _ in 0..2_000 {
+        if b.hid.0.state(0) == State::Failed {
+            break;
+        }
         b.rig.hw.kick_dev(&kb);
         b.tick();
     }
@@ -249,7 +296,7 @@ fn silent_setup_charged_to_port() {
     b.settle();
     assert_eq!(b.hid.0.state(0), State::Descriptor);
     assert_eq!(b.rig.usb.stats().misbehaved, 0, "still waiting");
-    b.run(5_100);
+    b.run_to_failure(5_100);
     assert_eq!(b.hid.0.state(0), State::Failed);
     assert_eq!(b.rig.usb.stats().misbehaved, 1);
     b.run(1_000);
@@ -262,7 +309,7 @@ fn stalled_descriptor_charged_to_port() {
     b.rig.usb.set_fault_ban(true);
     let d = device(0x1111, 0x000a, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
     b.rig.hw.attach_root(1, d.clone());
-    b.settle();
+    b.run_to_failure(2_000);
     assert_eq!(b.hid.0.state(0), State::Failed);
     assert_eq!(b.rig.usb.stats().misbehaved, 1);
 }
@@ -287,7 +334,7 @@ fn silent_setup_uncharged_without_ban() {
     kb.borrow_mut().nak_requests.push((0x81, 6));
     b.rig.hw.attach_root(1, kb.clone());
     b.settle();
-    b.run(5_100);
+    b.run_to_failure(5_100);
     assert_eq!(b.hid.0.state(0), State::Failed);
     assert_eq!(b.rig.usb.stats().misbehaved, 0);
 }
@@ -371,6 +418,27 @@ fn held_key_repeats_until_released() {
 }
 
 #[test]
+fn held_key_is_no_rest() {
+    let mut b = Bench::new(ADMIT);
+    assert!(b.hid.0.at_rest());
+    let kb = keyboard_with_descriptor(0x1111, 0x0007);
+    b.rig.hw.attach_root(1, kb.clone());
+    let mut busy = 0;
+    for _ in 0..2_400 {
+        b.tick();
+        busy += !b.hid.0.at_rest() as u32;
+    }
+    assert!(busy != 0, "an interface being set up may time out");
+    assert!(b.hid.0.at_rest());
+    b.rig.hw.inject_in(&kb, 1, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    b.run(5);
+    assert!(!b.hid.0.at_rest(), "the key repeats without a report");
+    b.rig.hw.inject_in(&kb, 1, &[0; 8]);
+    b.run(5);
+    assert!(b.hid.0.at_rest());
+}
+
+#[test]
 fn transfer_error_keeps_keyboard() {
     let mut b = Bench::new(ADMIT);
     let kb = keyboard_with_descriptor(0x1111, 0x0007);
@@ -415,11 +483,21 @@ fn table_full_when_all_claimed() {
     assert_eq!(c.state(0), State::Gone);
 }
 
+/// Polled with one controller, the driver leaves the interfaces of the others as they are.
+#[test]
+fn poll_serves_one_controller() {
+    let mut b = Bench::new(ADMIT);
+    let elsewhere = azos_usb::Claim::new(1, 0, 1).on(1, 1).0;
+    assert_eq!(b.hid.0.attach(elsewhere, 0x046d_c31c, 3 << 16 | 1 << 8 | 1, 0).code, azos_devif::outcome::OK);
+    b.settle();
+    assert_eq!(b.hid.0.state(0), State::New);
+}
+
 #[test]
 fn unadmitted_keyboard_refused_recorded() {
     let mut b = Bench::new(ADMIT);
     let mut rows = azos_usb::admit::Admission::with_default(true);
-    rows.push(azos_usb::admit::Row { port: None, vid: Some(0x046d), pid: None, class: Some(8), allow: true });
+    rows.push(azos_usb::admit::Row { port: None, vid: Some(0x046d), pid: None, class: Some(8), allow: true, on: azos_usb::admit::On::Any, bulk_only: false });
     b.rig.usb.set_admission(rows);
     let kb = keyboard_with_descriptor(0x4444, 0x0001);
     b.rig.hw.attach_root(2, kb.clone());
@@ -534,7 +612,7 @@ fn late_descriptor_writes_nothing_freed() {
     b.rig.hw.attach_root(1, kb.clone());
     b.settle();
     assert_eq!(b.hid.0.state(0), State::Descriptor);
-    b.run(5_100);
+    b.run_to_failure(5_100);
     assert_eq!(b.hid.0.state(0), State::Failed);
     kb.borrow_mut().nak_requests.clear();
     b.rig.hw.kick_dev(&kb);
@@ -542,3 +620,29 @@ fn late_descriptor_writes_nothing_freed() {
     assert!(b.rig.hw.fault().is_none(), "{:?}", b.rig.hw.fault());
 }
 
+/// It sleeps once no key is held and it is trusted, and the key that wakes it is not lost.
+#[test]
+fn keyboard_sleeps_between_keys() {
+    let mut b = Bench::new(ADMIT);
+    b.rig.usb.set_autosuspend_us(500_000);
+    b.hid.0.set_autosuspend(true);
+    b.sink.pending = true;
+    let kb = keyboard_with_descriptor(0x046d, 0xc31c);
+    kb.borrow_mut().config[7] |= 0x20;
+    b.rig.hw.attach_root(1, kb.clone());
+    b.settle();
+    assert_eq!((b.hid.0.running(), b.rig.hw.link(1)), (1, 0), "it still owes its code");
+    b.sink.pending = false;
+    b.rig.hw.inject_in(&kb, 1, &[0, 0, 4, 0, 0, 0, 0, 0]);
+    b.run(2_000);
+    assert_eq!(b.rig.hw.link(1), 0, "a key is held");
+    b.rig.hw.inject_in(&kb, 1, &[0; 8]);
+    b.run(600);
+    assert_eq!(b.rig.hw.link(1), 3);
+    let before = b.events().len();
+    b.rig.hw.inject_in(&kb, 1, &[0, 0, 5, 0, 0, 0, 0, 0]);
+    b.rig.hw.remote_wake(1);
+    b.run(60);
+    assert_eq!(b.events()[before..], [(0, EV_KEY, 48, 1)]);
+    assert_eq!(b.rig.hw.fault(), None);
+}

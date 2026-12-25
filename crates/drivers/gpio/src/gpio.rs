@@ -122,6 +122,17 @@ fn count_slot_new(pin: u32) -> Option<usize> {
     })
 }
 
+/// One edge of a counted pin, for the count and the log.
+fn count_edge(slot: usize, at: u64, high: bool) {
+    COUNT_EDGES[slot].fetch_add(1, EdgeOrdering::Relaxed);
+    crate::edges::note(slot, crate::edges::Edge { at, high });
+}
+
+/// The edges of `pin` from here on, each with its instant. `None` if `pin` is not being counted ([`gpio_count_arm`]).
+pub fn gpio_edges(pin: u32) -> Option<crate::edges::Reader> {
+    count_slot(pin).map(crate::edges::reader)
+}
+
 /// Counting slots the handler should walk. The sim counts inside its injector.
 #[cfg_attr(not(any(feature = "starfive", feature = "spacemit")), allow(dead_code, reason = "only the SoC handlers walk the counted slots"))]
 fn counted() -> impl Iterator<Item = (usize, u32)> {
@@ -259,7 +270,7 @@ mod sim {
             }
             if was != high {
                 if let Some(slot) = super::count_slot(pin) {
-                    super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                    super::count_edge(slot, azos_time::now(), high);
                 }
             }
             edge_claim(bit)
@@ -345,36 +356,31 @@ pub use sim::*;
 pub mod mmio {
     use super::*;
     use crate::gpio_jh7110_irq::Jh7110Irq;
+    use crate::gpio_jh7110_out::{word_and_shift, Outputs};
     use azos_drvkit::Mmio;
-    use crate::hold::PinHold;
     use azos_drv_base::window::{Taken, Window};
     use azos_sync::SpinLock;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-    /// Offsets in the pad window (`pinctrl-starfive-jh7110-sys.c`: `JH7110_SYS_DOEN`, `JH7110_SYS_DOUT`, `JH7110_SYS_GPIOIN`).
+    /// Offsets in the pad window (`pinctrl-starfive-jh7110-sys.c`: `JH7110_SYS_DOEN`, `JH7110_SYS_GPIOIN`).
     const DOEN:   usize = 0x000;
-    const DOUT:   usize = 0x040;
     const GPIOIN: usize = 0x118;
 
     /// Pad-controller window. `gpio_attach` fills it when the bus binds the node. Empty means every call returns -1, and the panic path does not touch memory.
     static WINDOW: Window = Window::new();
 
     /// Fixed signal-source values for plain GPIO (`include/dt-bindings/pinctrl/starfive,jh7110-pinctrl.h`).
-    const GPOUT_LOW:     u32 = 0;
-    const GPOUT_HIGH:    u32 = 1;
     const GPOEN_ENABLE:  u32 = 0; // output
     const GPOEN_DISABLE: u32 = 1; // input (tri-state)
-    /// Low 7 bits of each `DOUT` byte (`GENMASK(6, 0)`).
-    const DOUT_FIELD_MASK: u32 = 0x7F;
     /// Low 6 bits of each `DOEN` byte (`GENMASK(5, 0)`).
     const DOEN_FIELD_MASK: u32 = 0x3F;
 
     // Four pins share each `DOUT`/`DOEN` word, one byte each. A rewrite races another hart on the other three. Bank 0 is motors, the payload actuator and the camera.
+    // Interrupts stay off under it: a hart parked by a stop between its store and its second look would leave the stop undone.
     static GPIO_MMIO_LOCK: SpinLock<()> = SpinLock::new(());
 
-    /// Stop holds ([`gpio_write_panic`]). The store is an unlocked read-modify-write of a shared word.
-    /// A locked writer that sampled earlier puts held pins back after its own update. A change off the held level is refused. [`gpio_release`] clears the hold.
-    static HOLD: PinHold = PinHold::new();
+    /// The levels, and the stop's holds on them ([`gpio_write_panic`]). A change off a held level is refused. [`gpio_release`] clears the hold.
+    static OUT: Outputs = Outputs::new();
 
     /// Callers should have checked [`bound`]. A miss still cannot land off the controller. An unbound read is 0 and an unbound write is dropped.
     #[inline(always)]
@@ -405,31 +411,10 @@ pub mod mmio {
         bound()
     }
 
-    /// Word and byte shift of `pin` in the packed `DOUT`/`DOEN` arrays.
-    #[inline(always)]
-    pub const fn dout_doen_word_and_shift(pin: u32) -> (usize, u32) {
-        (4 * (pin as usize / 4), 8 * (pin % 4))
-    }
-
     /// Word and bit of `pin` in `GPIOIN`.
     #[inline(always)]
     pub const fn gpioin_word_and_bit(pin: u32) -> (usize, u32) {
         ((pin as usize / 32) * 4, pin % 32)
-    }
-
-    /// Point `pin`'s `DOUT` byte at the plain high or low source. Caller holds `GPIO_MMIO_LOCK`, unless this is `gpio_write_panic`.
-    fn dout_write(pin: u32, val: u32) {
-        let (word, shift) = dout_doen_word_and_shift(pin);
-        let mask = DOUT_FIELD_MASK << shift;
-        let sel = if val & 1 != 0 { GPOUT_HIGH } else { GPOUT_LOW };
-        let cur = reg_read32(DOUT + word);
-        reg_write32(DOUT + word, (cur & !mask) | ((sel << shift) & mask));
-    }
-
-    /// Under the lock, put held pins back after storing `val` to `pin`. `true` when `val` is what remains.
-    fn reassert_stops(pin: u32, val: u32) -> bool {
-        HOLD.reassert_all(dout_write);
-        !HOLD.refuses(pin, val)
     }
 
     /// Bind the controller at `base`, and interrupt `line` (0 if the node names none). `Err` if one is already attached.
@@ -481,12 +466,13 @@ pub mod mmio {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
         }
+        let at = azos_time::now();
         let taken = {
             let _g = IRQ_LOCK.lock_irqsave();
             irq().is_some_and(|c| {
                 for (slot, pin) in super::counted() {
                     if c.take_counted(pin) {
-                        super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                        super::count_edge(slot, at, gpio_read(pin) == 1);
                     }
                 }
                 edge_pin().is_some_and(|pin| c.take(pin))
@@ -563,25 +549,39 @@ pub mod mmio {
     }
 
     pub fn gpio_set_direction(pin: u32, dir: GpioDir) -> i32 {
-        if pin as usize >= GPIO_MAX_PINS || !bound() { return -1; }
-        let (word, shift) = dout_doen_word_and_shift(pin);
-        let mask = DOEN_FIELD_MASK << shift;
         let sel = match dir {
             GpioDir::Output => GPOEN_ENABLE,
             GpioDir::Input  => GPOEN_DISABLE,
         };
-        let input = dir == GpioDir::Input;
-        let _guard = GPIO_MMIO_LOCK.lock();
+        if gpio_pad_enable(pin, sel) == Some(true) { 0 } else { -1 }
+    }
+
+    /// Select what drives `pin`'s output enable (`DOEN`), for this driver and for the SoC pin mux, which shares the words.
+    /// `None` while no controller is bound or for a pin it does not have. `false` while the stop drives the pin.
+    pub fn gpio_pad_enable(pin: u32, sel: u32) -> Option<bool> {
+        if pin as usize >= GPIO_MAX_PINS || !bound() { return None; }
+        let (word, shift) = word_and_shift(pin);
+        let put = |sel: u32| {
+            let mask = DOEN_FIELD_MASK << shift;
+            reg_write32(DOEN + word, (reg_read32(DOEN + word) & !mask) | ((sel << shift) & mask));
+        };
+        let _guard = GPIO_MMIO_LOCK.lock_irqsave();
         // The stop is driving this pin. Do not tri-state it.
-        if input && HOLD.held(pin).is_some() { return -1; }
-        let cur = reg_read32(DOEN + word);
-        reg_write32(DOEN + word, (cur & !mask) | ((sel << shift) & mask));
-        if input && HOLD.held_after(pin).is_some() {
-            let cur = reg_read32(DOEN + word);
-            reg_write32(DOEN + word, (cur & !mask) | ((GPOEN_ENABLE << shift) & mask));
-            return -1;
+        if sel != GPOEN_ENABLE && OUT.hold.held(pin).is_some() { return Some(false); }
+        put(sel);
+        if sel != GPOEN_ENABLE && OUT.hold.held_after(pin).is_some() {
+            put(GPOEN_ENABLE);
+            return Some(false);
         }
-        0
+        Some(true)
+    }
+
+    /// Select `pin`'s output signal (`DOUT`) for the SoC pin mux. As [`gpio_pad_enable`]; `false` while the stop holds the pin.
+    pub fn gpio_pad_signal(pin: u32, signal: u32) -> Option<bool> {
+        if pin as usize >= GPIO_MAX_PINS { return None; }
+        let r = regs()?;
+        let _guard = GPIO_MMIO_LOCK.lock_irqsave();
+        Some(OUT.select(&r, pin, signal))
     }
 
     pub fn gpio_read(pin: u32) -> i32 {
@@ -592,52 +592,39 @@ pub mod mmio {
 
     /// -1 when the stop holds `pin` at the other level.
     pub fn gpio_write(pin: u32, val: u32) -> i32 {
-        if pin as usize >= GPIO_MAX_PINS || !bound() { return -1; }
-        let _guard = GPIO_MMIO_LOCK.lock();
-        if HOLD.refuses(pin, val) { return -1; }
-        dout_write(pin, val);
-        if reassert_stops(pin, val) { 0 } else { -1 }
+        if pin as usize >= GPIO_MAX_PINS { return -1; }
+        let Some(r) = regs() else { return -1 };
+        let _guard = GPIO_MMIO_LOCK.lock_irqsave();
+        if OUT.write(&r, pin, val & 1 != 0) { 0 } else { -1 }
     }
 
     pub fn gpio_toggle(pin: u32) -> i32 {
-        if pin as usize >= GPIO_MAX_PINS || !bound() { return -1; }
-        let (word, shift) = dout_doen_word_and_shift(pin);
-        let mask = DOUT_FIELD_MASK << shift;
-        let _guard = GPIO_MMIO_LOCK.lock();
-        // Held pins cannot toggle. The stop's level would not survive it.
-        if HOLD.held(pin).is_some() { return -1; }
-        let cur = reg_read32(DOUT + word);
-        let now_high = (cur >> shift) & DOUT_FIELD_MASK == GPOUT_HIGH;
-        let sel = if now_high { GPOUT_LOW } else { GPOUT_HIGH };
-        reg_write32(DOUT + word, (cur & !mask) | ((sel << shift) & mask));
-        if reassert_stops(pin, (sel == GPOUT_HIGH) as u32) { 0 } else { -1 }
+        if pin as usize >= GPIO_MAX_PINS { return -1; }
+        let Some(r) = regs() else { return -1 };
+        let _guard = GPIO_MMIO_LOCK.lock_irqsave();
+        if OUT.toggle(&r, pin) { 0 } else { -1 }
     }
 
-    /// Panic and safe-state path. Does not take `GPIO_MMIO_LOCK`. A stuck holder, or a panic on another hart, would spin forever.
-    /// The hold is published before the store. The byte is read back and tried again, a bounded number of times, in case a lock-free writer laid a stale word over it. The pin stays until [`gpio_release`].
+    /// Panic and safe-state path. Does not take `GPIO_MMIO_LOCK`: a stuck holder, or a panic on another hart, would spin forever.
+    /// The pin stays until [`gpio_release`].
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
-        if pin as usize >= GPIO_MAX_PINS || !bound() { return -1; }
-        HOLD.hold(pin, val);
-        let (word, shift) = dout_doen_word_and_shift(pin);
-        let want = if val & 1 != 0 { GPOUT_HIGH } else { GPOUT_LOW };
-        for _ in 0..4 {
-            dout_write(pin, val);
-            if (reg_read32(DOUT + word) >> shift) & DOUT_FIELD_MASK == want { break; }
-        }
+        if pin as usize >= GPIO_MAX_PINS { return -1; }
+        let Some(r) = regs() else { return -1 };
+        OUT.stop(&r, pin, val & 1 != 0);
         0
     }
 
     /// Take [`gpio_write_panic`]'s hold off `pin`. The level is left alone.
     pub fn gpio_release(pin: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
-        HOLD.release(pin);
+        OUT.hold.release(pin);
         0
     }
 
     /// Level the stop wants on `pin`. `None` if the pin is not held.
     pub fn gpio_held(pin: u32) -> Option<u32> {
         if pin as usize >= GPIO_MAX_PINS { return None; }
-        HOLD.held(pin)
+        OUT.hold.held(pin)
     }
 
 }
@@ -728,12 +715,13 @@ pub mod k1 {
         if !ROUTED.load(Ordering::Acquire) || line != LINE.load(Ordering::Relaxed) {
             return None;
         }
+        let at = azos_time::now();
         let Some(c) = controller() else { return Some(false) };
         let taken = {
             let _g = IRQ_LOCK.lock_irqsave();
             for (slot, pin) in super::counted() {
                 if c.take_counted(pin) {
-                    super::COUNT_EDGES[slot].fetch_add(1, Ordering::Relaxed);
+                    super::count_edge(slot, at, gpio_read(pin) == 1);
                 }
             }
             edge_pin().is_some_and(|pin| c.take(pin))

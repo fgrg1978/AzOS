@@ -78,6 +78,21 @@ choice ENTROPY_RING3_FEED
         bool "credit: counted in full (trust the ring-3 driver as the kernel's)"
 endchoice
 
+config RNGDRV_PCI
+    bool "virtio-rng ring-3 driver: the device is a PCI function"
+    default n
+    depends on DRV_VIRTIO_RNG_PLACEMENT_RING3 && DRV_PCI
+    help
+      The topology row of RNGDRV.ELF grants the PCI function 1af4:1044
+      (QEMU's `-device virtio-rng-pci`, modern) instead of the virtio-mmio
+      slot. The driver reads the function's configuration space through its
+      own page (`DEVICE_MMIO_MAP` window 7), maps the BAR its capabilities
+      name and binds the queue's interrupt as a message (`PORT_SRC_MSI`).
+      Where the platform gives ring 3 none (no message controller, or
+      nothing that confines a message) it looks at the queue every
+      millisecond while the device answers.
+      n: the virtio-mmio slot and its line.
+
 config DRV_VIRTIO_RNG_FEED_S
     int "virtio-rng ring-3 driver: seconds between feeds of the pool"
     range 1 3600
@@ -219,9 +234,10 @@ config ENTROPY_JITTER_ASSESSED
     default n
     help
       Enable in the board configuration only after assessment of the raw
-      sampler output establishes at least 1/8 bit of min-entropy per
-      counted sample on that board and clock. Deterministic patterns
-      can pass the online health tests.
+      sampler output (clock ticks, steps, and core cycles where the
+      kernel can read them) establishes at least 1/8 bit of min-entropy
+      per counted sample on that board, clock and PMU setting.
+      Deterministic patterns can pass the online health tests.
 
 choice ENTROPY_JITTER_SOURCE
     prompt "Execution-time jitter at early boot"
@@ -229,8 +245,8 @@ choice ENTROPY_JITTER_SOURCE
     default ENTROPY_JITTER_SOURCE_MIX
     help
       While the pool is unseeded, time a memory walk on the boot clock
-      and mix its SHA-256 digest before heap initialization. Mix-only
-      runs one batch. Credit runs up to four and stops once seeded.
+      and on the core's cycle counter, and mix its SHA-256 digest
+      before heap initialization. Mix-only runs one batch. Credit runs up to four and stops once seeded.
       A full batch takes 2048 samples of at least 32 clock ticks each.
 
     config ENTROPY_JITTER_SOURCE_CREDIT
@@ -250,7 +266,8 @@ endchoice
 # measurements (PCR extends) and, when chosen below, the OTA anti-rollback
 # floor. The TPM is found, never assumed: x86_64 reads the ACPI TPM2 table
 # (TIS or CRB over MMIO), riscv64 and aarch64 read the device tree for a
-# `tcg,tpm_tis-spi` node and talk to it through the `Spi` device interface.
+# `tcg,tpm-tis-mmio` node (TIS over MMIO) or a `tcg,tpm_tis-spi` node (TIS
+# through the `Spi` device interface).
 # No TPM, or a TPM that does not answer, leaves the boot exactly as it was.
 
 config TPM
@@ -264,7 +281,8 @@ config TPM
       looks for a TPM 2.0 (x86_64: the ACPI TPM2 table, the TIS/FIFO
       start method 6 or the Command Response Buffer of methods 7, 2 and 8,
       the last two without their ACPI _DSM: no AML interpreter; riscv64,
-      aarch64: a device-tree node compatible with `tcg,tpm_tis-spi`,
+      aarch64: a device-tree node compatible with `tcg,tpm-tis-mmio`
+      (TPM_TIS_MMIO_DT), else one compatible with `tcg,tpm_tis-spi`,
       reached through the `Spi` interface on bus TPM_SPI_BUS). It sends
       Startup (an already-started TPM is fine), asks which PCR banks are
       allocated, draws random bytes into the entropy pool
@@ -288,9 +306,11 @@ choice
       kernel entropy pool (kernel/src/boot/entropy.rs `install_entropy`),
       after virtio-rng and the CPU instruction and independently of them.
 
-      credit: mixed and credited, so a TPM alone seeds the pool on a board
-      with no other source (Linux's hwrng gives the TPM a quality of
-      1000). mix-only: mixed, never credited. off: never asked.
+      credit: mixed and credited when the TPM is on the die (the firmware
+      TPM behind a CRB), so it alone seeds the pool on a board with no
+      other source; a TPM on a board bus (TIS over LPC, SPI or MMIO) is
+      mixed without credit unless TPM_BUS_TRUSTED. mix-only: mixed, never
+      credited. off: never asked.
 
     config ENTROPY_TPM_SOURCE_CREDIT
         bool "credit: mix and credit (trust the TPM)"
@@ -314,6 +334,34 @@ config TPM_PCR_BASE
       accepted, or the built-in topology's fixed name), +3 the DMA posture. PCRs 0-7 belong to
       firmware; 8 is where the OS-defined range starts, and a verifier
       that quotes PCRs 8-11 sees all four stages.
+
+config TPM_BUS_TRUSTED
+    bool "Credit random bytes from a TPM on a board bus"
+    depends on TPM
+    default n
+    help
+      GetRandom answers in the clear. The salted session that keeps a bus
+      interposer out of the TPM's commands draws its key from the entropy
+      pool, so if a discrete TPM's bytes (TIS over LPC, SPI or MMIO) were
+      what seeded that pool, an interposer that fed them would know the
+      key. y: this board's TPM bus cannot be reached (potted, inside a
+      sealed module) and its bytes are credited like an on-die TPM's.
+      n: they are mixed, never credited, and the pool needs another
+      source to seed. An on-die TPM (CRB) is credited either way. Only
+      ENTROPY_TPM_SOURCE=credit reads it.
+
+config TPM_TIS_MMIO_DT
+    bool "Device-tree TPM over memory-mapped TIS (tcg,tpm-tis-mmio)"
+    depends on TPM && !ARCH_X86_64
+    default y
+    help
+      riscv64, aarch64: before the SPI node, the probe looks for a node
+      compatible with `tcg,tpm-tis-mmio` (QEMU's tpm-tis-device on the virt
+      machines, and SoCs with a TIS window) and drives locality 0 of its
+      `reg` window with the same TIS/FIFO code as x86_64's TPM2 start
+      method 6. A node whose `reg` holds no page-aligned locality 0 leaves
+      the TPM unused. x86_64 reads the ACPI TPM2 table instead.
+      n: only `tcg,tpm_tis-spi` is looked for.
 
 config TPM_SPI_BUS
     int "SPI bus the device-tree TPM sits on"

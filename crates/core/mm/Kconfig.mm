@@ -193,15 +193,18 @@ config MM_DEMAND_PAGING
       to the task's page budget when it is made, so a
       fault never refuses on quota.  A kernel copy into a reserved page
       (read() into fresh mmap memory) commits it as the fault would.
+      The zeroed pages of a program's image (.bss) are such a
+      reservation too, charged when the program starts.
 
       Pre-committed regardless: a mapping with MAP_POPULATE (0x8000) or
-      MAP_LOCKED (0x2000), every mapping of a mem = "locked" task (which
-      must take no page fault), and with MM_PRECOMMIT_RT every mapping
-      of a real-time-class task.
+      MAP_LOCKED (0x2000), every mapping and the whole image of a
+      mem = "locked" task (which must take no page fault), and with
+      MM_PRECOMMIT_RT those of a real-time-class task.
 
-      With this off every mmap commits every page at map time, the
-      earlier behaviour; the industrial and automotive domains start
-      with it off (static memory, a fault never lands in a control loop).  Cost: no static RAM; each
+      With this off every mmap commits every page at map time and every
+      image is taken whole when it starts; the industrial and automotive
+      domains start with it off (static memory, a fault never lands in a
+      control loop).  Cost: no static RAM; each
       address space holds MM_REGIONS_PER_SPACE records.
 
 config MM_PRECOMMIT_RT
@@ -209,8 +212,9 @@ config MM_PRECOMMIT_RT
     depends on MM_DEMAND_PAGING
     default y
     help
-      A task of class SafetyCritical, HardRT or SoftRT gets every mmap
-      page committed at map time, as if it had passed MAP_POPULATE: a
+      A task of class SafetyCritical, HardRT or SoftRT gets every page
+      of its image at launch and every mmap page at map time, as if it
+      had passed MAP_POPULATE: a
       control loop never takes a demand fault, whose cost (a page zeroed
       in the fault path) would land inside its period.  Off: such tasks
       demand-fault like any other unless they ask for MAP_POPULATE.
@@ -835,10 +839,12 @@ choice
     config MM_SWAP_BACKEND_PARTITION
         bool "partition: a swap partition (server)"
         help
-          The medium's swap partition (MBR type 0x82, or the GPT Linux swap
-          type GUID). It is the kernel's alone: once claimed at boot, no
-          capability names it. Its size is fixed; a smaller partition than
-          MM_SWAP_SEGMENTS segments holds fewer. Cost: see MM_SWAP_SEGMENTS.
+          The GPT partition of the Linux swap type that a `[swap.NAME]` row
+          of the topology names by its GUID, on any disk. Without a row
+          there is no swap. It is the kernel's alone: once claimed at boot,
+          no capability names it. Its size is fixed; a smaller partition than
+          MM_SWAP_SEGMENTS segments holds fewer. The built-in topology has
+          such a row (MM_SWAP_PARTITION). Cost: see MM_SWAP_SEGMENTS.
 
     config MM_SWAP_BACKEND_EXTENTS
         bool "extents: fixed extents of an azvol volume, by capability (desktop, iot-hmi)"
@@ -907,6 +913,19 @@ config MM_SWAP_FULL_PCT
       the holes are slid out, the live blobs must fill at least this share of
       the segment. A sparser one is left for the compactor, which empties it
       into the others' tails for nothing instead of a write.
+
+config MM_SWAP_PARTITION
+    string "Swap partition (MM_SWAP_BACKEND_PARTITION): its GPT GUID"
+    default "46f929c9-28c6-54c3-bc77-3af0febf27b9"
+    help
+      Read only with MM_SWAP_BACKEND_PARTITION. The `partition` of the
+      built-in topology's `[swap.main]` row: the machine swaps to the
+      partition of type swap with this GUID, on whichever disk it is. The
+      default is the GUID that `tools/image/make_parted_disk.py --swap` gives
+      its partition. `sgdisk --partition-guid` gives it to one that exists.
+      No such partition, two of them, or one of another type: swap stays off
+      and the boot says so. Text that is no GUID does not build. A signed
+      topology file replaces the row.
 
 config MM_SWAP_FILE_PATH
     string "Swap file path (MM_SWAP_BACKEND_FILE)"
@@ -1190,6 +1209,53 @@ config MM_RETIRE_MAX
 
       Cost: none until a frame is retired.
 
+config MM_RETIRE_CORRECTED
+    int "Corrected errors that wear a frame out"
+    range 0 1000000
+    default 10
+    help
+      A memory controller corrects a single flipped bit and says where. One
+      now and then is a cosmic ray; the same frame again and again is a cell
+      that is failing, and the next flip may be one it cannot correct. A
+      frame that had this many within MM_RETIRE_CORRECTED_HOURS is taken out
+      of service like one with an uncorrected error (`retire::note_corrected`),
+      within MM_RETIRE_MAX. 0: a corrected error is only recorded.
+      Acted on by the reclaim task (MM_RECLAIM_COMPRESS); without it, no
+      report made from an interrupt retires a frame.
+
+      Cost: a table of 16 frames; none until an error is reported.
+
+config MM_RETIRE_CORRECTED_HOURS
+    int "Hours within which they count"
+    range 1 8760
+    default 24
+    help
+      The window of MM_RETIRE_CORRECTED. It starts at the first error and
+      starts again at the first one past its end.
+
+      Cost: none.
+
+config RAS_USER_COPY
+    bool "A memory error in a user page the kernel copies from fails the call"
+    default y if HWCLASS_SERVER
+    default n
+    help
+      The kernel reads a task's memory for it: an argument, a string, a
+      buffer to write. y: that read is a copy in assembly that the trap
+      policy can end. An uncorrected error in the page is recorded, the frame
+      is taken out of service and the call answers as for a bad address. n:
+      the kernel halts, as for an error in its own memory.
+
+      Covers an error the CPU reports on the load itself, with its address:
+      a synchronous external abort on aarch64, the hardware error exception
+      on riscv64. On x86_64 every machine check still halts. An error in the
+      kernel's own memory, in a page it writes for a task and in a futex
+      word halts with either value.
+
+      Cost: the copy moves two registers a turn on aarch64 and one on
+      riscv64, slower than the unrolled one for long copies; the same
+      instruction on x86_64.
+
 config MM_IMMUTABLE_MAX
     int "Frames that may be registered as immutable"
     range 0 65536
@@ -1227,9 +1293,11 @@ config PMM_BAD_FREE_HALT
       allocated. A frame that is already free, pinned, reserved or outside the
       managed RAM is never put on a free list: the frame is left out, the
       count `pmm::bad_frees()` rises and the last address is kept (Linux
-      `bad_page` does the same). With this on, the kernel then panics: a
-      refused free means a frame descriptor or an owner's book-keeping is
-      corrupt, and the next allocation could hand the frame to two owners.
+      `bad_page` does the same). With this on, a refused free of a program's
+      page (its address space, a memory object its Domain owns) ends that
+      Domain, and any other panics: a frame descriptor or the kernel's own
+      book-keeping is corrupt, and the next allocation could hand the frame
+      to two owners.
 
       On by default for every SECURITY posture but general (fail closed).
       Off, the frame is leaked and the boot goes on; the next crash entry
@@ -1237,5 +1305,20 @@ config PMM_BAD_FREE_HALT
       tree counts them in `memory/bad_frees` and `metrics/mm/bad_frees`.
       With decision recording enabled the first refusal and at most one per
       second thereafter carry the total and the intervening omitted count.
+
+      Cost: none on a free that succeeds.
+
+config PMM_BAD_FREE_END_DOMAIN
+    bool "End the Domain whose page a refused frame free names, without halting"
+    default y if !SECURITY_GENERAL
+    help
+      A refused free of a program's page (its address space, a memory object
+      its Domain owns) ends that Domain even with PMM_BAD_FREE_HALT off. A
+      refused free in the kernel's own books is recorded and counted, and
+      halts only with PMM_BAD_FREE_HALT. Off, and PMM_BAD_FREE_HALT off, a
+      refusal is only recorded and counted.
+
+      On by default for every SECURITY posture but general: from Hardened a
+      program whose books the allocator proves wrong does not keep running.
 
       Cost: none on a free that succeeds.

@@ -6,7 +6,8 @@ use azos_arch_api::{PagePerms, PAGE_SIZE};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::{cow_table, pmm, vmm};
 
-pub const MAX_RUNS: usize = 5;
+/// Two runs for each of the two system images, three for the Linux runtime and its vDSO.
+pub const MAX_RUNS: usize = 7;
 
 static BASE: [AtomicUsize; MAX_RUNS] = [const { AtomicUsize::new(0) }; MAX_RUNS];
 static PAGES: [AtomicUsize; MAX_RUNS] = [const { AtomicUsize::new(0) }; MAX_RUNS];

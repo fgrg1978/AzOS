@@ -11,7 +11,8 @@ import unittest
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
 TOOL = os.path.join(ROOT, "tools/sign/device_provision.py")
 SECTORS = 8192
-FLOOR_AT = (SECTORS - 8 + 3) * 512
+TAIL = 16
+FLOOR_AT = (SECTORS - TAIL + 3) * 512
 
 
 class SetFloor(unittest.TestCase):
@@ -21,8 +22,10 @@ class SetFloor(unittest.TestCase):
         self.image = os.path.join(self.td.name, "disk.img")
         with open(self.image, "wb") as f:
             f.truncate(SECTORS * 512)
-            f.seek(32)  # a FAT32 volume that ends before the tail
-            f.write(struct.pack("<I", SECTORS - 8))
+            f.seek(11)  # a FAT32 volume that ends before the tail
+            f.write(struct.pack("<H", 512))
+            f.seek(32)
+            f.write(struct.pack("<I", SECTORS - TAIL))
             f.seek(510)
             f.write(b"\x55\xaa")
 

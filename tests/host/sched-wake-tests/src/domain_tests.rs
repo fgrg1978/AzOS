@@ -81,6 +81,27 @@ fn a_reused_slot_gets_a_new_generation_and_the_old_key_stays_dead() {
     free_all(b);
 }
 
+/// What other tables keep for a slot is cleared before anyone can find the new Domain there, and only when there is one.
+///
+/// Mutant `domain-live-before-fresh`.
+#[test]
+fn slot_is_cleared_before_live() {
+    let _s = serial();
+    let a = domain::create().unwrap();
+    let slot = domain::index(a);
+    assert!(domain::leave(a));
+    let cleared = std::cell::Cell::new(None);
+    let b = domain::create_child_with(domain::NONE, |i| {
+        assert_eq!(domain::slot_wakes(i), None, "a reader found the Domain before its slot was cleared");
+        cleared.set(Some(i));
+    })
+    .unwrap();
+    assert_eq!((domain::index(b), cleared.get()), (slot, Some(slot)));
+    assert_eq!(domain::slot_wakes(slot), Some((b, [0])));
+    assert_eq!(domain::create_child_with(a, |_| panic!("no Domain was made")), None, "a dead parent");
+    free_all(b);
+}
+
 #[test]
 fn a_new_domain_starts_from_nothing() {
     let _s = serial();
@@ -215,14 +236,65 @@ fn label_survives_a_wrap() {
     assert!(domain::leave(probe));
     assert!(domain::seed_gen(slot, 0));
     let first = domain::create().unwrap();
-    let label = domain::label(first);
+    let label = domain::launch_id(first);
     assert!(domain::leave(first));
     assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max()));
     let again = domain::create().unwrap();
     assert_eq!(again, first, "the key is given a second time");
-    assert_ne!(domain::label(again), label);
-    assert_eq!(domain::label(again) as u32, again, "the low half is the key");
+    assert_ne!(domain::launch_id(again), label);
+    assert_eq!(domain::launch_id(again) as u32, again, "the low half is the key");
     free_all(again);
+}
+
+/// The launches of two boots have two ids, though the keys come back, and a slot whose ids are all spent is used no more.
+///
+/// **Canary (mutants `launch-id-without-boot`, `launch-id-wraps-over`).** A record of today names a program of yesterday.
+#[test]
+fn launch_ids_never_repeat() {
+    let _s = serial();
+    domain::set_sweep_hook(note_sweep);
+    let d = domain::create().unwrap();
+    let of = |boot: u32| {
+        domain::set_boot(boot);
+        domain::launch_id(d)
+    };
+    let (one, two, last) = (of(1), of(2), of((1 << 24) - 1));
+    assert!(one != two && two != last && [one, two, last].iter().all(|id| *id as u32 == d));
+    assert_eq!(domain::launch_id(domain::NONE), 0);
+    domain::set_boot(0);
+    let slot = domain::index(d);
+    assert!(domain::leave(d));
+    assert!(domain::seed_wraps(slot, 255) && domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+    let other = domain::create().unwrap();
+    assert_ne!(domain::index(other), slot, "its ids would come back");
+    assert!(domain::seed_wraps(slot, 0) && domain::seed_gen(slot, 0));
+    free_all(other);
+}
+
+/// **A record's subject has the launch of its key's own Domain, or none**: once the slot was taken again nothing says how often it wrapped
+/// since.
+///
+/// **Canary (mutant `recorded-launch-of-the-heir`).** The old key gets the id a later Domain will have.
+#[test]
+fn old_key_names_no_heir() {
+    let _s = serial();
+    domain::set_sweep_hook(note_sweep);
+    let probe = domain::create().unwrap();
+    let slot = domain::index(probe);
+    assert!(domain::leave(probe));
+    assert!(domain::seed_gen(slot, 4));
+    let old = domain::create().unwrap();
+    let id = domain::launch_id(old);
+    assert_eq!(domain::recorded_launch(old), id);
+    assert!(domain::leave(old));
+    assert_eq!(domain::recorded_launch(old), id, "it ended, and nobody has its place");
+    assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+    let heir = domain::create().unwrap();
+    assert_eq!(domain::index(heir), slot);
+    assert_ne!(domain::launch_id(old), id, "the slot wrapped");
+    assert_eq!(domain::recorded_launch(old), 0);
+    assert_eq!((domain::recorded_launch(heir), domain::recorded_launch(domain::NONE)), (domain::launch_id(heir), 0));
+    free_all(heir);
 }
 
 /// Canary: reuse the slot when no sweep is installed (`create_child`); the last key comes back.
@@ -1007,4 +1079,91 @@ fn irq_ticks_follow_their_domain() {
     };
     assert_eq!(domain::slot_irq_ticks(domain::index(next)), Some((next, [0])));
     held.into_iter().chain([next]).for_each(free_all);
+}
+
+fn how(top: Key) -> Option<domain::Withdrawal> {
+    domain::withdrawal(top).map(|(how, _)| how)
+}
+
+/// Give the order, and the names of orders that are no more with the ones they go by.
+fn order(top: Key, subtree: bool) -> Vec<(Key, Key)> {
+    let mut met = Vec::new();
+    domain::order_withdrawal(top, subtree, &mut |old, new| met.push((old, new)));
+    met
+}
+
+/// **An order to take back what was lent is over when nobody it reached is left**: not when its top ended and a child lives on under
+/// another parent, nor while one lives that was started later. A stop of the top reaches those too, and an ordinary end is no order.
+///
+/// **Canary (mutants `order-asks-top-only`, `late-child-without-order`, `stop-loses-the-moved`).** The caller hears that all ended while a
+/// child runs with all it lent.
+#[test]
+fn order_outlives_its_top() {
+    use domain::Withdrawal::{Ended, LoansLeft, Open};
+    let _s = serial();
+    let up = domain::create().unwrap();
+    let top = domain::create_child(up).unwrap();
+    let child = domain::create_child(top).unwrap();
+    let beside = domain::create_child(up).unwrap();
+    assert_eq!(how(top), None, "nobody ordered it");
+    assert!(order(top, true).is_empty());
+    assert_eq!((how(top), how(child)), (Some(Open), Some(Open)));
+    assert!(domain::close_out(top));
+    assert!(domain::leave(top));
+    assert_eq!(how(top), Some(Open), "the child lives");
+    assert!(!domain::within(child, top) && domain::stop_reaches(child, top, true) && !domain::stop_reaches(child, top, false));
+    assert!(!domain::stop_reaches(beside, top, true) && !domain::stop_reaches(up, top, true));
+    let late = domain::create_child(child).unwrap();
+    assert!(domain::close_out(child) && domain::leave(child));
+    assert_eq!(how(top), Some(Open), "one it started later");
+    assert!(domain::close_out(late));
+    domain::left_loans(late);
+    assert!(domain::leave(late));
+    assert_eq!(how(top), Some(LoansLeft));
+    let taken: Vec<Key> = std::iter::from_fn(domain::create).collect();
+    assert!(taken.iter().any(|&k| domain::index(k) == domain::index(late)), "every place is taken again");
+    assert_ne!(how(top), Some(Ended), "it is not forgotten with the place of the one that left them");
+    taken.into_iter().for_each(free_all);
+    assert!(!domain::close_out(beside), "an end nobody asked");
+    let _ = order(beside, true);
+    assert_eq!(how(beside), None, "too late");
+    free_all(beside);
+    let next = domain::create_child(up).unwrap();
+    let _ = order(next, false);
+    let kid = domain::create_child(next).unwrap();
+    assert!(domain::close_out(next) && domain::leave(next) && domain::close_out(kid));
+    free_all(kid);
+    assert_eq!(how(next), Some(Ended));
+    free_all(up);
+}
+
+/// Orders on a Domain and on one above it are one from then on: each is over when both are, and a stop of the lower reaches no more.
+///
+/// **Canary (mutant `meeting-orders-forget-one`).** The first caller hears that all ended with a child of its Domain alive.
+#[test]
+fn orders_that_meet_are_one() {
+    use domain::Withdrawal::{Ended, Open};
+    let _s = serial();
+    for lower_first in [true, false] {
+        let up = domain::create().unwrap();
+        let low = domain::create_child(up).unwrap();
+        let kid = domain::create_child(low).unwrap();
+        let _ = order(if lower_first { low } else { up }, true);
+        if !lower_first {
+            assert!(order(low, true).is_empty(), "it has the higher one");
+        }
+        domain::close_out(low);
+        assert!(domain::leave(low));
+        if lower_first {
+            assert_eq!(order(up, true), [(low, up)]);
+        }
+        assert_eq!((how(low), how(up)), (Some(Open), Some(Open)));
+        assert!(!domain::stop_reaches(up, low, true), "no wider for the lower one");
+        assert!(domain::stop_reaches(kid, up, true));
+        for k in [up, kid] {
+            domain::close_out(k);
+            free_all(k);
+        }
+        assert_eq!((how(low), how(up)), (Some(Ended), Some(Ended)));
+    }
 }

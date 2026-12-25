@@ -5,8 +5,8 @@
 
     python3 tools/sign/test_sign_ota_epoch.py [--canary]      (exit 0 = all pass)
 
-With OTA_FLOOR_TPM_NV the floor is a 64-bit field (FLOOR_MAX in
-crates/drivers/tpm/src/tpm.rs), so a device cannot confirm epoch FLOOR_MAX + 1.
+With OTA_FLOOR_TPM_NV the floor is a bit field of FLOOR_MAX bits
+(crates/drivers/tpm/src/tpm.rs), so a device cannot confirm epoch FLOOR_MAX + 1.
 `sign_ota.py bundle` refuses it at signing; with the BOOTMETA floor it signs.
 The limit is read from the driver: the test takes it from there too, and the
 kernel side of the same refusal is `floor_raise_unwritten_and_overflow`

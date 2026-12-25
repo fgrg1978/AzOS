@@ -3,7 +3,7 @@
 //! The boot-time apply of staged packages.
 //!
 //! The installer (`userspace/services/pkgd`, ring 3) stages a signed package
-//! as `XXXXXXXX.PKG` on the staging volume and says it admitted it. Nothing it
+//! as `XXXXXXXX.AZP` on the staging volume and says it admitted it. Nothing it
 //! says is trusted here: the volume is a file system any writer of it can
 //! change. At boot, while the topology is still a candidate (before it is
 //! published, so before anything is started), this step repeats the whole
@@ -18,7 +18,7 @@
 //! (`pkg_boot::Staged::finish`), without which no exec site would start it.
 //!
 //! ```text
-//!   staged  XXXXXXXX.PKG ─ verify ─ admit ─┬─ rows ──► the candidate topology ─► kernel check
+//!   staged  XXXXXXXX.AZP ─ verify ─ admit ─┬─ rows ──► the candidate topology ─► kernel check
 //!                                          └─ images ► APPS/NAME.ELF   (a trial: see below)
 //! ```
 //!
@@ -115,6 +115,9 @@ pub struct Boot<'d> {
     /// `BootValidation::prior_unconfirmed`: boots in a row never confirmed.
     pub prior_unconfirmed: u32,
     pub good: u32,
+    /// `BootMeta::packages` and `BootMeta::pkg_log`.
+    pub had: u32,
+    pub log_seen: u32,
     /// `BootValidation::max_attempts`.
     pub max_attempts: u32,
     /// Kconfig `PKG_SEC_FLOOR_ENFORCE`: read each signer's stored repository
@@ -126,6 +129,18 @@ pub struct Boot<'d> {
     pub marks: &'d dyn index::Marks,
     /// Whether a SHA-256 is a shipped program's, whose binding no package changes.
     pub shipped: fn(&[u8; 32]) -> bool,
+}
+
+/// What the volume holds against what the last confirmed boot had.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Stock {
+    /// As many, or the journal says which were removed and this boot which were refused.
+    #[default]
+    Whole,
+    /// Fewer, and nothing says why: a volume that was formatted, or a file that is gone.
+    Fewer,
+    /// The volume opened and its state or a directory does not read: no package was judged.
+    Unread,
 }
 
 /// What an apply left in the candidate topology.
@@ -149,6 +164,9 @@ pub struct Applied {
     pub images: Vec<AppliedImage>,
     /// Installed versions whose upgrade could not be applied and that could not be put back either: a component this boot runs without.
     pub skipped: usize,
+    pub stock: Stock,
+    /// Records in the installer's journal when the apply ended.
+    pub log: u32,
 }
 
 /// What the apply knows of one signer's floors.
@@ -958,6 +976,7 @@ pub fn apply<D: BlockDev>(
         Ok(s) => s,
         Err(e) => {
             sink.note(format_args!("[PKG] the staging volume's state cannot be read ({:?}): no package applied", e));
+            out.stock = Stock::Unread;
             return out;
         }
     };
@@ -1035,6 +1054,7 @@ pub fn apply<D: BlockDev>(
         Ok(_) => None,
         Err(e) => {
             sink.note(format_args!("[PKG] the programs' directory cannot be read ({:?}): no package applied", e));
+            out.stock = Stock::Unread;
             return out;
         }
     };
@@ -1042,6 +1062,7 @@ pub fn apply<D: BlockDev>(
         Ok(entries) => entries,
         Err(e) => {
             sink.note(format_args!("[PKG] the staging directory cannot be read ({:?}): no package applied", e));
+            out.stock = Stock::Unread;
             return out;
         }
     };
@@ -1390,8 +1411,41 @@ pub fn apply<D: BlockDev>(
 
     out.rows = topo.tasks_len() - out.first_row;
     out.filled = topo.fills_len() - fills_before;
+    let (log, removed) = read_log(vol, boot.log_seen).unwrap_or_else(|e| {
+        sink.note(format_args!("[PKG] the journal cannot be read ({:?}): no removal in it counts", e));
+        (boot.log_seen, 0)
+    });
+    out.log = log;
+    refused.sort_unstable_by_key(|r| r.0);
+    refused.dedup_by_key(|r| r.0);
+    if boot.had as usize > out.packages + removed + refused.len() {
+        out.stock = Stock::Fewer;
+    }
     grant_launches(topo, out.first_row, &out.images, boot, sink);
     out
+}
+
+/// The records of the journal, and the removals among those after the first `seen`. A shorter journal is another one: all of it counts.
+fn read_log<D: BlockDev>(v: &mut Volume<D>, seen: u32) -> Result<(u32, usize), Error> {
+    use azos_decision::PROVENANCE_SIZE;
+    let root = v.root();
+    let Some(e) = find(v, root, JOURNAL)? else { return Ok((0, 0)) };
+    let len = v.stat(e.ino)?.size / PROVENANCE_SIZE as u64;
+    let first = if u64::from(seen) <= len { u64::from(seen) } else { 0 };
+    let mut removed = 0;
+    for i in first..len {
+        let mut rec = [0u8; PROVENANCE_SIZE];
+        let mut at = 0;
+        while at < rec.len() {
+            match v.read(e.ino, i * PROVENANCE_SIZE as u64 + at as u64, &mut rec[at..])? {
+                0 => return Err(Error::Corrupt("file shorter than its size")),
+                n => at += n,
+            }
+        }
+        // The installer writes `Deny` for a removal alone (`Packages::remove`).
+        removed += usize::from(ProvenanceRecord::from_bytes(&rec).is_ok_and(|p| p.rule == Rule::PackageInstall as u8 && p.verdict == Verdict::Deny as u8));
+    }
+    Ok((u32::try_from(len).unwrap_or(u32::MAX), removed))
 }
 
 /// The kernel's check refused the merged topology and passed the signed one

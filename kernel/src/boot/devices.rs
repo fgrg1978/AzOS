@@ -41,10 +41,15 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // Before the block device. With Kconfig DRV_NVME an NVMe controller attached here is the disk `blkdev::init` finds.
     #[cfg(feature = "pci")]
     boot::pci::bring_up(early, num_cpus, &mut counts);
+    if let Some(offer) = crate::boot_hooks::FIRMWARE_OFFER {
+        offer();
+    }
     boot::measure::dma(counts);
 
     boot::hwbus::bind(&["virtio-blk", "dw-mshc"]);
-    match azos_drv_block::blkdev::init() {
+    let disk = azos_drv_block::blkdev::init();
+    boot::boot_part::report(disk.is_ok());
+    match disk {
         Ok(()) => {
             kprintln!("[FS] Block device OK ({} sectors)",
                 azos_drv_block::blkdev::capacity_sectors());
@@ -55,8 +60,6 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     // Persisted seed, mixed and replaced before any draw but virtio-rng, then the canary (it needs the pool as seeded as it will get).
     install_entropy_seed();
     finish_entropy_boot();
-    // After the seed (its key comes from the pool, and the seed's tail check must still see this partition) and before any task. A swap file waits for the mounts.
-    boot::swap::install_swap();
 
     // Before any WCET or jitter read. `rdcycle` is the core clock and the tree has no constant for it; `TIMER_FREQ` is about 375x off on the VF2.
     azos_wcet::calibrate_cpu_freq();

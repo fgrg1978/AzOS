@@ -34,6 +34,8 @@ pub fn image_slid() -> bool {
     ENABLED && slide_bits() != 0
 }
 
+pub static BOOT_SEED: azos_arch_api::kaslr::BootSeed = azos_arch_api::kaslr::BootSeed::new();
+
 /// Boot CPU only. The slide itself is [`super::set_image_slide`]'s.
 #[inline(always)]
 pub fn set_boot_result(bits: u32, sources: u64) {

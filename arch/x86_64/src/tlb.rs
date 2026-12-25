@@ -9,6 +9,7 @@ use super::mmu;
 #[cfg(target_arch = "x86_64")]
 use azos_arch_api::Interrupts as _;
 use azos_percpu::{AtomicCpuMask, AtomicCpuSet, CpuMask, CpuSet};
+pub use azos_arch_api::tlb_req::{leave_in, request_in, Patience};
 
 pub const TLB_MAX_HARTS: usize = azos_limits::NR_CPUS;
 
@@ -113,18 +114,6 @@ pub fn publish(cpu: usize, cr3: usize) {
     }
 }
 
-/// Take `slot`'s CPU out of the scan and return the root it published. When this returns, no request waits for that CPU and none will: a request in
-/// flight ended before the lock was free, and a later one finds the 0 ([`request_in`]). `serve` answers for the calling CPU, which the holder may be waiting for.
-pub fn leave_in(slot: &AtomicUsize, lock: &AtomicBool, mut serve: impl FnMut()) -> usize {
-    let old = slot.swap(0, Ordering::SeqCst);
-    while lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        serve();
-        core::hint::spin_loop();
-    }
-    lock.store(false, Ordering::Release);
-    old
-}
-
 /// [`leave_in`] for the calling CPU, which is about to stop. Interrupts masked until it has.
 pub fn leave(cpu: usize) -> usize {
     leave_in(&AZOS_HART_CR3[cpu], &REQUEST_LOCK, || {
@@ -138,28 +127,6 @@ pub fn stay(cpu: usize, cr3: usize) {
     publish(cpu, cr3);
     #[cfg(target_arch = "x86_64")]
     mmu::cpu::flush_all();
-}
-
-/// One attempt at the request lock; `false` if another CPU has it. `mask` was chosen before the lock: a CPU that has left since publishes 0, answers
-/// nothing, and is dropped. `run` posts to the rest and returns once they have answered.
-pub fn request_in<const W: usize, const N: usize>(
-    lock: &AtomicBool,
-    mask: &CpuSet<W, N>,
-    published: impl Fn(usize) -> usize,
-    run: impl FnOnce(&CpuSet<W, N>),
-) -> bool {
-    if lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        return false;
-    }
-    let mut there = CpuSet::EMPTY;
-    for c in mask.iter().filter(|&c| published(c) != 0) {
-        there.set(c);
-    }
-    if !there.is_empty() {
-        run(&there);
-    }
-    lock.store(false, Ordering::Release);
-    true
 }
 
 /// 0 means the IPI path. Set once at boot.
@@ -476,6 +443,17 @@ fn remote(mask: &CpuMask, root: usize, va: usize, len: usize) {
     }
 }
 
+/// Without its answer the frame cannot be freed, and every later shootdown waits behind this one. Going on would be memory in two hands.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn unanswered() {
+    let silent = PENDING.load();
+    let Some(first) = silent.iter().next() else { return };
+    panic!("[TLB] CPU {first} has not answered a shootdown for {} ms: interrupts off or gone (silent CPUs, by word: {:x?})",
+           azos_limits::X86_TLB_ACK_TIMEOUT_MS, silent.words());
+}
+
 #[cfg(target_arch = "x86_64")]
 fn run_request(mask: &CpuMask, root: usize, va: usize, len: usize, send: fn(&CpuMask)) {
     // An xAPIC ICR write is two registers. A handler on this CPU may send an IPI of its own.
@@ -489,9 +467,14 @@ fn run_request(mask: &CpuMask, root: usize, va: usize, len: usize, send: fn(&Cpu
         None
     };
     // The task may now be on a CPU in `mask`, with that CPU's vector held back. Bits only fall until the next post, which needs the lock this CPU holds, so a word-by-word empty read is a true empty.
+    let mut patience = Patience::new(crate::timer::us_to_tsc(azos_limits::X86_TLB_ACK_TIMEOUT_MS * 1000), crate::cpu::rdtsc());
     while !PENDING.is_empty() {
         serve_waiting();
         core::hint::spin_loop();
+        // A panic has its own report, and stops the CPUs this one waits for.
+        if patience.over(crate::cpu::rdtsc()) && !azos_common::is_panicked() {
+            unanswered();
+        }
     }
     if let Some(irq) = held {
         crate::X86_64.restore(irq);
@@ -643,6 +626,22 @@ mod tests {
     fn unpublished_found_in_every_word() {
         let m = unreachable_online(&set(&[1, 64, 130]), 0, 192, |c| c == 1);
         assert_eq!(m, set(&[64, 130]), "a CPU past the first word with no CR3 is not ready");
+    }
+
+    #[test]
+    fn a_silent_cpu_runs_out() {
+        let mut p = Patience::new(1000, 50);
+        assert!((1..100).all(|k| !p.over(50 + k * 10)), "990 of 1000 cycles");
+        assert!(p.over(50 + 1000));
+    }
+
+    /// **Mutation.** Count the whole gap: a virtual machine resumed after a pause panics, red.
+    #[test]
+    fn a_pause_is_not_silence() {
+        let mut p = Patience::new(1000, 0);
+        assert!(!p.over(1_000_000), "one look, however late");
+        assert!(!p.over(900_000), "a counter that went back takes nothing");
+        assert!((1..200).any(|k| p.over(900_000 + k * 10)), "it still ends");
     }
 
     #[test]

@@ -38,7 +38,7 @@
 //!
 //! The pads are already in the code. Enforcement is the `GP` bit on the
 //! kernel text leaves (`vmm::guard_range`, after the W^X pass; the mmu
-//! `attr_bits` never sets it). Every CPU that sees the leaf checks.
+//! `attr_bits` sets it for user text alone). Every CPU that sees the leaf checks.
 //! `SCTLR_EL1.BT1` ([`azos_bti_enable`], from boot.S next to
 //! `_azos_cfi_enable`) is a separate switch. It stops `paciasp` from being
 //! a valid target of a `br` through any register but x16/x17, which is how
@@ -46,8 +46,12 @@
 //! with kernel BTI too. Assembly carries its own pads
 //! (`tools/lint/bti_pads_lint.py`). `context_switch` resumes through
 //! `ret x9`. BTI does not check that `ret`, because the resume point is the
-//! instruction after a `bl`. Loaded text (modules, ring 3) is guarded per
-//! ELF (`.note.gnu.property` BTI), one object at a time.
+//! instruction after a `bl`.
+//!
+//! Ring 3's text is guarded per image, by its `PT_GNU_PROPERTY`
+//! (`elf_bounds::landing_pads`, `Mmu::guards_user_text`), with
+//! `SCTLR_EL1.BT0`. The vDSO's code page is not: it holds only `svc; ret`
+//! pairs, each entered at its start or left by its `ret`.
 //!
 //! # GCS (FEAT_GCS, Armv9.4; `A64_GCS`, probed only)
 //!
@@ -411,13 +415,14 @@ pub const fn pac_bt_strict(sctlr: u64) -> bool {
     sctlr & crate::sysregs::SCTLR_EL1_BT1 != 0
 }
 
-/// Per CPU, from boot.S. Sets `SCTLR_EL1.BT1` when `A64_BTI_ENFORCE` asks,
-/// `A64_BTI` allows it, and the CPU has FEAT_BTI. See [`pac_bt_strict`].
+/// Per CPU, from boot.S, where the CPU has FEAT_BTI and `A64_BTI` allows it: `SCTLR_EL1.BT0` for the guarded text of ring 3,
+/// `BT1` for the kernel's when `A64_BTI_ENFORCE` asks. See [`pac_bt_strict`].
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 #[no_mangle]
 pub extern "C" fn azos_bti_enable() {
-    if azos_limits::A64_BTI_ENFORCE && azos_arch_api::isa::aarch64::BTI.gate(super::features::detect().bti) {
-        crate::sysregs::write_sctlr_el1(crate::sysregs::read_sctlr_el1() | crate::sysregs::SCTLR_EL1_BT1);
+    use crate::sysregs::{read_sctlr_el1, write_sctlr_el1, SCTLR_EL1_BT0, SCTLR_EL1_BT1};
+    if azos_arch_api::isa::aarch64::BTI.gate(super::features::detect().bti) {
+        write_sctlr_el1(read_sctlr_el1() | SCTLR_EL1_BT0 | if azos_limits::A64_BTI_ENFORCE { SCTLR_EL1_BT1 } else { 0 });
         // SAFETY: a context-synchronization event for the SCTLR write.
         unsafe { core::arch::asm!("isb", options(nomem, nostack, preserves_flags)) };
     }

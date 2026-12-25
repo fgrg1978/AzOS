@@ -14,8 +14,14 @@ azos_sync    = { workspace = true }
 
 [features]
 # A fixed position reported as a fix from `gps_init`, for QEMU, which has no
-# receiver. Enabled by the kernel's `qemu` feature and by nothing a board builds.
+# receiver. Enabled by the kernel's `qemu-dev-scenarios`; without `qemu` it does not build.
 simulated-fix = []
+# The kernel's `qemu`: this image runs on QEMU.
+qemu = []
+# Gate canaries (drivers-tests' nmea tests): a digit run is accumulated
+# unchecked again; a checksum digit that is not hex counts as 0.
+nmea-unchecked-canary = []
+nmea-hex-zero-canary = []
 
 [lints]
 workspace = true

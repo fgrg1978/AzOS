@@ -24,4 +24,5 @@ blk-discard-unmap-canary	pending
 blk-lock-wait-canary	pending	
 blk-poll-canary	pending	
 blk-stall-canary	pending	
+boot-part-silent-function-canary	pending	
 iommu-tx-canary	pending	

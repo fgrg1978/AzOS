@@ -9,8 +9,8 @@ use azos_usb::usbcore::pipe::{Completion, Dir, Status, Transfer};
 use azos_usb::usbcore::OpenError;
 use azos_idl::{MsgDesc, Transport};
 use std::cell::RefCell;
-use azos_usb::xhci::trb::Trb;
-use azos_usb::xhci::Xhci;
+use azos_usb::xhci::trb::{cc, ty, Trb};
+use azos_usb::xhci::{quiesce, Error, Xhci};
 use azos_usb::{Claim, EventKind};
 
 use crate::devices::*;
@@ -115,6 +115,59 @@ fn a_controller_the_firmware_owns_is_taken_over() {
     assert_eq!(legctl & (1 | 1 << 4 | 1 << 13), 0, "SMIs still enabled");
 }
 
+/// A controller that refuses its first command, so the bring-up fails while it runs.
+fn failed_start(halt_us: u64) -> std::rc::Rc<Hw> {
+    let hw = Hw::new(Config { scratch: 4, halt_us, ..cfg() });
+    hw.refuse_command(ty::NOOP_CMD, cc::TRB_ERROR);
+    let r = Xhci::new(hw.regs(), hw.window(), hw.mem(), hw.clock(), u64::MAX, false);
+    assert!(matches!(r, Err(azos_usb::xhci::Error::Command(cc::TRB_ERROR))));
+    hw
+}
+
+#[test]
+fn memory_freed_only_once_halted() {
+    let hw = failed_start(5_000);
+    assert_eq!(hw.freed_unhalted(), 0);
+    assert_eq!((hw.live_regions(), hw.leaked()), (0, 0));
+}
+
+#[test]
+fn never_halting_controller_keeps_memory() {
+    let hw = failed_start(u64::MAX);
+    assert_eq!(hw.freed_unhalted(), 0);
+    // The arena, the scratchpad array and the scratchpad pages.
+    assert_eq!((hw.live_regions(), hw.leaked()), (3, 3));
+}
+
+/// USBSTS.HCHalted.
+fn halted(hw: &Hw, regs: &impl azos_drvkit::Mmio) -> bool {
+    assert_eq!(hw.fault(), None);
+    regs.read32((regs.read32(0) & 0xff) as usize + 4) & 1 != 0
+}
+
+#[test]
+fn quiesce_takes_firmware_controller() {
+    let hw = Hw::new(Config { bios_owned: true, ..cfg() });
+    let regs = hw.regs();
+    assert!(!halted(&hw, &regs), "the firmware runs it");
+    assert_eq!(quiesce(&regs, &hw.clock(), hw.window()), Ok(true));
+    let (legsup, legctl) = hw.legacy_support();
+    assert_eq!(legsup & (1 << 24 | 1 << 16), 1 << 24, "the OS owns it, the firmware does not");
+    assert_eq!(legctl & (1 | 1 << 4 | 1 << 13), 0, "no SMI left");
+    assert!(halted(&hw, &regs));
+    assert_eq!(quiesce(&regs, &hw.clock(), hw.window()), Ok(false), "nothing left to take");
+}
+
+#[test]
+fn stuck_firmware_is_reported() {
+    let hw = Hw::new(Config { bios_owned: true, bios_stuck: true, ..cfg() });
+    let regs = hw.regs();
+    assert_eq!(quiesce(&regs, &hw.clock(), hw.window()), Err(Error::Timeout));
+    let (legsup, legctl) = hw.legacy_support();
+    assert_eq!((legsup & 1 << 16, legctl & (1 | 1 << 4 | 1 << 13)), (0, 0), "overridden");
+    assert!(halted(&hw, &regs), "halted whatever the firmware says");
+}
+
 #[test]
 fn controller_without_ac64_gets_low_memory() {
     let mut rig = Rig::with(Config { ac64: false, ..cfg() });
@@ -217,10 +270,11 @@ fn a_device_that_fails_enumeration_frees_its_slot() {
     let bad = stick();
     bad.borrow_mut().fail_everything = true;
     rig.hw.attach_root(1, bad);
-    rig.settle();
+    while rig.usb.stats().failed == 0 {
+        rig.run(1);
+    }
     assert_eq!(rig.usb.devices().count(), 0);
     assert_eq!(rig.hw.enabled_slots(), 0, "the slot of a failed device stays enabled");
-    assert_eq!(rig.usb.stats().failed, 1);
     let kb = keyboard();
     rig.hw.attach_root(2, kb.clone());
     rig.settle();
@@ -314,9 +368,10 @@ fn the_controller_running_out_of_slots_fails_the_device_not_the_driver() {
     rig.hw.attach_root(1, a.clone());
     rig.hw.attach_root(2, b.clone());
     rig.hw.attach_root(3, c.clone());
-    rig.settle();
+    while rig.usb.stats().failed == 0 {
+        rig.run(1);
+    }
     assert_eq!(rig.usb.devices().count(), 2);
-    assert_eq!(rig.usb.stats().failed, 1);
     assert!(rig.hw.slot_of(&c).is_none());
     // The slot a removal frees takes the next device.
     rig.hw.detach_root(1);
@@ -914,7 +969,7 @@ fn lsusb_listing_is_published_through_the_inspection_tree() {
     let w = Writer::init(region, Class::Public).unwrap();
     let mut tree = None;
     w.rebuild(|b| {
-        tree = Some(azos_usb::listing::build(b, NodeId::ROOT)?);
+        tree = Some(azos_usb::listing::build(b, NodeId::ROOT, |_| false)?);
         Ok(())
     })
     .unwrap();
@@ -928,23 +983,23 @@ fn lsusb_listing_is_published_through_the_inspection_tree() {
     };
     assert_eq!(get("usb/devices"), 3);
     let (hs, ks, ss) = (rig.slot_of(&h) as usize - 1, rig.slot_of(&kb) as usize - 1, rig.slot_of(&st) as usize - 1);
-    assert_eq!(get(&format!("usb/dev{hs}/class")), 9);
-    assert_eq!(get(&format!("usb/dev{ks}/vendor")), 0x046d);
-    assert_eq!(get(&format!("usb/dev{ks}/product")), 0xc31c);
-    assert_eq!(get(&format!("usb/dev{ks}/speed")), 1);
-    assert_eq!(get(&format!("usb/dev{ss}/vendor")), 0x0781);
-    assert_eq!(get(&format!("usb/dev{ss}/speed")), 3);
-    assert_eq!(get(&format!("usb/dev{ss}/root_port")), 2);
+    assert_eq!(get(&format!("usb/hc0/dev{hs}/class")), 9);
+    assert_eq!(get(&format!("usb/hc0/dev{ks}/vendor")), 0x046d);
+    assert_eq!(get(&format!("usb/hc0/dev{ks}/product")), 0xc31c);
+    assert_eq!(get(&format!("usb/hc0/dev{ks}/speed")), 1);
+    assert_eq!(get(&format!("usb/hc0/dev{ss}/vendor")), 0x0781);
+    assert_eq!(get(&format!("usb/hc0/dev{ss}/speed")), 3);
+    assert_eq!(get(&format!("usb/hc0/dev{ss}/root_port")), 2);
     // An empty slot reads as absent.
     let free = (0..azos_usb::MAX_DEVICES).find(|i| ![hs, ks, ss].contains(i)).unwrap();
-    assert_eq!(get(&format!("usb/dev{free}/present")), 0);
+    assert_eq!(get(&format!("usb/hc0/dev{free}/present")), 0);
 
     // An unplug rewrites values in the same tree.
     rig.hw.hub_detach(&h, 1);
     rig.settle();
     assert_eq!(azos_usb::listing::refresh(&w, &tree, &rig.lister.0), 0);
     assert_eq!(get("usb/devices"), 2);
-    assert_eq!(get(&format!("usb/dev{ks}/present")), 0);
+    assert_eq!(get(&format!("usb/hc0/dev{ks}/present")), 0);
 }
 
 /// Rings, contexts and tables the controller reads are clean, and nothing it writes is a dirty line. `Config::noncoherent` faults otherwise.

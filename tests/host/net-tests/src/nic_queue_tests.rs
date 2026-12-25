@@ -4,7 +4,7 @@
 
 use crate::NET_SERIAL as SERIAL;
 use crate::{ip, nic_queue};
-use nic_queue::Refusal;
+use nic_queue::{Refusal, Stamp};
 use std::sync::Mutex;
 
 const MAC_A: [u8; 6] = [0x02, 0xAA, 0x00, 0x00, 0x00, 0x01];
@@ -14,11 +14,11 @@ const IP_B: [u8; 4] = [192, 168, 7, 2];
 const COMPANION_ON_B: [u8; 4] = [192, 168, 7, 50];
 const COMPANION_ON_A: [u8; 4] = [10, 1, 0, 50];
 
-static SUNK: Mutex<Vec<(u8, Vec<u8>, u64)>> = Mutex::new(Vec::new());
+static SUNK: Mutex<Vec<(u8, Vec<u8>, Stamp)>> = Mutex::new(Vec::new());
 static ENDED: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 static PEER: Mutex<Option<[u8; 4]>> = Mutex::new(None);
 
-fn sink(ifindex: u8, frame: &[u8], stamp: u64) {
+fn sink(ifindex: u8, frame: &[u8], stamp: Stamp) {
     SUNK.lock().unwrap().push((ifindex, frame.to_vec(), stamp));
 }
 
@@ -146,15 +146,15 @@ fn a_taken_queue_goes_to_the_sink_and_the_stack_sees_none_of_it() {
     let _s = begin();
     assert_eq!(nic_queue::take(7, 2, 0), Ok(MAC_B));
     let mut a = Nic::new(3, 4);
-    assert_eq!(nic_queue::pass(1, 64, &mut |m, f| a.recv(m, f)), None, "eth0 is the stack's");
+    assert_eq!(nic_queue::pass(1, 64, &|| None, &mut |m, f| a.recv(m, f)), None, "eth0 is the stack's");
     assert_eq!(a.calls, 0, "the stack's interface is not drained here");
     let mut b = Nic::new(5, 2);
-    assert_eq!(nic_queue::pass(2, 64, &mut |m, f| b.recv(m, f)), Some(5));
+    assert_eq!(nic_queue::pass(2, 64, &|| None, &mut |m, f| b.recv(m, f)), Some(5));
     let got = SUNK.lock().unwrap().clone();
     assert_eq!(got.len(), 5);
     for (i, (ifx, frame, stamp)) in got.iter().enumerate() {
         assert_eq!((*ifx, frame[0]), (2, i as u8), "in ring order, all on eth1");
-        assert!(*stamp > 0, "stamped at the driver boundary");
+        assert!(stamp.ns > 0 && !stamp.hw, "stamped at the driver boundary");
     }
     assert_eq!(*ENDED.lock().unwrap(), vec![2], "one doorbell chance per pass");
     assert!(!nic_queue::stack_may_send(2), "the stack sends nothing by a taken queue");
@@ -166,8 +166,38 @@ fn a_taken_queue_is_drained_within_the_budget() {
     let _s = begin();
     assert_eq!(nic_queue::take(7, 2, 0), Ok(MAC_B));
     let mut b = Nic::new(10, 3);
-    assert_eq!(nic_queue::pass(2, 4, &mut |m, f| b.recv(m, f)), Some(4));
+    assert_eq!(nic_queue::pass(2, 4, &|| None, &mut |m, f| b.recv(m, f)), Some(4));
     assert_eq!(b.frames.len(), 6);
     nic_queue::give_back(2);
-    assert_eq!(nic_queue::pass(2, 4, &mut |m, f| b.recv(m, f)), None, "given back: the stack drains it again");
+    assert_eq!(nic_queue::pass(2, 4, &|| None, &mut |m, f| b.recv(m, f)), None, "given back: the stack drains it again");
+}
+
+/// A frame the NIC stamped goes up with that time; the next one, which it did not, with the kernel's.
+#[test]
+fn the_nic_stamp_goes_up() {
+    let _s = begin();
+    assert_eq!(nic_queue::take(7, 2, 0), Ok(MAC_B));
+    let mut b = Nic::new(2, 4);
+    let left = std::cell::Cell::new(Some(20_000));
+    assert_eq!(nic_queue::pass(2, 64, &|| left.take(), &mut |m, f| b.recv(m, f)), Some(2));
+    let got: Vec<Stamp> = SUNK.lock().unwrap().iter().map(|(_, _, stamp)| *stamp).collect();
+    assert_eq!(got[0], Stamp { ns: 20_000, hw: true });
+    assert_eq!(got[1], Stamp { ns: azos_abi::time::ticks_to_ns(70_000, azos_time::TIMER_FREQ), hw: false });
+}
+
+/// A NIC that leaves takes the generation of its interface with it: the number stays for the next one.
+#[test]
+fn replug_bumps_interface_generation() {
+    let _s = begin();
+    assert_eq!((ip::iface_generation(1), ip::iface_generation(2)), (0, 0));
+    assert_eq!(ip::iface_left(1), Some(2));
+    assert_eq!((ip::iface_generation(1), ip::iface_generation(2)), (0, 1));
+    assert_eq!(ip::iface_attach(1, [0x02, 0xCC, 0, 0, 0, 3], 1500, [0; 16]), Some(2));
+    assert_eq!(ip::iface_generation(2), 1, "arriving changes nothing");
+    assert_eq!(ip::iface_left(9), None, "no such NIC");
+    for _ in 0..2 * azos_abi::nic_queue::GENERATION_SPENT as u32 {
+        ip::iface_left(1);
+    }
+    assert_eq!(ip::iface_generation(2), azos_abi::nic_queue::GENERATION_SPENT, "it never comes round");
+    assert_eq!(ip::iface_generation(0), azos_abi::nic_queue::GENERATION_SPENT, "no interface");
 }

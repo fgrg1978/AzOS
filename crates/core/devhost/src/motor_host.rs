@@ -85,6 +85,28 @@ pub fn set_provider_check(check: ProviderCheck) {
     PROVIDER_CHECK.set(check);
 }
 
+azos_common::ro_hook! {
+    /// Whether the sticks drive the wheels now: a fresh manual override. Unset reads false.
+    static MANUAL_DRIVE: fn() -> bool;
+}
+
+/// Install the manual-override query (the robot extension, at boot, once).
+pub fn set_manual_drive(f: fn() -> bool) {
+    MANUAL_DRIVE.set(f);
+}
+
+/// The sticks have the wheels, and no halt rule overrides them. A stop request then coasts the wheel and the loop writes it again at its next tick, so the stop does not stand.
+fn sticks_drive() -> bool {
+    #[cfg(feature = "stop-under-sticks-landed-canary")]
+    {
+        false
+    }
+    #[cfg(not(feature = "stop-under-sticks-landed-canary"))]
+    {
+        !motor_halted() && MANUAL_DRIVE.get().is_some_and(|f| f())
+    }
+}
+
 // `dry_drive`, `hold_drive` and `spec_end` go through the hooks below. Unset, they answer `UNSUPPORTED`.
 
 /// Deadlines of `drive` and `spec_end`. A commit replays one drive per held effect, so the second must cover `EFFECT_SPEC_HELD` of the first.
@@ -300,9 +322,9 @@ pub fn drive_safe(wheel: u16, op: u8) -> bool {
     }
 }
 
-/// The direction, at duty 0, in which a wheel held by safe-state op `op` rests.
-pub fn rest_of(op: u8) -> MotorDir {
-    if op == OP_BRAKE { MotorDir::Brake } else { MotorDir::Coast }
+/// Whether a wheel held by safe-state op `op` rests at its brake, at duty 0; else it coasts. A `bool`: a build without the robot domain has a `MotorDir` of its own here.
+pub const fn rests_at_brake(op: u8) -> bool {
+    op == OP_BRAKE
 }
 
 /// Lift the hold [`drive_safe`] put on `wheel`, after the operator's signed release. `false` for a wheel that is not initialised.
@@ -448,8 +470,18 @@ fn stopped(id: u32) -> bool {
 /// One wheel write for a caller, and whether it landed. A write toward rest first invalidates that wheel's half of the published command, which the control loop rewrites within a tick while it is valid.
 /// Then it is written, ordered and looked at: the wheel must read stopped, or the stop is written once more. A receipt follows a landing, never the commit before it.
 fn wheel_write(permit: Permit, id: u32, d: MotorDir, pct: u32) -> ((i32, Option<u32>), bool) {
-    let rest = pct == 0 || matches!(d, MotorDir::Brake | MotorDir::Coast);
-    if !rest {
+    let (r, held) = wheel_take(permit, id, d, pct);
+    // The sticks write the wheel again at the loop's next tick: a stop that does not stand leaves no receipt.
+    (r, held && !(rests(d, pct) && sticks_drive()))
+}
+
+fn rests(d: MotorDir, pct: u32) -> bool {
+    pct == 0 || matches!(d, MotorDir::Brake | MotorDir::Coast)
+}
+
+/// The write of [`wheel_write`], and whether the wheel took it, whoever writes it next.
+fn wheel_take(permit: Permit, id: u32, d: MotorDir, pct: u32) -> ((i32, Option<u32>), bool) {
+    if !rests(d, pct) {
         let r = motor_set_reporting_at(permit, id, d, pct);
         return (r, took(r.0));
     }
@@ -513,12 +545,13 @@ pub fn drivetrain_command_via(left: i32, right: i32, tid: u32, ep: azos_abi::cap
     let right_pays = left == 0 && right != 0;
     let (l, r) = (effect(0, left, if right_pays { 0 } else { ep }), effect(1, right, if right_pays { ep } else { 0 }));
     // A stop's receipt is written after its op, so the op is the stop: `wheel_write` zeroes the wheel's half of the command, so the loop does not write the old one back, then brings the wheel to rest. A move's op is the publish, and the loop writes it.
-    // A stop half whose wheel did not take it has landed nothing: no receipt, and `Unlanded` to the caller.
+    // A stop half whose wheel did not take it has landed nothing: no receipt, and `Unlanded` to the caller. One the sticks
+    // write over was taken, and leaves no receipt either: the caller is not sent to the latch against the person who drives.
     let rest = |permit: Permit, e: &MotorEffect| {
-        let landed = !e.toward_safe || wheel_write(permit, e.wheel, MotorDir::Coast, 0).1;
+        let taken = !e.toward_safe || wheel_take(permit, e.wheel, MotorDir::Coast, 0).1;
         #[cfg(feature = "drivetrain-unlanded-stop-canary")]
-        let landed = { let _ = landed; true };
-        (landed, landed)
+        let taken = { let _ = taken; true };
+        (taken, taken && !(e.toward_safe && sticks_drive()))
     };
     let landed = |res: Result<bool, Unissued>| res.and_then(|ok| if ok { Ok(()) } else { Err(Unissued::Unlanded) });
     let l_res = landed(through_gate(&l, |p| rest(p, &l)));

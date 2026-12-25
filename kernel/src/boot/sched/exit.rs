@@ -66,8 +66,6 @@ pub(super) fn task_release_all_resources(tid: u32) {
     // The queues the dying task attached to a `Uart` port or an `Adc` channel
     // end with it (`azos_syscall::devices`).
     azos_syscall::devices::release_all(tid);
-    // The NIC queues it took from the stack go back to it.
-    azos_syscall::nicq::release_all(tid);
     // The display server's claim on the screen ends with it: the text console
     // draws again and the surfaces it attached are let go (`azos_syscall::display`).
     azos_syscall::display::release_all(tid);
@@ -156,14 +154,13 @@ pub(super) fn task_release_all_resources(tid: u32) {
             kprintln!("[FS] reclaimed {} fd(s) from task {}", freed, tid);
         }
     }
-    // Dead client: a module host's (Linux or `.az`)
-    // unused verification tokens go with it instead of holding a slot until
-    // some later grant evicts them.
+    // A module host's (Linux or `.az`) unused verification token goes with its
+    // process: a live one is never evicted, so a dead one would hold its slot.
     #[cfg(any(feature = "lx-server", feature = "az-modules"))]
     {
         let tokens = azos_syscall::module_ops::module_tokens_release(tid);
         if tokens > 0 {
-            kprintln!("[LX] dropped {} module token(s) of task {}", tokens, tid);
+            kprintln!("[LX] dropped {} module token(s) with task {}", tokens, tid);
         }
     }
     azos_sched::prof::add(19, t_ph);

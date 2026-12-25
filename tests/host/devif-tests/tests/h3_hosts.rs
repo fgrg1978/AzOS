@@ -14,7 +14,7 @@ fn the_four_interfaces_are_registered_after_clock() {
     assert_eq!((key::SPI, key::CAN, key::UART, key::ADC), (16, 17, 18, 19));
     assert_eq!((key::BLOCK, key::CLOCK), (14, 15), "the existing keys did not move");
     // Vm and Vcpu (hv) 20 and 21, then Net 22, Display 23, MemCtl 24, Keys 25, Sound 26, PowerAssert 27, Volume 28, Frame 29, Authority 30.
-    assert_eq!(IFACES.len(), 30);
+    assert_eq!(IFACES.len(), 31);
     for (name, k, id) in [("spi", key::SPI, spi::SPI_ID), ("can", key::CAN, can::CAN_ID), ("uart", key::UART, uart::UART_ID), ("adc", key::ADC, adc::ADC_ID)] {
         let i = by_name(name).unwrap_or_else(|| panic!("no row {name}"));
         assert_eq!((i.key, i.id), (k, id), "{name}");

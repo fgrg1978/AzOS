@@ -219,6 +219,7 @@ impl Mmu for Arch {
             mem: mem_of(f),
             accessed: f.contains(mmu::PteFlags::ACCESSED),
             dirty: f.contains(mmu::PteFlags::DIRTY),
+            guarded: false,
         }
     }
 
@@ -389,6 +390,9 @@ impl azos_arch_api::UserFp for Arch {
     fn fp_without_task(&self) -> bool { false }
 }
 
+/// The address of a byte whose memory has an error: [`user_copy`](azos_arch_api::ArchPlatform::user_copy) ends there. 0: none.
+pub static BAD_BYTE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The arch contract's `ArchPlatform`, host bodies: plain stores for zeroing,
 /// no caches or TLBs to maintain. Shared files call these through `ARCH`
 /// rather than an ISA module, so this stand-in implements the contract.
@@ -417,7 +421,11 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn image_to_phys(&self, va: usize) -> usize { va }
     const KERNEL_HALF_IN_USER_ROOT: bool = false;
     const KERNEL_ROOT_SEPARATE: bool = false;
+    const DEVICE_REACH: usize = 1 << 38;
     const ELF_MACHINE: u16 = 0xf3;
+    fn store_then_fault(_: u32) -> [u32; 6] { [0; 6] }
+    /// Compressed instructions only, as a hart without F and D.
+    fn user_elf_flags(&self) -> u32 { 1 }
     fn syscall_resume_pc(&self, trap_pc: u64) -> u64 { trap_pc + 4 }
     fn tlb_join(&self, _cpu: usize) {}
     fn tlb_leave(&self, _cpu: usize) -> usize { 0 }
@@ -462,6 +470,14 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn user_tp_forget_selectors(&self) {}
     type UserAccess = ();
     fn user_access(&self) {}
+    fn user_access_open(&self) -> bool { false }
+    unsafe fn user_copy(&self, dst: *mut u8, src: *const u8, n: usize) -> bool {
+        let bad = BAD_BYTE.load(std::sync::atomic::Ordering::Relaxed).wrapping_sub(src as usize);
+        // SAFETY: the caller's contract; at most `n` bytes.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, bad.min(n)) };
+        bad >= n
+    }
+    fn user_copy_recovery(&self, _pc: usize) -> Option<usize> { None }
 }
 
 /// `Boot` for the host: nothing to power off. `power_off_orderly` /

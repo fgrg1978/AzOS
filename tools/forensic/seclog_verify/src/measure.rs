@@ -4,7 +4,7 @@
 
 use crate::{hex, hex32, Verdict};
 use azos_crypto::dice::{chain_replay, MeasureEvent};
-use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, CHAIN_RECORD, DMA_COUNTS_RECORD, STAGE_DMA};
+use azos_crypto::measure::{digest_prefix, extended, log_digest, pcr_after, pcr_closed, CHAIN_RECORD, DEVICE_TREE_RECORD, DMA_COUNTS_RECORD, FIRMWARE_LOG_RECORD, STAGE_DMA};
 use azos_decision::{Rule, Verdict as Decision};
 use azos_seclog::{Event, Hash};
 
@@ -102,6 +102,22 @@ fn replay(events: &[Event], r: &Replay) -> Outcome {
     if boot.is_empty() {
         o.note(Verdict::Incomplete, "no sealed measured-boot record".into());
     }
+    let (firmware, boot): (Vec<&Event>, Vec<&Event>) = boot.into_iter().partition(|e| e.n[0] == FIRMWARE_LOG_RECORD);
+    for e in firmware {
+        if e.verdict == Decision::Admit as u8 {
+            o.lines.push(format!("firmware log of {} events replayed: PCR 4 is {:016x} after {} measurements of boot code", e.n[2], e.n[1], e.subject));
+        } else {
+            let what = if e.subject == u32::MAX { "is empty or damaged".into() } else { format!("does not replay to PCR {}", e.subject) };
+            o.note(Verdict::Incomplete, format!("the firmware's log {what}: what started the kernel is not known"));
+        }
+    }
+    let (trees, boot): (Vec<&Event>, Vec<&Event>) = boot.into_iter().partition(|e| e.n[0] == DEVICE_TREE_RECORD);
+    for e in trees {
+        match e.verdict == Decision::Admit as u8 {
+            true => o.lines.push(format!("device tree {:016x}, from the {}", e.n[1], if e.n[2] == 1 { "image" } else { "firmware" })),
+            false => o.note(Verdict::Incomplete, format!("the firmware's facts did not go with the image's device tree ({})", e.n[2])),
+        }
+    }
     let (counts, boot): (Vec<&Event>, Vec<&Event>) = boot.into_iter().partition(|e| e.n[0] == DMA_COUNTS_RECORD);
     let dma = r.reference.iter().find(|ev| ev.stage == STAGE_DMA);
     match (counts.as_slice(), dma) {
@@ -188,10 +204,13 @@ fn check_values(o: &mut Outcome, r: &Replay) {
     }
     for ev in &r.reference {
         let pcr = pcr_of(r.pcr_base, ev.stage);
-        let want = pcr_after(&extended(ev));
+        // Read during the boot, or on a board that binds an index to this PCR, it has no separator yet.
+        let open = pcr_after(&extended(ev));
+        let want = pcr_closed(&open);
         match r.pcrs.iter().find(|(i, _)| u32::from(*i) == pcr) {
             None => o.note(Verdict::Incomplete, format!("stage {}: PCR {pcr} not given, the log is not anchored to the TPM", ev.stage)),
-            Some((_, v)) if *v != want => o.note(Verdict::Evidence, format!("PCR {pcr} reads {}, the reference's stage {} leaves {}", hex(v), ev.stage, hex(&want))),
+            Some((_, v)) if *v != want && *v != open => o.note(Verdict::Evidence, format!("PCR {pcr} reads {}, the reference's stage {} leaves {}", hex(v), ev.stage, hex(&want))),
+            Some((_, v)) if *v == open => o.lines.push(format!("PCR {pcr} has no separator: nothing closed stage {} on this boot", ev.stage)),
             Some(_) => {}
         }
     }

@@ -18,15 +18,8 @@ use azos_decision::{ProvenanceRecord, Rule, Verdict};
 use azos_idl::IdlError;
 use azos_rpc::wire::Kind;
 use azos_rpc::State;
-use std::cell::RefCell;
 
 const ID: u32 = ProbeIdl::ID;
-
-fn up() -> RefCell<World> {
-    let w = RefCell::new(World::new());
-    w.borrow_mut().establish();
-    w
-}
 
 /// The records of `rule` in a journal.
 fn recs(j: &azos_rpc::journal::Journal, rule: Rule) -> Vec<ProvenanceRecord> {

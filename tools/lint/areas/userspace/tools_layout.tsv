@@ -11,6 +11,7 @@ build	test_user_isa.py	placed	-
 build	user_link_args.py	placed	-
 lint	accept_thread_lint.py	placed	-
 lint	user_entry_lint.py	placed	-
+lint	user_page_size_lint.py	placed	-
 lint	user_stacks.py	placed	-
 image	test_user_images.py	placed	-
 build	userspace_check.sh	placed	-

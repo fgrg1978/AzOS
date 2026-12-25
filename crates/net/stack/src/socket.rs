@@ -6,6 +6,7 @@ pub use azos_limits::MAX_SOCKETS;
 use azos_common::envelope::{classify_v4, classify_v6, DestClass};
 use azos_common::slot_ref::Layout;
 
+use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE};
 use azos_abi::net::{SocketKind, Transport};
 
 pub const FAMILY_V4: u16 = azos_abi::net::FAMILY_V4 as u16;
@@ -99,20 +100,37 @@ pub fn set_sweep_hook(f: fn(u32)) {
 pub struct Use {
     fd: i32,
     by: u32,
-    /// The caller's Domain, index and generation: what a clearance is kept for. 0 keeps none.
-    domain: u32,
+    /// The label of the caller's Domain, which no later one gets: what a clearance is kept for. 0 keeps none.
+    domain: u64,
+    /// The thread that runs the call. Its scope is its own, not its process's.
+    thread: u32,
+    /// Provenance of the data it sends ([`DATA_LABELS`]).
+    label:  u32,
 }
 
+/// The labels a delivery inside the node keeps: the data came over a wire, or from an agent.
+const DATA_LABELS: u32 = LABEL_REMOTE | LABEL_AGENT;
+
 impl Use {
-    /// `fd` used by task `caller` of Domain `domain`, who may hold a capability to another task's socket.
-    pub const fn by(fd: i32, caller: u32, domain: u32) -> Use {
-        Use { fd, by: caller, domain }
+    /// `fd` used by task `caller` of the Domain labelled `domain`, who may hold a capability to another task's socket.
+    pub const fn by(fd: i32, caller: u32, domain: u64) -> Use {
+        Use { fd, by: caller, domain, thread: caller, label: 0 }
+    }
+
+    /// The same use, run by thread `tid` of `caller`'s process: its envelope holds as well.
+    pub const fn on_thread(self, tid: u32) -> Use {
+        Use { thread: tid, ..self }
+    }
+
+    /// The same, sending data whose label is `label`.
+    pub const fn carrying(self, label: u32) -> Use {
+        Use { label: label & DATA_LABELS, ..self }
     }
 }
 
 impl From<i32> for Use {
     fn from(fd: i32) -> Use {
-        Use { fd, by: SOCK_OWNER_NONE, domain: 0 }
+        Use { fd, by: SOCK_OWNER_NONE, domain: 0, thread: SOCK_OWNER_NONE, label: 0 }
     }
 }
 
@@ -120,11 +138,11 @@ impl From<i32> for Use {
 #[derive(Clone, Copy)]
 struct Clearance {
     set:         bool,
-    /// The Domain that used the socket, 0 for its owner.
-    who:         u32,
+    /// The label of the Domain that used the socket, 0 for its owner.
+    who:         u64,
     /// The destination, an IPv4 one in its mapped form.
     to:          [u8; 16],
-    /// The envelope levels it was admitted at, `who`'s and the owner's. A tighter one asks again.
+    /// The envelope levels it was admitted at, the caller side's (`who` and the thread that ran the call) and the owner's. A tighter one asks again.
     level:       u8,
     owner_level: u8,
 }
@@ -163,6 +181,8 @@ struct Socket {
     node_only: bool,
     /// Stamped at create or accept, not read from the scheduler: poll runs with `user_pt == 0`. Read it through [`socket_owner`].
     owner:  u32,
+    /// Owner moves since the socket was made: a question asked of one owner does not stand for the next, even one that moved back.
+    moves:  u32,
     /// Groups this socket joined, [`NO_GROUP`] in the unused entries. Each is one IGMP reference [`close_entry`] gives back; without the record a closed socket leaves the group joined.
     mcast:  [[u8; 4]; MAX_MCAST_PER_SOCKET],
     /// The owner's clearance, then those of the guests, newest first.
@@ -187,6 +207,7 @@ impl Socket {
             v6:     false,
             node_only: false,
             owner:  SOCK_OWNER_NONE,
+            moves:  0,
             mcast:  [NO_GROUP; MAX_MCAST_PER_SOCKET],
             cleared: NOT_CLEARED,
             egress_unset_noted: false,
@@ -308,6 +329,38 @@ pub fn clear_egress_exempt_probe_for_test() {
     EGRESS_EXEMPT.clear_for_tests();
 }
 
+/// Has task `tid` begun to end, or is it gone?
+pub type OwnerEnded = fn(tid: u32) -> bool;
+
+azos_common::ro_hook! {
+    static OWNER_ENDED: OwnerEnded;
+}
+
+/// Install the probe (boot, once). Unset, no task has ended.
+pub fn set_owner_ended_probe(f: OwnerEnded) {
+    OWNER_ENDED.set(f);
+}
+
+/// The boot asks before it seals the hooks.
+pub fn owner_ended_probe_installed() -> bool {
+    OWNER_ENDED.is_set()
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn clear_owner_ended_probe_for_test() {
+    OWNER_ENDED.clear_for_tests();
+}
+
+/// Task numbers are given again, so nothing may be stamped with, or judged by, the number of a task that ended. The kernel acts for a ring's owner after it ended.
+fn owner_ended(tid: u32) -> bool {
+    egress_task(tid).is_some_and(|t| OWNER_ENDED.get().is_some_and(|f| f(t)))
+}
+
+/// The gate's answer for `tid`. The end is looked at after it: a task alive then had its envelope when the gate read it. The gate refuses a task that ended before it was asked.
+fn gate_admits(gate: EgressGate, tid: u32, class: DestClass, word: u32, port: u16) -> bool {
+    gate(tid, class, word, port) && !owner_ended(tid)
+}
+
 fn egress_level_of(owner: u32) -> u8 {
     EGRESS_LEVEL.get().map_or(0, |f| f(owner))
 }
@@ -334,6 +387,8 @@ struct Due {
     ask_owner: bool,
     /// The caller, when it is another task than the owner.
     guest: Option<u32>,
+    /// The thread that runs the call, when it is neither.
+    thread: Option<u32>,
     clears: Clearance,
 }
 
@@ -346,9 +401,14 @@ fn egress_guest(owner: u32, by: u32) -> Option<u32> {
     egress_task(by).filter(|&g| g != owner && !cfg!(feature = "egress-guest-unasked-canary"))
 }
 
-/// Clearance taken at `level` still stands for `tid`.
+/// The thread whose envelope holds beside its process's: a thread that took a request carries that request's scope, which its leader does not.
+fn egress_thread(owner: u32, u: &Use) -> Option<u32> {
+    egress_task(u.thread).filter(|&t| t != owner && t != u.by && !cfg!(feature = "egress-thread-unasked-canary"))
+}
+
+/// Clearance taken at `level` still stands for `tid`. The end is looked at after the level, as in [`gate_admits`].
 fn egress_stands(tid: u32, level: u8) -> bool {
-    cfg!(feature = "egress-level-cache-canary") || egress_level_of(tid) <= level
+    cfg!(feature = "egress-level-cache-canary") || (egress_level_of(tid) <= level && !owner_ended(tid))
 }
 
 /// `owner` sends off the node and no gate was asked.
@@ -402,11 +462,13 @@ fn egress_due(u: Use, to: [u8; 16]) -> Result<Option<Due>, i32> {
         .and_then(|o| [mine, owns].into_iter().flatten().map(|c| c.owner_level).find(|&l| egress_stands(o, l)));
     let ask_owner = egress_task(owner).is_some() && owner_level.is_none();
     let ask_guest = guest.filter(|&g| !mine.is_some_and(|c| egress_stands(g, c.level)));
-    if !ask_owner && ask_guest.is_none() {
+    let side = if who != 0 { mine } else { owns };
+    let ask_thread = egress_thread(owner, &u).filter(|&t| !side.is_some_and(|c| egress_stands(t, c.level)));
+    if !ask_owner && ask_guest.is_none() && ask_thread.is_none() {
         return Ok(None);
     }
-    let clears = Clearance { set: true, who, to, level: mine.map_or(0, |c| c.level), owner_level: owner_level.unwrap_or(0) };
-    Ok(Some(Due { owner, ask_owner, guest: ask_guest, clears }))
+    let clears = Clearance { set: true, who, to, level: side.map_or(0, |c| c.level), owner_level: owner_level.unwrap_or(0) };
+    Ok(Some(Due { owner, ask_owner, guest: ask_guest, thread: ask_thread, clears }))
 }
 
 /// May the socket start talking to class `class` (`word` is the address the gate records)? The owner's envelope and the caller's must both admit it. The hook runs with no lock held, because it writes a decision record. On admission the clearance is stored with the levels asked.
@@ -415,11 +477,16 @@ fn egress_ask(fd: i32, due: Due, class: DestClass, word: u32, port: u16) -> Resu
     let mut c = due.clears;
     if due.ask_owner {
         c.owner_level = egress_level_of(due.owner);
-        if !gate(due.owner, class, word, port) { return Err(EGRESS_REFUSED); }
+        if !gate_admits(gate, due.owner, class, word, port) { return Err(EGRESS_REFUSED); }
     }
     if let Some(g) = due.guest {
         c.level = egress_level_of(g);
-        if !gate(g, class, word, port) { return Err(EGRESS_REFUSED); }
+        if !gate_admits(gate, g, class, word, port) { return Err(EGRESS_REFUSED); }
+    }
+    // One level for the caller side: the gate admits by level, so what cleared one of them clears any at or below it.
+    if let Some(th) = due.thread {
+        c.level = c.level.max(egress_level_of(th));
+        if !gate_admits(gate, th, class, word, port) { return Err(EGRESS_REFUSED); }
     }
     let mut t = SOCKS.lock();
     let s = t.get_mut(fd).ok_or(-1)?;
@@ -495,28 +562,39 @@ fn egress_admitted(u: Use, to: &WireAddr) -> Result<(), i32> {
 /// A program's question to a name server, which the stack sends in the program's place: held to its egress envelope as a datagram it sends to that server is.
 pub struct QueryPass {
     by: u32,
-    /// The server the gate admitted, and the level it was asked at.
+    thread: u32,
+    /// The server the gate admitted, and the highest level it was asked at.
     cleared: Option<([u8; 4], u8)>,
 }
 
 impl QueryPass {
     /// `by`: the process that asks.
     pub const fn new(by: u32) -> QueryPass {
-        QueryPass { by, cleared: None }
+        QueryPass { by, thread: by, cleared: None }
+    }
+
+    /// The question is asked by thread `tid` of the process: its envelope holds as well, as on a socket.
+    pub const fn on_thread(self, tid: u32) -> QueryPass {
+        QueryPass { thread: tid, ..self }
     }
 
     /// May the question go to `server` now? The gate is asked once, and again for another server or a tighter level.
     pub fn admits(&mut self, server: &[u8; 4]) -> bool {
         let Some(by) = egress_task(self.by) else { return false };
+        let thread = egress_task(self.thread).filter(|&t| t != by && !cfg!(feature = "egress-thread-unasked-canary"));
         let Some(class) = classify_v4(*server) else { return true };
-        if ip::iface_owning(server).is_some() || self.cleared.is_some_and(|(to, level)| to == *server && egress_stands(by, level)) {
+        let stands = |level: u8| egress_stands(by, level) && thread.is_none_or(|t| egress_stands(t, level));
+        if ip::iface_owning(server).is_some() || self.cleared.is_some_and(|(to, level)| to == *server && stands(level)) {
             return true;
         }
-        let level = egress_level_of(by);
-        match EGRESS_GATE.get() {
-            Some(gate) if !gate(by, class, u32::from_be_bytes(*server), super::dns::DNS_SERVER_PORT) => return false,
-            Some(_) => {}
-            None => note_gate_unset(by),
+        let mut level = 0;
+        for who in [Some(by), thread].into_iter().flatten() {
+            level = level.max(egress_level_of(who));
+            match EGRESS_GATE.get() {
+                Some(gate) if !gate_admits(gate, who, class, u32::from_be_bytes(*server), super::dns::DNS_SERVER_PORT) => return false,
+                Some(_) => {}
+                None => note_gate_unset(who),
+            }
         }
         self.cleared = Some((*server, level));
         true
@@ -540,11 +618,13 @@ pub fn socket_create_owned(kind: SocketKind, owner: u32) -> i32 {
     }
 }
 
-/// Take a free entry for `owner`: the new socket's number, or -1 when the table is full or `owner` holds its share.
+/// Take a free entry for `owner`: the new socket's number, or -1 when the table is full, `owner` holds its share or it ended.
 /// A generation is handed out once. Past the last one the entry waits for the sweep that revokes the capabilities still naming its earlier sockets.
 fn make(kind: SockKind, v6: bool, owner: u32) -> i32 {
     loop {
         let mut t = SOCKS.lock();
+        // In the lock hold that stamps: an exit marks itself before its sweep takes this lock, so the sweep finds the socket or this finds the exit.
+        if owner_ended(owner) { return -1; }
         // Counted under the same lock that allocates. Checking, then locking, would let two of a task's threads both pass and both allocate.
         if owner != SOCK_OWNER_KERNEL && owner != SOCK_OWNER_NONE {
             let held = t.sockets.iter()
@@ -673,6 +753,7 @@ fn move_owner(fd: i32, from: u32, to: u32, quota: bool) -> OwnerMove {
     }
     let s = &mut t.sockets[i];
     s.owner = to;
+    s.moves = s.moves.wrapping_add(1);
     if !cfg!(feature = "socket-move-keeps-egress-canary") {
         s.cleared = NOT_CLEARED;
         s.egress_unset_noted = false;
@@ -1235,7 +1316,7 @@ pub fn socket_listen(fd: i32, port: u16) -> i32 {
     install_listener(fd, kind, held, h)
 }
 
-/// [`socket_send`], but the TCP layer may yield while it resolves the peer's MAC. The closure keeps this crate scheduler-agnostic. UDP goes straight through: a datagram may be lost.
+/// [`socket_send`], but the TCP layer may yield while it resolves the peer's MAC. The closure keeps this crate scheduler-agnostic. UDP goes straight through.
 pub fn socket_send_with_yield<F: FnMut()>(u: impl Into<Use>, data: &[u8], yield_fn: F) -> i32 {
     let u = u.into();
     let (kind, slot, h) = {
@@ -1246,7 +1327,15 @@ pub fn socket_send_with_yield<F: FnMut()>(u: impl Into<Use>, data: &[u8], yield_
     if slot < 0 { return -1; }
     if kind != SockKind::Tcp { return socket_send(u, data); }
     if let Err(e) = egress_still_admitted(u) { return e; }
-    h.map_or(-1, |h| h.send_data_with_yield(data, yield_fn))
+    h.map_or(-1, |h| {
+        tcp::label_sent(h, u.label);
+        h.send_data_with_yield(data, yield_fn)
+    })
+}
+
+fn send_stream(u: Use, h: tcp::TcpHandle, data: &[u8]) -> i32 {
+    tcp::label_sent(h, u.label);
+    h.send_data(data)
 }
 
 pub fn socket_send(u: impl Into<Use>, data: &[u8]) -> i32 {
@@ -1262,12 +1351,15 @@ pub fn socket_send(u: impl Into<Use>, data: &[u8]) -> i32 {
         if let Err(e) = egress_still_admitted(u) { return e; }
     }
     match kind {
-        SockKind::Tcp => h.map_or(-1, |h| h.send_data(data)),
+        SockKind::Tcp => h.map_or(-1, |h| send_stream(u, h, data)),
         // Destination is the peer `connect` fixed: this ABI's `sendto` carries none.
         SockKind::Udp if socket_is_v6(fd) => {
             let Some((peer, local)) = SOCKS.lock().get(fd).map(|s| (s.remote6, s.local.port)) else { return -1 };
             if peer.port == 0 { return -1; }
-            if ipv6::udpv6_send(&peer.addr, local, peer.port, data) { data.len() as i32 } else { -1 }
+            match ipv6::udpv6_send(&peer.addr, local, peer.port, data) {
+                r if r < 0 => r,
+                _ => data.len() as i32,
+            }
         }
         SockKind::Udp => {
             let Some(remote) = SOCKS.lock().get(fd).map(|s| s.remote) else { return -1 };
@@ -1276,7 +1368,7 @@ pub fn socket_send(u: impl Into<Use>, data: &[u8]) -> i32 {
                 return -1;
             }
             // `udp::sendto` returns 0 on success; `send` returns bytes sent.
-            match udp::sendto(port, &remote.addr, remote.port, data) {
+            match udp::sendto_labeled(port, &remote.addr, remote.port, data, u.label) {
                 r if r < 0 => r,
                 _ => data.len() as i32,
             }
@@ -1300,14 +1392,14 @@ pub fn socket_sendto(u: impl Into<Use>, data: &[u8], dst: &SockAddr) -> i32 {
         // The same stream as `socket_send`, so the same question: naming an address is no way around the envelope.
         SockKind::Tcp => match egress_still_admitted(u) {
             Err(e) if !cfg!(feature = "sendto-stream-ungated-canary") => e,
-            _ => h.map_or(-1, |h| h.send_data(data)),
+            _ => h.map_or(-1, |h| send_stream(u, h, data)),
         },
         SockKind::Udp => {
             if socket_is_v6(fd) { return -1; }
             if dst.port == 0 || dst.addr == [0, 0, 0, 0] { return -1; }
             if let Err(e) = egress_admitted_v4(u, dst) { return e; }
             let Some(port) = udp_source(fd) else { return -1 };
-            match udp::sendto(port, &dst.addr, dst.port, data) {
+            match udp::sendto_labeled(port, &dst.addr, dst.port, data, u.label) {
                 r if r < 0 => r,
                 // Bytes sent, not 0: same contract as `socket_send`.
                 _ => data.len() as i32,
@@ -1336,15 +1428,20 @@ pub fn socket_is_datagram(fd: i32) -> bool {
     socket_kind(fd) == Some(SockKind::Udp)
 }
 
+/// A datagram socket with no peer: each datagram it reads is a request of its own. A connected one reads answers to its own questions.
+pub fn socket_takes_requests(fd: i32) -> bool {
+    SOCKS.lock().get(fd).is_some_and(|s| s.kind == SockKind::Udp && s.remote.port == 0 && s.remote6.port == 0)
+}
+
 pub fn socket_recvfrom6(fd: i32, buf: &mut [u8], src: &mut SockAddr6) -> i32 {
     socket_recvfrom6_labeled(fd, buf, src).0
 }
 
 pub fn socket_recvfrom6_labeled(fd: i32, buf: &mut [u8], src: &mut SockAddr6) -> (i32, u32) {
     let Some(port) = SOCKS.lock().get(fd).filter(|s| s.kind == SockKind::Udp).map(|s| s.udp()) else { return (-1, 0) };
-    let mut remote = false;
-    let n = udp::recvfrom6_labeled(port, buf, &mut src.addr, &mut src.port, &mut remote);
-    (n, if remote { azos_abi::ipc_msg::LABEL_REMOTE } else { 0 })
+    let mut label = 0;
+    let n = udp::recvfrom6_labeled(port, buf, &mut src.addr, &mut src.port, &mut label);
+    (n, label)
 }
 
 pub fn socket_recvfrom(fd: i32, buf: &mut [u8], src: &mut SockAddr) -> i32 {
@@ -1353,12 +1450,12 @@ pub fn socket_recvfrom(fd: i32, buf: &mut [u8], src: &mut SockAddr) -> i32 {
 
 /// Bytes received and their provenance, determined by the receive path.
 pub fn socket_recvfrom_labeled(fd: i32, buf: &mut [u8], src: &mut SockAddr) -> (i32, u32) {
-    let mut remote = false;
-    let n = recvfrom_inner(fd, buf, src, &mut remote);
-    (n, if remote { azos_abi::ipc_msg::LABEL_REMOTE } else { 0 })
+    let mut label = 0;
+    let n = recvfrom_inner(fd, buf, src, &mut label);
+    (n, label)
 }
 
-fn recvfrom_inner(fd: i32, buf: &mut [u8], src: &mut SockAddr, remote: &mut bool) -> i32 {
+fn recvfrom_inner(fd: i32, buf: &mut [u8], src: &mut SockAddr, label: &mut u32) -> i32 {
     let (kind, slot, bound) = {
         let t = SOCKS.lock();
         let Some(s) = t.get(fd) else { return -1 };
@@ -1369,7 +1466,7 @@ fn recvfrom_inner(fd: i32, buf: &mut [u8], src: &mut SockAddr, remote: &mut bool
         SockKind::Udp => {
             let mut ip = [0u8; 4];
             let mut port = 0u16;
-            let n = udp::recvfrom_labeled(bound, buf, &mut ip, &mut port, remote);
+            let n = udp::recvfrom_labeled(bound, buf, &mut ip, &mut port, label);
             if n >= 0 {
                 src.family = FAMILY_V4;
                 src.addr = ip;
@@ -1381,7 +1478,7 @@ fn recvfrom_inner(fd: i32, buf: &mut [u8], src: &mut SockAddr, remote: &mut bool
         SockKind::Packet => {
             let (n, ifindex) = packet_recv(fd, buf);
             if n > 0 {
-                *remote = true;
+                *label = LABEL_REMOTE;
                 src.family = FAMILY_LINK;
                 src.port = ifindex as u16;
             }
@@ -1389,7 +1486,7 @@ fn recvfrom_inner(fd: i32, buf: &mut [u8], src: &mut SockAddr, remote: &mut bool
         }
         // On TCP the sender is the connection's peer. Fill it from the socket instead of leaving zeros.
         SockKind::Tcp => {
-            let n = recv_inner(fd, buf, remote);
+            let n = recv_inner(fd, buf, label);
             if n > 0 { if let Some(s) = SOCKS.lock().get(fd) { *src = s.remote; } }
             n
         }
@@ -1403,12 +1500,12 @@ pub fn socket_recv(fd: i32, buf: &mut [u8]) -> i32 {
 
 /// As [`socket_recv`], with the provenance of the bytes or datagram dequeued.
 pub fn socket_recv_labeled(fd: i32, buf: &mut [u8]) -> (i32, u32) {
-    let mut remote = false;
-    let n = recv_inner(fd, buf, &mut remote);
-    (n, if remote { azos_abi::ipc_msg::LABEL_REMOTE } else { 0 })
+    let mut label = 0;
+    let n = recv_inner(fd, buf, &mut label);
+    (n, label)
 }
 
-fn recv_inner(fd: i32, buf: &mut [u8], remote: &mut bool) -> i32 {
+fn recv_inner(fd: i32, buf: &mut [u8], label: &mut u32) -> i32 {
     let (kind, slot, h, port) = {
         let t = SOCKS.lock();
         let Some(s) = t.get(fd) else { return -1 };
@@ -1419,12 +1516,12 @@ fn recv_inner(fd: i32, buf: &mut [u8], remote: &mut bool) -> i32 {
         // `recv` decides "closed" under the lock it reads the ring with. Reading the state again after a 0 races a FIN and reports closed while bytes are still unread.
         SockKind::Tcp => {
             let Some(h) = h else { return -1 };
-            tcp::recv_labeled(h, buf, remote)
+            tcp::recv_labeled(h, buf, label)
         }
-        SockKind::Udp => udp::recv_labeled(port, buf, remote),
+        SockKind::Udp => udp::recv_labeled(port, buf, label),
         SockKind::Packet => {
             let n = packet_recv(fd, buf).0;
-            *remote = n > 0;
+            if n > 0 { *label = LABEL_REMOTE; }
             n
         }
         SockKind::Free => -1,
@@ -1455,6 +1552,8 @@ pub enum McastError {
     SocketFull,
     TableFull,
     NotJoined,
+    /// An egress envelope of the owner or the caller does not reach the group.
+    Refused,
 }
 
 /// Inside `224.0.0.0/4` and outside `224.0.0.0/24`. That block is the Local Network Control Block (RFC 5771 §4): `224.0.0.1` is joined implicitly, and the rest belong to routing protocols.
@@ -1464,8 +1563,22 @@ pub fn mcast_group_joinable(group: &[u8; 4]) -> bool {
 
 /// Join `group` on a UDP socket. A repeat join is a no-op: one IGMP reference per socket, and only the first holder sends a report.
 /// The record and the reference are taken together under `SOCKS` (then `igmp`, which never takes `SOCKS`). The report goes out after the lock. A kernel owner is exempt from the per-task quota.
-pub fn socket_mcast_join(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
+/// The report leaves for the group, so the egress envelopes are asked as for a datagram sent to it. The gate runs with no lock held, so the join takes
+/// the membership only for the socket and the owner that were asked: the socket number carries the generation, and [`Socket::moves`] the owner.
+pub fn socket_mcast_join(u: impl Into<Use>, group: &[u8; 4]) -> Result<(), McastError> {
+    let u = u.into();
+    let fd = u.fd;
     if !mcast_group_joinable(group) { return Err(McastError::BadGroup); }
+    let asked = match SOCKS.lock().get(fd).map(|s| (s.kind, s.moves)) {
+        Some((SockKind::Udp, moves)) => moves,
+        Some((SockKind::Tcp | SockKind::Packet, _)) => return Err(McastError::NotUdp),
+        Some((SockKind::Free, _)) | None => return Err(McastError::BadSocket),
+    };
+    match mcast_egress(u, group) {
+        Err(-1) => return Err(McastError::BadSocket),
+        Err(_) => return Err(McastError::Refused),
+        Ok(()) => {}
+    }
     let first = {
         let mut t = SOCKS.lock();
         let fd = t.index(fd).ok_or(McastError::BadSocket)?;
@@ -1473,6 +1586,9 @@ pub fn socket_mcast_join(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
             SockKind::Udp => {}
             SockKind::Tcp | SockKind::Packet => return Err(McastError::NotUdp),
             SockKind::Free => return Err(McastError::BadSocket),
+        }
+        if t.sockets[fd].moves != asked {
+            return Err(McastError::Refused);
         }
         if t.sockets[fd].mcast.iter().any(|g| g == group) { return Ok(()); }
         let free = match t.sockets[fd].mcast.iter().position(|g| *g == NO_GROUP) {
@@ -1498,12 +1614,15 @@ pub fn socket_mcast_join(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
         t.sockets[fd].mcast[free] = *group;
         first
     };
-    if first { igmp::send_report(group); }
+    if first { igmp::announce(group); }
     Ok(())
 }
 
-/// Leave `group`, giving back the reference its join took. Only a group this socket holds. The Leave goes out only when this was the last holder.
-pub fn socket_mcast_leave(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
+/// Leave `group`, giving back the reference its join took. Only a group this socket holds. The Leave goes out only when this was the last holder, and only if the envelopes reach the group:
+/// the membership is given back either way, and a router that hears no Leave lets it lapse.
+pub fn socket_mcast_leave(u: impl Into<Use>, group: &[u8; 4]) -> Result<(), McastError> {
+    let u = u.into();
+    let fd = u.fd;
     if !mcast_group_joinable(group) { return Err(McastError::BadGroup); }
     let last = {
         let mut t = SOCKS.lock();
@@ -1520,8 +1639,18 @@ pub fn socket_mcast_leave(fd: i32, group: &[u8; 4]) -> Result<(), McastError> {
         s.mcast[i] = NO_GROUP;
         matches!(igmp::release(group), Ok(true))
     };
-    if last { igmp::send_leave(group); }
+    if last {
+        if mcast_egress(u, group).is_ok() { igmp::withdraw(group) } else { super::rx_filter_changed() }
+    }
     Ok(())
+}
+
+/// The egress envelopes asked about a membership message to `group`.
+fn mcast_egress(u: Use, group: &[u8; 4]) -> Result<(), i32> {
+    if cfg!(feature = "mcast-ungated-canary") {
+        return Ok(());
+    }
+    egress_admitted_v4(u, &SockAddr::v4(*group, 0))
 }
 
 pub const PACKET_SOCKETS: usize = azos_limits::NET_PACKET_SOCKETS;
@@ -1602,6 +1731,7 @@ pub fn socket_create_packet(ethertype: u32, owner: u32) -> i32 {
     };
     PACKET_OPEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if let Some(s) = SOCKS.lock().get_mut(fd) { s.slot = ring as i32; }
+    super::rx_filter_changed();
     fd
 }
 
@@ -1625,6 +1755,12 @@ fn packet_release(fd: i32) {
         p.count = 0;
         PACKET_OPEN.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
+    super::rx_filter_changed();
+}
+
+/// A packet socket is open: it may want any group.
+pub fn packet_open() -> bool {
+    PACKET_OPEN.load(core::sync::atomic::Ordering::Relaxed) != 0
 }
 
 /// Offer a received frame to the packet sockets, before the stack handles it. A full ring drops the newest frame.
@@ -1681,7 +1817,10 @@ fn packet_send(fd: i32, frame: &[u8]) -> i32 {
     if want_et != ETH_P_ALL as u16 && want_et != et { return -1; }
     let Some(link) = ip::iface_get(ifindex) else { return -1 };
     if frame.len() > ethernet::EthHdr::SIZE + link.mtu as usize { return -1; }
-    if super::net_raw_send(frame) > 0 { frame.len() as i32 } else { -1 }
+    match ip::sent(super::net_raw_send(frame)) {
+        r if r < 0 => r,
+        _ => frame.len() as i32,
+    }
 }
 
 /// Tear down the entry `find` names, asked with the table locked.
@@ -1705,7 +1844,7 @@ fn close_entry(find: impl FnOnce(&SocketTable) -> Option<usize>) {
         SockKind::Free => {}
     }
     for (g, last) in old.mcast.iter().zip(last) {
-        if last { igmp::send_leave(g); }
+        if last { igmp::withdraw(g); }
     }
 }
 

@@ -6,8 +6,9 @@
   crates/core/topology/src/minors.rs  `enum Minor` and `RESERVED`: the format minors
   crates/core/pkg/src/step.rs         `enum Step` and `RESERVED`: the refusal steps
 
-A number is never repeated and never skipped: the variants run 1, 2, 3 ... without a hole, and the
-reserved numbers continue directly after the last variant. Around the lists:
+A number is never repeated and never skipped: the variants and the reserved numbers together run
+1, 2, 3 ... without a hole. A reserved number may be below the last variant: the layer that took it
+is not in the tree yet. Around the lists:
 
   * no `pub const NAME_MINOR: u16 = <digits>` outside minors.rs: a minor constant is derived from the
     registry, never a second place that says the number; the one exception is `CAPS_FORMAT_MINOR`
@@ -80,17 +81,16 @@ def check_list(label, text):
     for name, n in vs:
         if nums.count(n) > 1:
             errs.append("%s: number %d is repeated (%s)" % (label, n, name))
+    if res != sorted(res):
+        errs.append("%s: the reserved numbers are not in order" % label)
+    for n in res:
+        if n in nums or res.count(n) > 1:
+            errs.append("%s: reserved number %d is taken" % (label, n))
     expect = 1
-    for name, n in sorted(vs, key=lambda v: v[1]):
+    for n, name in sorted([(n, name) for name, n in vs] + [(n, "the reserved number %d" % n) for n in res]):
         if n > expect:
             errs.append("%s: number %d is skipped before %s" % (label, expect, name))
         expect = max(expect, n + 1)
-    last = max(nums)
-    want = last + 1
-    for n in res:
-        if n != want:
-            errs.append("%s: reserved number %d, expected %d" % (label, n, want))
-        want = n + 1
     return sorted(set(errs))
 
 
@@ -190,9 +190,15 @@ pub const RESERVED: [(u16, &str); 2] = [
     skipped = ok.replace("C = 3", "C = 4").replace("(4, \"x\")", "(5, \"x\")").replace("(5, \"y\")", "(6, \"y\")")
     assert any("skipped" in e for e in check_list("minors", skipped)), "a skipped number passes"
     reserved_gap = ok.replace("(5, \"y\")", "(7, \"y\")")
-    assert any("reserved number 7" in e for e in check_list("minors", reserved_gap)), "a gap in the reserved list passes"
+    assert any("skipped before the reserved number 7" in e for e in check_list("minors", reserved_gap)), "a gap in the reserved list passes"
     reserved_clash = ok.replace("(4, \"x\")", "(3, \"x\")")
-    assert any("reserved number 3" in e for e in check_list("minors", reserved_clash)), "a reserved number in use passes"
+    assert any("reserved number 3 is taken" in e for e in check_list("minors", reserved_clash)), "a reserved number in use passes"
+    held = ok.replace("C = 3", "C = 5").replace("(4, \"x\")", "(3, \"x\")").replace("(5, \"y\")", "(4, \"y\")")
+    assert check_list("minors", held) == [], "a number held below the last one in use is refused"
+    held_gap = held.replace("(4, \"y\")", "(6, \"y\")")
+    assert any("number 4 is skipped" in e for e in check_list("minors", held_gap)), "a hole below the last one passes"
+    unordered = held.replace("(3, \"x\")", "(9, \"x\")").replace("(4, \"y\")", "(3, \"y\")").replace("(9, \"x\")", "(4, \"x\")")
+    assert any("not in order" in e for e in check_list("minors", unordered)), "an unordered reserved list passes"
     assert check_latest(ok, "pub const CAPS_FORMAT_MINOR: u16 = 3;") == []
     assert check_latest(ok, "pub const CAPS_FORMAT_MINOR: u16 = 2;"), "a stale CAPS_FORMAT_MINOR passes"
     steps = 'Step::A => "one",\nStep::B => "two",\n'

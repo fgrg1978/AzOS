@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# What a person does with each preset a release is tested on, and the gate rows that must be green for the release.
+# Read by tools/build/defconfig_menu.py: --self-test refuses a row the gate does not have, --release prints the rows and
+# what is missing. Whether a preset's own boot row runs or is skipped is in preset_boot_green.tsv, beside this file.
+# Columns, tab separated: preset, isa, what the person does, proof, gate row, note.
+# proof: preset (the row boots this preset's cell), other (the same act on another configuration), gap (no row; the note says why).
+desktop	x86_64	install on an empty disk	other	install: the system on an empty disk (x86_64)	the medium is the server cell with the installer
+desktop	x86_64	start from the machine's firmware	preset	x86_64: desktop cell boots on q35 under OVMF (own EFI)	UEFI, the disk on NVMe
+desktop	x86_64	make the first user and log in	preset	preset boot: desktop x86_64	the device's code, a name and a passphrase, then the shell answers
+desktop	x86_64	open the desktop session	other	compositor: session after the login (x86)	a window drawn after the login and none before it; secure boot off
+desktop	x86_64	open the desktop session	other	compositor: virtio-gpu, trusted path (x86)	no login
+desktop	x86_64	play a sound	preset	release: sound played to the host (desktop x86_64)	the tone is read from QEMU's wav backend on the host
+desktop	x86_64	use a USB stick	gap	-	the preset has the xHCI behind AMD-Vi and the row is written (release: a USB stick read (desktop x86_64), CI_RELEASE_USB=1), but a Hardened desktop admits no stick without a [usb.*] row (USB_ADMIT_WITHOUT_ROWS off)
+desktop	x86_64	get the network by itself	other	net: first lease at boot (x86_64)	DHCP
+desktop	x86_64	look a name up	preset	release: a name looked up (desktop x86_64)	tools/gate/dns_peer.py is the network
+desktop	x86_64	install a package	gap	-	the package rows need their signed repository and keys on the preset's volume (pkgup_volume); not written for the preset
+desktop	x86_64	update the system	other	x86_64: OTA update, B confirmed	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
+desktop	x86_64	go back from a bad update	other	x86_64: OTA bad update rolls back	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
+desktop	x86_64	power off without losing a file	preset	release: power-off keeps a written file (desktop x86_64)	-
+desktop	x86_64	remove a package	gap	-	the signed repository fixture (pkgup_volume) builds riscv64 and aarch64 volumes only; the x86_64 volume has no package partition written for it
+desktop	x86_64	come back after a crash	preset	release: back after a power cut (desktop x86_64)	a power cut, not a kernel panic: nothing in the shell panics the kernel
+desktop	aarch64	install on an empty disk	other	install: the system on an empty disk (aarch64)	QEMU loads the kernel; no firmware reads the new disk
+desktop	aarch64	start from the machine's firmware	other	aarch64: UEFI boot (ACPI)	-
+desktop	aarch64	make the first user and log in	preset	preset boot: desktop aarch64	the device's code, a name and a passphrase, then the shell answers
+desktop	aarch64	open the desktop session	other	compositor: session after the login (arm)	a window drawn after the login and none before it; the generic cell
+desktop	aarch64	open the desktop session	other	compositor: virtio-gpu, trusted path (arm)	no login
+desktop	aarch64	play a sound	other	sh: beep on virtio-sound mmio (arm)	-
+desktop	aarch64	play a sound	other	sh: two beeps mixed by audiod (arm)	-
+desktop	aarch64	use a USB stick	other	usb: stick volume mounted beside /fat (arm)	a file is read; the stick is there at boot
+desktop	aarch64	use a USB stick	other	usb: pulled stick retires its volume (arm)	-
+desktop	aarch64	get the network by itself	other	net: first lease at boot (aarch64)	DHCP
+desktop	aarch64	look a name up	preset	release: a name looked up (desktop aarch64)	tools/gate/dns_peer.py is the network
+desktop	aarch64	install a package	other	aarch64: azpkg outdated and upgrade	-
+desktop	aarch64	update the system	other	aarch64: OTA bundle over the network, B confirmed	-
+desktop	aarch64	go back from a bad update	other	aarch64: OTA bad update rolls back	-
+desktop	aarch64	power off without losing a file	other	sh: power-off keeps a written file (arm)	-
+desktop	aarch64	remove a package	other	aarch64: package removed from the shell	the gate's cell with the package volume and its signed repository (test keys); `azpkg remove ID`, and the next boot starts nothing of it
+desktop	aarch64	come back after a crash	preset	release: back after a power cut (desktop aarch64)	a power cut, not a kernel panic: nothing in the shell panics the kernel
+server	x86_64	install on an empty disk	preset	install: the system on an empty disk (x86_64)	the medium is the server cell with the installer
+server	x86_64	start from the machine's firmware	preset	x86_64: server cell boots on q35 under OVMF (own EFI)	UEFI, the disk on NVMe
+server	x86_64	make the first user and log in	preset	preset boot: server x86_64	the device's code, a name and a passphrase, then the shell answers
+server	x86_64	log in over SSH	gap	-	the server's configuration has no SSH server (USERSPACE_SSHD off): turning it on is the preset's decision
+server	x86_64	use an NVMe disk	preset	x86_64: server cell boots on q35 under OVMF (own EFI)	the root disk
+server	x86_64	use a virtio disk	preset	preset boot: server x86_64	the root disk
+server	x86_64	use a virtio disk	other	storage: virtio-blk-pci root disk (x86_64)	the root disk
+server	x86_64	run a virtual machine	gap	-	no guest image is on the server's volume and no row starts one through vmmd (`vm start`)
+server	x86_64	read the logs	other	x86_64: records read back from logd	the files are read on the host
+server	x86_64	share the CPU between programs	other	ktest domain share (x86)	a kernel test: two Domains get the same CPU whatever the number of their tasks
+server	x86_64	limit the memory of a program	preset	release: a program held to a memory limit (server x86_64)	`limit --mem 64K hold 1M`: the program asks for more than its limit and is refused
+server	x86_64	reboot	preset	release: reboot keeps a written file (server x86_64)	QEMU ends at the reset and boots the same volume again
+server	x86_64	get the network by itself	other	net: first lease at boot (x86_64)	DHCP
+server	x86_64	look a name up	other	release: a name looked up (desktop x86_64)	the desktop preset
+server	x86_64	install a package	gap	-	the package rows need their signed repository and keys on the preset's volume (pkgup_volume); not written for the preset
+server	x86_64	update the system	other	x86_64: OTA update, B confirmed	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
+server	x86_64	go back from a bad update	other	x86_64: OTA bad update rolls back	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
+server	x86_64	power off without losing a file	other	release: power-off keeps a written file (desktop x86_64)	the desktop preset
+server	x86_64	remove a package	gap	-	the signed repository fixture (pkgup_volume) builds riscv64 and aarch64 volumes only; the x86_64 volume has no package partition written for it
+server	x86_64	come back after a crash	other	release: back after a power cut (desktop x86_64)	the desktop preset; a power cut, not a kernel panic: nothing in the shell panics the kernel
+server	aarch64	install on an empty disk	other	install: the system on an empty disk (aarch64)	QEMU loads the kernel; no firmware reads the new disk
+server	aarch64	start from the machine's firmware	other	aarch64: UEFI boot (ACPI)	-
+server	aarch64	make the first user and log in	preset	preset boot: server aarch64	the device's code, a name and a passphrase, then the shell answers
+server	aarch64	log in over SSH	gap	-	the server's configuration has no SSH server (USERSPACE_SSHD off): turning it on is the preset's decision
+server	aarch64	use an NVMe disk	other	nvme: 4Kn namespace (aarch64)	the root disk
+server	aarch64	use a virtio disk	preset	preset boot: server aarch64	the root disk
+server	aarch64	use a virtio disk	other	storage: virtio-blk-pci root disk (aarch64)	the root disk
+server	aarch64	run a virtual machine	gap	-	no guest image is on the server's volume and no row starts one through vmmd (`vm start`)
+server	aarch64	read the logs	other	aarch64: records read back from logd	the files are read on the host
+server	aarch64	share the CPU between programs	other	ktest domain share (arm)	a kernel test: two Domains get the same CPU whatever the number of their tasks
+server	aarch64	limit the memory of a program	preset	release: a program held to a memory limit (server aarch64)	`limit --mem 64K hold 1M`: the program asks for more than its limit and is refused
+server	aarch64	reboot	other	sh: reboot keeps a written file (arm)	-
+server	aarch64	get the network by itself	other	net: first lease at boot (aarch64)	DHCP
+server	aarch64	look a name up	other	release: a name looked up (desktop aarch64)	the desktop preset
+server	aarch64	install a package	other	aarch64: azpkg outdated and upgrade	-
+server	aarch64	update the system	other	aarch64: OTA bundle over the network, B confirmed	-
+server	aarch64	go back from a bad update	other	aarch64: OTA bad update rolls back	-
+server	aarch64	power off without losing a file	other	sh: power-off keeps a written file (arm)	-
+server	aarch64	remove a package	other	aarch64: package removed from the shell	the gate's cell with the package volume and its signed repository (test keys); `azpkg remove ID`, and the next boot starts nothing of it
+server	aarch64	come back after a crash	other	release: back after a power cut (desktop aarch64)	the desktop preset; a power cut, not a kernel panic: nothing in the shell panics the kernel

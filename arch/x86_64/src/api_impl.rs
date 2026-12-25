@@ -284,6 +284,9 @@ impl Boot for X86_64 {
             cpu::triple_fault()
         }, "x86_64: reboot: FADT RESET_REG / port 0xCF9")
     }
+    fn prepare_starts(&self, _cpus: usize) {
+        on_x86!(smp::prepare_starts(_cpus), "x86_64: prepare_starts: one INIT and one wait for every secondary")
+    }
     /// INIT-SIPI-SIPI to the MADT APIC id, trampoline below 1 MiB.
     fn hart_start(&self, _hart_id: usize, _start_pc: usize, _opaque: usize) -> Result<(), HartStartError> {
         on_x86!(smp::hart_start(_hart_id, _start_pc, _opaque), "x86_64: hart_start: INIT-SIPI-SIPI to the MADT APIC ID")
@@ -320,8 +323,11 @@ impl azos_arch_api::IntrRemap for X86_64 {
     fn intr_remap_install(&self, _route: azos_arch_api::RemapRoute, _unroute: azos_arch_api::RemapUnroute) -> bool {
         on_x86!(
             {
-                irq::remap::install(_route, _unroute);
-                true
+                let named = irq::ioapic::all_named();
+                if named {
+                    irq::remap::install(_route, _unroute);
+                }
+                named
             },
             "x86_64: intr_remap_install: the remap seam of arch/x86_64/src/irq/remap.rs"
         )
@@ -343,6 +349,10 @@ impl azos_arch_api::IntrRemap for X86_64 {
     #[inline]
     fn intr_remap_wide_ids(&self) -> bool {
         on_x86!(irq::apic::x2apic(), "x86_64: intr_remap_wide_ids: x2APIC mode")
+    }
+    #[inline]
+    fn intr_remap_far_ids(&self) -> bool {
+        on_x86!(firmware::platform::platform().far_apic_ids(), "x86_64: intr_remap_far_ids: the MADT's APIC ids")
     }
     #[inline]
     fn intr_remap_sources_closed(&self) -> bool {

@@ -48,6 +48,11 @@ macro_rules! cpu_isa_facts {
             isa_sscofpmf: |p, l| isa_prop_has_token(p, l, b"sscofpmf"),
             isa_zicfiss: |p, l| isa_prop_has_token(p, l, b"zicfiss"),
             isa_zicfilp: |p, l| isa_prop_has_token(p, l, b"zicfilp"),
+            isa_zicond: |p, l| isa_prop_has_token(p, l, b"zicond"),
+            isa_zcb: |p, l| isa_prop_has_token(p, l, b"zcb"),
+            isa_zfa: |p, l| isa_prop_has_token(p, l, b"zfa"),
+            isa_zfhmin: |p, l| isa_prop_has_token(p, l, b"zfhmin") || isa_prop_has_token(p, l, b"zfh"),
+            isa_ztso: |p, l| isa_prop_has_token(p, l, b"ztso"),
         }
     };
 }
@@ -89,12 +94,15 @@ fn apply_isa(info: &mut DtbInfo, bits: u32) {
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct DtbInfo {
-    /// Physical base address of main memory (from /memory reg).
+    /// The lowest address of RAM any `/memory` bank gives.
     pub mem_base: usize,
-    /// Size of main memory in bytes.
+    /// Bytes from there to the end of the highest bank, holes included
+    /// ([`dtb_mem_map`] has the banks). 0 when the tree names no RAM.
     pub mem_size: usize,
-    /// Timer frequency in Hz (timebase-frequency).
+    /// `timebase-frequency` in Hz: `/cpus`, else the first cpu node that has one. 0 when none does.
     pub timer_freq: u64,
+    /// A cpu node gives another `timebase-frequency`.
+    pub timer_freq_differs: bool,
     /// Base address of the first UART / serial device.
     pub uart_base: usize,
     /// Base address of the PLIC: the `reg` of the first interrupt-controller
@@ -132,8 +140,10 @@ pub struct DtbInfo {
     pub isa_svpbmt: bool,
     /// Svnapot (exact token): 64 KiB NAPOT leaves (RV_SVNAPOT).
     pub isa_svnapot: bool,
-    /// Svadu (exact token): the hart sets the A bit itself (RV_SVADU).
+    /// Svadu (exact token): the hart can set the A and D bits itself (RV_SVADU).
     pub isa_svadu: bool,
+    /// Some `cpu@` node lists Svade. Beside `isa_svadu`, the hardware update is off until S-mode asks the firmware for it.
+    pub isa_svade: bool,
     /// Zawrs, Zacas (exact tokens): the spin-wait hint and the CAS of
     /// `SpinWait` (config/arch/Kconfig.isa-riscv64 RV_ZAWRS, RV_ZACAS).
     pub isa_zawrs: bool,
@@ -158,6 +168,12 @@ pub struct DtbInfo {
     /// (RV_ZICFISS, RV_ZICFILP): reported, not enabled.
     pub isa_zicfiss: bool,
     pub isa_zicfilp: bool,
+    /// Read for the profile levels and the vDSO hwcap word. Zfh includes Zfhmin.
+    pub isa_zicond: bool,
+    pub isa_zcb: bool,
+    pub isa_zfa: bool,
+    pub isa_zfhmin: bool,
+    pub isa_ztso: bool,
     /// Base address of the S-domain APLIC, or 0 if
     /// none was found. `-machine virt,aia=aplic-imsic` has two
     /// `riscv,aplic` nodes: the M-domain root (has `riscv,children`,
@@ -187,6 +203,7 @@ impl DtbInfo {
             mem_base: 0,
             mem_size: 0,
             timer_freq: 0,
+            timer_freq_differs: false,
             uart_base: 0,
             plic_base: 0,
             num_cpus: 0,
@@ -209,6 +226,7 @@ impl DtbInfo {
             isa_svpbmt: false,
             isa_svnapot: false,
             isa_svadu: false,
+            isa_svade: false,
             isa_f: false,
             isa_d: false,
             isa_h: false,
@@ -216,6 +234,11 @@ impl DtbInfo {
             isa_sscofpmf: false,
             isa_zicfiss: false,
             isa_zicfilp: false,
+            isa_zicond: false,
+            isa_zcb: false,
+            isa_zfa: false,
+            isa_zfhmin: false,
+            isa_ztso: false,
             aplic_base: 0,
             aplic_num_sources: 0,
             imsic_base: 0,
@@ -297,118 +320,6 @@ fn compatible_has(prop: &[u8], token: &[u8]) -> bool {
     isa_prop_has_token(prop, true, token)
 }
 
-// ---------------------------------------------------------------
-// FDT header (40 bytes)
-// ---------------------------------------------------------------
-
-struct FdtHeader {
-    magic: u32,
-    totalsize: u32,
-    off_dt_struct: u32,
-    off_dt_strings: u32,
-    _off_mem_rsvmap: u32,
-    version: u32,
-    _last_comp_version: u32,
-    _boot_cpuid_phys: u32,
-    size_dt_strings: u32,
-    _size_dt_struct: u32,
-}
-
-// ---------------------------------------------------------------
-// Safe byte-level readers (no alignment requirements)
-// ---------------------------------------------------------------
-
-/// Read a big-endian u32 from `base + offset`.
-///
-/// # Safety
-/// `base` must point to a valid DTB blob and `offset + 4` must be
-/// within `totalsize`.
-#[inline]
-unsafe fn read_be32(base: *const u8, offset: usize) -> u32 {
-    let p = base.add(offset);
-    let b = [
-        core::ptr::read(p),
-        core::ptr::read(p.add(1)),
-        core::ptr::read(p.add(2)),
-        core::ptr::read(p.add(3)),
-    ];
-    u32::from_be_bytes(b)
-}
-
-/// Read a big-endian u64 from `base + offset`.
-#[inline]
-unsafe fn read_be64(base: *const u8, offset: usize) -> u64 {
-    let hi = read_be32(base, offset) as u64;
-    let lo = read_be32(base, offset + 4) as u64;
-    (hi << 32) | lo
-}
-
-/// Read a NUL-terminated C string starting at `base + offset`, scanning no
-/// further than `end` (exclusive, relative to `base`).
-///
-/// Returns the byte length **excluding** the terminator, or `None` if no
-/// NUL was found before `end` — i.e. the blob is truncated/malformed and
-/// the caller must abandon the walk rather than guess.
-#[inline]
-unsafe fn strlen_bounded(base: *const u8, offset: usize, end: usize) -> Option<usize> {
-    let mut len: usize = 0;
-    loop {
-        let at = offset.checked_add(len)?;
-        if at >= end {
-            // Ran to the end of the blob without a terminator.
-            return None;
-        }
-        if core::ptr::read(base.add(at)) == 0 {
-            return Some(len);
-        }
-        len += 1;
-    }
-}
-
-/// Compare a NUL-terminated C string at `base + offset` with `needle`,
-/// reading nothing at or past `end` (exclusive, relative to `base`).
-/// Returns `true` if they are equal up to the NUL.
-///
-/// Note the `+ 1`: this reads `needle.len()` bytes *plus* the terminator,
-/// so the whole `needle.len() + 1` window must be inside the blob before a
-/// single byte is touched. Checking only the first byte (as the caller
-/// used to) leaves a name near the end of the blob reading past it.
-#[inline]
-unsafe fn streq(base: *const u8, offset: usize, end: usize, needle: &[u8]) -> bool {
-    match offset.checked_add(needle.len()).and_then(|v| v.checked_add(1)) {
-        Some(window_end) if window_end <= end => {}
-        // Not enough blob left to hold `needle` + NUL: it cannot match, and
-        // reading to find out would go out of bounds.
-        _ => return false,
-    }
-    for (i, &ch) in needle.iter().enumerate() {
-        if core::ptr::read(base.add(offset + i)) != ch {
-            return false;
-        }
-    }
-    core::ptr::read(base.add(offset + needle.len())) == 0
-}
-
-/// Check whether the C string at `base + offset` starts with `prefix`,
-/// reading nothing at or past `end` (exclusive, relative to `base`).
-///
-/// Deliberately does **not** require a NUL after the prefix — callers use
-/// it for genuine prefix matches like `"memory@"` against `"memory@80000000"`.
-/// Only `prefix.len()` bytes need to be in bounds.
-#[inline]
-unsafe fn starts_with(base: *const u8, offset: usize, end: usize, prefix: &[u8]) -> bool {
-    match offset.checked_add(prefix.len()) {
-        Some(window_end) if window_end <= end => {}
-        _ => return false,
-    }
-    for (i, &ch) in prefix.iter().enumerate() {
-        if core::ptr::read(base.add(offset + i)) != ch {
-            return false;
-        }
-    }
-    true
-}
-
 /// Align `v` up to a 4-byte boundary, or `None` on overflow.
 ///
 /// The input is an untrusted `prop_len`/name length straight out of the
@@ -420,83 +331,14 @@ fn align4_checked(v: usize) -> Option<usize> {
     v.checked_add(3).map(|x| x & !3)
 }
 
-// ---------------------------------------------------------------
-// Header parser
-// ---------------------------------------------------------------
-
-unsafe fn parse_header(base: *const u8) -> Option<FdtHeader> {
-    let magic = read_be32(base, 0);
-    if magic != FDT_MAGIC {
-        return None;
-    }
-    Some(FdtHeader {
-        magic,
-        totalsize: read_be32(base, 4),
-        off_dt_struct: read_be32(base, 8),
-        off_dt_strings: read_be32(base, 12),
-        _off_mem_rsvmap: read_be32(base, 16),
-        version: read_be32(base, 20),
-        _last_comp_version: read_be32(base, 24),
-        _boot_cpuid_phys: read_be32(base, 28),
-        size_dt_strings: read_be32(base, 32),
-        _size_dt_struct: read_be32(base, 36),
-    })
-}
-
-/// Where the blocks of a blob are. Every later bound is one of these.
-struct Extents {
-    struct_off: usize,
-    strings_off: usize,
-    strings_end: usize,
-    totalsize: usize,
-}
-
-/// The extents a header declares, `None` for a null pointer, a version before 16 or a block outside the blob.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-unsafe fn checked_extents(ptr: *const u8) -> Option<Extents> {
-    if ptr.is_null() {
-        return None;
-    }
-    let hdr = parse_header(ptr)?;
-    let totalsize = hdr.totalsize as usize;
-    let struct_off = hdr.off_dt_struct as usize;
-    let strings_off = hdr.off_dt_strings as usize;
-    // Two `u32` can overflow a 32-bit `usize`. A strings block may end exactly at the last byte: dtc lays it out so.
-    let strings_end = strings_off.checked_add(hdr.size_dt_strings as usize)?;
-    let sound = hdr.version >= 16
-        && (FDT_HEADER_SIZE..=MAX_DTB_SIZE).contains(&totalsize)
-        && struct_off < totalsize
-        && strings_end <= totalsize;
-    sound.then_some(Extents { struct_off, strings_off, strings_end, totalsize })
-}
-
-// ---------------------------------------------------------------
-// Structure-block walker
-// ---------------------------------------------------------------
-
 /// Internal state kept while walking the structure block.
-struct Walker {
-    /// Pointer to the beginning of the DTB blob.
-    base: *const u8,
-    /// Offset of the structure block relative to `base`.
-    struct_off: usize,
-    /// Offset of the strings block relative to `base`.
-    strings_off: usize,
-    /// Upper bound for the strings block.
-    strings_end: usize,
-    /// Total size of the DTB blob (safety bound).
-    totalsize: usize,
-    /// Current byte offset inside the structure block (relative to
-    /// `struct_off`).
-    cursor: usize,
+struct Walker<'a> {
+    c: TokCursor<'a>,
     /// The root opens at depth 1.
     depth: usize,
     info: DtbInfo,
 
     // These flags remain set in descendants. Match the depth to read a node's own properties.
-    in_memory: bool,
     in_cpus: bool,
     in_cpu_child: bool,
     /// [`isa_bits`] of the ISA properties of the `cpu@` node being read.
@@ -573,11 +415,6 @@ struct Walker {
     /// [`dtb_pci_host`]'s per-node scratch and result.
     pci: PciScratch,
     pci_host: Option<PciHost>,
-
-    #[cfg(not(target_arch = "riscv64"))]
-    con: ConsoleScratch,
-    #[cfg(not(target_arch = "riscv64"))]
-    pl011: Option<Pl011Irq>,
 }
 
 /// Enabled CPUs beyond this many are counted, but their `reg` values are omitted.
@@ -589,24 +426,12 @@ fn smaller_blocks(shared: Option<[u32; 2]>, hart: [u32; 2]) -> [u32; 2] {
     shared.map_or(hart, |s| [s[0].min(hart[0]), s[1].min(hart[1])])
 }
 
-impl Walker {
-    /// Walk the blob at `ptr` to its end or to where it is malformed. A walk that stopped inside a `cpu@` node still
-    /// commits what it read of it.
-    ///
-    /// # Safety
-    /// Same precondition as [`dtb_parse`].
-    unsafe fn walked(ptr: *const u8) -> Option<Self> {
-        let Extents { struct_off, strings_off, strings_end, totalsize } = checked_extents(ptr)?;
-        let mut walker = Walker {
-            base: ptr,
-            struct_off,
-            strings_off,
-            strings_end,
-            totalsize,
-            cursor: 0,
+impl<'a> Walker<'a> {
+    fn new(c: TokCursor<'a>) -> Self {
+        Self {
+            c,
             depth: 0,
             info: DtbInfo::zeroed(),
-            in_memory: false,
             in_cpus: false,
             in_cpu_child: false,
             cpu_isa: None,
@@ -636,15 +461,7 @@ impl Walker {
             cbo_shared: None,
             pci: PciScratch::NEW,
             pci_host: None,
-            #[cfg(not(target_arch = "riscv64"))]
-            con: ConsoleScratch::NEW,
-            #[cfg(not(target_arch = "riscv64"))]
-            pl011: None,
-        };
-        walker.walk();
-        walker.commit_cpu_isa();
-        walker.commit_cbo_blocks();
-        Some(walker)
+        }
     }
 
     /// The `cpu@` node ends. A task may run on any CPU that runs at all, so the
@@ -673,105 +490,20 @@ impl Walker {
         [self.info.cboz_block_size, self.info.cbom_block_size] = shared;
     }
 
-    /// # Safety
-    /// The caller must establish `struct_off + cursor + 4 <= totalsize` without overflow.
-    #[inline]
-    unsafe fn next_u32(&mut self) -> u32 {
-        let off = self.struct_off + self.cursor;
-        self.cursor += 4;
-        read_be32(self.base, off)
-    }
-
-    /// Resolve a property name from the strings block.
-    ///
-    /// `nameoff` is an untrusted u32 from the blob, so the add is checked;
-    /// `strings_end` was clamped to `totalsize` in `dtb_parse`, and `streq`
-    /// re-checks the full `needle.len() + 1` window against it. The old
-    /// code guarded only the *first* byte, which let a property name sitting
-    /// at the tail of the strings block read past the end of the blob.
-    #[inline]
-    unsafe fn prop_name_eq(&self, nameoff: u32, needle: &[u8]) -> bool {
-        let off = match self.strings_off.checked_add(nameoff as usize) {
-            Some(v) => v,
-            None => return false,
-        };
-        if off >= self.strings_end {
-            return false;
-        }
-        streq(self.base, off, self.strings_end, needle)
-    }
-
-    /// Walk the entire structure block, populating `self.info`.
-    ///
-    /// Handlers return `false` to abort the walk when the blob turns out to
-    /// be truncated or malformed. Returning a value (rather than setting a
-    /// flag) means the compiler forces every call site to deal with it — a
-    /// missed abort here is an out-of-bounds read, not a wrong answer.
-    unsafe fn walk(&mut self) {
-        loop {
-            // Safety bound — the 4-byte token itself must lie entirely
-            // inside the blob. Checked adds because `struct_off` and
-            // `cursor` both derive from untrusted blob contents and a wrap
-            // would panic (= board reset) under `overflow-checks = true`.
-            let token_end = match self
-                .struct_off
-                .checked_add(self.cursor)
-                .and_then(|v| v.checked_add(4))
-            {
-                Some(v) => v,
-                None => break,
-            };
-            if token_end > self.totalsize {
-                break;
-            }
-
-            let token = self.next_u32();
-
-            let keep_walking = match token {
-                FDT_BEGIN_NODE => self.handle_begin_node(),
-                // Asymmetry is deliberate: handle_end_node only pops
-                // bookkeeping state and reads no blob memory, so it has no
-                // failure mode to report.
-                FDT_END_NODE => {
-                    self.handle_end_node();
-                    true
-                }
-                FDT_PROP => self.handle_prop(),
-                FDT_NOP => true, /* skip */
-                FDT_END => false,
-                _ => false, // malformed
-            };
-            if !keep_walking {
-                break;
+    /// Walk the structure block to its end or to where it is damaged, populating `self.info`.
+    fn walk(&mut self) {
+        while let Some(tok) = self.c.next() {
+            match tok {
+                Tok::Begin => self.handle_begin_node(),
+                Tok::End => self.handle_end_node(),
+                Tok::Prop(name, off, len) => self.handle_prop(name, off, len),
+                Tok::Nop => {}
             }
         }
     }
 
-    /// Returns `false` if the node name is unterminated inside the blob, in
-    /// which case the walk must stop.
-    unsafe fn handle_begin_node(&mut self) -> bool {
-        let name_off = match self.struct_off.checked_add(self.cursor) {
-            Some(v) => v,
-            None => return false,
-        };
-        // walk() only proved the 4-byte *token* is inside the blob; nothing
-        // says a NUL follows the name. A blob whose last token is
-        // FDT_BEGIN_NODE with an unterminated name would otherwise scan RAM
-        // until it happened to hit a zero byte. Bound the scan at
-        // `totalsize` — node names live in the structure block, so the blob
-        // bound applies here, NOT `strings_end`.
-        let name_len = match strlen_bounded(self.base, name_off, self.totalsize) {
-            Some(l) => l,
-            None => return false, // truncated blob — abandon the walk.
-        };
-        let step = match name_len.checked_add(1).and_then(align4_checked) {
-            Some(s) => s,
-            None => return false,
-        };
-        self.cursor = match self.cursor.checked_add(step) {
-            Some(c) => c,
-            None => return false,
-        };
+    fn handle_begin_node(&mut self) {
+        let name = self.c.node_name();
         self.depth += 1;
 
         // Push the parent's (address_cells, size_cells) so any override
@@ -780,24 +512,14 @@ impl Walker {
         if self.depth < self.cells_stack.len() {
             self.cells_stack[self.depth] = (self.address_cells, self.size_cells);
         }
-        #[cfg(not(target_arch = "riscv64"))]
-        self.con_begin();
         self.pci_begin();
 
-        let end = self.totalsize;
-
-        if self.depth == 2 {
-            if streq(self.base, name_off, end, b"memory")
-                || starts_with(self.base, name_off, end, b"memory@")
-            {
-                self.in_memory = true;
-            } else if streq(self.base, name_off, end, b"cpus") {
-                self.in_cpus = true;
-            }
+        if self.depth == 2 && name == b"cpus" {
+            self.in_cpus = true;
         }
 
         if self.depth == 3 && self.in_cpus {
-            if starts_with(self.base, name_off, end, b"cpu@") {
+            if name.starts_with(b"cpu@") {
                 self.in_cpu_child = true;
                 self.cbo_blocks = [0; 2];
                 self.info.num_cpus += 1;
@@ -808,18 +530,14 @@ impl Walker {
 
         // UART / serial can appear at any depth.
         if !self.in_uart {
-            if starts_with(self.base, name_off, end, b"serial")
-                || starts_with(self.base, name_off, end, b"uart")
-            {
+            if name.starts_with(b"serial") || name.starts_with(b"uart") {
                 self.in_uart = true;
                 self.uart_depth = self.depth;
             }
         }
 
         if !self.in_intc {
-            if starts_with(self.base, name_off, end, b"interrupt-controller")
-                || starts_with(self.base, name_off, end, b"plic")
-            {
+            if name.starts_with(b"interrupt-controller") || name.starts_with(b"plic") {
                 self.in_intc = true;
                 self.intc_depth = self.depth;
                 self.aia_kind = 0;
@@ -831,16 +549,11 @@ impl Walker {
                 self.intc_is_plic = false;
             }
         }
-
-        true
     }
 
-    unsafe fn handle_end_node(&mut self) {
-        #[cfg(not(target_arch = "riscv64"))]
-        self.con_end();
+    fn handle_end_node(&mut self) {
         self.pci_end();
         if self.depth == 2 {
-            self.in_memory = false;
             self.in_cpus = false;
         }
         if self.depth == 3 {
@@ -887,186 +600,137 @@ impl Walker {
         }
     }
 
-    /// Returns `false` if the property header or payload runs past the end
-    /// of the blob, in which case the walk must stop.
-    unsafe fn handle_prop(&mut self) -> bool {
-        // walk() validated only the 4-byte FDT_PROP token. The property
-        // header is two MORE big-endian u32 (len, nameoff) — 8 bytes that
-        // used to be read with no bound at all, so a blob whose final token
-        // was FDT_PROP read 8 bytes past the end regardless of how well the
-        // header offsets checked out.
-        let hdr_off = match self.struct_off.checked_add(self.cursor) {
-            Some(v) => v,
-            None => return false,
-        };
-        match hdr_off.checked_add(8) {
-            Some(e) if e <= self.totalsize => {}
-            _ => return false,
-        }
-
-        let prop_len = self.next_u32() as usize;
-        let nameoff = self.next_u32();
-        let data_off = hdr_off + 8; // == struct_off + cursor, already bounded
-
-        // `prop_len` is an untrusted u32: bound the whole payload ONCE here
-        // so every reader below (the `compatible` copy, the cells reads,
-        // parse_mem_reg, read_addr) is operating inside the blob by
-        // construction. Without this, `#address-cells` alone would read 4
-        // bytes at an entirely unchecked `data_off`.
-        let data_end = match data_off.checked_add(prop_len) {
-            Some(v) => v,
-            None => return false,
-        };
-        if data_end > self.totalsize {
-            return false;
-        }
-
-        let step = match align4_checked(prop_len) {
-            Some(s) => s,
-            None => return false,
-        };
-        self.cursor = match self.cursor.checked_add(step) {
-            Some(c) => c,
-            None => return false,
-        };
-
-        #[cfg(not(target_arch = "riscv64"))]
-        self.con_prop(nameoff, data_off, prop_len);
+    fn handle_prop(&mut self, nameoff: u32, data_off: usize, prop_len: usize) {
+        let prop = self.c.bytes(data_off, prop_len);
         self.pci_prop(nameoff, data_off, prop_len);
 
         if self.depth == 1
-            && !self.in_memory
             && !self.in_cpus
-            && self.prop_name_eq(nameoff, b"compatible")
+            && self.c.name_is(nameoff, b"compatible")
         {
             let copy_len = if prop_len < 64 { prop_len } else { 63 };
-            for i in 0..copy_len {
-                self.info.compatible[i] = core::ptr::read(self.base.add(data_off + i));
-            }
+            self.info.compatible[..copy_len].copy_from_slice(&prop[..copy_len]);
             self.info.compatible[copy_len] = 0;
-            return true;
+            return;
         }
 
-        if self.prop_name_eq(nameoff, b"#address-cells") && prop_len == 4 {
-            self.address_cells = read_be32(self.base, data_off);
+        if self.c.name_is(nameoff, b"#address-cells") && prop_len == 4 {
+            self.address_cells = self.c.be32(data_off, 0);
         }
-        if self.prop_name_eq(nameoff, b"#size-cells") && prop_len == 4 {
-            self.size_cells = read_be32(self.base, data_off);
-        }
-
-        if self.in_memory && self.depth == 2 && self.prop_name_eq(nameoff, b"reg") {
-            self.parse_mem_reg(data_off, prop_len);
-            return true;
+        if self.c.name_is(nameoff, b"#size-cells") && prop_len == 4 {
+            self.size_cells = self.c.be32(data_off, 0);
         }
 
         if ((self.depth == 2 && self.in_cpus) || (self.depth == 3 && self.in_cpu_child))
-            && self.prop_name_eq(nameoff, b"timebase-frequency")
+            && self.c.name_is(nameoff, b"timebase-frequency")
         {
-            if prop_len == 4 {
-                self.info.timer_freq = read_be32(self.base, data_off) as u64;
-            } else if prop_len == 8 {
-                self.info.timer_freq = read_be64(self.base, data_off);
+            let hz = match prop_len {
+                4 => u64::from(self.c.be32(data_off, 0)),
+                8 => self.c.be64(data_off),
+                _ => return,
+            };
+            // `/cpus` comes first: a node's properties precede its children.
+            if self.info.timer_freq == 0 {
+                self.info.timer_freq = hz;
+            } else if hz != self.info.timer_freq {
+                self.info.timer_freq_differs = true;
             }
-            return true;
+            return;
         }
 
         if self.depth == 3 && self.in_cpu_child {
-            let isa = self.prop_name_eq(nameoff, b"riscv,isa");
-            let list = !isa && self.prop_name_eq(nameoff, b"riscv,isa-extensions");
+            let isa = self.c.name_is(nameoff, b"riscv,isa");
+            let list = !isa && self.c.name_is(nameoff, b"riscv,isa-extensions");
             if isa || list {
-                // In the blob by construction: `data_end <= totalsize` above.
-                let prop = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
                 self.cpu_isa = Some(self.cpu_isa.unwrap_or(0) | isa_bits(prop, list));
-                return true;
+                // One hart that starts with the update off is enough: never intersected.
+                self.info.isa_svade |= isa_prop_has_token(prop, list, b"svade");
+                return;
             }
         }
         if self.depth == 3 && self.in_cpu_child && prop_len == 4 {
             for (i, name) in [b"riscv,cboz-block-size", b"riscv,cbom-block-size"].into_iter().enumerate() {
-                if self.prop_name_eq(nameoff, name) {
-                    self.cbo_blocks[i] = read_be32(self.base, data_off);
-                    return true;
+                if self.c.name_is(nameoff, name) {
+                    self.cbo_blocks[i] = self.c.be32(data_off, 0);
+                    return;
                 }
             }
         }
 
-        if self.depth == 3 && self.in_cpu_child && self.prop_name_eq(nameoff, b"status") {
-            // In the blob by construction: `data_end <= totalsize` above.
-            let v = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
-            let v = v.split(|&b| b == 0).next().unwrap_or(&[]);
+        if self.depth == 3 && self.in_cpu_child && self.c.name_is(nameoff, b"status") {
+            let v = prop.split(|&b| b == 0).next().unwrap_or(&[]);
             if v != b"okay" && v != b"ok" {
                 self.cpu_disabled = true;
             }
-            return true;
+            return;
         }
 
         // CPU bindings specify one `reg` per node, so appending preserves document order.
         if self.depth == 3
             && self.in_cpu_child
             && self.cpu_reg_count < self.cpu_reg.len()
-            && self.prop_name_eq(nameoff, b"reg")
+            && self.c.name_is(nameoff, b"reg")
         {
             let ac = self.address_cells;
             if matches!(ac, 1 | 2) {
                 let cells = ac as usize;
                 if prop_len >= cells * 4 {
                     let val = if cells >= 2 {
-                        read_be64(self.base, data_off)
+                        self.c.be64(data_off)
                     } else {
-                        read_be32(self.base, data_off) as u64
+                        self.c.be32(data_off, 0) as u64
                     };
                     self.cpu_reg[self.cpu_reg_count] = val;
                     self.cpu_reg_count += 1;
                     self.cpu_reg_taken = true;
                 }
             }
-            return true;
+            return;
         }
 
         if self.in_uart
             && self.depth == self.uart_depth
             && self.info.uart_base == 0
-            && self.prop_name_eq(nameoff, b"reg")
+            && self.c.name_is(nameoff, b"reg")
         {
             self.info.uart_base = self.read_addr(data_off, prop_len);
-            return true;
+            return;
         }
 
         if self.in_intc
             && self.depth == self.intc_depth
-            && self.prop_name_eq(nameoff, b"reg")
+            && self.c.name_is(nameoff, b"reg")
         {
             self.aia_reg = self.read_addr(data_off, prop_len);
-            return true;
+            return;
         }
 
         if self.in_intc && self.depth == self.intc_depth {
-            if self.prop_name_eq(nameoff, b"compatible") {
-                let prop = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
+            if self.c.name_is(nameoff, b"compatible") {
                 if compatible_has(prop, b"riscv,aplic") {
                     self.aia_kind = 1;
                 } else if compatible_has(prop, b"riscv,imsics") {
                     self.aia_kind = 2;
                 }
-                self.intc_is_plic = compatible_has(prop, b"riscv,plic0")
-                    || compatible_has(prop, b"sifive,plic-1.0.0");
-                return true;
+                self.intc_is_plic = dt_interrupts::lists_any(prop, dt_interrupts::PLIC);
+                return;
             }
-            if self.prop_name_eq(nameoff, b"riscv,children") {
+            if self.c.name_is(nameoff, b"riscv,children") {
                 self.aia_has_children = true;
-                return true;
+                return;
             }
-            if (self.prop_name_eq(nameoff, b"riscv,num-sources")
-                || self.prop_name_eq(nameoff, b"riscv,num-ids"))
+            if (self.c.name_is(nameoff, b"riscv,num-sources")
+                || self.c.name_is(nameoff, b"riscv,num-ids"))
                 && prop_len == 4
             {
-                self.aia_num_field = read_be32(self.base, data_off);
-                return true;
+                self.aia_num_field = self.c.be32(data_off, 0);
+                return;
             }
-            if self.prop_name_eq(nameoff, b"riscv,guest-index-bits") && prop_len == 4 {
-                self.aia_guest_bits = read_be32(self.base, data_off);
-                return true;
+            if self.c.name_is(nameoff, b"riscv,guest-index-bits") && prop_len == 4 {
+                self.aia_guest_bits = self.c.be32(data_off, 0);
+                return;
             }
-            if self.prop_name_eq(nameoff, b"interrupts-extended") {
+            if self.c.name_is(nameoff, b"interrupts-extended") {
                 // Pairs of (phandle, cause) cells, 8 bytes each — every
                 // `riscv,cpu-intc` node this crate has ever seen declares
                 // `#interrupt-cells = <1>`, so each entry is exactly one
@@ -1077,49 +741,20 @@ impl Walker {
                 // requires every hart's entry to name the same cause.
                 let mut off = 0usize;
                 while off + 8 <= prop_len {
-                    let cause = read_be32(self.base, data_off + off + 4);
+                    let cause = self.c.be32(data_off + off, 1);
                     if cause == 9 {
                         self.aia_s_ext = true;
                         break;
                     }
                     off += 8;
                 }
-                return true;
+                return;
             }
         }
-
-        true
-    }
-
-    /// Only one- and two-cell fields have decoders. Validate both widths before sizing
-    /// the entry so the bounds check covers every byte those decoders read.
-    unsafe fn parse_mem_reg(&mut self, data_off: usize, prop_len: usize) {
-        let ac = self.address_cells;
-        let sc = self.size_cells;
-        if !matches!(ac, 1 | 2) || !matches!(sc, 1 | 2) {
-            return;
-        }
-        let entry_bytes = (ac as usize + sc as usize) * 4;
-        if prop_len < entry_bytes {
-            return;
-        }
-        let base = if ac == 2 {
-            read_be64(self.base, data_off) as usize
-        } else {
-            read_be32(self.base, data_off) as usize
-        };
-        let size_off = data_off + ac as usize * 4;
-        let size = if sc == 2 {
-            read_be64(self.base, size_off) as usize
-        } else {
-            read_be32(self.base, size_off) as usize
-        };
-        self.info.mem_base = base;
-        self.info.mem_size = size;
     }
 
     /// Zero if the first address is truncated or its cell width is unsupported.
-    unsafe fn read_addr(&self, data_off: usize, prop_len: usize) -> usize {
+    fn read_addr(&self, data_off: usize, prop_len: usize) -> usize {
         let ac = self.address_cells;
         if !matches!(ac, 1 | 2) {
             return 0;
@@ -1129,16 +764,15 @@ impl Walker {
             return 0;
         }
         if ac == 2 {
-            read_be64(self.base, data_off) as usize
+            self.c.be64(data_off) as usize
         } else {
-            read_be32(self.base, data_off) as usize
+            self.c.be32(data_off, 0) as usize
         }
     }
 
     // -- PCI host bridge ([`dtb_pci_host`]) --
     //
-    // Same buffering as the PL011 scratch below: a node's properties all
-    // precede its first child, so the node is complete at its first child's
+    // A node's properties all precede its first child, so the node is complete at its first child's
     // FDT_BEGIN_NODE or at its own FDT_END_NODE. `reg` is decoded with the
     // PARENT's cells (captured when the node opens, before the node's own
     // `#address-cells = <3>` can change `self.address_cells`); `ranges`
@@ -1169,119 +803,40 @@ impl Walker {
         if c.depth == 0 || !c.is_ecam || self.pci_host.is_some() {
             return;
         }
-        // SAFETY (both slices): `handle_prop` bounded every property payload
-        // to the blob before `pci_prop` recorded its offset and length.
-        let reg = unsafe { core::slice::from_raw_parts(self.base.add(c.reg_off), c.reg_len) };
+        let reg = self.c.bytes(c.reg_off, c.reg_len);
         let Some((ecam_base, ecam_size)) = decode_reg_first(reg, c.parent_ac, c.parent_sc) else {
             return;
         };
-        let ranges = unsafe { core::slice::from_raw_parts(self.base.add(c.ranges_off), c.ranges_len) };
+        let ranges = self.c.bytes(c.ranges_off, c.ranges_len);
         let r = decode_pci_ranges(ranges, c.own_ac, c.parent_ac, c.own_sc);
-        let dma = unsafe { core::slice::from_raw_parts(self.base.add(c.dma_ranges_off), c.dma_ranges_len) };
+        let dma = self.c.bytes(c.dma_ranges_off, c.dma_ranges_len);
         let dma_mask = dma_ranges_limit(dma, c.own_ac, c.parent_ac, c.own_sc);
         self.pci_host = Some(PciHost { ecam_base, ecam_size, io: r.io, mem32: r.mem32, mem64: r.mem64, dma_mask });
     }
 
     /// Record this property if [`dtb_pci_host`] needs it. Never consumes it.
-    unsafe fn pci_prop(&mut self, nameoff: u32, data_off: usize, prop_len: usize) {
+    fn pci_prop(&mut self, nameoff: u32, data_off: usize, prop_len: usize) {
         if self.pci.depth != self.depth {
             return;
         }
-        if self.prop_name_eq(nameoff, b"compatible") {
-            let prop = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
+        if self.c.name_is(nameoff, b"compatible") {
+            let prop = self.c.bytes(data_off, prop_len);
             self.pci.is_ecam = compatible_has(prop, b"pci-host-ecam-generic");
-        } else if self.prop_name_eq(nameoff, b"reg") {
+        } else if self.c.name_is(nameoff, b"reg") {
             self.pci.reg_off = data_off;
             self.pci.reg_len = prop_len;
-        } else if self.prop_name_eq(nameoff, b"ranges") {
+        } else if self.c.name_is(nameoff, b"ranges") {
             self.pci.ranges_off = data_off;
             self.pci.ranges_len = prop_len;
-        } else if self.prop_name_eq(nameoff, b"dma-ranges") {
+        } else if self.c.name_is(nameoff, b"dma-ranges") {
             self.pci.dma_ranges_off = data_off;
             self.pci.dma_ranges_len = prop_len;
-        } else if self.prop_name_eq(nameoff, b"#address-cells") && prop_len == 4 {
-            self.pci.own_ac = read_be32(self.base, data_off);
-        } else if self.prop_name_eq(nameoff, b"#size-cells") && prop_len == 4 {
-            self.pci.own_sc = read_be32(self.base, data_off);
+        } else if self.c.name_is(nameoff, b"#address-cells") && prop_len == 4 {
+            self.pci.own_ac = self.c.be32(data_off, 0);
+        } else if self.c.name_is(nameoff, b"#size-cells") && prop_len == 4 {
+            self.pci.own_sc = self.c.be32(data_off, 0);
         }
     }
-
-    // -- PL011 console interrupt ([`dtb_pl011_irq`]) --
-    //
-    // A node's properties all come before its first child node (FDT
-    // structure block rule), so the node whose properties were being
-    // buffered is complete at the next FDT_BEGIN_NODE (its first child) or
-    // at its own FDT_END_NODE, whichever comes first. Both commit.
-
-    /// Called right after `depth` was incremented for a new node.
-    #[cfg(not(target_arch = "riscv64"))]
-    fn con_begin(&mut self) {
-        self.con_commit();
-        self.con = ConsoleScratch { depth: self.depth, ..ConsoleScratch::NEW };
-    }
-
-    /// Called at FDT_END_NODE, before `depth` is decremented.
-    #[cfg(not(target_arch = "riscv64"))]
-    fn con_end(&mut self) {
-        if self.con.depth == self.depth {
-            self.con_commit();
-        }
-    }
-
-    #[cfg(not(target_arch = "riscv64"))]
-    fn con_commit(&mut self) {
-        let c = self.con;
-        self.con = ConsoleScratch::NEW;
-        if c.depth == 0 || !c.is_pl011 || c.base == 0 || self.pl011.is_some() {
-            return;
-        }
-        if let Some(irq) = decode_gic_spi(c.cells) {
-            self.pl011 = Some(Pl011Irq { base: c.base, intid: irq.0, edge: irq.1 });
-        }
-    }
-
-    /// Record this property if it is one [`dtb_pl011_irq`] needs. Never
-    /// consumes it: the other extractors still see every property.
-    #[cfg(not(target_arch = "riscv64"))]
-    unsafe fn con_prop(&mut self, nameoff: u32, data_off: usize, prop_len: usize) {
-        if self.con.depth != self.depth {
-            return;
-        }
-        if self.prop_name_eq(nameoff, b"compatible") {
-            let prop = core::slice::from_raw_parts(self.base.add(data_off), prop_len);
-            self.con.is_pl011 = compatible_has(prop, b"arm,pl011");
-        } else if self.prop_name_eq(nameoff, b"reg") {
-            self.con.base = self.read_addr(data_off, prop_len);
-        } else if self.prop_name_eq(nameoff, b"interrupts") {
-            // Exactly one 3-cell GIC specifier. Any other length is either
-            // a different interrupt parent (#interrupt-cells != 3) or more
-            // than one line; neither is something to guess at.
-            self.con.cells = if prop_len == 12 {
-                Some([
-                    read_be32(self.base, data_off),
-                    read_be32(self.base, data_off + 4),
-                    read_be32(self.base, data_off + 8),
-                ])
-            } else {
-                None
-            };
-        }
-    }
-}
-
-/// Per-node scratch for [`dtb_pl011_irq`]. `depth == 0` means "no node".
-#[cfg(not(target_arch = "riscv64"))]
-#[derive(Clone, Copy)]
-struct ConsoleScratch {
-    depth: usize,
-    is_pl011: bool,
-    base: usize,
-    cells: Option<[u32; 3]>,
-}
-
-#[cfg(not(target_arch = "riscv64"))]
-impl ConsoleScratch {
-    const NEW: Self = Self { depth: 0, is_pl011: false, base: 0, cells: None };
 }
 
 /// Per-node scratch for [`dtb_pci_host`]. `depth == 0` means "no node".
@@ -1493,10 +1048,10 @@ pub fn dma_ranges_window(ranges: &[u8], child_ac: u32, parent_ac: u32, size_cell
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_pci_host(ptr: *const u8) -> Option<PciHost> {
-    // SAFETY: the caller's contract.
-    let mut walker = unsafe { Walker::walked(ptr) }?;
-    // As `dtb_pl011_irq`: a walk that stopped inside the node still commits
-    // what it read in full.
+    // SAFETY: the caller's precondition.
+    let mut walker = Walker::new(unsafe { TokCursor::new(ptr) }?);
+    walker.walk();
+    // A walk that stopped inside the node still commits what it read in full.
     walker.pci_commit();
     walker.pci_host
 }
@@ -1504,13 +1059,16 @@ pub unsafe fn dtb_pci_host(ptr: *const u8) -> Option<PciHost> {
 /// A PL011's interrupt as its DTB node describes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pl011Irq {
-    /// The node's `reg` address (first cell group).
+    /// The CPU's address of its registers.
     pub base: usize,
     /// GIC INTID: `32 + n` for the specifier `<GIC_SPI n flags>`.
     pub intid: u32,
     /// Edge-triggered (`flags & 0xf` is 1 or 2); level otherwise (4 or 8).
     pub edge: bool,
 }
+
+/// INTIDs from 1020 on are special.
+pub(crate) const GIC_SPI_MAX: u32 = 987;
 
 /// Decode one 3-cell GICv3 interrupt specifier (`arm,gic-v3` binding:
 /// `<type number flags>`) into `(INTID, edge)`. Only SPIs (type 0) are
@@ -1520,7 +1078,7 @@ pub struct Pl011Irq {
 /// one of the four values the binding defines.
 pub fn decode_gic_spi(cells: Option<[u32; 3]>) -> Option<(u32, bool)> {
     let [ty, num, flags] = cells?;
-    if ty != 0 || num > 987 {
+    if ty != 0 || num > GIC_SPI_MAX {
         return None;
     }
     let edge = match flags & 0xf {
@@ -1544,60 +1102,110 @@ pub fn decode_gic_ppi(len: usize, cells: [u32; 3]) -> Option<u32> {
     Some(16 + num)
 }
 
-/// The PMU's overflow interrupt (a GIC PPI INTID) from the first enabled
-/// node whose `compatible` names an Arm PMU (`arm,armv8-pmuv3`, or an
-/// `arm,cortex-*-pmu` / `arm,neoverse-*-pmu` core binding), when
-/// [`decode_gic_ppi`] accepts its `interrupts`; `None` otherwise (no such
-/// node, an SPI-wired PMU, a non-GIC parent such as the Raspberry Pi 3's
-/// local interrupt controller).
+/// A line each CPU has its own of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuLine {
+    /// The PMU's overflow: `arm,armv8-pmuv3`, or an `arm,<core>-pmu` binding.
+    Pmu,
+    /// The EL1 virtual timer: `arm,armv8-timer`, `arm,armv7-timer`.
+    VirtTimer,
+}
+
+/// Where a [`CpuLine`] is wired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineId {
+    /// A GIC PPI, as its INTID.
+    Ppi(u32),
+    /// A source of the `brcm,bcm2836-l1-intc`, which has no INTIDs.
+    Local(u32),
+}
+
+impl CpuLine {
+    fn is(self, compatible: &[u8]) -> bool {
+        match self {
+            CpuLine::Pmu => is_arm_pmu(compatible),
+            CpuLine::VirtTimer => compatible_has(compatible, b"arm,armv8-timer") || compatible_has(compatible, b"arm,armv7-timer"),
+        }
+    }
+
+    /// The line in a node's `interrupts` of `cells` cells each. The timer's is the one `interrupt-names` calls `virt`, or
+    /// the binding's third (`arm,arch_timer`: secure, non-secure, virtual, hypervisor).
+    fn line(self, interrupts: &[u8], names: Option<&[u8]>, cells: usize) -> Option<LineId> {
+        let entry = cells * 4;
+        let i = match (self, names) {
+            (CpuLine::Pmu, _) => 0,
+            // A timer has five lines at most: more are the cells of another controller.
+            (CpuLine::VirtTimer, _) if interrupts.len() > 5 * entry => return None,
+            (CpuLine::VirtTimer, Some(n)) => n.split(|&b| b == 0).position(|s| s == b"virt")?,
+            (CpuLine::VirtTimer, None) => 2,
+        };
+        let line = interrupts.get(i * entry..(i + 1) * entry).filter(|_| interrupts.len() % entry == 0)?;
+        let cell = |k: usize| u32::from_be_bytes([line[4 * k], line[4 * k + 1], line[4 * k + 2], line[4 * k + 3]]);
+        match cells {
+            2 => Some(LineId::Local(cell(0))),
+            3 => decode_gic_ppi(entry, [cell(0), cell(1), cell(2)]).map(LineId::Ppi),
+            _ => None,
+        }
+    }
+}
+
+/// Where the tree wires `what`, from the first enabled node that says. `cells` is the `#interrupt-cells` of the controller
+/// the boot drives: 3 for a GIC, 2 for the BCM2836's. `None`: no such node, a line that is no PPI, or one that goes to another
+/// controller.
 ///
 /// # Safety
 /// Same precondition as [`dtb_parse`].
-#[cfg(not(target_arch = "riscv64"))]
-pub unsafe fn dtb_pmu_ppi(ptr: *const u8) -> Option<u32> {
-    let mut c = unsafe { TokCursor::new(ptr) }?;
-    // Per open node: names an Arm PMU, disabled, the `interrupts` property.
-    let mut st = [(false, false, 0usize, 0usize); IRQ_SCAN_DEPTH];
+pub unsafe fn dtb_cpu_line(ptr: *const u8, what: CpuLine, cells: usize) -> Option<LineId> {
+    #[derive(Clone, Copy, Default)]
+    struct Node {
+        named: bool,
+        disabled: bool,
+        lines: (usize, usize),
+        names: Option<(usize, usize)>,
+        level: Level,
+    }
+    let chip = if cells == 2 { Chip::Bcm2836Local } else { Chip::Gic };
+    // SAFETY: the caller's precondition.
+    let blob = unsafe { blob_at(ptr) }?;
+    let (controllers, mut c) = (Controllers::find(blob), TokCursor::open(blob)?);
+    let mut st = [Node::default(); IRQ_SCAN_DEPTH];
     let mut depth = 0usize;
     loop {
-        match unsafe { c.next() } {
-            Some(Tok::Begin) => {
+        let at = c.cursor as u32;
+        match c.next()? {
+            Tok::Begin => {
                 depth += 1;
-                if depth >= IRQ_SCAN_DEPTH {
-                    return None;
-                }
-                st[depth] = (false, false, 0, 0);
+                *st.get_mut(depth)? = Node { level: Level { at, ..Level::default() }, ..Node::default() };
             }
-            Some(Tok::End) => {
-                if depth == 0 {
-                    return None;
-                }
-                let (pmu, disabled, ioff, ilen) = st[depth];
-                if pmu && !disabled && ilen >= 12 {
-                    let cells = unsafe { [c.be32(ioff, 0), c.be32(ioff, 1), c.be32(ioff, 2)] };
-                    if let Some(intid) = decode_gic_ppi(ilen, cells) {
-                        return Some(intid);
+            Tok::End => {
+                let n = st[depth];
+                let parent = || parent_of(st[..=depth].iter().skip(1).map(|n| n.level));
+                if n.named && !n.disabled && controllers.is(parent(), chip) {
+                    let (lines, names) = (c.bytes(n.lines.0, n.lines.1), n.names.map(|(off, len)| c.bytes(off, len)));
+                    let line = what.line(lines, names, cells);
+                    if line.is_some() {
+                        return line;
                     }
                 }
-                depth -= 1;
+                depth = depth.checked_sub(1)?;
             }
-            Some(Tok::Prop(name, off, len)) => {
-                if depth == 0 || depth >= IRQ_SCAN_DEPTH {
-                    continue;
-                }
-                unsafe {
-                    if c.name_is(name, b"compatible") {
-                        st[depth].0 = is_arm_pmu(c.bytes(off, len));
-                    } else if c.name_is(name, b"status") {
-                        st[depth].1 = !compatible_has(c.bytes(off, len), b"okay");
-                    } else if c.name_is(name, b"interrupts") {
-                        st[depth].2 = off;
-                        st[depth].3 = len;
-                    }
+            Tok::Prop(name, off, len) => {
+                let n = &mut st[depth];
+                if c.name_is(name, b"compatible") {
+                    n.named = what.is(c.bytes(off, len));
+                } else if c.name_is(name, b"status") {
+                    n.disabled = !compatible_has(c.bytes(off, len), b"okay");
+                } else if c.name_is(name, b"interrupts") {
+                    n.lines = (off, len);
+                } else if c.name_is(name, b"interrupt-names") {
+                    n.names = Some((off, len));
+                } else if c.name_is(name, b"interrupt-parent") {
+                    n.level.parent = Some(if len == 4 { c.be32(off, 0) } else { 0 });
+                } else if c.name_is(name, b"#interrupt-cells") {
+                    n.level.controls = true;
                 }
             }
-            Some(Tok::Nop) => {}
-            None => return None,
+            Tok::Nop => {}
         }
     }
 }
@@ -1689,103 +1297,8 @@ pub const fn decode_trigger_flags(flags: u32) -> Option<bool> {
 /// scan with what was decoded so far.
 const IRQ_SCAN_DEPTH: usize = 16;
 
-/// One structure-block token, bounds-checked against the blob.
-enum Tok {
-    Begin,
-    End,
-    /// `(name offset into the strings block, payload offset, payload length)`.
-    Prop(u32, usize, usize),
-    Nop,
-}
-
-/// A bounded cursor over the structure block: every read is proved inside
-/// `totalsize` with checked arithmetic first (the same discipline as
-/// `Walker::walk`), and anything malformed ends the scan (`None`).
-struct TokCursor {
-    base: *const u8,
-    struct_off: usize,
-    strings_off: usize,
-    strings_end: usize,
-    totalsize: usize,
-    cursor: usize,
-    /// Where the name of the node `next` opened last starts, and its length.
-    name_off: usize,
-    name_len: usize,
-}
-
-impl TokCursor {
-    unsafe fn new(ptr: *const u8) -> Option<Self> {
-        let Extents { struct_off, strings_off, strings_end, totalsize } = unsafe { checked_extents(ptr) }?;
-        Some(Self { base: ptr, struct_off, strings_off, strings_end, totalsize, cursor: 0, name_off: 0, name_len: 0 })
-    }
-
-    fn rewind(&mut self) {
-        self.cursor = 0;
-    }
-
-    /// The u32 at `cursor`, advancing past it; `None` if it is not inside the blob.
-    unsafe fn u32_at_cursor(&mut self) -> Option<u32> {
-        let off = self.struct_off.checked_add(self.cursor)?;
-        if off.checked_add(4)? > self.totalsize {
-            return None;
-        }
-        self.cursor += 4;
-        Some(unsafe { read_be32(self.base, off) })
-    }
-
-    unsafe fn next(&mut self) -> Option<Tok> {
-        match unsafe { self.u32_at_cursor() }? {
-            FDT_BEGIN_NODE => {
-                let name_off = self.struct_off.checked_add(self.cursor)?;
-                let len = unsafe { strlen_bounded(self.base, name_off, self.totalsize) }?;
-                let step = align4_checked(len.checked_add(1)?)?;
-                self.cursor = self.cursor.checked_add(step)?;
-                self.name_off = name_off;
-                self.name_len = len;
-                Some(Tok::Begin)
-            }
-            FDT_END_NODE => Some(Tok::End),
-            FDT_PROP => {
-                let len = unsafe { self.u32_at_cursor() }? as usize;
-                let nameoff = unsafe { self.u32_at_cursor() }?;
-                let data_off = self.struct_off.checked_add(self.cursor)?;
-                if data_off.checked_add(len)? > self.totalsize {
-                    return None;
-                }
-                self.cursor = self.cursor.checked_add(align4_checked(len)?)?;
-                Some(Tok::Prop(nameoff, data_off, len))
-            }
-            FDT_NOP => Some(Tok::Nop),
-            _ => None, // FDT_END or malformed
-        }
-    }
-
-    /// The name of the node the last `Tok::Begin` opened (no NUL).
-    unsafe fn node_name(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.base.add(self.name_off), self.name_len) }
-    }
-
-    unsafe fn name_is(&self, nameoff: u32, needle: &[u8]) -> bool {
-        match self.strings_off.checked_add(nameoff as usize) {
-            Some(off) if off < self.strings_end => unsafe {
-                streq(self.base, off, self.strings_end, needle)
-            },
-            _ => false,
-        }
-    }
-
-    unsafe fn be32(&self, data_off: usize, index: usize) -> u32 {
-        unsafe { read_be32(self.base, data_off + 4 * index) }
-    }
-
-    unsafe fn bytes(&self, data_off: usize, len: usize) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.base.add(data_off), len) }
-    }
-}
-
 /// The trigger type of every line `ctrl` receives, from the `interrupts`
-/// properties of the nodes whose effective `interrupt-parent` (their own, or
-/// the nearest ancestor's) is that controller. `None` for a blob this cannot
+/// properties of the nodes whose interrupt parent is that controller. `None` for a blob this cannot
 /// read or one without that controller.
 ///
 /// Two passes over the structure block. The first finds the controller: a
@@ -1794,7 +1307,7 @@ impl TokCursor {
 /// `riscv,children`), its `phandle` and `#interrupt-cells` (3 for the GIC, 2
 /// for the APLIC; anything else is refused). The second decodes. A node's
 /// properties precede its subnodes in an FDT, so a child inherits its
-/// parent's final `interrupt-parent`; within one node `interrupt-parent` may
+/// parent's; within one node `interrupt-parent` may
 /// follow `interrupts` (QEMU's riscv64 `virt` writes it after), so each
 /// node's `interrupts` is decoded at its end. `interrupts-extended` is not
 /// read. A specifier with an undefined trigger nibble is skipped.
@@ -1809,33 +1322,33 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
 
     // Pass 1: the controller's phandle and #interrupt-cells.
     let (want, not_if): (&[&[u8]], &[u8]) = match ctrl {
-        IrqController::GicV3 => (&[b"arm,gic-v3".as_slice()], b""),
-        IrqController::GicV2 => (&[b"arm,gic-400".as_slice(), b"arm,cortex-a15-gic"], b""),
-        IrqController::AplicS => (&[b"riscv,aplic".as_slice()], b"riscv,children"),
+        IrqController::GicV3 => (dt_interrupts::GICV3, b""),
+        IrqController::GicV2 => (dt_interrupts::GICV2, b""),
+        IrqController::AplicS => (dt_interrupts::APLIC, b"riscv,children"),
     };
-    let (mut phandle, mut cells) = (0u32, 0u32);
+    let (mut phandle, mut cells, mut home) = (0u32, 0u32, 0u32);
     {
-        // Per open node: (is controller, compatible matches, excluded, phandle, cells).
-        let mut st = [(false, false, false, 0u32, 0u32); IRQ_SCAN_DEPTH];
+        // Per open node: (is controller, compatible matches, excluded, phandle, cells, offset).
+        let mut st = [(false, false, false, 0u32, 0u32, 0u32); IRQ_SCAN_DEPTH];
         let mut depth = 0usize;
         loop {
-            match unsafe { c.next() } {
+            let at = c.cursor as u32;
+            match c.next() {
                 Some(Tok::Begin) => {
                     depth += 1;
                     if depth >= IRQ_SCAN_DEPTH {
                         break;
                     }
-                    st[depth] = (false, false, false, 0, 0);
+                    st[depth] = (false, false, false, 0, 0, at);
                 }
                 Some(Tok::End) => {
                     if depth == 0 {
                         break;
                     }
                     if depth < IRQ_SCAN_DEPTH {
-                        let (ic, compat, excluded, ph, ce) = st[depth];
+                        let (ic, compat, excluded, ph, ce, at) = st[depth];
                         if ic && compat && !excluded && ph != 0 && phandle == 0 {
-                            phandle = ph;
-                            cells = ce;
+                            (phandle, cells, home) = (ph, ce, at);
                         }
                     }
                     depth -= 1;
@@ -1845,18 +1358,16 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
                         continue;
                     }
                     let n = &mut st[depth];
-                    unsafe {
-                        if c.name_is(name, b"interrupt-controller") {
-                            n.0 = true;
-                        } else if c.name_is(name, b"compatible") {
-                            n.1 = want.iter().any(|w| compatible_has(c.bytes(off, len), w));
-                        } else if !not_if.is_empty() && c.name_is(name, not_if) {
-                            n.2 = true;
-                        } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
-                            n.3 = c.be32(off, 0);
-                        } else if len == 4 && c.name_is(name, b"#interrupt-cells") {
-                            n.4 = c.be32(off, 0);
-                        }
+                    if c.name_is(name, b"interrupt-controller") {
+                        n.0 = true;
+                    } else if c.name_is(name, b"compatible") {
+                        n.1 = dt_interrupts::lists_any(c.bytes(off, len), want);
+                    } else if !not_if.is_empty() && c.name_is(name, not_if) {
+                        n.2 = true;
+                    } else if len == 4 && (c.name_is(name, b"phandle") || c.name_is(name, b"linux,phandle")) {
+                        n.3 = c.be32(off, 0);
+                    } else if len == 4 && c.name_is(name, b"#interrupt-cells") {
+                        n.4 = c.be32(off, 0);
                     }
                 }
                 Some(Tok::Nop) => {}
@@ -1872,21 +1383,22 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
         return None;
     }
 
-    // Pass 2: decode every node whose effective interrupt-parent is it.
+    // Pass 2: decode every node whose interrupt parent is it.
     c.rewind();
     let mut out = IrqTriggers::EMPTY;
-    // Per open node: effective interrupt-parent, and its own `interrupts`.
-    let mut parent = [0u32; IRQ_SCAN_DEPTH];
+    // Per open node: what it says of its parent, and its own `interrupts`.
+    let mut levels = [Level::default(); IRQ_SCAN_DEPTH];
     let mut irqs = [(0usize, 0usize); IRQ_SCAN_DEPTH];
     let mut depth = 0usize;
     loop {
-        match unsafe { c.next() } {
+        let at = c.cursor as u32;
+        match c.next() {
             Some(Tok::Begin) => {
                 depth += 1;
                 if depth >= IRQ_SCAN_DEPTH {
                     break;
                 }
-                parent[depth] = parent[depth - 1];
+                levels[depth] = Level { at, ..Level::default() };
                 irqs[depth] = (0, 0);
             }
             Some(Tok::End) => {
@@ -1895,12 +1407,17 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
                 }
                 let (off, len) = irqs[depth];
                 let stride = 4 * cells as usize;
-                if len != 0 && parent[depth] == phandle && len % stride == 0 {
+                let ours = match parent_of(levels[1..=depth].iter().copied()) {
+                    Parent::Phandle(p) => p == phandle,
+                    Parent::Node(at) => at == home,
+                    Parent::Unsaid => false,
+                };
+                if len != 0 && ours && len % stride == 0 {
                     for i in 0..len / stride {
-                        let cell = |k: usize| unsafe { c.be32(off, i * cells as usize + k) };
+                        let cell = |k: usize| c.be32(off, i * cells as usize + k);
                         let decoded = match ctrl {
                             IrqController::GicV3 | IrqController::GicV2 => match (cell(0), cell(1)) {
-                                (0, num) if num <= 987 => {
+                                (0, num) if num <= GIC_SPI_MAX => {
                                     decode_trigger_flags(cell(2)).map(|e| (32 + num, e))
                                 }
                                 _ => None,
@@ -1920,12 +1437,12 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
                 if depth == 0 || depth >= IRQ_SCAN_DEPTH {
                     continue;
                 }
-                unsafe {
-                    if len == 4 && c.name_is(name, b"interrupt-parent") {
-                        parent[depth] = c.be32(off, 0);
-                    } else if c.name_is(name, b"interrupts") {
-                        irqs[depth] = (off, len);
-                    }
+                if c.name_is(name, b"interrupt-parent") {
+                    levels[depth].parent = Some(if len == 4 { c.be32(off, 0) } else { 0 });
+                } else if c.name_is(name, b"#interrupt-cells") {
+                    levels[depth].controls = true;
+                } else if c.name_is(name, b"interrupts") {
+                    irqs[depth] = (off, len);
                 }
             }
             Some(Tok::Nop) => {}
@@ -1954,9 +1471,17 @@ pub unsafe fn dtb_irq_triggers(ptr: *const u8, ctrl: IrqController) -> Option<Ir
 /// defensive against a hostile or truncated blob; this first 40 bytes is
 /// not, and cannot be.
 pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
-    let mut walker = Walker::walked(ptr)?;
+    // SAFETY: the caller's precondition.
+    let blob = unsafe { blob_at(ptr) }?;
+    let mut walker = Walker::new(TokCursor::open(blob)?);
+    walker.walk();
+    // A walk that stopped inside a `cpu@` node still commits what it read.
+    walker.commit_cpu_isa();
+    walker.commit_cbo_blocks();
     let isa = if walker.cpus_isa_seen { walker.cpus_isa } else { 0 };
     apply_isa(&mut walker.info, isa);
+    let (base, size) = dt_memory::ram_span(blob);
+    (walker.info.mem_base, walker.info.mem_size) = (base as usize, size as usize);
     Some(walker.info)
 }
 
@@ -1977,7 +1502,7 @@ pub unsafe fn dtb_parse(ptr: *const u8) -> Option<DtbInfo> {
 /// is known.
 pub unsafe fn dtb_cpu_regs(ptr: *const u8, out: &mut [u64]) -> Option<usize> {
     // SAFETY: the caller's contract.
-    let walker = unsafe { Walker::walked(ptr) }?;
+    let walker = unsafe { walk_cpus(ptr) }?;
     let n = walker.cpu_reg_count.min(out.len());
     out[..n].copy_from_slice(&walker.cpu_reg[..n]);
     Some(walker.cpu_reg_count)
@@ -2005,7 +1530,7 @@ impl DroppedHarts {
 pub unsafe fn dtb_drop_harts(ptr: *const u8, info: &mut DtbInfo, boot: u64, usable: impl Fn(&DtbInfo) -> bool) -> DroppedHarts {
     let mut out = DroppedHarts::NONE;
     // SAFETY: the caller's contract.
-    let Some(w) = (unsafe { Walker::walked(ptr) }) else { return out };
+    let Some(w) = (unsafe { walk_cpus(ptr) }) else { return out };
     let (mut shared, mut blocks) = (None, None);
     for ((&reg, &isa), &cbo) in w.cpu_reg.iter().zip(&w.cpu_isas).zip(&w.cpu_cbo_blocks).take(w.cpu_reg_count) {
         let mut hart = DtbInfo::zeroed();
@@ -2026,31 +1551,36 @@ pub unsafe fn dtb_drop_harts(ptr: *const u8, info: &mut DtbInfo, boot: u64, usab
     out
 }
 
-/// The first node whose `compatible` names `arm,pl011` and that carries a
-/// `reg` and exactly one 3-cell GIC SPI specifier in `interrupts`, or `None`
-/// (invalid header, no such node, or a specifier [`decode_gic_spi`]
-/// refuses).
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+unsafe fn walk_cpus<'a>(ptr: *const u8) -> Option<Walker<'a>> {
+    // SAFETY: the caller's precondition.
+    let mut walker = Walker::new(unsafe { TokCursor::new(ptr) }?);
+    walker.walk();
+    // A walk that stopped inside a `cpu@` node still commits what it read.
+    walker.commit_cpu_isa();
+    Some(walker)
+}
+
+/// The first enabled `arm,pl011` whose interrupt is an SPI of the machine's GIC with a trigger [`decode_gic_spi`] knows.
 ///
-/// Matched by `compatible`, not by node name: QEMU `virt` names the node
-/// `pl011@9000000`, which the `serial`/`uart` name match behind
-/// [`DtbInfo::uart_base`] never sees. The caller is expected to compare
-/// [`Pl011Irq::base`] with the UART it actually drives before wiring the
-/// line.
-///
-/// A new function, not a [`DtbInfo`] field, for the reason [`dtb_cpu_regs`]
-/// gives; not built for riscv64, which has no PL011.
+/// Matched by `compatible`: QEMU `virt` names the node `pl011@9000000`, which the `serial`/`uart` name match behind
+/// [`DtbInfo::uart_base`] never sees. The caller compares [`Pl011Irq::base`] with the UART it drives before wiring the line.
 ///
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 #[cfg(not(target_arch = "riscv64"))]
 pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
-    // SAFETY: the caller's contract.
-    let mut walker = unsafe { Walker::walked(ptr) }?;
-    // A blob whose structure block ends without closing the node leaves
-    // the last one uncommitted; `walk` stopping early is not a reason to
-    // ignore what was fully read.
-    walker.con_commit();
-    walker.pl011
+    let mut found = None;
+    let mut look = |d: &DtDevice<'_>| {
+        if found.is_none() && compatible_has(d.compatible, b"arm,pl011") {
+            let spi = d.irq.checked_sub(32).and_then(|n| decode_gic_spi(Some([0, n, d.irq_flags])));
+            found = spi.map(|(intid, edge)| Pl011Irq { base: d.base as usize, intid, edge });
+        }
+    };
+    // SAFETY: the caller's precondition. The nodes before a damaged part count.
+    let _ = unsafe { dtb_devices(ptr, &mut look) };
+    found
 }
 
 /// `/chosen/bootargs`, the kernel command line, copied into `out` (cut to
@@ -2062,10 +1592,8 @@ pub unsafe fn dtb_pl011_irq(ptr: *const u8) -> Option<Pl011Irq> {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_bootargs(ptr: *const u8, out: &mut [u8]) -> Option<usize> {
-    // SAFETY: the caller's contract.
-    let (off, len) = unsafe { root_child_prop(ptr, b"chosen", b"bootargs") }?;
-    // SAFETY: `root_child_prop` bounded the value by the blob.
-    let line = trim_trailing_nuls(unsafe { core::slice::from_raw_parts(ptr.add(off), len) });
+    // SAFETY: the caller's precondition.
+    let line = trim_trailing_nuls(root_child_prop(unsafe { blob_at(ptr) }?, b"chosen", b"bootargs")?);
     let n = line.len().min(out.len());
     out[..n].copy_from_slice(&line[..n]);
     Some(n)
@@ -2081,8 +1609,8 @@ pub fn dtb_take_rng_seed(blob: &mut [u8], out: &mut [u8]) -> usize {
     if total > blob.len() {
         return 0;
     }
-    // SAFETY: the complete header and its declared extent fit inside blob.
-    let Some((off, len)) = (unsafe { root_child_prop(blob.as_ptr(), b"chosen", b"rng-seed") }) else {
+    let Some((off, len)) = root_child_prop(blob, b"chosen", b"rng-seed").map(|v| (v.as_ptr() as usize - blob.as_ptr() as usize, v.len()))
+    else {
         return 0;
     };
     let value = &mut blob[off..off + len];
@@ -2098,31 +1626,32 @@ pub fn dtb_take_rng_seed(blob: &mut [u8], out: &mut [u8]) -> usize {
 }
 
 /// The value of property `prop` of the child of the root named `node`
-/// (`chosen`, `aliases`), as `(offset, length)` into the blob, untrimmed.
+/// (`chosen`, `aliases`), as a slice of the blob, untrimmed.
 /// `None` for a null pointer, a malformed blob or no such property.
 ///
 /// # Safety
-/// Same precondition as [`dtb_parse`].
-unsafe fn root_child_prop(ptr: *const u8, node: &[u8], prop: &[u8]) -> Option<(usize, usize)> {
-    // SAFETY: the caller supplies the header and its declared bytes.
-    let mut c = unsafe { TokCursor::new(ptr) }?;
+/// Same precondition as [`dtb_parse`]; the slice borrows the blob for `'a`.
+pub unsafe fn dtb_root_child_prop<'a>(ptr: *const u8, node: &[u8], prop: &[u8]) -> Option<&'a [u8]> {
+    // SAFETY: the caller's precondition.
+    root_child_prop(unsafe { blob_at(ptr) }?, node, prop)
+}
+
+fn root_child_prop<'a>(blob: &'a [u8], node: &[u8], prop: &[u8]) -> Option<&'a [u8]> {
+    let mut c = TokCursor::open(blob)?;
     let (mut depth, mut inside) = (0usize, false);
     loop {
-        // SAFETY: the cursor bounds every token and name against the validated header.
-        match unsafe { c.next() }? {
+        match c.next()? {
             Tok::Begin => {
                 depth += 1;
                 if depth == 2 {
-                    // SAFETY: next() bounded this node name.
-                    inside = unsafe { c.node_name() } == node;
+                    inside = c.node_name() == node;
                 }
             }
             Tok::End => {
                 inside &= depth != 2;
                 depth = depth.checked_sub(1)?;
             }
-            // SAFETY: name_is checks the name offset against the strings block.
-            Tok::Prop(name, off, len) if depth == 2 && inside && unsafe { c.name_is(name, prop) } => return Some((off, len)),
+            Tok::Prop(name, off, len) if depth == 2 && inside && c.name_is(name, prop) => return Some(c.bytes(off, len)),
             Tok::Prop(..) | Tok::Nop => {}
         }
     }
@@ -2147,28 +1676,15 @@ fn trim_trailing_nuls(value: &[u8]) -> &[u8] {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_stdout_node(ptr: *const u8) -> Option<u32> {
-    if ptr.is_null() {
-        return None;
-    }
-    let (off, len) = unsafe { root_child_prop(ptr, b"chosen", b"stdout-path") }?;
-    // SAFETY: `root_child_prop` bounds-checked `off..off + len` against the blob.
-    let value = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
+    // SAFETY: the caller's precondition.
+    let blob = unsafe { blob_at(ptr) }?;
+    let value = root_child_prop(blob, b"chosen", b"stdout-path")?;
     let spec = trim_trailing_nuls(value).split(|&b| b == b':').next()?;
-    let path = if spec.first() == Some(&b'/') {
-        spec
-    } else {
-        // An alias: `/aliases` holds the path under the alias's name. The
-        // name is compared NUL-terminated, so it is copied out with one.
-        let mut name = [0u8; 32];
-        if spec.is_empty() || spec.len() >= name.len() {
-            return None;
-        }
-        name[..spec.len()].copy_from_slice(spec);
-        let (aoff, alen) = unsafe { root_child_prop(ptr, b"aliases", &name[..spec.len()]) }?;
-        // SAFETY: as above.
-        trim_trailing_nuls(unsafe { core::slice::from_raw_parts(ptr.add(aoff), alen) })
+    let path = match *spec.first()? {
+        b'/' => spec,
+        _ => trim_trailing_nuls(root_child_prop(blob, b"aliases", spec)?),
     };
-    unsafe { node_at_path(ptr, path) }
+    node_at_path(blob, path)
 }
 
 /// Property `prop` of the node whose `FDT_BEGIN_NODE` token is at structure
@@ -2179,17 +1695,15 @@ pub unsafe fn dtb_stdout_node(ptr: *const u8) -> Option<u32> {
 /// # Safety
 /// Same precondition as [`dtb_parse`]; the slice borrows the blob for `'a`.
 pub unsafe fn dtb_node_prop<'a>(ptr: *const u8, node: u32, prop: &[u8]) -> Option<&'a [u8]> {
+    // SAFETY: the caller's precondition.
     let mut c = unsafe { TokCursor::new(ptr) }?;
     c.cursor = node as usize;
-    if !matches!(unsafe { c.next() }?, Tok::Begin) {
+    if !matches!(c.next()?, Tok::Begin) {
         return None;
     }
     loop {
-        match unsafe { c.next() }? {
-            Tok::Prop(name, off, len) if unsafe { c.name_is(name, prop) } => {
-                // SAFETY: `next` bounds-checked `off..off + len` against the blob.
-                return Some(unsafe { core::slice::from_raw_parts(ptr.add(off), len) });
-            }
+        match c.next()? {
+            Tok::Prop(name, off, len) if c.name_is(name, prop) => return Some(c.bytes(off, len)),
             Tok::Prop(..) | Tok::Nop => {}
             Tok::Begin | Tok::End => return None,
         }
@@ -2246,15 +1760,210 @@ impl PlicContexts {
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_plic_contexts(ptr: *const u8) -> Option<PlicContexts> {
     let mut c = unsafe { TokCursor::new(ptr) }?;
-    let mut intc: [(u32, u32); PLIC_HARTS] = [(0, 0); PLIC_HARTS];
+    let (intc, n_intc) = cpu_controllers(&mut c)?;
+    let intc = &intc[..n_intc];
+    c.rewind();
+    let mut depth = 0usize;
+    let mut stack: [(bool, u32, usize, usize); 16] = [(false, 0, 0, 0); 16];
+    loop {
+        match c.next()? {
+            Tok::Begin => {
+                depth += 1;
+                if let Some(e) = stack.get_mut(depth) {
+                    *e = (false, 0, 0, 0);
+                }
+            }
+            Tok::Prop(name, off, len) => {
+                let Some(e) = stack.get_mut(depth) else { continue };
+                if c.name_is(name, b"compatible") {
+                    let v = c.bytes(off, len);
+                    e.0 = dt_interrupts::lists_any(v, dt_interrupts::PLIC);
+                } else if c.name_is(name, b"riscv,ndev") && len >= 4 {
+                    e.1 = c.be32(off, 0);
+                } else if c.name_is(name, b"interrupts-extended") {
+                    (e.2, e.3) = (off, len);
+                }
+            }
+            Tok::End => {
+                if let Some(&(true, ndev, off, len)) = stack.get(depth) {
+                    let mut out = PlicContexts { ndev, s: [(0, 0); PLIC_HARTS], n: 0 };
+                    for i in 0..(len / 8).min(u16::MAX as usize) {
+                        let (p, cause) = (c.be32(off, 2 * i), c.be32(off, 2 * i + 1));
+                        let Some(&(_, h)) = intc.iter().find(|&&(q, _)| q == p) else { continue };
+                        if cause == CAUSE_S_EXT && (out.n as usize) < PLIC_HARTS {
+                            out.s[out.n as usize] = (h, i as u16);
+                            out.n += 1;
+                        }
+                    }
+                    return Some(out);
+                }
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            Tok::Nop => {}
+        }
+    }
+}
+
+/// `riscv,group-index-bits` groups an IMSIC node's `reg` may list.
+pub const IMSIC_GROUPS: usize = 8;
+
+/// An `interrupts-extended` entry of [`ImsicFiles`] that is no hart's S-mode external line.
+pub const IMSIC_NO_HART: u32 = u32::MAX;
+
+/// The S-level `riscv,imsics` node as the AIA binding gives it. Its geometry
+/// properties are raw: absent ones are `None` (or 0 for the group bits) and
+/// the IMSIC driver applies the binding's defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImsicFiles {
+    pub num_ids: u32,
+    pub guest_index_bits: u32,
+    pub hart_index_bits: Option<u32>,
+    pub group_index_bits: u32,
+    pub group_index_shift: Option<u32>,
+    /// `reg`: `(base, size)` of each region, in order.
+    pub regions: [(u64, u64); IMSIC_GROUPS],
+    pub n_regions: u8,
+    /// Entry `i` of `interrupts-extended` is file `i`: the hart id whose
+    /// controller it names with cause 9, or [`IMSIC_NO_HART`].
+    pub harts: [u32; MAX_CPU_REG],
+    pub n: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ImsicNode {
+    imsic: bool,
+    num_ids: u32,
+    guest: u32,
+    hart_bits: Option<u32>,
+    group_bits: u32,
+    group_shift: Option<u32>,
+    reg: (usize, usize),
+    lines: (usize, usize),
+    /// `#address-cells`, `#size-cells` this node gives its children.
+    cells: (u32, u32),
+}
+
+/// The first `riscv,imsics` node with an S-mode external entry (cause 9):
+/// the supervisor files. `None` for a malformed blob or no such node.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_imsic_files(ptr: *const u8) -> Option<ImsicFiles> {
+    let mut c = unsafe { TokCursor::new(ptr) }?;
+    let (intc, n_intc) = cpu_controllers(&mut c)?;
+    let intc = &intc[..n_intc];
+    c.rewind();
+    let mut depth = 0usize;
+    let mut stack = [ImsicNode { cells: (2, 1), ..ImsicNode::default() }; 16];
+    loop {
+        match c.next()? {
+            Tok::Begin => {
+                depth += 1;
+                if let Some(e) = stack.get_mut(depth) {
+                    *e = ImsicNode { cells: (2, 1), ..ImsicNode::default() };
+                }
+            }
+            Tok::Prop(name, off, len) => {
+                let Some(e) = stack.get_mut(depth) else { continue };
+                let one = |c: &TokCursor<'_>| (len == 4).then(|| c.be32(off, 0));
+                if c.name_is(name, b"compatible") {
+                    e.imsic = compatible_has(c.bytes(off, len), b"riscv,imsics");
+                } else if c.name_is(name, b"reg") {
+                    e.reg = (off, len);
+                } else if c.name_is(name, b"interrupts-extended") {
+                    e.lines = (off, len);
+                } else if c.name_is(name, b"#address-cells") {
+                    e.cells.0 = one(&c).unwrap_or(e.cells.0);
+                } else if c.name_is(name, b"#size-cells") {
+                    e.cells.1 = one(&c).unwrap_or(e.cells.1);
+                } else if c.name_is(name, b"riscv,num-ids") {
+                    e.num_ids = one(&c).unwrap_or(0);
+                } else if c.name_is(name, b"riscv,guest-index-bits") {
+                    e.guest = one(&c).unwrap_or(0);
+                } else if c.name_is(name, b"riscv,hart-index-bits") {
+                    e.hart_bits = one(&c);
+                } else if c.name_is(name, b"riscv,group-index-bits") {
+                    e.group_bits = one(&c).unwrap_or(0);
+                } else if c.name_is(name, b"riscv,group-index-shift") {
+                    e.group_shift = one(&c);
+                }
+            }
+            Tok::End => {
+                let up = depth.checked_sub(1)?;
+                if let (Some(node), Some(parent)) = (stack.get(depth), stack.get(up)) {
+                    let (loff, llen) = node.lines;
+                    if node.imsic && (0..llen / 8).any(|i| c.be32(loff, 2 * i + 1) == CAUSE_S_EXT) {
+                        return imsic_files(&c, node, parent.cells, intc);
+                    }
+                }
+                depth = up;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            Tok::Nop => {}
+        }
+    }
+}
+
+fn imsic_files(c: &TokCursor<'_>, node: &ImsicNode, (ac, sc): (u32, u32), intc: &[(u32, u32)]) -> Option<ImsicFiles> {
+    if !matches!(ac, 1 | 2) || !matches!(sc, 1 | 2) {
+        return None;
+    }
+    let mut out = ImsicFiles {
+        num_ids: node.num_ids,
+        guest_index_bits: node.guest,
+        hart_index_bits: node.hart_bits,
+        group_index_bits: node.group_bits,
+        group_index_shift: node.group_shift,
+        regions: [(0, 0); IMSIC_GROUPS],
+        n_regions: 0,
+        harts: [IMSIC_NO_HART; MAX_CPU_REG],
+        n: 0,
+    };
+    let cell = |off: usize, i: usize, n: u32| -> u64 {
+        let hi = u64::from(c.be32(off, i));
+        if n == 2 { (hi << 32) | u64::from(c.be32(off, i + 1)) } else { hi }
+    };
+    let (roff, rlen) = node.reg;
+    let width = (ac + sc) as usize;
+    let regions = rlen / (4 * width);
+    if regions == 0 || regions > IMSIC_GROUPS || rlen % (4 * width) != 0 {
+        return None;
+    }
+    for r in 0..regions {
+        out.regions[r] = (cell(roff, r * width, ac), cell(roff, r * width + ac as usize, sc));
+    }
+    out.n_regions = regions as u8;
+    let (loff, llen) = node.lines;
+    let entries = (llen / 8).min(MAX_CPU_REG);
+    for i in 0..entries {
+        let (p, cause) = (c.be32(loff, 2 * i), c.be32(loff, 2 * i + 1));
+        if cause == CAUSE_S_EXT {
+            if let Some(&(_, h)) = intc.iter().find(|&&(q, _)| q == p) {
+                out.harts[i] = h;
+            }
+        }
+    }
+    out.n = entries as u16;
+    Some(out)
+}
+
+/// `(phandle, hart id)` of the `interrupt-controller` child of every
+/// `/cpus/cpu@N` node, in document order.
+fn cpu_controllers(c: &mut TokCursor<'_>) -> Option<([(u32, u32); MAX_CPU_REG], usize)> {
+    let mut intc: [(u32, u32); MAX_CPU_REG] = [(0, 0); MAX_CPU_REG];
     let mut n_intc = 0usize;
     let (mut depth, mut cpus_depth, mut cpu_depth) = (0usize, 0usize, 0usize);
     let (mut hart, mut phandle, mut is_intc) = (None::<u32>, None::<u32>, false);
     loop {
-        match unsafe { c.next() } {
+        match c.next() {
             Some(Tok::Begin) => {
                 depth += 1;
-                let name = unsafe { c.node_name() };
+                let name = c.node_name();
                 if depth == 2 && name == b"cpus" {
                     cpus_depth = depth;
                 } else if cpus_depth != 0 && depth == cpus_depth + 1 && name.starts_with(b"cpu@") {
@@ -2266,12 +1975,12 @@ pub unsafe fn dtb_plic_contexts(ptr: *const u8) -> Option<PlicContexts> {
                 }
             }
             Some(Tok::Prop(name, off, len)) => {
-                if cpu_depth != 0 && depth == cpu_depth && unsafe { c.name_is(name, b"reg") } && len >= 4 {
-                    hart = Some(unsafe { c.be32(off, len / 4 - 1) });
+                if cpu_depth != 0 && depth == cpu_depth && c.name_is(name, b"reg") && len >= 4 {
+                    hart = Some(c.be32(off, len / 4 - 1));
                 } else if cpu_depth != 0 && depth == cpu_depth + 1 {
-                    if unsafe { c.name_is(name, b"phandle") } && len == 4 {
-                        phandle = Some(unsafe { c.be32(off, 0) });
-                    } else if unsafe { c.name_is(name, b"interrupt-controller") } {
+                    if c.name_is(name, b"phandle") && len == 4 {
+                        phandle = Some(c.be32(off, 0));
+                    } else if c.name_is(name, b"interrupt-controller") {
                         is_intc = true;
                     }
                 }
@@ -2298,59 +2007,13 @@ pub unsafe fn dtb_plic_contexts(ptr: *const u8) -> Option<PlicContexts> {
             None => return None,
         }
     }
-    c.rewind();
-    let mut depth = 0usize;
-    let mut stack: [(bool, u32, usize, usize); 16] = [(false, 0, 0, 0); 16];
-    loop {
-        match unsafe { c.next() }? {
-            Tok::Begin => {
-                depth += 1;
-                if let Some(e) = stack.get_mut(depth) {
-                    *e = (false, 0, 0, 0);
-                }
-            }
-            Tok::Prop(name, off, len) => {
-                let Some(e) = stack.get_mut(depth) else { continue };
-                if unsafe { c.name_is(name, b"compatible") } {
-                    let v = unsafe { c.bytes(off, len) };
-                    e.0 = compatible_has(v, b"riscv,plic0") || compatible_has(v, b"sifive,plic-1.0.0");
-                } else if unsafe { c.name_is(name, b"riscv,ndev") } && len >= 4 {
-                    e.1 = unsafe { c.be32(off, 0) };
-                } else if unsafe { c.name_is(name, b"interrupts-extended") } {
-                    (e.2, e.3) = (off, len);
-                }
-            }
-            Tok::End => {
-                if let Some(&(true, ndev, off, len)) = stack.get(depth) {
-                    let mut out = PlicContexts { ndev, s: [(0, 0); PLIC_HARTS], n: 0 };
-                    for i in 0..(len / 8).min(u16::MAX as usize) {
-                        let (p, cause) = unsafe { (c.be32(off, 2 * i), c.be32(off, 2 * i + 1)) };
-                        let Some(&(_, h)) = intc[..n_intc].iter().find(|&&(q, _)| q == p) else { continue };
-                        if cause == CAUSE_S_EXT && (out.n as usize) < PLIC_HARTS {
-                            out.s[out.n as usize] = (h, i as u16);
-                            out.n += 1;
-                        }
-                    }
-                    return Some(out);
-                }
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return None;
-                }
-            }
-            Tok::Nop => {}
-        }
-    }
+    Some((intc, n_intc))
 }
 
 /// The structure-block offset of the node at `path` (`/a/b@1`), `None` when
 /// the tree has none.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-unsafe fn node_at_path(ptr: *const u8, path: &[u8]) -> Option<u32> {
-    let Extents { struct_off: base, totalsize: end, .. } = unsafe { checked_extents(ptr) }?;
-    let mut off = base;
+fn node_at_path(blob: &[u8], path: &[u8]) -> Option<u32> {
+    let mut c = TokCursor::open(blob)?;
     let want: &[u8] = path.strip_prefix(b"/")?;
     // `matched` is how many leading components of `want` the open nodes
     // name: a node at depth d + 1 (the root is depth 1) is a match when the
@@ -2358,17 +2021,9 @@ unsafe fn node_at_path(ptr: *const u8, path: &[u8]) -> Option<u32> {
     let (mut depth, mut matched, mut rest) = (0usize, 0usize, want);
     let mut stack: [&[u8]; 16] = [&[]; 16];
     loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
-                // SAFETY: `off..off + n` was bounds-checked against the blob.
-                let name = unsafe { core::slice::from_raw_parts(ptr.add(off), n) };
-                let at = (off - 4 - base) as u32;
+        let at = c.cursor as u32;
+        match c.next()? {
+            Tok::Begin => {
                 depth += 1;
                 if depth == 1 {
                     // The root: the path `/` itself.
@@ -2380,7 +2035,7 @@ unsafe fn node_at_path(ptr: *const u8, path: &[u8]) -> Option<u32> {
                         Some(i) => (&rest[..i], &rest[i + 1..]),
                         None => (rest, &[][..]),
                     };
-                    if name == head {
+                    if c.node_name() == head {
                         stack[matched] = rest;
                         matched += 1;
                         rest = tail;
@@ -2389,24 +2044,15 @@ unsafe fn node_at_path(ptr: *const u8, path: &[u8]) -> Option<u32> {
                         }
                     }
                 }
-                off = align4_checked(off + n + 1)?;
             }
-            FDT_END_NODE => {
+            Tok::End => {
                 if depth >= 2 && matched == depth - 1 {
                     matched -= 1;
                     rest = stack[matched];
                 }
                 depth = depth.checked_sub(1)?;
             }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
-                }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                off = align4_checked(off.checked_add(8)?.checked_add(len)?)?;
-            }
-            FDT_NOP => {}
-            _ => return None,
+            Tok::Prop(..) | Tok::Nop => {}
         }
     }
 }
@@ -2433,22 +2079,15 @@ pub struct SpinCpu {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usize> {
-    let Extents { struct_off: mut off, strings_off, strings_end, totalsize: end } = unsafe { checked_extents(ptr) }?;
-    let cell = |at: usize| -> u64 { unsafe { read_be32(ptr, at) as u64 } };
+    // SAFETY: the caller's precondition.
+    let mut c = unsafe { TokCursor::new(ptr) }?;
     let (mut depth, mut in_cpus, mut in_cpu, mut cpus_ac) = (0usize, false, false, 1usize);
     let (mut reg, mut spin, mut release) = (None, false, None);
     let mut found = 0usize;
     loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
-                // SAFETY: bounds-checked above.
-                let name = unsafe { core::slice::from_raw_parts(ptr.add(off), n) };
+        match c.next() {
+            Some(Tok::Begin) => {
+                let name = c.node_name();
                 depth += 1;
                 if depth == 2 {
                     in_cpus = name == b"cpus";
@@ -2456,9 +2095,8 @@ pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usiz
                     in_cpu = name == b"cpu" || name.starts_with(b"cpu@");
                     (reg, spin, release) = (None, false, None);
                 }
-                off = align4_checked(off + n + 1)?;
             }
-            FDT_END_NODE => {
+            Some(Tok::End) => {
                 if depth == 3 && in_cpu {
                     if let (Some(r), true, Some(a)) = (reg, spin, release) {
                         if let Some(slot) = out.get_mut(found) {
@@ -2473,35 +2111,22 @@ pub unsafe fn dtb_spin_table(ptr: *const u8, out: &mut [SpinCpu]) -> Option<usiz
                 }
                 depth = depth.checked_sub(1)?;
             }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
-                }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                let name = strings_off.checked_add(unsafe { read_be32(ptr, off + 4) } as usize)?;
-                off += 8;
-                if off.checked_add(len)? > end || name >= strings_end {
-                    return None;
-                }
-                let is = |p: &[u8]| unsafe { streq(ptr, name, strings_end, p) };
+            Some(Tok::Prop(name, off, len)) => {
+                let is = |p: &[u8]| c.name_is(name, p);
                 if depth == 2 && in_cpus && is(b"#address-cells") && len == 4 {
-                    cpus_ac = cell(off) as usize;
+                    cpus_ac = c.be32(off, 0) as usize;
                 } else if depth == 3 && in_cpu {
                     if is(b"reg") && (cpus_ac == 1 || cpus_ac == 2) && len >= 4 * cpus_ac {
-                        reg = Some(if cpus_ac == 2 { cell(off) << 32 | cell(off + 4) } else { cell(off) });
+                        reg = Some(if cpus_ac == 2 { c.be64(off) } else { c.be32(off, 0) as u64 });
                     } else if is(b"enable-method") {
-                        // SAFETY: bounds-checked above.
-                        let v = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
-                        spin = v.split(|&b| b == 0).next() == Some(&b"spin-table"[..]);
+                        spin = c.bytes(off, len).split(|&b| b == 0).next() == Some(&b"spin-table"[..]);
                     } else if is(b"cpu-release-addr") && len == 8 {
-                        release = Some(cell(off) << 32 | cell(off + 4));
+                        release = Some(c.be64(off));
                     }
                 }
-                off = align4_checked(off + len)?;
             }
-            FDT_NOP => {}
-            FDT_END => return Some(found),
-            _ => return None,
+            Some(Tok::Nop) => {}
+            None => return c.whole.then_some(found),
         }
     }
 }
@@ -2516,8 +2141,10 @@ pub unsafe fn dtb_probe(ptr: *const u8) -> Option<(u32, u32)> {
     if ptr.is_null() {
         return None;
     }
-    let hdr = unsafe { parse_header(ptr) }?;
-    Some((hdr.magic, hdr.totalsize))
+    // SAFETY: the caller's precondition.
+    let header = unsafe { core::slice::from_raw_parts(ptr, FDT_HEADER_SIZE) };
+    let magic = be32_at(header, 0).filter(|&m| m == FDT_MAGIC)?;
+    Some((magic, be32_at(header, 4)?))
 }
 
 /// Return the compatible string from a [`DtbInfo`] as a byte slice
@@ -2556,6 +2183,7 @@ pub struct SimpleFb {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
+    // SAFETY: the caller's precondition.
     let mut c = unsafe { TokCursor::new(ptr) }?;
 
     const DEPTH: usize = 16;
@@ -2570,9 +2198,8 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
     let mut format = [0u8; 16];
     let mut has_format = false;
     loop {
-        // SAFETY: the cursor bounds every token and name against the validated header.
-        match unsafe { c.next() }? {
-            Tok::Begin => {
+        match c.next() {
+            Some(Tok::Begin) => {
                 depth += 1;
                 if depth < DEPTH {
                     cells[depth] = (2, 1);
@@ -2583,7 +2210,7 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
                 (width, height, stride) = (None, None, None);
                 has_format = false;
             }
-            Tok::End => {
+            Some(Tok::End) => {
                 if is_fb && enabled {
                     if let (Some((base, size)), Some(width), Some(height), Some(stride), true) =
                         (reg, width, height, stride, has_format)
@@ -2594,39 +2221,41 @@ pub unsafe fn dtb_simple_framebuffer(ptr: *const u8) -> Option<SimpleFb> {
                 is_fb = false;
                 depth = depth.checked_sub(1)?;
             }
-            Tok::Prop(name, off, len) if depth > 0 && depth < DEPTH => {
-                // SAFETY: `next` bounded the value.
-                let val = unsafe { c.bytes(off, len) };
-                let is = |n: &[u8]| unsafe { c.name_is(name, n) };
-                let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
-                if is(b"#address-cells") {
-                    cells[depth].0 = u32_val().unwrap_or(2);
-                } else if is(b"#size-cells") {
-                    cells[depth].1 = u32_val().unwrap_or(1);
-                } else if is(b"compatible") {
-                    is_fb = compatible_has(val, b"simple-framebuffer");
-                } else if is(b"status") {
-                    enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
-                } else if is(b"width") {
-                    width = u32_val();
-                } else if is(b"height") {
-                    height = u32_val();
-                } else if is(b"stride") {
-                    stride = u32_val();
-                } else if is(b"format") {
-                    let n = len.min(format.len() - 1);
-                    format = [0u8; 16];
-                    format[..n].copy_from_slice(&val[..n]);
-                    has_format = true;
-                } else if is(b"reg") {
-                    let (ac, sc) = cells[depth - 1];
-                    reg = match (cells_at(val, 0, ac), cells_at(val, ac as usize * 4, sc)) {
-                        (Some(b), Some(z)) if (1..=2).contains(&ac) && (1..=2).contains(&sc) => Some((b, z)),
-                        _ => None,
-                    };
+            Some(Tok::Prop(name, off, len)) => {
+                if depth > 0 && depth < DEPTH {
+                    let val = c.bytes(off, len);
+                    let is = |n: &[u8]| c.name_is(name, n);
+                    let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
+                    if is(b"#address-cells") {
+                        cells[depth].0 = u32_val().unwrap_or(2);
+                    } else if is(b"#size-cells") {
+                        cells[depth].1 = u32_val().unwrap_or(1);
+                    } else if is(b"compatible") {
+                        is_fb = compatible_has(val, b"simple-framebuffer");
+                    } else if is(b"status") {
+                        enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
+                    } else if is(b"width") {
+                        width = u32_val();
+                    } else if is(b"height") {
+                        height = u32_val();
+                    } else if is(b"stride") {
+                        stride = u32_val();
+                    } else if is(b"format") {
+                        let n = len.min(format.len() - 1);
+                        format = [0u8; 16];
+                        format[..n].copy_from_slice(&val[..n]);
+                        has_format = true;
+                    } else if is(b"reg") {
+                        let (ac, sc) = cells[depth - 1];
+                        reg = match (cells_at(val, 0, ac), cells_at(val, ac as usize * 4, sc)) {
+                            (Some(b), Some(z)) if (1..=2).contains(&ac) && (1..=2).contains(&sc) => Some((b, z)),
+                            _ => None,
+                        };
+                    }
                 }
             }
-            Tok::Prop(..) | Tok::Nop => {}
+            Some(Tok::Nop) => {}
+            None => return None,
         }
     }
 }
@@ -2665,11 +2294,13 @@ pub struct DtDevice<'a> {
     pub reg2: Option<(u64, u64)>,
     /// Every `reg` entry, the two above included.
     pub regs: Regs,
-    /// The first interrupt of the node: a 3-cell GIC specifier (`<type number
-    /// flags>`, SPI/PPI numbering applied) or a 1-cell one (PLIC, APLIC
-    /// source); 0 when the node has none or its `interrupts` has another
-    /// shape.
+    /// The first interrupt of the node as the kernel numbers it: a GIC INTID,
+    /// a PLIC or APLIC source. 0: it has none, or the line belongs to a
+    /// controller behind the machine's own (a bridge's, a GPIO bank's), where
+    /// the same number is another device's.
     pub irq: u32,
+    /// The specifier's trigger cell; 0 when it has none.
+    pub irq_flags: u32,
     /// Depth of the node (the root is 1, a child of `/` is 2).
     pub depth: usize,
     /// The highest CPU physical address (inclusive) the node's DMA can reach,
@@ -2752,7 +2383,7 @@ impl Marks {
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_frames(ptr: *const u8, f: &mut dyn FnMut(&[u8], &Regs, Marks)) -> Option<bool> {
     // SAFETY: the caller's precondition.
-    unsafe { dtb_walk(ptr, &mut |d, marks, _| f(d.compatible, &d.regs, marks)) }
+    dtb_walk(unsafe { blob_at(ptr) }?, &mut |d, marks, _, _| f(d.compatible, &d.regs, marks))
 }
 
 /// Call `f` for every device node of the tree, in document order, and return
@@ -2779,16 +2410,26 @@ pub unsafe fn dtb_frames(ptr: *const u8, f: &mut dyn FnMut(&[u8], &Regs, Marks))
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> Option<usize> {
+    // SAFETY: the caller's precondition.
+    unsafe { dtb_devices_with_regs(ptr, &mut |d, _| f(d)) }
+}
+
+/// The `n`th `reg` entry of a node, translated like the first. `None` past the last, or for one no `ranges` covers.
+pub type RegAt<'r> = &'r dyn Fn(usize) -> Option<(u64, u64)>;
+
+/// [`dtb_devices`] for a node that can have more than [`DT_REGS`] windows.
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_devices_with_regs(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, RegAt<'_>)) -> Option<usize> {
     let mut count = 0usize;
     // SAFETY: the caller's precondition.
-    let walked = unsafe {
-        dtb_walk(ptr, &mut |d, _, device| {
-            if device {
-                f(d);
-                count += 1;
-            }
-        })
-    };
+    let walked = dtb_walk(unsafe { blob_at(ptr) }?, &mut |d, _, device, reg| {
+        if device {
+            f(d, reg);
+            count += 1;
+        }
+    });
     walked.map(|_| count)
 }
 
@@ -2796,32 +2437,22 @@ pub unsafe fn dtb_devices(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>)) -> O
 /// or of its children goes. Any cell of an `interrupts-extended` or
 /// `interrupt-map` counts: a specifier that happens to equal it only makes the
 /// answer stricter.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-unsafe fn names_interrupt_parent(ptr: *const u8, phandle: u32) -> bool {
-    // SAFETY: the caller's precondition; the cursor bounds every property.
-    unsafe {
-        let Some(mut c) = TokCursor::new(ptr) else { return true };
-        while let Some(tok) = c.next() {
-            let Tok::Prop(name, off, len) = tok else { continue };
-            let names = c.name_is(name, b"interrupt-parent") || c.name_is(name, b"interrupts-extended") || c.name_is(name, b"interrupt-map");
-            if names && (0..len / 4).any(|i| c.be32(off, i) == phandle) {
-                return true;
-            }
+fn names_interrupt_parent(blob: &[u8], phandle: u32) -> bool {
+    let Some(mut c) = TokCursor::open(blob) else { return true };
+    while let Some(tok) = c.next() {
+        let Tok::Prop(name, off, len) = tok else { continue };
+        let names = c.name_is(name, b"interrupt-parent") || c.name_is(name, b"interrupts-extended") || c.name_is(name, b"interrupt-map");
+        if names && (0..len / 4).any(|i| c.be32(off, i) == phandle) {
+            return true;
         }
-        false
     }
+    false
 }
 
 /// Every node with a `reg`, and whether it is a device node as [`dtb_devices`]
 /// says. Whether the walk reached every node.
-///
-/// # Safety
-/// Same precondition as [`dtb_parse`].
-unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)) -> Option<bool> {
-    let Extents { struct_off, strings_off, strings_end, totalsize: end } = unsafe { checked_extents(ptr) }?;
-    let mut off = struct_off;
+fn dtb_walk(blob: &[u8], f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool, RegAt<'_>)) -> Option<bool> {
+    let mut c = TokCursor::open(blob)?;
 
     const DEPTH: usize = 16;
     #[derive(Clone, Copy)]
@@ -2829,7 +2460,6 @@ unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)
         name: &'a [u8],
         compatible: Option<&'a [u8]>,
         reg: Option<&'a [u8]>,
-        irq: u32,
         enabled: bool,
         /// `(#address-cells, #size-cells)` this node's children are read with.
         cells: (u32, u32),
@@ -2851,20 +2481,20 @@ unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)
         marks: Marks,
         /// 0: the node has none.
         phandle: u32,
-        /// The node has `interrupts`.
-        interrupted: bool,
+        interrupts: Option<&'a [u8]>,
+        interrupts_extended: Option<&'a [u8]>,
         /// A node below has `interrupts` and inherits its parent from here.
         fed: bool,
-        /// The node has an `interrupt-parent` of its own.
-        names_parent: bool,
-        /// Offset of the node's `FDT_BEGIN_NODE` in the structure block.
-        at: u32,
+        /// Its `at` is the node's `FDT_BEGIN_NODE` in the structure block.
+        level: Level,
     }
     let blank = Node {
-        name: &[], compatible: None, reg: None, irq: 0, enabled: true, cells: (2, 1), ranges: None,
-        dma_ranges: None, dma_coherent: false, dma_noncoherent: false, has_iommu: false, pci_bus: false, at: 0,
-        marks: Marks { interrupts: false, msi: false, iommu: false, gpio: false, feeds: false }, phandle: 0, interrupted: false, fed: false, names_parent: false,
+        name: &[], compatible: None, reg: None, enabled: true, cells: (2, 1), ranges: None,
+        dma_ranges: None, dma_coherent: false, dma_noncoherent: false, has_iommu: false, pci_bus: false,
+        marks: Marks { interrupts: false, msi: false, iommu: false, gpio: false, feeds: false }, phandle: 0, interrupts: None, interrupts_extended: None, fed: false,
+        level: Level { at: 0, parent: None, controls: false },
     };
+    let controllers = Controllers::find(blob);
     /// An address of `cells` cells at `off` of `v`: a 3-cell one is its
     /// first cell (the PCI `phys.hi`, or a flags cell) and a 64-bit address;
     /// a 1- or 2-cell one is the address alone.
@@ -2954,37 +2584,27 @@ unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)
     let mut depth = 0usize;
     let mut reached_all = true;
     loop {
-        if off.checked_add(4)? > end {
-            return None;
-        }
-        let tok = unsafe { read_be32(ptr, off) };
-        off += 4;
-        match tok {
-            FDT_BEGIN_NODE => {
-                let n = unsafe { strlen_bounded(ptr, off, end) }?;
+        let at = c.cursor as u32;
+        match c.next() {
+            Some(Tok::Begin) => {
                 depth += 1;
                 reached_all &= depth < DEPTH;
                 if depth < DEPTH {
-                    // SAFETY: `off..off + n` was bounds-checked against the blob.
-                    let name = unsafe { core::slice::from_raw_parts(ptr.add(off), n) };
-                    let at = (off - 4 - struct_off) as u32;
-                    stack[depth] = Node { name, at, ..blank };
+                    stack[depth] = Node { name: c.node_name(), level: Level { at, ..Level::default() }, ..blank };
                 }
-                off = align4_checked(off + n + 1)?;
             }
-            FDT_END_NODE => {
+            Some(Tok::End) => {
                 if depth == 0 {
                     return None;
                 }
                 if depth < DEPTH {
                     let mut n = stack[depth];
                     // An interrupt controller is its children's parent, so what is below it stops there.
-                    if (n.interrupted || (n.fed && !n.marks.interrupts)) && !n.names_parent {
+                    if (n.interrupts.is_some() || (n.fed && !n.marks.interrupts)) && n.level.parent.is_none() {
                         stack[depth - 1].fed = true;
                     }
                     if n.marks.interrupts && n.marks.gpio {
-                        // SAFETY: the caller's precondition.
-                        n.marks.feeds = n.fed || (n.phandle != 0 && unsafe { names_interrupt_parent(ptr, n.phandle) });
+                        n.marks.feeds = n.fed || (n.phandle != 0 && names_interrupt_parent(blob, n.phandle));
                     }
                     let enabled = stack[1..=depth].iter().all(|a| a.enabled);
                     if let Some(reg) = n.reg {
@@ -3017,25 +2637,26 @@ unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)
                         let dma_noncoherent = stack[1..=depth].iter().any(|a| a.dma_noncoherent);
                         // `iommus` of a bus node (a GENI wrapper's) names the IOMMU for the engines behind it.
                         let has_iommu = stack[1..=depth].iter().any(|a| a.has_iommu);
-                        f(&DtDevice { name: n.name, compatible, base, size, reg2, regs, irq: n.irq, depth, dma_mask, dma_offset, dma_coherent, dma_coherent_own: n.dma_coherent, dma_noncoherent, has_iommu, pci_host: n.pci_bus, dt_node: n.at }, n.marks, device);
+                        let parent = parent_of(stack[1..=depth].iter().map(|n| n.level));
+                        let (irq, irq_flags) = controllers.first_line(parent, n.interrupts, n.interrupts_extended).unwrap_or((0, 0));
+                        let nth = |i: usize| {
+                            let (ac, sc) = if depth >= 2 { stack[depth - 1].cells } else { (2, 1) };
+                            if !(1..=2).contains(&ac) || !(1..=2).contains(&sc) {
+                                return None;
+                            }
+                            let (at, raw) = (i.checked_mul((ac + sc) as usize * 4)?, n.reg?);
+                            let (b, z) = (cells_at(raw, at, ac)?, cells_at(raw, at.checked_add(ac as usize * 4)?, sc)?);
+                            ranges_to_cpu(&stack[..depth], b, z).map(|b| (b, z))
+                        };
+                        f(&DtDevice { name: n.name, compatible, base, size, reg2, regs, irq, irq_flags, depth, dma_mask, dma_offset, dma_coherent, dma_coherent_own: n.dma_coherent, dma_noncoherent, has_iommu, pci_host: n.pci_bus, dt_node: n.level.at }, n.marks, device, &nth);
                     }
                 }
                 depth -= 1;
             }
-            FDT_PROP => {
-                if off.checked_add(8)? > end {
-                    return None;
-                }
-                let len = unsafe { read_be32(ptr, off) } as usize;
-                let name = strings_off.checked_add(unsafe { read_be32(ptr, off + 4) } as usize)?;
-                off += 8;
-                if off.checked_add(len)? > end {
-                    return None;
-                }
-                if name < strings_end && depth > 0 && depth < DEPTH {
-                    // SAFETY: `off..off + len` was bounds-checked against the blob.
-                    let val: &[u8] = unsafe { core::slice::from_raw_parts(ptr.add(off), len) };
-                    let is = |n: &[u8]| unsafe { streq(ptr, name, strings_end, n) };
+            Some(Tok::Prop(name, off, len)) => {
+                if depth > 0 && depth < DEPTH {
+                    let val = c.bytes(off, len);
+                    let is = |n: &[u8]| c.name_is(name, n);
                     let u32_val = || if len == 4 { Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]])) } else { None };
                     if is(b"#address-cells") {
                         stack[depth].cells.0 = u32_val().unwrap_or(2);
@@ -3070,28 +2691,18 @@ unsafe fn dtb_walk(ptr: *const u8, f: &mut dyn FnMut(&DtDevice<'_>, Marks, bool)
                     } else if is(b"phandle") || is(b"linux,phandle") {
                         stack[depth].phandle = u32_val().unwrap_or(0);
                     } else if is(b"interrupt-parent") {
-                        stack[depth].names_parent = true;
+                        stack[depth].level.parent = Some(u32_val().unwrap_or(0));
+                    } else if is(b"#interrupt-cells") {
+                        stack[depth].level.controls = true;
                     } else if is(b"interrupts") {
-                        stack[depth].interrupted = true;
-                        let w = |i: usize| val.get(i * 4..i * 4 + 4)
-                            .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-                        stack[depth].irq = match len {
-                            l if l >= 12 && l % 12 == 0 => match (w(0), w(1)) {
-                                // GIC: SPI (0) numbers from 32, PPI (1) from 16.
-                                (Some(0), Some(n)) => n.saturating_add(32),
-                                (Some(1), Some(n)) => n.saturating_add(16),
-                                _ => 0,
-                            },
-                            l if l >= 4 && l % 4 == 0 => w(0).unwrap_or(0),
-                            _ => 0,
-                        };
+                        stack[depth].interrupts = Some(val);
+                    } else if is(b"interrupts-extended") {
+                        stack[depth].interrupts_extended = Some(val);
                     }
                 }
-                off = align4_checked(off + len)?;
             }
-            FDT_NOP => {}
-            FDT_END => return if depth == 0 { Some(reached_all) } else { None },
-            _ => return None,
+            Some(Tok::Nop) => {}
+            None => return (c.whole && depth == 0).then_some(reached_all),
         }
     }
 }
@@ -3111,66 +2722,61 @@ pub unsafe fn dtb_memory(ptr: *const u8, f: &mut dyn FnMut(u64, u64)) -> Option<
         /// Its children's are.
         Regions,
     }
-    // SAFETY: the caller's precondition; every read below is bounds-checked against the blob first.
-    unsafe {
-        let mut c = TokCursor::new(ptr)?;
-        let mut entry = read_be32(ptr, 16) as usize;
-        // A blob with no reservation block says so with a zero offset.
-        while entry != 0 {
-            if entry.checked_add(16)? > c.totalsize {
-                return None;
-            }
-            let (base, size) = (read_be64(ptr, entry), read_be64(ptr, entry + 8));
-            if (base, size) == (0, 0) {
-                break;
-            }
-            f(base, size);
-            entry += 16;
+    // SAFETY: the caller's precondition.
+    let mut c = unsafe { TokCursor::new(ptr) }?;
+    let mut entry = be32_at(c.blob, 16)? as usize;
+    // A blob with no reservation block says so with a zero offset.
+    while entry != 0 {
+        let (base, size) = (be64_at(c.blob, entry)?, be64_at(c.blob, entry.checked_add(8)?)?);
+        if (base, size) == (0, 0) {
+            break;
         }
+        f(base, size);
+        entry += 16;
+    }
 
-        // The root is depth 1; a region sits at depth 3.
-        let mut cells = [(2u32, 1u32); 4];
-        let mut holds = [Holds::Nothing; 4];
-        let mut depth = 0usize;
-        loop {
-            match c.next() {
-                Some(Tok::Begin) => {
-                    depth += 1;
-                    if depth < cells.len() {
-                        cells[depth] = (2, 1);
-                        let name = c.node_name();
-                        holds[depth] = match depth {
-                            2 if name == b"memory" || name.starts_with(b"memory@") => Holds::Memory,
-                            2 if name == b"reserved-memory" => Holds::Regions,
-                            3 if holds[2] == Holds::Regions => Holds::Memory,
-                            _ => Holds::Nothing,
-                        };
-                    }
+    // The root is depth 1; a region sits at depth 3.
+    let mut cells = [(2u32, 1u32); 4];
+    let mut holds = [Holds::Nothing; 4];
+    let mut depth = 0usize;
+    loop {
+        match c.next() {
+            Some(Tok::Begin) => {
+                depth += 1;
+                if depth < cells.len() {
+                    cells[depth] = (2, 1);
+                    let name = c.node_name();
+                    holds[depth] = match depth {
+                        2 if name == b"memory" || name.starts_with(b"memory@") => Holds::Memory,
+                        2 if name == b"reserved-memory" => Holds::Regions,
+                        3 if holds[2] == Holds::Regions => Holds::Memory,
+                        _ => Holds::Nothing,
+                    };
                 }
-                Some(Tok::End) => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        return Some(());
-                    }
-                }
-                Some(Tok::Prop(name, off, len)) if depth > 0 && depth < cells.len() => {
-                    if c.name_is(name, b"#address-cells") && len == 4 {
-                        cells[depth].0 = c.be32(off, 0);
-                    } else if c.name_is(name, b"#size-cells") && len == 4 {
-                        cells[depth].1 = c.be32(off, 0);
-                    } else if holds[depth] == Holds::Memory && c.name_is(name, b"reg") {
-                        let (ac, sc) = cells[depth - 1];
-                        if !(1..=2).contains(&ac) || !(1..=2).contains(&sc) {
-                            return None;
-                        }
-                        for at in c.bytes(off, len).chunks_exact((ac + sc) as usize * 4) {
-                            f(cells_at(at, 0, ac)?, cells_at(at, ac as usize * 4, sc)?);
-                        }
-                    }
-                }
-                Some(Tok::Prop(..) | Tok::Nop) => {}
-                None => return None,
             }
+            Some(Tok::End) => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(());
+                }
+            }
+            Some(Tok::Prop(name, off, len)) if depth > 0 && depth < cells.len() => {
+                if c.name_is(name, b"#address-cells") && len == 4 {
+                    cells[depth].0 = c.be32(off, 0);
+                } else if c.name_is(name, b"#size-cells") && len == 4 {
+                    cells[depth].1 = c.be32(off, 0);
+                } else if holds[depth] == Holds::Memory && c.name_is(name, b"reg") {
+                    let (ac, sc) = cells[depth - 1];
+                    if !(1..=2).contains(&ac) || !(1..=2).contains(&sc) {
+                        return None;
+                    }
+                    for at in c.bytes(off, len).chunks_exact((ac + sc) as usize * 4) {
+                        f(cells_at(at, 0, ac)?, cells_at(at, ac as usize * 4, sc)?);
+                    }
+                }
+            }
+            Some(Tok::Prop(..) | Tok::Nop) => {}
+            None => return None,
         }
     }
 }
@@ -3198,17 +2804,13 @@ pub unsafe fn dtb_mem_windows(ptr: *const u8, lo: u64, hi: u64, out: &mut [(u64,
             n += 1;
         }
     };
-    // SAFETY: the caller's precondition.
-    let walked = unsafe {
-        dtb_devices(ptr, &mut |d| {
-            if d.compatible.split(|&b| b == 0).any(|c| RAM_BACKED.contains(&c)) {
-                return;
-            }
-            for (b, s) in d.regs.entries {
-                note(b, s);
-            }
-        })
+    let mut each = |d: &DtDevice<'_>| {
+        if !d.compatible.split(|&b| b == 0).any(|c| RAM_BACKED.contains(&c)) {
+            d.regs.entries.iter().for_each(|&(b, s)| note(b, s));
+        }
     };
+    // SAFETY: the caller's precondition.
+    let walked = unsafe { dtb_devices(ptr, &mut each) };
     // SAFETY: as above.
     if let Some(h) = unsafe { dtb_pci_host(ptr) } {
         note(h.ecam_base, h.ecam_size);
@@ -3244,6 +2846,7 @@ pub struct DtSpiSlave {
 /// # Safety
 /// Same precondition as [`dtb_parse`].
 pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSlave> {
+    // SAFETY: the caller's precondition.
     let mut c = unsafe { TokCursor::new(ptr) }?;
 
     const DEPTH: usize = 16;
@@ -3260,15 +2863,14 @@ pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSl
     let mut stack = [blank; DEPTH];
     let mut depth = 0usize;
     loop {
-        // SAFETY: the cursor bounds every token and name against the validated header.
-        match unsafe { c.next() }? {
-            Tok::Begin => {
+        match c.next() {
+            Some(Tok::Begin) => {
                 depth += 1;
                 if depth < DEPTH {
                     stack[depth] = blank;
                 }
             }
-            Tok::End => {
+            Some(Tok::End) => {
                 if depth == 0 {
                     return None;
                 }
@@ -3280,28 +2882,38 @@ pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSl
                 }
                 depth -= 1;
             }
-            Tok::Prop(name, off, len) if depth > 0 && depth < DEPTH => {
-                // SAFETY: `next` bounded the value.
-                let val = unsafe { c.bytes(off, len) };
-                let is = |n: &[u8]| unsafe { c.name_is(name, n) };
-                if is(b"#address-cells") && len == 4 {
-                    stack[depth].addr_cells = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
-                } else if is(b"compatible") {
-                    stack[depth].matches = compatible_has(val, compatible);
-                } else if is(b"status") {
-                    stack[depth].enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
-                } else if is(b"reg") {
-                    // The chip select is the low cell of the first address.
-                    let ac = if depth >= 2 { stack[depth - 1].addr_cells } else { 2 };
-                    stack[depth].cs = cells_at(val, 0, ac).and_then(|v| u32::try_from(v).ok());
-                } else if is(b"spi-max-frequency") && len == 4 {
-                    stack[depth].hz = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+            Some(Tok::Prop(name, off, len)) => {
+                if depth > 0 && depth < DEPTH {
+                    let val = c.bytes(off, len);
+                    let is = |n: &[u8]| c.name_is(name, n);
+                    if is(b"#address-cells") && len == 4 {
+                        stack[depth].addr_cells = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                    } else if is(b"compatible") {
+                        stack[depth].matches = compatible_has(val, compatible);
+                    } else if is(b"status") {
+                        stack[depth].enabled = val.starts_with(b"okay\0") || val.starts_with(b"ok\0");
+                    } else if is(b"reg") {
+                        // The chip select is the low cell of the first address.
+                        let ac = if depth >= 2 { stack[depth - 1].addr_cells } else { 2 };
+                        stack[depth].cs = cells_at(val, 0, ac).and_then(|v| u32::try_from(v).ok());
+                    } else if is(b"spi-max-frequency") && len == 4 {
+                        stack[depth].hz = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                    }
                 }
             }
-            Tok::Prop(..) | Tok::Nop => {}
+            Some(Tok::Nop) => {}
+            None => return None,
         }
     }
 }
+
+#[path = "cursor.rs"]
+mod cursor;
+pub use cursor::{dtb_blob, dtb_blob_mut};
+use cursor::{be32_at, be64_at, blob_at, Tok, TokCursor};
+
+#[path = "fdt.rs"]
+pub mod fdt;
 
 #[path = "dt_energy.rs"]
 mod dt_energy;
@@ -3315,6 +2927,17 @@ pub use dt_topology::*;
 #[path = "dt_dma.rs"]
 mod dt_dma;
 pub use dt_dma::*;
+#[path = "dt_memory.rs"]
+mod dt_memory;
+pub use dt_memory::*;
+
+#[path = "dt_image.rs"]
+pub mod dt_image;
+
+#[path = "dt_interrupts.rs"]
+mod dt_interrupts;
+use dt_interrupts::{parent_of, Chip, Controllers, Level, Parent};
+
 #[path = "dt_numa.rs"]
 mod dt_numa;
 pub use dt_numa::*;

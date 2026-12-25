@@ -34,9 +34,7 @@ views_row() { # <label> <isa: rv|arm> <features> <held|canary|stale>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false -device virtio-rng-device \
@@ -44,10 +42,7 @@ views_row() { # <label> <isa: rv|arm> <features> <held|canary|stale>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -271,6 +266,7 @@ host_job host_canary_row "decisions: resolve per task canary" decisions-tests ca
 # gate-slot: domain_host_row 790
 gate_rows_inspect_decision_counts_admin_only_canary() {
 # A dropped record: the counts by rule go on past it, and it is counted by ring.
+host_job mutant_row "records: early region without its header canary" records-early-header-lost
 host_job mutant_row "inspect: dropped decision waits canary" inspect-dropped-decision-waits
 host_job mutant_row "inspect: dropped records count canary" inspect-dropped-records-halved
 # Every Domain's decision counts are in the admin region only
@@ -593,6 +589,11 @@ gate_rows_ktest_row() {
     par "ktest native image seed (rv)" ktest_row "ktest native image seed (rv)" rv "" "" "" '^ok [0-9]+ - native_spawn_and_exec_seed_slots[[:space:]]*$'
     KTEST_SMP=4 KTEST_QEMU_EXTRA="-device virtio-rng-device" par "ktest rng vDSO (rv)" ktest_row "ktest rng vDSO (rv)" rv "" "" "" '^\[KTEST\] RNG vDSO ready after generation [1-9][0-9]* advanced to [1-9][0-9]*
 ^\[KTEST\] RNG slots live on 4 online CPUs'
+    # What a batched flush saves, on the unit of each ISA.
+    KTEST_QEMU_EXTRA="-device riscv-iommu-pci -netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on,iommu_platform=on" \
+        par "ktest iommu unmap batch (rv)" ktest_row "ktest iommu unmap batch (rv)" rv ",pci" "" "" '^\[KTEST\] iommu riscv-iommu: unmap [0-9]+ ns with a flush each, [0-9]+ ns with one in 16'
+    KTEST_QEMU_EXTRA="-machine iommu=smmuv3 -netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on,iommu_platform=on" \
+        par "ktest iommu unmap batch (arm)" ktest_row "ktest iommu unmap batch (arm)" arm ",pci" "" "" '^\[KTEST\] iommu smmuv3: unmap [0-9]+ ns with a flush each, [0-9]+ ns with one in 16'
     par "ktest (arm)" ktest_row "ktest (arm)" arm "" "" "" '\[IRQ\] irq-thread up on CPU [0-9]+: budget [0-9]+ % of [0-9]+ us, priority [0-9]+'
 } # gate rows
 
@@ -801,9 +802,11 @@ gate_rows_ktest_cap_generation_canary_rv() {
     par "ktest pi boost racing wake canary (rv)" ktest_row "ktest pi boost racing wake canary (rv)" rv "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest bound band drift canary (rv)" ktest_row "ktest bound band drift canary (rv)" rv "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
     par "ktest slot freed on a wake list canary (rv)" ktest_row "ktest slot freed on a wake list canary (rv)" rv "" "slot_free_sees_wake_list" "canary=slot-free-on-wake-list"
+    par "ktest ended task socket canary (rv)" ktest_row "ktest ended task socket canary (rv)" rv "" "ended_task_gets_no_socket" "canary=socket-owner-probe-unset"
     par "ktest pi boost racing wake canary (arm)" ktest_row "ktest pi boost racing wake canary (arm)" arm "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest bound band drift canary (arm)" ktest_row "ktest bound band drift canary (arm)" arm "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
     par "ktest slot freed on a wake list canary (arm)" ktest_row "ktest slot freed on a wake list canary (arm)" arm "" "slot_free_sees_wake_list" "canary=slot-free-on-wake-list"
+    par "ktest ended task socket canary (arm)" ktest_row "ktest ended task socket canary (arm)" arm "" "ended_task_gets_no_socket" "canary=socket-owner-probe-unset"
 } # gate rows
 
 # gate-slot: ktest_heap_guard_rv 10
@@ -814,6 +817,12 @@ gate_rows_ktest_heap_guard_rv() {
     for isa in rv arm; do
         par "ktest reclaim rt pin canary ($isa)" ktest_row "ktest reclaim rt pin canary ($isa)" "$isa" "" "reclaim_spares_a_domain_with_a_real_time_task" "canary=reclaim-rt-pin-skip"
     done
+    # An image's zeroed pages (kernel/src/smokes/zero_run.rs): taken at launch, left out of a locked program, charged to nobody.
+    par "ktest image zeros eager canary (arm)" ktest_row "ktest image zeros eager canary (arm)" arm "" \
+        "+untouched_buffer_takes_few_frames one_touch_takes_one_frame" "canary=image-zeros-eager"
+    par "ktest image zeros lazy canary (arm)" ktest_row "ktest image zeros lazy canary (arm)" arm "" "+locked_image_is_taken_whole" "canary=image-zeros-lazy"
+    par "ktest image zeros uncharged canary (arm)" ktest_row "ktest image zeros uncharged canary (arm)" arm "" \
+        "+untouched_buffer_is_charged" "canary=image-zeros-uncharged"
 } # gate rows
 
 # gate-slot: ktest_row_pie 20
@@ -849,6 +858,8 @@ gate_rows_ktest_why_durable_off_canary_rv() {
 gate_rows_ktest_kcall_atomic_canary_rv() {
     par "ktest kcall atomic canary (rv)" ktest_row "ktest kcall atomic canary (rv)" rv ",kcall-atomic-canary" "kernel_endpoint_call_is_refused_under_a_spinlock a_power_read_under_a_spinlock_is_refused"
     par "ktest kcall atomic canary (arm)" ktest_row "ktest kcall atomic canary (arm)" arm ",kcall-atomic-canary" "kernel_endpoint_call_is_refused_under_a_spinlock a_power_read_under_a_spinlock_is_refused"
+    par "ktest suspend notice canary (rv)" ktest_row "ktest suspend notice canary (rv)" rv ",notice-no-exec-canary" "suspend_notice_reaches_a_driver"
+    par "ktest suspend notice canary (arm)" ktest_row "ktest suspend notice canary (arm)" arm ",notice-no-exec-canary" "suspend_notice_reaches_a_driver"
     par "ktest kcall contain canary (rv)" ktest_row "ktest kcall contain canary (rv)" rv "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
     par "ktest kcall contain canary (arm)" ktest_row "ktest kcall contain canary (arm)" arm "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
     # A descriptor-form call that carries a deadline waits on the timer
@@ -993,10 +1004,13 @@ gate_rows_ktest_sum_switch_canary_rv() {
     par "ktest SUM switch canary (rv)" ktest_row "ktest SUM switch canary (rv)" rv ",rv-sum-switch-canary" "rv_context_switch_clears_sum"
 } # gate rows
 
-# gate-slot: ktest_runtime_canaries_rv 25
-gate_rows_ktest_rvv_rv() {
-    ktest_rvv_row() { KTEST_QEMU_EXTRA="-cpu rv64,v=true,vlen=256,elen=64" ktest_row "$@"; }
-    par "ktest rvv (rv)" ktest_rvv_row "ktest rvv (rv)" rv ",CONFIG_RV_V_PROBE=y" "" "" '^ok [0-9]+ - rvv_matmul_matches_scalar_at_every_k$'
+# gate-slot: ktest_runtime_canaries_rv 30
+gate_rows_ktest_svade_svadu_rv() {
+    # Both tokens in the device tree: the update is off until each hart asks for it by SBI FWFT.
+    ktest_svadu_row() { KTEST_QEMU_EXTRA="-cpu rv64,svade=on,svadu=on" ktest_row "$@"; }
+    par "ktest svade+svadu (rv)" ktest_svadu_row "ktest svade+svadu (rv)" rv "" "" "" '^\[MM\] PTE A/D update: hardware'
+    par "ktest svadu token canary (rv)" ktest_svadu_row "ktest svadu token canary (rv)" rv "" \
+        "+rv_hardware_ad_update_is_on_where_trusted" "canary=svadu-token-trust"
 } # gate rows
 
 # gate-slot: ktest_lockdep_canaries_rv 10
@@ -1274,6 +1288,8 @@ gate_rows_x86_ktest_row() {
 # gate-slot: ktest_x86 10
 gate_rows_ktest_x86() {
     par "ktest (x86)" x86_ktest_row "ktest (x86)" "" "" "" "" "$x86_hv_ok_lines"
+    X86_MACHINE=q35 KTEST_QEMU_EXTRA="-device intel-iommu -netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on,iommu_platform=on" \
+        par "ktest iommu unmap batch (x86)" x86_ktest_row "ktest iommu unmap batch (x86)" ",pci" "" "" "" '^\[KTEST\] iommu vt-d: unmap [0-9]+ ns with a flush each, [0-9]+ ns with one in 16'
     # As on riscv64 and aarch64: no irq-thread, so the console's COM1 line has no thread to serve it.
     par "ktest irq-thread canary (x86)" x86_ktest_row "ktest irq-thread canary (x86)" "" "irq_thread_serves_kernel_lines" "canary=irq-thread-skip"
 } # gate rows
@@ -1367,6 +1383,7 @@ gate_rows_ktest_cap_generation_canary_x86() {
     par "ktest pi boost racing wake canary (x86)" x86_ktest_row "ktest pi boost racing wake canary (x86)" "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest bound band drift canary (x86)" x86_ktest_row "ktest bound band drift canary (x86)" "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
     par "ktest slot freed on a wake list canary (x86)" x86_ktest_row "ktest slot freed on a wake list canary (x86)" "" "slot_free_sees_wake_list" "canary=slot-free-on-wake-list"
+    par "ktest ended task socket canary (x86)" x86_ktest_row "ktest ended task socket canary (x86)" "" "ended_task_gets_no_socket" "canary=socket-owner-probe-unset"
 } # gate rows
 
 # gate-slot: asym_y_without_energy_x86 160

@@ -8,12 +8,12 @@ config SENSOR_INSTANCES
     default 16
     help
       The sensors the kernel keeps for the `Sensor` interface
-      (crates/drivers/base/src/sensors.rs): the board's own come first,
-      in the order the topology's `sensor.<n>` endpoints name them (the
-      IMU is 0, the power monitor 9; the IMU's die temperature follows
-      them: 11), then every temperature sensor a thermal zone reads (the
-      SpacemiT K1's TSEN block has five, the other boards one). 16 is
-      what the largest board needs; a board whose sensors do not fit
+      (crates/drivers/base/src/sensors.rs). The first 11 numbers are the
+      board's own, reserved on every image and vacant where no producer
+      is built in (azos_devif::sensor::instance), then come the
+      temperature sensors the thermal zones read (the SpacemiT K1's TSEN
+      block has five, the other boards one). 16 is what the largest
+      board needs; a board whose sensors do not fit
       does not build. A capability on an instance past the limit, or on
       one not registered, answers BAD_ARGUMENT or NOT_READY. Cost: a
       registry slot per instance; the streams are the board's nine

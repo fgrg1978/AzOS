@@ -4,14 +4,17 @@
 
 use crate::rt_core::{self, refusal_numbers, Ask, HartLoad, Refusal};
 
-/// A shape with no density is not asked. `full`, no row, or no gate answers "not held" without a record.
+/// `beside_ppm` is what the task's Domain has booked already: the row holds the sum. A shape with no density is not asked. `full`, no row, or no gate answers "not held" without a record.
 /// `rt-envelope-canary` (host suite only, never in a build) skips the question.
-pub fn held_by_row(tid: u32, runtime_us: u64, period_us: u64, deadline_us: u64) -> bool {
+pub fn held_by_row(tid: u32, runtime_us: u64, period_us: u64, deadline_us: u64, beside_ppm: u32) -> bool {
     if cfg!(feature = "rt-envelope-canary") {
         return false;
     }
     match rt_core::density_ppm(runtime_us, period_us, deadline_us) {
-        Ok(density_ppm) => !azos_common::envelope::asked(azos_common::envelope::Ask::RtTime { tid, density_ppm }),
+        Ok(ppm) => {
+            let density_ppm = ppm.saturating_add(beside_ppm);
+            !azos_common::envelope::asked(azos_common::envelope::Ask::RtTime { tid, density_ppm })
+        }
         Err(_) => false,
     }
 }

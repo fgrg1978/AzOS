@@ -664,16 +664,15 @@ choice
       AMD-Vi unit. Without it an MSI is a plain DMA write into the LAPIC
       window: the device picks vector and delivery mode (NMI, INIT, any
       exception vector), and ring 3 is refused `msi.<k>` grants. With
-      IOMMU_VTD the kernel enables VT-d remapping for the IOAPIC pins and
-      every MSI of a PCI function, then refuses the compatibility format.
-      AMD-Vi offers are not taken, and ring 3 gets no `msi.<k>` under
-      remapping yet.
+      IOMMU_VTD or IOMMU_AMDVI the kernel routes the IOAPIC pins and every
+      MSI of a PCI function through the unit's table, then refuses the
+      compatibility format. It needs the table to say which requester each
+      IOAPIC is, and on AMD-Vi every CPU to have an APIC id of 8 bits.
       n: boot line only. probe: boot on with a warning when remapping is
       not enabled. require: refuse to boot then (the default of the
       Hardened, Separation and Confidential postures; probe elsewhere).
       "Not enabled" covers an IOMMU whose tables offer no remapping as well
-      as an offer nothing takes, and an AMD-Vi unit, which require refuses
-      until its remapping is taken. With no IOMMU at all the boot goes on
+      as an offer nothing takes. With no IOMMU at all the boot goes on
       under every choice, says so and leaves a `hardening-fallback`
       record, unless X86_IOMMU_REQUIRED.
 
@@ -694,6 +693,125 @@ config X86_IOMMU_REQUIRED
       so and records it (`hardening-fallback`, subject 10, why 1). y: the
       boot refuses. Set by the Confidential posture, where a bus master
       outside any IOMMU breaks the confinement the posture promises.
+
+config X86_AP_PROTECTION_REQUIRED
+    bool "Keep a CPU offline when a protection register differs from the boot CPU's"
+    default y if SECURITY_HARDENED || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    help
+      Each CPU sets its own CR0.WP, CR4.PGE, SMEP and UMIP, kernel IBT,
+      split-lock detection and page-table key, and reads them back. y: a CPU
+      whose set differs from the boot CPU's stays offline. n: it comes
+      online, the boot says so and leaves a `cpu-refused` record with the
+      verdict `admit`. EFER.NXE, CR4.PCIDE and CR4.SMAP must match whatever
+      this says: the shared page tables and the trap entry rely on them.
+
+config X86_MCA
+    bool "Machine-check banks: correct, retire and recover from memory errors"
+    default y
+    help
+      y: the kernel switches the machine-check banks on, reads them in the
+      #MC handler and acts on what they say: a page with an uncorrected
+      error that nothing used leaves service, and an error the machine
+      cannot survive halts it with the bank named. Corrected errors are
+      found by interrupt (X86_MCA_CMCI) or by a sweep (X86_MCA_POLL_MS), and
+      a page that keeps having them leaves service (MM_RETIRE_CORRECTED).
+      n: every machine check halts, no bank is read, and what the hardware
+      reports is what the firmware chose.
+
+config X86_MCA_RECOVERY
+    bool "A machine check in a program ends that program only"
+    default y
+    help
+      The CPU names the page a program was about to read or execute bad data
+      from (Intel with software error recovery, AMD with SUCCOR). y: that
+      task ends with `HardwareError` and its page leaves service; the rest
+      goes on. n: the machine halts, with its actuators stopped, on any
+      consumed error, for a system that must not run on after one. Unused
+      without X86_MCA.
+
+config X86_MCA_CMCI
+    bool "Corrected errors interrupt (CMCI)"
+    default y
+    help
+      y: a bank that can interrupts when it corrects an error, one CPU per
+      shared bank. n: only the sweep of X86_MCA_POLL_MS finds them: no
+      interrupt a failing memory module can raise, for a CPU with deadlines.
+      Unused without X86_MCA.
+
+config X86_MCA_CMCI_PER_S
+    int "Corrected-error interrupts one CPU takes in a second"
+    range 1 1000
+    default 15
+    help
+      Past this many the CPU switches them off and looks at its banks once a
+      second, until it finds them empty. Each costs one register read per
+      bank it owns. Unused without X86_MCA_CMCI.
+
+config X86_MCA_POLL_MS
+    int "Sweep of the banks for errors nobody announced (ms, 0: never)"
+    range 0 3600000
+    default 300000
+    help
+      From the tick of each CPU: one register read per bank, with interrupts
+      off. It finds the corrected errors of a CPU without CMCI, and of a bank
+      whose owner went offline. 0: a CPU without CMCI never reports one.
+      Unused without X86_MCA.
+
+config X86_MCA_MEET_US
+    int "How long the CPUs wait for each other in a machine check (us)"
+    range 1000 2000000
+    default 1000000 if HWCLASS_SERVER
+    default 100000
+    help
+      A machine check that is not local reaches every CPU at once (Intel).
+      They look at their banks one after the other, because cores share some,
+      and none leaves before the last. A CPU that does not come in this time
+      halts the machine. Firmware that takes the check first can hold a CPU
+      for long; Linux waits one second. Unused without X86_MCA.
+
+config X86_POWER_KEY
+    bool "ACPI power button"
+    default y if USERSPACE_POWER
+    help
+      The fixed power button of the FADT: the kernel takes the ACPI hardware
+      over from the firmware, turns off every other source of the SCI and
+      counts the presses. The power service reads the count
+      (`POLICY_STATE_POWER_KEY`) and powers the machine off in order; it starts
+      at boot with POWER_SERVICE_START, and without it a press does nothing.
+      n: the firmware keeps the button. A machine whose button only AML
+      describes (hardware-reduced ACPI, a control-method button) has none here.
+
+config X86_ACPI_SERVICE
+    bool "AML for a ring-3 ACPI service"
+    default y if HWCLASS_DESKTOP || HWCLASS_SERVER
+    help
+      Batteries, lids, thermal zones and legacy interrupt routing are
+      described by AML, code the firmware ships and nobody checked. The
+      kernel never runs it: `ACPID.ELF` does, in ring 3, with a budget. y:
+      the kernel copies the DSDT and the SSDTs into a read-only object
+      (`acpi.tables`), names the memory the firmware map calls ACPI NVS
+      (`mmio.acpi:nvs`) and the event registers (`ioport.acpi:gpe0`) for a
+      row to be granted, takes the SCI even with no power button, and turns
+      off an event that fired until the service has served it. Never given:
+      RAM, the interrupt controllers, the IOMMUs, the HPET, the SMI and
+      reset ports, and PCI configuration space but for what
+      X86_ACPI_PCI_CONFIG says. n: nothing of it. Raises
+      X86_IOPORT_BITMAP_PORTS, for the event registers are past 0x3FF.
+
+config X86_ACPI_PCI_CONFIG
+    bool "AML reads the chipset bridges' PCI configuration"
+    depends on X86_ACPI_SERVICE && DRV_PCI
+    default y if SECURITY_GENERAL
+    help
+      AML reads registers of the chipset (which interrupt a legacy line
+      raises, where a block of ports is) in the configuration space of the
+      host and ISA bridges. y: the kernel names the configuration page of
+      each such function of bus 0 (`mmio.acpi:pci1f0`, device 0x1f function
+      0), one function a page, for a row to be granted READ; one that
+      interrupts with messages is not named, and no row may write. The page
+      shows ring 3 where the chipset keeps its tables. n: no page, and AML
+      that reads configuration space fails. A posture above General starts
+      at n. It needs the memory-mapped configuration space (ACPI MCFG).
 
 choice
     prompt "PKU (protection keys for user pages)"
@@ -772,6 +890,20 @@ choice
         bool "require: baseline; refuse to boot without it"
 endchoice
 
+config X86_USER_HIGH_AREA
+    bool "User mappings above 4 GiB"
+    default n
+    help
+      A native program's mappings that no longer fit below USER_STACK_TOP
+      go to a second area that starts at 4 GiB and ends at 2^47, or at the
+      end of the user half (2^56 with X86_LA57) for an image that carries
+      the note WIDE_VA_NOTE_TYPE and whose topology row says
+      `wide_va = true`. The per-task page says which (VTP_USER_VA_TOP).
+      Not a Linux program's. x86_64 only: on the other two ISAs the user
+      half above the board's ceiling holds device windows.
+      n: every mapping lies below USER_STACK_TOP and the row key does
+      nothing.
+
 choice
     prompt "CET indirect-branch tracking"
     default X86_CET_IBT_PROBE
@@ -782,9 +914,8 @@ choice
       `-C jump-tables=no`), and the boot sets CR4.CET and
       IA32_S_CET.ENDBR_EN alone, NO_TRACK_EN clear, on every CPU that has it
       (arch/x86_64/src/cpu/cfi.rs): ring 0 is enforced, ring 3
-      is not (IA32_U_CET is per process). Exported to ring 3 as
-      HWCAP_X86_CET_IBT in the vDSO hwcap word (azos_libsys::vdso_hwcap), set
-      once the kernel sets CR4.CET. An ENDBR64 at each function entry grows
+      is not: the kernel never writes IA32_U_CET, so HWCAP_X86_CET_IBT in the
+      vDSO hwcap word reads 0 whatever CR4.CET says. An ENDBR64 at each function entry grows
       the text, and CET state adds an XSAVES supervisor component.
       Needs X86_XSAVES.
       n: the fallback always. probe: the CPUID probe picks. require: the
@@ -805,9 +936,9 @@ choice
     default X86_CET_SHSTK_PROBE
     help
       CPUID.(7,0):ECX[7]: a hardware return-address stack (the x86 twin of
-      aarch64 PAuth return signing). Nothing enables it. Exported to ring 3 as
-      HWCAP_X86_CET_SHSTK in the vDSO hwcap word (azos_libsys::vdso_hwcap), set only once the kernel
-      sets CR4.CET (it leaves CR4.CET clear, so the bit reads 0). Cost when
+      aarch64 PAuth return signing). Nothing enables it, in ring 0 or in
+      ring 3, so HWCAP_X86_CET_SHSTK in the vDSO hwcap word reads 0, also when
+      X86_CET_IBT sets CR4.CET. Cost when
       used: one shadow-stack page set per task and the CET XSAVES state.
       Needs X86_XSAVES.
       n: the fallback always. probe: the CPUID probe picks. require: the
@@ -1048,21 +1179,23 @@ config X86_KERNEL_GLOBAL_PAGES
 # kernel/src/entry/x86_64/ (cpu_init.rs, fp.rs, asm/trap_entry.S).
 
 config X86_IST_STACK_SIZE_KB
-    int "IST stack for #DF, NMI and #MC, each (KiB)"
+    int "IST stack for #DF, NMI, #MC (two) and #DB, each (KiB)"
     range 2 8
     default 4
     help
-      The three exceptions that may arrive on a stack the kernel cannot
+      The four exceptions that may arrive on a stack the kernel cannot
       trust (#DF after a fault while pushing, NMI and #MC because they
       ignore IF and can land inside syscall_entry before it leaves the user
-      RSP) each get a known-good stack through the TSS IST slots.  They are
+      RSP, #DB because `mov ss` holds one back until syscall_entry) each
+      get a known-good stack through the TSS IST slots, #MC two: one that
+      comes as the handler of another returns takes the second.  They are
       carved from the TOP of each CPU's interrupt stack
       (INTERRUPT_STACK_SIZE_KB), so this costs no RAM of its own: it leaves
-      INTERRUPT_STACK_SIZE_KB - 3 x this for device interrupt handlers, and
+      INTERRUPT_STACK_SIZE_KB - 5 x this for device interrupt handlers, and
       the build refuses less than 4 KiB left.  4 KiB is Linux's
       EXCEPTION_STKSZ on every configuration without KASAN, and the same on
       every profile here: the handlers print and stop (#DF, #MC) or count
-      (NMI), whatever the board.  Raise it only if a handler grows.
+      (NMI, #DB), whatever the board.  Raise it only if a handler grows.
 
 config X86_XSAVE_AREA_BYTES
     int "Per-task FP/SIMD save area (bytes, a multiple of 64)"

@@ -160,5 +160,40 @@ fn unticked_encoder_is_not_ready() {
 fn a_vdso_bind_is_gated_like_a_read() {
     let _g = serial();
     assert_eq!(server(board::ENCODER, CapPerms::WRITE).bind_vdso().code, outcome::DENIED);
-    assert_eq!(server(azos_devif::sensor::TYPES, CapPerms::READ).bind_vdso().code, outcome::BAD_ARGUMENT);
+    assert_eq!(server(azos_abi::vdso::VTP_SENSOR_SLOTS as u32, CapPerms::READ).bind_vdso().code, outcome::BAD_ARGUMENT);
+}
+
+/// **A sensor says what each value of its record is**: the ABI's quantity number, the scale to its base unit, and an end.
+/// Reading the record by what it says gives the numbers the class packed. Canary `sensor-describe-order`: the channels are
+/// answered from the last.
+#[test]
+fn sensor_describes_its_record() {
+    use azos_abi::sensor_sample::quantity;
+    use azos_devif::sensor::Channel;
+    let _g = serial();
+    let gps = server(board::GPS, CapPerms::READ);
+    let ch = |i| gps.describe(i);
+    assert_eq!(
+        ch(0).value,
+        Channel {
+            quantity: quantity::COORDINATE, width: 4, signed: true, rate_hz: board::SLOW_HZ,
+            num: 1, den: 10_000_000, min: -900_000_000, max: 900_000_000,
+        }
+    );
+    assert_eq!(ch(5).code, outcome::UNSUPPORTED, "five channels");
+    let s = board::GPS_SENSOR.pack(&[-371_234_567, 12, 45_000, 1, 9], 0, 1);
+    let mut rec = [0u8; 24];
+    let n = s.copy_to(&mut rec);
+    let (mut rest, mut got) = (&rec[..n], Vec::new());
+    for i in 0..5 {
+        let (v, after) = ch(i).value.split(rest).expect("the record reaches it");
+        got.push(v);
+        rest = after;
+    }
+    assert_eq!(got, [-371_234_567, 12, 45_000, 1, 9]);
+    assert!(rest.is_empty());
+    assert_eq!(server(board::GPS, CapPerms::WRITE).describe(0).code, outcome::DENIED);
+    let limit = azos_drv_base::sensors::INSTANCES as u32;
+    assert_eq!(server(limit, CapPerms::READ).describe(0).code, outcome::BAD_ARGUMENT);
+    assert_eq!(server(limit - 1, CapPerms::READ).describe(0).code, outcome::NOT_READY, "no sensor holds it");
 }

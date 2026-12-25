@@ -53,6 +53,13 @@ fn spawn(name: &str, entry: fn(usize), cpu: i8) -> Result<(), &'static str> {
         .ok_or("no slot for a test task")
 }
 
+fn take_turns(cpu: i8) -> Result<(), &'static str> {
+    spawn("ktest-sum-reader", reader, cpu)?;
+    spawn("ktest-sum-holder", holder, cpu)?;
+    crate::ktest::wait("the two tasks did not finish within KTEST_LATE_TIMEOUT_MS",
+        || DONE.load(Ordering::Acquire) == 2)
+}
+
 // A task that yields inside a `UserAccess` window hands the next task `SUM`
 // clear, and gets it back clear. Canary `rv-sum-switch-canary` (the switch
 // without the clear): this test alone goes not ok.
@@ -64,10 +71,11 @@ azos_ktest::ktest_late! {
         for s in [&OPEN, &SEEN, &RESUMED] {
             s.store(NONE, Ordering::Relaxed);
         }
-        spawn("ktest-sum-reader", reader, cpu)?;
-        spawn("ktest-sum-holder", holder, cpu)?;
-        crate::ktest::wait("the two tasks did not finish within KTEST_LATE_TIMEOUT_MS",
-            || DONE.load(Ordering::Acquire) == 2)?;
+        // The holder's switch with its window open is the one under test, not a fault for lockdep.
+        azos_sync::lockdep::plant_user_window(true);
+        let turns = take_turns(cpu);
+        azos_sync::lockdep::plant_user_window(false);
+        turns?;
         match (OPEN.load(Ordering::Relaxed), SEEN.load(Ordering::Relaxed), RESUMED.load(Ordering::Relaxed)) {
             (NONE, ..) | (_, NONE, _) | (.., NONE) => Err("the two tasks did not take turns"),
             (0, ..) => Err("UserAccess::enable left SUM clear"),

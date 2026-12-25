@@ -3,6 +3,10 @@
 //! Host tests for the Terminal object. The `#[path]` modules are the sources `TERMD.ELF` is built from.
 //! Driven through the generated client stub over a loopback, so the wire form the shell sends is the one under test.
 
+#[path = "../../../../crates/core/libsys/src/input_map.rs"]
+mod input_map;
+pub use input_map::EventRing;
+
 #[path = "../../../../userspace/services/termd/src/edit.rs"]
 pub mod edit;
 #[path = "../../../../userspace/services/termd/src/disc.rs"]

@@ -48,6 +48,8 @@ pub struct Dev {
     pub trailing_avail: bool,
     /// dataAvail drops after this many response bytes.
     pub truncate_at: Option<usize>,
+    /// stsValid only in Reception and Completion, where it qualifies expect and dataAvail (QEMU's TIS).
+    pub valid_only_qualifying: bool,
     pub script: VecDeque<(Vec<u8>, Vec<u8>)>,
     /// Answers every command itself (a model of the TPM's state) instead of the script.
     pub responder: Option<Box<dyn FnMut(&[u8]) -> Vec<u8>>>,
@@ -79,6 +81,7 @@ impl Dev {
             stuck_expect: false,
             trailing_avail: false,
             truncate_at: None,
+            valid_only_qualifying: false,
             script: VecDeque::new(),
             responder: None,
             seen: Vec::new(),
@@ -138,7 +141,8 @@ impl Dev {
                 self.polls_left -= 1;
             }
         }
-        let mut b: u8 = 0x80;
+        let qualifies = matches!(self.state, State::Reception | State::Completion);
+        let mut b: u8 = if self.valid_only_qualifying && !qualifies { 0 } else { 0x80 };
         match self.state {
             State::Ready => b |= 0x40,
             State::Reception if self.needs_more() => b |= 0x08,

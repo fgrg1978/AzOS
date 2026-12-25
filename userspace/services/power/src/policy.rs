@@ -115,7 +115,26 @@ pub const fn cap_index(n: u32, pct: u32) -> u32 {
     }
 }
 
-/// One domain, unpacked from `POLICY_STATE_DOMAIN_BASE + d`.
+/// A press since the count was `seen`. A machine with no key answers `WORD_ERR`, which is no count.
+pub fn key_pressed(seen: u64, now: u64) -> bool {
+    seen != WORD_ERR && now != WORD_ERR && now != seen
+}
+
+/// Answers in a row that say this row may not use the `energypolicy` endpoint. A kernel without a key, or without `energy`, is no such answer.
+#[derive(Default)]
+pub struct Denials(u32);
+
+impl Denials {
+    const MAX: u32 = 3;
+
+    /// The reading of one pass ended with `code`. `true`: the row holds no right to serve, so asking on is only noise.
+    pub fn enough(&mut self, code: u32) -> bool {
+        self.0 = if matches!(code, outcome::DENIED | outcome::NO_SERVER) { self.0 + 1 } else { 0 };
+        self.0 >= Self::MAX
+    }
+}
+
+/// One domain, unpacked from its `POLICY_SEL_DOMAIN` word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DomainInfo {
     /// How many OPPs the table holds.
@@ -180,7 +199,7 @@ pub enum Step {
         /// QoS class.
         class: u32,
         /// Domains this class may run on. Bit d is domain d.
-        domains: u32,
+        domains: u64,
     },
 }
 
@@ -204,11 +223,23 @@ pub struct Outcome {
     pub refused: u32,
     /// Fallback calls attempted.
     pub fallbacks: u32,
-    /// The machine has no energy model, so nothing was asked.
+    /// The machine has no energy model, or the kernel gave no reading of one, so nothing was asked.
     pub no_model: bool,
     /// A call or a state read failed outright: no capability, or no `energy` in the kernel.
     /// The run stopped.
     pub failed: bool,
+}
+
+impl Outcome {
+    /// Whether `power serve` stays resident: no reading only leaves the governing out. The devices and the power key are answered without it.
+    pub fn serves(&self) -> bool {
+        !self.failed || self.no_model
+    }
+}
+
+/// The preset `power serve` takes from the kernel's mode word. No reading asks for nothing.
+pub fn serve_preset(mode: u64) -> Option<Preset> {
+    if mode == WORD_ERR { Some(Preset::Performance) } else { Preset::from_mode(mode) }
 }
 
 /// What to ask after a refusal, or `None` to leave the previous value.
@@ -252,13 +283,13 @@ fn call<P: PowerPolicy + ?Sized>(p: &mut P, s: Step) -> u32 {
         Step::RateLimit(r) => p.set_rate_limit(r),
         Step::IdleDepth(d) => p.set_idle_depth(d),
         Step::PowerCap { domain, mw } => p.set_power_cap(domain, mw),
-        Step::Parked(mask) => p.set_parked(mask),
-        Step::QosDomains { class, domains } => p.set_qos_domains(class, domains),
+        Step::Parked(mask) => p.set_parked(0, mask),
+        Step::QosDomains { class, domains } => p.set_qos_domains(class, 0, domains),
     }
 }
 
 fn domain<P: PowerPolicy + ?Sized>(p: &P, d: u32) -> Option<DomainInfo> {
-    match p.state(POLICY_STATE_DOMAIN_BASE as u32 + d) {
+    match p.state(policy_sel(POLICY_SEL_DOMAIN, d, 0)) {
         WORD_ERR => None,
         w => Some(DomainInfo::of(w)),
     }
@@ -309,7 +340,7 @@ pub fn apply<P: PowerPolicy + ?Sized>(p: &mut P, prof: &Profile, log: &mut dyn F
     let mut out = Outcome::default();
     let n = match p.state(POLICY_STATE_DOMAINS as u32) {
         WORD_ERR => {
-            out.failed = true;
+            (out.failed, out.no_model) = (true, true);
             return out;
         }
         0 if !cfg!(feature = "pw-nomodel-canary") => {
@@ -358,7 +389,7 @@ pub fn signature<P: PowerPolicy + ?Sized>(p: &P) -> [u64; 4] {
 }
 
 /// Upper bound on domains in the kernel model (`azos_energy::model::MAX_DOMAINS`).
-pub const MAX_DOMAINS: usize = 4;
+pub const MAX_DOMAINS: usize = azos_limits::ENERGY_MAX_DOMAINS as usize;
 /// QoS classes: `QOS_DEFAULT` is 0, then `QOS_LATENCY`, `QOS_THROUGHPUT`,
 /// and `QOS_BACKGROUND` at 3.
 pub const QOS_CLASSES: u32 = 4;
@@ -542,12 +573,12 @@ impl Machine {
             safety_mw: [0; MAX_DOMAINS],
             low_mw: [0; MAX_DOMAINS],
         };
-        let opp = |d: usize, i: u32| match p.state((POLICY_STATE_OPP_BASE + d as u64 * POLICY_STATE_OPP_STRIDE) as u32 + i) {
+        let opp = |d: usize, i: u32| match p.state(policy_sel(POLICY_SEL_OPP, d as u32, i)) {
             WORD_ERR => None,
             w => Some((w as u32, (w >> 32) as u32)),
         };
         for d in 0..n {
-            m.cpus[d] = match p.state(POLICY_STATE_CPUS_BASE as u32 + d as u32) {
+            m.cpus[d] = match p.state(policy_sel(POLICY_SEL_CPUS, d as u32, 0)) {
                 WORD_ERR => return None,
                 w => w,
             };
@@ -607,8 +638,8 @@ impl Machine {
     /// Domains QoS class `class` may use under `b`.
     /// Every domain, except the fastest when the budget keeps that class efficient.
     /// One domain leaves nowhere else to put the class.
-    pub fn qos_domains(&self, class: u32, b: &Budget) -> u32 {
-        let all = (1u32 << self.domains) - 1;
+    pub fn qos_domains(&self, class: u32, b: &Budget) -> u64 {
+        let all = (1u64 << self.domains) - 1;
         if b.efficient_qos >> class & 1 != 0 && self.domains > 1 {
             all & !(1 << self.fastest())
         } else {
@@ -689,18 +720,14 @@ pub fn apply_budget<P: PowerPolicy + ?Sized>(
     out
 }
 
-/// Budget words as the kernel reports them: the parked mask, the power caps folded together, the QoS placements folded together.
+/// Budget words as the kernel reports them: the parked CPUs, a digest of the power caps, a digest of the QoS placements.
 /// Compared the same way as [`signature`]. The serve loop re-applies when it moves.
 pub fn budget_signature<P: PowerPolicy + ?Sized>(p: &P, m: &Machine) -> [u64; 3] {
-    let mut caps = 0u64;
-    for d in 0..m.domains {
-        caps = caps << 24 | p.state(POLICY_STATE_POWER_CAP_BASE as u32 + d as u32) & 0xFF_FFFF;
-    }
-    let mut qos = 0u64;
-    for c in 0..QOS_CLASSES {
-        qos = qos << 8 | p.state(POLICY_STATE_QOS_BASE as u32 + c) & 0xFF;
-    }
-    [p.state(POLICY_STATE_PARKED as u32), caps, qos]
+    // FNV-1a over whole words: no cap of a machine with many domains falls off the end.
+    let digest = |kind: u32, n: u32| {
+        (0..n).fold(0xcbf2_9ce4_8422_2325u64, |h, i| (h ^ p.state(policy_sel(kind, i, 0))).wrapping_mul(0x100_0000_01b3))
+    };
+    [p.state(policy_sel(POLICY_SEL_PARKED, 0, 0)), digest(POLICY_SEL_POWER_CAP, m.domains as u32), digest(POLICY_SEL_QOS, QOS_CLASSES)]
 }
 
 /// Profile for `base` at degrade `level`, then the budget when the machine has a model and the profile found one.

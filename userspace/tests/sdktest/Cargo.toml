@@ -13,9 +13,6 @@ azos_libsys = { path = "../../../crates/core/libsys" }
 opt-level = "s"
 lto = true
 panic = "abort"
-# `std` brings thousands of symbols; the loader reads at most 128 KiB of file
-# (EXEC_MAX_BYTES), and the symbol table is not part of the image.
-strip = "symbols"
 
 # Prevents Cargo from merging this crate into the workspace above (see
 # userspace/services/reflex/Cargo.toml).

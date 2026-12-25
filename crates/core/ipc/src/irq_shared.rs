@@ -6,7 +6,9 @@
 //! function's Interrupt Status when the line fires, delivers only to the sharer whose function raised it, and silences that function
 //! until the owner answers. With the option off nothing here is reachable: `mediated` is a constant `false`.
 
-use crate::irq_bind::{irq_remove, irq_remove_generation, line_refused, queue, BindError, MSI_LINE};
+use crate::irq_bind::{end_binding, irq_remove, irq_remove_generation, irq_unbind_generation, line_refused, queue, BindError, MSI_LINE};
+use azos_abi::cap::{ty, CapHandle};
+use azos_abi::error::Status;
 use azos_decision::numbers::LineWhy;
 use azos_irq::intx::{Ack as Verdict, Pci2, Policy, Refuse, Shared};
 use azos_irq::lines::{self, Ack, IRQ_BINDINGS};
@@ -44,13 +46,16 @@ fn pci() -> Option<Via> {
 struct Slot {
     line: u32,
     function: u32,
-    /// Binds of this slot between their join and their store: the place is not given back while one is in flight.
+    /// Binds of this slot between their join and their store, and the [`function_gone`] at work on it: the place is not given back, nor the
+    /// slot to another function, while one is in flight.
     pending: u32,
+    /// The function left the bus: no bind joins, and the slot is free once nothing is in flight.
+    gone: bool,
 }
 
 impl Slot {
     const fn new(line: u32, function: u32) -> Self {
-        Slot { line, function, pending: 0 }
+        Slot { line, function, pending: 0, gone: false }
     }
 }
 
@@ -96,9 +101,9 @@ fn test(map: &[AtomicU64; LINE_WORDS], line: u32) -> bool {
     bit(line).is_some_and(|(w, m)| map[w].load(Ordering::Acquire) & m != 0)
 }
 
-/// `irq` is a sharer slot's resource word.
+/// `irq` is a sharer slot's resource word. A vector of a PCI function has one more bit set and is none.
 pub const fn is_slot(irq: u32) -> bool {
-    ENABLED && irq & MSI_LINE != 0 && (irq & !MSI_LINE) >= SLOT_BASE
+    ENABLED && irq & MSI_LINE != 0 && (irq & !MSI_LINE) >= SLOT_BASE && azos_irq::lines::slot_function(irq).is_none()
 }
 
 const fn slot_index(irq: u32) -> Option<usize> {
@@ -131,7 +136,7 @@ pub(crate) fn slot_for(line: u32, function: u32) -> Option<u32> {
         return None;
     }
     let mut s = STATE.lock_irqsave();
-    let k = match s.slots.iter().position(|x| x.is_some_and(|x| x.function == function)) {
+    let k = match s.slots.iter().position(|x| x.is_some_and(|x| x.function == function && x.line == line && !x.gone)) {
         Some(k) => k,
         None => {
             let k = s.slots.iter().position(Option::is_none)?;
@@ -140,6 +145,11 @@ pub(crate) fn slot_for(line: u32, function: u32) -> Option<u32> {
         }
     };
     Some(slot_word(k))
+}
+
+/// Does slot `irq` stand for `function` on the bus? Asked under the lock of the table a capability of the slot goes to.
+pub(crate) fn stands_for(irq: u32, function: u32) -> bool {
+    slot_index(irq).is_some_and(|k| STATE.lock_irqsave().slots[k].is_some_and(|s| s.function == function && !s.gone))
 }
 
 /// A line nobody shares any more goes back to the controller, masked. Under `STATE`, so a join of the line cannot see it half gone.
@@ -158,7 +168,7 @@ pub(crate) fn join(irq: u32, owner: u32) -> Result<(u32, u32, bool), BindError> 
     let pci = pci().ok_or(BindError::NoMsi)?;
     let (line, joined) = {
         let mut s = STATE.lock_irqsave();
-        let slot = s.slots[k].ok_or(BindError::NoMsi)?;
+        let slot = s.slots[k].filter(|x| !x.gone || cfg!(feature = "intx-gone-slot-joins-canary")).ok_or(BindError::NoMsi)?;
         let joined = s.med.join(slot.line, slot.function, owner, true, &pci, Policy::build());
         if joined.is_ok() {
             if let Some(x) = s.slots[k].as_mut() {
@@ -201,6 +211,18 @@ pub fn route<C: IrqChip>(chip: &C, irq: u32, serial: u64, cpu: u32) -> Option<u3
     Some(at)
 }
 
+/// The end of a sharer's bind: its line is routed ([`route`]) and the binding `serial` stays only while `seed`, the capability it was
+/// asked with, names the slot still. A function that left meanwhile took it back, and the slot may be another one's by now. `false`:
+/// the bind is undone.
+pub fn open<C: IrqChip>(chip: &C, irq: u32, tid: u32, seed: CapHandle, serial: u64, cpu: u32) -> bool {
+    let named = || crate::cap_store::with_table(tid, |t| !t.is_void(seed) && t.peek_raw(seed).is_some_and(|(kind, _, r)| kind == ty::IRQ && r == irq));
+    let stands = route(chip, irq, serial, cpu).is_some() && (named() == Some(true) || cfg!(feature = "intx-open-without-seed-canary"));
+    if !stands {
+        irq_unbind_generation(chip, irq, tid, serial);
+    }
+    stands
+}
+
 /// A sharer goes (unbind, exit, a refused route): its function stays silent, its `place` goes, and the last one hands the line back. A
 /// later place of the same slot or owner is left alone.
 pub(crate) fn leave<C: IrqChip>(chip: &C, irq: u32, place: u32) {
@@ -209,6 +231,49 @@ pub(crate) fn leave<C: IrqChip>(chip: &C, irq: u32, place: u32) {
     let Some(slot) = s.slots[k] else { return };
     let _ = s.med.leave(slot.function, place, &pci);
     forget_if_empty(chip, &s, slot.line);
+}
+
+/// Slot of `function`, closed: no bind joins it, no grant names it, and its place on the line is gone.
+fn close<C: IrqChip>(chip: &C, function: u32) -> Option<u32> {
+    let mut s = STATE.lock_irqsave();
+    let k = s.slots.iter().position(|x| x.is_some_and(|x| x.function == function && !x.gone))?;
+    let slot = s.slots[k].as_mut()?;
+    slot.gone = true;
+    slot.pending += 1;
+    let line = slot.line;
+    if let (Some(place), Some(pci)) = (s.med.place_of(function), pci()) {
+        let _ = s.med.leave(function, place, &pci);
+    }
+    forget_if_empty(chip, &s, line);
+    Some(slot_word(k))
+}
+
+/// The PCI function left the bus, and its registers and Interrupt Status with it. The capabilities of its slot go from every table,
+/// whoever binds it loses the binding, and its port is told `NoDevice`. The sharers of the other functions keep the line. A bind on its
+/// way finds the slot closed, or its place gone when it asks for the route.
+pub fn function_gone<C: IrqChip>(chip: &C, function: u32) {
+    if !ENABLED {
+        return;
+    }
+    while let Some(irq) = close(chip, function) {
+        crate::cap_store::revoke_line(irq);
+        while let Some(b) = lines::message_where(|b| b.irq == irq).filter(|_| !cfg!(feature = "intx-gone-untold-canary")) {
+            end_binding(chip, irq, b.owner_task, Status::NoDevice);
+        }
+        release(&mut STATE.lock_irqsave().slots, irq);
+    }
+}
+
+/// One user of slot `irq` is done with it; the last one of a slot whose function left frees it. The slot as it was left.
+fn release(slots: &mut [Option<Slot>; SLOTS], irq: u32) -> Option<Slot> {
+    let k = slot_index(irq)?;
+    let slot = slots[k].as_mut()?;
+    slot.pending = slot.pending.saturating_sub(1);
+    let left = *slot;
+    if left.gone && (left.pending == 0 || cfg!(feature = "intx-gone-slot-early-canary")) {
+        slots[k] = None;
+    }
+    Some(left)
 }
 
 /// The line fired: deliver to the sharer whose function raised it. The interrupt path completes the line after.
@@ -295,15 +360,14 @@ pub fn ack(irq: u32, owner: u32) -> Ack {
 /// The bind of `irq` that joined `place` is over: `stored` says its binding is in the table. A failed bind gives the place back only
 /// when no other bind of the slot is in flight and no binding holds it (another thread of the task may have stored one meanwhile).
 pub(crate) fn settle<C: IrqChip>(chip: &C, irq: u32, place: u32, stored: bool) {
-    let Some(k) = slot_index(irq) else { return };
     let mut table = IRQ_BINDINGS.lock_irqsave();
     let mut s = STATE.lock_irqsave();
-    let Some(slot) = s.slots[k].as_mut() else { return };
-    slot.pending = slot.pending.saturating_sub(1);
-    let (idle, function, line) = (slot.pending == 0, slot.function, slot.line);
-    if stored {
+    let Some(Slot { line, function, pending, gone }) = release(&mut s.slots, irq) else { return };
+    // The place of a function that left went with it.
+    if stored || gone {
         return;
     }
+    let idle = pending == 0;
     let held = table.msis_mut().any(|b| b.shared && b.place == place);
     if (idle && !held) || cfg!(feature = "intx-failed-bind-frees-place-canary") {
         if let Some(pci) = pci() {
@@ -401,6 +465,7 @@ mod tests {
     const LINE: u32 = 5;
     const F_A: u32 = 0x10;
     const F_B: u32 = 0x18;
+    const F_C: u32 = 0x28;
 
     #[derive(Clone, Copy, Default)]
     struct Func {
@@ -455,6 +520,16 @@ mod tests {
         s.slots[0] = Some(Slot::new(LINE, F_A));
         s.slots[1] = Some(Slot::new(LINE, F_B));
         Some(g)
+    }
+
+    /// A function's vector, and the handle that acknowledges it, never reach the mediator.
+    #[test]
+    fn function_vector_is_no_sharer() {
+        assert_eq!(is_slot(slot_word(0)), ENABLED);
+        for (rid, k) in [(0, 0), (0x0100, 3), (u16::MAX, 2047)] {
+            assert!(!is_slot(azos_irq::lines::function_slot(rid, k).unwrap()), "{rid:#x} {k}");
+        }
+        assert!(!is_slot(crate::cap::objref::IRQ_MESSAGE | 1));
     }
 
     fn bind(k: usize, owner: u32, r: u32) -> Result<crate::irq_bind::Bound, BindError> {
@@ -832,6 +907,118 @@ mod tests {
         let (_, other, _) = join(slot_word(0), A).unwrap();
         settle(&CHIP, slot_word(0), other, false);
         assert!(!mediated(LINE), "a place nobody holds goes with its failed bind");
+    }
+
+    use crate::cap::{targets::Irq, Cap, CapPerms};
+    use crate::cap_store;
+
+    /// `tid` holds the capability of slot `k`, as its row would.
+    fn seed(k: usize, tid: u32) -> Cap<Irq> {
+        cap_store::reset(tid);
+        cap_store::grant::<Irq>(tid, CapPerms::READ.union(CapPerms::TRANSFER), slot_word(k)).expect("a slot's capability")
+    }
+
+    fn holds(tid: u32, cap: Cap<Irq>) -> bool {
+        cap_store::get(tid, cap, CapPerms::READ).is_ok()
+    }
+
+    /// A device is unplugged while its line is shared: the driver that had it is told there is nothing to come back to, and loses the
+    /// slot; the one beside it is told nothing and goes on. The last to go gives the line back.
+    ///
+    /// Mutation: end no binding (`intx-gone-untold-canary`): the driver waits for ever.
+    #[test]
+    fn gone_device_tells_its_sharer() {
+        let Some(_g) = setup() else { return };
+        let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
+        let (sa, sb) = (seed(0, A), seed(1, B));
+        routed(0, A, ra, 0);
+        routed(1, B, rb, 0);
+        raise(F_B);
+        dispatch(LINE);
+        function_gone(&CHIP, 0x20);
+        assert_eq!(irq_bindings_of(slot_word(1)), 1, "another function left");
+        function_gone(&CHIP, F_B);
+        assert!(__irq_binding_for_tests(slot_word(1)).is_none());
+        let told = |r| port::port_poll_ref(r).map(|e| (e.source_type, e.key, e.code));
+        let mut last = told(rb);
+        if last.is_ok_and(|e| e.0 == azos_abi::syscall_nr::PORT_EVENT_IRQ) {
+            last = told(rb);
+        }
+        assert_eq!(last, Ok((azos_abi::syscall_nr::PORT_EVENT_SOURCE_GONE, 0x71, Status::NoDevice as u16)));
+        assert_eq!((holds(B, sb), holds(A, sa)), (false, true));
+        assert_eq!(bind(1, B, rb), Err(BindError::NoMsi), "it cannot take the slot again");
+        assert_eq!(crate::irq_bind::irq_ack_msi(slot_word(1), B), Ack::NotBound, "an answer on its way");
+        assert!(!pending(ra) && mediated(LINE));
+        raise(F_A);
+        dispatch(LINE);
+        assert!(pending(ra), "the other driver keeps its interrupts");
+        function_gone(&CHIP, F_A);
+        assert!(!mediated(LINE));
+        assert_eq!(shared::cpu_of(LINE), None);
+    }
+
+    /// The device goes while a bind of its slot is on its way: before the join it is refused, between the join and the store the slot
+    /// waits for it and is no other function's, after the store the line is not opened for it.
+    ///
+    /// Mutation: let a closed slot be joined (`intx-gone-slot-joins-canary`), or give it to another function at once
+    /// (`intx-gone-slot-early-canary`).
+    #[test]
+    fn bind_meets_a_leaving_device() {
+        let Some(_g) = setup() else { return };
+        let ra = port::port_create_ref(A as usize).unwrap();
+        let s = seed(0, A);
+        let stored = bind(0, A, ra).unwrap();
+        assert_eq!(close(&CHIP, F_A), Some(slot_word(0)), "the first step of the end");
+        assert_eq!(bind(0, A, ra), Err(BindError::NoMsi));
+        assert!(!open(&CHIP, slot_word(0), A, s.raw(), stored.serial, 0));
+        assert_eq!((irq_bindings_of(slot_word(0)), shared::cpu_of(LINE)), (0, None));
+
+        drop(_g);
+        let Some(_g) = setup() else { return };
+        let (_, place, _) = join(slot_word(0), A).unwrap();
+        function_gone(&CHIP, F_A);
+        assert!(!mediated(LINE), "its place went");
+        assert_ne!(slot_for(LINE, F_C), Some(slot_word(0)), "a bind of the old function is still on its way");
+        settle(&CHIP, slot_word(0), place, true);
+        assert!(!STATE.lock_irqsave().slots.iter().flatten().any(|s| s.function == F_A), "freed by the last one");
+        assert_eq!(slot_for(LINE + 1, F_A), Some(slot_word(0)), "the device in its place, on its own line");
+        assert_eq!(line_of(slot_word(0)), Some(LINE + 1));
+    }
+
+    /// The capability was checked, the device left, and another function took the slot, all before the join: the binding does not stay.
+    ///
+    /// Mutation: do not look at the capability again (`intx-open-without-seed-canary`): the first driver has the other's interrupts.
+    #[test]
+    fn open_needs_the_seed() {
+        let Some(_g) = setup() else { return };
+        let ra = port::port_create_ref(A as usize).unwrap();
+        let s = seed(0, A);
+        let bound = bind(0, A, ra).unwrap();
+        assert!(open(&CHIP, slot_word(0), A, s.raw(), bound.serial, 0));
+        assert_eq!(irq_bindings_of(slot_word(0)), 1);
+        function_gone(&CHIP, F_A);
+        assert_eq!(slot_for(LINE, F_B + 8), Some(slot_word(0)));
+        bus(|b| b.insert(F_B + 8, Func { sticks: true, ..Func::default() }));
+        let bound = bind(0, A, ra).unwrap();
+        assert!(!open(&CHIP, slot_word(0), A, s.raw(), bound.serial, 0));
+        assert_eq!(irq_bindings_of(slot_word(0)), 0);
+        assert!(!mediated(LINE));
+    }
+
+    /// The walk that takes a slot back finds its capabilities and no other slot's, and none slips past it to a table it has seen.
+    ///
+    /// **Mutants** `cap-slot-no-line` and `cap-slot-moves-in-walk`.
+    #[test]
+    fn slot_capability_goes_with_its_walk() {
+        let _g = crate::harness::serial();
+        let (a, b) = (seed(0, A), seed(1, B));
+        let walks = crate::cap::objref::range_walks(ty::IRQ).unwrap();
+        walks.fetch_add(1, Ordering::Relaxed);
+        assert!(cap_store::move_cap(A, B, a.raw(), None).is_err(), "into a table the walk may have left");
+        walks.fetch_sub(1, Ordering::Relaxed);
+        let a = Cap::<Irq>::from_raw(cap_store::move_cap(A, B, a.raw(), None).expect("no walk, no refusal"));
+        assert_eq!(cap_store::revoke_line(slot_word(0)), 1);
+        assert_eq!((holds(B, a), holds(B, b)), (false, true));
     }
 
     /// A line the kernel masked as unclaimed moves with its CPU but stays masked until the next window.

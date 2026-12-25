@@ -12,9 +12,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def log(path, udp, tx, rx):
+def log(path, udp, tx, rx, pps=(1500, 2500), nicq=(800, 900)):
     with open(path, "w") as f:
-        for lane, ns in (("nic-egress", udp), ("tcp-bulk-tx", tx), ("tcp-bulk-rx", rx)):
+        for lane, ns in (("nic-egress", udp), ("net-pps-64", pps[0]), ("net-pps-1500", pps[1]), ("tcp-bulk-tx", tx), ("tcp-bulk-rx", rx),
+                         ("nicq-tx-pps", nicq[0]), ("nicq-rx-pps", nicq[1])):
             if ns is not None:
                 f.write(f"[VSBENCH] azos {lane} = {ns} ns/op\n")
 
@@ -34,23 +35,27 @@ def main():
         def skips(isa, path, lanes):
             r = subprocess.run([sys.executable, "-I", child, "check", isa, path], capture_output=True, text=True)
             return r.returncode == 0 and r.stdout.count("SKIP") == lanes
-        base, same, over, gone, tcp_wide, tcp_far = (os.path.join(d, n) for n in ("base", "same", "over", "gone", "tcp_wide", "tcp_far"))
+        base, same, over, gone, tcp_wide, tcp_far, pps_far, nicq_far = (os.path.join(d, n) for n in ("base", "same", "over", "gone", "tcp_wide", "tcp_far", "pps_far", "nicq_far"))
         log(base, 1000, 2000, 3000)
         log(same, 1020, 2000, 3000)
         log(over, 1060, 2000, 3000)
         log(tcp_wide, 1000, 2200, 3200)
         log(tcp_far, 1000, 2400, 3000)
         log(gone, 1000, 2000, None)
+        log(pps_far, 1000, 2000, 3000, (1700, 2500))
+        log(nicq_far, 1000, 2000, 3000, nicq=(800, 1080))
         cases = [
-            ("no baseline yet skips, and says so", 0 if skips("rv", base, 3) else 1, 0),
+            ("no baseline yet skips, and says so", 0 if skips("rv", base, 7) else 1, 0),
             ("record writes it", go("record", "rv", base), 0),
             ("the baseline itself passes", go("check", "rv", base), 0),
             ("2 per cent over is inside the tolerance", go("check", "rv", same), 0),
             ("6 per cent over on nic-egress fails", go("check", "rv", over), 1),
             ("10 per cent over on the TCP lanes is inside their tolerance", go("check", "rv", tcp_wide), 0),
             ("20 per cent over on a TCP lane fails", go("check", "rv", tcp_far), 1),
+            ("13 per cent over on net-pps-64 fails", go("check", "rv", pps_far), 1),
+            ("20 per cent over on nicq-rx-pps fails", go("check", "rv", nicq_far), 1),
             ("a lane missing from the log fails", go("check", "rv", gone), 1),
-            ("another ISA has no baseline yet and skips", 0 if skips("arm", base, 3) else 1, 0),
+            ("another ISA has no baseline yet and skips", 0 if skips("arm", base, 7) else 1, 0),
             ("an ISA with no network lane is refused", go("check", "x86", base), 2),
         ]
         bad = 0

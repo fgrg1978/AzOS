@@ -128,6 +128,21 @@ fn zero_burst_waits_then_expires() {
 }
 
 #[test]
+fn ready_burst_needs_no_valid() {
+    for k in ALL {
+        let (mut t, r) = rig(k, 0);
+        {
+            let mut d = r.dev.borrow_mut();
+            d.valid_only_qualifying = true;
+            d.burst = 3;
+            d.expect(STARTUP, STARTUP_OK);
+        }
+        assert_eq!(t.startup(StartupType::Clear), Ok(()), "{k:?}");
+        r.assert_clean();
+    }
+}
+
+#[test]
 fn burstcount_honoured_on_command() {
     // burst 3 against a 12-byte command: a driver that pushes everything at
     // once overruns the TPM's FIFO, which the device logs.

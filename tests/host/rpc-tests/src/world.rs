@@ -350,6 +350,7 @@ impl Host for FakeHost {
     }
     fn call(&mut self, ep: azos_abi::cap::HandleWord, msg: &mut MsgDesc) -> i64 {
         let mut req = *msg;
+        let answer_label;
         {
             let mut st = self.st.borrow_mut();
             if !st.alive(ep) {
@@ -366,6 +367,7 @@ impl Host for FakeHost {
                 st.lapse_once = false;
                 return Status::Refused.to_syscall_ret();
             }
+            answer_label = msg.label;
             let mut seen = Seen {
                 label: msg.label,
                 badge,
@@ -416,6 +418,8 @@ impl Host for FakeHost {
                 }
             }
         }
+        // The kernel's: a server answers under the label of the call it works on.
+        rep.label = answer_label;
         *msg = rep;
         0
     }
@@ -553,6 +557,7 @@ pub fn cfg(node: NodeId, epoch: u32) -> Config {
         rto_ns: 100 * MS,
         ping_ns: 1_000 * MS,
         miss_limit: 3,
+        labels: true,
         mac1: true,
         cookie: true,
         cookie_rotate_ns: 120_000 * MS,
@@ -734,6 +739,13 @@ impl World {
     }
 }
 
+/// Two nodes with their session up.
+pub fn up() -> RefCell<World> {
+    let w = RefCell::new(World::new());
+    w.borrow_mut().establish();
+    w
+}
+
 /// The generated stub over a world: what a caller on A uses.
 pub struct Via<'a>(pub &'a RefCell<World>);
 
@@ -773,13 +785,18 @@ impl Forger {
     /// Dial B as `node` with static key `key` (a node's own key is [`sk`]), from boot epoch `epoch` with Hello nonce `nonce`, and confirm with a Ping.
     /// `None` when B does not answer, or the answer does not verify.
     pub fn try_dial(w: &mut World, node: NodeId, key: [u8; 32], epoch: u32, nonce: u64) -> Option<Forger> {
+        Forger::try_dial_serving(w, node, key, epoch, nonce, &[0u8])
+    }
+
+    /// [`Forger::try_dial`], telling B it serves `ids`: a count, then that many little-endian interface ids.
+    pub fn try_dial_serving(w: &mut World, node: NodeId, key: [u8; 32], epoch: u32, nonce: u64, ids: &[u8]) -> Option<Forger> {
         // One key agreement per peer per `rto`: a forger is another try, not the same one.
         w.advance(cfg(B, 1).rto_ns + MS);
         let pro = chan::prologue(node, B, epoch, nonce);
         let mut eph = [0xE0u8; 32];
         eph[..8].copy_from_slice(&nonce.to_le_bytes());
         let mut hello = [0u8; HELLO_MAX];
-        let (hs, n) = chan::dial(StaticSecret::new(&key), &pk(B), &pro, &eph, &[0u8], &mut hello)?;
+        let (hs, n) = chan::dial(StaticSecret::new(&key), &pk(B), &pro, &eph, ids, &mut hello)?;
         let mut f = vec![0u8; HEADER_BYTES + n + MAC1_BYTES + MAC2_BYTES];
         put_header(&Header::new(Kind::Hello, 0, nonce, node, epoch), &mut f);
         f[HEADER_BYTES..HEADER_BYTES + n].copy_from_slice(&hello[..n]);

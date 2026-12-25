@@ -50,6 +50,20 @@ config FB_GENERIC
       else the plain PTE) and the boot prints one [FB] line. n: no
       framebuffer code is compiled.
 
+config DISPLAY_BEAT_MS
+    int "Display: milliseconds a still picture may go before the display is asked whether it is alive (0: never)"
+    range 0 60000
+    default 1000
+    help
+      Only with FB_GENERIC, and a source that answers (virtio-gpu).
+      crates/core/devhost/src/display.rs. While a display server holds the
+      screen and nothing is drawn, the kernel sends the display one request
+      that changes nothing each time this long passes. One that does not
+      answer it within a second is lost: it is reset and set up again, and
+      the picture comes back with it. Cost: one request and one interrupt
+      per beat, none while frames are drawn or nobody holds the screen. 0:
+      a display that dies under a still picture is noticed at the next frame.
+
 config FB_CONSOLE
     # cargo-feature: fb-console
     bool "Framebuffer text console (mirrors the UART console)"
@@ -79,6 +93,38 @@ config FB_PANIC_SCREEN
       message, hart and task) drawn straight onto the write-combining
       mapping, lock-free, so a panic inside the console or with the heap
       gone still reaches the screen. The text is the same the UART gets.
+
+config HMI_TRUSTED_PLANE
+    # cargo-feature: trusted-plane
+    bool "Trusted plane: the kernel shows a code over whoever owns the screen"
+    default y if USB_HID_CONFIRM
+    default n
+    depends on FB_GENERIC
+    help
+      Kernel feature `trusted-plane` (crates/drivers/fb/src/trusted.rs):
+      five lines the kernel draws over the text console or the
+      compositor's picture. No program can read them (they are in no
+      region, no log and no mirror) or cover them (every frame and every
+      console line is drawn around the rectangle). Its user is the code of
+      a keyboard plugged in after boot (USB_HID_CONFIRM). A panic takes the
+      screen from it. Cost when set: a small record, and two loads and a
+      fence per presented rectangle. n: such a code goes to the board's
+      UART, the only trusted output left (HMI_TRUSTED_SERIAL).
+
+config HMI_TRUSTED_SERIAL
+    bool "Trusted codes go to the board's UART also when a screen shows them"
+    default y if USE_SERVER || USE_GATEWAY
+    default n
+    depends on HMI_TRUSTED_PLANE
+    help
+      kernel/src/boot/usb/gate.rs. A code for a person goes to the trusted
+      plane; without a screen that can show it, straight to the board's
+      UART: not through the kernel log, the screen mirror or the USB
+      console, so no program sees it. y: to both at once, for a machine
+      whose administrator sits at the serial console or its management
+      controller while a framebuffer nobody watches exists. Whoever reads
+      that line can confirm a keyboard, so leave it n where the UART goes to
+      another device than a console.
 
 config INPUTD
     bool "Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path"
@@ -177,7 +223,8 @@ config COMPOSITOR
       and any holder of the call right takes the focus straight back.
 
       Needs a framebuffer (FB_GENERIC: virtio-gpu, ramfb, Limine, device
-      tree) and the input server. A build with no display behind the
+      tree) and the input server. The gui overlay turns it on with QEMU's
+      ramfb on riscv64 and virtio-gpu on aarch64 and x86_64 (microvm). A build with no display behind the
       connector still runs the server: it acknowledges the chord without a
       banner, so the focus stays obtainable. Memory objects (MAX_MEMOBJS):
       one per 64 pages of the screen (a 640x480 XRGB8888 screen is 5, a
@@ -216,6 +263,7 @@ config COMPOSITOR_FRAME_MS
 config COMPOSITOR_SURFACE_PAGES
     int "Compositor: 4 KiB pages of the screen's surface the server's row may hold"
     range 64 2048
+    default 1024 if USE_DESKTOP
     default 320
     help
       Only with COMPOSITOR. userspace/services/compositor. The full-screen
@@ -225,7 +273,8 @@ config COMPOSITOR_SURFACE_PAGES
       (crates/core/topology/src/memory.rs: a row's ceiling covers the shared
       memory it created). Its row's ceiling is this plus what the server
       itself needs. A 640x480 XRGB8888 screen takes 5 bands of 64 pages
-      (320, the default: QEMU's ramfb); 1280x800 takes 16 (1024). A screen
+      (320, the default: QEMU's ramfb); 1280x800 takes 16 (1024, the
+      desktop's default: QEMU's virtio-gpu without xres/yres). A screen
       whose bands need more is not claimed: the server says so and runs
       headless. Cost: the ceiling is counted by the boot's memory admission
       (the ring-3 rows' ceilings against the free pages); the frames are

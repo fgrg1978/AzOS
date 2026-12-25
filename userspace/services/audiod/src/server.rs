@@ -239,7 +239,8 @@ struct Stream {
     arena: usize,
     state: u32,
     cur: Option<Cur>,
-    gain: u32,
+    /// Gain of its last frame. `None` before the first: a stream starts at the gain it is due.
+    gain: Option<u32>,
     /// The next period returned carries `PERIOD_XRUN`.
     xrun_owed: bool,
     xruns: u32,
@@ -300,8 +301,9 @@ impl Stream {
     }
 
     /// Mix up to `frames` of this stream into `acc` (`channels` samples a frame).
-    /// Frames this stream did not have stay silence from it.
-    fn pull<E: Env>(&mut self, env: &mut E, acc: &mut [i32], frames: u32, channels: usize) -> u32 {
+    /// Frames this stream did not have stay silence from it. Its gain is `gain` at the last of them.
+    fn pull<E: Env>(&mut self, env: &mut E, acc: &mut [i32], frames: u32, channels: usize, gain: u32) -> u32 {
+        let from = self.gain.replace(gain).unwrap_or(gain);
         let fb = self.geo.frame_bytes as usize;
         let mut at = 0u32;
         while at < frames {
@@ -317,11 +319,12 @@ impl Stream {
             // `arena_bytes`. The memory is the client's, shared with it: a
             // sample it changes while this reads is a torn sample, and an arena
             // it takes back reads as zeros (`Env::map`). In the language's terms that is a data race, so nothing
-            // may index, branch or size by a sample's value: `accumulate` only
+            // may index, branch or size by a sample's value: `accumulate_ramp` only
             // adds each sample into the mix once.
             let src = unsafe { core::slice::from_raw_parts((self.arena + off) as *const u8, take as usize * fb) };
             let lo = at as usize * channels;
-            mixer::accumulate(&mut acc[lo..lo + take as usize * channels], src, self.gain);
+            let ramp = mixer::Ramp { from, to: gain, at, of: frames };
+            mixer::accumulate_ramp(&mut acc[lo..lo + take as usize * channels], src, channels, ramp);
             at += take;
             let pos = c.pos + take;
             if pos == c.frames {
@@ -677,8 +680,7 @@ impl<E: Env> Server<E> {
                 if !s.running() {
                     continue;
                 }
-                s.gain = gain;
-                let got = s.pull(env, &mut acc[..n], geo.period_frames, ch);
+                let got = s.pull(env, &mut acc[..n], geo.period_frames, ch, gain);
                 if got > 0 {
                     s.active_ns = now;
                 }
@@ -837,6 +839,7 @@ impl<E: Env> snd::Sound for Server<E> {
         s.active_ns = now;
         let was_draining = s.state == STATE_DRAINING;
         s.state = STATE_OPEN;
+        s.gain = None;
         s.cancel(env);
         if was_draining {
             s.give_end(env);
@@ -983,7 +986,7 @@ impl<E: Env> Server<E> {
             arena: a.va,
             state: STATE_OPEN,
             cur: None,
-            gain: mixer::GAIN_UNITY,
+            gain: None,
             xrun_owed: false,
             xruns: 0,
             frames: 0,

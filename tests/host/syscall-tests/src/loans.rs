@@ -450,3 +450,101 @@ fn a_handle_without_read_closes() {
     assert_eq!(crate::caps::sys_cap_close(blind), 0);
     assert_eq!(crate::caps::sys_cap_close(blind), errno(Status::CapStale));
 }
+
+/// **MOVE through the IPC transfer, end to end.** A task that maps an object
+/// and sends its capability by a MOVE entry loses the mapping (the real PTE,
+/// through the unmap hook), the receiver holds the references and the ownership,
+/// and the charge follows. The window addresses the MOVE freed are the sender's
+/// to take back.
+///
+/// **Canary** `memobj-move-keeps-map-canary`: the sender's mapping survives.
+#[test]
+fn a_moved_capability_takes_the_senders_mapping_with_it() {
+    use azos_mm::vmm::translate_user;
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    let pt_a = ring3(a, SLOT_A);
+    let _pt_b = ring3(b, SLOT_B);
+    fn unmap(root: usize, va: usize, pages: usize) {
+        let end = va + pages * azos_arch::PAGE_SIZE;
+        azos_mm::vmm::unmap_user_range_keep(root, va, end);
+    }
+    azos_ipc::memobj::set_unmap_hook(unmap);
+    azos_caps::cap_store::set_move_hook(azos_ipc::memobj::memobj_moved);
+    struct Unhook;
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            azos_ipc::memobj::__clear_hooks_for_tests();
+            azos_caps::cap_store::__clear_move_hook_for_tests();
+        }
+    }
+    let _u = Unhook;
+
+    become_task(a, pt_a);
+    let cap = handle(sys_shm_create_typed(1, 1, 0));
+    let va = sys_shm_map_typed(cap, 0) as usize;
+    assert!(translate_user(pt_a, va, false).is_some(), "mapped");
+    let r = resource_of::<Shm>(a, cap);
+    let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
+    let mut out = [azos_abi::cap::CAP_NULL; 1];
+    azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
+    assert!(translate_user(pt_a, va, false).is_none(), "MOVE left the sender's mapping");
+    let owner = || azos_ipc::memobj::memobj_owner(azos_caps::cap::objref::SHM.idx(r));
+    assert_eq!(owner(), Some(azos_caps::cap_store::domain_key_of(a)), "the receiver did not choose it yet");
+    azos_ipc::memobj::memobj_acquire_ref(b, r).expect("taken");
+    assert_eq!(owner(), Some(azos_caps::cap_store::domain_key_of(b)), "the receiver's Domain owns it");
+    assert!(azos_ipc::memobj::memobj_has_mapping_ref(a, r) == Ok(false));
+    // The sender's record is stale; its next shm call, `mmap` or `munmap` drops it.
+    become_task(a, pt_a);
+    let space = azos_sched::shim_space(pt_a);
+    assert_eq!(azos_mm::pager::shim_mappings(space), 1, "the sender's record outlives the MOVE until it looks");
+    assert!(azos_mm::pager::stale_pending(space));
+    crate::ipc_handlers::reap_stale_mappings();
+    assert_eq!(azos_mm::pager::shim_mappings(space), 0, "the sender dropped it");
+    assert!(!azos_mm::pager::stale_pending(space), "and has looked");
+}
+
+/// **A region is described before it is chosen**: its size, its access and what using it adds to the caller's account, with
+/// no reference taken. It adds nothing for who made it.
+/// Mutant `memobj-describe-takes-ref`.
+#[test]
+fn describe_takes_no_reference() {
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    let pt_a = ring3(a, SLOT_A);
+    let pt_b = ring3(b, SLOT_B);
+    become_task(a, pt_a);
+    let cap = handle(sys_shm_create_typed(3, 1, 0));
+    let r = resource_of::<Shm>(a, cap);
+    let refs = || azos_ipc::memobj::memobj_info(azos_caps::cap::objref::SHM.idx(r)).map(|(_, refs, _)| refs);
+    assert_eq!(shm_describe(cap), Ok([3, 1, 0]), "its maker pays for it already");
+    let shared = held::<Shm>(b, CapPerms::READ, r);
+    become_task(b, pt_b);
+    let [pages, writable, adds] = shm_describe(shared).expect("READ describes");
+    assert_eq!((pages, writable), (3, 1));
+    assert!(adds > 3, "its pages and its metadata: {adds}");
+    assert_eq!(refs(), Some(1), "nobody else holds it");
+    let blind = held::<Shm>(b, CapPerms::MAP, r);
+    assert!(shm_describe(blind).is_err(), "MAP alone reads nothing");
+}
+
+/// A spawn whose region the child's row may not borrow says so, and leaves the region as it was.
+/// Mutant `spawn-region-quota-hidden`.
+#[test]
+fn spawn_names_a_full_account() {
+    use crate::spawn_handoff::region_to_child;
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene::new(&[a, b]);
+    let (pt_a, _pt_b) = (ring3(a, SLOT_A), ring3(b, SLOT_B));
+    become_task(a, pt_a);
+    let r = resource_of::<Shm>(a, handle(sys_shm_create_typed(1, 1, 0)));
+    let refs = || azos_ipc::memobj::memobj_info(azos_caps::cap::objref::SHM.idx(r)).map(|(_, refs, _)| refs);
+    ipc_sched_shim::domain::shim_borrow_full(true);
+    let refused = region_to_child(b, r, 0);
+    ipc_sched_shim::domain::shim_borrow_full(false);
+    assert_eq!((refused, refs()), (Err(Status::Quota), Some(1)));
+    assert_eq!((region_to_child(b, r, 0), refs()), (Ok(()), Some(2)));
+}

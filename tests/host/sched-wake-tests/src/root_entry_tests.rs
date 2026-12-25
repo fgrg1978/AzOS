@@ -231,7 +231,7 @@ fn each_isa_leaves_in_order() {
     let x86 = after(include_str!("../../../../arch/x86_64/src/platform_impl.rs"), "fn leave_user_root_local(");
     assert!(x86.contains("tlb::leave_word("));
     for (isa, body, load) in [
-        ("riscv64", include_str!("../../../../arch/riscv/src/cpu.rs"), ("pub fn leave_satp(", "leave_root(|| load_satp(val), ||")),
+        ("riscv64", include_str!("../../../../arch/riscv/src/cpu/mod.rs"), ("pub fn leave_satp(", "leave_root(|| load_satp(val), ||")),
         ("x86_64", include_str!("../../../../arch/x86_64/src/tlb.rs"), ("pub fn leave_word(", "leave_root(|| mmu::cpu::write_cr3(")),
         ("aarch64", include_str!("../../../../arch/aarch64/src/platform_impl.rs"), ("fn leave_user_root_local(", "|| crate::sysregs::install_ttbr0_flush_local(published),")),
     ] {

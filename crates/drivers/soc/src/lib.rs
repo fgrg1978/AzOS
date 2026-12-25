@@ -11,17 +11,17 @@ pub mod boot;
 pub mod clk;
 pub mod consumer;
 pub mod effect;
-pub mod fdt;
 pub mod fixed;
 pub mod jh7110;
 pub mod k1;
+pub mod keys;
 pub mod pd;
 pub mod pinctrl;
 pub mod regulator;
 pub mod reset;
 
 pub use effect::{Class, Effect, EffectSink, Op, Refused};
-pub use fdt::{Fdt, NodeId};
+pub use azos_dtb::fdt::{self, Fdt, NodeId};
 
 /// `open(base, size)` is the device-tree `reg`. `None` means the window was not mapped, so the provider is not built.
 pub trait Open<M> {

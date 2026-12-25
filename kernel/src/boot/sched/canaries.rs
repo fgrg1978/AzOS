@@ -68,6 +68,15 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("arena-zero-early") {
         azos_sched::process::CANARY_ARENA_ZERO_EARLY.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    for (armed, how) in [
+        (canary!("image-zeros-eager"), azos_sched::process::ZERO_RUN_EAGER),
+        (canary!("image-zeros-lazy"), azos_sched::process::ZERO_RUN_LAZY),
+        (canary!("image-zeros-uncharged"), azos_sched::process::ZERO_RUN_UNCHARGED),
+    ] {
+        if armed {
+            azos_sched::process::ZERO_RUN_CANARY.store(how, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     // Every send capability to an
     // endpoint is counted where a table slot changes, and an endpoint left
     // with none tells the port its server bound it to. Before the first
@@ -212,6 +221,9 @@ pub(in crate::boot) fn install_sched_runtime() {
     // (ktest `waitgraph_ring3_owner_floored`).
     if canary!("timer-record-16") {
         azos_time::canary_record_16();
+    }
+    if canary!("tick-rate-fixed") {
+        azos_time::canary_fixed_tick();
     }
     if canary!("pi-boost-stale-bucket") {
         azos_sched::scheduler::canary_boost_stale_bucket();

@@ -52,6 +52,8 @@ pub mod io_ring;
 // `PORT_SRC_IRQ` stores its binding through `irq_bind_port`.
 #[path = "../../../../../../crates/core/ipc/src/irq_bind.rs"]
 pub mod irq_bind;
+#[path = "../../../../../../crates/core/ipc/src/msi_bind.rs"]
+pub mod msi_bind;
 
 #[path = "../../../../../../crates/core/ipc/src/irq_shared.rs"]
 pub mod irq_shared;
@@ -75,6 +77,10 @@ pub mod swap_cap;
 
 #[path = "../../../../../../crates/core/ipc/src/launch_cap.rs"]
 pub mod launch_cap;
+
+// What a row's grants are minted by (`foreign_fork_tests`).
+#[path = "../../../../../../crates/core/ipc/src/cap_seed.rs"]
+pub mod cap_seed;
 
 
 // `hart_id` is inline asm. This records the category and the four words only, in call order.
@@ -113,6 +119,35 @@ pub mod fastcall {
         SERVING.lock().unwrap_or_else(|e| e.into_inner()).push((handle, holder, caller));
     }
 
+    /// What a call in service says of itself (`azos_ipc::ep_queue::Served`).
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Served {
+        pub caller: u32,
+        pub told: Option<Told>,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Told {
+        pub label: u32,
+        pub origin: u64,
+        pub request: u64,
+    }
+
+    /// What a test says the descriptor-form calls took along, by handle.
+    static TOLD: std::sync::Mutex<Vec<(u64, Told)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Stand-in for `ep_queue::served`, tested with its queues in `tests/host/ipc-fast-tests`.
+    pub fn served(handle: u64, holder: u32) -> Option<Served> {
+        let (caller, _) = warrant_peer(handle, holder)?;
+        let told = TOLD.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|t| t.0 == handle).map(|t| t.1);
+        Some(Served { caller, told })
+    }
+
+    /// Test-only: the call `handle` took `told` along.
+    pub fn shim_tell(handle: u64, told: Told) {
+        TOLD.lock().unwrap_or_else(|e| e.into_inner()).push((handle, told));
+    }
+
     /// What a warrant move came to (`azos_ipc::ep_queue::Delegated`).
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub enum Delegated {
@@ -143,6 +178,7 @@ pub mod fastcall {
     /// Test-only: every call is answered.
     pub fn shim_answer_all() {
         SERVING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        TOLD.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// What [`held`] found (`azos_ipc::ep_queue::Held`).

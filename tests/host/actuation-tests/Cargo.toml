@@ -163,11 +163,17 @@ isr-latch-skipped-canary = []
 isr-latch-keeps-number-canary = []
 stop-holds-kept-canary = []
 stall-cuts-flight-canary = []
+land-cancel-uncalm-canary = []
+land-cancel-no-hold-canary = []
+land-cancel-uncentred-canary = []
+land-taken-no-clock-canary = []
 ground-hold-skipped-canary = []
 stall-record-in-tick-canary = []
 flight-unarmed-judged-canary = []
 # estop.rs: the hooks an interrupt latch left pending never run.
 isr-hooks-lost-canary = []
+# order.rs: a writer never looks at the latch again after its write.
+stop-look-skipped-canary = ["azos_common/stop-look-skipped-canary"]
 release-race-code-canary = []
 # effect_gate.rs: a Safe effect of a kind no provider serves is refused.
 unserved-safe-canary = []

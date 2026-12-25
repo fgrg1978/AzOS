@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
+
+# gate-slot: host_cfg_row 850
+gate_rows_nicq_need_wakeup_mutants_userspace() {
+host_job mutant_row "libsys: every push kicks canary" nicq-publish-always-kicks
+host_job mutant_row "libsys: refused kick forgotten canary" libsys-kick-forgotten
+} # gate rows
+
 # gate-slot: entropy_process_row 10
 gate_rows_entropy_process_row() {
 # ABITEST reads the one-byte mode from its private disk. The two boots
@@ -45,12 +52,12 @@ entropy_process_row() { # <label> <isa> <S|W|C|G|H|F|N>
             G|H) stop='stackguard: NO FAULT|\[PAGE FAULT\] Killing user task' ;;
             N) stop='\[DRVLAUNCH\] CPROBE.ELF waits for its image \(install = deferred\)' ;;
         esac
-        make_disk "$src" && cp "$src" "$base.fat" &&
+        row_disk "$src" "$base.fat" &&
             bash tools/gate/relibc_package_disk.sh "$isa" "$base.fat" "$base.img" "$cfg" "$sel" "$prog" $fixture >"$base.fixture.log" 2>&1 ||
             { bad; echo "      relibc disk preparation failed: $base.fixture.log"; return; }
         rm -f "$base.fat"
     else
-        make_disk "$src" && cp "$src" "$base.img" && printf '%s' "$mode" | mcopy -o -i "$base.img" - ::ENTROPY.TST ||
+        row_disk "$src" "$base.img" && printf '%s' "$mode" | mcopy -o -i "$base.img" - ::ENTROPY.TST ||
             { bad; echo "      could not prepare $isa ABITEST disk"; return; }
     fi
     par_ready
@@ -193,6 +200,7 @@ par "hyp: R1 no-secondary canary (arm)" hyp_monitor_row "hyp: R1 no-secondary ca
 
 # gate-slot: aarch64_kernel_boots_on_cortex_a53_8_0 20
 gate_rows_aarch64_shell_answers_help() {
+# covers: recovery:help good
 par "aarch64 shell answers help" shell_help_row "aarch64 shell answers help" arm
 } # gate rows
 
@@ -208,8 +216,7 @@ aarch64_userspace_row() {
     fi
     if [ ! -f "$A64_IMG" ]; then bad; echo "      not built: $A64_IMG"; return; fi
 
-    rm -f $AZOS_OUT/build/disk-aarch64.img $AZOS_OUT/build/disk-aarch64-systest.img
-    if ! logged make $AZOS_OUT/build/disk-aarch64.img $AZOS_OUT/build/disk-aarch64-systest.img; then
+    if ! try_disk $AZOS_OUT/build/disk-aarch64.img $AZOS_OUT/build/disk-aarch64-systest.img; then
         bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64.img \
 $AZOS_OUT/build/disk-aarch64-systest.img"
         return
@@ -223,9 +230,9 @@ $AZOS_OUT/build/disk-aarch64-systest.img"
 
     # ── Boot 1: hello ────────────────────────────────────────────────────
     local hello_disk="$CI_LOG_DIR/disk-aarch64-hello.img"
-    cp $AZOS_OUT/build/disk-aarch64.img "$hello_disk"
+    row_disk $AZOS_OUT/build/disk-aarch64.img "$hello_disk"
     local systest_disk="$CI_LOG_DIR/disk-aarch64-systest.img"
-    cp $AZOS_OUT/build/disk-aarch64-systest.img "$systest_disk"
+    row_disk $AZOS_OUT/build/disk-aarch64-systest.img "$systest_disk"
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
         -kernel "$img_copy" \
@@ -310,12 +317,9 @@ aarch64_abitest_row() { # aarch64_abitest_row <label> <cpu> <smp> <features> <PA
     if ! a64_kbuild "$feats"; then
         bad; echo "      aarch64 kernel (--features $feats) did not build"; return
     fi
-    if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-        bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-    fi
     local img_copy="$ROW_DIR/kernel.img" disk_copy="$ROW_DIR/disk.img"
     cp "$A64_IMG" "$img_copy"
-    cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk_copy"
+    row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk_copy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu "$cpu" -smp "$smp" -nographic \
         -kernel "$img_copy" \
@@ -385,10 +389,10 @@ aarch64_frame_canary_group() {
     local log="$CI_LOG_DIR/aarch64-frame-canary.log" img="$CI_LOG_DIR/kernel-aarch64-frame-canary.img" disk="$CI_LOG_DIR/disk-aarch64-frame-canary.img"
     rm -f "$log"
     printf "  %-26s" "aarch64 frame canary boot..."
-    if ! a64_kbuild "qemu,captest-row" || ! logged make $AZOS_OUT/build/disk-aarch64-captest.img; then
+    if ! a64_kbuild "qemu,captest-row" || ! try_disk $AZOS_OUT/build/disk-aarch64-captest.img; then
         bad; echo "      the aarch64 captest kernel or disk did not build"; return
     fi
-    cp "$A64_IMG" "$img"; cp $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
+    cp "$A64_IMG" "$img"; row_disk $AZOS_OUT/build/disk-aarch64-captest.img "$disk"
     par_ready
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$img" \
         -append canary=frame-blank -global virtio-mmio.force-legacy=false \
@@ -441,9 +445,7 @@ exit_storm_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "qemu"; then bad; echo "      riscv64 kernel (qemu) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -451,10 +453,7 @@ exit_storm_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu"; then bad; echo "      aarch64 kernel (qemu) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -525,9 +524,7 @@ zombie_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "qemu"; then bad; echo "      riscv64 kernel (qemu) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -535,10 +532,7 @@ zombie_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu"; then bad; echo "      aarch64 kernel (qemu) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -584,7 +578,7 @@ par_row zombie_row "aarch64 unreaped notices"    arm
 #
 # Every per-client release (ports, shm, fast-IPC slots, sockets, fds)
 # runs from the exit hook, so a forced kill that leaves its target blocked
-# releases nothing. ipctest's phase K forks children that block where nothing
+# releases nothing. ipctest's phase K starts children that block where nothing
 # will wake them (a futex wait with no deadline, a port wait, an idle
 # fast-IPC accept, a 30 s sleep), force-stops each (reason TEST), and reads
 # the status it is reaped with within 3 s:
@@ -609,9 +603,7 @@ dead_client_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "qemu"; then bad; echo "      riscv64 kernel (qemu) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-ipctest.img
-        make_disk $AZOS_OUT/build/disk-ipctest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-ipctest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-ipctest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -619,10 +611,7 @@ dead_client_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "qemu"; then bad; echo "      aarch64 kernel (qemu) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-ipctest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-ipctest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-ipctest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-ipctest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -692,9 +681,7 @@ sysabi_canary_row() { # <label> <isa: rv|arm>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -702,10 +689,7 @@ sysabi_canary_row() { # <label> <isa: rv|arm>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -769,9 +753,7 @@ threads_row() { # <label> <isa: rv|arm> <features> <ok|privtable|futexnoop|nocle
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false \
@@ -779,10 +761,7 @@ threads_row() { # <label> <isa: rv|arm> <features> <ok|privtable|futexnoop|nocle
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -874,9 +853,7 @@ thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls|b
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false ${app:+-append "$app"} \
@@ -884,10 +861,7 @@ thread_objects_row() { # <label> <isa: rv|arm> <features> <ok|objects|regs|tls|b
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false ${app:+-append "$app"} \
@@ -996,9 +970,7 @@ orphan_row() { # <label> <isa: rv|arm> <features> <adopted|canary>
     rm -f "$log" "$kcopy" "$dcopy"
     if [ "$isa" = rv ]; then
         if ! kbuild "$feats"; then bad; echo "      riscv64 kernel ($feats) did not build"; return; fi
-        rm -f $AZOS_OUT/build/disk-abitest.img
-        make_disk $AZOS_OUT/build/disk-abitest.img
-        cp "$KERNEL" "$kcopy"; cp $AZOS_OUT/build/disk-abitest.img "$dcopy"
+        cp "$KERNEL" "$kcopy"; row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy"
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 4 \
             -global virtio-mmio.force-legacy=false -device virtio-rng-device \
@@ -1006,10 +978,7 @@ orphan_row() { # <label> <isa: rv|arm> <features> <adopted|canary>
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     else
         if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel ($feats) did not build"; return; fi
-        if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
-            bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
-        fi
-        cp "$A64_IMG" "$kcopy"; cp $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy"
+        cp "$A64_IMG" "$kcopy"; row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
         par_ready
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
             -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
@@ -1110,7 +1079,7 @@ power_off_durable_row() { # power_off_durable_row <riscv64|aarch64> <pass|canary
         a64_kbuild "qemu,power-off-durability-smoke" || { bad; echo "      the aarch64 smoke kernel did not build"; return; }
         dsrc=$AZOS_OUT/build/disk-aarch64-sh.img; kimg="$CI_LOG_DIR/durable-$isa-$want.kernel"; cp "$A64_IMG" "$kimg"
     fi
-    fresh_disk "$dsrc" && cp "$dsrc" "$disk" || { bad; echo "      could not prepare $disk from $dsrc"; return; }
+    row_disk "$dsrc" "$disk" || { bad; echo "      could not prepare $disk from $dsrc"; return; }
     par_ready
     while [ $(qemu_count) -ge 4 ]; do sleep 2; done
     if [ "$isa" = riscv64 ]; then
@@ -1194,6 +1163,22 @@ host_job mutant_row "stdrt: weak seed taken canary" process-hash-weak-seed
 host_job mutant_row "stdrt: seed wait without end canary" process-hash-wait-unbounded
 host_job mutant_row "std: a program's copy keeps the fixed vDSO canary" program-copy-keeps-fixed-vdso
 host_job mutant_row "std: the entry forgets the program's copy canary" std-entry-forgets-program
+host_job mutant_row "userspace: startup-state-per-copy canary" startup-state-per-copy
+host_job mutant_row "userspace: startup-pipes-per-copy canary" startup-pipes-per-copy
+host_job mutant_row "userspace: startup-state-unpublished canary" startup-state-unpublished
+host_job mutant_row "userspace: startup-cursors-alias canary" startup-cursors-alias
+host_job mutant_row "userspace: startup-pipe-geometry canary" startup-pipe-geometry
+host_job mutant_row "userspace: unmap-anon-safe canary" unmap-anon-safe
+host_job mutant_row "userspace: protect-none-safe canary" protect-none-safe
+host_job mutant_row "userspace: std-unmap-safe canary" std-unmap-safe
+host_job mutant_row "userspace: companion-mapping-bound canary" companion-mapping-bound
+host_job mutant_row "userspace: termd-input-short canary" termd-input-short
+host_job mutant_row "userspace: termd-drops-ignored canary" termd-drops-ignored
+host_job mutant_row "userspace: random-hook-uninitialized canary" random-hook-uninitialized
+host_job mutant_row "userspace: rpcquic-unsafe-allowed canary" rpcquic-unsafe-allowed
+host_job mutant_row "userspace: termd-unsafe-allowed canary" termd-unsafe-allowed
+host_job mutant_row "userspace: companion-unsafe-allowed canary" companion-unsafe-allowed
+host_job mutant_row "userspace: rpcquic-random-unlinked canary" rpcquic-random-unlinked
 } # gate rows
 
 # gate-slot: host_cfg_row 890
@@ -1209,6 +1194,8 @@ host_job host_canary_row "logd: telemetry newest canary" libsys-tests canary-log
 # The typed spawn (libsys domain::spawn): the canary hands back the task id as
 # the child's handle, which carries no Domain type tag.
 host_job host_canary_row "libsys: spawned task is its tid canary" libsys-tests spawned-task-is-tid-canary a_spawn_holds_the_childs_domain_handle_not_its_task_id
+# The page size of ring 3 (azos_rt_core::page): the canary takes 4 KiB on every kernel.
+host_job host_canary_row "libsys: fixed page size canary" libsys-tests page-size-fixed-canary size_is_the_published_word
 host_job host_canary_row "libsys: cqe tag mismatch canary" libsys-tests cqe-tag-mismatch-canary a_completion_carries_the_tag_its_entry_was_queued_with
 host_job host_canary_row "libsys: dma unmapped twice canary" libsys-tests dma-unmapped-twice-canary a_dma_binding_is_unmapped_exactly_once
 host_job host_canary_row "libsys: call slot window canary" libsys-tests call-slot-window-canary a_ring_stub_queues_on_its_slot_and_decodes_the_window
@@ -1317,13 +1304,13 @@ gate_rows_user_stacks_canary_row() {
         if ! imgs="$(user_stack_images rv)"; then bad; echo "      the ring-3 images did not build"; return; fi
         out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$PRIMARY_CONFIG" --stack-kb 16 $imgs 2>&1)"
         if [ $? -ne 0 ] && grep -aq '^OVER mlsrv.elf' <<<"$out" \
-           && grep -aq '^ok   toolbox: main thread:' <<<"$out" \
+           && grep -aq '^ok   toolbox\.elf: main thread:' <<<"$out" \
            && grep -aq '^ok   hid_drv\.elf: main thread:' <<<"$out" \
-           && ! grep -aEq '^OVER (toolbox|hid_drv\.elf):' <<<"$out"; then
+           && ! grep -aEq '^OVER (toolbox|hid_drv)\.elf:' <<<"$out"; then
             # A 1 KiB stack: some real function's frame must be named over half of it.
             out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$PRIMARY_CONFIG" --stack-kb 1 $imgs 2>&1)"
             if [ $? -ne 0 ] && grep -aq '^OVER [a-z0-9_]*\.elf: frame of .* over half of the 1024 B stack$' <<<"$out" \
-               && grep -aq '^OVER toolbox: main thread:' <<<"$out" \
+               && grep -aq '^OVER toolbox\.elf: main thread:' <<<"$out" \
                && grep -aq '^OVER hid_drv\.elf: main thread:' <<<"$out"; then
                 ok
             else
@@ -1355,7 +1342,7 @@ gate_rows_user_stacks_row() {
         if out="$(python3 "${REPO_ROOT}/tools/lint/user_stacks.py" --config "$cfg" $imgs 2>&1)"; then
             ok
         else
-            bad; echo "$out" | grep -a "^OVER\|UNBOUNDED\|rror\|rac" | sed 's/^/      /'
+            bad; echo "$out" | grep -a "^OVER\|^UNMEASURED\|UNBOUNDED\|rror\|rac" | sed 's/^/      /'
         fi
     }
 } # gate rows
@@ -1374,6 +1361,7 @@ gate_rows_ring_3_stacks_canary() {
 
 # gate-slot: user_stacks_row 70
 gate_rows_shell_answers_help() {
+    # covers: recovery:help good
     par_row shell_help_row "shell answers help" rv
 } # gate rows
 
@@ -1403,7 +1391,7 @@ gate_rows_rv_captest_group() {
         local label="riscv64 captest masked handles" cfg="$ROW_DIR/rv-cap-mask.config"
         cap_mask_cfg "$ROBOT_PRIMARY_CONFIG" "$cfg" || { bad; return; }
         KCONFIG_CONFIG="$cfg" kbuild "qemu,captest-row" || { bad; return; }
-        cp "$AZOS_OUT/build/disk-captest.img.pristine" "$ROW_DIR/disk.img" || { bad; echo "      could not copy the disk image"; return; }
+        row_disk "$AZOS_OUT/build/disk-captest.img" "$ROW_DIR/disk.img" || { bad; echo "      could not copy the disk image"; return; }
         CI_LOG_DIR="$ROW_DIR" qemu_run "$label" "CAPTEST] ALL PASSED" 180 \
             -smp 4 -global virtio-mmio.force-legacy=false \
             -drive file="$ROW_DIR/disk.img",if=none,format=raw,id=hd0 \
@@ -1474,7 +1462,6 @@ gate_rows_cap_denial_record_scenario() {
         rm -f "$log"
 
         kbuild "qemu,cap-deny-smoke"
-        rm -f $AZOS_OUT/build/disk-captest.img
         make_disk $AZOS_OUT/build/disk-captest.img
         job_disk $AZOS_OUT/build/disk-captest.img
         par_ready
@@ -1585,7 +1572,6 @@ gate_rows_reflex_actuation_scenario() {
         rm -f "$log"
 
         kbuild "qemu,reflex-smoke,actuation-smoke"
-        rm -f $AZOS_OUT/build/disk-reflex.img
         make_disk $AZOS_OUT/build/disk-reflex.img
         job_disk $AZOS_OUT/build/disk-reflex.img
         par_ready
@@ -1654,7 +1640,6 @@ gate_rows_seccomp_renamed_scenario() {
         rm -f "$log"
 
         kbuild "qemu"
-        rm -f $AZOS_OUT/build/disk-abitest.img $AZOS_OUT/build/disk-seccomp-renamed.img
         make_disk $AZOS_OUT/build/disk-seccomp-renamed.img
         job_disk $AZOS_OUT/build/disk-seccomp-renamed.img
         par_ready
@@ -1710,7 +1695,6 @@ gate_rows_seccomp_renamed_scenario() {
         rm -f "$log"
 
         kbuild "qemu,cap-deny-smoke"
-        rm -f $AZOS_OUT/build/disk-uhello.img $AZOS_OUT/build/disk-seccomp-replaced.img
         make_disk $AZOS_OUT/build/disk-seccomp-replaced.img
         job_disk $AZOS_OUT/build/disk-seccomp-replaced.img
         par_ready
@@ -1841,8 +1825,8 @@ input watch -n 100 &
 #wait input: focus lost$ush_in_wait
 input sak
 input status" 240 \
-            "[inputd] AzOS input server" "holder 0 grants 0" "key 63 down" "key 16 down" "key 45 down" "key 64 up" \
-            "[inputd] focus 0 -> 2 (moved)" "[inputd] focus 2 -> 0 (trusted path)" "input: focus lost" "sak 1 last at" "$ush_in_end"
+            "[inputd] AzOS input server" "sak 0 pending 0" "key 63 down" "key 16 down" "key 45 down" "key 64 up" \
+            "[inputd] focus 0 -> 2 (moved)" "[inputd] focus 2 -> 0 (trusted path)" "input: focus lost" "sak 1 last at" "sak 1 pending 0" "$ush_in_end"
         # The audio server mixes (Kconfig AUDIOD): two `beep`s of different
         # lengths started one after the other are two streams on the server's
         # endpoint, one stream on the device. Each prints its own count (235 and
@@ -1890,6 +1874,29 @@ cp R.TXT S.TXT
 cat S.TXT | wc
 cat S.TXT | tr a-z A-Z" 150 \
             "1 1 4" "ABC"
+        # `take %JOB` while the job writes: the file it opened through the lent folder closes under it, `tee` says so and goes on
+        # with its other output, and the folder is the person's as before. The canary never takes it back.
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: folder taken back from a job ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "mkdir /fat/TK
+yes | jail -w /fat/TK tee OUT.TXT | wc &
+#sleep 1
+take %1
+#sleep 1
+kill %1
+echo kept > /fat/TK/K.TXT
+jail /fat/TK cat K.TXT | tr a-z A-Z" 150 "tee: OUT.TXT: input/output error" "KEPT"
+        USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: taken folder keeps its files canary ($ush_isa)" "$ush_isa" "$ush_feat,opened-file-is-a-root-canary" FAIL \
+            "mkdir /fat/TK
+yes | jail -w /fat/TK tee OUT.TXT | wc &
+#sleep 1
+take %1
+#sleep 1
+kill %1" 60 "tee: OUT.TXT: input/output error"
+        USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: folder never taken back canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "mkdir /fat/TK
+yes | jail -w /fat/TK tee OUT.TXT | wc &
+#sleep 2
+kill %1" 60 "tee: OUT.TXT: input/output error"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: pipeline ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "echo a b c | wc
 echo one two | cat | wc
@@ -1912,6 +1919,107 @@ rm -r /fat/Q1/A
 find /fat/Q1 | wc
 chmod 644 /fat/Q1/F.TXT" 300 \
             "3 3 30" "2 2 10" "PLUM" "2 2 22" "chmod: files have no mode bits"
+        # What a person types every day, each command with the answer it gives; then each one asked wrongly, which it says. The lines
+        # carry none of the answers. The same rows run on x86_64 below.
+        ush_daily="mkdir /fat/DAY
+cd /fat/DAY
+pwd > P.TXT
+cat P.TXT | wc
+pwd | tr a-z A-Z
+touch T.TXT
+stat T.TXT
+seq 3 > N.TXT
+seq 3 >> N.TXT
+tail -n 2 N.TXT | wc
+sort N.TXT | uniq | wc
+mv N.TXT M.TXT
+cat M.TXT | wc
+du -b M.TXT | wc
+df
+mkdir SUB
+rmdir SUB
+find . -type d | wc
+echo xyz | tee A.TXT | wc
+echo one:two | cut -d : -f 2 | tr a-z A-Z
+basename /q/leaf.txt .txt | tr a-z A-Z
+dirname /ab/cd | tr a-z A-Z
+printf '<%04d>\n' 42
+type touch
+uptime > U.TXT
+cut -d ' ' -f 1,3 U.TXT | tr ' ' =
+false
+echo rc=\$?
+true
+echo rc=\$?
+help"
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: daily commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_daily" 300 \
+            "1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "1 1 2" "1 1 4" "TWO" "LEAF" "/AB" "<0042>" "COREUTIL.ELF applet" "up=s" "rc=1" "rc=0" "basic utilities (COREUTIL.ELF)"
+        USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: daily commands canary ($ush_isa)" "$ush_isa" "$ush_feat,coreutil-write-canary" FAIL \
+            "mkdir /fat/DAY
+cd /fat/DAY
+touch T.TXT
+stat T.TXT
+seq 3 > N.TXT
+mv N.TXT M.TXT
+rmdir /fat/DAY
+echo xyz | tee A.TXT | wc" 200 "Type: file"
+        # What the machine says of itself. The clock is put on a date of its own, so that `date` is right for one reason only.
+        ush_machine="fsck 0
+ntp
+log -n 3 | cut -c 1 | wc
+clock step 1800000000
+date
+history > /fat/H.TXT
+grep 'step 18' /fat/H.TXT | cut -d ' ' -f 2,3 | tr a-z A-Z
+sleep 3 &
+jobs
+wait
+echo waited=\$?"
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: the machine's own commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_machine" 300 \
+            "volume 0: clean" "client " "3 3 6" "clock: stepped to unix second" "2027-01-15 08:0" "STEP 1800000000" "running, tids" "waited=0"
+        ush_wrong="cp
+mv
+touch
+stat
+rmdir
+mkdir
+rm
+basename
+dirname
+printf
+seq
+cut
+tr
+grep
+uniq -z
+sort -z
+head -z
+tail -f
+tee -z
+du -z
+df -z
+date -z
+find -z
+ps x
+host
+clock
+hold
+fsck -z
+ntp x
+sensors x
+log -z
+swapon
+swapoff
+sleep x
+cd /fat/NONE
+take %9"
+        # covers: cmd:cd bad
+        # covers: cmd:take bad
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: wrong arguments are said ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_wrong" 300 \
+            "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job"
         # Without the write trees in COREUTIL.ELF's row the same lines make nothing.
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: basic utilities canary ($ush_isa)" "$ush_isa" "$ush_feat,coreutil-write-canary" FAIL \
             "mkdir -p /fat/Q1/A/B
@@ -2075,10 +2183,10 @@ power suspend" 150 \
         # QEMU's virtio-blk cannot tell the device half (its cache is the
         # host's page cache, which a power-off keeps): `[ORDERLY] disk:` is
         # asserted printed, not its effect.
-        ush_poweroff_row() { # ush_poweroff_row <label (isa)> <rv|arm> <features>
+        ush_poweroff_row() { # ush_poweroff_row <label (isa)> <rv|arm|x86> <features>; x86 with USH_KERNEL
             local label="$1" isa="$2" feats="$3"
             local img="$CI_LOG_DIR/ush-poweroff-$isa.img"
-            mkdir -p "$CI_LOG_DIR"; rm -f "$img"
+            mkdir -p "$CI_LOG_DIR"; rm -f "${img:?}"
             USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE|\[AUTHORITY\]" \
                 ushell_row "$label, boot 1" "$isa" "$feats" PASS \
                 "#wait \[OTA\] Boot marked good
@@ -2088,7 +2196,7 @@ power suspend" 150 \
                 "[POWER] sync by tid" "[ORDERLY] filesystems: " "[ORDERLY] disk: flush " "[POWER] shutdown by tid"
             # Boot 2 boots the kernel boot 1 was built and cloned for: after
             # its par_ready a parallel job may not build (`par_shared`).
-            local k2="$KERNEL"; [ "$isa" = rv ] || k2="$A64_IMG"
+            local k2="${USH_KERNEL:-$KERNEL}"; [ "$isa" != arm ] || k2="$A64_IMG"
             USH_KERNEL="$k2" USH_IMG="$img" USH_FORBID="$RECOVERY_PROMPT_RE" ushell_row "$label" "$isa" "$feats" PASS \
                 "wc < /fat/DUR.TXT" 120 \
                 "1 1 11"
@@ -2423,7 +2531,7 @@ gate_rows_relibc_hello_runs_ush_isa() {
         USH_DISK=relibc USH_FORBID="$RECOVERY_PROMPT_RE|SECCOMP|PAGE FAULT" par_row relibc_hello_row "relibc: hello runs ($ush_isa)" "$ush_isa" "$ush_feat,spawn-log,relibc-hello-test" PASS \
             "helloc a b
 echo after-helloc \$?" 120 \
-            "row=HELLOC.ELF" "Hello from C on AzOS (relibc), argc=3" "argv[1] = a" "argv[2] = b" "after-helloc 0"
+            "row=HELLOC.ELF" "Hello from C on AzOS (relibc), argc=3" "argv[1] = a" "argv[2] = b" "page size: sysconf 4096, getpagesize 4096" "after-helloc 0"
         USH_DISK=relibc USH_FORBID="$RECOVERY_PROMPT_RE|SECCOMP|PAGE FAULT|argc=3|argv\[1\] = a|argv\[2\] = b" par_row relibc_hello_row "relibc: hello canary ($ush_isa)" "$ush_isa" "$ush_feat,spawn-log,relibc-hello-test" PASS \
             "helloc
 echo after-helloc \$?" 120 \
@@ -2512,7 +2620,7 @@ input watch -n 1
 input watch -n 100 &
 #wait input: focus granted, generation 3" 240 \
                 "[compsrv] AzOS compositor" "[compsrv] display claimed: 640x480" "[compsrv] window 1 attached 96x64" \
-                "[compsrv] present 1: damage" "window: frame 3 drawn" "window: detached" "window: compositor presented" "[compsrv] window 1 detached" "windows 0 chords 0" \
+                "[compsrv] present 1: damage" "window: frame 3 drawn" "window: detached" "[compsrv] window 1 detached" "windows 0 chords 0" \
                 "[compsrv] trusted path: banner up" "input: take_focus refused (outcome 1)" \
                 "[inputd] focus 1 -> 0 (trusted path)" "[inputd] focus 0 -> 0 (refused: no grant)" \
                 "[compsrv] trusted path handed on" "input: focus granted, generation 3"
@@ -2531,6 +2639,16 @@ input watch -n 1
 input watch -n 100 &
 #wait input: focus granted, generation 2" 240 \
             "input: take_focus refused (outcome 1)" "[inputd] focus 1 -> 1 (refused: no grant)" "[inputd] focus 1 -> 2 (moved)" "input: focus granted, generation 2"
+    # `memory: programs at rest (arm)`, on riscv64's ramfb.
+    local rest_run rest_word rest_label
+    for rest_run in ok OVER; do
+        rest_word=image-rest-run; rest_label="memory: programs at rest (rv)"
+        [ "$rest_run" = ok ] || { rest_word=image-rest-run,image-zeros-eager; rest_label="memory: programs at rest canary (rv)"; }
+        USH_QEMU_EXTRA="-device ramfb -append canary=$rest_word" USH_KERNEL="$ush_ck" \
+            USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAGE-REST\] .* is not running" \
+            par_row ushell_row "$rest_label" rv qemu,ramfb PASS "#wait \[IMAGE-REST\] done
+echo rest-ok" 300 "re:\[IMAGE-REST\] PKGD\.ELF holds [0-9]+ KiB, limit [0-9]+: (ok|$rest_run)" "re:\[IMAGE-REST\] COMPSRV\.ELF holds [0-9]+ KiB, limit [0-9]+: $rest_run"
+    done
 } # gate rows
 
 # gate-slot: ush_safe_mode_row 10
@@ -2584,13 +2702,11 @@ gate_rows_ush_safe_mode_row() {
         if [ "$isa" = rv ]; then
             if [ -n "$cfg" ]; then KCONFIG_CONFIG="$cfg" kbuild "$feats"; else kbuild "$feats"; fi \
                 || { bad; echo "      the safe-mode-smoke kernel did not build"; return; }
-            [ -f $AZOS_OUT/build/disk-sh.img.pristine ] || { rm -f $AZOS_OUT/build/disk-drvbase.img $AZOS_OUT/build/disk-sh.img; make_disk $AZOS_OUT/build/disk-sh.img; }
-            cp $AZOS_OUT/build/disk-sh.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-sh.img "$disk"
         else
             if [ -n "$cfg" ]; then AARCH64_CONFIG="$cfg" a64_kbuild "$feats"; else a64_kbuild "$feats"; fi \
                 || { bad; echo "      the aarch64 safe-mode-smoke kernel did not build"; return; }
-            [ -f $AZOS_OUT/build/disk-aarch64-sh.img.pristine ] || { rm -f $AZOS_OUT/build/disk-aarch64-drvbase.img $AZOS_OUT/build/disk-aarch64-sh.img; make_disk $AZOS_OUT/build/disk-aarch64-sh.img; }
-            cp $AZOS_OUT/build/disk-aarch64-sh.img.pristine "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-sh.img "$disk"
         fi
         if [ -n "$cfg" ]; then
             par_shared "make topo-volume" || return 1
@@ -2683,8 +2799,7 @@ gate_rows_generic_boot_row() {
             img="$CI_LOG_DIR/kernel-generic-rv"; disk="$CI_LOG_DIR/disk-generic-rv.img"
             printf "  %-26s" "${label}..."
             [ -f "$elf" ] || { bad; echo "      no Generic kernel at $elf (build row failed?)"; return; }
-            rm -f $AZOS_OUT/build/disk-abitest.img; make_disk $AZOS_OUT/build/disk-abitest.img
-            cp "$elf" "$img"; cp $AZOS_OUT/build/disk-abitest.img "$disk"
+            cp "$elf" "$img"; row_disk $AZOS_OUT/build/disk-abitest.img "$disk"
             par_ready   # the wait below happens in the job, not in the gate
             while [ $(qemu_count) -ge 4 ]; do sleep 2; done
             par_ready
@@ -2698,21 +2813,21 @@ gate_rows_generic_boot_row() {
             img="$CI_LOG_DIR/kernel-generic-a64.img"; disk="$CI_LOG_DIR/disk-generic-a64.img"
             printf "  %-26s" "${label}..."
             [ -f "$elf" ] || { bad; echo "      no Generic kernel at $elf (build row failed?)"; return; }
-            if ! logged make $AZOS_OUT/build/disk-aarch64-abitest.img; then
+            if ! try_disk $AZOS_OUT/build/disk-aarch64-abitest.img; then
                 bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return
             fi
             a64_objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy"
             if ! "$a64_objcopy" -O binary "$elf" "$img" 2>/dev/null || [ ! -f "$img" ]; then
                 bad; echo "      llvm-objcopy not found or ELF -> .img failed"; return
             fi
-            cp $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
+            row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
             par_ready   # the wait below happens in the job, not in the gate
             while [ $(qemu_count) -ge 4 ]; do sleep 2; done
             par_ready
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
                 -kernel "$img" -global virtio-mmio.force-legacy=false \
                 -drive file="$disk",if=none,format=raw,id=hd0 \
-                -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+                -device virtio-blk-device,drive=hd0 -device virtio-rng-device >"$log" 2>&1 &
         fi
         pid=$!; i=0
         # `N check(s) run` is followed by `FAILED: N` when N > 0: one settle
@@ -2848,6 +2963,11 @@ gate_rows_stress_st_isa_four_cpus() {
 
 # gate-slot: stress_aarch64_st_case 10
 gate_rows_stress_aarch64_st_case() {
+    # covers: SYS_MO_UNMAP red (map-canary)
+    # covers: SYS_CAP_REVOKE red (lent-canary)
+    # covers: SYS_RING_ENTER red (ring-canary)
+    # covers: SYS_IPC_CALL red (calls-canary)
+    # covers: SYS_FUTEX_WAKE red (wake-canary)
     par -s "stress: aarch64 $st_case" stress_row aarch64 "$st_case" "stress: aarch64 $st_case"
 } # gate rows
 
@@ -2864,4 +2984,50 @@ host_job tools_test_row "gate: a shell row waits on console lines and boots the 
 # gate-slot: pid_max_dt_row 370
 gate_rows_libsys_accept_count_canary() {
 host_job mutant_row "libsys: accept keeps the last count canary" libsys-accept-stale-count
+} # gate rows
+
+# gate-slot: usb_mount_row 50
+gate_rows_release_power_off_keeps_a_written_file_desktop_x86_64() {
+# What a person does with the desktop and the server presets (tools/gate/preset_release.tsv), on the
+# preset's own machine. A file written, the machine powered off from the shell, and the next boot reads
+# the file back; the reboot row asks for a reboot instead (QEMU ends at the reset: the machine boots again
+# on the same volume). Their canaries boot the second time from a fresh copy of the volume: the file is
+# not there.
+release_durable_rows() { # release_durable_rows <label> <preset> <power verb> <PASS|FAIL> <kept|fresh>
+    USH_FORBID="$RECOVERY_PROMPT_RE|\[AUTHORITY\]" release_two_boots "$1" "$2" x86 "$4" "$5" \
+        "echo durable-ok > /fat/DUR.TXT
+!power $3
+#wait \[POWER\] $3 by" "[POWER] $3 by tid" \
+        "wc < /fat/DUR.TXT" "1 1 11"
+}
+par -s "release: power-off keeps a written file (desktop x86_64)" release_durable_rows \
+    "release: power-off keeps a written file (desktop x86_64)" desktop shutdown PASS kept
+par -s "release: power-off keeps a written file (desktop x86_64) canary" release_durable_rows \
+    "release: power-off keeps a written file (desktop x86_64) canary" desktop shutdown FAIL fresh
+par -s "release: reboot keeps a written file (server x86_64)" release_durable_rows \
+    "release: reboot keeps a written file (server x86_64)" server reboot PASS kept
+par -s "release: reboot keeps a written file (server x86_64) canary" release_durable_rows \
+    "release: reboot keeps a written file (server x86_64) canary" server reboot FAIL fresh
+} # gate rows
+
+# gate-slot: boot_x86_64_desktop_reaches_the_shell 20
+gate_rows_sh_daily_commands_x86() {
+    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: daily commands (x86)" x86 "" PASS \
+        "$ush_daily" 300 \
+        "1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "1 1 2" "1 1 4" "TWO" "LEAF" "/AB" "<0042>" "COREUTIL.ELF applet" "up=s" "rc=1" "rc=0" "basic utilities (COREUTIL.ELF)"
+    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: the machine's own commands (x86)" x86 "" PASS \
+        "$ush_machine" 300 \
+        "volume 0: clean" "client " "3 3 6" "clock: stepped to unix second" "2027-01-15 08:0" "STEP 1800000000" "running, tids" "waited=0"
+    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: wrong arguments are said (x86)" x86 "" PASS \
+        "$ush_wrong" 300 \
+        "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job"
+    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: folder taken back from a job (x86)" x86 "" PASS \
+        "mkdir /fat/TK
+yes | jail -w /fat/TK tee OUT.TXT | wc &
+#sleep 1
+take %1
+#sleep 1
+kill %1
+echo kept > /fat/TK/K.TXT
+jail /fat/TK cat K.TXT | tr a-z A-Z" 150 "tee: OUT.TXT: input/output error" "KEPT"
 } # gate rows

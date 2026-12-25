@@ -91,3 +91,16 @@ pub const fn pack(ty: u16, code: u16, value: u32) -> u64 {
 pub const fn unpack(w: u64) -> (u16, u16, u32) {
     (w as u16, (w >> 16) as u16, (w >> 32) as u32)
 }
+
+/// The digit of a key, `b'0'` to `b'9'`, on the digit row or the keypad. By key, not by character: the digit row is the
+/// same key on every layout.
+pub const fn key_digit(code: u16) -> Option<u8> {
+    match code {
+        2..=10 => Some(b'1' + (code - 2) as u8),
+        11 | 82 => Some(b'0'),
+        71..=73 => Some(b'7' + (code - 71) as u8),
+        75..=77 => Some(b'4' + (code - 75) as u8),
+        79..=81 => Some(b'1' + (code - 79) as u8),
+        _ => None,
+    }
+}

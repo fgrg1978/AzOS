@@ -15,10 +15,11 @@
 #                             empty value leaves that vendor out). All of
 #                             Intel's are ~17 MiB; a PC needs one file:
 #                             UCODE_INTEL=$(AZOS_DL)/intel-ucode/intel-ucode/06-5e-03
-#   UCODE_PRIV                the update key's private half (default the
-#                             TEST key; a product image is signed with the
-#                             key whose public half the kernel embeds,
-#                             PROD_PUBKEY_PATH)
+#   UCODE_PRIV                the update key's private half, the one whose
+#                             public half the kernel embeds (PROD_PUBKEY_PATH);
+#                             the TEST key by default only when the x86_64
+#                             configuration (X86_64_KCONFIG) is QEMU's board,
+#                             and refused for any other
 #
 # Where it goes: QEMU's PVH entry takes it as `-initrd` (`make qemu
 # QEMU_X86_64_UCODE=$(UCODE_BIN)` with an x86_64 configuration); the PC's ESP carries it as /UCODE.BIN with
@@ -29,13 +30,15 @@
 AZOS_DL     ?= $(HOME)/azos-dl
 UCODE_INTEL ?= $(sort $(wildcard $(AZOS_DL)/intel-ucode/intel-ucode/[0-9a-f]*-[0-9a-f]*-[0-9a-f]*))
 UCODE_AMD   ?= $(sort $(wildcard $(AZOS_DL)/amd-fw/amd-ucode/microcode_amd*.bin))
-UCODE_PRIV  ?= $(TEST_PRIV_KEY)
+UCODE_QEMU   = $(shell grep -qsx 'CONFIG_BOARD_QEMU=y' '$(X86_64_KCONFIG)' && echo y)
+UCODE_PRIV  ?= $(if $(UCODE_QEMU),$(TEST_PRIV_KEY))
 UCODE_BIN   ?= $(OUT_BUILD)/UCODE.BIN
 
 .PHONY: ucode
 ucode: $(UCODE_BIN)
 
-$(UCODE_BIN): tools/image/mk_ucode.py tools/sign/sigalg.py $(UCODE_INTEL) $(UCODE_AMD) $(UCODE_PRIV)
+$(UCODE_BIN): tools/image/mk_ucode.py tools/sign/sigalg.py $(UCODE_INTEL) $(UCODE_AMD) $(UCODE_PRIV) | $(X86_64_KCONFIG)
+	$(call require_named_priv,UCODE,$(UCODE_PRIV),$(UCODE_QEMU),UCODE_PRIV)
 	@test -n "$(strip $(UCODE_INTEL) $(UCODE_AMD))" || { \
 	    echo "[UCODE] no Intel or AMD microcode file under $(AZOS_DL) (intel-ucode/intel-ucode/, amd-fw/amd-ucode/): set AZOS_DL, UCODE_INTEL or UCODE_AMD"; exit 1; }
 	@mkdir -p $(dir $@)

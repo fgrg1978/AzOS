@@ -12,3 +12,4 @@ pub mod mouse;
 pub mod ps2;
 pub mod scancode;
 pub mod stream;
+pub mod vouch;

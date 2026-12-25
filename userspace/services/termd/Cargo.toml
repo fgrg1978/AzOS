@@ -7,7 +7,9 @@ publish = false
 description = "The AzOS terminal server: owns the console's input and the input event ring (keys as escape sequences, the mouse as gpm does), runs the line discipline (cooked editing, echo, history, Ctrl-C as a typed event) and serves the Terminal object to one client, the shell, over the endpoint.term endpoint. Ring 3. Excluded from workspace; built standalone."
 
 [dependencies]
-azos_libsys = { path = "../../../crates/core/libsys" }
+azos_libsys = { path = "../../../crates/core/libsys", features = ["input-wire"] }
+# `wipe`: the credential buffers are zeroed through the one keep-alive wipe.
+azos_crng = { path = "../../../crates/core/crypto/crng" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_term = { path = "../../lib/term" }
 azos_abi = { path = "../../../crates/core/abi" }

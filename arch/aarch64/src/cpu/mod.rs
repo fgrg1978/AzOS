@@ -8,6 +8,8 @@ pub mod features;
 /// Pointer authentication, BTI landing pads, and GCS.
 pub mod cfi;
 
+pub mod errata;
+
 mod mpidr_map;
 
 use mpidr_map::MpidrMap;

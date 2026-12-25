@@ -5,7 +5,7 @@
 
 #![no_std]
 
-pub const API_LEVEL: u16 = 2;
+pub const API_LEVEL: u16 = 4;
 
 #[cfg(feature = "fake")]
 extern crate alloc;
@@ -20,7 +20,7 @@ mod pci;
 pub mod ring3;
 pub use dma::{Direction, Dma, DmaBuf, DmaError};
 pub use irq::{Ack, Irq};
-pub use pci::PciConfig;
+pub use pci::{rmw_command, PciConfig};
 #[cfg(feature = "az-module")]
 pub mod module;
 #[cfg(feature = "window")]

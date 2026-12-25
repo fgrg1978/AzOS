@@ -31,11 +31,11 @@ const TARGET_HART_IDX_SHIFT: u32 = 18;
 const TARGET_HART_IDX_MASK: u32 = 0x3fff;
 const TARGET_EIID_MASK: u32 = 0x7ff;
 
-/// MSI-mode `target[i]`: hart index (the hardware hart id, see
-/// `super::hw_hart`) in bits 31:18, guest index (bits 17:12) is 0, EIID
-/// in bits 10:0.
-pub const fn msi_target(hart: u32, eiid: u32) -> u32 {
-    ((hart & TARGET_HART_IDX_MASK) << TARGET_HART_IDX_SHIFT) | (eiid & TARGET_EIID_MASK)
+/// MSI-mode `target[i]`: hart index (the IMSIC file's, see
+/// `super::imsic::File::index`) in bits 31:18, guest index (bits 17:12) is 0,
+/// EIID in bits 10:0.
+pub const fn msi_target(hart_index: u32, eiid: u32) -> u32 {
+    ((hart_index & TARGET_HART_IDX_MASK) << TARGET_HART_IDX_SHIFT) | (eiid & TARGET_EIID_MASK)
 }
 
 /// One S-domain APLIC in MSI delivery mode.
@@ -69,7 +69,8 @@ impl Aplic {
 
     /// Wire `source` (1-based) level-high to identity `eiid` on logical CPU
     /// `hart`, and enable it. Read-back is `SOURCECFG_SM_LEVEL_HIGH` when the
-    /// write stuck, or 0 when firmware did not delegate this source.
+    /// write stuck, or 0 when firmware did not delegate this source or `hart`
+    /// has no IMSIC file.
     pub fn wire_source(&self, source: u32, hart: u32, eiid: u32) -> u32 {
         self.wire_source_sm(source, hart, eiid, SOURCECFG_SM_LEVEL_HIGH)
     }
@@ -78,13 +79,14 @@ impl Aplic {
     /// takes its trigger from the device tree. Read-back is `sm` when that
     /// write stuck.
     pub fn wire_source_sm(&self, source: u32, hart: u32, eiid: u32, sm: u32) -> u32 {
+        let Some(file) = super::imsic_file(hart) else { return 0 };
         if source == 0 {
             return 0;
         }
         let idx = (source - 1) as usize;
         self.write(REG_SOURCECFG_BASE + 4 * idx, sm);
         let readback = self.read(REG_SOURCECFG_BASE + 4 * idx);
-        self.write(REG_TARGET_BASE + 4 * idx, msi_target(super::hw_hart(hart), eiid));
+        self.write(REG_TARGET_BASE + 4 * idx, msi_target(file.index, eiid));
         self.write(REG_SETIENUM, source);
         readback
     }

@@ -191,3 +191,35 @@ fn resident_copy_never_overlaps() {
     let other = azos_mm::addr::phys_to_virt(f[1]) as *mut u8;
     assert_eq!(azos_mm::uaccess::copy_out_resident(pt, VA, other, 200), 200);
 }
+
+/// A byte with a memory error in it (Kconfig `RAS_USER_COPY`): every read of it fails, reads around it and writes do not.
+#[test]
+fn bad_user_byte_fails_reads() {
+    use azos_mm::uaccess::{self, HOST_RECOVERS};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _g = serial();
+    let (pt, f) = two_pages();
+    let text = [b'x'; 64];
+    HOST_RECOVERS.store(true, Relaxed);
+    assert!(uaccess::copy_out(pt, VA + PAGE_SIZE - 32, text.as_ptr(), 64));
+    // The 8th byte of the second page.
+    azos_arch::BAD_BYTE.store(at(&f, PAGE_SIZE + 8) as usize, Relaxed);
+    let mut dst = [0u8; 64];
+    let read = |dst: &mut [u8; 64], off: usize, len: usize| uaccess::copy_in(pt, dst.as_mut_ptr(), VA + PAGE_SIZE + off, len);
+    let small = read(&mut dst, 4, 8);
+    let across = uaccess::copy_in(pt, dst.as_mut_ptr(), VA + PAGE_SIZE - 32, 64);
+    let (before, after) = (read(&mut dst, 0, 8), read(&mut dst, 9, 8));
+    let resident = uaccess::copy_in_resident(pt, dst.as_mut_ptr(), VA + PAGE_SIZE - 32, 64);
+    let mut s = [0u8; 64];
+    let string = uaccess::cstr_in(pt, &mut s, VA + PAGE_SIZE - 32);
+    let written = uaccess::copy_out(pt, VA + PAGE_SIZE + 4, text.as_ptr(), 8);
+    azos_arch::BAD_BYTE.store(0, Relaxed);
+    unsafe { *at(&f, PAGE_SIZE + 8) = 0 };
+    let ended = uaccess::cstr_in(pt, &mut s, VA + PAGE_SIZE - 32);
+    HOST_RECOVERS.store(false, Relaxed);
+    assert!(!small && !across, "the read that meets the byte fails");
+    assert!(before && after && written, "the others do not");
+    assert_eq!(resident, 32, "whole pieces before the bad page");
+    assert_eq!(string, None);
+    assert_eq!(ended, Some(40), "and a string reads as it did");
+}

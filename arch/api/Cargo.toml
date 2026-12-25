@@ -16,6 +16,8 @@ azos_limits = { package = "azos_limits_core", path = "../../crates/core/limits/c
 # `FirmwareMemory::cpu_map`: the logical-CPU <-> hardware-id map each ISA's
 # boot hook builds from its firmware table. Pure no_std, depends on limits only.
 azos_percpu = { workspace = true }
+# `Frame::user_kill_status` names the fault with the ABI's kind.
+azos_abi = { workspace = true }
 
 [features]
 # Canary of `src/qos.rs` (tests/host/arch-api-tests `qos`): a partition id
@@ -32,6 +34,8 @@ lat-trace = []
 # `azos_limits::PAGE_SHIFT` must agree; the kernel asserts it.
 page-16k = []
 page-64k = []
+# aarch64: Kconfig A64_VA_48.
+va-48 = []
 # Canary: a lock's wait loop skips `SpinWait::wait_service`, so an x86_64 CPU
 # spinning with interrupts masked never answers a shootdown its lock's holder
 # waits for (tests/host/arch-tests `shootdown_wait`, ktest

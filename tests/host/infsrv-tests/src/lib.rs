@@ -373,6 +373,11 @@ impl Platform for Host {
     }
 }
 
+/// A journal's records, one set for each broker.
+pub fn records() -> &'static mut infsrv::broker::Records {
+    Box::leak(Box::new(infsrv::broker::NO_RECORDS))
+}
+
 /// A service over [`Host`] with `bundles` loaded and `lim` as its limits. `arena` is the caller's storage.
 pub fn service<'a>(
     arena: &'a mut Vec<u8>,
@@ -381,7 +386,7 @@ pub fn service<'a>(
     bundles: &[(Vec<u8>, [u8; 32])],
     publisher: Option<Publisher>,
 ) -> Service<'a, Host> {
-    let mut broker = Broker::new(lim);
+    let mut broker = Broker::new(lim, records());
     let mut ar = Arena::new(arena);
     for (file, k) in bundles {
         let rep = load_with(file, *k, &mut ar, 512).expect("the bundle loads");

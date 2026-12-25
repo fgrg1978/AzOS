@@ -305,9 +305,23 @@ pub const PORT_POLL: u16 = op(CapKind::Port, CLASS_READ, 1);
 /// acknowledges through the answer when it is not 0, through the line's handle
 /// when it is, and removes with the line's in both.
 ///
-/// A message-signalled interrupt is not bound here: no kernel tells ring 3 the
-/// address and data a device writes to raise one. `Unsupported` for the resource
-/// bit topologies once named such a slot by, and nothing is bound.
+/// **A PCI function's message** (`PORT_SRC_MSI`, `w1` the function's `ty::MMIO`
+/// handle with `WRITE`): `w3` is the MSI-X vector in the high half and the CPU
+/// in the low one (all ones: the kernel chooses). The kernel writes the message
+/// in the function's table and tells ring 3 none of it. The result is the
+/// binding's handle ([`DEVICE_IRQ_ACK`]), as for a line; a message has no mask,
+/// so one the driver has not acknowledged does not hold back the next. A reset
+/// of the function by the kernel ends the binding (`PORT_EVENT_SOURCE_GONE`,
+/// code `Revoked`), and so does a function that left the bus (`NoDevice`).
+/// `Unsupported` where the platform does not hold a function to the messages
+/// the kernel routed for it, `NoDevice` when the caller's process has not
+/// mapped the function's registers or the platform has no vector left,
+/// `Invalid` for a vector its table does not have, `Quota` for one past what
+/// the function's topology row grants (`irq.vectors`, one vector without it),
+/// `Busy` when another task binds it. A remove takes `w1` and the high half of `w3`.
+///
+/// No message is bound by an interrupt line's handle: `Unsupported` for the
+/// resource bit topologies once named such a slot by, and nothing is bound.
 pub const PORT_BIND: u16 = op(CapKind::Port, CLASS_CTL, 2);
 /// Free the port and revoke the handle. Needs `WRITE`.
 pub const PORT_DESTROY: u16 = op(CapKind::Port, CLASS_CTL, 3);
@@ -316,7 +330,7 @@ pub const PORT_DESTROY: u16 = op(CapKind::Port, CLASS_CTL, 3);
 
 /// Take a reference on the region and read its geometry: `w0` a user buffer
 /// of 8 bytes (`page_count u32`, `perms u8`, 3 bytes of padding). Needs
-/// `READ`. Returns 8. The reference is given back, with the caller's others,
+/// `READ`. Returns 8. `Quota` as `SYS_MO_MAP` answers it. The reference is given back, with the caller's others,
 /// by the release of the handle.
 pub const MEMOBJ_ACQUIRE: u16 = op(CapKind::MemObj, CLASS_CTL, 1);
 /// The POSIX pipe's end counts (`azos_bytepipe`, a byte ring in a region): the
@@ -344,6 +358,10 @@ pub const MEMOBJ_END_DROP: u16 = op(CapKind::MemObj, CLASS_CTL, 4);
 /// site 5; the reference is given back). A kernel without the op answers
 /// `Invalid`, as for every op it does not know.
 pub const MEMOBJ_RESTORE: u16 = op(CapKind::MemObj, CLASS_CTL, 5);
+/// Describe the region before choosing to use it: no reference is taken and nothing is charged. Reply words: `w0` its pages,
+/// `w1` bit 0 set for a read-write region, `w2` the pages a map or a [`MEMOBJ_ACQUIRE`] adds to what the caller borrows
+/// ([`MEMORY_BORROWED`]), 0 when it pays for the region already or holds it. Needs `READ`.
+pub const MEMOBJ_DESCRIBE: u16 = op(CapKind::MemObj, CLASS_READ, 6);
 /// [`MEMOBJ_END_DROP`]'s read end.
 pub const SHM_END_READ: u64 = 1;
 /// [`MEMOBJ_END_DROP`]'s write end.
@@ -413,9 +431,11 @@ pub const WAIT_FOREVER: u64 = u64::MAX;
 /// Map the caller's per-task vDSO page read-only and return its address.
 pub const DOMAIN_VDSO_MAP: u16 = op(CapKind::Domain, CLASS_CTL, 33);
 /// Verify a signed module: `w0` the buffer, `w1` its length, `w2` the name,
-/// `w3` the name's length. Returns a token for [`DOMAIN_MODULE_MAP_X`], good once
-/// and only in the address space of the Domain that asked. How the kernel binds
-/// it inside that Domain is no promise: verify and map from one thread.
+/// `w3` the name's length. Returns an opaque token for [`DOMAIN_MODULE_MAP_X`],
+/// good once, for any thread of the process that asked: it is bound to that
+/// Domain and address space. A process has one at a time, and a second verify
+/// replaces an unused token. `Busy` when as many other hosts as Kconfig
+/// `MODULE_TOKENS` hold one. Both ops serve [`DOMAIN_SELF`] only.
 pub const DOMAIN_MODULE_VERIFY: u16 = op(CapKind::Domain, CLASS_MODULE, 34);
 /// Map the verified module `w0` executable at `w1` for `w2` bytes.
 pub const DOMAIN_MODULE_MAP_X: u16 = op(CapKind::Domain, CLASS_MODULE, 35);
@@ -634,7 +654,9 @@ pub const HANDOVER_ROLLBACK: u64 = 3;
 
 /// The number that names a Domain in a log or a file name, in the first reply word: on a child's handle (`READ`), alive
 /// or ended, for as long as the handle is held; on `DOMAIN_SELF`, the caller's (the word its per-task page carries,
-/// `vdso::VTP_DOMAIN_LABEL`). Never 0 and never given to another Domain before a reboot. It confers nothing: no call takes it.
+/// `vdso::VTP_DOMAIN_LABEL`). Never 0 and never given to another Domain, nor after a
+/// restart while the device keeps count of its boots: the launch id, which records and `MsgDesc::origin` carry too. It confers
+/// nothing: no call takes it.
 pub const DOMAIN_LABEL: u16 = op(CapKind::Domain, CLASS_READ, 57);
 /// Ask the Domain the handle names to give memory back and keep running; needs `WRITE`. Words: `w0` the
 /// pages wanted (at least 1; clamped to what the Domain holds charged), `w1` the wait it has in
@@ -644,6 +666,70 @@ pub const DOMAIN_LABEL: u16 = op(CapKind::Domain, CLASS_READ, 57);
 /// word outside its range, `CapStale` for a Domain that ended. Every request is recorded
 /// (`trim-request`). The Domain answers nothing: the request is read back from its pressure events.
 pub const DOMAIN_TRIM: u16 = op(CapKind::Domain, CLASS_ADMIN, 58);
+/// What a Domain's memory is made of: `w0` a buffer for a [`DomainMemory`], `w1` its length in bytes, at least 8. Writes as
+/// much of the block as fits and returns the bytes written. On [`DOMAIN_SELF`], in every build, the caller's own; on a
+/// child's handle (`READ`), that Domain's.
+pub const DOMAIN_MEMORY: u16 = op(CapKind::Domain, CLASS_READ, 59);
+/// Words of a [`DomainMemory`]: memory the Domain was promised, in frames or not yet touched. Its limit is the row's ceiling, and
+/// no first touch is refused for it. A page the kernel compressed or swapped out is not counted.
+pub const MEMORY_COMMITTED: usize = 0;
+/// Its pages that are in frames now.
+pub const MEMORY_RESIDENT: usize = 1;
+/// Those that cannot leave them.
+pub const MEMORY_PINNED: usize = 2;
+/// What the kernel keeps for it: tables, handles, ports, object headers.
+pub const MEMORY_KERNEL: usize = 3;
+/// Memory other Domains made that it chose to use, their ends included. Only its own maps add to it, and at the limit a map
+/// is refused with `Quota`.
+pub const MEMORY_BORROWED: usize = 4;
+/// How many words above a [`DomainMemory`] has a place for. No limit of anything: it grows when a word is named, at the end.
+pub const MEMORY_WORDS: usize = 5;
+
+/// One word of a [`DomainMemory`], in bytes. `limit` 0: none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryUse {
+    /// What counts now.
+    pub used: u64,
+    /// The most it may count.
+    pub limit: u64,
+}
+
+/// What [`DOMAIN_MEMORY`] writes. A word the kernel does not tell has its bit of `told` clear and reads all ones, never 0.
+/// The caller says how long its block is and the op how much of it was written, so a kernel and a program that name a different
+/// number of words agree on the first ones: start from [`NONE`](Self::NONE), and what was not written is not told.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainMemory {
+    /// Bit `i`: `uses[i]` is told.
+    pub told: u64,
+    /// By [`MEMORY_COMMITTED`] and its fellows.
+    pub uses: [MemoryUse; MEMORY_WORDS],
+}
+
+/// Bytes of a [`DomainMemory`].
+pub const DOMAIN_MEMORY_BYTES: usize = core::mem::size_of::<DomainMemory>();
+const _: () = assert!(DOMAIN_MEMORY_BYTES == 8 + 16 * MEMORY_WORDS);
+const _: () = assert!(MEMORY_WORDS <= u64::BITS as usize, "a word with no bit in `told`");
+
+impl DomainMemory {
+    /// Nothing told.
+    pub const NONE: Self = Self { told: 0, uses: [MemoryUse { used: u64::MAX, limit: u64::MAX }; MEMORY_WORDS] };
+
+    /// Tell word `i`.
+    #[must_use]
+    pub const fn with(mut self, i: usize, used: u64, limit: u64) -> Self {
+        self.told |= 1 << i;
+        self.uses[i] = MemoryUse { used, limit };
+        self
+    }
+
+    /// Word `i`, when it was told.
+    #[must_use]
+    pub const fn get(&self, i: usize) -> Option<MemoryUse> {
+        if i < MEMORY_WORDS && self.told & (1 << i) != 0 { Some(self.uses[i]) } else { None }
+    }
+}
 /// The longest wait a [`DOMAIN_TRIM`] names, in milliseconds.
 pub const TRIM_WAIT_MS_MAX: u64 = 60_000;
 
@@ -713,14 +799,16 @@ pub const NODE_BIND: u16 = op(CapKind::Node, CLASS_NET, 4);
 /// `u64::MAX` for the stack's own budget): `TimedOut` when it is not,
 /// `Deadline` for a deadline already past. Needs `WRITE`.
 pub const NODE_CONNECT: u16 = op(CapKind::Node, CLASS_NET, 5);
-/// Send the buffer `w0` of `w1` bytes on a connected socket. Needs `WRITE`.
+/// Send the buffer `w0` of `w1` bytes on a connected socket. Needs `WRITE`. Does
+/// not block: a stream answers the bytes taken (0: no room now), a datagram
+/// `Again` when the NIC has no room for it now.
 pub const NODE_SEND: u16 = op(CapKind::Node, CLASS_NET, 6);
 /// Receive into the buffer `w0` of `w1` bytes. Needs `READ`. Does not block
 /// (0: nothing yet). A TCP socket whose connection has ended with nothing left to
 /// read answers `Eof`; any other refusal is a bare `-1` or a capability errno.
 pub const NODE_RECV: u16 = op(CapKind::Node, CLASS_NET, 7);
 /// Send the buffer `w0` of `w1` bytes to the `net::SockAddr` at `w2` (0: the
-/// connected peer). Needs `WRITE`.
+/// connected peer). Needs `WRITE`. Answers as [`NODE_SEND`].
 pub const NODE_SENDTO: u16 = op(CapKind::Node, CLASS_NET, 8);
 /// Receive into the buffer `w0` of `w1` bytes, the sender's `net::SockAddr`
 /// into `w2` (0: none). Needs `READ`. Does not block.
@@ -747,12 +835,13 @@ pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 /// `-EINVAL`): returns a `ty::FILE` handle with the rights `READ` and `WRITE`
 /// ask for. The name is relative and cannot leave the directory: an
 /// absolute name, or a `..` that would climb above it, is `Invalid`, and one
-/// whose join is longer than a path may be is `NameTooLong`. Needs
-/// `READ` on the directory. An open that changes the tree (`WRITE`,
-/// `CREATE` or `TRUNCATE`) also needs a held tree with `WRITE` that covers the
-/// result: the directory itself, or, for a directory the task's row granted,
-/// another tree it holds (`CapPerms` when none does). A minted or lent
-/// directory ([`NODE_SUBDIR`]) is judged by its own rights alone. Returns `CapKind`
+/// whose join is longer than a path may be is `NameTooLong`. The directory
+/// has to give the classes the flags ask (`OpenFlags::needs`), itself, or, for a
+/// directory the task's row granted, with another tree of the task that covers
+/// the name (`CapPerms` when none does). A minted or lent directory
+/// ([`NODE_SUBDIR`]) is judged by its own classes alone. With `CREATE` and no
+/// class to change what is there, the name has to be free (`Exists`). The file
+/// can be handed on when the directory has `DirRights::LEND`. Returns `CapKind`
 /// for a handle that is not a directory, `NotFound` for no such file (or no
 /// directory to make it in), `IsDir` for a directory, `ReadOnly`, `Denied`,
 /// `Invalid` for an escape or a name the filesystem cannot hold, `TableFull`
@@ -760,16 +849,16 @@ pub const NODE_ACCEPT: u16 = op(CapKind::Node, CLASS_NET, 15);
 pub const NODE_OPENAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 12);
 /// Mint a `Cap<Dir>` for the directory `w0` (a NUL-terminated name beneath
 /// the directory the handle names, as [`NODE_OPENAT`]'s) with the rights `w1`
-/// (`CapPerms` bits, `READ` and/or `WRITE`, at least one; a bit the handle
+/// (`DirRights` bits, at least one; a class the handle
 /// lacks is `CapPerms`, unless the task's row granted the handle and another tree
-/// of the task that covers the name has it; a bit beyond those two `Invalid`): returns the new
+/// of the task that covers the name has it; a bit that names no class `Invalid`): returns the new
 /// handle. The new directory is a strict subdirectory: the name must lie
 /// beneath the handle's own and name an existing directory (`.`, `a/..` and
 /// a name that climbs out are `Invalid`). The handle is a child of the one its
 /// rights came from in the warrant tree, so its caveats, deadline and revocation
-/// are the parent's. It carries neither `DUP` nor `TRANSFER`: it is lent to a
-/// child only at spawn (`Role::Dir`), never sent. Needs `READ` on the
-/// directory. A `WRITE` handle at or beneath the package installer's subtree
+/// are the parent's. One with `DirRights::LEND` can be lent to a
+/// child at spawn (`Role::Dir`); none is ever sent in a message. A handle that
+/// changes anything at or beneath the package installer's subtree
 /// is `CapPerms` (`FS_PKG_DIR_RESERVED`). `NotFound` for no such directory,
 /// `NotDir` for a name that is a file, `NameTooLong` for a name whose join does not fit a tree's path,
 /// `TableFull` when the handle table or the table of minted directories is
@@ -803,11 +892,14 @@ pub const NODE_SEEK: u16 = op(CapKind::Node, CLASS_READ, 16);
 // creates, removes, renames or truncates (a last component `.` or `..` is
 // `Invalid` there). A name longer than the copy is `NameTooLong`. There
 // is no op by absolute path: a POSIX layer resolves its paths against the directories it holds
-// (its root, its working directory) in ring 3. `READ` on the directory names
-// beneath it. An op that changes the tree (class `FS_MUTATE`) also needs, as
-// an open that changes it, a held tree with `WRITE` that covers the entry
-// (the file itself for a truncate) and whose caveats admit the op (an op
-// mask, a quota): `Denied` when none covers it, the capability refusal when
+// (its root, its working directory) in ring 3. Any class of a directory
+// (`cap::DirRights`) names beneath it; each op asks its own: a record `LIST` or
+// `READ`, a listing and the free space `LIST`, a new name `CREATE`, one taken away
+// `DELETE`, a size or a time by name `MODIFY`. The directory gives them, or, for one
+// the task's row granted, another tree of the task that covers the entry
+// (the file itself for a truncate), and its caveats have to admit the op (an op
+// mask, a quota). A refusal is `CapPerms` for an op that looks and `Denied` for one that
+// changes, before the filesystem is asked; the capability refusal when
 // the covering trees' caveats refuse it, `Contained`
 // while containment is armed. `Unsupported` with no filesystem installed. The
 // same op numbers are the `Dir` interface's (`azos_devif::fs`).
@@ -839,7 +931,10 @@ pub const UNLINK_DIR: u64 = 1;
 /// ([`crate::fs::RenameMode`]; `Invalid` for a word that names none): replace a
 /// file that is there, refuse with `Exists`, or swap the two entries, which both
 /// have to exist. Each is one step no reader sees half of; a filesystem that
-/// cannot do it so answers `Unsupported` and changes nothing.
+/// cannot do it so answers `Unsupported` and changes nothing. The old name needs
+/// `DELETE` and the new one `CREATE`, both names both classes to swap, and `READ` too
+/// when the entry changes directory. A file that is there is replaced with
+/// `DELETE` on it; without that class the answer is `Exists`.
 pub const NODE_RENAMEAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 22);
 /// Set the size of the file `w0` to `w1` bytes.
 pub const NODE_TRUNCATEAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 23);
@@ -940,22 +1035,40 @@ pub const DMA_TO_DEVICE: u64 = 0;
 pub const DMA_FROM_DEVICE: u64 = 1;
 /// [`DEVICE_DMA_MAP`]'s `w1`: both.
 pub const DMA_BIDIRECTIONAL: u64 = 2;
-/// Map the registers of the device the handle names (`ty::MMIO`) into the
+/// Map registers of the device the handle names (`ty::MMIO`) into the
 /// caller's space: `w0` the access (`CapPerms` bits: `READ`, or
-/// `READ|WRITE`), which the capability must carry. `w1`..`w3` are zero: `w1`
-/// is reserved for naming another window of the device, and 0 stays the window
-/// this op maps, the device's first; `w2` and `w3` for a part of a window. The
-/// register form replies `a1` the user address of the window's first register
-/// and `a2` the window's length in bytes. The mapping is device memory, never
-/// executable, and the device is booked for the caller's process first: no
-/// kernel driver takes it afterwards.
+/// `READ|WRITE`), which the capability must carry; `w1` the window, a BAR's
+/// number on a PCI function (a 64-bit BAR's is its first) and an entry of the
+/// node's `reg` on a platform device; `w2` the first byte of the window to
+/// map, 0 or one that starts a page; `w3` how many bytes, or 0 for all there
+/// are. The register form replies `a1` the user address of the first register
+/// asked for and `a2` how many bytes are mapped from it. With `w3` 0 that can
+/// be less than the rest of the window: a map ends at the kernel's limit
+/// (Kconfig `MMIO_MAP_MAX_MB`) and before a page that holds an MSI-X table or
+/// its pending bits, which no program is shown; the registers after such a
+/// page are asked for by `w2`. The mapping is device memory, never executable,
+/// and the device is booked for the caller's process first: no kernel driver
+/// takes it afterwards. On a PCI function window [`DEVICE_WINDOW_CONFIG`] is
+/// what its driver may read of its configuration space.
 ///
 /// Returns 0, or `CapStale` / `CapKind` / `CapPerms` (the device), `Invalid`
-/// (another access word, a reserved word not 0), `NoDevice` (a kernel driver
-/// owns the device or may still take it, its probe failed, another process
-/// holds it, or it has no window ring 3 may map), `Unsupported` (a window
-/// longer than this kernel maps), `NoMemory` (no room in the caller's space).
+/// (another access word, a part that starts inside a page or does not lie in
+/// the window), `NoDevice` (a kernel driver owns the device or may still take
+/// it, its probe failed, another process holds it, it has no such window, or
+/// a page asked for is not ring 3's), `Unsupported` (`w3` over the kernel's
+/// limit), `NoMemory` (no room in the caller's space).
 pub const DEVICE_MMIO_MAP: u16 = op(CapKind::Device, CLASS_DRIVER, 7);
+/// [`DEVICE_MMIO_MAP`]'s `w1` on a PCI function (a BAR is 0 to 5): the first
+/// 256 bytes of its configuration space, the header and the capabilities, as
+/// the kernel read them once it had placed the BARs. `w0` is `READ`, `w2` and
+/// `w3` are 0; `a2` is 256. It is a copy in ordinary memory: a write has no way
+/// in, no other function is in it, and the message of an MSI capability, the
+/// address and data the function interrupts with, reads as 0. `NoDevice` for a
+/// function whose capability list does not end. On a platform device the number
+/// is an entry of `reg` like any other.
+pub const DEVICE_WINDOW_CONFIG: u64 = 7;
+/// Bytes window [`DEVICE_WINDOW_CONFIG`] shows.
+pub const DEVICE_CONFIG_BYTES: u64 = 256;
 /// Open the I/O ports of the range the handle names (`ty::IOPORT`) to the
 /// calling thread: from the return on, `in` and `out` on them run in ring 3,
 /// and on any other port they fault (#GP, the task's fault). Register form,
@@ -1040,13 +1153,17 @@ pub const fn net_op_names_address(op: u16) -> bool {
 /// the stack sends leaves by it, and the caller's frames leave by
 /// [`QUEUE_NICQ_KICK`]. The attachment is the caller's process's: any
 /// thread of it that holds the queue kicks and detaches. It ends with
-/// [`QUEUE_NICQ_DETACH`], the process's exit or either region going away; a
-/// kernel may end it already at the exit of the thread that attached.
+/// [`QUEUE_NICQ_DETACH`], either region going away, or the capability it was
+/// made with leaving the process (revoked, closed, moved or the exit): no frame
+/// is received or sent from then on. `CapStale` for a queue of a NIC that has
+/// been replaced (`nic_queue::at_generation`).
 ///
 /// The register form replies `a1` the interface's MAC (`nic_queue::mac_word`),
-/// `a2` the longest frame a slot carries in bits 0..32 (bits 32..64 are the
-/// stride of a slot, 0 while the kernel does not say it) and `a3` the stamp the receive
-/// descriptors carry (`nic_queue::STAMP_HW` or `STAMP_SW`).
+/// `a2` the slot geometry of both rings (`nic_queue::geometry_word`: the
+/// longest frame, then the slot stride) and `a3` the stamps
+/// descriptors may carry (`nic_queue::STAMP_SW`, and `STAMP_HW` on a NIC that
+/// stamps itself) and the flags granted (`nic_queue::grant_word`). `w2` asks
+/// for flags (`nic_queue::ATTACH_FLAGS`); an unknown one is `Invalid`.
 ///
 /// Returns 0, or `CapStale` / `CapKind` / `CapPerms` (the queue or a
 /// region), `Invalid` (a region too small for two slots, read-only, shared
@@ -1056,17 +1173,33 @@ pub const fn net_op_names_address(op: u16) -> bool {
 /// arrive by: refused and recorded, `Rule::NicQueue`), `Unsupported` (Kconfig `NET_NIC_QUEUES` off).
 pub const QUEUE_NICQ_ATTACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 3);
 /// Send what the caller pushed on the transmit ring of its attached queue,
-/// now (the AF_XDP `sendto` kick): every slot is popped, checked (a frame of
-/// at least an Ethernet header, at most a slot, whose source is the
-/// interface's MAC) and handed to the NIC, and a slot that asked for it
-/// (`nic_queue::TX_STAMP`) gets a `DESC_TX_DONE` on the receive ring with its
-/// departure stamp. Needs `WRITE`. Returns the frames sent, `NotFound` when the
-/// caller's process has no attachment on the queue, `Busy` when another thread of it
-/// is draining the ring.
+/// now (the AF_XDP `sendto` kick): every slot is checked (a transmit
+/// descriptor with nothing unknown set, a frame of at least an Ethernet header,
+/// at most a slot, whose source is the interface's MAC) and handed to the NIC,
+/// and a slot that asked for it (`nic_queue::TX_STAMP`) gets a `DESC_TX_DONE`
+/// on the receive ring with its departure stamp. A slot leaves the ring once
+/// the NIC took its frame or the kernel refused it: a NIC with no room ends the
+/// kick, and the slots it did not take stay for the next one, or for the poller
+/// when it drains the ring (`nic_queue::ATTACH_NEED_WAKEUP`). Needs `WRITE`.
+/// Returns the frames the NIC took, `NotFound` when the
+/// caller's process has no attachment on the queue, `Busy` when another thread of it,
+/// or the poller, is draining the ring.
 pub const QUEUE_NICQ_KICK: u16 = op(CapKind::Queue, CLASS_NET, 4);
 /// Give the queue back to the stack and let go of both rings. Needs `WRITE`.
 /// 0, or `NotFound` when the caller's process has no attachment on the queue.
 pub const QUEUE_NICQ_DETACH: u16 = op(CapKind::Queue, CLASS_DRIVER, 5);
+/// The class that joins the multicast groups of a queue ([`crate::registry::op_class::queue`]).
+pub const CLASS_FILTER_STEER: u8 = crate::registry::op_class::queue::FILTER_STEER;
+/// Name a multicast group the attached queue receives: `w0` its address
+/// (`nic_queue::mac_word`), `w1` 1 to join and 0 to leave. A queue receives
+/// every group until the first join and only the groups joined from then on, the
+/// NIC's filter permitting (`NetQueue::set_rx_filter`: a hash may let others
+/// through). Its own address and broadcast always come. The groups go with the
+/// attachment. Needs `WRITE`, and the class the topology's row opens.
+/// Returns 0, `Invalid` (not a multicast address, or broadcast), `NotFound` (no
+/// attachment of the caller's process, or no such group to leave), `TableFull`
+/// (Kconfig `NET_NICQ_GROUPS` joined).
+pub const QUEUE_NICQ_FILTER: u16 = op(CapKind::Queue, CLASS_FILTER_STEER, 7);
 
 /// Narrow what an io_ring may submit, for good: nothing gives back what a call
 /// took. Needs `WRITE`, from the process that created the ring (`CapPerms` for
@@ -1237,20 +1370,21 @@ pub const fn op_words(op: u16) -> usize {
     match op {
         LOG_TRACE_INFO | LOG_TRACE_GET_MASK | LOG_TRACE_REGION_BYTES | LOG_TRACE_MAP
         | DOMAIN_NET_GETIP | DOMAIN_UPTIME | DOMAIN_VDSO_MAP | DOMAIN_INFO | DOMAIN_LABEL | PORT_DESTROY | MEMOBJ_RESTORE
+        | MEMOBJ_DESCRIBE
         | NODE_FSYNC | NODE_ACCEPT | NODE_SWAP_ON | NODE_SWAP_OFF | DEVICE_IRQ_ACK | QUEUE_NICQ_KICK | QUEUE_NICQ_DETACH
         | ENDPOINT_JOIN | ENDPOINT_LEAVE | NET_GETIP | NET_ACCEPT => 0,
         LOG_TRACE_SET_MASK | DOMAIN_SUBREAPER | DOMAIN_SET_FILTER | DOMAIN_PLEDGE
         | DOMAIN_SET_CLEAR_TID | DOMAIN_MODULE_STARTED | DOMAIN_SUP_GIVE_UP | DOMAIN_CHILD_CAP | PORT_POLL | MEMOBJ_ACQUIRE
         | MEMOBJ_END_DROP | NODE_MCAST_JOIN | NODE_MCAST_LEAVE | NODE_LISTEN | NODE_MKDIRAT | NODE_STAT | NODE_TRUNCATE
-        | DEVICE_DMA_UNMAP | DEVICE_MMIO_MAP | DOMAIN_SET_THREAD_POINTER | NET_MCAST_JOIN | NET_MCAST_LEAVE => 1,
+        | DEVICE_DMA_UNMAP | DOMAIN_SET_THREAD_POINTER | NET_MCAST_JOIN | NET_MCAST_LEAVE => 1,
         LOG_CONSOLE_WRITE | NODE_SEEK | NODE_BIND
         | NODE_SEND | NODE_RECV | NODE_OPENAT | NODE_SUBDIR | NODE_STATAT | NODE_UNLINKAT
-        | NODE_TRUNCATEAT | DEVICE_DMA_MAP | QUEUE_NICQ_ATTACH | DOMAIN_TRIM | NET_DGRAM | NET_SEND | NET_RECV => 2,
+        | NODE_TRUNCATEAT | DEVICE_DMA_MAP | QUEUE_NICQ_FILTER | DOMAIN_TRIM | DOMAIN_MEMORY | NET_DGRAM | NET_SEND | NET_RECV => 2,
         DOMAIN_TASKINFO | DOMAIN_SOCKET | DOMAIN_MPROTECT | DOMAIN_MODULE_MAP_X | DOMAIN_NARROW | NODE_CONNECT | NODE_SENDTO
-        | NODE_RECVFROM | NODE_STATFS | NODE_READ | NODE_WRITE | NODE_RENAMEAT | NODE_SETTIMESAT | NET_CONNECT | NET_LISTEN
-        | NET_SENDTO | NET_RECVFROM => 3,
+        | NODE_RECVFROM | NODE_STATFS | NODE_READ | NODE_WRITE | NODE_RENAMEAT | NODE_SETTIMESAT
+        | QUEUE_NICQ_ATTACH | NET_CONNECT | NET_LISTEN | NET_SENDTO | NET_RECVFROM => 3,
         LOG_CONSOLE_WAIT | DOMAIN_CREATE_PORT | DOMAIN_CREATE_ENDPOINT | DOMAIN_WAIT | DOMAIN_MODULE_VERIFY
-        | PORT_BIND | NODE_MMAP | NODE_READDIR | DEVICE_IOPORT_ENABLE => 4,
+        | PORT_BIND | NODE_MMAP | NODE_READDIR | DEVICE_IOPORT_ENABLE | DEVICE_MMIO_MAP => 4,
         // Judged by their own decoders, or by their number alone.
         ENDPOINT_DERIVE | DOMAIN_HANDOVER | QUEUE_RING_RESTRICT => crate::ipc_msg::MSG_WORDS_MAX,
         _ => OP_UNLISTED,

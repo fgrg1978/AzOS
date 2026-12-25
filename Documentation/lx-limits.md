@@ -56,6 +56,21 @@ Measured on 2026-11-11, ceiling = measured plus about 15 %:
 Raising a ceiling is a reviewed change that says what the new lines buy and which
 driver needs them. Lowering one after a cleanup is always welcome.
 
+No export and no host-ABI symbol is part of the DMA API, PCI or virtio,
+or gives a physical address (`DMA_SYMBOL` in `tools/lint/lx_limits.py`); the
+lint refuses one.
+
+## Placement
+
+`tools/build/lx_placement.py` reads the built modules and proposes a place for
+each: `env:lx` (a leaf of this layer: every symbol it imports is exported),
+`guest` (its device goes to a guest with its own driver: the module, or one it
+depends on, uses DMA or matches a PCI or virtio device), or `review` (a symbol
+nobody exports, or a dependency missing from the set). It also lists the firmware
+files a module names. It is run after every bump of the pin. It only proposes:
+the loader refuses an unresolved import whatever the table says, and the signed
+topology decides what a server is given.
+
 ## Drop rules
 
 A driver goes back to a native driver, or to the guest VM, when any of these holds:

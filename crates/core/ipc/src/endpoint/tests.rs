@@ -738,6 +738,12 @@ fn a_resolved_endpoint_is_kept_and_the_next_call_hits() {
     assert_eq!(resolve_cache::cached(CLIENT as usize), Some((CLIENT, raw)));
     let full = endpoint_resolve(CLIENT, raw).unwrap();
     assert_eq!(resolve_cache::hit(CLIENT as usize, CLIENT, raw), Some(full), "no hit");
+    // An old handle of the slot differs in its generation alone, whichever of its bits.
+    for bit in 0..16 {
+        let old = azos_abi::cap::CapHandle::from_word(raw).unwrap();
+        let old = azos_abi::cap::CapHandle::pack_checked(ty::ENDPOINT, (old.generation() ^ 1 << bit) as u32, old.slot()).unwrap().to_word();
+        assert_eq!(resolve_cache::hit(CLIENT as usize, CLIENT, old), None, "generation bit {bit}");
+    }
     assert_eq!(resolve_cache::hit(CLIENT as usize, THIRD, raw), None, "another TID in the slot hit");
     assert_eq!(resolve_cache::hit(CLIENT as usize, CLIENT, raw ^ 1), None, "another handle hit");
 }
@@ -1111,7 +1117,7 @@ fn a_fill_after_a_change_keeps_nothing() {
     assert_eq!(resolve_cache::cached(CLIENT as usize), None, "a stale resolution was kept");
 }
 
-use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER};
+use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE, LABEL_SERVICE, LABEL_SYSTEM, LABEL_USER};
 
 /// Kinds as the topology numbers them.
 const SYSTEM_KIND: u8 = 0;
@@ -1152,11 +1158,89 @@ fn a_caller_that_reads_an_answer_works_on_its_data() {
     assert_eq!(label::provenance_of(SERVER).0, LABEL_SERVICE | LABEL_AGENT, "absorbing twice is once");
     // The scope of a kernel-hosted call is held for the call only.
     label::enter(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT, "an accept dropped the answer read");
     {
         let _s = label::scope(SERVER, LABEL_USER);
         assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_USER);
     }
-    assert_eq!(label::effective(SERVER), LABEL_SERVICE, "the guard put the scope back");
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT, "the guard put the scope back");
+}
+
+/// A row that keeps its socket requests apart starts again from each one, but never inside an IPC request or a call
+/// guard: what an IPC accept set stays until the reply.
+#[test]
+fn socket_request_never_lowers_label() {
+    let _g = setup();
+    let i = azos_sched::idx_for_tid(SERVER).unwrap();
+    assert!(label::set_principal(SERVER, SERVICE_KIND));
+    label::set_apart(SERVER, true);
+    assert!(label::apart(SERVER));
+    label::request(SERVER, LABEL_AGENT);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE, "a row that keeps requests apart carried one into the next");
+
+    label::enter(SERVER, LABEL_AGENT);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT, "a socket request lowered an IPC request's scope");
+    label::request(SERVER, LABEL_REMOTE);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT | LABEL_REMOTE);
+    label::leave(SERVER);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE, "the reply left the request");
+    label::request(SERVER, LABEL_USER);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_USER);
+
+    label::enter_slot(i, LABEL_AGENT);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT, "the fast path's accept was lowered");
+    label::leave_slot(i);
+    label::absorb(SERVER, LABEL_AGENT);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE, "the fast path's reply left the request held");
+    {
+        let _s = label::scope(SERVER, LABEL_AGENT);
+        label::request(SERVER, 0);
+        assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT, "a call guard's scope was lowered");
+    }
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE);
+
+    label::carry(i, i);
+    assert!(!label::apart(SERVER), "an exec'd image kept the old row's opt-in");
+    label::set_apart(SERVER, true);
+    label::forget(SERVER);
+    assert!(!label::apart(SERVER), "a restarted task kept the row of the one before");
+}
+
+/// Without the opt-in, what a task read off a socket stays in its scope: no later read, accept, reply, call guard or fork
+/// takes it out.
+#[test]
+fn socket_label_stays_with_reader() {
+    let _g = setup();
+    let i = azos_sched::idx_for_tid(SERVER).unwrap();
+    label::request(SERVER, LABEL_AGENT);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT, "a clean request lowered the scope");
+    label::enter(SERVER, LABEL_USER);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_USER, "an IPC accept dropped it");
+    label::leave(SERVER);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT, "a reply dropped it, or kept the request's own label");
+    label::enter_slot(i, 0);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT, "the fast path's accept dropped it");
+    label::leave_slot(i);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT, "the fast path's reply dropped it");
+    {
+        let _s = label::scope(SERVER, 0);
+        label::read(SERVER, LABEL_REMOTE);
+        label::leave(SERVER);
+    }
+    assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE, "a call guard dropped it");
+    endpoint_inherit_at_fork(SERVER, HEIR);
+    assert_eq!(label::effective(HEIR), LABEL_AGENT | LABEL_REMOTE, "a fork child holds the same bytes");
+    label::set_apart(SERVER, true);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE, "a late opt-in dropped it");
+    label::forget(SERVER);
+    assert_eq!(label::effective(SERVER), 0, "a restarted task kept the labels of the one before");
 }
 
 /// Canary: make `Scope::drop` store `prev` unconditionally and the first two assertions go red.
@@ -1180,10 +1264,64 @@ fn a_scope_guard_does_not_overwrite_what_the_op_did_to_the_scope() {
         let _s = label::scope(SERVER, LABEL_AGENT);
         label::absorb(SERVER, LABEL_USER);
     }
-    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_AGENT | LABEL_USER, "an answer read inside was lost");
+    assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_USER, "an answer read inside was lost, or the call's label outlived it");
     label::enter(SERVER, LABEL_USER);
     drop(label::scope(SERVER, LABEL_AGENT));
     assert_eq!(label::effective(SERVER), LABEL_SERVICE | LABEL_USER);
+}
+
+/// A call guard holds a lowered scope for one call: its drop gives back every label of the request it interrupted,
+/// keeps what a ring pass on another hart read meanwhile, and never brings back or invents `SERVING`.
+#[test]
+fn call_guard_restores_interrupted_request() {
+    let _g = setup();
+    label::enter(SERVER, LABEL_AGENT);
+    drop(label::scope(SERVER, 0));
+    assert_eq!(label::effective(SERVER), LABEL_AGENT, "the plain drop lost the request");
+    {
+        let _s = label::scope(SERVER, 0);
+        label::read(SERVER, LABEL_REMOTE);
+    }
+    assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE, "the raced drop lost the request");
+    label::set_apart(SERVER, true);
+    {
+        let _s = label::scope(SERVER, 0);
+        label::read(SERVER, LABEL_USER);
+    }
+    assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE | LABEL_USER, "the raced drop lost what was read");
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_AGENT | LABEL_REMOTE | LABEL_USER, "the raced drop lost SERVING");
+    label::leave(SERVER);
+    assert_eq!(label::effective(SERVER), LABEL_REMOTE);
+    label::enter(SERVER, LABEL_AGENT);
+    {
+        let _s = label::scope(SERVER, LABEL_SYSTEM);
+        label::leave(SERVER);
+    }
+    label::request(SERVER, LABEL_USER);
+    label::request(SERVER, 0);
+    assert_eq!(label::effective(SERVER), LABEL_REMOTE, "a reply inside the call came back as the request");
+}
+
+/// A fork child's memory is a copy of its parent's: it holds every label the parent does, kept or held by the request
+/// it serves, and no reply of the child's takes one out.
+#[test]
+fn fork_child_holds_parent_labels() {
+    let _g = setup();
+    label::set_apart(SERVER, true);
+    label::enter(SERVER, LABEL_AGENT);
+    label::request(SERVER, LABEL_REMOTE);
+    label::absorb(SERVER, LABEL_USER);
+    endpoint_inherit_at_fork(SERVER, HEIR);
+    let all = LABEL_AGENT | LABEL_REMOTE | LABEL_USER;
+    assert_eq!(label::effective(HEIR), all, "the child lost what the request held");
+    assert!(label::apart(HEIR));
+    label::leave(HEIR);
+    assert_eq!(label::effective(HEIR), all, "the child's reply dropped them, or it started inside the request");
+    label::request(HEIR, 0);
+    assert_eq!(label::effective(HEIR), all, "the child's next request dropped them");
+    label::leave(SERVER);
+    assert_eq!(label::effective(SERVER), 0, "the parent's request outlived its reply");
 }
 
 /// Canary: make `accepted` read only the caller's principal and the second hop loses the agent, red. Make `answering` a no-op and the companion reads the planner's answer without its label, red.
@@ -1206,14 +1344,53 @@ fn the_register_path_derives_the_label_from_the_tasks() {
     assert_eq!(label::effective(planner), LABEL_AGENT | LABEL_SERVICE);
     label::answering(planner, companion);
     label::enter(planner, 0);
-    assert_eq!(label::effective(planner), LABEL_SERVICE);
+    assert_eq!(label::effective(planner), LABEL_AGENT | LABEL_SERVICE, "the planner dropped the answer it read");
     assert_eq!(label::effective(companion), LABEL_AGENT | LABEL_SERVICE, "the companion read the planner's answer");
 
     // By slot, as the fast path does under the endpoint lock.
     let i = azos_sched::idx_for_tid(companion).unwrap();
     label::enter_slot(i, 0);
     label::absorb_slot(i, LABEL_USER);
-    assert_eq!(label::effective(companion), LABEL_AGENT | LABEL_USER);
+    assert_eq!(label::effective(companion), LABEL_AGENT | LABEL_SERVICE | LABEL_USER);
+}
+
+/// An IPC answer is data like a socket read: without `requests_apart` its label stays with the reader past its next
+/// accept and reply; with it, the label stays with the request. Alike on the call path (`absorb`), the register path
+/// (`answering`) and the fast path (`absorb_slot`), and a call guard does not hide the opt-in.
+#[test]
+fn ipc_answer_held_like_read() {
+    let _g = setup();
+    let i = azos_sched::idx_for_tid(SERVER).unwrap();
+    label::enter(SERVER, 0);
+    label::absorb(SERVER, LABEL_REMOTE);
+    label::leave(SERVER);
+    assert_eq!(label::effective(SERVER), LABEL_REMOTE, "the call path's answer left with the reply");
+    label::enter_slot(i, 0);
+    label::absorb_slot(i, LABEL_USER);
+    label::leave_slot(i);
+    assert_eq!(label::effective(SERVER), LABEL_REMOTE | LABEL_USER, "the fast path's answer left with the reply");
+    assert!(label::set_principal(THIRD, AGENT_KIND));
+    label::answering(THIRD, SERVER);
+    label::enter(SERVER, 0);
+    label::leave(SERVER);
+    assert_eq!(label::effective(SERVER), LABEL_REMOTE | LABEL_USER | LABEL_AGENT, "the register path's answer left");
+
+    label::forget(SERVER);
+    label::set_apart(SERVER, true);
+    {
+        let _s = label::scope(SERVER, 0);
+        assert!(label::apart(SERVER), "a call guard hid the row's opt-in");
+    }
+    assert!(label::apart(SERVER), "a call guard dropped the row's opt-in");
+    label::enter_slot(i, 0);
+    assert!(label::apart(SERVER), "an accept dropped the row's opt-in");
+    label::absorb(SERVER, LABEL_REMOTE);
+    label::absorb_slot(i, LABEL_USER);
+    label::answering(THIRD, SERVER);
+    assert_eq!(label::effective(SERVER), LABEL_REMOTE | LABEL_USER | LABEL_AGENT);
+    label::leave_slot(i);
+    assert_eq!(label::effective(SERVER), 0, "a row that keeps requests apart kept an answer past its request");
+    assert!(label::apart(SERVER), "a reply dropped the row's opt-in");
 }
 
 /// Canary: make `set_envelope` store instead of `fetch_max` and the second declaration of the agent loosens it, red.
@@ -1267,7 +1444,7 @@ fn a_principal_follows_the_task_through_fork_and_exit() {
     label::absorb(SERVER, LABEL_USER);
     endpoint_inherit_at_fork(SERVER, HEIR);
     assert_eq!(label::principal_of(HEIR), LABEL_AGENT, "the child is the parent's principal");
-    assert_eq!(label::effective(HEIR), LABEL_AGENT, "and starts with no scope");
+    assert_eq!(label::effective(HEIR), LABEL_AGENT | LABEL_USER, "and holds what the parent had read");
     endpoint_release_all(SERVER);
     assert_eq!(label::effective(SERVER), 0, "the task's principal and scope go with it");
     assert_eq!(label::principal_of(HEIR), LABEL_AGENT);

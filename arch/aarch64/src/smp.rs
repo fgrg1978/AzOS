@@ -21,9 +21,9 @@ pub fn start_core(target_mpidr_packed: u64, entry_pa: u64, context_id: u64) -> C
     firmware::cpu_on_checked(target_mpidr_packed, entry_pa, context_id)
 }
 
-/// Once, after this PE's MMU and `VBAR_EL1`, before IRQs. Match `GICR_TYPER` affinity. Past `max_frames` is unmapped.
+/// Once, after this PE's MMU and `VBAR_EL1`, before IRQs. Match `GICR_TYPER` affinity.
 #[cfg(target_arch = "aarch64")]
-pub fn secondary_init(max_frames: usize) -> usize {
+pub fn secondary_init() -> usize {
     // GICv2 and BCM2836 have no redistributor. 0 is not a frame.
     if crate::irq::gicv2::active() || crate::irq::bcm2836::active() {
         gic::init_cpu_interface();
@@ -31,7 +31,7 @@ pub fn secondary_init(max_frames: usize) -> usize {
         return 0;
     }
     let me = cpu::read_mpidr();
-    let rd_base = gic::find_redistributor(me.affinity_key(), max_frames)
+    let rd_base = gic::find_redistributor(me.affinity_key())
         .expect("no GICR frame matches this PE's own MPIDR affinity");
     gic::init_redistributor_at(rd_base);
     gic::init_cpu_interface();

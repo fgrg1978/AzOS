@@ -168,9 +168,7 @@ fn catch_up(st: &mut Played<Channel>, ran_ms: u32) {
 /// A lost wake costs at most this many milliseconds.
 const IDLE_PARK_MS: u32 = 1_000;
 
-#[repr(C, align(16))]
-struct Stack([u8; 8192]);
-static mut TIMER_STACK: Stack = Stack([0; 8192]);
+static TIMER_STACK: sys::Claim<sys::thread::Stack<8192>> = sys::Claim::new(sys::thread::Stack::new());
 
 extern "C" fn timer_thread(_: u64, _: u64, _: u64) -> ! {
     // The ports are open per thread: this one ends a tone too.
@@ -212,9 +210,7 @@ pub extern "C" fn _start() -> ! {
     // Silence the channel before serving. The kernel refuses standby writes while it owns the channel, so they can be ignored.
     *HOST.lock().0.lock() = Some(Played { last_ms: clock_ms().unwrap_or(0), ..Played::new(channel) });
     let _ = HOST.bind(None, &PlaceSpec::DEFAULT);
-    // The thread entry ABI requires a private stack with a 16-byte-aligned top.
-    let top = core::ptr::addr_of_mut!(TIMER_STACK) as usize + core::mem::size_of::<Stack>();
-    if sys::thread::create(timer_thread, top, 0, core::ptr::null_mut()).is_err() {
+    if TIMER_STACK.take().is_none_or(|s| sys::thread::create(timer_thread, s, 0).is_err()) {
         sys::println(b"[buzzdrv] FAILED: no thread for the timed steps");
         sys::exit(1);
     }

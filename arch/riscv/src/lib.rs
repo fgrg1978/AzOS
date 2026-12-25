@@ -7,7 +7,7 @@ pub use azos_arch_api::{
     Boot, Cpu, HartStartError, InterruptState, Interrupts, Mmu, MmuError,
     PagePerms, Vector,
 };
-pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
+pub use azos_arch_api::{ArchEntry, ArchPlatform, FirmwareMemory, MemorySource, ThreadPointer, PAGE_SHIFT, PAGE_SIZE};
 pub use azos_arch_api::{CasOrder, SpinWait};
 pub use azos_arch_api::Pmu;
 pub use azos_arch_api::WiredLines;
@@ -26,8 +26,10 @@ pub use ext::hv::HvImpl;
 pub mod firmware;
 /// V-extension kernels and their context.
 pub mod fp;
+pub mod user_copy;
 /// A task's F/D register file.
 pub mod user_fp;
+pub use ext::ipi;
 /// PLIC, APLIC, and IMSIC.
 pub mod irq;
 mod lines;
@@ -38,6 +40,7 @@ pub mod pmu;
 pub mod seed;
 // Zacas / Zawrs / Zihintpause, LR/SC fallback.
 pub mod spin;
+pub mod timer;
 pub mod tlb;
 pub mod trap;
 

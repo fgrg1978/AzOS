@@ -241,6 +241,8 @@ pub struct RowMem<'a> {
     /// [`TaskSpec::mem_pages_max`] of the row: how far requests may grow the
     /// limit, in pages (`0` = never).
     pub ceiling: u32,
+    /// [`TaskSpec::wide_va`] of the row.
+    pub wide_va: bool,
 }
 
 impl TaskSpec<'_> {
@@ -377,6 +379,7 @@ impl<'a> Topology<'a> {
             kmem_kib: t.kmem_kib,
             partition_id: t.partition_id,
             ceiling: t.mem_pages_max,
+            wide_va: t.wide_va,
         })
     }
 }

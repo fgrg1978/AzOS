@@ -5,7 +5,7 @@
 
 use super::harness::{serial, UserHandle};
 use crate::name_lease::{NameAndPath, Paths, NAME_SMALL};
-use azos_abi::cap::CapPerms;
+use azos_abi::cap::DirRights;
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::PATH_MAX_BYTES;
 use azos_arch_api::PagePerms;
@@ -282,8 +282,8 @@ fn seen() -> Vec<String> {
 /// Ring 3 with a read-only root directory and a write tree on `/tmp`: its page and the root handle.
 fn with_tmp(tid: u32) -> (*mut u8, u64) {
     let page = ring3(tid);
-    azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", CapPerms::RW).expect("tree grant");
-    let root = azos_caps::file_cap::file_tree_grant_cap(tid, "/", CapPerms::READ).expect("root").raw().user_word(tid);
+    azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", DirRights::WORK).expect("tree grant");
+    let root = azos_caps::file_cap::file_tree_grant_cap(tid, "/", DirRights::VIEW).expect("root").raw().user_word(tid);
     unsafe { core::ptr::write_bytes(page, 0, PAGE) };
     (page, root)
 }
@@ -415,6 +415,29 @@ fn paths_survive_giving_back() {
     assert!(all_units_free());
 }
 
+/// Two names copied before either is joined are each joined whole, long and short.
+///
+/// **Canary (mutant `second-name-recalled-short`).** The second loses its last byte.
+#[test]
+fn two_names_join_whole() {
+    let _g = serial();
+    let _u = Undo;
+    let page = ring3(0x7B00_0015);
+    for (m, n) in [(5, 6), (300, 5), (5, 300), (300, 310)] {
+        let second = put(page, 2048, n);
+        let first = vec![b'z'; m];
+        unsafe { core::ptr::copy_nonoverlapping(first.as_ptr(), page, m) };
+        let mut paths = crate::name_lease::NameAndTwoPaths::empty();
+        paths.copy(at(2048)).and_then(|()| paths.put_by(2)).expect("the second name");
+        paths.copy(at(0)).and_then(|()| paths.join(1, b"/a")).expect("the first");
+        paths.recall(2);
+        assert_eq!(paths.name(), second);
+        paths.join(2, b"/a").expect("the second");
+        assert_eq!((paths.get(1), paths.get(2)), (&[b"/a/", &first[..]].concat()[..], &[b"/a/", &second[..]].concat()[..]), "{m} and {n}");
+    }
+    assert!(all_units_free());
+}
+
 /// A join longer than the ceiling is refused though the name alone fits, and never cut.
 #[test]
 fn join_past_ceiling_is_refused() {
@@ -422,7 +445,7 @@ fn join_past_ceiling_is_refused() {
     let _u = Undo;
     let tid = 0x7B00_000C;
     let page = ring3(tid);
-    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", CapPerms::RW).expect("tree").raw().user_word(tid);
+    let dir = azos_caps::file_cap::file_tree_grant_cap(tid, "/tmp", DirRights::WORK).expect("tree").raw().user_word(tid);
     let read = azos_abi::fs::OpenFlags::READ.bits();
     put(page, 0, PATH_MAX_BYTES - 5);
     assert_eq!(super::sys_file_openat_typed(dir, at(0), read), FS_ANSWER);

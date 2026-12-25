@@ -7,7 +7,9 @@ use super::*;
 
 pub use azos_seclog::Class as SecClass;
 
-const SECURITY_RULES: [(Rule, SecClass); 28] = [
+const _: () = assert!(Verdict::Admit as u8 == azos_seclog::VERDICT_ADMIT);
+
+const SECURITY_RULES: [(Rule, SecClass); 29] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
@@ -15,6 +17,7 @@ const SECURITY_RULES: [(Rule, SecClass); 28] = [
     (Rule::CapDenial, SecClass::CapDenial),
     (Rule::Neverallow, SecClass::CapDenial),
     (Rule::CapQuota, SecClass::CapDenial),
+    (Rule::HwIntegrity, SecClass::CapDenial),
     (Rule::ExecGrant, SecClass::ImageLoad),
     (Rule::Livepatch, SecClass::ImageLoad),
     (Rule::ImageMissing, SecClass::ImageLoad),
@@ -52,7 +55,7 @@ pub const fn security_class_of(rule: u8, n0: u64) -> Option<SecClass> {
 }
 
 /// Rules whose subject is a task id, so their events carry its lineage. A row, a port, a stage or a Domain would be misnamed by that lookup.
-const TASK_SUBJECT: [Rule; 9] = [
+const TASK_SUBJECT: [Rule; 10] = [
     Rule::AudioCapture,
     Rule::CamCapture,
     Rule::EnvelopeEgress,
@@ -62,6 +65,7 @@ const TASK_SUBJECT: [Rule; 9] = [
     Rule::ExecGrant,
     Rule::SafetyLine,
     Rule::EffectDeadline,
+    Rule::HwIntegrity,
 ];
 
 impl Rule {

@@ -72,6 +72,7 @@ pub fn sys_invoke(data: &[u8]) -> Reply {
             || d.endpoint != 0
             || d.deadline != 0
             || d.clock_id != 0
+            || d.request != 0
             || a3 | a4 | a5 != 0
             || d.words[..d.n_words as usize].iter().skip(azos_abi::invoke::op_words(opw as u16)).any(|&w| w != 0));
     if own && !regs && opw & 0xFFFF == DOMAIN_SUBREAPER as u64 {

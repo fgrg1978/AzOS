@@ -16,7 +16,7 @@ azos_srv = { path = "../../lib/srv", features = ["libsys"] }
 azos_limits = { path = "../../../crates/core/limits" }
 
 [features]
-# Host canary only (tests/host/ext4-tests pulls service.rs and lane.rs): every read answers
+# Host canary only (tests/host/ext4-tests pulls service.rs, gather.rs and lane.rs): every read answers
 # half of what was asked and never says the file ended, which the client's
 # check refuses as a short read.
 short-read-canary = []
@@ -25,6 +25,10 @@ short-read-canary = []
 # entry is taken for a stray (`stale-completion-canary`).
 badge-slot-canary = []
 stale-completion-canary = []
+# Host canary only: a lane that still owes an answer takes the next request.
+owed-lane-reused-canary = []
+# Host canary only: the last rings of the system are taken for a long read.
+ring-pool-greedy-canary = []
 # Host canary only: every listed entry is resolved by path, a directory scan each.
 seen-resolve-canary = []
 # Host canary only: resolving a listed entry starts a new step allowance.

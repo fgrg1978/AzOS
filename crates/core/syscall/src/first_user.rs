@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The first user of a device whose topology lists none, made on the console with the device's own code (Kconfig
-//! `CONSOLE_FIRST_USER`). The code comes from the board's root, so it is on the device's label and nowhere on the device.
+//! `CONSOLE_FIRST_USER`). The code comes from the board's root: it is on the device's label, or on the trusted screen of a
+//! machine that made its own identity, and in no store.
 
 use azos_crypto::ct::{ct_eq, secure_zero};
 use azos_crypto::keystore::{self as ks, Backend};
@@ -11,24 +12,26 @@ use azos_devif::keys::NAME_WORDS;
 use azos_devif::{outcome, Out};
 use azos_sync::SpinLock;
 use azos_topology::accounts::Accounts;
-use azos_topology::first_user::{FirstUser, Record, LEN};
+use azos_topology::first_user::{FirstUser, Made, Record, LEN};
 use azos_topology::types::{LoginSpec, LOGIN_ID_MAX};
 use azos_topology::MaybeStr;
 
-use crate::keys::{account_kept, bytes_of, held_accounts, install_accounts, login_name_ok, now_s, record_login, root_for, LoginRows, Root, LOGIN_NAME_MAX};
+use crate::keys::{account_kept, bytes_of, install_accounts, login_name_ok, now_s, record_login, root_for, LoginRows, Root, LOGIN_NAME_MAX};
 
 /// The record as the medium holds it. Opened at each use: the board's root may come after it.
 static RECORD: SpinLock<Option<[u8; LEN]>> = SpinLock::new(None);
 /// Wrong codes in a row, and the second the lock lapses (0: not locked).
 static CODES: SpinLock<(u32, u64)> = SpinLock::new((0, 0));
 
+/// Writes the accounts on the medium with the first user the closure adds, then the record it returns ([`azos_topology::first_user::make`]).
+pub type Store = fn(&mut dyn FnMut(&mut Accounts) -> Option<[u8; LEN]>) -> Made;
+
 azos_common::ro_hook! {
-    /// Write the accounts and the record, durable before it answers. False: neither may be used.
-    static STORE: fn(&Accounts, &[u8; LEN]) -> bool;
+    static STORE: Store;
 }
 
 /// Called once by the boot with the record's bytes, all zero when the medium gives none.
-pub fn install(record: [u8; LEN], store: fn(&Accounts, &[u8; LEN]) -> bool) {
+pub fn install(record: [u8; LEN], store: Store) {
     *RECORD.lock() = Some(record);
     STORE.set(store);
 }
@@ -57,6 +60,12 @@ pub(crate) fn held(root: &Root) -> Option<FirstUser> {
 /// Whether the board's root vouches for a record. False: the console opens for nobody.
 pub fn is_vouched() -> bool {
     root_for(Backend::Boot).as_ref().and_then(vouched).is_some()
+}
+
+/// The code, while the board's root vouches that nobody is the user yet. For the trusted screen alone.
+pub fn code_while_nobody() -> Option<u64> {
+    let root = root_for(Backend::Boot)?;
+    matches!(vouched(&root)?, Record::Nobody).then(|| ks::first_user_code(&root))?
 }
 
 /// Take one try at the code: how many failed before it, or `None` while locked. Counted as failed until [`forget`].
@@ -88,7 +97,7 @@ pub(crate) fn first_in(
     user: &[u64; NAME_WORDS],
     cred: &[u8; ks::KEY_LEN],
     code: u64,
-) -> Out<u32> {
+) -> Out<u64> {
     if !asked {
         return Out::err(outcome::UNSUPPORTED);
     }
@@ -126,33 +135,51 @@ pub(crate) fn first_in(
     }
     // The code is right: what follows is the device's failure, not the person's.
     forget();
-    let Some(id) = make(&root, &name, len, cred) else { return Out::err(outcome::NOT_READY) };
-    let armed = azos_sched::domain::arm_login_grant(dom, id, now + azos_limits::LOGIN_GRANT_TTL_S as u64);
+    let id = match make(&root, &name, len, cred) {
+        Ok(id) => id,
+        Err(why) => return Out::err(why),
+    };
+    let armed = azos_sched::domain::arm_login_grant(dom, id.into(), now + azos_limits::LOGIN_GRANT_TTL_S as u64);
     record_login(Verdict::Admit, id, fails, LoginWhy::Admitted);
-    if armed { Out::ok(id) } else { Out::err(outcome::NOT_READY) }
+    if armed { Out::ok(id.into()) } else { Out::err(outcome::NOT_READY) }
 }
 
-/// Give `name` an account and its record, on the medium first. `None`, with nothing changed here, when any step fails.
-fn make(root: &Root, name: &[u8; ks::NAME_LEN], len: usize, cred: &[u8; ks::KEY_LEN]) -> Option<u32> {
-    let store = STORE.get()?;
-    let mut accounts = held_accounts()?;
-    let id = accounts.last_id().checked_add(1).filter(|&id| id <= LOGIN_ID_MAX)?;
-    let public = ks::login_public(root, id, name, cred)?;
-    let mut row = LoginSpec::empty();
-    (row.name, row.id, row.keys[0], row.keys_len) = (MaybeStr::from_bytes(&name[..len]), id, public, 1);
-    let draw = |s: &mut [u8; azos_topology::accounts::SECRET_LEN]| crate::entropy::fill_for(azos_crypto::seed_policy::Use::Key, 0, s);
-    if !accounts.settle(&[row], draw).changed {
-        return None;
+/// Give `name` an account and its record, on the medium first. `BUSY` while another writer holds the records (nothing made, the
+/// person asks again), `NOT_READY` when it cannot log in at this boot.
+fn make(root: &Root, name: &[u8; ks::NAME_LEN], len: usize, cred: &[u8; ks::KEY_LEN]) -> Result<u32, u32> {
+    let store = STORE.get().ok_or(outcome::NOT_READY)?;
+    let mut made = None;
+    let mut add = |accounts: &mut Accounts| {
+        let id = accounts.last_id().checked_add(1).filter(|&id| id <= LOGIN_ID_MAX)?;
+        let public = ks::login_public(root, id.into(), name, cred)?;
+        let mut row = LoginSpec::empty();
+        (row.name, row.id, row.keys[0], row.keys_len) = (MaybeStr::from_bytes(&name[..len]), id, public, 1);
+        let draw = |s: &mut [u8; azos_topology::accounts::SECRET_LEN]| crate::entropy::fill_for(azos_crypto::seed_policy::Use::Key, 0, s);
+        if !accounts.settle(&[row], draw).changed {
+            return None;
+        }
+        let mut seal = ks::first_user_key(root, ks::FIRST_USER_SEAL)?;
+        let record = FirstUser { id, name: *name, public }.seal(&seal);
+        secure_zero(&mut seal);
+        made = Some((id, record));
+        Some(record)
+    };
+    let kept = store(&mut add);
+    if matches!(kept, Made::Busy) {
+        return Err(outcome::BUSY);
     }
-    let mut seal = ks::first_user_key(root, ks::FIRST_USER_SEAL)?;
-    let record = FirstUser { id, name: *name, public }.seal(&seal);
-    secure_zero(&mut seal);
-    if !store(&accounts, &record) {
-        return None;
-    }
-    install_accounts(accounts);
+    let (id, record) = made.ok_or(outcome::NOT_READY)?;
+    let now = match kept {
+        Made::Now(accounts) => {
+            install_accounts(accounts);
+            true
+        }
+        Made::NextBoot => false,
+        Made::Not | Made::Busy => return Err(outcome::NOT_READY),
+    };
+    // Also when it waits for the next boot: another first user made meanwhile would orphan this one's entry.
     *RECORD.lock() = Some(record);
-    Some(id)
+    if now { Ok(id) } else { Err(outcome::NOT_READY) }
 }
 
 #[cfg(test)]

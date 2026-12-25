@@ -37,5 +37,17 @@ host_job host_canary_row "ext4: a hole in a directory is walked per block canary
     a_directory_that_claims_the_partition_but_maps_little_ends_in_a_few_steps
 host_job host_canary_row "ext4: a listed entry is resolved by path canary" ext4-tests seen-resolve-canary \
     listing_a_directory_costs_steps_linear_in_its_entries
+host_job host_canary_row "ext4: a block request answered late taken for the next canary" ext4-tests owed-lane-reused-canary \
+    late_answer_is_not_next --test=gather
+host_job host_canary_row "ext4: the last rings taken for a replay canary" ext4-tests ring-pool-greedy-canary \
+    a_short_pool_is_left --test=gather
+host_job host_canary_row "ext4: a revoked block replayed canary" ext4-tests jbd2-revoke-ignored-canary \
+    revoked_copy_is_not_read --test=journal
+host_job host_canary_row "ext4: a transaction without a commit replayed canary" ext4-tests jbd2-uncommitted-canary \
+    log_cut_at_every_block --test=journal
+host_job host_canary_row "ext4: a damaged journal copy replayed canary" ext4-tests jbd2-copy-csum-canary \
+    a_damaged_copy_is_refused --test=journal
+host_job host_canary_row "ext4: damage in the middle of the journal is its end canary" ext4-tests jbd2-damage-is-end-canary \
+    damage_before_the_end_refuses --test=journal
 } # gate rows
 

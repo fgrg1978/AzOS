@@ -51,6 +51,7 @@ op	Domain ADMIN 55	DOMAIN_HANDOVER	caps-syscall
 op	Domain CTL 56	DOMAIN_SET_THREAD_POINTER	caps-syscall
 op	Domain READ 57	DOMAIN_LABEL	caps-syscall
 op	Domain ADMIN 58	DOMAIN_TRIM	topology
+op	Domain READ 59	DOMAIN_MEMORY	mm
 op	Node READ 1	NODE_READ	caps-syscall
 op	Node WRITE 2	NODE_WRITE	caps-syscall
 op	Node WRITE 3	NODE_FSYNC	caps-syscall
@@ -99,6 +100,7 @@ op	Queue DRIVER 3	QUEUE_NICQ_ATTACH	caps-syscall
 op	Queue NET 4	QUEUE_NICQ_KICK	caps-syscall
 op	Queue DRIVER 5	QUEUE_NICQ_DETACH	caps-syscall
 op	Queue CTL 6	QUEUE_RING_RESTRICT	caps-syscall
+op	Queue FILTER_STEER 7	QUEUE_NICQ_FILTER	caps-syscall
 op	Net CONNECT 1	NET_CONNECT	caps-syscall
 op	Net LISTEN 2	NET_LISTEN	caps-syscall
 op	Net DGRAM 3	NET_DGRAM	caps-syscall
@@ -113,6 +115,7 @@ op	Net NET 11	NET_MCAST_LEAVE	caps-syscall
 op	MemObj CTL 1	MEMOBJ_ACQUIRE	caps-syscall
 op	MemObj CTL 4	MEMOBJ_END_DROP	caps-syscall
 op	MemObj CTL 5	MEMOBJ_RESTORE	caps-syscall
+op	MemObj READ 6	MEMOBJ_DESCRIBE	mm
 op	Port READ 1	PORT_POLL	caps-syscall
 op	Port CTL 2	PORT_BIND	caps-syscall
 op	Port CTL 3	PORT_DESTROY	caps-syscall
@@ -153,6 +156,7 @@ io_ring op	26	OP_BUF_PROVIDE	core-abi
 message minor	1	MSG_MINOR_ORIGIN	core-abi
 message minor	2	MSG_MINOR_HANDLE64	core-abi
 message minor	3	MSG_MINOR_ENDPOINT	core-abi
+message minor	4	MSG_MINOR_REQUEST	core-abi
 vdso layout minor	1	VDSO_LAYOUT_MINOR_RNG	core-abi
 vdso layout minor	2	VDSO_LAYOUT_MINOR_PAGE_SIZE	core-abi
 vdso layout minor	3	VDSO_LAYOUT_MINOR_CLOCK	core-abi
@@ -161,8 +165,8 @@ vdso task minor	1	VDSO_TASK_RESERVED_UNUSED	core-abi
 vdso task minor	2	VDSO_TASK_RESERVED_RUNTIME	core-abi
 vdso task minor	3	VDSO_TASK_MINOR_SYSCALLS	core-abi
 vdso task minor	4	VDSO_TASK_MINOR_DOMAIN_LABEL	core-abi
-vdso task minor	5	VDSO_TASK_RESERVED_SENSORS	core-abi
-vdso task minor	6	VDSO_TASK_RESERVED_VA_TOP	core-abi
+vdso task minor	5	VDSO_TASK_MINOR_SENSORS	core-abi
+vdso task minor	6	VDSO_TASK_MINOR_VA_TOP	core-abi
 port event type	2	PORT_EVENT_RING	core-abi
 port event type	3	PORT_EVENT_IRQ	core-abi
 port event type	4	PORT_EVENT_TIMER	core-abi
@@ -187,6 +191,8 @@ spawn flag	4	SPAWN_F_CONSOLE_IN	core-abi
 spawn flag	8	SPAWN_F_USER	core-abi
 spawn flag	16	SPAWN_F_DOMAIN_CAP	core-abi
 spawn flag	32	SPAWN_F_DOMAIN_LEND	core-abi
+spawn flag	64	SPAWN_F_CLOSED	core-abi
+spawn flag	128	SPAWN_F_REHEARSE	core-abi
 NodeKind word	1	File	core-abi
 NodeKind word	2	Dir	core-abi
 NodeKind word	3	Stream	core-abi
@@ -320,6 +326,9 @@ decision rule	116	AslrSpawn	topology
 decision rule	117	LastResort	mm
 decision rule	118	VdsoPlace	topology
 decision rule	119	AslrAreas	topology
+decision rule	120	HwIntegrity	records
+decision rule	121	SensorFault	sensors
+decision rule	122	PcieError	pci-virtio
 KmemClass	0	CapTable	mm
 KmemClass	1	EpQueue	mm
 KmemClass	2	MemObjMeta	mm

@@ -62,6 +62,8 @@ FUZZ_DEFCONFIG="generic-sbc-riscv64-dev+qemu+linux+gui"
 # Every target the gate runs. Order: cheapest first.
 TARGETS="
 dtb:dtb_parse
+dtb:dtb_walks
+uefi:acpi_tree
 config:config_ini
 gguf:gguf_parse
 elf:elf_load
@@ -75,6 +77,8 @@ net:tcp_segment
 sh:sh_line
 syscall:sys_invoke
 usb:usb_desc
+usb:usb_class
+usb:hid_report
 seclog:seclog_export
 pkg:azpkg
 estop-ingress:estop_ingress

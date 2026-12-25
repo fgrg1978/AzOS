@@ -38,6 +38,7 @@ fn labels_keep_known_answers() {
         (Use::Dice, "4ee2b8591ba816428f0333b33ed34981f6e0a0cb42b3e883fb03cdefb3cd76f4"),
         (Use::Keystore, "b22ed4b485827dce54e415a0acc469124a6434d5c82e156937718d4e892be6f2"),
         (Use::Azvol, "99d779532d8629a8f6043f00c416ffd6c0328cd7a686e1c617477b81dd96b110"),
+        (Use::NicMac, "f1e3eb4eb63d4bcc7078a76e8cf1d178f67d1c4f3218a4c69d79910bb91cd8c5"),
     ];
     for (u, h) in want {
         assert_eq!(hex(derive(&SEED, u).unwrap()), h, "{u:?}");

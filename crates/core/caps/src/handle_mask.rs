@@ -11,23 +11,39 @@ use azos_abi::cap::{HandleMask, CAP_NULL};
 #[cfg(target_os = "none")]
 use azos_decision::{Guard, Verdict};
 use azos_sched::task::MAX_TASKS;
+use azos_sync::spinlock::SpinLock;
 
 use super::{domain_key_of, read_slot, slot_owner, still_owned};
 use crate::cap::CapHandle;
 
-/// The mask of the Domain in each table slot: its key in the high half, the mask in the low one. A cell with
-/// another key is a previous Domain's, so a mask never outlives its Domain. 0: none drawn yet.
-static HANDLE_MASKS: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
-
-const _: () = assert!(HandleMask::SEAL_REGION <= u32::MAX as u64);
-
-const fn mask_cell(key: u32, mask: HandleMask) -> u64 {
-    (key as u64) << 32 | mask.bits()
+/// The mask of the Domain in each table slot, and the key of that Domain. A cell with another key is a previous
+/// Domain's, so a mask never outlives its Domain. Key 0: none drawn yet. The key is taken away before the mask changes and given
+/// after, so whoever reads the same key on both sides of the mask has that Domain's.
+struct MaskCell {
+    key: AtomicU32,
+    mask: AtomicU64,
 }
 
-#[inline(always)]
-fn cell_mask(cell: u64, key: u32) -> Option<HandleMask> {
-    (cell >> 32 == u64::from(key)).then(|| HandleMask::from_key(cell))
+static HANDLE_MASKS: [MaskCell; MAX_TASKS] = [const { MaskCell { key: AtomicU32::new(0), mask: AtomicU64::new(0) } }; MAX_TASKS];
+/// Held by who changes a cell. A leaf: nothing is locked under it.
+static CHANGING: SpinLock<()> = SpinLock::new(());
+
+impl MaskCell {
+    #[inline(always)]
+    fn of(&self, key: u32) -> Option<HandleMask> {
+        if self.key.load(Ordering::Acquire) != key {
+            return None;
+        }
+        let mask = self.mask.load(Ordering::Acquire);
+        (self.key.load(Ordering::Relaxed) == key).then(|| HandleMask::from_key(mask))
+    }
+
+    /// Caller holds [`CHANGING`].
+    fn put(&self, key: u32, mask: HandleMask) {
+        self.key.store(0, Ordering::Relaxed);
+        self.mask.store(mask.bits(), Ordering::Release);
+        self.key.store(key, Ordering::Release);
+    }
 }
 
 /// `NONE` for a TID with no live Domain, or one that could not pay for its table: it holds nothing a word could name.
@@ -39,7 +55,7 @@ fn mask_for_tid(tid: u32) -> HandleMask {
     let key = domain_key_of(tid);
     HANDLE_MASKS
         .get(azos_sched::domain::index(key))
-        .and_then(|c| cell_mask(c.load(Ordering::Acquire), key))
+        .and_then(|c| c.of(key))
         .unwrap_or_else(|| first_mask(tid))
 }
 
@@ -48,20 +64,17 @@ fn mask_for_tid(tid: u32) -> HandleMask {
 #[inline(never)]
 fn first_mask(tid: u32) -> HandleMask {
     let Some((table, key)) = slot_owner(tid) else { return HandleMask::NONE };
-    loop {
-        // The cell before the owner: a mask a later Domain stored here implies its claim is seen, and is not overwritten.
-        let cell = HANDLE_MASKS[table].load(Ordering::Acquire);
-        if let Some(mask) = cell_mask(cell, key) {
-            return mask;
-        }
-        if !still_owned(table, key) {
-            return HandleMask::NONE;
-        }
-        let mask = fresh_mask();
-        if HANDLE_MASKS[table].compare_exchange(cell, mask_cell(key, mask), Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            return mask;
-        }
+    let drawn = fresh_mask();
+    let _g = CHANGING.lock_irqsave();
+    if let Some(mask) = HANDLE_MASKS[table].of(key) {
+        return mask;
     }
+    // Asked under the lock: a later Domain that took the table draws after this, over whatever is stored here.
+    if !still_owned(table, key) {
+        return HandleMask::NONE;
+    }
+    HANDLE_MASKS[table].put(key, drawn);
+    drawn
 }
 
 /// Give `to`'s Domain, which has run no instruction, the mask of `from`'s. A fork child finds its parent's handle
@@ -76,7 +89,8 @@ pub fn inherit_handle_mask(from: u32, to: u32) {
         return;
     }
     if let Some((table, key)) = slot_owner(to) {
-        HANDLE_MASKS[table].store(mask_cell(key, mask), Ordering::Release);
+        let _g = CHANGING.lock_irqsave();
+        HANDLE_MASKS[table].put(key, mask);
     }
 }
 
@@ -86,16 +100,18 @@ pub fn forget_handle_mask(tid: u32) {
     if azos_limits::CAP_HANDLE_MASK && !cfg!(feature = "handle-mask-kept-canary") {
         if let Some(((table, key), _)) = read_slot(tid) {
             // A recycled table may already contain the next Domain's mask.
-            let _ = HANDLE_MASKS[table].fetch_update(Ordering::AcqRel, Ordering::Acquire, |cell| {
-                cell_mask(cell, key).map(|_| 0)
-            });
+            let _g = CHANGING.lock_irqsave();
+            if HANDLE_MASKS[table].of(key).is_some() {
+                HANDLE_MASKS[table].put(0, HandleMask::NONE);
+            }
         }
     }
 }
 
 pub(super) fn forget_mask_of(table: usize) {
     if azos_limits::CAP_HANDLE_MASK && !cfg!(feature = "handle-mask-kept-canary") {
-        HANDLE_MASKS[table].store(0, Ordering::Release);
+        let _g = CHANGING.lock_irqsave();
+        HANDLE_MASKS[table].put(0, HandleMask::NONE);
     }
 }
 

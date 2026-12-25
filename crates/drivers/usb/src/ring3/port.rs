@@ -5,17 +5,18 @@
 
 use core::cell::{Cell, RefCell};
 
-use azos_devif::outcome::{NO_RESOURCE, OK};
+use azos_devif::outcome::{BAD_ARGUMENT, NO_RESOURCE, OK};
 use azos_devif::Out;
 use azos_rings::region::RingStep;
 use azos_rings::Push;
 
 use super::layout::View;
-use super::wire::{decode_comp, encode_sub, Event, Op, Reply, Request};
+use super::wire::{decode_comp, decode_open, encode_sub, Event, Op, Reply, Request};
 use crate::class::{Claim, DeviceFacts, Host, UsbDevice};
 use crate::hw::{DmaBuf, Memory, PAGE};
-use crate::usbcore::pipe::{Completion, CoreEnd, PipeRings, Transfer};
-use crate::{MAX_PIPES, PIPE_DEPTH};
+use crate::usbcore::pipe::{Completion, CoreEnd, PipeRings, Status, Transfer};
+use crate::usbcore::Text;
+use crate::{HC_MAX, MAX_PIPES, PIPE_DEPTH};
 
 pub trait Sys {
     /// The kernel announced it sleeps on the word at `addr`: wake it.
@@ -30,6 +31,8 @@ const REPLY_PARKS: u32 = 8;
 struct Mirror<'q> {
     core: CoreEnd<'q>,
     claim: Claim,
+    /// Which open of the pipe this is: the kernel drops a transfer that names another.
+    generation: u16,
     sub_pending: Option<Transfer>,
     comp_pending: Option<Completion>,
 }
@@ -37,7 +40,8 @@ struct Mirror<'q> {
 pub struct Port<'q, S: Sys> {
     view: View,
     sys: S,
-    mem: WindowMemory,
+    /// By controller.
+    mem: [WindowMemory; HC_MAX],
     local: &'q [PipeRings; MAX_PIPES],
     mirrors: [Option<Mirror<'q>>; MAX_PIPES],
     seq: u32,
@@ -46,7 +50,7 @@ pub struct Port<'q, S: Sys> {
 }
 
 impl<'q, S: Sys> Port<'q, S> {
-    pub fn new(view: View, sys: S, mem: WindowMemory, local: &'q [PipeRings; MAX_PIPES]) -> Port<'q, S> {
+    pub fn new(view: View, sys: S, mem: [WindowMemory; HC_MAX], local: &'q [PipeRings; MAX_PIPES]) -> Port<'q, S> {
         Port { view, sys, mem, local, mirrors: [const { None }; MAX_PIPES], seq: 0, strikes: 0 }
     }
 
@@ -74,7 +78,8 @@ impl<'q, S: Sys> Port<'q, S> {
         true
     }
 
-    /// A `Detach` drops the mirrors of that claim's pipes before the event is returned.
+    /// A `Detach` drops the mirrors of that claim's pipes before the event is returned. The class driver first finds
+    /// every transfer it queued on them completed: what the kernel answered, and [`Status::Disconnected`] for the rest.
     pub fn next_event(&mut self) -> Option<Event> {
         let evt = self.view.evt();
         loop {
@@ -87,13 +92,41 @@ impl<'q, S: Sys> Port<'q, S> {
                 continue;
             };
             if let Event::Detach { claim } = e {
-                for m in self.mirrors.iter_mut() {
-                    if m.as_ref().is_some_and(|m| m.claim == claim) {
-                        *m = None;
+                for id in 0..MAX_PIPES {
+                    if self.mirrors[id].as_ref().is_some_and(|m| m.claim == claim) {
+                        self.unplugged(id);
                     }
                 }
             }
             return Some(e);
+        }
+    }
+
+    /// The kernel answered every transfer of pipe `id` before the `Detach` of its claim. Those answers go to the class
+    /// ring, the transfers never sent complete as [`Status::Disconnected`], then the mirror goes.
+    fn unplugged(&mut self, id: usize) {
+        let comp = self.view.comp(id);
+        let Some(mut m) = self.mirrors[id].take() else { return };
+        if cfg!(feature = "canary-unplug-drops-transfers") {
+            return;
+        }
+        if let Some(c) = m.comp_pending.take() {
+            let _ = m.core.cq.push(c);
+        }
+        loop {
+            let mut w = [0u64; 2];
+            if matches!(comp.try_pop(&mut w), RingStep::Blocked) {
+                break;
+            }
+            match decode_comp(w).filter(|(p, _)| *p as usize == id) {
+                Some((_, c)) => {
+                    let _ = m.core.cq.push(c);
+                }
+                None => self.strikes += 1,
+            }
+        }
+        while let Some(t) = m.sub_pending.take().or_else(|| m.core.sq.pop()) {
+            let _ = m.core.cq.push(Completion { tag: t.tag, status: Status::Disconnected, actual: 0 });
         }
     }
 
@@ -116,7 +149,7 @@ impl<'q, S: Sys> Port<'q, S> {
             };
             for _ in 0..PIPE_DEPTH {
                 let Some(t) = m.sub_pending.take().or_else(|| m.core.sq.pop()) else { break };
-                if matches!(sub.try_push(&encode_sub(id as u8, &t)), RingStep::Blocked) {
+                if matches!(sub.try_push(&encode_sub(id as u8, m.generation, &t)), RingStep::Blocked) {
                     m.sub_pending = Some(t);
                     break;
                 }
@@ -194,9 +227,9 @@ impl<'q, S: Sys> Port<'q, S> {
         parks.get() < REPLY_PARKS
     }
 
-    fn opened(&mut self, claim: Claim, id: usize) {
+    fn opened(&mut self, claim: Claim, id: usize, generation: u16) {
         if let Some(core) = self.local.get(id).and_then(CoreEnd::take) {
-            self.mirrors[id] = Some(Mirror { core, claim, sub_pending: None, comp_pending: None });
+            self.mirrors[id] = Some(Mirror { core, claim, generation, sub_pending: None, comp_pending: None });
         }
     }
 
@@ -218,18 +251,24 @@ impl<'q, S: Sys> Host<'q> for Port<'q, S> {
         Port::session(self, claim)
     }
 
-    fn mem(&self) -> &WindowMemory {
-        &self.mem
+    /// The slice of the claim's controller. The kernel offers no claim of one that has none.
+    fn mem(&self, claim: Claim) -> &WindowMemory {
+        &self.mem[claim.controller() as usize % HC_MAX]
     }
 
-    /// The window was chosen under the controller's limit by the kernel.
+    /// The slices were mapped under each controller's limit by the kernel.
     fn dma_mask(&self) -> u64 {
         u64::MAX
     }
 
+    /// Every claim the kernel offers comes through this port.
+    fn drives(&self, _claim: Claim) -> bool {
+        true
+    }
+
     /// The kernel offers only claims it admitted; the facts an admission rule reads are the kernel's and are not repeated here.
     fn facts(&self, _claim: Claim, _conflicting: fn(u8) -> bool) -> Option<DeviceFacts> {
-        Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false })
+        Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false, before: None, route: 0, serial: Text::EMPTY, named: false })
     }
 }
 
@@ -257,10 +296,11 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
 
     fn pipe_open(&mut self, ep: u32) -> Out<u32> {
         let o = self.ask(Op::PipeOpen, ep);
+        let (id, generation) = decode_open(o.value);
         if o.code == OK {
-            self.port.borrow_mut().opened(self.claim, o.value as usize);
+            self.port.borrow_mut().opened(self.claim, id as usize, generation);
         }
-        Out::new(o.code, o.value as u32)
+        Out::new(o.code, id as u32)
     }
 
     fn pipe_close(&mut self, pipe: u32) -> Out<u32> {
@@ -275,11 +315,22 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
         let o = self.ask(Op::Misbehaved, 0);
         Out::new(o.code, o.value as u32)
     }
+
+    fn idle(&mut self, on: u32) -> Out<u32> {
+        Out::new(self.ask(Op::Idle, on).code, 0)
+    }
+
+    fn stream_cancel(&mut self, pipe: u32, stream: u32) -> Out<u32> {
+        if pipe > 0xffff || stream > 0xffff {
+            return Out::new(BAD_ARGUMENT, 0);
+        }
+        Out::new(self.ask(Op::StreamCancel, pipe | stream << 16).code, 0)
+    }
 }
 
 const WINDOW_PAGES: usize = 1024;
 
-/// The bus address is the window offset; the bridge turns it into the real one. Cache maintenance is the bridge's, so `to_device` and `from_device` do nothing.
+/// One slice of the window. The bus address is the offset in it; the bridge turns it into the real one. Cache maintenance is the bridge's, so `to_device` and `from_device` do nothing.
 pub struct WindowMemory {
     base: usize,
     pages: usize,
@@ -287,6 +338,16 @@ pub struct WindowMemory {
 }
 
 impl WindowMemory {
+    /// Every slice of the region `view` is of. `None` when one is larger than this can track.
+    ///
+    /// # Safety
+    /// The region is mapped, and nothing else in the program uses its window.
+    pub unsafe fn slices(view: &View) -> Option<[WindowMemory; HC_MAX]> {
+        // SAFETY: the caller's. Slices do not overlap.
+        let all = core::array::from_fn(|k| unsafe { WindowMemory::new(view.slice(k), view.layout.slice_len()) });
+        all.iter().all(|m| m.is_some()).then(|| all.map(|m| m.unwrap_or(WindowMemory { base: 0, pages: 0, used: [const { Cell::new(0) }; WINDOW_PAGES / 64] })))
+    }
+
     /// # Safety
     /// `base` must be the start of `len` bytes of the mapped window, page
     /// aligned, that nothing else in the program uses.
@@ -306,6 +367,11 @@ impl WindowMemory {
 }
 
 impl Memory for WindowMemory {
+    /// A slice is one controller's for good. [`Host::mem`] picks it.
+    fn aim(&mut self, _index: u8) -> Option<u64> {
+        None
+    }
+
     fn alloc_region(&self, len: usize, align: usize, _mask: u64) -> Option<DmaBuf> {
         let n = len.div_ceil(PAGE);
         let step = (align / PAGE).max(1);

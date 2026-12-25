@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A class server may make executable a leaf its device wants, plus what that leaf depends on. Nothing else.
-//! With `LX_SERVER_PER_DEVICE`, [`Pins`] keeps the first leaf a task verifies and a second leaf is refused.
+//! With `LX_SERVER_PER_DEVICE`, [`Pins`] keeps the first leaf a Domain verifies and a second leaf is refused.
 
 /// `(8.3 name, class ("-": no device names the module), dependencies)`.
 pub type Row = (&'static str, &'static str, &'static [&'static str]);
@@ -112,7 +112,7 @@ pub fn load_order<'m>(map: &'m [Row], class: &str, leaves: Option<&[&str]>, out:
 pub enum PinRefusal {
     /// No admitted device of the class justifies it ([`justified`]).
     Unjustified,
-    /// The task serves another device: it verified another leaf first.
+    /// The server serves another device: it verified another leaf first.
     OtherLeaf,
     /// Every pin is taken (Kconfig `LX_MODULE_TOKENS` servers at once).
     NoPin,
@@ -129,8 +129,8 @@ impl PinRefusal {
     }
 }
 
-/// The leaf each task has verified first (Kconfig `LX_SERVER_PER_DEVICE`):
-/// `N` slots of `(tid, row index + 1)`.
+/// The leaf each server's Domain has verified first (Kconfig
+/// `LX_SERVER_PER_DEVICE`): `N` slots of `(domain, row index + 1)`.
 pub struct Pins<const N: usize> {
     slots: [(u32, usize); N],
 }
@@ -140,13 +140,13 @@ impl<const N: usize> Pins<N> {
         Self { slots: [(0, 0); N] }
     }
 
-    /// May task `tid`, the server of `class` whose admitted devices want
-    /// `leaves`, verify `name`? Like [`justified`], and once the task has
+    /// May `domain`, the server of `class` whose admitted devices want
+    /// `leaves`, verify `name`? Like [`justified`], and once a thread of it has
     /// verified a leaf, only what that leaf needs: a server serves one
-    /// device. A leaf pins the task; a module that is only a dependency does
+    /// device. A leaf pins the Domain; a module that is only a dependency does
     /// not. With no free slot a new leaf is refused.
     #[allow(unexpected_cfgs, reason = "the canary feature is the host suite's and the gate canary's")]
-    pub fn permit(&mut self, tid: u32, map: &[Row], class: &str, leaves: &[&str], name: &str) -> Result<(), PinRefusal> {
+    pub fn permit(&mut self, domain: u32, map: &[Row], class: &str, leaves: &[&str], name: &str) -> Result<(), PinRefusal> {
         if !justified(map, class, leaves, name) {
             return Err(PinRefusal::Unjustified);
         }
@@ -154,19 +154,29 @@ impl<const N: usize> Pins<N> {
         if cfg!(feature = "module-pin-canary") {
             return Ok(());
         }
-        if let Some(&(_, row)) = self.slots.iter().find(|s| s.0 == tid && s.1 != 0) {
+        if let Some(&(_, row)) = self.slots.iter().find(|s| s.0 == domain && s.1 != 0) {
             return if justified(map, class, &[map[row - 1].0], name) { Ok(()) } else { Err(PinRefusal::OtherLeaf) };
         }
         let Some(i) = index(map, name).filter(|_| leaves.contains(&name)) else { return Ok(()) };
         let free = self.slots.iter_mut().find(|s| s.1 == 0).ok_or(PinRefusal::NoPin)?;
-        *free = (tid, i + 1);
+        *free = (domain, i + 1);
         Ok(())
     }
 
-    /// Task `tid` has exited: its pin goes with it.
-    pub fn release(&mut self, tid: u32) {
-        for s in self.slots.iter_mut().filter(|s| s.0 == tid) {
+    /// The last task of `domain` has exited: its pin goes with it.
+    pub fn release(&mut self, domain: u32) {
+        for s in self.slots.iter_mut().filter(|s| s.0 == domain) {
             *s = (0, 0);
+        }
+    }
+
+    /// A server left `from` for the Domain `to` (a driver swap): its pin goes along, unless `to` has one.
+    pub fn moved(&mut self, from: u32, to: u32) {
+        if self.slots.iter().any(|s| s.0 == to && s.1 != 0) {
+            return self.release(from);
+        }
+        for s in self.slots.iter_mut().filter(|s| s.0 == from) {
+            s.0 = to;
         }
     }
 }

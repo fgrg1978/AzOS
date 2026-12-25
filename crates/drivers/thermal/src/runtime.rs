@@ -51,7 +51,7 @@ use azos_energy::model::{EnergyModel, Opp, PerfDomain, MAX_DOMAINS};
 use azos_energy::opp::{check_applied, ActuateError, Dvfs, GovApply, OppActuator};
 use azos_energy::thermal::{Event, Settled, Thermal};
 
-use crate::dt::{self, Built};
+use crate::dt::{self, Bounds, Built};
 use crate::sensor::{SensorBank, SensorError};
 #[cfg(feature = "fan")]
 use azos_energy::fan::{FanOut, MAX_FANS};
@@ -139,10 +139,14 @@ pub const fn event_name(ev: Event) -> &'static str {
 pub struct Report {
     /// Zones kept.
     pub zones: u8,
-    /// Zones with no sensor the board knows, no trip, or no room.
+    /// Zones with no sensor the board knows, or no room.
     pub zones_dropped: u8,
-    /// Trips whose `type` was not one the framework knows.
+    /// Trips the framework does not know or refuses (`dt::Built::trips_dropped`).
     pub trips_dropped: u8,
+    /// Temperatures and delays cut to the board's [`Bounds`].
+    pub bounded: u8,
+    /// Zones given a critical trip because the tree had none to use.
+    pub criticals_added: u8,
     /// Cooling entries naming an unknown CPU, a CPU in no domain, or an unknown trip.
     pub coolers_dropped: u8,
     /// The DTB reader, or a zone, ran out of room.
@@ -256,8 +260,10 @@ impl Runtime {
     /// heat pulls down has an OPP to return to. A domain whose clock cannot
     /// be read stays unknown and is not restored. Guessing the fastest OPP
     /// would raise a clock firmware had left lower (I4).
-    pub fn from_dt(dt: &DtThermal, model: &EnergyModel, boot_khz: impl Fn(usize) -> Option<u32>) -> (Self, Report) {
-        let (mut rt, report) = Self::from_built(dt::build(dt, model, single_sensor));
+    pub fn from_dt(
+        dt: &DtThermal, model: &EnergyModel, bounds: &Bounds, boot_khz: impl Fn(usize) -> Option<u32>,
+    ) -> (Self, Report) {
+        let (mut rt, report) = Self::from_built(dt::build(dt, model, bounds, single_sensor));
         rt.assume_boot(model, boot_khz);
         (rt, report)
     }
@@ -268,6 +274,8 @@ impl Runtime {
             zones: b.thermal.zones().len() as u8,
             zones_dropped: b.zones_dropped,
             trips_dropped: b.trips_dropped,
+            bounded: b.bounded,
+            criticals_added: b.criticals_added,
             coolers_dropped: b.coolers_dropped,
             truncated: b.truncated,
             #[cfg(feature = "fan")]

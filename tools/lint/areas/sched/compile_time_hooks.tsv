@@ -79,6 +79,7 @@ sched-tick-probe	pending
 schedctl-no-move-canary	pending	crates/core/syscall/src/schedctl.rs: the ktests schedctl_moves_a_fair_caller_into_rt and _dl go red with it
 pin-reserved-canary	pending	crates/core/sched/src/scheduler/mod.rs (thread_pins_memory): the ktest a_reservation_pins_memory_at_a_fair_priority goes red with it
 rt-self-declare-unowned-canary	pending	crates/core/sched/src/rt/declare.rs (declare): the ktest a_self_declared_spinner_is_demoted_and_cannot_declare_again goes red with it
+rt-admit-own-cpu-canary	pending	crates/core/sched/src/rt/declare.rs (Roamer::new): ntest's check that real-time threads fill every CPU at the first call goes red with it
 subreaper-mark-canary	pending	
 thread-regs-canary	pending	
 threads-late-start-canary	pending	
@@ -102,3 +103,4 @@ pi-name-no-generation-canary	host-shared	crates/core/sync/src/pi_names.rs (the P
 tp-no-record-canary	hot	crates/core/sched/src/timeprot.rs record_once, on the context-switch path (asid::tp_protect) with interrupts masked, in a crate `canary!` does not reach
 ring-claim-audit-overflow-canary	host-shared	crates/core/sched/src/slot_bitmap.rs: sched-policy-tests builds the same source with this feature
 ring-claim-audit-probe	host-shared	crates/core/sched/src/slot_bitmap.rs: sched-policy-tests builds the same source with this feature
+user-bti-unguarded-canary	pending	crates/core/sched/src/process.rs: the guard bit of marked text when an image is loaded, in a crate `canary!` does not reach

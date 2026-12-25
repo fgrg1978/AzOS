@@ -4,7 +4,4 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-userspace/services/companion_client/src/link.rs	3
-userspace/services/companion_client/src/main.rs	28
-userspace/services/companion_client/src/mlcall.rs	4
 userspace/services/reflex/src/main.rs	7

@@ -64,7 +64,7 @@ enum Kind {
 struct FdEnt {
     kind: Kind,
     /// The `Cap<File>` handle for `Handle`, the pipe's `Cap<Shm>` for `Pipe`.
-    handle: u32,
+    handle: azos_abi::cap::HandleWord,
     /// The directory slot, for `Dir`.
     dir: u8,
     cloexec: bool,
@@ -75,7 +75,7 @@ struct FdEnt {
 
 impl FdEnt {
     fn cap_handle(&self) -> CapHandle {
-        CapHandle::from_word(self.handle as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL)
+        CapHandle::from_word(self.handle).unwrap_or(azos_abi::cap::CAP_NULL)
     }
 
     fn syscall_word(&self) -> u64 {
@@ -84,7 +84,7 @@ impl FdEnt {
 }
 
 /// The handle of a descriptor whose capability died before a fork. The child's number stays taken, so no later open reuses it, and every use of it is refused.
-const DEAD_HANDLE: u32 = 0;
+const DEAD_HANDLE: azos_abi::cap::HandleWord = 0;
 const FD_CLOSED: FdEnt = FdEnt { kind: Kind::Closed, handle: 0, dir: 0, cloexec: false, nonblock: false, accmode: 0 };
 const FD_CONSOLE: FdEnt = FdEnt { kind: Kind::Console, handle: 0, dir: 0, cloexec: false, nonblock: false, accmode: 2 };
 
@@ -230,7 +230,7 @@ pub fn proc_set_startup(
         p.fds[i] = match *f {
             FdSource::Console => FD_CONSOLE,
             // A pipe region (the shell's or a parent's; a native pipe is an `Anon` region, viewed page by page). `In` reads, any other role writes (`Role::reads`). A region that is no pipe, or that the child holds without both rights, answers `EBADF` on its first read or write (`pipe_open`).
-            FdSource::Handle(h) if CapHandle::from_word(h as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL).kind() == ty::SHM.raw() => {
+            FdSource::Handle(h) if CapHandle::from_word(h).unwrap_or(azos_abi::cap::CAP_NULL).kind() == ty::SHM.raw() => {
                 FdEnt { kind: Kind::Pipe, handle: h, accmode: (i != 0) as u8, ..FD_CLOSED }
             }
             FdSource::Handle(h) => FdEnt { kind: Kind::Handle, handle: h, accmode: 2, ..FD_CLOSED },
@@ -445,7 +445,7 @@ impl crate::personality::Hooks for Linux {
             return Some(child.write_linux_stack(&argv[..n + 1], 1, &[], 0, &random));
         };
         let Some(envc) = azos_abi::ushell::count_cstrs(st.pers) else { return Some(false) };
-        let mut path = [0; azos_caps::file_cap::TREE_PATH_MAX];
+        let mut path = [0; CWD_MAX];
         let cwd: &[u8] = if let Some(dir) = azos_abi::ushell::role_entry(st.roles, azos_abi::ushell::Role::Dir) {
             let resource = crate::caps::raw_role_handle(dir.handle).and_then(|h|
                 azos_caps::cap_store::with_table(child.tid(), |t| t.peek_raw(h)).flatten()
@@ -1071,7 +1071,7 @@ fn sys_openat(dirfd: u64, path_ptr: u64, flags: u64) -> i64 {
         return lx::errno_from_native(h, le::ENOENT);
     }
     let Ok(raw) = crate::caps::open_handle(azos_sched::current_task_tid(), h as u64) else { return neg(le::EBADF) };
-    let ent = FdEnt { kind: Kind::Handle, handle: azos_abi::cap::handle_cell(raw.to_word()), dir: 0, cloexec, nonblock: req.nonblock, accmode };
+    let ent = FdEnt { kind: Kind::Handle, handle: raw.to_word(), dir: 0, cloexec, nonblock: req.nonblock, accmode };
     match fd_alloc(0, ent) {
         Ok(fd) => fd as i64,
         Err(e) => {
@@ -1178,7 +1178,7 @@ fn stat_path(path: &[u8]) -> Result<lx::Stat, i64> {
         Err(e) => {
             reach(k::SYS_INVOKE);
             if lists_beneath_held(path) {
-                let rights = crate::handlers::entry_rights(path, azos_abi::fs::NodeKind::Dir, None);
+                let rights = crate::dir_gate::entry_rights(path, azos_abi::fs::NodeKind::Dir, crate::dir_gate::Who::Any);
                 azos_abi::fs::Stat { size: 0, kind: azos_abi::fs::NodeKind::Dir, rights, atime: 0, mtime: 0, ctime: 0 }
             } else {
                 return Err(lx::errno_from_native(e, le::ENOENT));
@@ -1315,7 +1315,7 @@ fn sys_pipe2(fds_ptr: u64, flags: u64) -> i64 {
         Err(azos_ipc::memobj::MemObjError::NoMem | azos_ipc::memobj::MemObjError::Quota) => return neg(le::ENOMEM),
         Err(_) => return neg(le::EMFILE),
     };
-    let handle = azos_abi::cap::handle_cell(cap.raw().to_word());
+    let handle = cap.raw().to_word();
     let cloexec = flags & lx::oflag::O_CLOEXEC != 0;
     let nonblock = flags & lx::oflag::O_NONBLOCK != 0;
     let fr = fd_alloc(0, FdEnt { kind: Kind::Pipe, handle, cloexec, nonblock, accmode: 0, dir: 0 });
@@ -2337,7 +2337,7 @@ fn sys_clone(
     let _mm = azos_sched::group::mm_lock();
     let parent = azos_sched::current_proc_tid();
     let r = azos_sched::process::sys_fork_impl_hooked(sepc, user_sp, regs, &mut |child| {
-        (crate::handlers::fork_regions_to_child(child) && fork_child_setup(parent, child)).then_some(()).ok_or(-1)
+        (crate::handlers::fork_regions_to_child(&_mm, child) && fork_child_setup(parent, child)).then_some(()).ok_or(-1)
     });
     if r < 0 { neg(le::EAGAIN) } else { r }
 }
@@ -2393,8 +2393,7 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
         );
     }
     // Each distinct handle once. Aliases (`dup3`) keep sharing it. Outside `TABLE`: `dup_handle_into` takes the capability and file locks.
-    let mut map = [(0u32, 0u32); FDS];
-    let mut nmap = 0usize;
+    let (mut map, mut nmap) = ([(0, 0); FDS], 0usize);
     let mut child_fds = fds;
     for e in child_fds.iter_mut() {
         if !matches!(e.kind, Kind::Handle | Kind::Pipe) {
@@ -2440,8 +2439,8 @@ fn fork_child_setup(parent: u32, child: u32) -> bool {
 }
 
 /// Give `child` its own handle on what `parent`'s `handle` names: the same pipe region (the child holds the ends the parent does, counted now), or a duplicate descriptor of the same file. The duplicate shares the parent's open file description, so the two share one offset as on Linux. Each descriptor keeps its own owner (`set_owner`). [`DEAD_HANDLE`] for a source that is dead in the parent too. `None` if it cannot.
-fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
-    let h = CapHandle::from_word(handle as azos_abi::cap::HandleWord).unwrap_or(azos_abi::cap::CAP_NULL);
+fn dup_handle_into(parent: u32, child: u32, handle: azos_abi::cap::HandleWord) -> Option<azos_abi::cap::HandleWord> {
+    let h = CapHandle::from_word(handle).unwrap_or(azos_abi::cap::CAP_NULL);
     let Some((kind, res)) = azos_caps::cap_store::fork_source(parent, h) else { return Some(DEAD_HANDLE) };
     // The child's capability is a copy that keeps the original's place in the warrant tree (`grant_like`). Forking sheds neither a revoke nor a deadline.
     match kind {
@@ -2454,7 +2453,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 return None;
             }
             match azos_caps::cap_store::grant_like(parent, h, child, res) {
-                Some(c) => Some(azos_abi::cap::handle_cell(c.to_word())),
+                Some(c) => Some(c.to_word()),
                 None => {
                     memobj_pipe_drop_all_ref(child, res);
                     let _ = memobj_release_ref(child, res);
@@ -2473,7 +2472,7 @@ fn dup_handle_into(parent: u32, child: u32, handle: u32) -> Option<u32> {
                 return None;
             }
             // The child owns the descriptor now; its exit closes it.
-            azos_caps::cap_store::grant_like(parent, h, child, nfd as u32).map(|c| azos_abi::cap::handle_cell(c.to_word()))
+            azos_caps::cap_store::grant_like(parent, h, child, nfd as u32).map(|c| c.to_word())
         }
         _ => None,
     }
@@ -2571,10 +2570,12 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<Image, i64>
     reach(k::SYS_INVOKE);
     let Some(mut buf) = crate::exec_bounce::exec_bounce() else { return Err(neg(le::ENOMEM)) };
     let img = crate::spawn::read_image(ops, path, &mut buf).map_err(|e| lx::errno_from_native(e, le::ENOENT))?;
+    let digest = crate::image_by_name::bound_digest(path, img.digest);
+    let head = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
     let me = azos_sched::current_task_tid();
-    let Some(profile) = azos_caps::seccomp::image_for_digest(&img.digest) else {
-        let _ = crate::handlers::exec_image_is_bound_by_digest(&img.digest);
-        exec_grant::record(me, exec_grant::Site::Execve, exec_grant::Basis::Unbound, &img.digest);
+    let Some(profile) = azos_caps::seccomp::image_for_digest(&digest) else {
+        let _ = crate::handlers::exec_image_is_bound_by_digest(&digest);
+        exec_grant::record(me, exec_grant::Site::Execve, exec_grant::Basis::Unbound, &digest);
         return Err(neg(le::EACCES));
     };
     let own = core::str::from_utf8(&row[..row_len as usize]).unwrap_or("?");
@@ -2583,19 +2584,18 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<Image, i64>
         azos_records::kwarn!(
             "[LINUX] tid={} execve REFUSED: {} is not a Linux row (from row {})", me, profile.image, own,
         );
-        let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
         crate::handlers::record_exec_refused(crate::ushell::SPAWN_REFUSED_ACTION_NO_LAUNCH, head);
-        exec_grant::record(me, exec_grant::Site::Execve, exec_grant::Basis::NotLinuxRow, &img.digest);
+        exec_grant::record(me, exec_grant::Site::Execve, exec_grant::Basis::NotLinuxRow, &digest);
         return Err(neg(le::EACCES));
     }
     let mem = cross.then(|| crate::topo_sched::resolve_mem(profile.image, None).0);
+    let realtime = cross && crate::topo_sched::image_is_realtime(profile.image, None);
     let refusal = mem.and_then(|m| {
         let (pipes, n) = pipe_regions();
         crate::topo_sched::exec_asks(me, own, m, profile, &Kept { pipes: &pipes[..n] }).refusal()
     });
     let into = cross.then(|| exec_grant::OtherRow { principal: crate::topo_sched::exec_principal(profile.image), refusal });
-    if let Err(refused) = exec_grant::admit_execve(me, profile.image, &img.digest, into) {
-        let head = u32::from_be_bytes([img.digest[0], img.digest[1], img.digest[2], img.digest[3]]);
+    if let Err(refused) = exec_grant::admit_execve(me, profile.image, &digest, into) {
         crate::handlers::record_exec_refused(refused.action(), head);
         let row = refusal.filter(|_| refused.basis == exec_grant::Basis::RowRefused);
         azos_records::kwarn!(
@@ -2608,7 +2608,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<Image, i64>
     let (argv, env) = strs.split_at(al);
     let random = random16().ok_or(neg(le::EAGAIN))?;
     let prepared = crate::spawn::with_elf(ops, &img, path, &mut buf[..], &mut |elf| {
-        azos_sched::process::exec_prepare_image(elf, mem, stack_bytes, &mut |user_pt, aux| {
+        azos_sched::process::exec_prepare_image(elf, mem, realtime, stack_bytes, &mut |user_pt, aux| {
             azos_sched::spawn::write_linux_stack_into(
                 user_pt, aux, azos_sched::process::USER_STACK_TOP as u64, argv, argc, env, envc, &random,
             )
@@ -2616,7 +2616,7 @@ fn exec_image(path_ptr: u64, argv_ptr: u64, envp_ptr: u64) -> Result<Image, i64>
     });
     drop(buf);
     let Some(prepared) = prepared else { return Err(neg(le::ENOMEM)) };
-    let mut image = Image { prepared, profile, digest: img.digest, left: cross.then_some((row, row_len)), exe: [0; EXE_MAX], exe_len: None };
+    let mut image = Image { prepared, profile, digest, left: cross.then_some((row, row_len)), exe: [0; EXE_MAX], exe_len: None };
     if path.len() <= EXE_MAX {
         image.exe[..path.len()].copy_from_slice(path);
         image.exe_len = Some(path.len() as u8);

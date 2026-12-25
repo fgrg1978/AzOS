@@ -60,6 +60,7 @@ pub mod foreign;
 pub mod exit_note;
 /// The words of the file calls: open flags (and the native stat record).
 pub mod fs;
+pub mod guid;
 pub mod invoke;
 pub mod io_ring;
 pub mod ipc_msg;
@@ -75,6 +76,7 @@ pub mod permit;
 pub mod personality;
 pub mod power;
 pub mod registry;
+pub mod reserved;
 /// The cross-level admission rule boot and run-time admission share.
 pub mod rt_levels;
 /// The flight, behavior, config and OTA typed calls (615..=618).
@@ -109,7 +111,7 @@ pub mod version;
 ///  * **The vDSO.** The kernel publishes [`ABI_VERSION`] at
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` asks it to serve
 ///    the version the program was built against.
-pub const ABI: version::Version = version::Version::new(1, 0);
+pub const ABI: version::Version = version::Version::new(1, 3);
 /// [`ABI`] as the word the ELF note, the vDSO page and a
 /// package's `abi` carry ([`version::Version::to_word`]).
 pub const ABI_VERSION: u32 = ABI.to_word();
@@ -139,9 +141,9 @@ pub const NOTE_TYPE_OPTIONAL: u32 = 1 << 31;
 /// Bits of an address the kernel gives a program: bits 47..63 of every user
 /// address are zero, on every ISA, unless the image carries [`WIDE_VA_NOTE_TYPE`].
 pub const USER_VA_BITS: u32 = 47;
-/// Reserved: the note (name `AZOS`, no descriptor) of an image that takes user
-/// addresses past [`USER_VA_BITS`]. It is optional ([`NOTE_TYPE_OPTIONAL`]): a
-/// kernel that does not serve it runs the image with 47 bits, as every kernel does today.
+/// The note (name `AZOS`, no descriptor) of an image that takes user addresses past
+/// [`USER_VA_BITS`]. It is optional ([`NOTE_TYPE_OPTIONAL`]): the image runs with 47 bits
+/// where its topology row does not say `wide_va` or the machine has no more.
 pub const WIDE_VA_NOTE_TYPE: u32 = NOTE_TYPE_OPTIONAL | 4;
 
 // The v1 surfaces retain their major. Spawn remains provisional until its

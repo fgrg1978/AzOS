@@ -161,7 +161,7 @@ impl Holder {
         let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
         let dom = azos_sched::domain::create().expect("a free Domain slot");
         azos_sched::domain::set_measurement(dom, image);
-        azos_sched::domain::set_owner_root(dom, owner);
+        azos_sched::domain::set_owner_root(dom, owner.into());
         azos_sched::shim_bind_domain(tid, dom);
         ipc_task_pool::shim_bind(tid, slot);
         azos_caps::cap_store::reset(tid);
@@ -929,7 +929,7 @@ fn cred_words(c: &[u8; 32]) -> [u64; 4] {
 /// The verifier an administrator would list for `who`: the root of `SEED`, the
 /// account's id (`owner`), the credential.
 fn verifier(owner: u32, who: &[u8], cred: &[u8; 32]) -> [u8; 32] {
-    ks::login_public(&boot_root(), owner, &name_bytes(who), cred).unwrap()
+    ks::login_public(&boot_root(), owner.into(), &name_bytes(who), cred).unwrap()
 }
 
 fn account<'a>(id: u32, who: &'a [u8], keys: &[[u8; 32]]) -> azos_topology::types::LoginSpec<'a> {
@@ -965,7 +965,7 @@ fn admit_by_key(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u
     crate::keys::report_in(Some(rows), tid, azos_devif::keys::report_kind::KEY, true, 0, 0, &name(who))
 }
 
-fn login(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], cred: &[u8; 32]) -> Out<u32> {
+fn login(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], cred: &[u8; 32]) -> Out<u64> {
     azos_sched::set_current_task_tid(tid);
     crate::keys::login_in(Some(rows), tid, &name(who), cred)
 }

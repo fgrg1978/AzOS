@@ -288,6 +288,8 @@ fat-no-repair-canary = []
 # USB_VOLUME_REPAIR is off (fs-tests `usb_volume`).
 fat-removable-repair-canary = []
 fat-check-no-mark-canary = []
+# A sector the device would not store stays given up: no sync moves its cluster or marks it bad.
+fat-bad-sector-stays-canary = []
 mkdir-unordered-canary = []
 replace-in-place-canary = []
 replace-no-fsync-canary = []
@@ -303,6 +305,9 @@ replace-no-fsync-canary = []
 #                                   writing (a page-cached write is lost)
 fat-check-never-fails-canary = []
 fat-hard-error-ignored-canary = []
+# Canary: the journal of a volume of 4 KiB sectors is written over its FSInfo
+# (fs-tests `fat_4k`). Never in a real build.
+fat-4k-journal-canary = []
 azvol-check-never-fails-canary = []
 azvol-unclean-unchecked-canary = []
 # azvol handle identity canaries, each must turn a fs-tests test red.

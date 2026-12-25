@@ -26,6 +26,8 @@ endif
 AZOS_OUT ?= $(shell python3 "$(CURDIR)/tools/lib/out_dir.py")
 AZOS_OUT := $(AZOS_OUT)
 export AZOS_OUT
+# Sectors of the kernel record store past the filesystem (`kernel/src/reserved_tail.rs`).
+TAIL_SECTORS := 16
 OUT_BUILD  := $(AZOS_OUT)/build
 OUT_TARGET := $(AZOS_OUT)/target
 OUT_TGT    := $(AZOS_OUT)/tgt
@@ -91,13 +93,17 @@ else
 endif
 
 RISCV64_KERNEL_ELF := $(RISCV64_TARGET_DIR)/kernel
+RV_EFI_ESP         := $(OUT_BUILD)/rv-efi-esp
 
 # The ring-3 images' target on each ISA: the one spec per ISA in sdk/targets,
 # no_std and std alike. It carries the whole layout (image base, page size,
 # entry, a static position-independent executable): no image has a linker
 # script (tools/lint/user_entry_lint.py). Cargo names the output directory after it.
 USER_SPECS          := $(CURDIR)/sdk/targets
-TARGET_RISCV64_USER := riscv64imac-unknown-azos
+# riscv64 has two, one per calling convention (Kconfig RV_USER_LP64D of RV_USER_KCONFIG). Read when a recipe
+# runs, as RV_USER_ISA is: the configuration may be made after the makefiles are read.
+TARGET_RISCV64_USER_LP64 := riscv64imac-unknown-azos
+TARGET_RISCV64_USER = $(if $(shell grep -qsx 'CONFIG_RV_USER_LP64D=y' '$(RV_USER_KCONFIG)' && echo y),riscv64gc-unknown-azos,$(TARGET_RISCV64_USER_LP64))
 
 # User-space toolchain
 RISCV_AS  := riscv64-unknown-elf-as
@@ -112,38 +118,38 @@ SYSTEST_DIR   := userspace/tests/syscall_test
 SYSTEST_ELF   := $(OUT_BUILD)/syscall_test.elf
 # The ring-3 GPIO device host (Rust no_std ELF, built standalone).
 GPIO_DRV_DIR  := userspace/drivers/gpio_drv
-GPIO_DRV_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/gpio_drv
+GPIO_DRV_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/gpio_drv
 GPIO_DRV_ELF  := $(OUT_BUILD)/gpio_drv.elf
 # The ring-3 ML inference service the behavior task spawns
 # (`kernel/src/behavior_ml.rs`). Same standalone shape as gpio_drv.
 MLSRV_DIR     := userspace/services/infsrv
-MLSRV_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/infsrv
+MLSRV_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/infsrv
 MLSRV_ELF     := $(OUT_BUILD)/mlsrv.elf
 
 # The ring-3 buzzer and INA219 drivers.
 # Started by the kernel from their `start = true` topology rows, not by
 # autorun. Shipped only on the drivers disks below (and the board volume).
 BUZZ_DRV_DIR  := userspace/drivers/buzz_drv
-BUZZ_DRV_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/buzz_drv
+BUZZ_DRV_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/buzz_drv
 BUZZ_DRV_ELF  := $(OUT_BUILD)/buzz_drv.elf
 INA_DRV_DIR   := userspace/drivers/ina_drv
-INA_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ina_drv
+INA_DRV_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ina_drv
 INA_DRV_ELF   := $(OUT_BUILD)/ina_drv.elf
 # The ring-3 virtio-rng driver (Kconfig DRV_VIRTIO_RNG_PLACEMENT = ring3).
 HID_DRV_DIR   := userspace/drivers/hid_drv
-HID_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/hid_drv
+HID_DRV_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/hid_drv
 HID_DRV_ELF   := $(OUT_BUILD)/hid_drv.elf
 
 RNG_DRV_DIR   := userspace/drivers/rng_drv
-RNG_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rng_drv
+RNG_DRV_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rng_drv
 RNG_DRV_ELF   := $(OUT_BUILD)/rng_drv.elf
 # The ring-3 RTC driver (Kconfig DRV_RTC_PLACEMENT = ring3; riscv64 and aarch64).
 RTC_DRV_DIR   := userspace/drivers/rtc_drv
-RTC_DRV_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rtc_drv
+RTC_DRV_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rtc_drv
 RTC_DRV_ELF   := $(OUT_BUILD)/rtc_drv.elf
 # The user shell and its multicall tool image.
 SH_DIR        := userspace/services/sh
-SH_BUILT      := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sh
+SH_BUILT      = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sh
 SH_ELF        := $(OUT_BUILD)/sh.elf
 # The Terminal object (interface + codec) the shell and its server share, and
 # the terminal server (the console program of the native shell session).
@@ -153,81 +159,87 @@ SH_ELF        := $(OUT_BUILD)/sh.elf
 # The native basic utilities (cp, grep, sort, ...): COREUTIL.ELF runs them, the
 # shell and the SSH server route to them by name, the toolbox takes its path type.
 TERMD_DIR     := userspace/services/termd
-TERMD_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/termd
+TERMD_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/termd
 TERMD_ELF     := $(OUT_BUILD)/termd.elf
 NAMESD_DIR     := userspace/services/namesd
-NAMESD_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/namesd
+NAMESD_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/namesd
 NAMESD_ELF     := $(OUT_BUILD)/namesd.elf
 COMPMGR_DIR   := userspace/services/compmgr
-COMPMGR_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compmgr
+COMPMGR_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compmgr
 COMPMGR_ELF   := $(OUT_BUILD)/compmgr.elf
 TOOLBOX_DIR   := userspace/services/toolbox
-TOOLBOX_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/toolbox
+TOOLBOX_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/toolbox
 TOOLBOX_ELF   := $(OUT_BUILD)/toolbox.elf
 COREUTIL_DIR   := userspace/services/coreutil
-COREUTIL_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/coreutil
+COREUTIL_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/coreutil
 COREUTIL_ELF   := $(OUT_BUILD)/coreutil.elf
 # The ring-3 ext4 server (Kconfig FS_EXT4_RING3) and its read-only parser.
 EXT4D_DIR     := userspace/services/ext4d
-EXT4D_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ext4d
+EXT4D_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ext4d
 EXT4D_ELF     := $(OUT_BUILD)/ext4d.elf
 # The power tool (the kernel-hosted `power` endpoint).
 POWER_DIR     := userspace/services/power
-POWER_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/power
+POWER_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/power
 POWER_ELF     := $(OUT_BUILD)/power.elf
 # The kernel tracer's reader (`Cap<Trace>`, the tracer's ops).
 TRACECTL_DIR  := userspace/services/tracectl
-TRACECTL_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/tracectl
+TRACECTL_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/tracectl
 TRACECTL_ELF  := $(OUT_BUILD)/tracectl.elf
 # The decision query: the server (`Decisions` on `endpoint.decisions`, from
 # the introspection tree's admin records) and `why`, its client tool; both over
 # `userspace/lib/decisions`.
 DECISD_DIR := userspace/services/decisd
-DECISD_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/decisd
+DECISD_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/decisd
 DECISD_ELF := $(OUT_BUILD)/decisd.elf
+# The ACPI service (Kconfig X86_ACPI_SERVICE): the firmware's AML in ring 3.
+ACPID_DIR := userspace/services/acpid
+ACPID_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/acpid
+ACPID_ELF := $(OUT_BUILD)/acpid.elf
 INPUTD_DIR := userspace/services/inputd
-INPUTD_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/inputd
+INPUTD_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/inputd
 INPUTD_ELF := $(OUT_BUILD)/inputd.elf
 # The compositor (Kconfig COMPOSITOR): the sole holder of the Display interface and
 # the Secure Attention Key's trusted surface. It links the pixel engine and the
 # protocol library, and includes the framebuffer console's font.
 COMPSRV_DIR := userspace/services/compositor
-COMPSRV_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compositor
+COMPSRV_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/compositor
 COMPSRV_ELF := $(OUT_BUILD)/compsrv.elf
 # The kernel log's sink (Kconfig KLOG): drains `MemObj klog.ring` into KLOGn.TXT;
 # it shares the ring's wire with the kernel and the toolbox's `log`.
 LOGD_DIR   := userspace/services/logd
-LOGD_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logd
+LOGD_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logd
 LOGD_ELF   := $(OUT_BUILD)/logd.elf
 WHY_DIR       := userspace/services/why
 WHY_ELF       := $(OUT_BUILD)/why.elf
+INSTALL_DIR   := userspace/services/install
+INSTALL_ELF   := $(OUT_BUILD)/install.elf
 # The ported programs (third_party/ports; `make ports`, mk/userspace.mk): one directory per ISA.
 RG_ELF        := $(OUT_BUILD)/ports/riscv64/rg.elf
 FD_ELF        := $(OUT_BUILD)/ports/riscv64/fd.elf
 KIBI_ELF      := $(OUT_BUILD)/ports/riscv64/kibi.elf
 # Signed application packages: the installer (`Packages` on
-# `endpoint.packages`) and `pkg`, its client tool, over `userspace/lib/packages`
+# `endpoint.packages`) and `azpkg`, its client tool, over `userspace/lib/packages`
 # and the format/verification/admission in `crates/core/pkg`. The installer
 # verifies the signed topology with the topology key, so it is built twice like
 # the ML service: `build/pkgd.elf` for the QEMU disks, `build/board/pkgd.elf` for a
 # board. Its features, limits and key follow its kernel's (image_env, mk/userspace.mk).
 PKGD_DIR      := userspace/services/pkgd
 PKGD_ELF      := $(OUT_BUILD)/pkgd.elf
-PKG_DIR       := userspace/services/pkg
-PKG_BUILT     := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/pkg
-PKG_ELF       := $(OUT_BUILD)/pkg.elf
+PKG_DIR       := userspace/services/azpkg
+PKG_BUILT     = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/azpkg
+PKG_ELF       := $(OUT_BUILD)/azpkg.elf
 RPCSRV_DIR    := userspace/services/rpcsrv
-RPCSRV_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rpcsrv
+RPCSRV_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/rpcsrv
 RPCSRV_ELF    := $(OUT_BUILD)/rpcsrv.elf
 # The Zenoh gateway (Kconfig ZENOH_GW) over the in-tree Zenoh codec.
 ZENOHD_DIR    := userspace/services/zenohd
-ZENOHD_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/zenohd
+ZENOHD_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/zenohd
 ZENOHD_ELF    := $(OUT_BUILD)/zenohd.elf
 # The relay of the QUIC link (Kconfig RPC_QUIC): a std program (userspace/lib/quic), its recipes with the SDK's.
 RPCQUIC_ELF   := $(OUT_BUILD)/rpcquic.elf
 # The PTP daemon (Kconfig PTPD).
 PTPD_DIR    := userspace/services/ptpd
-PTPD_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ptpd
+PTPD_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ptpd
 PTPD_ELF    := $(OUT_BUILD)/ptpd.elf
 # The NTP daemon (Kconfig NTPD).
 NTPD_DIR    := userspace/services/ntpd
@@ -236,40 +248,40 @@ NTPD_ELF    := $(OUT_BUILD)/ntpd.elf
 
 # The audio server (Kconfig AUDIOD).
 AUDIOD_DIR   := userspace/services/audiod
-AUDIOD_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/audiod
+AUDIOD_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/audiod
 AUDIOD_ELF   := $(OUT_BUILD)/audiod.elf
 # The MCP bridge (Kconfig MCP_BRIDGE) over the in-tree MCP codec and the RPC
 # transport's warrant token.
 MCPD_DIR      := userspace/services/mcpd
-MCPD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mcpd
+MCPD_BUILT    = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mcpd
 MCPD_ELF      := $(OUT_BUILD)/mcpd.elf
 # The SSH server (Kconfig SSHD, default n). It pulls in the terminal
 # server's line discipline and the shell's path and spawn-request modules with
 # #[path], so their files are among its sources.
 SSHD_DIR      := userspace/services/sshd
-SSHD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sshd
+SSHD_BUILT    = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sshd
 SSHD_ELF      := $(OUT_BUILD)/sshd.elf
 # The login service (Kconfig CONSOLE_LOGIN, default n): the Login object's
 # server. The interface (`LOGIN_LIB_SRC`, above) is a library of its own.
 AUDREF_DIR    := userspace/services/audref
-AUDREF_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/audref
+AUDREF_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/audref
 AUDREF_ELF    := $(OUT_BUILD)/audref.elf
 PRESSD_DIR    := userspace/services/pressd
 PRESSD_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/pressd
 PRESSD_ELF    := $(OUT_BUILD)/pressd.elf
 LOGIND_DIR    := userspace/services/logind
-LOGIND_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logind
+LOGIND_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/logind
 LOGIND_ELF    := $(OUT_BUILD)/logind.elf
 # Hypervisor H1: the ring-3 virtual-machine monitor (the device models of a guest).
 VMMD_DIR      := userspace/services/vmmd
-VMMD_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vmmd
+VMMD_BUILT    = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vmmd
 VMMD_ELF      := $(OUT_BUILD)/vmmd.elf
 # Kconfig PERSONALITY_LINUX_RUNTIME: the ring-3 half of the Linux personality
 # (userspace/lib/linux_rt behind userspace/services/lxrt). Not a disk image:
 # the kernel embeds it (`include_bytes!` in kernel/src/boot/seams.rs) and maps
 # it into every Linux process at spawn. Built only when the .config asks.
 LXRT_DIR      := userspace/services/lxrt
-LXRT_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxrt
+LXRT_BUILT    := $(UTGT_RV64)/$(TARGET_RISCV64_USER_LP64)/release/lxrt
 LXRT_ELF      := $(OUT_BUILD)/linux_rt.elf
 LXRT_TARGET_AARCH64 := aarch64-unknown-none-softfloat
 # rustc's own soft-float x86_64 target (no SSE: see lxrt/build.rs).
@@ -277,6 +289,10 @@ LXRT_TARGET_X86_64 := x86_64-unknown-none
 # The runtime on those two: the layout from lxrt/build.rs, the small code model,
 # and on x86_64 a static executable (the target's default is a PIE in the
 # kernel code model) the kernel maps unrelocated.
+# riscv64: the native soft-float target, whatever RV_USER_LP64D says: it runs in the middle of the
+# Linux program and must not touch the FP registers.
+LXRT_UFLAGS_RISCV64 = --target $(USER_SPECS)/$(TARGET_RISCV64_USER_LP64).json \
+	--config 'target.$(TARGET_RISCV64_USER_LP64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(SYSIMG_RUSTFLAG)$(if $(RV_USER_ISA),$(comma)$(RV_USER_ISA))]'
 LXRT_UFLAGS_AARCH64 = --target $(LXRT_TARGET_AARCH64) \
 	--config 'target.$(LXRT_TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)","-C","code-model=small"]'
 LXRT_UFLAGS_X86_64 = --target $(LXRT_TARGET_X86_64) \
@@ -313,7 +329,7 @@ LXVDSO_NEED = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX=y' $(or $(KCONFIG_CONF
 # The other privileged families' tools, one crate with one binary
 # each (`FLIGHT.ELF`, `BEHAVIOR.ELF`, `CONFIG.ELF`, `OTA.ELF`).
 FAMTOOLS_DIR  := userspace/services/famtools
-FAMTOOLS_OUT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release
+FAMTOOLS_OUT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release
 FLIGHT_ELF    := $(OUT_BUILD)/flight.elf
 BEHAVIOR_ELF  := $(OUT_BUILD)/behavior.elf
 CONFIG_ELF    := $(OUT_BUILD)/config.elf
@@ -334,52 +350,52 @@ UALLOC_SRC    := $(wildcard userspace/lib/ualloc/src/*.rs) userspace/lib/ualloc/
 # project's own Rust: the module loader (lx/loader, over crates/core/relobj)
 # and lx_emul (the cooperative loop and its tasks).
 LXSRV_DIR     := userspace/services/lxsrv
-LXSRV_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxsrv
+LXSRV_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxsrv
 LXSRV_ELF     := $(OUT_BUILD)/lxsrv.elf
 # Three more standalone Rust ring-3 ELFs. They compiled and were never once
 # executed: nothing built them (they are absent from the `userspace:` target
 # below), so nothing copied them to a disk image and nothing could exec them.
 # Same shape of hole SYSTEST.ELF sat in for months.
 UHELLO_DIR    := userspace/tests/uhello
-UHELLO_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/uhello
+UHELLO_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/uhello
 UHELLO_ELF    := $(OUT_BUILD)/uhello.elf
 # The server half of `endpoint.demo`. A separate
 # image from uhello because a ring-3 program's role on an endpoint is its
 # capability permission, and permissions come from the topology row looked up
 # by IMAGE NAME: one image, one row, one role. See userspace/tests/epsrv/src/main.rs.
 VSSRV_DIR     := userspace/bench/vssrv
-VSSRV_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vssrv
+VSSRV_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vssrv
 VSSRV_ELF     := $(OUT_BUILD)/vssrv.elf
 EPSRV_DIR     := userspace/tests/epsrv
-EPSRV_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/epsrv
+EPSRV_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/epsrv
 EPSRV_ELF     := $(OUT_BUILD)/epsrv.elf
 ABICHILD_DIR   := userspace/tests/abichild
-ABICHILD_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/abichild
+ABICHILD_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/abichild
 ABICHILD_ELF   := $(OUT_BUILD)/abichild.elf
 REFLEX_DIR    := userspace/services/reflex
-REFLEX_BUILT  := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/reflex
+REFLEX_BUILT  = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/reflex
 REFLEX_ELF    := $(OUT_BUILD)/reflex.elf
 COMPCLI_DIR  := userspace/services/companion_client
-COMPCLI_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/companion_client
+COMPCLI_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/companion_client
 COMPCLI_ELF  := $(OUT_BUILD)/companion_client.elf
 # captest — ring-3 capability test (positive AND negative halves).
 CAPTEST_DIR   := userspace/tests/captest
-CAPTEST_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/captest
+CAPTEST_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/captest
 CAPTEST_ELF   := $(OUT_BUILD)/captest.elf
 # latbench — ring-3 syscall latency microbenchmark.
 # vsbench - the same ring-3 work, measured on Azos and on Linux/riscv64.
 # The Linux side is NOT built here: it needs a different target and its own
 # toolchain.
 VSBENCH_DIR   := userspace/bench/vsbench
-VSBENCH_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vsbench
+VSBENCH_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/vsbench
 VSBENCH_ELF   := $(OUT_BUILD)/vsbench.elf
 
 LATBENCH_DIR  := userspace/bench/latbench
-LATBENCH_BUILT:= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/latbench
+LATBENCH_BUILT= $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/latbench
 LATBENCH_ELF  := $(OUT_BUILD)/latbench.elf
 # abitest - syscall ABI conformance from ring 3.
 ABITEST_DIR   := userspace/tests/abitest
-ABITEST_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/abitest
+ABITEST_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/abitest
 ABITEST_ELF   := $(OUT_BUILD)/abitest.elf
 # ntest - the native system from ring 3, one module per kernel area.
 NTEST_DIR     := userspace/tests/ntest
@@ -388,15 +404,15 @@ NTEST_ELF     := $(OUT_BUILD)/ntest.elf
 # ipctest - ring-3 IPC probe: fast-path round trip, server impersonation, and
 # the shm/port/io_ring ownership gates.
 IPCTEST_DIR   := userspace/tests/ipctest
-IPCTEST_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ipctest
+IPCTEST_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ipctest
 IPCTEST_ELF   := $(OUT_BUILD)/ipctest.elf
 # mempress - ring-3 memory pressure driver of the reclaim rows.
 MEMPRESS_DIR   := userspace/tests/mempress
 STRESS_DIR     := userspace/tests/stress
 ACCEL_DIR   := userspace/tests/accel
-MEMPRESS_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mempress
+MEMPRESS_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mempress
 STRESS_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/stress
-ACCEL_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/accel
+ACCEL_BUILT = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/accel
 MEMPRESS_ELF   := $(OUT_BUILD)/mempress.elf
 STRESS_ELF     := $(OUT_BUILD)/stress.elf
 ACCEL_ELF   := $(OUT_BUILD)/accel.elf
@@ -419,14 +435,13 @@ SDKTEST_ELF    := $(OUT_BUILD)/sdktest.elf
 TARGET_AARCH64 := aarch64-unknown-azos
 comma := ,
 # ── aarch64 translation granule of the user images ──────────────────────────
-# config/arch/Kconfig.isa AARCH64_PAGE_* picks the kernel's granule; a user image
-# must be linked for the same page (`-z max-page-size`: lld starts each segment
-# on a page of its own at that size; the target spec's 4096 is the default
-# granule's) and libsys must agree
-# (`libsys::PAGE_SIZE`, from AZOS_PAGE_SIZE). The default, 4096, builds
-# exactly what this Makefile always built, into the same places. Any other
-# value builds into its own directories and its own digest table, which the
-# kernel of that granule binds (crates/core/caps/src/seccomp.rs):
+# config/arch/Kconfig.isa AARCH64_PAGE_* picks the kernel's granule. One user image
+# runs on every one: the target spec links it for the largest (`-z max-page-size`
+# of 64 KiB: lld starts each segment on a page of its own at that size), and the
+# program reads the page size from the running kernel (`azos_rt_core::page`).
+# A granule other than 4096 is another configuration, so its images go into their
+# own directories and digest table, which the kernel of that configuration binds
+# (crates/core/caps/src/seccomp.rs):
 #   make AARCH64_PAGE_SIZE=16384 build/image_hashes_aarch64_16k.rs  -> build/aarch64-16k/*.elf
 #   make AARCH64_PAGE_SIZE=16384 kernel-aarch64                            -> build/kernel-aarch64-16k.img
 # With an aarch64 configuration it is the configuration's (CONFIG_PAGE_SHIFT).
@@ -447,7 +462,6 @@ AARCH64_USER_KCONFIG ?= $(OUT_BUILD)/aarch64$(if $(filter 16384,$(AARCH64_PAGE_S
 AARCH64_USER_ISA = $(if $(wildcard $(AARCH64_USER_KCONFIG)),$(shell python3 tools/build/kconfig_to_cargo.py --user-rustflags --toml $(AARCH64_USER_KCONFIG)))
 ifeq ($(AARCH64_PAGE_SIZE),4096)
 AARCH64_PG_SUFFIX :=
-AARCH64_PG_LINK   :=
 else
 ifeq ($(AARCH64_PAGE_SIZE),16384)
 AARCH64_PG_SUFFIX := -16k
@@ -456,16 +470,11 @@ AARCH64_PG_SUFFIX := -64k
 else
 $(error AARCH64_PAGE_SIZE must be 4096, 16384 or 65536 (an aarch64 translation granule))
 endif
-# Above 4 KiB lld starts each segment on a page of the granule (the loader maps
-# an executable segment only onto a page it owns outright, W^X,
-# crates/core/sched/src/process.rs); the headers and `.rodata` stay in the
-# read-only segment.
-AARCH64_PG_LINK   := $(comma)"-C","link-arg=-zmax-page-size=$(AARCH64_PAGE_SIZE)"$(comma)"-C","link-arg=-zcommon-page-size=$(AARCH64_PAGE_SIZE)"
 endif
 AARCH64_PG_TABLE  := $(subst -,_,$(AARCH64_PG_SUFFIX))
 UTGT_AARCH64      := $(OUT_TGT)/user-aarch64$(AARCH64_PG_SUFFIX)
 AARCH64_UFLAGS     = --target $(USER_SPECS)/$(TARGET_AARCH64).json \
-	--config 'target.$(TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(AARCH64_PG_LINK)$(SYSIMG_RUSTFLAG)$(if $(AARCH64_USER_ISA),$(comma)$(AARCH64_USER_ISA))]'
+	--config 'target.$(TARGET_AARCH64).rustflags=["--cfg=azos_stable_metadata_$(USPACE_METADATA_TAG)"$(SYSIMG_RUSTFLAG)$(if $(AARCH64_USER_ISA),$(comma)$(AARCH64_USER_ISA))]'
 AARCH64_DIR    := $(OUT_BUILD)/aarch64$(AARCH64_PG_SUFFIX)
 HELLO_ELF_AARCH64     := $(AARCH64_DIR)/hello.elf
 LXHELLO_ELF_AARCH64   := $(AARCH64_DIR)/lxhello.elf
@@ -487,15 +496,17 @@ EXT4D_ELF_AARCH64     := $(AARCH64_DIR)/ext4d.elf
 POWER_ELF_AARCH64     := $(AARCH64_DIR)/power.elf
 TRACECTL_ELF_AARCH64  := $(AARCH64_DIR)/tracectl.elf
 DECISD_ELF_AARCH64 := $(AARCH64_DIR)/decisd.elf
+ACPID_ELF_AARCH64 := $(AARCH64_DIR)/acpid.elf
 INPUTD_ELF_AARCH64 := $(AARCH64_DIR)/inputd.elf
 COMPSRV_ELF_AARCH64 := $(AARCH64_DIR)/compsrv.elf
 LOGD_ELF_AARCH64      := $(AARCH64_DIR)/logd.elf
 WHY_ELF_AARCH64       := $(AARCH64_DIR)/why.elf
+INSTALL_ELF_AARCH64   := $(AARCH64_DIR)/install.elf
 RG_ELF_AARCH64        := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/rg.elf
 FD_ELF_AARCH64        := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/fd.elf
 KIBI_ELF_AARCH64      := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/kibi.elf
 PKGD_ELF_AARCH64      := $(AARCH64_DIR)/pkgd.elf
-PKG_ELF_AARCH64       := $(AARCH64_DIR)/pkg.elf
+PKG_ELF_AARCH64       := $(AARCH64_DIR)/azpkg.elf
 RPCSRV_ELF_AARCH64    := $(AARCH64_DIR)/rpcsrv.elf
 ZENOHD_ELF_AARCH64    := $(AARCH64_DIR)/zenohd.elf
 PTPD_ELF_AARCH64    := $(AARCH64_DIR)/ptpd.elf
@@ -662,16 +673,16 @@ SDK_KEY_x86_64      = $(SDK_DIR_x86_64)/key
 SDK_KCONFIG_riscv64 = $(RV_USER_KCONFIG)
 SDK_KCONFIG_aarch64 = $(AARCH64_USER_KCONFIG)
 SDK_KCONFIG_x86_64  = $(X86_64_KCONFIG)
-SDK_PAGE_riscv64    = 4096
-SDK_PAGE_aarch64    = $(AARCH64_PAGE_SIZE)
-SDK_PAGE_x86_64     = 4096
-SDK_CARGO_riscv64   = $(if $(filter %.elf,$@),$(call USER_LTO_ENV) )$(PYTHON) tools/build/sdk_cargo.py --isa riscv64 --kconfig $(SDK_KCONFIG_riscv64) --sdk $(SDK_DIR_riscv64)
-SDK_CARGO_aarch64   = $(if $(filter %.elf,$@),$(call USER_LTO_ENV) )$(PYTHON) tools/build/sdk_cargo.py --isa aarch64 --kconfig $(SDK_KCONFIG_aarch64) --page-size $(SDK_PAGE_aarch64) --sdk $(SDK_DIR_aarch64)
-SDK_CARGO_x86_64    = $(if $(filter %.elf,$@),$(call USER_LTO_ENV) )$(PYTHON) tools/build/sdk_cargo.py --isa x86_64 --kconfig $(SDK_KCONFIG_x86_64) --sdk $(SDK_DIR_x86_64)
+# Kconfig SHARED_SYSIMAGE: the SDK holds machine code too, STDIMG.ELF is linked from it, and
+# each program's link is recorded like any other ring-3 one (`SYSIMG_ENV`).
+SDK_SHARED := $(if $(SYSIMG_ON),--shared)
+SDK_CARGO_riscv64   = $(if $(filter %.elf,$@),$(SYSIMG_ENV))$(PYTHON) tools/build/sdk_cargo.py --isa riscv64 --kconfig $(SDK_KCONFIG_riscv64) --sdk $(SDK_DIR_riscv64) $(SDK_SHARED)
+SDK_CARGO_aarch64   = $(if $(filter %.elf,$@),$(SYSIMG_ENV))$(PYTHON) tools/build/sdk_cargo.py --isa aarch64 --kconfig $(SDK_KCONFIG_aarch64) --sdk $(SDK_DIR_aarch64) $(SDK_SHARED)
+SDK_CARGO_x86_64    = $(if $(filter %.elf,$@),$(SYSIMG_ENV))$(PYTHON) tools/build/sdk_cargo.py --isa x86_64 --kconfig $(SDK_KCONFIG_x86_64) --sdk $(SDK_DIR_x86_64) $(SDK_SHARED)
 SDK_BUILD_riscv64   = $(SDK_CARGO_riscv64) --target-dir $(SDK_TARGET_DIR) -- build --release
 SDK_BUILD_aarch64   = $(SDK_CARGO_aarch64) --target-dir $(SDK_TARGET_DIR)$(AARCH64_PG_SUFFIX) -- build --release
 SDK_BUILD_x86_64    = $(SDK_CARGO_x86_64) --target-dir $(SDK_TARGET_DIR) -- build --release
-SDK_OUT_riscv64     = $(SDK_TARGET_DIR)/riscv64imac-unknown-azos/release
+SDK_OUT_riscv64     = $(SDK_TARGET_DIR)/$(TARGET_RISCV64_USER)/release
 SDK_OUT_aarch64     = $(SDK_TARGET_DIR)$(AARCH64_PG_SUFFIX)/aarch64-unknown-azos/release
 SDK_OUT_x86_64      = $(SDK_TARGET_DIR)/x86_64-unknown-azos/release
 # The SDK's own test and the TLS probe are std programs no volume carries; they
@@ -761,8 +772,8 @@ IMAGE_ELFS := HELLO.ELF=$(HELLO_ELF) SYSTEST.ELF=$(SYSTEST_ELF) \
               COMPMGR.ELF=$(COMPMGR_ELF) SH.ELF=$(SH_ELF) TERMD.ELF=$(TERMD_ELF) NAMESD.ELF=$(NAMESD_ELF) TOOLBOX.ELF=$(TOOLBOX_ELF) COREUTIL.ELF=$(COREUTIL_ELF) EXT4D.ELF=$(EXT4D_ELF) POWER.ELF=$(POWER_ELF) \
               FLIGHT.ELF=$(FLIGHT_ELF) BEHAVIOR.ELF=$(BEHAVIOR_ELF) \
               CONFIG.ELF=$(CONFIG_ELF) OTA.ELF=$(OTA_ELF) \
-              TRACECTL.ELF=$(TRACECTL_ELF) DECISD.ELF=$(DECISD_ELF) INPUTD.ELF=$(INPUTD_ELF) COMPSRV.ELF=$(COMPSRV_ELF) LOGD.ELF=$(LOGD_ELF) WHY.ELF=$(WHY_ELF) RG.ELF=$(RG_ELF) FD.ELF=$(FD_ELF) KIBI.ELF=$(KIBI_ELF) \
-              PKGD.ELF=$(PKGD_ELF) PKG.ELF=$(PKG_ELF) RPCSRV.ELF=$(RPCSRV_ELF) ZENOHD.ELF=$(ZENOHD_ELF) PTPD.ELF=$(PTPD_ELF) NTPD.ELF=$(NTPD_ELF) AUDIOD.ELF=$(AUDIOD_ELF) RPCQUIC.ELF=$(RPCQUIC_ELF) MCPD.ELF=$(MCPD_ELF) SSHD.ELF=$(SSHD_ELF) LOGIND.ELF=$(LOGIND_ELF) AUDREF.ELF=$(AUDREF_ELF) PRESSD.ELF=$(PRESSD_ELF) VMMD.ELF=$(VMMD_ELF) \
+              TRACECTL.ELF=$(TRACECTL_ELF) DECISD.ELF=$(DECISD_ELF) ACPID.ELF=$(ACPID_ELF) INPUTD.ELF=$(INPUTD_ELF) COMPSRV.ELF=$(COMPSRV_ELF) LOGD.ELF=$(LOGD_ELF) WHY.ELF=$(WHY_ELF) RG.ELF=$(RG_ELF) FD.ELF=$(FD_ELF) KIBI.ELF=$(KIBI_ELF) INSTALL.ELF=$(INSTALL_ELF) \
+              PKGD.ELF=$(PKGD_ELF) AZPKG.ELF=$(PKG_ELF) RPCSRV.ELF=$(RPCSRV_ELF) ZENOHD.ELF=$(ZENOHD_ELF) PTPD.ELF=$(PTPD_ELF) NTPD.ELF=$(NTPD_ELF) AUDIOD.ELF=$(AUDIOD_ELF) RPCQUIC.ELF=$(RPCQUIC_ELF) MCPD.ELF=$(MCPD_ELF) SSHD.ELF=$(SSHD_ELF) LOGIND.ELF=$(LOGIND_ELF) AUDREF.ELF=$(AUDREF_ELF) PRESSD.ELF=$(PRESSD_ELF) VMMD.ELF=$(VMMD_ELF) \
               LXSRV.ELF=$(LXSRV_ELF) \
               LXHELLO.ELF=$(LXHELLO_ELF) SDKTEST.ELF=$(SDKTEST_ELF)
 IMAGE_HASHES := $(OUT_BUILD)/image_hashes.rs
@@ -788,7 +799,7 @@ PKGD_ELF_BOARD := $(BOARD_DIR)/pkgd.elf
 # ring-3 RTC driver, which drives the QEMU `virt` chips only.
 IMAGE_ELFS_BOARD := $(filter-out RNGDRV.ELF=% RTCDRV.ELF=%,$(patsubst PKGD.ELF=%,PKGD.ELF=$(PKGD_ELF_BOARD),$(patsubst MLSRV.ELF=%,MLSRV.ELF=$(MLSRV_ELF_BOARD),$(IMAGE_ELFS))))
 # The riscv64 user images, whose flags (RV_USER_ISA) are read from RV_USER_KCONFIG
-# when their recipe runs: it is made first, but is not what rebuilds them.
+# when their recipe runs. user-isa.flags (mk/kernel.mk) rebuilds them when those change.
 RV_USER_ELFS := $(foreach e,$(IMAGE_ELFS_BOARD) $(IMAGE_ELFS),$(word 2,$(subst =, ,$(e))))
 IMAGE_HASHES_BOARD := $(BOARD_DIR)/image_hashes.rs
 
@@ -903,6 +914,12 @@ endef
 # half of TOPOLOGY_PUBKEY_PATH, or is tools/keys/test_priv.bin. The kernel
 # targets (`vf2`/`k1`/`build-fleet`) embed only the public key; they check the
 # pair only when a private key is given, so a build host need not hold it.
+# $(call require_named_priv,<label>,<key>,<qemu>,<variable>): a signing key for a target that is not QEMU's is named,
+# and is not the test key.
+define require_named_priv
+	@[ -n "$(2)" ] || { echo "[$(1)] refusing: no signing key. The test key signs only for QEMU's board; name the private half in $(4)."; exit 1; }
+	@[ -n "$(3)" ] || ! cmp -s "$(2)" tools/keys/test_priv.bin || { echo "[$(1)] refusing: $(4) is the test key, which signs only for QEMU's board."; exit 1; }
+endef
 BOARD_SIGN_PRIV := $(if $(TOPOLOGY_PRIVKEY_PATH),$(shell python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' '$(TOPOLOGY_PRIVKEY_PATH)'))
 define require_board_priv
 	@[ -n "$(BOARD_SIGN_PRIV)" ] || { echo "[$(1)] refusing: no signing key. Set TOPOLOGY_PRIVKEY_PATH to the private half (32-byte seed) of TOPOLOGY_PUBKEY_PATH; the board volume is never signed with the test key."; exit 1; }
@@ -943,8 +960,8 @@ IMAGE_ELFS_AARCH64 := HELLO.ELF=$(HELLO_ELF_AARCH64) SYSTEST.ELF=$(SYSTEST_ELF_A
               COMPMGR.ELF=$(COMPMGR_ELF_AARCH64) SH.ELF=$(SH_ELF_AARCH64) TERMD.ELF=$(TERMD_ELF_AARCH64) NAMESD.ELF=$(NAMESD_ELF_AARCH64) TOOLBOX.ELF=$(TOOLBOX_ELF_AARCH64) COREUTIL.ELF=$(COREUTIL_ELF_AARCH64) EXT4D.ELF=$(EXT4D_ELF_AARCH64) POWER.ELF=$(POWER_ELF_AARCH64) \
               FLIGHT.ELF=$(FLIGHT_ELF_AARCH64) BEHAVIOR.ELF=$(BEHAVIOR_ELF_AARCH64) \
               CONFIG.ELF=$(CONFIG_ELF_AARCH64) OTA.ELF=$(OTA_ELF_AARCH64) \
-              TRACECTL.ELF=$(TRACECTL_ELF_AARCH64) DECISD.ELF=$(DECISD_ELF_AARCH64) INPUTD.ELF=$(INPUTD_ELF_AARCH64) COMPSRV.ELF=$(COMPSRV_ELF_AARCH64) LOGD.ELF=$(LOGD_ELF_AARCH64) WHY.ELF=$(WHY_ELF_AARCH64) RG.ELF=$(RG_ELF_AARCH64) FD.ELF=$(FD_ELF_AARCH64) KIBI.ELF=$(KIBI_ELF_AARCH64) \
-              PKGD.ELF=$(PKGD_ELF_AARCH64) PKG.ELF=$(PKG_ELF_AARCH64) RPCSRV.ELF=$(RPCSRV_ELF_AARCH64) ZENOHD.ELF=$(ZENOHD_ELF_AARCH64) PTPD.ELF=$(PTPD_ELF_AARCH64) NTPD.ELF=$(NTPD_ELF_AARCH64) AUDIOD.ELF=$(AUDIOD_ELF_AARCH64) RPCQUIC.ELF=$(RPCQUIC_ELF_AARCH64) MCPD.ELF=$(MCPD_ELF_AARCH64) SSHD.ELF=$(SSHD_ELF_AARCH64) LOGIND.ELF=$(LOGIND_ELF_AARCH64) AUDREF.ELF=$(AUDREF_ELF_AARCH64) PRESSD.ELF=$(PRESSD_ELF_AARCH64) VMMD.ELF=$(VMMD_ELF_AARCH64) \
+              TRACECTL.ELF=$(TRACECTL_ELF_AARCH64) DECISD.ELF=$(DECISD_ELF_AARCH64) ACPID.ELF=$(ACPID_ELF_AARCH64) INPUTD.ELF=$(INPUTD_ELF_AARCH64) COMPSRV.ELF=$(COMPSRV_ELF_AARCH64) LOGD.ELF=$(LOGD_ELF_AARCH64) WHY.ELF=$(WHY_ELF_AARCH64) RG.ELF=$(RG_ELF_AARCH64) FD.ELF=$(FD_ELF_AARCH64) KIBI.ELF=$(KIBI_ELF_AARCH64) INSTALL.ELF=$(INSTALL_ELF_AARCH64) \
+              PKGD.ELF=$(PKGD_ELF_AARCH64) AZPKG.ELF=$(PKG_ELF_AARCH64) RPCSRV.ELF=$(RPCSRV_ELF_AARCH64) ZENOHD.ELF=$(ZENOHD_ELF_AARCH64) PTPD.ELF=$(PTPD_ELF_AARCH64) NTPD.ELF=$(NTPD_ELF_AARCH64) AUDIOD.ELF=$(AUDIOD_ELF_AARCH64) RPCQUIC.ELF=$(RPCQUIC_ELF_AARCH64) MCPD.ELF=$(MCPD_ELF_AARCH64) SSHD.ELF=$(SSHD_ELF_AARCH64) LOGIND.ELF=$(LOGIND_ELF_AARCH64) AUDREF.ELF=$(AUDREF_ELF_AARCH64) PRESSD.ELF=$(PRESSD_ELF_AARCH64) VMMD.ELF=$(VMMD_ELF_AARCH64) \
               LXSRV.ELF=$(LXSRV_ELF_AARCH64) \
               LXHELLO.ELF=$(LXHELLO_ELF_AARCH64) SDKTEST.ELF=$(SDKTEST_ELF_AARCH64)
 IMAGE_HASHES_AARCH64 := $(OUT_BUILD)/image_hashes_aarch64$(AARCH64_PG_TABLE).rs
@@ -993,6 +1010,9 @@ AARCH64_KTARGET_ENV := CARGO_TARGET_DIR="$(OUT_TARGET)/aarch64$(AARCH64_PG_SUFFI
 AARCH64_ELF      := $(OUT_TARGET)/aarch64$(AARCH64_PG_SUFFIX)/$(AARCH64_TARGET)/release/kernel
 endif
 AARCH64_IMG      := $(OUT_BUILD)/kernel-aarch64$(AARCH64_PG_SUFFIX).img
+A64_EFI_IMG      := $(AARCH64_IMG:.img=.efi)
+A64_EFI_TARGET_DIR := $(OUT_TARGET)/efi-aarch64$(AARCH64_PG_SUFFIX)
+A64_EFI_ESP      := $(OUT_BUILD)/a64-efi-esp$(AARCH64_PG_SUFFIX)
 # rustc's own llvm-objcopy (rustup component llvm-tools), the one the gate uses.
 AARCH64_OBJCOPY   = $(shell rustc --print sysroot)/lib/rustlib/$(shell rustc -vV | sed -n 's/^host: //p')/bin/llvm-objcopy
 
@@ -1023,6 +1043,12 @@ X86_EFI_IMG    := $(OUT_BUILD)/kernel-x86_64.efi
 X86_EFI_PAYLOAD := $(OUT_BUILD)/kernel-x86_64-efi.payload
 X86_EFI_TARGET_DIR := $(OUT_TARGET)/efi-x86_64
 X86_EFI_ESP    := $(OUT_BUILD)/x86-efi-esp
+X86_EFI_DISK   := $(OUT_BUILD)/x86-efi-disk.img
+# The swap partition of that disk in a build that swaps to one (Kconfig MM_SWAP_BACKEND_PARTITION): 32 MiB.
+X86_EFI_SWAP_SECTORS ?= 65536
+# Or, in a build with the installer (Kconfig USERSPACE_INSTALL), a second copy of the system for INSTALL.ELF to put on a disk: the
+# medium's own partition is mounted and changes as it runs. `--id install` gives that copy the GUID of INSTALL_IMAGE_PARTITION's default.
+X86_EFI_SECOND  = $(if $(filter y,$(call QEMU_CONFIG,USERSPACE_INSTALL)),--id install --vol $(X86_EFI_DISK).vol,$(if $(filter y,$(call QEMU_CONFIG,MM_SWAP_BACKEND_PARTITION)),--swap $(X86_EFI_SWAP_SECTORS)))
 X86_EFI_VARS   := $(OUT_BUILD)/x86-efi-vars.fd
 # curve25519-dalek picks its AVX2 "simd" backend on x86_64; the kernel is
 # soft-float (no SSE/AVX state at CPL0), so it takes the portable one. So do
@@ -1096,15 +1122,17 @@ EXT4D_ELF_X86_64     := $(X86_64_DIR)/ext4d.elf
 POWER_ELF_X86_64     := $(X86_64_DIR)/power.elf
 TRACECTL_ELF_X86_64  := $(X86_64_DIR)/tracectl.elf
 DECISD_ELF_X86_64 := $(X86_64_DIR)/decisd.elf
+ACPID_ELF_X86_64 := $(X86_64_DIR)/acpid.elf
 INPUTD_ELF_X86_64 := $(X86_64_DIR)/inputd.elf
 COMPSRV_ELF_X86_64 := $(X86_64_DIR)/compsrv.elf
 LOGD_ELF_X86_64      := $(X86_64_DIR)/logd.elf
 WHY_ELF_X86_64       := $(X86_64_DIR)/why.elf
+INSTALL_ELF_X86_64   := $(X86_64_DIR)/install.elf
 RG_ELF_X86_64        := $(OUT_BUILD)/ports/x86_64/rg.elf
 FD_ELF_X86_64        := $(OUT_BUILD)/ports/x86_64/fd.elf
 KIBI_ELF_X86_64      := $(OUT_BUILD)/ports/x86_64/kibi.elf
 PKGD_ELF_X86_64      := $(X86_64_DIR)/pkgd.elf
-PKG_ELF_X86_64       := $(X86_64_DIR)/pkg.elf
+PKG_ELF_X86_64       := $(X86_64_DIR)/azpkg.elf
 RPCSRV_ELF_X86_64    := $(X86_64_DIR)/rpcsrv.elf
 ZENOHD_ELF_X86_64    := $(X86_64_DIR)/zenohd.elf
 PTPD_ELF_X86_64    := $(X86_64_DIR)/ptpd.elf
@@ -1140,8 +1168,8 @@ IMAGE_ELFS_X86_64 := HELLO.ELF=$(HELLO_ELF_X86_64) SYSTEST.ELF=$(SYSTEST_ELF_X86
               GPIODRV.ELF=$(GPIO_DRV_ELF_X86_64) BUZZDRV.ELF=$(BUZZ_DRV_ELF_X86_64) INADRV.ELF=$(INA_DRV_ELF_X86_64) RNGDRV.ELF=$(RNG_DRV_ELF_X86_64) HIDDRV.ELF=$(HID_DRV_ELF_X86_64) \
               MLSRV.ELF=$(MLSRV_ELF_X86_64) \
               SH.ELF=$(SH_ELF_X86_64) TERMD.ELF=$(TERMD_ELF_X86_64) NAMESD.ELF=$(NAMESD_ELF_X86_64) COMPMGR.ELF=$(COMPMGR_ELF_X86_64) TOOLBOX.ELF=$(TOOLBOX_ELF_X86_64) COREUTIL.ELF=$(COREUTIL_ELF_X86_64) EXT4D.ELF=$(EXT4D_ELF_X86_64) POWER.ELF=$(POWER_ELF_X86_64) \
-              TRACECTL.ELF=$(TRACECTL_ELF_X86_64) DECISD.ELF=$(DECISD_ELF_X86_64) INPUTD.ELF=$(INPUTD_ELF_X86_64) COMPSRV.ELF=$(COMPSRV_ELF_X86_64) LOGD.ELF=$(LOGD_ELF_X86_64) WHY.ELF=$(WHY_ELF_X86_64) RG.ELF=$(RG_ELF_X86_64) FD.ELF=$(FD_ELF_X86_64) KIBI.ELF=$(KIBI_ELF_X86_64) \
-              PKGD.ELF=$(PKGD_ELF_X86_64) PKG.ELF=$(PKG_ELF_X86_64) RPCSRV.ELF=$(RPCSRV_ELF_X86_64) ZENOHD.ELF=$(ZENOHD_ELF_X86_64) PTPD.ELF=$(PTPD_ELF_X86_64) NTPD.ELF=$(NTPD_ELF_X86_64) AUDIOD.ELF=$(AUDIOD_ELF_X86_64) RPCQUIC.ELF=$(RPCQUIC_ELF_X86_64) MCPD.ELF=$(MCPD_ELF_X86_64) SSHD.ELF=$(SSHD_ELF_X86_64) LOGIND.ELF=$(LOGIND_ELF_X86_64) AUDREF.ELF=$(AUDREF_ELF_X86_64) PRESSD.ELF=$(PRESSD_ELF_X86_64) VMMD.ELF=$(VMMD_ELF_X86_64) \
+              TRACECTL.ELF=$(TRACECTL_ELF_X86_64) DECISD.ELF=$(DECISD_ELF_X86_64) ACPID.ELF=$(ACPID_ELF_X86_64) INPUTD.ELF=$(INPUTD_ELF_X86_64) COMPSRV.ELF=$(COMPSRV_ELF_X86_64) LOGD.ELF=$(LOGD_ELF_X86_64) WHY.ELF=$(WHY_ELF_X86_64) RG.ELF=$(RG_ELF_X86_64) FD.ELF=$(FD_ELF_X86_64) KIBI.ELF=$(KIBI_ELF_X86_64) INSTALL.ELF=$(INSTALL_ELF_X86_64) \
+              PKGD.ELF=$(PKGD_ELF_X86_64) AZPKG.ELF=$(PKG_ELF_X86_64) RPCSRV.ELF=$(RPCSRV_ELF_X86_64) ZENOHD.ELF=$(ZENOHD_ELF_X86_64) PTPD.ELF=$(PTPD_ELF_X86_64) NTPD.ELF=$(NTPD_ELF_X86_64) AUDIOD.ELF=$(AUDIOD_ELF_X86_64) RPCQUIC.ELF=$(RPCQUIC_ELF_X86_64) MCPD.ELF=$(MCPD_ELF_X86_64) SSHD.ELF=$(SSHD_ELF_X86_64) LOGIND.ELF=$(LOGIND_ELF_X86_64) AUDREF.ELF=$(AUDREF_ELF_X86_64) PRESSD.ELF=$(PRESSD_ELF_X86_64) VMMD.ELF=$(VMMD_ELF_X86_64) \
               FLIGHT.ELF=$(FLIGHT_ELF_X86_64) BEHAVIOR.ELF=$(BEHAVIOR_ELF_X86_64) \
               CONFIG.ELF=$(CONFIG_ELF_X86_64) OTA.ELF=$(OTA_ELF_X86_64) \
               VSBENCH.ELF=$(VSBENCH_ELF_X86_64) VSSRV.ELF=$(VSSRV_ELF_X86_64) \
@@ -1159,9 +1187,9 @@ IMAGE_HASHES_X86_64 := $(OUT_BUILD)/image_hashes_x86_64.rs
 # $(KCONFIG_CONFIG): which programs a system has does not depend on its ISA.
 USER_ON := $(shell sed -n -E 's/^CONFIG_USERSPACE_([A-Z0-9_]+)=y$$/\1/p' '$(KCONFIG_CONFIG)' 2>/dev/null)
 # The kernels built in one out dir include the same digest tables. An out dir that builds kernels of two configurations
-# (the gate: generic and robot) names itself in TABLE_KCONFIG_OUT and the second one's .config in TABLE_KCONFIG_ALSO:
-# its tables bind the programs of both. A volume still carries what $(KCONFIG_CONFIG) enables.
-TABLE_ON := $(USER_ON) $(if $(TABLE_KCONFIG_OUT),$(if $(filter $(TABLE_KCONFIG_OUT),$(AZOS_OUT)),$(shell sed -n -E 's/^CONFIG_USERSPACE_([A-Z0-9_]+)=y$$/\1/p' '$(TABLE_KCONFIG_ALSO)')))
+# (the gate: generic and robot) names itself in TABLE_KCONFIG_OUT and every such .config in TABLE_KCONFIG_ALSO:
+# its tables bind the programs of all, whichever one a make has. A volume still carries what $(KCONFIG_CONFIG) enables.
+TABLE_ON := $(USER_ON) $(if $(TABLE_KCONFIG_OUT),$(if $(filter $(TABLE_KCONFIG_OUT),$(AZOS_OUT)),$(shell sed -n -E 's/^CONFIG_USERSPACE_([A-Z0-9_]+)=y$$/\1/p' $(foreach c,$(TABLE_KCONFIG_ALSO),'$(c)'))))
 # $(call image_sel,<NAME=path ...>,<names>): the pairs whose image is one of the names.
 # ALL_USER_IMAGES=1 is for a bench or row that boots a program outside the configured system.
 image_sel = $(if $(ALL_USER_IMAGES),$(1),$(foreach e,$(1),$(if $(filter $(basename $(firstword $(subst =, ,$(e)))),$(2)),$(e))))
@@ -1216,7 +1244,7 @@ SYSTEM_VOLUME_x86_64   = $(OUT_BUILD)/disk-x86_64-system$(SECBOOT_SUFFIX).img
 TARGET_riscv64         := $(RISCV64_TARGET)
 TARGET_aarch64         := $(AARCH64_TARGET)
 TARGET_x86_64          := $(X86_64_TARGET)
-USER_TARGET_riscv64    := $(TARGET_RISCV64_USER)
+USER_TARGET_riscv64     = $(TARGET_RISCV64_USER)
 USER_TARGET_aarch64    := $(TARGET_AARCH64)
 USER_TARGET_x86_64     := $(TARGET_X86_64)
 KERNEL_ELF_riscv64     := $(RISCV64_KERNEL_ELF)
@@ -1226,14 +1254,14 @@ KERNEL_IMAGE_riscv64   := $(RISCV64_KERNEL_ELF)
 KERNEL_IMAGE_aarch64   := $(AARCH64_IMG)
 KERNEL_IMAGE_x86_64    := $(X86_64_IMG)
 
-# A development build that enforces secure boot (SECURE_BOOT_ENFORCED, on in every
+# A development build for QEMU that enforces secure boot (SECURE_BOOT_ENFORCED, on in every
 # posture above General) trusts the TEST key: its kernel embeds it
 # (PROD_PUBKEY_PATH, absolute because cargo runs a build script from its crate's
 # directory) and its system volume carries a slot image signed with it
 # (`%-signed.img`, mk/images.mk). A release or certifiable build is refused the
-# TEST key by crates/core/ota/build.rs. $(call secboot_dev,<config>) is y for
-# such a configuration.
-secboot_dev = $(shell grep -qsx 'CONFIG_BUILD_TYPE_DEV=y' '$(1)' && grep -qsx 'CONFIG_SECURE_BOOT_ENFORCED=y' '$(1)' && echo y)
+# TEST key by crates/core/ota/build.rs, and for a board that is not QEMU's nothing
+# is signed with it. $(call secboot_dev,<config>) is y for such a configuration.
+secboot_dev = $(shell grep -qsx 'CONFIG_BUILD_TYPE_DEV=y' '$(1)' && grep -qsx 'CONFIG_SECURE_BOOT_ENFORCED=y' '$(1)' && grep -qsx 'CONFIG_BOARD_QEMU=y' '$(1)' && echo y)
 secboot_key_env = $(if $(call secboot_dev,$(1)),PROD_PUBKEY_PATH=$(CURDIR)/tools/keys/test_pub.bin)
 SECBOOT_SUFFIX = $(if $(call secboot_dev,$(SYSTEM_KCONFIG)),-signed)
 
@@ -1241,7 +1269,7 @@ SYSTEM_KCONFIG := $(SYSTEM_KCONFIG_$(KCONFIG_ISA))
 SYSTEM_KERNEL  := kernel-$(KCONFIG_ISA)
 SYSTEM_VOLUME   = $(SYSTEM_VOLUME_$(KCONFIG_ISA))
 TARGET         := $(TARGET_$(KCONFIG_ISA))
-USER_TARGET    := $(USER_TARGET_$(KCONFIG_ISA))
+USER_TARGET     = $(USER_TARGET_$(KCONFIG_ISA))
 KERNEL_ELF     := $(KERNEL_ELF_$(KCONFIG_ISA))
 KERNEL_IMAGE   := $(KERNEL_IMAGE_$(KCONFIG_ISA))
 SDK_BUILD       = $(SDK_BUILD_$(KCONFIG_ISA))
@@ -1261,17 +1289,41 @@ QEMU_AARCH64_MACHINE ?= virt,gic-version=3$(if $(shell grep -qsx 'CONFIG_HV_REQU
 # gate's rows name their own accelerator. QEMU_ACCEL=tcg or hvf overrides.
 QEMU_ACCEL ?= $(if $(findstring virtualization=on,$(QEMU_AARCH64_MACHINE)),tcg,$(shell tools/dev/qemu_hvf.sh && echo hvf || echo tcg))
 QEMU_VOLUME := $(OUT_BUILD)/qemu-$(KCONFIG_ISA).img
+# What QEMU_VOLUME is a copy of. A UEFI firmware boots from a disk, so there it is the whole one; so is it with a package
+# volume (Kconfig PKG_VOLUME), which is a partition of its own beside the system volume.
+QEMU_MEDIUM  = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(X86_EFI_DISK),$(if $(PKG_VOLUME_ON),$(SYSTEM_DISK),$(SYSTEM_VOLUME)))
+SYSTEM_DISK    := $(OUT_BUILD)/system-disk-$(KCONFIG_ISA).img
+PKG_VOLUME_ON   = $(filter y,$(call QEMU_CONFIG,PKG_VOLUME))
+PKG_VOLUME_IMG := $(OUT_BUILD)/pkg-volume-$(KCONFIG_ISA).img
+# The rows of the installer's package source and its pins (Documentation/services.md), put on the package volume as SOURCE.CFG.
+PKG_SOURCE     ?=
+PKG_VOLUME_ARGS = $(if $(PKG_VOLUME_ON),--packages $(subst ",,$(call QEMU_CONFIG,PKG_VOLUME_PARTITION)) $(PKG_VOLUME_IMG))
 # The machine follows the configuration: RAM_SIZE, QEMU_SMP, a virtio NIC with the guest's ssh
 # port forwarded to QEMU_SSH_PORT on the host for a desktop or server image (USE_DESKTOP,
 # USE_SERVER), and a display window with a keyboard and a mouse for an image with a framebuffer
-# source (ramfb, or virtio-gpu under FB_GENERIC) on riscv64 and aarch64; the serial console stays on
-# stdio. x86_64 defaults to a headless microvm; X86_BOOT_EFI selects q35,
-# OVMF and the native NVMe boot disk.
+# source (ramfb, or virtio-gpu under FB_GENERIC); the serial console stays on stdio. x86_64 boots a
+# microvm (virtio-gpu has no legacy virtio-mmio interface, so its transports are modern there);
+# X86_BOOT_EFI selects q35, OVMF and the native NVMe boot disk.
 QEMU_CONFIG   = $(shell sed -n 's/^CONFIG_$(1)=//p' '$(SYSTEM_KCONFIG)')
 QEMU_RAM      = $(call QEMU_CONFIG,RAM_SIZE)M
 QEMU_SMP      = $(call QEMU_CONFIG,QEMU_SMP)
 QEMU_SSH_PORT ?= 2222
-QEMU_BLK      = -drive file=$(QEMU_VOLUME),if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0
+# QEMU_DISK: the bus of the system volume. virtio is virtio-blk on MMIO; nvme and sata (an ICH9 AHCI host) sit on PCIe and
+# bring the machine's IOMMU, which the desktop, server and ia presets need for any PCI driver (DMA_MASTER_NEEDS_IOMMU):
+# riscv-iommu-pci first on the bus, SMMUv3, or AMD-Vi on q35 (microvm has none). QEMU_IOMMU=off leaves the unit out.
+QEMU_DISK     ?= virtio
+QEMU_IOMMU    ?= on
+QEMU_DISKS    := virtio nvme sata
+ifneq ($(filter-out $(QEMU_DISKS),$(QEMU_DISK))$(filter-out on off,$(QEMU_IOMMU)),)
+$(error QEMU_DISK is one of $(QEMU_DISKS) and QEMU_IOMMU on or off, got "$(QEMU_DISK)" and "$(QEMU_IOMMU)")
+endif
+QEMU_PCI_DISK  = $(filter-out virtio,$(QEMU_DISK))
+QEMU_PCI_IOMMU = $(and $(QEMU_PCI_DISK),$(filter on,$(QEMU_IOMMU)))
+QEMU_DRIVE    = -drive file=$(QEMU_VOLUME),if=none,format=raw,id=hd0
+QEMU_BLK_virtio = $(QEMU_DRIVE) -device virtio-blk-device,drive=hd0
+QEMU_BLK_nvme = $(QEMU_DRIVE) -device nvme,serial=azos-disk,drive=hd0
+QEMU_BLK_sata = $(QEMU_DRIVE) -device ich9-ahci,id=sata -device ide-hd,drive=hd0,bus=sata.0
+QEMU_BLK      = $(QEMU_BLK_$(QEMU_DISK))
 QEMU_NIC      = $(if $(or $(filter y,$(call QEMU_CONFIG,USE_DESKTOP)),$(filter y,$(call QEMU_CONFIG,USE_SERVER))),\
 	-netdev user$(comma)id=net0$(comma)hostfwd=tcp:127.0.0.1:$(QEMU_SSH_PORT)-:22 -device virtio-net-device$(comma)netdev=net0)
 QEMU_SCREEN   = $(if $(filter y,$(call QEMU_CONFIG,DRV_DISPLAY_RAMFB)),-device ramfb,$(if $(filter y,$(call QEMU_CONFIG,FB_GENERIC)),-device virtio-gpu-device))
@@ -1283,13 +1335,18 @@ QEMU_RISCV64_CPU ?= $(shell printf '%s\n' ' $(QEMU_FLAGS)' | sed -n 's/.* -cpu \
 QEMU_RISCV64_CPU_ARG = $(if $(QEMU_RISCV64_UNSLID),$(QEMU_RISCV64_CPU),\
 	$(subst $(empty) $(empty),$(comma),$(filter-out zkr=%,$(subst $(comma), ,$(or $(QEMU_RISCV64_CPU),rv64))) $(QEMU_RV_ZKR)))
 QEMU_SYSTEM_riscv64 = $(QEMU) -machine virt $(if $(strip $(QEMU_RISCV64_CPU_ARG)),-cpu $(strip $(QEMU_RISCV64_CPU_ARG))) $(QEMU_NOGRAPHIC) -bios default -smp $(QEMU_SMP) -m $(QEMU_RAM) \
-	-global virtio-mmio.force-legacy=false $(QEMU_BLK) $(QEMU_NIC) $(QEMU_DISPLAY) -device virtio-rng-device -kernel $(KERNEL_IMAGE)
-QEMU_SYSTEM_aarch64 = qemu-system-aarch64 -M $(QEMU_AARCH64_MACHINE) -accel $(QEMU_ACCEL) -cpu max,pauth=on -smp $(QEMU_SMP) \
+	-global virtio-mmio.force-legacy=false $(if $(QEMU_PCI_IOMMU),-device riscv-iommu-pci) $(QEMU_BLK) $(QEMU_NIC) $(QEMU_DISPLAY) -device virtio-rng-device -kernel $(KERNEL_IMAGE)
+QEMU_SYSTEM_aarch64 = qemu-system-aarch64 -M $(QEMU_AARCH64_MACHINE)$(if $(QEMU_PCI_IOMMU),$(comma)iommu=smmuv3) -accel $(QEMU_ACCEL) -cpu max,pauth=on -smp $(QEMU_SMP) \
 	$(QEMU_NOGRAPHIC) -m $(QEMU_RAM) -global virtio-mmio.force-legacy=false $(QEMU_BLK) $(QEMU_NIC) $(QEMU_DISPLAY) \
 	-device virtio-rng-device -kernel $(KERNEL_IMAGE)
 QEMU_SYSTEM_x86_64  = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),qemu-system-x86_64 $(X86_EFI_QEMU_ARGS),\
-	qemu-system-x86_64 $(QEMU_X86_64_FLAGS) -smp $(QEMU_SMP) -m $(QEMU_RAM) $(QEMU_BLK) $(QEMU_NIC) -kernel $(KERNEL_IMAGE) \
+	$(if $(QEMU_PCI_DISK),qemu-system-x86_64 $(QEMU_X86_64_PCI_FLAGS) -smp $(QEMU_SMP) -m $(QEMU_RAM) $(QEMU_BLK) \
+	$(subst virtio-net-device,virtio-net-pci$(comma)disable-legacy=on,$(QEMU_NIC)),\
+	qemu-system-x86_64 $(filter-out -nographic,$(QEMU_X86_64_FLAGS)) $(QEMU_NOGRAPHIC) -smp $(QEMU_SMP) -m $(QEMU_RAM) \
+	$(if $(QEMU_SCREEN),-global virtio-mmio.force-legacy=false) $(QEMU_BLK) $(QEMU_NIC) $(QEMU_DISPLAY)) -kernel $(KERNEL_IMAGE) \
 	$(if $(QEMU_X86_64_UCODE),-initrd $(QEMU_X86_64_UCODE)))
+# A PCI disk on x86_64: q35 (AMD-Vi needs it), no default NIC, the unit first. It has no virtio-mmio bus, so no screen either.
+QEMU_X86_64_PCI_FLAGS = $(subst -M microvm,-M q35,$(QEMU_X86_64_FLAGS)) -nic none $(if $(QEMU_PCI_IOMMU),-device amd-iommu$(comma)dma-remap=on)
 
 # The goals that build or boot the riscv64 kernel only (the variants of
 # `build` and `qemu` above it in `make help`); with another ISA configured they

@@ -30,6 +30,7 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub mod floor;
+pub mod floor_anchor;
 pub mod key_floor;
 pub mod pure;
 pub mod trust;
@@ -61,13 +62,13 @@ use azos_fs::azvol as engine;
 pub mod pkg_apply;
 
 pub use pure::{
-    BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader,
+    BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader, PackagesGone, PackagesRun,
     StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
     OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
     OTA_PLATFORM_K1, OTA_PLATFORM_QEMU, OTA_PLATFORM_VF2,
     SLOT_A, SLOT_B, SLOT_R,
     OTA_DEFAULT_MAX_BOOT_ATTEMPTS,
-    crc32, ota_boot_exhausted, ota_boot_validate_pure, ota_check_rollback_pure,
+    crc32, ota_packages_gone_pure, ota_boot_exhausted, ota_boot_validate_pure, ota_check_rollback_pure,
     ota_void_boot_pure, ota_confirm_boot_pure, ota_recv_allowed_pure, ota_running_slot_pure,
     ota_loader_slot_pure, ota_boot_floor_pure, ConfirmRefusal, RecvRefusal, RunningSlot, BootFloorRefusal,
     ota_encode_header, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
@@ -163,12 +164,20 @@ pub const OTA_META_PATH_B: &[u8] = b"/fat/BOOTMETA.B";
 /// The file U-Boot imports: a projection of `.A`/`.B`. On a new volume it is the recipe's and says `factory=1`.
 pub const OTA_META_PATH:   &[u8] = b"/fat/BOOTMETA";
 
+/// The floors the TPM's anchor vouches for ([`floor_anchor`]), the same in both.
+#[cfg(feature = "boot-slots")]
+pub const OTA_FLOOR_PATHS: [&[u8]; 2] = [b"/fat/FLOORS.A", b"/fat/FLOORS.B"];
+
 /// Largest BOOTMETA record this build reads. [`pure`] sizes it for the fields plus one line per module floor.
 pub const OTA_META_RECORD_MAX_BYTES: usize = pure::META_RECORD_MAX_BYTES;
 
+fn read_boot_file(path: &[u8], buf: &mut [u8]) -> FileRead {
+    root_file::read_root_file(on_root(path), buf)
+}
+
 fn fs_read_meta_record(path: &[u8]) -> MetaFile {
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
-    boot_meta_file(root_file::read_root_file(on_root(path), &mut buf), &buf)
+    boot_meta_file(read_boot_file(path, &mut buf), &buf)
 }
 
 /// `path` without the mount point's name.
@@ -196,7 +205,7 @@ pub(crate) fn read_boot_meta_stored() -> BootMeta {
     let (a, b) = ota_read_boot_meta_records();
     ota_stored_meta_pure(a, b, || {
         let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
-        let plain = root_file::read_root_file(on_root(OTA_META_PATH), &mut buf);
+        let plain = read_boot_file(OTA_META_PATH, &mut buf);
         ota_new_volume_pure(plain, &buf, azos_limits::OTA_BLANK_BOOT_RECORD)
     })
     .unwrap_or_else(refused_boot_meta)
@@ -206,7 +215,7 @@ pub(crate) fn read_boot_meta_stored() -> BootMeta {
 #[cfg(feature = "boot-slots")]
 pub(crate) fn read_plain_boot_meta() -> Option<BootMeta> {
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
-    let FileRead::Read(n) = root_file::read_root_file(on_root(OTA_META_PATH), &mut buf) else { return None };
+    let FileRead::Read(n) = read_boot_file(OTA_META_PATH, &mut buf) else { return None };
     let text = &buf[..n];
     (!text.is_empty() && boot_meta_format_ok(text, false)).then(|| parse_boot_meta(text))
 }
@@ -214,7 +223,7 @@ pub(crate) fn read_plain_boot_meta() -> Option<BootMeta> {
 /// Why this boot has no record to go by, once a read found it so.
 #[must_use]
 pub fn ota_meta_loss() -> Option<MetaLoss> {
-    [MetaLoss::Format, MetaLoss::Unreadable, MetaLoss::Gone]
+    [MetaLoss::Format, MetaLoss::Unreadable, MetaLoss::Gone, MetaLoss::Floors]
         .into_iter()
         .find(|&l| l as u32 == META_LOSS.load(Ordering::Relaxed))
 }
@@ -228,6 +237,7 @@ fn refused_boot_meta(why: MetaLoss) -> BootMeta {
                 MetaLoss::Format => "is of a format this build does not read",
                 MetaLoss::Unreadable => "cannot be read",
                 MetaLoss::Gone => "holds no record and this is not a new volume",
+                MetaLoss::Floors => "stands beside FLOORS.A/.B that are not the ones the TPM's anchor vouches for",
             });
     }
     BootMeta::refused()

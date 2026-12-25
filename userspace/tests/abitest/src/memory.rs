@@ -23,10 +23,10 @@ use crate::*;
 /// kernel's own `mem quota refused` counter tells those two apart.
 pub(crate) fn report_map_growth() {
     const ASK_BYTES: usize = 1024 * 1024;
-    let pages = ASK_BYTES / sys::PAGE_SIZE;
+    let pages = ASK_BYTES / sys::page_size();
     let mut granted = 0usize;
     while granted < pages
-        && map_word(sys::PAGE_SIZE as u64, sys::Prot::READ_WRITE) > 0
+        && map_word(sys::page_size() as u64, sys::Prot::READ_WRITE) > 0
     {
         granted += 1;
     }
@@ -140,6 +140,24 @@ pub(crate) fn check_rodata_not_executable() {
     expect_true(b"elfperm: a call into .rodata faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_ACCESS);
 }
 
+/// This program's text is mapped so that an indirect branch must land on a pad, where the CPU checks it (`HWCAP_A64_BTI`): a
+/// child that branches beside one dies with `Faulted(LandingPad)`. Without the check it exits 0x66. Canary
+/// `user-bti-unguarded-canary`: the bit is published and the child exits 0x66.
+pub(crate) fn check_landing_pads() {
+    use azos_abi::exit_note::{ExitNote, FaultKind};
+    #[cfg(target_arch = "aarch64")]
+    let checked = sys::vdso_hwcap() & sys::hwcap::HWCAP_A64_BTI != 0;
+    #[cfg(not(target_arch = "aarch64"))]
+    let checked = false;
+    let pid = spawn_child(&[b"off-pad"]);
+    let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
+    out(if checked { b"[ABITEST] cfi: guarded text, child status=" } else { b"[ABITEST] cfi: no guarded text, child status=" });
+    print_i(st as isize);
+    outln(b"");
+    let want = if checked { ExitNote::Faulted(FaultKind::LandingPad).code() } else { 0x66 };
+    expect_true(b"cfi: a branch beside a landing pad ends as the hwcap says", got == pid && st == want);
+}
+
 /// A word the linker places in the RELRO segment.
 #[link_section = ".data.rel.ro"]
 static RELRO_WORD: u64 = 0x5245_4c52_4f5f_5744;
@@ -149,12 +167,16 @@ static RELRO_WORD: u64 = 0x5245_4c52_4f5f_5744;
 /// (gate row): the loader seals nothing, the calls succeed and the child's store goes through (status 0x77).
 pub(crate) fn check_relro_sealed() {
     use azos_abi::call_error::MemError;
+    let bytes = sys::page_size();
     let word = core::hint::black_box(&RELRO_WORD as *const u64 as usize);
-    let Some(page) = core::ptr::NonNull::new((word & !(sys::PAGE_SIZE - 1)) as *mut u8) else { return };
+    let Some(page) = core::ptr::NonNull::new((word & !(bytes - 1)) as *mut u8) else { return };
     let denied = Err(MemError::Denied);
-    expect_true(b"relro: mprotect to read-write is refused", sys::mem::protect(page, sys::PAGE_SIZE, sys::Prot::READ_WRITE) == denied);
-    expect_true(b"relro: PROT_NONE is refused", sys::mem::protect(page, sys::PAGE_SIZE, sys::Prot::NONE) == denied);
-    expect_true(b"relro: munmap is refused", sys::mem::unmap_anon(page, sys::PAGE_SIZE) == denied);
+    // SAFETY: RELRO is sealed against a change of access.
+    expect_true(b"relro: mprotect to read-write is refused", unsafe { sys::mem::protect(page, bytes, sys::Prot::READ_WRITE) } == denied);
+    // SAFETY: RELRO is sealed against the release of its pages.
+    expect_true(b"relro: PROT_NONE is refused", unsafe { sys::mem::protect(page, bytes, sys::Prot::NONE) } == denied);
+    // SAFETY: the RELRO page is sealed against unmapping.
+    expect_true(b"relro: munmap is refused", unsafe { sys::mem::unmap_anon(page, bytes) } == denied);
     expect_true(b"relro: the word is still there", unsafe { core::ptr::read_volatile(word as *const u64) } == RELRO_WORD);
     let pid = spawn_child(&[b"store-relro"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };

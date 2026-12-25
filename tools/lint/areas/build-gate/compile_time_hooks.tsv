@@ -25,11 +25,13 @@ actuation-smoke	pending
 blk-discard-smoke	pending	
 cap-deny-smoke	pending	
 gpio-badge-canary	host-shared	crates/core/devif/src/gpio.rs (a const fn): devif-tests and syscall-tests build the same source with this feature
+stop-look-skipped-canary	host-shared	crates/core/common/src/order.rs (write_fenced, on every output write): actuation-tests and behavior-tests build the same source with this feature
 console-route-canary	pending	
 console-splice-smoke	hot	a site on kernel/src/entry/aarch64/irq.rs, kernel/src/entry/riscv64/irq.rs
 cpuid-probe	pending	
 cpuid-probe-canary	pending	
 dhcp-smoke	pending	a smoke kernel_main starts (kernel/src/smokes/): its task, a runtime smoke= name
+disk-data-row	pending	adds a row to the built-in topology, as disk-part-row
 disk-part-row	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 drv-contain-smoke	pending	
 el0-state-canary	pending	
@@ -55,7 +57,6 @@ hyp-rd-open-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which sepa
 hyp-its-skip-mapti-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
 ipc-census	hot	a site on crates/core/sched/src/scheduler/wake.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs, kernel/src/entry/riscv64/irq.rs
 ipc-trace	hot	a site on crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs
-irq-in-syscall-probe	hot	a site on kernel/src/entry/aarch64/trap.rs, kernel/src/entry/riscv64/trap.rs
 irq-mask-canary	hot	a site on kernel/src/entry/aarch64/irq.rs, kernel/src/entry/riscv64/irq.rs
 irq-nomem-canary	pending	
 kheap-census	hot	a site on crates/core/mm/src/kheap.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs

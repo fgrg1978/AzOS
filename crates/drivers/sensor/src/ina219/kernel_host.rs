@@ -12,7 +12,7 @@ use azos_devif::powermon::{PowerMon, PowerStats};
 use azos_devif::{outcome, Out, Sample};
 use azos_ina219::INA219_POLL_HZ;
 #[cfg(not(feature = "kmodule"))]
-use azos_ina219::{Bus, Ina219, Monitor, INA219_ADDR, INA219_BUS};
+use azos_ina219::{Bus, Calibration, Ina219, Monitor};
 use azos_rings::{Log, Writer};
 use azos_sync::SpinLock;
 
@@ -32,12 +32,12 @@ struct Published {
 }
 
 #[cfg(not(feature = "kmodule"))]
-static STATE: Log<Published, 1> = Log::new(Published { chip: Ina219::new(), acq_ns: 0 });
+static STATE: Log<Option<Published>, 1> = Log::new(None);
 
 #[cfg(not(feature = "kmodule"))]
 /// `STATE`'s one writer. The lock masks preemption for a store, so a reader
 /// that outranks the host on its hart cannot spin on a store the preempted host would never finish.
-static STATE_TX: SpinLock<Option<Writer<'static, Published, 1>>> = SpinLock::new(None);
+static STATE_TX: SpinLock<Option<Writer<'static, Option<Published>, 1>>> = SpinLock::new(None);
 
 /// The host task's TID, 0 until it has taken its first sample.
 static HOST_TID: AtomicU32 = AtomicU32::new(0);
@@ -48,18 +48,20 @@ fn clock_ns() -> u64 {
 }
 
 #[cfg(not(feature = "kmodule"))]
-/// Chip on bus 1 / 0x40. `first_read_ns` is the clock right after the first successful register read, cleared before each poll, as the ring-3 host stamps it.
+/// The chip where its row puts it. `first_read_ns` is the clock right after the first successful register read, cleared before each poll, as the ring-3 host stamps it.
 struct KernelBus {
+    bus: u8,
+    addr: u8,
     first_read_ns: u64,
 }
 
 #[cfg(not(feature = "kmodule"))]
 impl Bus for KernelBus {
     fn write(&mut self, data: &[u8]) -> bool {
-        azos_drv_bus::i2c::i2c_write(INA219_BUS, INA219_ADDR, data) == 0
+        azos_drv_bus::i2c::i2c_write(self.bus, self.addr, data) == 0
     }
     fn read(&mut self, reg: u8, buf: &mut [u8]) -> bool {
-        let ok = azos_drv_bus::i2c::i2c_read(INA219_BUS, INA219_ADDR, reg, buf) == buf.len() as i32;
+        let ok = azos_drv_bus::i2c::i2c_read(self.bus, self.addr, reg, buf) == buf.len() as i32;
         if ok && self.first_read_ns == 0 {
             self.first_read_ns = clock_ns();
         }
@@ -77,9 +79,9 @@ pub struct KernelHost {
 
 #[cfg(not(feature = "kmodule"))]
 impl KernelHost {
-    /// Unconfigured; nothing published yet.
-    pub const fn new() -> Self {
-        KernelHost { chip: Ina219::new(), acq_ns: 0, bus: KernelBus { first_read_ns: 0 } }
+    /// For the chip at `addr` on `bus`. Unconfigured; nothing published yet.
+    pub const fn new((bus, addr): (u8, u8), cal: Calibration) -> Self {
+        KernelHost { chip: Ina219::new(cal), acq_ns: 0, bus: KernelBus { bus, addr, first_read_ns: 0 } }
     }
 
     /// One sample at `now_ticks`: configure a chip that has not accepted its configuration yet, then poll and publish.
@@ -95,7 +97,7 @@ impl KernelHost {
         if self.chip.sample_count() != before {
             self.acq_ns = self.bus.first_read_ns;
         }
-        STATE.publish(&mut STATE_TX.lock(), Published { chip: self.chip, acq_ns: self.acq_ns });
+        STATE.publish(&mut STATE_TX.lock(), Some(Published { chip: self.chip, acq_ns: self.acq_ns }));
         HOST_TID.store(tid, Ordering::Release);
         self.chip.is_initialized()
     }
@@ -164,7 +166,7 @@ impl PowerMon for KernelPowerMon {
 impl PowerMon for KernelPowerMon {
     fn read(&mut self) -> Out<Sample> {
         match published_module() {
-            Some(m) if m.len == m.rec.len() => Out::ok(Sample::new(&m.rec, 0, m.acq_ns)),
+            Some(m) if m.len == m.rec.len() => Out::ok(azos_devif::powermon::sample(&m.rec, m.acq_ns)),
             _ => Out::err(outcome::NOT_READY),
         }
     }
@@ -187,5 +189,5 @@ fn published() -> Option<Published> {
     if HOST_TID.load(Ordering::Acquire) == 0 {
         return None;
     }
-    Some(STATE.latest().1)
+    STATE.latest().1
 }

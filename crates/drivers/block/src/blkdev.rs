@@ -3,10 +3,14 @@
 //! Sector I/O for the board backend: NVMe or AHCI if PCI attached one before `init`, else virtio-blk (MSHC on VisionFive 2, SDHCI slot 0 on the K1). USB mass-storage is never bound here.
 //! [`Boot`] adds the real-time check, the write-back observers, and the chaos point.
 
-use azos_devif::block::{OWNER_KERNEL, OWNER_NONE};
+use azos_devif::block::{BlockRequest, OWNER_KERNEL, OWNER_NONE};
+use crate::data_disks;
+use crate::registry::Disk;
 use azos_drv_api::block::{
-    BlockData, BlockDev, BlockError, BlockOp, BlockReq, FlushError, Geometry, HwQueue, FLAG_FUA, FLAG_PREFLUSH,
+    BlockDev, BlockError, BlockOp, BlockReq, FlushError, Geometry, HwQueue, FLAG_FUA, FLAG_PREFLUSH, SECTOR_SHIFT,
 };
+#[cfg(any(feature = "starfive", feature = "spacemit"))]
+use azos_drv_api::block::BlockData;
 
 /// `$body` sees `$hw` as its own type, so each call the request layer makes is static.
 macro_rules! on_bound {
@@ -17,13 +21,17 @@ macro_rules! on_bound {
                 $body
             }
             #[cfg(feature = "nvme")]
-            crate::queue::Bound::Nvme => {
-                let $hw = &crate::nvme::NVME;
+            crate::queue::Bound::Nvme(c) => {
+                let $hw = c;
                 $body
             }
             #[cfg(feature = "ahci")]
             crate::queue::Bound::Ahci(c) => {
                 let $hw = c;
+                $body
+            }
+            crate::queue::Bound::Usb(d) => {
+                let $hw = d;
                 $body
             }
             #[cfg(not(target_os = "none"))]
@@ -41,15 +49,21 @@ pub struct Queued;
 
 #[cfg(not(any(feature = "starfive", feature = "spacemit")))]
 impl Queued {
+    /// virtio-blk comes after the PCI controllers. With a boot disk already bound it is asked whether it holds a copy, and becomes a data disk.
     #[inline]
     fn init(&self) -> Result<(), ()> {
-        if crate::queue::bound().is_some() {
-            return Ok(());
+        let taken = crate::queue::bound().is_some();
+        let function = azos_drv_virtio::virtio::blk::function();
+        let ask = crate::boot_part::worth_asking(function, taken);
+        if azos_drv_virtio::virtio::blk::init().is_ok() {
+            if ask && crate::boot_part::ask_queue(function, &azos_drv_virtio::virtio::blk::VIRTIO_BLK) {
+                // Refused: another device bound first and is the block device.
+                let _ = crate::queue::bind(crate::queue::Bound::VirtioBlk);
+            } else if taken {
+                data_disk(crate::queue::Bound::VirtioBlk);
+            }
         }
-        azos_drv_virtio::virtio::blk::init()?;
-        // Refused: another device bound first and is the block device.
-        let _ = crate::queue::bind(crate::queue::Bound::VirtioBlk);
-        Ok(())
+        if crate::queue::bound().is_some() { Ok(()) } else { Err(()) }
     }
 }
 
@@ -71,27 +85,10 @@ impl BlockDev for Queued {
     #[inline(never)]
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
         let Some(b) = crate::queue::bound() else {
-            return Err(if req.op == BlockOp::Discard { BlockError::Unsupported } else { BlockError::Io });
+            return Err(if req.op == BlockOp::Discard { BlockError::Unsupported } else { BlockError::NoDevice });
         };
         let owner = owner_now();
-        let done = on_bound!(b, hw => match (req.op, req.data) {
-            (BlockOp::Read, BlockData::Read(buf)) => crate::queue::read(hw, owner, req.sector, req.count, buf),
-            (BlockOp::Write, BlockData::Write(buf)) => {
-                crate::queue::write(hw, owner, req.sector, req.count, req.flags, buf)
-            }
-            (BlockOp::Flush, _) => crate::queue::flush(hw, owner),
-            (BlockOp::Discard, BlockData::Runs(runs)) => {
-                crate::queue::discard(hw, owner, req.sector, runs, azos_limits::BLK_DISCARD_BATCHED)
-            }
-            _ => return Err(BlockError::Invalid),
-        });
-        match done {
-            Ok(()) => Ok(()),
-            Err(crate::queue::Failure::Refused(azos_devif::outcome::UNSUPPORTED))
-            | Err(crate::queue::Failure::Ended(crate::queue::Outcome::Unsupported)) => Err(BlockError::Unsupported),
-            Err(crate::queue::Failure::Ended(crate::queue::Outcome::PreFlush)) => Err(BlockError::PreFlush),
-            Err(_) => Err(BlockError::Io),
-        }
+        on_bound!(b, hw => crate::queue::request(hw, owner, req))
     }
 
     #[inline]
@@ -292,14 +289,49 @@ fn backend() -> Backend {
     return if crate::dwmshc::attached() { Either::Mshc(DwMshc) } else { Either::Sdhci(Mmc) };
 }
 
-#[inline]
+/// Bring the boot disk up. `Err` when there is none: no disk, none with the partition the loader booted from, or two ([`crate::boot_part`]).
 pub fn init() -> Result<(), ()> {
-    backend().init()
+    let up = backend().init().is_ok();
+    // The request layer asked its devices before it bound one. An SD slot is asked here.
+    #[cfg(any(feature = "starfive", feature = "spacemit"))]
+    let up = up
+        && crate::boot_part::ask(None, backend().geometry().sectors, SECTOR_SHIFT, |lba, buf| {
+            backend().submit(BlockReq::read(lba, buf)).map_err(|_| ())
+        });
+    if crate::boot_part::settle(up) { Ok(()) } else { Err(()) }
 }
 
+/// `dev` is a disk, and not the boot disk: a data disk if its partitions have names and there is a place for it. `true` when it is.
+pub(crate) fn data_disk(dev: crate::queue::Bound) -> bool {
+    if !data_disks::room() {
+        return false;
+    }
+    match data_disks::add(dev) {
+        Ok(()) => true,
+        Err(e) => {
+            azos_records::kwarn!("[DISK] a disk beside the boot disk is not used: {:?}", e);
+            false
+        }
+    }
+}
+
+/// The driver has `dev` again. A no-op for the boot disk.
+pub fn data_disk_back(dev: crate::queue::Bound) {
+    if crate::queue::bound().is_some_and(|b| !b.same(dev)) {
+        data_disk(dev);
+    }
+}
+
+/// 0 with no boot disk.
 #[inline]
 pub fn capacity_sectors() -> u64 {
-    backend().geometry().sectors
+    if crate::boot_part::absent() { 0 } else { backend().geometry().sectors }
+}
+
+/// The device's logical block as a power of two of bytes. A transfer that cuts one costs a read of it, and a write of it too when it writes.
+#[inline(never)]
+pub fn block_shift() -> u8 {
+    crate::queue::bound().map_or(SECTOR_SHIFT, |b| on_bound!(b, hw => hw.caps().block_shift))
 }
 
 /// I/O errors since boot, the device's and injected ones (CHAOS point `disk-io`). Counted only with CHAOS built in.
@@ -384,6 +416,15 @@ pub fn rt_io_check(op: u8, sector: u64) -> Result<(), BlockError> {
     Ok(())
 }
 
+const fn rt_op(op: BlockOp) -> u8 {
+    match op {
+        BlockOp::Read => RT_OP_READ,
+        BlockOp::Write => RT_OP_WRITE,
+        BlockOp::Flush => RT_OP_FLUSH,
+        BlockOp::Discard => RT_OP_DISCARD,
+    }
+}
+
 /// The boot medium with the real-time check, the write-back observers, and the chaos point.
 /// `observed` tells the cache owner which sectors moved and writes a range back before a read. `quiet` is that owner, which may hold the cache lock.
 #[derive(Clone, Copy)]
@@ -410,15 +451,7 @@ impl BlockDev for Boot {
     #[inline]
     fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
         let (op, sector, count) = (req.op, req.sector, req.count);
-        rt_io_check(
-            match op {
-                BlockOp::Read => RT_OP_READ,
-                BlockOp::Write => RT_OP_WRITE,
-                BlockOp::Flush => RT_OP_FLUSH,
-                BlockOp::Discard => RT_OP_DISCARD,
-            },
-            sector,
-        )?;
+        rt_io_check(rt_op(op), sector)?;
         match op {
             BlockOp::Read => {
                 if self.observed {
@@ -533,53 +566,158 @@ pub fn set_write_observer(f: fn(u64, u32)) {
     crate::write_observer::set(f);
 }
 
-/// The device's read, with no chaos point, real-time check, or write-back observer. For the ring-3 disk syscalls, which do those themselves.
-#[inline]
-pub fn read_raw(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
-    backend().submit(BlockReq { count, ..BlockReq::read(sector, buf) }).map_err(|_| ())
+/// A data disk's answer. One that is dead is gone: its capabilities end.
+fn answer(disk: Disk, r: Result<(), BlockError>) -> Result<(), BlockError> {
+    if r == Err(BlockError::NoDevice) {
+        data_disks::gone(disk);
+    }
+    r
 }
 
-/// See [`read_raw`]. [`note_external_write`] reports the write.
-#[inline]
-pub fn write_raw(sector: u64, count: u32, buf: &[u8]) -> Result<(), ()> {
-    backend().submit(BlockReq { count, ..BlockReq::write(sector, buf) }).map_err(|_| ())
+/// The device's read, with no chaos point, real-time check, or write-back observer. For the ring-3 disk syscalls, which do those themselves.
+pub fn read_raw(disk: Disk, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
+    match disk {
+        Disk::Boot => backend().submit(BlockReq { count, ..BlockReq::read(sector, buf) }),
+        Disk::Data(n) => {
+            let (hw, q) = data_disks::at(n).ok_or(BlockError::NoDevice)?;
+            answer(disk, q.read(hw, owner_now(), sector, count, buf).map_err(BlockError::from))
+        }
+    }
+}
+
+/// See [`read_raw`]. [`note_external_write`] reports a write of the boot disk.
+pub fn write_raw(disk: Disk, sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
+    match disk {
+        Disk::Boot => backend().submit(BlockReq { count, ..BlockReq::write(sector, buf) }),
+        Disk::Data(n) => {
+            let (hw, q) = data_disks::at(n).ok_or(BlockError::NoDevice)?;
+            answer(disk, q.write(hw, owner_now(), sector, count, 0, buf).map_err(BlockError::from))
+        }
+    }
+}
+
+/// The disk under a partition the kernel itself uses: the boot disk behind its cache's observers, or a data disk, which has none.
+/// A data disk that was taken out answers `NoDevice` from then on, whatever is in its place.
+#[derive(Clone, Copy)]
+pub enum Medium {
+    Boot(Boot),
+    Data(data_disks::Life),
+}
+
+impl Medium {
+    /// `None` when the disk is not there.
+    pub fn of(disk: Disk) -> Option<Medium> {
+        match disk {
+            Disk::Boot => Some(Medium::Boot(Boot::observed())),
+            Disk::Data(n) => data_disks::hold(n).map(Medium::Data),
+        }
+    }
+
+    /// For sectors no filesystem's cache knows: [`Boot::quiet`].
+    pub fn quiet(disk: Disk) -> Option<Medium> {
+        Self::of(disk).map(|m| if let Medium::Boot(_) = m { Medium::Boot(Boot::quiet()) } else { m })
+    }
+}
+
+impl BlockDev for Medium {
+    fn geometry(&self) -> Geometry {
+        match self {
+            Medium::Boot(b) => b.geometry(),
+            Medium::Data(l) => data_disks::of(*l).map_or(Geometry { sectors: 0, fua: false }, |(hw, _)| {
+                let caps = hw.caps();
+                Geometry { sectors: caps.sectors, fua: azos_limits::BLK_FUA && caps.fua }
+            }),
+        }
+    }
+
+    fn medium_start(&self) -> Option<u64> {
+        if let Medium::Boot(b) = self { b.medium_start() } else { None }
+    }
+
+    fn disk_start(&self) -> Option<(u32, u64)> {
+        match self {
+            Medium::Boot(b) => b.disk_start(),
+            Medium::Data(l) => Some((l.number(), 0)),
+        }
+    }
+
+    fn submit(&mut self, req: BlockReq<'_>) -> Result<(), BlockError> {
+        let l = match self {
+            Medium::Boot(b) => return b.submit(req),
+            Medium::Data(l) => *l,
+        };
+        rt_io_check(rt_op(req.op), req.sector)?;
+        if req.op == BlockOp::Discard && !DISCARD {
+            return Err(BlockError::Unsupported);
+        }
+        let (hw, q) = data_disks::of(l).ok_or(BlockError::NoDevice)?;
+        let r = io(|| q.request(hw, owner_now(), req));
+        if r == Err(BlockError::NoDevice) {
+            data_disks::ended(l);
+        }
+        r
+    }
 }
 
 /// A raw transfer [`submit_raw`] queued. [`wait_raw`] takes it. The slot is held until then.
 #[derive(Clone, Copy, Debug)]
-pub struct RawTicket(crate::queue::Ticket);
+pub struct RawTicket {
+    disk: Disk,
+    t: crate::queue::Ticket,
+}
 
-/// Sectors one [`submit_raw`] carries at most. `None` when the boot disk is not behind the request layer: a raw transfer is [`read_raw`] / [`write_raw`].
+/// Sectors one [`submit_raw`] carries at most. `None` when the disk is not behind the request layer, or is gone: a raw transfer is [`read_raw`] / [`write_raw`].
 // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
-pub fn raw_max_sectors() -> Option<u32> {
-    crate::queue::bound().map(|b| on_bound!(b, hw => hw.caps().max_sectors))
+pub fn raw_max_sectors(disk: Disk) -> Option<u32> {
+    match disk {
+        Disk::Boot => crate::queue::bound().map(|b| on_bound!(b, hw => hw.caps().max_sectors)),
+        Disk::Data(n) => data_disks::at(n).map(|(hw, _)| hw.caps().max_sectors),
+    }
 }
 
 /// Queue a raw read (`write` false) or write and return at once: no register is touched and no task sleeps. [`wait_raw`] starts it.
-/// `within_ns` is the request's `deadline_ns`: 0, or the time from now in which the device must have started it.
-/// `Err` when the layer cannot take it (no queue, the hart's queue is full, or more sectors than one command). The caller falls back to [`read_raw`] / [`write_raw`].
+/// `start_by_ns` is on the monotonic clock, 0 for none: a request not started by then never starts, and its wait answers [`BlockError::Deadline`].
+/// `Err` when the layer cannot take it (no queue, the hart's queue is full, more sectors than one command, or a disk of larger logical blocks and a write or a run that cuts one). The caller falls back to [`read_raw`] / [`write_raw`].
 ///
 /// # Safety
 /// `buf` is `count * 512` bytes, valid and for a read untouched until [`wait_raw`] returns. The device never sees it: the queue copies through its own staging memory.
 // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
-pub unsafe fn submit_raw(owner: u32, write: bool, sector: u64, count: u32, within_ns: u64, buf: *mut u8) -> Result<RawTicket, ()> {
-    let b = crate::queue::bound().ok_or(())?;
-    on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, within_ns, buf)).map(RawTicket).map_err(|_| ())
+pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by_ns: u64) -> Result<RawTicket, ()> {
+    // A write of a larger block takes a claim, and may wait for it.
+    let t = match disk {
+        Disk::Boot if write && block_shift() != SECTOR_SHIFT => return Err(()),
+        Disk::Boot => {
+            let b = crate::queue::bound().ok_or(())?;
+            on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf, start_by_ns))
+        }
+        Disk::Data(n) => {
+            let (hw, q) = data_disks::at(n).ok_or(())?;
+            if write && hw.caps().block_shift != SECTOR_SHIFT {
+                return Err(());
+            }
+            q.enqueue_only(hw, &BlockRequest::rw(write, sector, count, owner), buf, if start_by_ns == 0 { u64::MAX } else { start_by_ns })
+        }
+    };
+    t.map(|t| RawTicket { disk, t }).map_err(|_| ())
 }
 
-/// Collect `t`, running the device until the request is over, and free its slot. `Err` when the device failed it.
+/// Collect `t`, running the device until the request is over, and free its slot.
 // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
-pub fn wait_raw(t: RawTicket) -> Result<(), ()> {
-    rt_io_check(RT_OP_WAIT, 0).map_err(|_| ())?;
-    let Some(b) = crate::queue::bound() else { return Err(()) };
-    io(|| match on_bound!(b, hw => crate::queue::wait(hw, t.0)) {
-        crate::queue::Outcome::Ok => Ok(()),
-        _ => Err(BlockError::Io),
+pub fn wait_raw(t: RawTicket) -> Result<(), BlockError> {
+    rt_io_check(RT_OP_WAIT, 0)?;
+    io(|| match t.disk {
+        Disk::Boot => {
+            let b = crate::queue::bound().ok_or(BlockError::NoDevice)?;
+            on_bound!(b, hw => crate::queue::wait(hw, t.t)).result()
+        }
+        Disk::Data(n) => {
+            let (hw, q) = data_disks::even_gone(n).ok_or(BlockError::NoDevice)?;
+            answer(t.disk, q.wait(hw, t.t).result())
+        }
     })
-    .map_err(|_| ())
 }
 
 /// Make every write that completed so far durable.
@@ -588,9 +726,12 @@ pub fn flush() -> Result<(), FlushError> {
     Boot::quiet().flush().map_err(FlushError::from)
 }
 
-/// After the filesystems are synced: flush the boot disk again (a write that went around them, the reserved tail or a raw partition), then shut the controller down where it has a shutdown (NVMe `CC.SHN`).
+/// After the filesystems are synced: flush the data disks, and the boot disk again (a write that went around them, the reserved tail or a raw partition), then shut the controller down where it has a shutdown (NVMe `CC.SHN`).
 /// One `[ORDERLY] disk:` line says what each answered. Bounded by the backend's command budget and `POWER_OFF_STEP_TIMEOUT_MS` (or the controller's RTD3E). Power-off continues either way.
 pub fn shutdown() {
+    if !data_disks::flush_all() {
+        azos_records::kerr!("[ORDERLY] a data disk was not flushed");
+    }
     let flush = match flush() {
         Ok(()) => "ok",
         Err(FlushError::Unsupported) => "unsupported (no cache control)",

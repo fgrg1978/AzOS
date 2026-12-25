@@ -68,8 +68,9 @@ describes the kernel.
   nanoseconds; the AzOS vDSO lane does the same (`libsys::vdso_now_ns`), not a value refreshed per tick.
 - **A TCG ratio does not predict hardware.** Traps, `sfence.vma` and translated-block invalidation are what
   TCG taxes most; the direction of a difference holds, its size is the emulator's.
-- **No thresholds.** Runs of one binary spread too far for a timing threshold to be anything but false reds.
-  The run asserts what survives the instrument (below); the numbers are printed for a person to read.
+- **No threshold on a time.** Runs of one binary spread too far for a timing threshold to be anything but false
+  reds. The comparison asserts what survives the instrument (below) and prints its numbers for a person to read;
+  the limits are on instruction counts ([The speed alarm](#the-speed-alarm)).
 
 ## Columns (riscv64)
 
@@ -93,7 +94,15 @@ What the run asserts, on the gate column (the product column's are printed):
 2. no lane reports a failure (`FAIL rc=`);
 3. every AzOS lane has a Linux number or a row in `justified_azos_only`, and a row whose lane Linux does
    measure, or that the gate column did not run, fails as stale;
-4. the gate kernel printed the `bench-minimal` line.
+4. the gate kernel printed the `bench-minimal` line;
+5. the product column measured `sensor-read-call` and `sensor-read-vdso`: the task that acquires the encoder is
+   one of those the gate kernel parks, so its column says it has no reading and gives no number.
+
+A kernel built to run the benchmark (cargo feature `vsbench-row`, which `bench-minimal` implies) declares the rows
+its lanes need whatever the volume's configuration lists: `VSSRV.ELF`, the server of the `ipc` lanes; page tables
+for the addresses the `mem` lanes go through; and room in `TOOLBOX.ELF` for the 100 KiB of arguments of
+`spawn-100KiB-argv` and `spawn-100KiB-pers`. The riscv64 boots run on the gate's hart (`tools/gate/qemu_rv.py`),
+which has Zkr: on QEMU's default one nothing credits the entropy pool and `getrandom-*` is refused.
 
 `tools/bench/vsbench_aarch64.sh` runs the same work on riscv64 and aarch64 AzOS in one invocation under
 `-smp 1 -icount shift=0,sleep=off`, with a Linux/aarch64 column when its image is configured.
@@ -134,8 +143,9 @@ environment.
 | `shell` | `spawn+wait`, `pipe-rw 64B`, `pipe+close`, `file-dup`, `file-ord 64B`, `tmp-ord 64B`, `cap-lookup` |
 | `disk` | `file-write`, `file-wr+fsync` |
 | `timer` | `timer-periodic 1ms`: wake-ups of a program-armed periodic sleep and how late each came; `periodic-1khz`: the same for a timer the kernel re-arms |
-| `net` | `nic-egress`, `udp-roundtrip` |
+| `net` | `nic-egress`; `net-pps-64` and `net-pps-1500`, the sustained rate of 64-byte and 1518-byte frames; `udp-roundtrip` |
 | `tcp` | `tcp-bulk-tx`, `tcp-bulk-rx`, against a peer on the host (`tools/bench/vsbench_tcp_peer.py`), in a boot of their own (`VSBENCH_TCP`) |
+| `nicq` | `nicq-tx-pps`, `nicq-rx-pps`: 64-byte frames through a NIC queue the program holds (`Cap<NicQueue>`; `AF_XDP` in copy mode on Linux), in a boot with a second NIC (`tools/bench/vsbench_nicq.sh`) whose other end is `tools/bench/vsbench_l2_source.py`; the receive lane gives no number when the guest lost nothing, for then it measured the source; only when named |
 | `switch` | `switch-loaded`, `ctxsw-loaded` |
 | `chain` | `pipe-chain-3` |
 | `scale` | system calls on several harts at once; only when named, and meaningful only at `-smp 4` |
@@ -235,6 +245,43 @@ per second and 10 % of the Linux rate, and either side missing, `unavailable`, w
 count of 0 fails too. `vsbench_compare.sh` runs it for both AzOS columns, `vsbench_aarch64.sh` for aarch64
 and `vsbench_x86_64.sh` for x86_64, whenever `idle` is named; each adds the window to its boot wait. Run it
 alone (`VSBENCH_LANES=idle`) so no other section leaves anything behind.
+
+## The speed alarm
+
+`tools/bench/vsbench_alarm.sh check riscv64 aarch64 x86_64` boots the gate kernel of each ISA on its pinned robot
+configuration under `-smp 1 -icount shift=0,sleep=off`, where a nanosecond is an instruction, and
+`tools/bench/bench_alarm.py` holds each lane to its line of `tools/bench/base/<isa>.tsv` (lane, metric, value, the
+commit it was measured on, why it moved). The value is the lane's `instr/op`, or its `ns/op` when it printed no count
+and does not wait. Host load does not reach either number.
+
+| Lane | Red above the base by |
+|---|---|
+| up to 100,000 instructions | 1 %, at least 3 instructions |
+| longer | 0.5 % |
+| `cap-lookup`, `recv-call`: the use of a handle already open | 4 instructions |
+| `file-read-1m` | 0.1 % |
+| `file-write 4K`, `switch-loaded`, `ctxsw-loaded`, `hackbench -T -p`: the disk or the scheduler's choice moves the work | 5 % |
+| context switches per operation (`ipc-roundtrip`, `pipe-pingpong`) | one more |
+
+Also red: a lane of the base that gave no number, a lane with no base, a `FAIL rc=` line, and a lane that became
+over 2 % cheaper (over its limit, where that is wider) until the gain is recorded. A smaller move is printed. Not
+judged: lateness (`timer-*`, `periodic-*`, `sched-wake`, `cyclic-load`), `file-wr+fsync`, which has the host's disk in
+its time and no count, and the network lanes, which `tools/bench/net_lane_gate.py` holds. What a count cannot show is
+left to a board: caches, TLB, barriers, contention.
+
+```sh
+bash tools/bench/vsbench_alarm.sh boot riscv64 aarch64      # the logs, on the tree that is to be the reference
+python3 tools/bench/bench_alarm.py record riscv64 --commit <sha> --reason "<why>" <log>
+python3 tools/bench/bench_alarm.py diff riscv64 <log of the base> <log of the branch>
+```
+
+`record` moves only the lines `check` calls red, so a series of small losses is measured against the first value and
+not the last. `diff` judges two runs without the base file: a branch against the tree it was cut from. Its red lanes
+are the slower ones and those the branch lost.
+
+`tools/bench/vsbench_alarm.sh canary <isa>` builds the kernel with `bench-slow-canary`, which turns a short loop at the
+start of every system call: `syscall-floor`, `clock [call]` and `ipc-roundtrip` must be over their limit and
+`clock [rdtm]` and `clock [vdso]`, which do not enter the kernel, must not. The gate runs both, per ISA.
 
 ## Running it
 

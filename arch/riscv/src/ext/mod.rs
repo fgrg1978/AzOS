@@ -20,9 +20,15 @@ pub mod napot;
 /// field widths (Kconfig `RV_SSQOSID`).
 pub mod ssqosid;
 
+/// IPIs and remote fences as messages to the interrupt files (Kconfig `RV_IPI_IMSIC`).
+pub mod ipi;
+
 /// Partition allocation (CBQRI capacity controllers, Kconfig `RV_CBQRI`) and
 /// time protection, behind `Cpu::qos_controller` and `Cpu::time_protect`.
 pub mod qos;
+
+/// Which `e_flags` of a ring-3 image this machine runs.
+pub mod user_isa;
 
 /// `senvcfg`: which parts of the hart environment U-mode may use (cache-block
 /// instructions, pointer masking), the trap-safe probe, and the per-hart

@@ -3,6 +3,7 @@
 //! ID registers first, MIDR tables only where no bit exists, then firmware. Each core is judged from its own registers.
 
 use azos_arch_api::isa::ExtPolicy;
+use azos_arch_api::vuln::{refusal, Label, Refusal};
 
 /// `ID_AA64*` field at `shift` (4 bits).
 const fn field(reg: u64, shift: u32) -> u64 {
@@ -14,6 +15,8 @@ pub const IMPL_BRCM: u8 = 0x42;
 pub const IMPL_HISI: u8 = 0x48;
 pub const IMPL_QCOM: u8 = 0x51;
 pub const IMPL_AMPERE: u8 = 0xC0;
+pub const IMPL_CAVIUM: u8 = 0x43;
+pub const IMPL_NVIDIA: u8 = 0x4E;
 
 pub const A35: u16 = 0xD04;
 pub const A53: u16 = 0xD03;
@@ -50,6 +53,28 @@ pub const KRYO_4XX_SILVER: u16 = 0x805;
 pub const TSV110: u16 = 0xD01;
 pub const HIP09: u16 = 0xD02;
 pub const AMPERE1: u16 = 0xAC3;
+pub const KRYO_2XX_GOLD: u16 = 0x800;
+pub const THUNDERX2: u16 = 0x0AF;
+pub const BRCM_VULCAN: u16 = 0x516;
+pub const CARMEL: u16 = 0x004;
+
+/// Cores that never form an address from a load the privilege check refuses (Linux `kpti_safe_list`).
+const fn meltdown_safe(implementer: u8, part: u16) -> bool {
+    matches!(
+        (implementer, part),
+        (IMPL_ARM, A35 | A53 | A55 | A57 | A72 | A73)
+            | (IMPL_BRCM, BRAHMA_B53 | BRCM_VULCAN)
+            | (IMPL_CAVIUM, THUNDERX2)
+            | (IMPL_HISI, TSV110)
+            | (IMPL_NVIDIA, CARMEL)
+            | (IMPL_QCOM, KRYO_2XX_GOLD | KRYO_2XX_SILVER | KRYO_3XX_SILVER | KRYO_4XX_SILVER)
+    )
+}
+
+/// The one Arm core of the Arm notice for variant 3 (CVE-2017-5754).
+const fn meltdown_affected(implementer: u8, part: u16) -> bool {
+    implementer == IMPL_ARM && part == A75
+}
 
 /// In-order Arm cores that are affected by neither Spectre v2 nor v4.
 const IN_ORDER: [u16; 4] = [A35, A53, A55, A510];
@@ -202,6 +227,11 @@ impl Probe {
         field(self.pfr0, 56) >= 3
     }
 
+    /// CSV3 [63:60]: a load that faults on its permission feeds no later access, under speculation too.
+    pub const fn csv3(&self) -> bool {
+        field(self.pfr0, 60) >= 1
+    }
+
     const fn in_order(&self) -> bool {
         in_order(self.implementer, self.part)
     }
@@ -216,6 +246,7 @@ pub struct Policies {
     pub spectre_v2: ExtPolicy,
     pub ssb: ExtPolicy,
     pub bhb: ExtPolicy,
+    pub meltdown: ExtPolicy,
     /// Kconfig `A64_MIT_BHB_SAFE_MIDR`: MIDR_EL1 implementer (bits 31:24) and part number (15:4) of a
     /// core the deployment declares not affected by BHB; 0 declares none.
     pub bhb_safe_midr: u32,
@@ -262,30 +293,28 @@ const fn bhb_firmware_only(implementer: u8, part: u16) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Verdict {
-    /// Choice `n`: not looked at, nothing done.
-    Off,
-    /// The core is not exposed (a register bit, a safe-core list or the firmware says so).
-    NotAffected,
+pub enum Method {
     /// The core protects itself (CSV2, ECBHB).
     Hardware,
     /// The kernel closed it ([`apply_this_cpu`]).
-    Mitigated,
-    /// Exposed. Nothing in the tree closes it.
-    Vulnerable(&'static str),
+    Kernel,
 }
 
-impl Verdict {
-    pub const fn label(self) -> &'static str {
+impl Label for Method {
+    fn label(self) -> &'static str {
         match self {
-            Verdict::Off => "n",
-            Verdict::NotAffected => "not-affected",
-            Verdict::Hardware => "hardware",
-            Verdict::Mitigated => "mitigated",
-            Verdict::Vulnerable(_) => "vulnerable",
+            Method::Hardware => "hardware",
+            Method::Kernel => "mitigated",
         }
     }
 }
+
+pub type Verdict = azos_arch_api::vuln::Verdict<Method>;
+
+pub const NOT_AFFECTED: Verdict = Verdict::NotAffected("a register bit, a safe-core list or the firmware says so");
+const HARDWARE: Verdict = Verdict::Mitigated(Method::Hardware);
+const CLOSED: Verdict = Verdict::Mitigated(Method::Kernel);
+const GUESSED: Verdict = Verdict::Unknown("a core on no list without ARCH_WORKAROUND_3: its loop count is a guess, the largest one");
 
 /// The verdicts, and what [`apply_this_cpu`] does about them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -293,73 +322,53 @@ pub struct Report {
     pub spectre_v2: Verdict,
     pub ssb: Verdict,
     pub bhb: Verdict,
+    /// Nothing in the tree unmaps the kernel from EL0: an affected core stays open.
+    pub meltdown: Verdict,
     pub bhb_clear: BhbClear,
     /// Clear `PSTATE.SSBS` on this CPU.
     pub clear_ssbs: bool,
     /// Call `SMCCC_ARCH_WORKAROUND_2(1)` on this CPU.
     pub fw_ssbd: bool,
-}
-
-/// The first `require`d choice whose verdict is `Vulnerable`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Refusal {
-    pub name: &'static str,
-    pub symbol: &'static str,
-    pub why: &'static str,
+    /// Call `SMCCC_ARCH_WORKAROUND_1` on every entry from EL0 and every guest exit.
+    /// False where WORKAROUND_3 already runs there: TF-A invalidates the same predictor for both.
+    pub fw_v2: bool,
 }
 
 impl Report {
     /// The verdicts with their boot-line names, in print order.
-    pub fn rows(&self) -> [(&'static str, Verdict); 3] {
-        [("spectre_v2", self.spectre_v2), ("ssb", self.ssb), ("bhb", self.bhb)]
+    pub fn rows(&self) -> [(&'static str, Verdict); 4] {
+        [("spectre_v2", self.spectre_v2), ("ssb", self.ssb), ("bhb", self.bhb), ("meltdown", self.meltdown)]
     }
 
     /// A `require`d choice the core leaves vulnerable.
     pub fn refusal(&self, p: &Policies) -> Option<Refusal> {
-        let checks: [(&'static str, &'static str, ExtPolicy, Verdict); 3] = [
+        refusal([
             ("spectre_v2", "A64_MIT_SPECTRE_V2", p.spectre_v2, self.spectre_v2),
             ("ssb", "A64_MIT_SSB", p.ssb, self.ssb),
             ("bhb", "A64_MIT_BHB", p.bhb, self.bhb),
-        ];
-        checks.into_iter().find_map(|(name, symbol, pol, v)| match v {
-            Verdict::Vulnerable(why) if pol == ExtPolicy::Require => Some(Refusal { name, symbol, why }),
-            _ => None,
-        })
+            ("meltdown", "A64_MIT_MELTDOWN", p.meltdown, self.meltdown),
+        ])
     }
 }
 
 /// Pure. Depends only on `pr` and `pol`.
 pub const fn decide(pr: &Probe, pol: &Policies) -> Report {
     let ordered = pr.in_order();
-    let spectre_v2 = match pol.spectre_v2 {
-        ExtPolicy::Never => Verdict::Off,
-        _ => {
-            if pr.csv2() {
-                Verdict::Hardware
-            } else if ordered || matches!(pr.fw.wa1, FwState::NotRequired) {
-                Verdict::NotAffected
-            } else if matches!(pr.fw.wa1, FwState::Offered) {
-                Verdict::Vulnerable("no CSV2; the firmware offers ARCH_WORKAROUND_1 but the call at EL0 entry is not wired")
-            } else {
-                Verdict::Vulnerable("no CSV2 and no ARCH_WORKAROUND_1 from the firmware")
-            }
-        }
-    };
     let mut clear_ssbs = false;
     let mut fw_ssbd = false;
     let ssb = match pol.ssb {
         ExtPolicy::Never => Verdict::Off,
         _ => {
             if ordered {
-                Verdict::NotAffected
+                NOT_AFFECTED
             } else if pr.ssbs() {
                 clear_ssbs = true;
-                Verdict::Mitigated
+                CLOSED
             } else if matches!(pr.fw.wa2, FwState::Offered) {
                 fw_ssbd = true;
-                Verdict::Mitigated
+                CLOSED
             } else if matches!(pr.fw.wa2, FwState::NotRequired) {
-                Verdict::NotAffected
+                NOT_AFFECTED
             } else {
                 Verdict::Vulnerable("no FEAT_SSBS and no ARCH_WORKAROUND_2 from the firmware")
             }
@@ -369,30 +378,56 @@ pub const fn decide(pr: &Probe, pol: &Policies) -> Report {
         ExtPolicy::Never => (Verdict::Off, BhbClear::None),
         _ => {
             if pr.bhb_safe() || pol.bhb_declared_safe(pr) {
-                (Verdict::NotAffected, BhbClear::None)
+                (NOT_AFFECTED, BhbClear::None)
             } else if pr.ecbhb() {
-                (Verdict::Hardware, BhbClear::None)
+                (HARDWARE, BhbClear::None)
             } else if pr.clrbhb() {
-                (Verdict::Mitigated, BhbClear::Insn)
+                (CLOSED, BhbClear::Insn)
             } else {
                 match bhb_loop(pr.implementer, pr.part) {
-                    0 if matches!(pr.fw.wa3, FwState::Offered) => (Verdict::Mitigated, BhbClear::Fw),
+                    0 if matches!(pr.fw.wa3, FwState::Offered) => (CLOSED, BhbClear::Fw),
                     // A firmware "not required" is no proof: TF-A answers WORKAROUND_3 from its Spectre v2 table when it has no BHB entry.
                     0 if bhb_firmware_only(pr.implementer, pr.part) => (
                         Verdict::Vulnerable("only the firmware's ARCH_WORKAROUND_3 clears this core's predictor, and it offers none"),
                         BhbClear::None,
                     ),
-                    0 if matches!(pol.bhb, ExtPolicy::Require) => (
-                        Verdict::Vulnerable("a core on no list without ARCH_WORKAROUND_3: its loop count is a guess, the largest one"),
-                        BhbClear::Loop(BHB_LOOP_MAX),
-                    ),
-                    0 => (Verdict::Mitigated, BhbClear::Loop(BHB_LOOP_MAX)),
-                    k => (Verdict::Mitigated, BhbClear::Loop(k)),
+                    0 => (GUESSED, BhbClear::Loop(BHB_LOOP_MAX)),
+                    k => (CLOSED, BhbClear::Loop(k)),
                 }
             }
         }
     };
-    Report { spectre_v2, ssb, bhb, bhb_clear, clear_ssbs, fw_ssbd }
+    // A core with CSV2 = 1 never asks: its firmware's WORKAROUND_1 does nothing, so a call would only claim a flush.
+    let (spectre_v2, fw_v2) = match pol.spectre_v2 {
+        ExtPolicy::Never => (Verdict::Off, false),
+        _ => {
+            if pr.csv2() {
+                (HARDWARE, false)
+            } else if ordered || matches!(pr.fw.wa1, FwState::NotRequired) {
+                (NOT_AFFECTED, false)
+            } else if matches!(pr.fw.wa1, FwState::Offered) {
+                (CLOSED, !matches!(bhb_clear, BhbClear::Fw))
+            } else {
+                (Verdict::Vulnerable("no CSV2 and no ARCH_WORKAROUND_1 from the firmware"), false)
+            }
+        }
+    };
+    Report { spectre_v2, ssb, bhb, meltdown: meltdown(pr, pol.meltdown), bhb_clear, clear_ssbs, fw_ssbd, fw_v2 }
+}
+
+/// The register bit first, then the lists; a core on neither is not known to be safe.
+pub const fn meltdown(pr: &Probe, pol: ExtPolicy) -> Verdict {
+    if matches!(pol, ExtPolicy::Never) {
+        Verdict::Off
+    } else if pr.csv3() {
+        Verdict::NotAffected("ID_AA64PFR0_EL1.CSV3")
+    } else if meltdown_affected(pr.implementer, pr.part) {
+        Verdict::Vulnerable("EL0 reads kernel memory under speculation and the kernel stays mapped at EL0")
+    } else if meltdown_safe(pr.implementer, pr.part) {
+        Verdict::NotAffected("a core on the safe list")
+    } else {
+        Verdict::Unknown("no CSV3 and a core on no list")
+    }
 }
 
 /// Count the `_vectors_bhb_loop` entries use: the largest any online CPU needs.
@@ -404,6 +439,8 @@ pub static AZOS_BHB_K: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomi
 /// `hv::world::Block::bhb`, the clear a guest exit to EL2 runs: the loop count in bits 7:0, or one of these.
 pub const GUEST_EXIT_CLRBHB: u64 = 1 << 8;
 pub const GUEST_EXIT_SMC_WA3: u64 = 1 << 9;
+/// Before the clear above, not instead of it.
+pub const GUEST_EXIT_SMC_WA1: u64 = 1 << 10;
 pub const GUEST_EXIT_LOOP_MASK: u64 = 0xff;
 
 impl BhbClear {
@@ -419,17 +456,28 @@ impl BhbClear {
     }
 }
 
+/// [`BhbClear::guest_exit_word`] with the Spectre v2 call where `fw_v2` asks for it. `None` when EL2 cannot run both.
+pub const fn guest_exit_word_with(c: BhbClear, fw_v2: bool, conduit_smc: bool, k: u64) -> Option<u64> {
+    match c.guest_exit_word(conduit_smc, k) {
+        Some(w) if fw_v2 && conduit_smc => Some(w | GUEST_EXIT_SMC_WA1),
+        Some(_) if fw_v2 => None,
+        w => w,
+    }
+}
+
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 const GUEST_EXIT_UNSET: u8 = 0;
+#[cfg(all(target_arch = "aarch64", target_os = "none"))]
+const GUEST_EXIT_FW_V2: u8 = 1 << 7;
 
-/// Each CPU's clear as its EL1 vectors run it, in `BhbClear` order from 1.
+/// Each CPU's clear as its EL1 vectors run it, in `BhbClear` order from 1, with `GUEST_EXIT_FW_V2`.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 static GUEST_EXIT: [core::sync::atomic::AtomicU8; azos_arch_api::tlb_gen::HARTS] =
     [const { core::sync::atomic::AtomicU8::new(GUEST_EXIT_UNSET) }; azos_arch_api::tlb_gen::HARTS];
 
 /// Run on the CPU itself, after it raised `AZOS_BHB_K` for its own loop.
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
-pub fn record_this_cpu(c: BhbClear) {
+pub fn record_this_cpu(c: BhbClear, fw_v2: bool) {
     let code = match c {
         BhbClear::None => 1,
         BhbClear::Insn => 2,
@@ -437,7 +485,7 @@ pub fn record_this_cpu(c: BhbClear) {
         BhbClear::Fw => 4,
     };
     if let Some(slot) = GUEST_EXIT.get(crate::cpu::hart_id()) {
-        slot.store(code, core::sync::atomic::Ordering::Release);
+        slot.store(code | if fw_v2 { GUEST_EXIT_FW_V2 } else { 0 }, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -445,7 +493,8 @@ pub fn record_this_cpu(c: BhbClear) {
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 pub fn guest_exit_word() -> Option<u64> {
     use core::sync::atomic::Ordering;
-    let c = match GUEST_EXIT.get(crate::cpu::hart_id())?.load(Ordering::Acquire) {
+    let code = GUEST_EXIT.get(crate::cpu::hart_id())?.load(Ordering::Acquire);
+    let c = match code & !GUEST_EXIT_FW_V2 {
         1 => BhbClear::None,
         2 => BhbClear::Insn,
         3 => BhbClear::Loop(0),
@@ -453,7 +502,7 @@ pub fn guest_exit_word() -> Option<u64> {
         _ => return None,
     };
     let smc = crate::firmware::conduit() == crate::firmware::Conduit::Smc;
-    c.guest_exit_word(smc, AZOS_BHB_K.load(Ordering::Acquire))
+    guest_exit_word_with(c, code & GUEST_EXIT_FW_V2 != 0, smc, AZOS_BHB_K.load(Ordering::Acquire))
 }
 
 /// `SCTLR_EL1.DSSBS` (bit 44): the `PSTATE.SSBS` an exception to EL1 starts with.
@@ -546,6 +595,7 @@ pub fn policies() -> Policies {
         spectre_v2: p::MIT_SPECTRE_V2,
         ssb: p::MIT_SSB,
         bhb: p::MIT_BHB,
+        meltdown: p::MIT_MELTDOWN,
         bhb_safe_midr: azos_limits::A64_MIT_BHB_SAFE_MIDR as u32,
     }
 }
@@ -560,9 +610,18 @@ mod guest_exit {
         assert_eq!(BhbClear::Insn.guest_exit_word(false, 0), Some(GUEST_EXIT_CLRBHB));
         assert_eq!(BhbClear::Loop(8).guest_exit_word(false, 24), Some(24), "the largest count of the online CPUs");
         assert_eq!(BhbClear::Fw.guest_exit_word(true, 0), Some(GUEST_EXIT_SMC_WA3));
-        let bits = [GUEST_EXIT_CLRBHB, GUEST_EXIT_SMC_WA3, GUEST_EXIT_LOOP_MASK];
+        let bits = [GUEST_EXIT_CLRBHB, GUEST_EXIT_SMC_WA3, GUEST_EXIT_SMC_WA1, GUEST_EXIT_LOOP_MASK];
         assert!(bits.iter().all(|b| bits.iter().filter(|o| *o & b != 0).count() == 1), "the fields overlap");
         assert!(BHB_LOOP_MAX as u64 <= GUEST_EXIT_LOOP_MASK);
+    }
+
+    #[test]
+    fn guest_exit_calls_and_clears() {
+        assert_eq!(guest_exit_word_with(BhbClear::Loop(8), true, true, 8), Some(GUEST_EXIT_SMC_WA1 | 8));
+        assert_eq!(guest_exit_word_with(BhbClear::None, true, true, 0), Some(GUEST_EXIT_SMC_WA1));
+        assert_eq!(guest_exit_word_with(BhbClear::Loop(8), false, false, 8), Some(8));
+        assert_eq!(guest_exit_word_with(BhbClear::Loop(8), true, false, 8), None, "no EL3 behind an HVC conduit");
+        assert_eq!(guest_exit_word_with(BhbClear::Loop(24), true, true, 8), None, "the clear is refused first");
     }
 
     #[test]

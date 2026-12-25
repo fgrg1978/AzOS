@@ -23,6 +23,14 @@ escape-canary = []
 hole-walk-canary = []
 #   symlink-blocks-canary: a block-mapped symlink under 60 bytes is read as a fast one
 symlink-blocks-canary = []
+#   jbd2-revoke-ignored-canary: a revoked block is read from its old copy
+#   jbd2-uncommitted-canary: a transaction whose commit block is missing is replayed
+#   jbd2-copy-csum-canary: a copy in the log is not checked against its tag
+#   jbd2-damage-is-end-canary: a damaged transaction in the middle ends the log
+jbd2-revoke-ignored-canary = []
+jbd2-uncommitted-canary = []
+jbd2-copy-csum-canary = []
+jbd2-damage-is-end-canary = []
 
 [dependencies]
 azos_common = { path = "../../../crates/core/common" }

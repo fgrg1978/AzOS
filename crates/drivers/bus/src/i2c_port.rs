@@ -56,4 +56,14 @@ impl azos_devif::I2c for I2cPort {
     fn detect(&mut self) -> Out<u32> {
         Out::ok(u32::from(i2c_detect(self.bus, self.addr)))
     }
+
+    /// A caller in the kernel holds no memory object: it has [`crate::i2c::i2c_transfer`] over its own slices.
+    fn transfer(&mut self, _send: u32, _len: u32, _buf: azos_devif::Cap<i2c::TransferBuf>) -> Out<u32> {
+        Out::err(outcome::UNSUPPORTED)
+    }
+
+    /// The kernel's own drivers are given their row by the boot (`kernel/src/boot/sensors.rs`), not by the bus.
+    fn row(&mut self) -> Out<i2c::Row> {
+        Out::err(outcome::NO_RESOURCE)
+    }
 }

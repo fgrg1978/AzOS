@@ -190,6 +190,20 @@ fn route_binds_requester_and_index() {
     assert_eq!(unit.intr_route(0x30, 0x43, 1).unwrap().address, ir::msi_address(0), "the freed index is reused");
 }
 
+/// **Mutation.** Cut the requester id to 16 bits: `1:03.0` gets an entry that `0:03.0` can raise, red.
+#[test]
+fn other_segments_are_refused() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let (mut unit, _, mem) = up(&events);
+    let table = mem.page(3);
+    for rid in [0x1_0018, 0xffff_0018, u32::MAX] {
+        let Err(IommuError::Unsupported(why)) = unit.intr_route(rid, 0x41, 3) else { panic!("{rid:#x} got an entry") };
+        assert!(why.contains("segment"), "{why}");
+    }
+    assert_eq!([read64(table, 0), read64(table, 1)], [0, 0], "no entry was written");
+    assert_eq!(unit.intr_route(0xffff, 0x41, 3).unwrap().address, ir::msi_address(0), "nor one spent");
+}
+
 #[test]
 fn routes_run_out() {
     let events = Arc::new(Mutex::new(vec![]));

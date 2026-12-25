@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Wire fields follow NVMe 1.4 and must be testable without MMIO or DMA access.
-//! The driver accepts only 512-byte blocks.
+//! The driver accepts logical blocks of 512 bytes to 4 KiB, without metadata.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -67,6 +67,8 @@ pub struct Cap {
     pub nvm_command_set: bool,
     pub mps_min_shift: u32,
     pub mps_max_shift: u32,
+    /// `AMS` bit 17: Weighted Round Robin with Urgent Priority Class.
+    pub weighted: bool,
 }
 
 pub fn decode_cap(cap: u64) -> Cap {
@@ -78,6 +80,7 @@ pub fn decode_cap(cap: u64) -> Cap {
         nvm_command_set: cap >> 37 & 1 != 0,
         mps_min_shift: 12 + (cap >> 48 & 0xf) as u32,
         mps_max_shift: 12 + (cap >> 52 & 0xf) as u32,
+        weighted: cap >> 17 & 1 != 0,
     }
 }
 
@@ -85,6 +88,9 @@ pub fn decode_cap(cap: u64) -> Cap {
 pub const fn cc_enable() -> u32 {
     CC_EN | (SQES_LOG2 << 16) | (CQES_LOG2 << 20)
 }
+
+/// `CC.AMS` (bits 13:11) = 001b: an urgent submission queue is served before any other. Only for a controller with [`Cap::weighted`].
+pub const CC_AMS_WEIGHTED: u32 = 1 << 11;
 
 /// Both counts 2..=4096; the fields are 0-based.
 pub const fn aqa(sq_entries: u32, cq_entries: u32) -> u32 {
@@ -163,6 +169,10 @@ impl Cqe {
     pub const fn do_not_retry(&self) -> bool {
         self.dw3 >> 31 & 1 != 0
     }
+    /// It failed, and the controller does not say that the same command would fail again.
+    pub const fn may_retry(&self) -> bool {
+        !self.is_success() && (!self.do_not_retry() || cfg!(feature = "canary-dnr-ignored"))
+    }
 }
 
 pub const fn cqe_is_new(cqe: &Cqe, phase: bool) -> bool {
@@ -178,10 +188,15 @@ pub const fn status_code(status: u16) -> u8 {
 
 pub const OP_ADMIN_DELETE_SQ: u8 = 0x00;
 pub const OP_ADMIN_CREATE_SQ: u8 = 0x01;
+pub const OP_ADMIN_GET_LOG: u8 = 0x02;
 pub const OP_ADMIN_DELETE_CQ: u8 = 0x04;
 pub const OP_ADMIN_CREATE_CQ: u8 = 0x05;
 pub const OP_ADMIN_IDENTIFY: u8 = 0x06;
+pub const OP_ADMIN_ABORT: u8 = 0x08;
 pub const OP_ADMIN_SET_FEATURES: u8 = 0x09;
+/// The two that destroy data. [`EraseSet::own_erase`] says which one of them a disk may be sent.
+pub const OP_ADMIN_FORMAT: u8 = 0x80;
+pub const OP_ADMIN_SANITIZE: u8 = 0x84;
 pub const OP_NVM_FLUSH: u8 = 0x00;
 pub const OP_NVM_WRITE: u8 = 0x01;
 pub const OP_NVM_READ: u8 = 0x02;
@@ -190,7 +205,17 @@ pub const OP_NVM_DSM: u8 = 0x09;
 
 pub const CNS_NAMESPACE: u8 = 0x00;
 pub const CNS_CONTROLLER: u8 = 0x01;
+/// Active namespace IDs above the one asked, ascending, zero-filled.
+pub const CNS_ACTIVE_NAMESPACES: u8 = 0x02;
+/// The same of every namespace of the NVM subsystem, attached to a controller or not.
+pub const CNS_ALLOCATED_NAMESPACES: u8 = 0x10;
+/// Sanitize Status.
+pub const LID_SANITIZE: u8 = 0x81;
+/// `VS` of the first version with [`CNS_ACTIVE_NAMESPACES`] (1.1).
+pub const VS_1_1: u32 = 0x0001_0100;
 pub const FID_NUMBER_OF_QUEUES: u8 = 0x07;
+/// Autonomous Power State Transition.
+pub const FID_POWER_TRANSITIONS: u8 = 0x0c;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sqe(pub [u32; 16]);
@@ -246,6 +271,15 @@ pub const fn identify(cid: u16, nsid: u32, cns: u8, prp1: u64) -> Sqe {
     s
 }
 
+/// The controller goes from an idle power state to the one `table_pa` names for it: [`power_transitions`] as bytes.
+pub const fn set_power_transitions(cid: u16, table_pa: u64) -> Sqe {
+    let mut s = Sqe::base(OP_ADMIN_SET_FEATURES, cid, 0).prps(table_pa, 0);
+    s.0[10] = FID_POWER_TRANSITIONS as u32;
+    // CDW11 bit 0: APSTE.
+    s.0[11] = 1;
+    s
+}
+
 /// Counts, not 0-based; the field is.
 pub const fn set_number_of_queues(cid: u16, sq: u16, cq: u16) -> Sqe {
     let mut s = Sqe::base(OP_ADMIN_SET_FEATURES, cid, 0);
@@ -271,6 +305,21 @@ pub const fn create_io_sq(cid: u16, qid: u16, entries: u16, queue_pa: u64, cqid:
     s
 }
 
+/// `QPRIO` of an I/O submission queue, read by the controller only under [`CC_AMS_WEIGHTED`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueuePriority {
+    Urgent = 0,
+    Medium = 2,
+}
+
+impl Sqe {
+    /// A Create I/O Submission Queue with `p` in CDW11 bits 2:1.
+    pub const fn at_priority(mut self, p: QueuePriority) -> Sqe {
+        self.0[11] |= (p as u32) << 1;
+        self
+    }
+}
+
 pub const fn delete_io_sq(cid: u16, qid: u16) -> Sqe {
     let mut s = Sqe::base(OP_ADMIN_DELETE_SQ, cid, 0);
     s.0[10] = qid as u32;
@@ -281,6 +330,76 @@ pub const fn delete_io_cq(cid: u16, qid: u16) -> Sqe {
     let mut s = Sqe::base(OP_ADMIN_DELETE_CQ, cid, 0);
     s.0[10] = qid as u32;
     s
+}
+
+/// Ask the controller to give up command `target` of submission queue `sqid`. Best effort: that command still ends with a completion of its own, and only then is it over.
+pub const fn abort(cid: u16, sqid: u16, target: u16) -> Sqe {
+    let mut s = Sqe::base(OP_ADMIN_ABORT, cid, 0);
+    s.0[10] = sqid as u32 | (target as u32) << 16;
+    s
+}
+
+/// The first `bytes` (a multiple of 4) of log page `lid`, into the page at `page_pa`.
+pub const fn get_log(cid: u16, lid: u8, bytes: u32, page_pa: u64) -> Sqe {
+    let mut s = Sqe::base(OP_ADMIN_GET_LOG, cid, u32::MAX).prps(page_pa, 0);
+    // CDW10: LID (7:0), dwords, 0-based (31:16).
+    s.0[10] = lid as u32 | (bytes / 4 - 1) << 16;
+    s
+}
+
+/// What the controller does to everything in its NVM subsystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SanitizeHow {
+    Blocks = 2,
+    /// The key of what is stored is replaced.
+    Key = 4,
+}
+
+/// It ends at once, and the controller goes on by itself: [`sanitize_state`] says how far. With AUSE, so that one that fails can be left
+/// ([`leave_sanitize_failure`]) and the disk used again.
+pub const fn sanitize(cid: u16, how: SanitizeHow) -> Sqe {
+    let mut s = Sqe::base(OP_ADMIN_SANITIZE, cid, 0);
+    // CDW10: SANACT (2:0), AUSE (3).
+    s.0[10] = how as u32 | 1 << 3;
+    s
+}
+
+/// Until this, reads and writes fail after a sanitize that failed.
+pub const fn leave_sanitize_failure(cid: u16) -> Sqe {
+    let mut s = Sqe::base(OP_ADMIN_SANITIZE, cid, 0);
+    s.0[10] = 1;
+    s
+}
+
+/// Erase the user data of `nsid`, which keeps the format `flbas` of Identify Namespace names. It ends when that is done.
+pub const fn format_erase(cid: u16, nsid: u32, flbas: u8) -> Sqe {
+    let mut s = Sqe::base(OP_ADMIN_FORMAT, cid, nsid);
+    // CDW10: LBAF (3:0 and 13:12), SES (11:9) = 1.
+    s.0[10] = (flbas & 0xf) as u32 | ((flbas >> 5 & 3) as u32) << 12 | 1 << 9;
+    s
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SanitizeState {
+    Never,
+    /// Parts of 65536.
+    Running(u16),
+    Done,
+    Failed,
+}
+
+/// Bytes of the Sanitize Status log page [`sanitize_state`] reads.
+pub const SANITIZE_LOG_BYTES: usize = 32;
+
+/// `None`: a state the specification keeps for later.
+pub fn sanitize_state(log: &[u8; SANITIZE_LOG_BYTES]) -> Option<SanitizeState> {
+    match log[2] & 7 {
+        0 => Some(SanitizeState::Never),
+        1 | 4 => Some(SanitizeState::Done),
+        2 => Some(SanitizeState::Running(u16::from_le_bytes([log[0], log[1]]))),
+        3 => Some(SanitizeState::Failed),
+        _ => None,
+    }
 }
 
 /// `count` is 1..=65536; the data is described by `prp1` / `prp2` ([`build_prps`]).
@@ -383,6 +502,8 @@ pub struct Controller {
     pub dataset_management: bool,
     /// `RTD3E`: expected shutdown time, microseconds; 0 = not reported.
     pub rtd3e_us: u32,
+    /// `ACL`: Abort commands it holds at once, minus one.
+    pub abort_limit: u8,
 }
 
 pub fn decode_controller(id: &[u8; 4096]) -> Controller {
@@ -392,7 +513,102 @@ pub fn decode_controller(id: &[u8; 4096]) -> Controller {
         volatile_write_cache: id[525] & 1 != 0,
         dataset_management: id[520] & (1 << 2) != 0,
         rtd3e_us: u32::from_le_bytes([id[88], id[89], id[90], id[91]]),
+        abort_limit: id[258],
     }
+}
+
+/// The erase commands of the controller Identify describes, and what else they reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EraseSet {
+    pub sanitize_blocks: bool,
+    pub sanitize_key: bool,
+    pub format: bool,
+    /// A format of one namespace, or its erase, is one of all of them.
+    pub format_reaches_all: bool,
+    /// The NVM subsystem may have other controllers, with namespaces this one does not list.
+    pub other_controllers: bool,
+    /// The controller manages namespaces, and so lists the ones attached to none.
+    pub lists_allocated: bool,
+}
+
+pub fn decode_erase(id: &[u8; 4096]) -> EraseSet {
+    let (cmic, oacs, sanicap, fna) = (id[76], id[256], id[328], id[524]);
+    EraseSet {
+        sanitize_blocks: sanicap & 1 << 1 != 0,
+        sanitize_key: sanicap & 1 != 0,
+        format: oacs & 1 << 1 != 0,
+        format_reaches_all: fna & 0b11 != 0,
+        other_controllers: cmic & 1 << 1 != 0,
+        lists_allocated: oacs & 1 << 3 != 0,
+    }
+}
+
+/// The command a disk erases itself with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnErase {
+    Sanitize(SanitizeHow),
+    Format,
+}
+
+impl EraseSet {
+    /// Is the namespace driven the only one of its NVM subsystem? `active`, `allocated`: the list of that name has one alone.
+    pub const fn alone(&self, active: bool, allocated: Option<bool>) -> bool {
+        match allocated {
+            Some(one) => active && one,
+            None => active && !self.other_controllers && !self.lists_allocated,
+        }
+    }
+
+    /// The one that erases a namespace and no other. A sanitize goes first: it reaches what the controller moved elsewhere, and a power cut does not end it.
+    /// An overwrite is not used: hours, and wear.
+    pub const fn own_erase(&self, alone: bool) -> Option<OwnErase> {
+        if alone && self.sanitize_blocks {
+            Some(OwnErase::Sanitize(SanitizeHow::Blocks))
+        } else if alone && self.sanitize_key {
+            Some(OwnErase::Sanitize(SanitizeHow::Key))
+        } else if self.format && (alone || !self.format_reaches_all) {
+            Some(OwnErase::Format)
+        } else {
+            None
+        }
+    }
+}
+
+/// Entries of the power transition table, one a power state.
+pub const POWER_STATES: usize = 32;
+
+/// The power transition table of the controller Identify describes (`id`): from each power state, the next one down that it may sleep in, and after how many idle milliseconds.
+/// It sleeps only in a state whose entry and exit together last `ceiling_us` at most, and only after 50 times that long, so at most 2 % of the time goes in transitions.
+/// A state that does not report its latencies is not used. `None`: nothing to sleep in, or the controller does not do it by itself (`APSTA`).
+pub fn power_transitions(id: &[u8; 4096], ceiling_us: u32) -> Option<[u64; POWER_STATES]> {
+    if id[265] & 1 == 0 {
+        return None;
+    }
+    let word = |at: usize| u32::from_le_bytes([id[at], id[at + 1], id[at + 2], id[at + 3]]);
+    let mut table = [0u64; POWER_STATES];
+    let mut target = 0u64;
+    // `NPSS` is the last state's number. The higher the number, the less power.
+    for state in (0..=(id[263] as usize).min(POWER_STATES - 1)).rev() {
+        table[state] = target;
+        let psd = 2048 + 32 * state;
+        let (entry, exit) = (word(psd + 4), word(psd + 8));
+        let both = entry as u64 + exit as u64;
+        // Flags bit 1: no command is served in it.
+        if id[psd + 3] & 0b10 != 0 && entry != 0 && exit != 0 && both <= ceiling_us as u64 {
+            target = (state as u64) << 3 | both.div_ceil(20).min(0xFF_FFFF) << 8;
+        }
+    }
+    (target != 0).then_some(table)
+}
+
+/// `SN` of Identify Controller: ASCII, spaces after it.
+pub fn serial_number(id: &[u8; 4096]) -> [u8; 20] {
+    core::array::from_fn(|i| id[4 + i])
+}
+
+/// `NGUID` of Identify Namespace, bytes 104 to 119, and `EUI64`, bytes 120 to 127: zero when the namespace has none.
+pub fn namespace_ids(id: &[u8; 4096]) -> ([u8; 16], [u8; 8]) {
+    (core::array::from_fn(|i| id[104 + i]), core::array::from_fn(|i| id[120 + i]))
 }
 
 /// In 512-byte sectors, with 4 KiB pages.
@@ -404,6 +620,8 @@ pub const fn mdts_max_sectors(mdts: u8) -> u32 {
 pub struct Namespace {
     pub blocks: u64,
     pub lba_shift: u8,
+    /// `FLBAS`: which of its formats it has.
+    pub flbas: u8,
     /// The driver needs 0.
     pub metadata_bytes: u16,
 }
@@ -419,8 +637,33 @@ pub fn decode_namespace(id: &[u8; 4096]) -> Namespace {
     Namespace {
         blocks: u64::from_le_bytes(sz),
         lba_shift: (lbaf >> 16 & 0xff) as u8,
+        flbas,
         metadata_bytes: lbaf as u16,
     }
+}
+
+impl Namespace {
+    /// Capacity in 512-byte sectors. `None` for a namespace the driver does not
+    /// drive: empty, with metadata, or of a block outside 512 bytes to 4 KiB.
+    /// Every field is the device's word.
+    pub const fn sectors(&self) -> Option<u64> {
+        if self.blocks == 0 || self.metadata_bytes != 0 || self.lba_shift < 9 || self.lba_shift > 12 {
+            return None;
+        }
+        self.blocks.checked_mul(1 << (self.lba_shift - 9))
+    }
+}
+
+/// The first ID of an active namespace list. `None` when there is none, or it
+/// is not one of the `namespaces` the controller says it can have.
+pub fn first_namespace(list: &[u8; 4096], namespaces: u32) -> Option<u32> {
+    let id = u32::from_le_bytes([list[0], list[1], list[2], list[3]]);
+    if id == 0 || id == u32::MAX || id > namespaces { None } else { Some(id) }
+}
+
+/// Has a namespace list one entry alone?
+pub fn lists_one(list: &[u8; 4096]) -> bool {
+    list[..4].iter().any(|&b| b != 0) && list[4..8].iter().all(|&b| b == 0)
 }
 
 /// `(submission, completion)` counts granted, from the Set Features completion's dword 0.
@@ -439,6 +682,8 @@ pub enum CmdKind {
 
 /// Generic status 0x001: Invalid Command Opcode.
 pub const STATUS_INVALID_OPCODE: u16 = 0x001;
+/// Generic status 0x007: Command Abort Requested.
+pub const STATUS_ABORT_REQUESTED: u16 = 0x007;
 
 /// Invalid Opcode is a successful no-op only for optional operations, including Flush without a volatile cache.
 /// Flush is required when the controller reports VWC.
@@ -450,6 +695,24 @@ pub const fn answers_none(kind: CmdKind, status: u16, volatile_cache: bool) -> b
         CmdKind::Data => false,
         CmdKind::Flush => !volatile_cache || cfg!(feature = "canary-vwc-flush"),
         CmdKind::Discard => true,
+    }
+}
+
+/// What status code type 2h (Media and Data Integrity Errors) says of a command's data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFault {
+    /// Write Fault or Unrecovered Read Error.
+    Medium,
+    /// End-to-end Guard, Application Tag or Reference Tag check.
+    Integrity,
+}
+
+/// `None`: the status blames neither the medium nor the data's protection information.
+pub const fn data_fault(status: u16) -> Option<DataFault> {
+    match (status_type(status), status_code(status)) {
+        (2, 0x80 | 0x81) => Some(DataFault::Medium),
+        (2, 0x82..=0x84) => Some(DataFault::Integrity),
+        _ => None,
     }
 }
 

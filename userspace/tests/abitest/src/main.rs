@@ -40,6 +40,19 @@ mod process;
 mod syscall_entry;
 mod threads;
 mod vdso;
+mod verdict;
+// arch-only: what x86_64's `sysret` leaves in rcx and r11; the other two return their clobbered registers zeroed.
+#[cfg(target_arch = "x86_64")]
+mod sysret;
+// arch-only: the F and D registers of riscv64; aarch64 and x86_64 have `fpu`.
+#[cfg(target_arch = "riscv64")]
+mod fregs;
+#[expect(dead_code, reason = "The dump reader shares the layout with the kernel writer")]
+#[path = "../../../../crates/core/recovery/src/crashdump.rs"]
+mod crashdump;
+// arch-only: the vector register file of riscv64 V.
+#[cfg(target_arch = "riscv64")]
+mod vector;
 
 use caps::*;
 // arch-only: riscv64 images use no FP registers
@@ -277,6 +290,7 @@ fn abitest_main() -> ! {
     // The memory permissions a process starts with; each starts a child that
     // breaks one and reaps it by TID.
     check_code_is_read_only();
+    check_landing_pads();
     check_rodata_not_executable();
     check_relro_sealed();
     check_mmap_prot();
@@ -300,6 +314,13 @@ fn abitest_main() -> ! {
     // arch-only: x86_64's FP probe (XMM/MXCSR); aarch64 has its NEON twin, riscv64 images use no FP registers.
     #[cfg(target_arch = "x86_64")]
     check_sse_state_is_per_task();
+    // riscv64 V: the same property, and a new process's zero file; reaps its child by TID.
+    // arch-only: the vector register file of riscv64 V.
+    #[cfg(target_arch = "riscv64")]
+    vector::check_vector_state();
+    // arch-only: the F and D registers of riscv64.
+    #[cfg(target_arch = "riscv64")]
+    fregs::check_float_state();
     check_udp_client_server();
     // After every check that reaps with `wait()`: the spawned child is reaped
     // by TID, and a notice left behind by a failure here must not be taken by

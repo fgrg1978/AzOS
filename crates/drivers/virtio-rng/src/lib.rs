@@ -1,36 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Virtio entropy device (id 4) on virtio-mmio, legacy and modern, with no syscalls and no statics.
+//! Virtio entropy device (id 4), written once for any host and any transport ([`Transport`]), with no syscalls and no statics.
 //! One request is in flight: `request` posts the buffer, `complete` reports how many bytes landed, `copy_out` reads them.
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod mmio;
+mod pci;
+
+pub use mmio::MmioTransport;
+pub use pci::PciTransport;
+
 use azos_drvkit::Mmio;
 use azos_virtio_proto::{
-    feature, virtq_avail_bytes, virtq_used_bytes, VIRTIO_DEV_RNG, VIRTIO_MAGIC, VIRTIO_MMIO_DEVICE_FEATURES,
-    VIRTIO_MMIO_DEVICE_FEATURES_SEL, VIRTIO_MMIO_DEVICE_ID, VIRTIO_MMIO_DRIVER_FEATURES,
-    VIRTIO_MMIO_DRIVER_FEATURES_SEL, VIRTIO_MMIO_GUEST_PAGE_SIZE, VIRTIO_MMIO_INTERRUPT_ACK,
-    VIRTIO_MMIO_INTERRUPT_STATUS, VIRTIO_MMIO_MAGIC, VIRTIO_MMIO_QUEUE_ALIGN, VIRTIO_MMIO_QUEUE_AVAIL_HIGH,
-    VIRTIO_MMIO_QUEUE_AVAIL_LOW, VIRTIO_MMIO_QUEUE_DESC_HIGH, VIRTIO_MMIO_QUEUE_DESC_LOW, VIRTIO_MMIO_QUEUE_NOTIFY,
-    VIRTIO_MMIO_QUEUE_NUM, VIRTIO_MMIO_QUEUE_NUM_MAX, VIRTIO_MMIO_QUEUE_PFN, VIRTIO_MMIO_QUEUE_READY,
-    VIRTIO_MMIO_QUEUE_SEL, VIRTIO_MMIO_QUEUE_USED_HIGH, VIRTIO_MMIO_QUEUE_USED_LOW, VIRTIO_MMIO_STATUS,
-    VIRTIO_MMIO_VERSION, VIRTIO_STATUS_ACK, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
-    VIRTIO_STATUS_FEATURES_OK, VIRTQ_AVAIL_IDX_OFF, VIRTQ_AVAIL_RING_OFF, VIRTQ_DESC_BYTES,
-    VIRTQ_DESC_FLAGS_OFF, VIRTQ_DESC_F_WRITE, VIRTQ_DESC_LEN_OFF, VIRTQ_DESC_NEXT_OFF, VIRTQ_USED_ELEM_BYTES,
-    VIRTQ_USED_ELEM_LEN_OFF, VIRTQ_USED_IDX_OFF, VIRTQ_USED_RING_OFF,
+    virtq_avail_bytes, virtq_used_bytes, VIRTQ_AVAIL_IDX_OFF, VIRTQ_AVAIL_RING_OFF, VIRTQ_DESC_BYTES, VIRTQ_DESC_FLAGS_OFF,
+    VIRTQ_DESC_F_WRITE, VIRTQ_DESC_LEN_OFF, VIRTQ_DESC_NEXT_OFF, VIRTQ_USED_ELEM_BYTES, VIRTQ_USED_ELEM_LEN_OFF,
+    VIRTQ_USED_IDX_OFF, VIRTQ_USED_RING_OFF,
 };
 
 /// Entries requested (fewer if the device has fewer). One request is in flight, so two means none waits on a descriptor.
 pub const QUEUE_ENTRIES: u16 = 2;
 /// Bytes one request asks for at most.
 pub const BUF_BYTES: usize = 64;
-/// Polls of the status register a reset is given to read back 0.
-const RESET_POLLS: u32 = 1 << 16;
-
 /// Why the device cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// No virtio-mmio transport at the window (magic or version).
+    /// No virtio transport there this driver speaks.
     NotVirtio,
     /// A virtio device, not an entropy one.
     NotEntropy,
@@ -40,6 +35,8 @@ pub enum Error {
     Features,
     /// Queue 0 does not exist.
     NoQueue,
+    /// The device did not take the interrupt vector of its queue.
+    NoVector,
     /// The region is smaller than [`Layout::bytes`], or not page-aligned in bus space for a legacy device.
     Region,
     /// A request is in flight already.
@@ -70,8 +67,24 @@ impl Layout {
     }
 }
 
-pub struct Rng<R: Mmio, M: Mmio> {
-    regs: R,
+/// How the device's registers are reached.
+pub trait Transport {
+    /// Reset the device and agree on the features: queue 0 can be set after it.
+    fn begin(&mut self) -> Result<(), Error>;
+    /// Entries queue 0 can have, 0 for no such queue.
+    fn queue_max(&mut self) -> u16;
+    /// Tell the device where queue 0 is, `layout` from bus address `bus` in pages of `page`, and that the driver is ready.
+    fn start(&mut self, layout: &Layout, bus: u64, page: u64) -> Result<(), Error>;
+    /// Queue 0 has a request, whose memory is written. Orders it before the doorbell.
+    fn notify(&mut self);
+    /// Cause bits of the device's interrupt, acknowledged so its line drops.
+    fn ack_interrupt(&mut self) -> u32;
+    /// Reset the device and confirm it: no request it held is used after this.
+    fn reset(&mut self) -> bool;
+}
+
+pub struct Rng<T: Transport, M: Mmio> {
+    regs: T,
     mem: M,
     layout: Layout,
     bus: u64,
@@ -80,87 +93,22 @@ pub struct Rng<R: Mmio, M: Mmio> {
     asked: Option<u32>,
 }
 
-/// Reset `regs` and wait until status reads 0, so no request it held is used after this.
-pub fn reset<R: Mmio>(regs: &R) -> bool {
-    regs.write32(VIRTIO_MMIO_STATUS as usize, 0);
-    (0..RESET_POLLS).any(|_| regs.read32(VIRTIO_MMIO_STATUS as usize) == 0)
-}
-
-impl<R: Mmio, M: Mmio> Rng<R, M> {
+impl<T: Transport, M: Mmio> Rng<T, M> {
     /// Bring the device up with its queue in `mem` (`region` bytes at bus address `bus`, pages of `page`). The region is zeroed first.
-    pub fn bring_up(regs: R, mem: M, bus: u64, region: u64, page: u64) -> Result<Self, Error> {
-        if regs.read32(VIRTIO_MMIO_MAGIC as usize) != VIRTIO_MAGIC {
-            return Err(Error::NotVirtio);
-        }
-        let version = regs.read32(VIRTIO_MMIO_VERSION as usize);
-        if version != 1 && version != 2 {
-            return Err(Error::NotVirtio);
-        }
-        let legacy = version == 1;
-        if regs.read32(VIRTIO_MMIO_DEVICE_ID as usize) != VIRTIO_DEV_RNG {
-            return Err(Error::NotEntropy);
-        }
-        if !reset(&regs) {
-            return Err(Error::ResetTimeout);
-        }
-        let status = |s: u32| regs.write32(VIRTIO_MMIO_STATUS as usize, s);
-        status(VIRTIO_STATUS_ACK);
-        status(VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER);
-        let mut st = VIRTIO_STATUS_ACK | VIRTIO_STATUS_DRIVER;
-        if !legacy {
-            // VERSION_1, and the device's own addresses where it sits behind an IOMMU. It needs nothing else.
-            let mut offered = 0u64;
-            for sel in 0..2u32 {
-                regs.write32(VIRTIO_MMIO_DEVICE_FEATURES_SEL as usize, sel);
-                offered |= (regs.read32(VIRTIO_MMIO_DEVICE_FEATURES as usize) as u64) << (32 * sel);
-            }
-            let take = offered & (feature::VERSION_1 | feature::ACCESS_PLATFORM);
-            for sel in 0..2u32 {
-                regs.write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL as usize, sel);
-                regs.write32(VIRTIO_MMIO_DRIVER_FEATURES as usize, feature::word(take, sel));
-            }
-            st |= VIRTIO_STATUS_FEATURES_OK;
-            status(st);
-            if regs.read32(VIRTIO_MMIO_STATUS as usize) & VIRTIO_STATUS_FEATURES_OK == 0 {
-                return Err(Error::Features);
-            }
-        } else {
-            regs.write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL as usize, 0);
-            regs.write32(VIRTIO_MMIO_DRIVER_FEATURES as usize, 0);
-        }
-        regs.write32(VIRTIO_MMIO_QUEUE_SEL as usize, 0);
-        let max = regs.read32(VIRTIO_MMIO_QUEUE_NUM_MAX as usize);
-        if max == 0 {
+    pub fn bring_up(mut regs: T, mem: M, bus: u64, region: u64, page: u64) -> Result<Self, Error> {
+        regs.begin()?;
+        let n = regs.queue_max().min(QUEUE_ENTRIES);
+        if n == 0 {
             return Err(Error::NoQueue);
         }
-        let n = (max as u16).min(QUEUE_ENTRIES);
         let layout = Layout::of(n, page);
-        if layout.bytes > region || (legacy && bus % page != 0) {
+        if layout.bytes > region {
             return Err(Error::Region);
         }
         for off in (0..layout.bytes as usize).step_by(4) {
             mem.write32(off, 0);
         }
-        regs.write32(VIRTIO_MMIO_QUEUE_NUM as usize, n as u32);
-        let split = |v: u64| (v as u32, (v >> 32) as u32);
-        if legacy {
-            let Ok(pfn) = u32::try_from(bus / page) else { return Err(Error::Region) };
-            regs.write32(VIRTIO_MMIO_GUEST_PAGE_SIZE as usize, page as u32);
-            regs.write32(VIRTIO_MMIO_QUEUE_ALIGN as usize, page as u32);
-            regs.write32(VIRTIO_MMIO_QUEUE_PFN as usize, pfn);
-        } else {
-            for (lo, hi, at) in [
-                (VIRTIO_MMIO_QUEUE_DESC_LOW, VIRTIO_MMIO_QUEUE_DESC_HIGH, bus),
-                (VIRTIO_MMIO_QUEUE_AVAIL_LOW, VIRTIO_MMIO_QUEUE_AVAIL_HIGH, bus + layout.avail),
-                (VIRTIO_MMIO_QUEUE_USED_LOW, VIRTIO_MMIO_QUEUE_USED_HIGH, bus + layout.used),
-            ] {
-                let (l, h) = split(at);
-                regs.write32(lo as usize, l);
-                regs.write32(hi as usize, h);
-            }
-            regs.write32(VIRTIO_MMIO_QUEUE_READY as usize, 1);
-        }
-        status(st | VIRTIO_STATUS_DRIVER_OK);
+        regs.start(&layout, bus, page)?;
         Ok(Rng { regs, mem, layout, bus, avail_idx: 0, used_idx: 0, asked: None })
     }
 
@@ -186,9 +134,7 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
         azos_dma::order::dma_wmb();
         self.avail_idx = self.avail_idx.wrapping_add(1);
         self.mem.write16(avail + VIRTQ_AVAIL_IDX_OFF as usize, self.avail_idx);
-        // The index before the doorbell.
-        azos_dma::order::io_wmb();
-        self.regs.write32(VIRTIO_MMIO_QUEUE_NOTIFY as usize, 0);
+        self.regs.notify();
         self.asked = Some(len);
         Ok(())
     }
@@ -220,17 +166,12 @@ impl<R: Mmio, M: Mmio> Rng<R, M> {
     }
 
     /// Cause bits of the device's interrupt, acknowledged so its line drops.
-    pub fn ack_interrupt(&self) -> u32 {
-        let s = self.regs.read32(VIRTIO_MMIO_INTERRUPT_STATUS as usize);
-        if s != 0 {
-            self.regs.write32(VIRTIO_MMIO_INTERRUPT_ACK as usize, s);
-            azos_dma::order::ack_mb();
-        }
-        s
+    pub fn ack_interrupt(&mut self) -> u32 {
+        self.regs.ack_interrupt()
     }
 
     /// Reset the device and confirm it. After `true` it does not touch the region.
-    pub fn stop(&self) -> bool {
-        reset(&self.regs)
+    pub fn stop(&mut self) -> bool {
+        self.regs.reset()
     }
 }

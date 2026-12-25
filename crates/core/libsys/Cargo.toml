@@ -19,14 +19,16 @@ azos_bytepipe = { workspace = true }
 azos_idl = { workspace = true }
 azos_devif = { workspace = true }
 azos_ktest = { workspace = true }
+azos_input_wire = { path = "../../drivers/input/wire", optional = true }
 azos_libsys_macros = { path = "../libsys-macros" }
 # `device::{KitIrq, KitDma}`: the calls the driver kit's ring-3 host makes.
 azos_drvkit = { path = "../../drivers/kit", features = ["ring3"], optional = true }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(azos_std)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(azos_std)', 'cfg(feature, values("rustc-dep-of-std"))'] }
 
 [features]
+input-wire = ["dep:azos_input_wire"]
 # Host canary: omit the counted move tail from the encoded request.
 spawn-copy-tail-canary = []
 # `device::{KitIrq, KitDma}` (azos_drvkit::ring3's IrqSys and DmaSys): for a

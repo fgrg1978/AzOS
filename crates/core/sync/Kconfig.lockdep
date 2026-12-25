@@ -26,6 +26,8 @@ choice
         * a sleep or a device wait (`might_sleep`: WaitQueue waits, Mutex
           acquisition, the block layer and the virtio-blk
           wait) while a SpinLock is held, with IRQs off or in an interrupt;
+        * a sleep or a context switch inside a user-access window (SUM,
+          PAN and SMAP): the next task would run with user memory open;
         * a lock still held on a return to user mode (the riscv64, aarch64
           and x86_64 trap paths), and a task exiting with one.
       Reports are queued and printed by the ktest runner; any of them turns

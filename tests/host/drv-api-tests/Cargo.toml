@@ -14,9 +14,15 @@ description = "Host-side tests for azos_drv_api. Excluded from workspace."
 #   cd tests/host/drv-api-tests && cargo +stable test \
 #       --target aarch64-apple-darwin
 
+[features]
+latch-after-one-canary = ["azos_drv_api/latch-after-one-canary"]
+latch-row-kept-canary = ["azos_drv_api/latch-row-kept-canary"]
+recovery-per-boot-canary = ["azos_drv_api/recovery-per-boot-canary"]
+
 [dependencies]
 azos_abi         = { path = "../../../crates/core/abi" }
 azos_drv_api = { path = "../../../crates/drivers/api" }
+azos_common = { path = "../../../crates/core/common" }
 azos_devif = { path = "../../../crates/core/devif" }
 
 [dev-dependencies]

@@ -3,8 +3,9 @@
 //! Boot decides from the stop state, not from the log: no listing, no walk, and no name a program could make changes the answer.
 use super::*;
 
-fn pin(b: u8) -> [u8; OPERATOR_KEY_FP_BYTES] {
-    [b; OPERATOR_KEY_FP_BYTES]
+/// The sequence uses all of its 24 bits.
+fn pin(b: u8) -> OperatorPin {
+    OperatorPin { fp: [b; OPERATOR_KEY_FP_BYTES], sequence: u32::from(b) << 16 | 0x0102 }
 }
 
 fn copy(seq: u32, latch: Option<u8>, next_serial: u32) -> Option<Vec<u8>> {

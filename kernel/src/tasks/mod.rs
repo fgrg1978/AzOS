@@ -11,9 +11,11 @@ pub(crate) use net_poll::*;
 mod net_clients;
 #[cfg(feature = "net")]
 pub(crate) use net_clients::*;
-#[cfg(feature = "use-robot")]
+#[cfg(all(feature = "use-robot", any(feature = "i2c-dw", feature = "spacemit")))]
 mod sensors;
-#[cfg(feature = "use-robot")]
+#[cfg(all(feature = "use-robot", feature = "usb-cdc"))]
+pub(crate) mod gnss;
+#[cfg(all(feature = "use-robot", any(feature = "i2c-dw", feature = "spacemit")))]
 pub(crate) use sensors::*;
 mod loader;
 pub(crate) use loader::*;

@@ -12,6 +12,3 @@ crates/fs/src/vfs_mount.rs	5
 crates/fs/src/vfs_ops.rs	1
 kernel/src/boot/term_regions.rs	2
 kernel/src/pstore.rs	10
-userspace/services/termd/src/input.rs	1
-userspace/services/termd/src/main.rs	3
-userspace/services/termd/src/secure.rs	2

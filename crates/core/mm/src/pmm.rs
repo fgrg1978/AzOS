@@ -247,6 +247,35 @@ pub(crate) fn with_frame_words<R>(phys: usize, f: impl FnOnce(&[core::sync::atom
     Some(f(unsafe { &*(crate::addr::phys_to_virt(phys) as *const [core::sync::atomic::AtomicU64; PAGE_SIZE / 8]) }))
 }
 
+/// The bytes of the frame at `phys`, as [`with_frame_words`]: the caller is their one writer across `f`.
+pub(crate) fn with_frame_bytes<R>(phys: usize, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+    if !whole_frame(PhysAddr::new(phys)) {
+        return None;
+    }
+    // SAFETY: one whole frame of RAM the direct map covers; the borrow ends with `f`, and nobody else writes it meanwhile (above).
+    Some(f(unsafe { core::slice::from_raw_parts_mut(crate::addr::phys_to_virt(phys) as *mut u8, PAGE_SIZE) }))
+}
+
+/// [`with_frame_bytes`] for a reader: nobody writes the frame across `f`, others may read it.
+pub(crate) fn with_frame_read<R>(phys: usize, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    if !whole_frame(PhysAddr::new(phys)) {
+        return None;
+    }
+    // SAFETY: as `with_frame_bytes`, shared.
+    Some(f(unsafe { core::slice::from_raw_parts(crate::addr::phys_to_virt(phys) as *const u8, PAGE_SIZE) }))
+}
+
+/// The words of a chunk page an owner holds at kernel address `va`, live while the owner keeps it; `None` for 0.
+#[inline(always)]
+pub(crate) fn page_words<'a>(va: usize) -> Option<&'a [core::sync::atomic::AtomicU64; PAGE_SIZE / 8]> {
+    if va == 0 {
+        return None;
+    }
+    debug_assert!(va % PAGE_SIZE == 0 && desc_of(crate::addr::virt_to_phys(va)).is_some(), "pmm: words of {va:#x}, not a frame");
+    // SAFETY: a whole frame of the direct map, aligned for its words, which its owner keeps for `'a` (above).
+    Some(unsafe { &*(va as *const [core::sync::atomic::AtomicU64; PAGE_SIZE / 8]) })
+}
+
 /// Who allocated the frame (its last owner once free); `None` when never recorded or with `PMM_PAGE_OWNER` off.
 pub fn frame_owner(phys: usize) -> Option<Owner> {
     page_owner::of(&table(), frame_index(phys)?)
@@ -283,6 +312,12 @@ pub fn set_frame_modifier(phys: usize, bit: u32, on: bool) -> bool {
             Err(now) => cur = now,
         }
     }
+}
+
+/// Host suites only: the frame's state is one no free takes though the frame reads as allocated, as after a race on it.
+#[cfg(not(target_os = "none"))]
+pub fn shim_spoil(phys: usize) {
+    desc_of(phys).expect("a managed frame").flags.fetch_or(F_CACHED, Ordering::Relaxed);
 }
 
 /// Whole frames in a firmware span, including any holes reserved later.
@@ -606,10 +641,36 @@ pub(crate) fn bad_free_record(total: usize, omitted: usize, offset: u64, owner: 
     (domain, [total as u64, u64::from(site) << 32 | last | omitted, offset])
 }
 
-/// A free the frame's state refuses (Linux `bad_page`): the frames stay out of the lists, and
-/// `PMM_BAD_FREE_HALT` halts, since an owner's book-keeping or a descriptor is corrupt.
+/// Whose books say that a frame given back was theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Books {
+    Kernel,
+    /// The Domain of this key, which may have ended.
+    Domain(u32),
+}
+
+impl Books {
+    /// Those of the Domain `key`, the kernel's for none (0).
+    pub fn of(key: Option<u32>) -> Books {
+        key.filter(|&key| key != 0).map_or(Books::Kernel, Books::Domain)
+    }
+}
+
+azos_common::ro_hook! {
+    /// End the Domain of this key, whose books are wrong, if it still lives. Called with no spin lock held.
+    static END_PROGRAM_HOOK: fn(u32);
+}
+
+/// Boot, once. Without it every refused free is the kernel's.
+pub fn set_end_program_hook(f: fn(u32)) {
+    END_PROGRAM_HOOK.set(f);
+}
+
+/// A free the frame's state refuses (Linux `bad_page`): the frames stay out of the lists and the refusal is recorded. With
+/// `PMM_BAD_FREE_HALT` or `PMM_BAD_FREE_END_DOMAIN` it ends the program whose `books` are wrong; with `PMM_BAD_FREE_HALT` it
+/// halts when they are the kernel's or a descriptor is corrupt.
 #[inline(never)]
-fn bad_free(phys: usize, frames: usize, e: KernelError) {
+fn bad_free(phys: usize, frames: usize, e: KernelError, books: Books) {
     let owner = frame_owner(phys);
     if !cfg!(feature = "pmm-bad-free-uncounted-canary") {
         let mut window = (azos_decision::ON || azos_decision::DURABLE)
@@ -625,6 +686,13 @@ fn bad_free(phys: usize, frames: usize, e: KernelError) {
                 azos_decision::record(azos_decision::Rule::BadFree, azos_decision::Verdict::Refuse, subject, n);
             }
             BAD_FREE_WINDOW.lock_irqsave().published(total, azos_decision::pacing_time_ns());
+        }
+    }
+    // Canary `bad-free-level-ignored-canary`: only `PMM_BAD_FREE_HALT` ends a Domain.
+    let level_ends = azos_limits::PMM_BAD_FREE_END_DOMAIN && !cfg!(feature = "bad-free-level-ignored-canary");
+    if azos_limits::PMM_BAD_FREE_HALT || level_ends {
+        if let (Books::Domain(key), Some(end)) = (books, END_PROGRAM_HOOK.get()) {
+            return end(key);
         }
     }
     if azos_limits::PMM_BAD_FREE_HALT {
@@ -722,13 +790,13 @@ pub fn is_freeable(phys: usize) -> bool {
 
 /// A block this kernel allocated. A refusal is reported by [`bad_free`].
 pub fn free(pfn: Pfn, order: usize) {
-    if let Err(e) = try_free(pfn, order) { bad_free(pfn.phys(), 1 << order, e) }
+    if let Err(e) = try_free(pfn, order) { bad_free(pfn.phys(), 1 << order, e, Books::Kernel) }
 }
 
 /// [`free`], and whether it was accepted.
 pub fn free_accepted(pfn: Pfn, order: usize) -> bool {
     let r = try_free(pfn, order);
-    if let Err(e) = r { bad_free(pfn.phys(), 1 << order, e) }
+    if let Err(e) = r { bad_free(pfn.phys(), 1 << order, e, Books::Kernel) }
     r.is_ok()
 }
 
@@ -1136,9 +1204,7 @@ pub fn alloc_contiguous_at(n: usize, word: u64) -> KResult<PhysAddr> {
     let pfn = pfn.ok_or(KernelError::OutOfMemory)?;
     stamp(pfn, n);
     let addr = PhysAddr::new(pfn.phys());
-    for i in 0..n {
-        zero_new_page(PhysAddr::new(addr.as_usize() + i * PAGE_SIZE));
-    }
+    zero_run(addr, n);
     Ok(addr)
 }
 
@@ -1170,13 +1236,13 @@ pub fn zero_frame(addr: PhysAddr) {
 
 /// A run this kernel allocated. A refusal is reported by [`bad_free`].
 pub fn free_run(addr: PhysAddr, n: usize) {
-    if let Err(e) = try_free_run(addr, n) { bad_free(addr.as_usize(), n, e) }
+    if let Err(e) = try_free_run(addr, n) { bad_free(addr.as_usize(), n, e, Books::Kernel) }
 }
 
 /// [`free_run`], and whether it was accepted.
 pub fn free_run_accepted(addr: PhysAddr, n: usize) -> bool {
     let r = try_free_run(addr, n);
-    if let Err(e) = r { bad_free(addr.as_usize(), n, e) }
+    if let Err(e) = r { bad_free(addr.as_usize(), n, e, Books::Kernel) }
     r.is_ok()
 }
 
@@ -1237,7 +1303,7 @@ pub fn release_reserved(addr: PhysAddr, n: usize) {
     } else {
         give_run(addr, n, F_RESERVED)
     };
-    if let Err(e) = r { bad_free(addr.as_usize(), n, e) }
+    if let Err(e) = r { bad_free(addr.as_usize(), n, e, Books::Kernel) }
 }
 
 fn give_run(addr: PhysAddr, n: usize, want: u32) -> KResult<()> {
@@ -1275,7 +1341,12 @@ fn give_run(addr: PhysAddr, n: usize, want: u32) -> KResult<()> {
 
 /// A page this kernel allocated. A refusal is reported by [`bad_free`].
 pub fn free_page(addr: PhysAddr) {
-    if let Err(e) = try_free_page(addr) { bad_free(addr.as_usize(), 1, e) }
+    free_page_of(addr, Books::Kernel);
+}
+
+/// [`free_page`] of a frame that `books` name.
+pub fn free_page_of(addr: PhysAddr, books: Books) {
+    if let Err(e) = try_free_page(addr) { bad_free(addr.as_usize(), 1, e, books) }
 }
 
 #[must_use = "a refused free is a corrupt frame: `free_page` reports it"]

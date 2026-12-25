@@ -57,7 +57,7 @@ fn an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off() {
     assert_eq!(refused(&row(&[slot, nic])), None);
     // The `always` rules are the safety ones.
     let always: Vec<_> = RULES.iter().filter(|r| r.always).map(|r| r.id).collect();
-    assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login", "linux-row-native-only", "projection-endpoint-reserved", "input-regions-designated-rows", "agent-row-needs-egress-limit", "safe-row-minimal-authority", "required-row-system", "bus-actuator-outside-actuation-row", "device-allow-not-on-certifiable", "net-grant-stays"]);
+    assert_eq!(always, ["msi-slot-one-device", "msi-grant-not-transferable", "safety-read-device-not-ring3", "record-objects-designated-rows", "decision-records-readers", "ssh-row-needs-login", "linux-row-native-only", "projection-endpoint-reserved", "input-regions-designated-rows", "agent-row-needs-egress-limit", "safe-row-minimal-authority", "required-row-system", "install-target-installer-only", "bus-actuator-outside-actuation-row", "device-allow-not-on-certifiable", "net-grant-stays"]);
     let bad = two(&[slot, nic], &[slot, dev(b"mmio.pci:1b36:0010")]);
     assert!(neverallow::check_always(&bad, &env).is_err(), "the always-on rules alone refuse it");
     assert!(neverallow::check_always(&row(&[slot, nic]), &env).is_ok());

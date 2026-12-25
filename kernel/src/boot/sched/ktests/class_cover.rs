@@ -12,10 +12,11 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{SCHEDCTL_CLASS_DL, SCHEDCTL_CLASS_FAIR, SCHEDCTL_CLASS_RT};
+use azos_arch::Interrupts;
 use azos_sched::sc::Class;
 use azos_syscall::schedctl::sys_schedctl;
 
-use super::steady::Stalls;
+use super::steady::{Overtime, Stalls, Wake};
 
 const LEVEL: u64 = 5;
 /// Nanoseconds, the unit of `SYS_SCHEDCTL`, in a microsecond.
@@ -29,14 +30,19 @@ const WAKES: u32 = 20;
 const SLEEP_US: u64 = 2_000;
 /// A fair wake behind a running better-weighted hog waits for the hog to give way, a tick or more; a class that preempts is far under this.
 const LATE_BOUND_US: u64 = 5_000;
-/// A host that stalls the hart makes the wake that falls inside the stall late whatever the class. The class is wrong when more than this many of the wakes are late.
+/// A reservation whose budget a stop of the hart used up sleeps out its period: one late wake a period, with the class right.
 const LATE_ALLOWED: u32 = WAKES / 4;
 const NOT_RUN: i64 = i64::MIN;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
 static CLASS_AFTER: AtomicU8 = AtomicU8::new(u8::MAX);
-static LATE_COUNT: AtomicU32 = AtomicU32::new(0);
+static HOG_GONE: AtomicBool = AtomicBool::new(false);
+static OVERTIME: Overtime = Overtime::new();
+/// The probe's wakes: on time, late, neither.
+static WOKE: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+/// Declarations demoted while the probe ran.
+static DEMOTED: AtomicU32 = AtomicU32::new(0);
 static GRANTED: AtomicBool = AtomicBool::new(false);
 static R: [AtomicI64; 6] = [const { AtomicI64::new(NOT_RUN) }; 6];
 
@@ -47,6 +53,11 @@ fn us(us: u64) -> u64 {
 fn hog(_: usize) {
     let mut x = 0x9E37_79B9u32;
     while !STOP.load(Ordering::Acquire) {
+        let irq = azos_arch::ARCH.disable_all();
+        let now = azos_time::now();
+        let owed = azos_time::timer_overdue(azos_sched::smp::current_cpu_id(), now) != 0;
+        OVERTIME.look(now, us(STOPPED_US), owed);
+        azos_arch::ARCH.restore(irq);
         for _ in 0..1_000 {
             x ^= x << 13;
             x ^= x >> 17;
@@ -54,9 +65,10 @@ fn hog(_: usize) {
         }
         core::hint::black_box(x);
     }
+    HOG_GONE.store(true, Ordering::Release);
 }
 
-/// `kind` is the class asked for. Records what each call returned and the class the caller ends in, then how many of its wakes beside a hog are late.
+/// `kind` is the class asked for. Records what each call returned and the class the caller ends in, then what its wakes beside a hog say.
 fn probe(kind: usize) {
     let tid = azos_sched::current_task_tid();
     let Some(cap) = azos_ipc::endpoint::kernel_endpoint_cap(tid, CapPerms::WRITE, azos_devif::key::TIME, 0) else {
@@ -66,6 +78,7 @@ fn probe(kind: usize) {
     GRANTED.store(true, Ordering::Release);
     let w = azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw());
     let class = u64::from(kind as u32);
+    let before = azos_sched::rt::stats().0;
     R[0].store(sys_schedctl(0, class, LEVEL, 0, PROBE_T_US * NS, w), Ordering::Relaxed);
     R[1].store(sys_schedctl(0, class, 12, PROBE_Q_US * NS, PROBE_T_US * NS, w), Ordering::Relaxed);
     R[2].store(sys_schedctl(0, class, LEVEL, (PROBE_T_US + 1) * NS, PROBE_T_US * NS, w), Ordering::Relaxed);
@@ -74,15 +87,20 @@ fn probe(kind: usize) {
     R[5].store(sys_schedctl(0, SCHEDCTL_CLASS_FAIR, 16, 0, 0, w), Ordering::Relaxed);
     let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
     CLASS_AFTER.store(azos_sched::classes::class_of(idx).map_or(u8::MAX, |c| c.rank()), Ordering::Relaxed);
-    let mut late = 0;
     for _ in 0..WAKES {
         let due = azos_time::now() + us(SLEEP_US);
+        OVERTIME.due(due);
         while azos_time::now() < due {
             azos_sched::task_block(azos_sched::WaitReason::Timer(due));
         }
-        late += u32::from(azos_time::now() - due > us(LATE_BOUND_US));
+        let says = match OVERTIME.wake(azos_time::now() - due, us(LATE_BOUND_US)) {
+            Wake::OnTime => 0,
+            Wake::Late => 1,
+            Wake::Unknown => 2,
+        };
+        WOKE[says].fetch_add(1, Ordering::Relaxed);
     }
-    LATE_COUNT.store(late, Ordering::Relaxed);
+    DEMOTED.store(azos_sched::rt::stats().0.wrapping_sub(before), Ordering::Relaxed);
     DONE.store(true, Ordering::Release);
 }
 
@@ -91,7 +109,11 @@ fn reset() {
     DONE.store(false, Ordering::Release);
     GRANTED.store(false, Ordering::Release);
     CLASS_AFTER.store(u8::MAX, Ordering::Relaxed);
-    LATE_COUNT.store(0, Ordering::Relaxed);
+    HOG_GONE.store(false, Ordering::Release);
+    DEMOTED.store(0, Ordering::Relaxed);
+    for w in &WOKE {
+        w.store(0, Ordering::Relaxed);
+    }
     for r in &R {
         r.store(NOT_RUN, Ordering::Relaxed);
     }
@@ -103,7 +125,21 @@ fn is(r: usize, s: Status) -> bool {
 
 /// One class: a fair task at the least favoured fair priority, beside a fair hog at the most favoured, asks for `class` through the
 /// syscall. Its call lands (and its first repeat is `Busy`) when the class is built in and is `Unsupported` when it is not.
+/// A try whose hart was stopped too often to judge the wakes is made again.
 fn move_through_syscall(class: u64, on: bool, want: Class) -> Result<(), &'static str> {
+    for n in 1..=TRIES {
+        if move_once(class, on, want)? {
+            return Ok(());
+        }
+        let [on_time, late, unknown] = [0, 1, 2].map(|i: usize| WOKE[i].load(Ordering::Relaxed));
+        azos_records::kprintln!("# class {}: try {} of {} says nothing, its CPU was stopped: {} wakes on time, {} late, {} neither; {} demoted",
+            class, n, TRIES, on_time, late, unknown, DEMOTED.load(Ordering::Relaxed));
+    }
+    Err("the caller's CPU was stopped in every try")
+}
+
+/// `Ok(false)`: the CPU was stopped where the try can say nothing.
+fn move_once(class: u64, on: bool, want: Class) -> Result<bool, &'static str> {
     let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
     reset();
     azos_sched::task_create_affinity("cls-hog", hog, 0, azos_sched::RT_PRIORITY_THRESHOLD, cpu);
@@ -113,6 +149,7 @@ fn move_through_syscall(class: u64, on: bool, want: Class) -> Result<(), &'stati
     if !finished {
         return Err("the probe never finished");
     }
+    crate::ktest::wait("the hog never stopped", || HOG_GONE.load(Ordering::Acquire))?;
     if !GRANTED.load(Ordering::Acquire) {
         return Err("the probe got no time warrant");
     }
@@ -122,6 +159,10 @@ fn move_through_syscall(class: u64, on: bool, want: Class) -> Result<(), &'stati
     if on {
         if !is(0, Status::Invalid) || !is(2, Status::Invalid) {
             return Err("a zero or a malformed time was not Invalid");
+        }
+        // A stop of the hart is charged to a declared task that was running, and an overrun makes it fair again.
+        if DEMOTED.load(Ordering::Relaxed) != 0 {
+            return Ok(false);
         }
         if R[3].load(Ordering::Relaxed) != 0 {
             return Err("SYS_SCHEDCTL refused a class that is built in");
@@ -135,9 +176,10 @@ fn move_through_syscall(class: u64, on: bool, want: Class) -> Result<(), &'stati
         if CLASS_AFTER.load(Ordering::Relaxed) != want.rank() {
             return Err("the caller is not in the class its call returned 0 for");
         }
-        if LATE_COUNT.load(Ordering::Relaxed) > LATE_ALLOWED {
+        if WOKE[1].load(Ordering::Relaxed) > LATE_ALLOWED {
             return Err("the caller, beside a running fair hog, woke later than a class that preempts allows");
         }
+        return Ok(WOKE[0].load(Ordering::Relaxed) >= WAKES - LATE_ALLOWED);
     } else {
         if !is(0, Status::Unsupported) || !is(2, Status::Unsupported) || !is(3, Status::Unsupported) {
             return Err("SYS_SCHEDCTL took a class that is compiled out");
@@ -146,7 +188,7 @@ fn move_through_syscall(class: u64, on: bool, want: Class) -> Result<(), &'stati
             return Err("a refused call moved the caller out of fair");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 // The success path of the syscall to RT, observed by the class the SC holds, by the book the kernel keeps for the declaration,
@@ -283,7 +325,7 @@ azos_ktest::ktest_late! {
 }
 
 const SPIN_LIMIT_US: u64 = 100_000;
-/// The spinner reads the counter every few microseconds: reads farther apart than this mean its CPU was stopped.
+/// The spinner and the hog read the counter every few microseconds: reads farther apart than this mean their CPU was stopped.
 const STOPPED_US: u64 = 1_000;
 /// Declarations to try, each by a new task.
 const TRIES: u32 = 5;

@@ -35,8 +35,9 @@ fn current() -> Option<(usize, u32)> {
 }
 
 pub fn init_cpu(cpu: usize) {
-    let xsaveopt = azos_arch_api::isa::x86_64::XSAVEOPT.allowed();
-    match fp::init_cpu(AREA_BYTES, xsaveopt) {
+    use azos_arch_api::isa::x86_64 as p;
+    let allowed = fp::allowed_xcr0(p::XSAVE.allowed(), p::AVX.allowed(), p::AVX512F.allowed());
+    match fp::init_cpu(AREA_BYTES, allowed, p::XSAVEOPT.allowed(), cpu == 0) {
         Ok(mode) if cpu == 0 => azos_records::kprintln!(
             "[FPU] {:?}, XCR0 {:#x}, {} of {} B per task (X86_XSAVE_AREA_BYTES)",
             mode, fp::xcr0(), fp::area_bytes(), AREA_BYTES),

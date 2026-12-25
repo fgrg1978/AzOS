@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Device capabilities carry a slot index. Unbinding releases the driver and leaves the device in its slot.
 
-use crate::device::{BusKind, Device, Name, WINDOWS};
+use crate::device::{BusKind, Device, Name, PciId, WINDOWS};
 use crate::pattern::Pattern;
 #[cfg(feature = "foreign")]
 use crate::policy::natural;
@@ -14,18 +14,26 @@ use crate::tables::NativeEntry;
 
 pub const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES;
 
-const _: () = assert!(MAX_DEVICES >= 4 && MAX_DEVICES <= 0xffff, "HWBUS_MAX_DEVICES out of range");
+const _: () = assert!(MAX_DEVICES >= 4 && MAX_DEVICES <= 1 << Handle::INDEX_BITS, "HWBUS_MAX_DEVICES out of range");
 
-/// A device's name for capabilities: its slot index.
+/// A device's name for capabilities: its slot and which of the slot's devices it is, never one an earlier device had. A number
+/// with generation 0 names no device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Handle(pub u32);
 
 impl Handle {
-    const fn new(index: usize) -> Self {
-        Handle(index as u32)
+    /// The low bits are the slot, the rest the generation: the layout of every capability resource that names a slot.
+    pub const INDEX_BITS: u32 = 12;
+    const GEN_MAX: u32 = u32::MAX >> Self::INDEX_BITS;
+
+    const fn new(index: usize, generation: u32) -> Self {
+        Handle(generation << Self::INDEX_BITS | index as u32)
     }
     pub const fn index(self) -> usize {
-        self.0 as usize
+        (self.0 & ((1 << Self::INDEX_BITS) - 1)) as usize
+    }
+    const fn generation(self) -> u32 {
+        self.0 >> Self::INDEX_BITS
     }
 }
 
@@ -43,6 +51,9 @@ pub enum State {
     NotAdmitted,
     /// Detected; nothing names it.
     Unmatched,
+    /// It left the bus while a program still had its registers mapped, or memory it may reach: nobody gets it, and its slot and
+    /// its windows are no other device's until that ends.
+    Leaving,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,27 +84,17 @@ impl Binding {
     }
 }
 
-/// The tasks (process ids) holding a slot's ring-3 claims of one kind.
+/// Processes that can hold the registers of one device at once (Kconfig `HWBUS_HOLDERS`).
+pub const HOLDERS: usize = azos_limits::HWBUS_HOLDERS;
+
+/// A process that holds registers of a device, and in how many maps. Process 0 is nobody.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Claimant {
-    Nobody,
-    Task(u32),
-    Several,
+struct Holder {
+    tid: u32,
+    maps: u32,
 }
 
-impl Claimant {
-    fn with(self, tid: u32) -> Self {
-        match self {
-            Claimant::Nobody => Claimant::Task(tid),
-            Claimant::Task(t) if t == tid => self,
-            _ => Claimant::Several,
-        }
-    }
-
-    fn open_to(self, tid: u32) -> bool {
-        matches!(self, Claimant::Nobody) || self == Claimant::Task(tid)
-    }
-}
+const NOBODY: Holder = Holder { tid: 0, maps: 0 };
 
 /// Why a device sharing an isolation group with another is not open to one task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,12 +110,10 @@ pub struct Slot {
     pub dev: Device,
     pub state: State,
     pub binding: Binding,
-    /// Successful ring-3 mappings outlive policy changes and exclude native drivers.
-    user_maps: u32,
-    /// Who mapped the registers (`claim_user_window_by`); an opened I/O port range is held by an unnamed task.
-    regs: Claimant,
+    /// Who maps the registers or has the ports open. A map outlives policy changes and excludes native drivers, until its process ends.
+    holders: [Holder; HOLDERS],
     /// Who holds a live DMA binding, and how many `claim_dma_window` bookings are open.
-    dma: Claimant,
+    dma: Option<u32>,
     dma_claims: u32,
     /// Suspend in reverse bind order and resume in bind order.
     seq: u32,
@@ -134,7 +133,49 @@ impl Slot {
         match self.state {
             State::Bound => self.binding.foreign(),
             State::Unbound | State::NotAdmitted | State::Unmatched => true,
-            State::Free | State::Detected | State::Probing | State::ProbeFailed => false,
+            State::Free | State::Detected | State::Probing | State::ProbeFailed | State::Leaving => false,
+        }
+    }
+
+    /// Has `tid` its registers mapped, or its ports open?
+    fn held_by(&self, tid: u32) -> bool {
+        self.holders.iter().any(|x| x.maps != 0 && x.tid == tid)
+    }
+
+    /// Does nobody but `tid` hold its registers?
+    fn regs_open_to(&self, tid: u32) -> bool {
+        self.holders.iter().all(|x| x.maps == 0 || x.tid == tid)
+    }
+
+    /// Does nobody but `tid` hold its DMA?
+    fn dma_open_to(&self, tid: u32) -> bool {
+        self.dma.is_none_or(|t| t == tid)
+    }
+
+    /// Has a program anything of it?
+    fn claimed(&self) -> bool {
+        self.dma_claims != 0 || self.holders.iter().any(|x| x.maps != 0)
+    }
+
+    /// One more map of `tid`. `false`: [`HOLDERS`] other processes hold it.
+    fn hold(&mut self, tid: u32) -> bool {
+        let at = self.holders.iter().position(|x| x.maps != 0 && x.tid == tid).or_else(|| self.holders.iter().position(|x| x.maps == 0));
+        let Some(x) = at.and_then(|i| self.holders.get_mut(i)) else { return false };
+        *x = Holder { tid, maps: x.maps.saturating_add(1) };
+        true
+    }
+
+    fn unhold(&mut self, tid: u32) {
+        if let Some(x) = self.holders.iter_mut().find(|x| x.maps != 0 && x.tid == tid) {
+            x.maps -= 1;
+        }
+    }
+
+    /// A device that left goes when the last thing a program had of it is back.
+    fn free_if_left(&mut self) {
+        let done = !self.claimed();
+        if self.state == State::Leaving && (done || cfg!(feature = "slot-reused-while-held-canary")) {
+            self.state = State::Free;
         }
     }
 }
@@ -196,6 +237,8 @@ pub enum Event<'a> {
     UnbindLeaked { h: Handle, dev: &'a Device, driver: &'a str, held: Held },
     SuspendRefused { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError },
     ResumeFailed { h: Handle, dev: &'a Device, driver: &'a str, err: ProbeError },
+    /// It is not on the bus any more. `held`: a program still has something of it ([`State::Leaving`]).
+    Removed { h: Handle, dev: &'a Device, held: bool },
 }
 
 pub trait Sink {
@@ -247,6 +290,9 @@ pub enum UnbindError {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AddError {
     Full,
+    /// A program maps, or may still map, a page its registers lie in: the map lasts as long as the program, whoever is behind it.
+    /// Its registers have to be placed elsewhere, or not answer at all.
+    Held,
 }
 
 /// What a register window that ring 3 may not map overlaps (or is). The number is in the decision record of a refused grant.
@@ -271,8 +317,37 @@ pub enum WindowRefusal {
     OtherDevice = 9,
 }
 
+/// Which registers of a device a map asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Part {
+    /// [`Device::window`]: a BAR number, or an entry of `reg`.
+    pub window: usize,
+    /// Bytes into the window; a page boundary unless 0.
+    pub offset: u64,
+    /// Bytes, or 0 for all there are up to the window's end or the first page that holds interrupt messages.
+    pub len: u64,
+}
+
+impl Part {
+    /// All of window 0.
+    pub const FIRST: Part = Part { window: 0, offset: 0, len: 0 };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PartRefusal {
+    /// The device, that window or a page of the part is not ring 3's, or there is no such window.
+    NotRing3,
+    /// The part does not lie in the window, or starts inside a page.
+    BadPart,
+    /// [`HOLDERS`] other processes hold the device.
+    Crowded,
+}
+
 /// Ranges the kernel marks with [`Bus::protect`], after merging.
 pub const PROTECTED_RANGES: usize = azos_limits::HWBUS_PROTECTED_RANGES;
+
+/// Links between devices ([`Bus::link`], Kconfig `HWBUS_LINKS`).
+pub const LINKS: usize = azos_limits::HWBUS_LINKS;
 
 /// Register frames of core blocks the kernel marks with [`Bus::protect_block`].
 pub const BLOCK_FRAMES: usize = 64;
@@ -311,6 +386,8 @@ pub struct Bus {
     protected: [Option<(u64, u64, WindowRefusal)>; PROTECTED_RANGES],
     /// Every frame of every core block of the machine, one that is disabled or in no slot too.
     frames: [Option<(u64, u64, WindowRefusal)>; BLOCK_FRAMES],
+    /// `(consumer, supplier)`: what a device needs of another, by the firmware's description of the machine.
+    links: [Option<(Handle, Handle)>; LINKS],
     /// Devices refused because every slot was taken.
     refused: u32,
     /// The next bind's [`Slot::seq`].
@@ -331,9 +408,8 @@ const FREE: Slot = Slot {
     dev: Device::EMPTY,
     state: State::Free,
     binding: Binding::None,
-    user_maps: 0,
-    regs: Claimant::Nobody,
-    dma: Claimant::Nobody,
+    holders: [NOBODY; HOLDERS],
+    dma: None,
     dma_claims: 0,
     seq: 0,
     suspended: false,
@@ -346,6 +422,7 @@ impl Bus {
             slots: [FREE; MAX_DEVICES],
             protected: [None; PROTECTED_RANGES],
             frames: [None; BLOCK_FRAMES],
+            links: [None; LINKS],
             refused: 0,
             next_seq: 0,
             page: 1,
@@ -381,7 +458,7 @@ impl Bus {
     /// Does a group peer of `h` have registers or DMA held by a task other than `tid`?
     fn group_held(&self, h: Handle, tid: u32) -> bool {
         let Some(me) = self.get(h) else { return false };
-        self.iter().any(|(o, s)| o != h && (self.grouped)(&me.dev, &s.dev) && (!s.regs.open_to(tid) || !s.dma.open_to(tid)))
+        self.iter().any(|(o, s)| o != h && (self.grouped)(&me.dev, &s.dev) && (!s.regs_open_to(tid) || !s.dma_open_to(tid)))
     }
 
     /// `base..base+size` widened to whole pages: what a map of it exposes.
@@ -398,6 +475,9 @@ impl Bus {
     /// Record a device in the first free slot. [`Access::add`] is the call
     /// that also reports it.
     pub fn insert(&mut self, dev: Device) -> Result<Handle, AddError> {
+        if self.under_a_map(None, &dev) {
+            return Err(AddError::Held);
+        }
         let Some(i) = self.slots.iter().position(|s| s.state == State::Free) else {
             self.refused = self.refused.saturating_add(1);
             // No window can be checked against registers that are in no slot.
@@ -408,32 +488,90 @@ impl Bus {
         s.dev = dev;
         s.state = State::Detected;
         s.binding = Binding::None;
-        s.user_maps = 0;
-        s.regs = Claimant::Nobody;
-        s.dma = Claimant::Nobody;
+        s.holders = [NOBODY; HOLDERS];
+        s.dma = None;
         s.dma_claims = 0;
         s.suspended = false;
-        s.generation = s.generation.wrapping_add(1);
-        Ok(Handle::new(i))
+        // Past the last one it starts again: whoever freed the slot took back every capability that names it.
+        s.generation = if s.generation >= Handle::GEN_MAX { 1 } else { s.generation + 1 };
+        Ok(Handle::new(i, s.generation))
+    }
+
+    /// Does a page of the registers of `dev` belong to a device, other than `except`, that a program has? Which of its windows the
+    /// program maps is not known, so all of them count.
+    fn under_a_map(&self, except: Option<Handle>, dev: &Device) -> bool {
+        let shown = |(b, z): (u64, u64)| {
+            let (lo, len) = self.pages_of(b, z);
+            dev.windows().any(|(base, size)| overlaps(lo, len, base, size))
+        };
+        let over = |o: &Device| o.windows_cut || dev.windows_cut || o.windows().any(shown);
+        !cfg!(feature = "add-under-map-canary") && self.iter().any(|(h, s)| Some(h) != except && s.claimed() && over(&s.dev))
+    }
+
+    /// `consumer` works only once `supplier` does (its clock, its reset, its rail, the bus it hangs from): a stage that binds both
+    /// binds the supplier first, and a suspend takes the consumer down first. A handle of no device links nothing. `false`: no room, and their order is the slots'.
+    pub fn link(&mut self, consumer: Handle, supplier: Handle) -> bool {
+        let link = Some((consumer, supplier));
+        if consumer == supplier || self.get(consumer).is_none() || self.get(supplier).is_none() || self.links.contains(&link) {
+            return true;
+        }
+        let free = self.links.iter_mut().find(|l| l.is_none());
+        free.map(|l| *l = link).is_some()
+    }
+
+    fn suppliers(&self, h: Handle) -> impl Iterator<Item = Handle> + '_ {
+        self.links.iter().flatten().filter(move |(c, _)| *c == h).map(|&(_, s)| s)
+    }
+
+    /// Does `from` need `to`, straight or through others?
+    fn needs(&self, from: Handle, to: Handle) -> bool {
+        let mut seen = [false; MAX_DEVICES];
+        seen[from.index()] = true;
+        // Each round reaches one link further, and no path without a loop is longer than the table.
+        for _ in 0..LINKS {
+            let mut grew = false;
+            for &(c, s) in self.links.iter().flatten() {
+                if seen[c.index()] && !seen[s.index()] {
+                    seen[s.index()] = true;
+                    grew = true;
+                }
+            }
+            if seen[to.index()] || !grew {
+                break;
+            }
+        }
+        seen[to.index()]
+    }
+
+    /// Must `h` wait for a supplier that is `coming` in this stage? In a loop of links the lowest slot goes first.
+    fn waits(&self, h: Handle, coming: impl Fn(Handle, &Slot) -> bool) -> bool {
+        self.suppliers(h).any(|s| {
+            self.get(s).is_some_and(|slot| coming(s, slot)) && !(h.index() < s.index() && self.needs(s, h))
+        })
     }
 
     /// Take `dev` as what is now known of the device in `h`: its BARs were placed after it was added. `false`, and nothing changes,
-    /// for one a task has.
+    /// for one a task has, or whose registers lie where [`AddError::Held`] refuses them.
     pub fn refresh(&mut self, h: Handle, dev: Device) -> bool {
-        let open = |s: &&mut Slot| s.user_maps == 0 && s.dma_claims == 0;
-        self.slot_mut(h).filter(open).map(|s| s.dev = dev).is_some()
+        !self.under_a_map(Some(h), &dev) && self.slot_mut(h).filter(|s| !s.claimed()).map(|s| s.dev = dev).is_some()
     }
 
     /// The live slot `h` names, `None` for a free slot or a handle past the table.
     pub fn get(&self, h: Handle) -> Option<&Slot> {
         let s = self.slots.get(h.index())?;
-        (s.state != State::Free).then_some(s)
+        (s.state != State::Free && (s.generation == h.generation() || cfg!(feature = "handle-no-generation-canary"))).then_some(s)
+    }
+
+    /// The device in slot `i`, whichever it is now.
+    pub fn at(&self, i: usize) -> Option<Handle> {
+        let s = self.slots.get(i).filter(|s| s.state != State::Free)?;
+        Some(Handle::new(i, s.generation))
     }
 
     /// Every live slot, in slot order.
     pub fn iter(&self) -> impl Iterator<Item = (Handle, &Slot)> {
         self.slots.iter().enumerate().filter(|(_, s)| s.state != State::Free)
-            .map(|(i, s)| (Handle::new(i), s))
+            .map(|(i, s)| (Handle::new(i, s.generation), s))
     }
 
     pub fn len(&self) -> usize {
@@ -456,13 +594,34 @@ impl Bus {
         Some((s.dev.base, self.clear_window(&s.dev)))
     }
 
+    /// Whether ring 3 may be granted `h`: it has a window to map, or it is the ACPI firmware's, which may have only ports and a line.
+    pub fn offered(&self, h: Handle) -> bool {
+        self.user_window(h).is_some() || self.get(h).is_some_and(|s| s.dev.kind == BusKind::Acpi && s.dev.size == 0 && s.user_settled())
+    }
+
+    /// The ports of an ACPI firmware device, `(first, last)`: the kernel listed them for ring 3, though it keeps them from any other grant.
+    pub fn firmware_ports(&self, h: Handle) -> Option<(u16, u16)> {
+        let s = self.get(h).filter(|s| s.dev.kind == BusKind::Acpi && s.user_settled())?;
+        s.dev.io_bars[0]
+    }
+
+    /// The first port of `first..=last` that is the ACPI firmware's.
+    pub fn firmware_port_in(&self, first: u16, last: u16) -> Option<u16> {
+        let blocks = self.iter().filter(|(_, s)| s.dev.kind == BusKind::Acpi).flat_map(|(_, s)| s.dev.io_bars.into_iter().flatten());
+        blocks.filter(|&(f, l)| f <= last && first <= l).map(|(f, _)| f.max(first)).min()
+    }
+
     /// Bytes of the window of `dev` before the first page that holds interrupt messages of any device: a page is shown whole, so
     /// the registers beside a message in one are not shown either. 0 when that is its first page.
     pub fn clear_window(&self, dev: &Device) -> u64 {
+        self.clear_run(dev.base, dev.size)
+    }
+
+    fn clear_run(&self, base: u64, size: u64) -> u64 {
         if cfg!(feature = "window-messages-canary") {
-            return dev.size;
+            return size;
         }
-        self.iter().map(|(_, s)| s.dev.clear_of_messages(dev.base, dev.size, self.page)).min().unwrap_or(dev.size)
+        self.iter().map(|(_, s)| s.dev.clear_of_messages(base, size, self.page)).min().unwrap_or(size)
     }
 
     /// Mark `base..base+size` as memory no register window of any device may overlap (RAM, the kernel image). Ranges of one kind
@@ -489,6 +648,11 @@ impl Bus {
         kept
     }
 
+    /// The ranges of memory a window is kept clear of, `(base, bytes)`: all the machine has.
+    pub fn memory(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.protected.iter().flatten().filter(|r| r.2 == WindowRefusal::Ram).map(|r| (r.0, r.1))
+    }
+
     /// Keep every window clear of `regs`, the registers of a node that is a core block by its properties (`marked`) or by its
     /// `compatible` list, whatever its status. Any other node is ignored. When a frame is missing (`whole` is `false`: the node
     /// has more) or has no room in the table, no window can be checked against it, so every one is refused.
@@ -510,15 +674,20 @@ impl Bus {
         self.unchecked = true;
     }
 
-    /// Why the window of `h` is not ring 3's regardless of its life: it
-    /// lies over another device's registers; the pages
+    /// Why the window of `h` is not ring 3's regardless of its life: the pages
     /// it is mapped in are, or overlap, a protected range, an interrupt
     /// controller, an IOMMU or a PCI host bridge, or hold another device's
     /// registers; its first page holds interrupt messages; or every window is
     /// refused.
     pub fn window_refusal(&self, h: Handle) -> Option<WindowRefusal> {
+        let dev = &self.get(h)?.dev;
+        let window = (dev.base, dev.size);
+        self.refusal_of(h, window).or_else(|| (dev.size != 0 && self.clear_window(dev) == 0).then_some(WindowRefusal::Messages))
+    }
+
+    /// [`Self::window_refusal`] of one window of `h`, whatever messages it holds.
+    fn refusal_of(&self, h: Handle, (base, size): (u64, u64)) -> Option<WindowRefusal> {
         let s = self.get(h)?;
-        let (base, size) = (s.dev.base, s.dev.size);
         if size == 0 {
             return None;
         }
@@ -526,15 +695,16 @@ impl Bus {
             return Some(WindowRefusal::Unchecked);
         }
         let (lo, len) = self.pages_of(base, size);
-        if let Some(&(_, _, why)) = self.frames.iter().flatten().find(|&&(b, z, _)| overlaps(lo, len, b, z)) {
+        // The one page of configuration space the kernel offers, to be read: the firmware map lists it as kept.
+        let config = |why| s.dev.kind == BusKind::Acpi && s.dev.read_only && matches!(why, WindowRefusal::PciHost | WindowRefusal::OtherDevice);
+        if let Some(&(_, _, why)) = self.frames.iter().flatten().find(|&&(b, z, why)| overlaps(lo, len, b, z) && !config(why)) {
             return Some(why);
-        }
-        if self.clear_window(&s.dev) == 0 {
-            return Some(WindowRefusal::Messages);
         }
         let memory = s.dev.kind == BusKind::Dt || !cfg!(feature = "window-bus-canary");
         if memory && !cfg!(feature = "window-overlap-canary") {
-            if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, _)| overlaps(lo, len, b, z)) {
+            // The firmware's memory is what the kernel itself offers of it, cut clear of all that anyone uses: no device names it.
+            let its_own = |why: WindowRefusal| config(why) || (s.dev.kind == BusKind::Acpi && !s.dev.read_only && why == WindowRefusal::Ram);
+            if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, why)| overlaps(lo, len, b, z) && !its_own(why)) {
                 return Some(why);
             }
         }
@@ -554,6 +724,10 @@ impl Bus {
                 return Some(r);
             }
         }
+        if s.dev.kind == BusKind::Acpi {
+            // From a map nobody checked: not a page of any device, whole or in part.
+            return others().any(|o| windows(o).any(|(b, z)| overlaps(lo, len, b, z))).then_some(WindowRefusal::SharedPage);
+        }
         // A device-tree node can hold its children's registers (a bus, a system controller): that is refused only when the kernel
         // drives the other one. Between any other two devices one of the addresses is wrong, whoever gave it.
         let driven = |o: &Slot| !o.user_settled() && (o.state != State::Detected || s.user_settled());
@@ -568,13 +742,28 @@ impl Bus {
         shared.then_some(WindowRefusal::SharedPage)
     }
 
-    /// Reserve the window against native binds. Undo the claim with
-    /// [`Self::unclaim_user_window`] only if the mapping fails.
-    fn claim_user_window(&mut self, h: Handle) -> Option<(u64, u64)> {
-        let window = self.user_window(h)?;
-        let s = self.slot_mut(h)?;
-        s.user_maps = s.user_maps.saturating_add(1);
-        Some(window)
+    /// The registers `part` of `h` names, `(physical base, bytes)`: every byte of it ring 3's, or a refusal.
+    fn user_part(&self, h: Handle, part: Part) -> Result<(u64, u64), PartRefusal> {
+        let s = self.get(h).filter(|s| s.user_settled()).ok_or(PartRefusal::NotRing3)?;
+        let (base, size) = s.dev.window(part.window).ok_or(PartRefusal::NotRing3)?;
+        if self.refusal_of(h, (base, size)).is_some() {
+            return Err(PartRefusal::NotRing3);
+        }
+        let from = base.checked_add(part.offset).filter(|_| part.offset < size).ok_or(PartRefusal::BadPart)?;
+        let rest = size - part.offset;
+        if part.len > rest || (part.offset != 0 && from % self.page != 0) {
+            return Err(PartRefusal::BadPart);
+        }
+        let clear = self.clear_run(from, rest);
+        if clear == 0 || part.len > clear {
+            return Err(PartRefusal::NotRing3);
+        }
+        Ok((from, if part.len == 0 { clear } else { part.len }))
+    }
+
+    /// `(number, bytes)` of each window of `h` ring 3 may map now, as a map of the whole of it would answer.
+    pub fn user_windows(&self, h: Handle) -> impl Iterator<Item = (usize, u64)> + '_ {
+        (0..WINDOWS).filter_map(move |n| self.user_part(h, Part { window: n, ..Part::FIRST }).ok().map(|(_, bytes)| (n, bytes)))
     }
 
     /// Reserve every bus master with an I/O BAR overlapping `first..=last` against native binds, for task `tid`.
@@ -582,64 +771,126 @@ impl Bus {
     /// handle and reserve none.
     pub fn claim_user_ports(&mut self, first: u16, last: u16, tid: u32) -> Result<(), Handle> {
         let hit = |s: &Slot| s.dev.may_master_bus() && s.dev.io_bar_over(first, last);
-        if let Some(i) = self.slots.iter().position(|s| s.state != State::Free && hit(s) && !s.user_settled()) {
-            return Err(Handle::new(i));
+        if let Some((h, _)) = self.iter().find(|(_, s)| hit(s) && !s.user_settled()) {
+            return Err(h);
         }
-        let other_task = (0..self.slots.len()).find(|&i| {
-            let s = &self.slots[i];
-            s.state != State::Free
-                && hit(s)
-                && (!s.dma.open_to(tid) || self.group_held(Handle::new(i), tid))
-        });
-        if let Some(i) = other_task {
-            return Err(Handle::new(i));
+        if let Some((h, _)) = self.iter().find(|&(h, s)| hit(s) && (!s.dma_open_to(tid) || self.group_held(h, tid))) {
+            return Err(h);
         }
         if !cfg!(feature = "ports-claim-canary") {
-            for s in self.slots.iter_mut().filter(|s| s.state != State::Free && hit(s)) {
-                s.user_maps = s.user_maps.saturating_add(1);
-                s.regs = s.regs.with(tid);
+            for i in 0..MAX_DEVICES {
+                if self.slots[i].state == State::Free || !hit(&self.slots[i]) || self.slots[i].hold(tid) {
+                    continue;
+                }
+                for s in self.slots[..i].iter_mut().filter(|s| s.state != State::Free && hit(s)) {
+                    s.unhold(tid);
+                }
+                return Err(Handle::new(i, self.slots[i].generation));
             }
         }
         Ok(())
     }
 
     /// Give back the booking of [`claim_user_ports`](Self::claim_user_ports)
-    /// for ports that were not opened.
-    pub fn unclaim_user_ports(&mut self, first: u16, last: u16) {
+    /// for ports that `tid` did not open.
+    pub fn unclaim_user_ports(&mut self, first: u16, last: u16, tid: u32) {
         for s in self.slots.iter_mut().filter(|s| s.state != State::Free && s.dev.may_master_bus() && s.dev.io_bar_over(first, last)) {
-            s.user_maps = s.user_maps.saturating_sub(1);
-            if s.user_maps == 0 {
-                s.regs = Claimant::Nobody;
-            }
+            s.unhold(tid);
+            s.free_if_left();
         }
+    }
+
+    /// The process `tid` ended, and its address space with every register it mapped: its claims end too, before its number can be
+    /// another process's. Memory a device may still reach keeps its booking ([`Self::unclaim_dma_window`] ends that).
+    pub fn release_task(&mut self, tid: u32) {
+        if cfg!(feature = "claims-outlive-canary") {
+            return;
+        }
+        for s in self.slots.iter_mut().filter(|s| s.held_by(tid)) {
+            for x in s.holders.iter_mut().filter(|x| x.tid == tid) {
+                *x = NOBODY;
+            }
+            s.free_if_left();
+        }
+    }
+
+    /// Does another device of the bus raise the line of `h`?
+    pub fn line_shared(&self, h: Handle) -> bool {
+        self.line_mates(h).next().is_some()
+    }
+
+    fn line_mates(&self, h: Handle) -> impl Iterator<Item = &Slot> {
+        let line = self.get(h).map_or(0, |s| s.dev.irq);
+        self.iter().filter(move |&(o, s)| o != h && line != 0 && s.dev.irq == line && s.state != State::Leaving).map(|(_, s)| s)
+    }
+
+    /// The device `h` leaves: does the binding `tid` has of its line end with it? Not while the line is another device's too, unless
+    /// `tid` had this one and has none of those.
+    pub fn line_ends_with(&self, h: Handle, tid: u32) -> bool {
+        let has = |s: &Slot| s.held_by(tid) || s.dma == Some(tid);
+        !self.line_shared(h) || (self.get(h).is_some_and(has) && !self.line_mates(h).any(has))
+    }
+
+    /// The device `h`, which no kernel driver has, is not there any more: its slot is free, or [`State::Leaving`] while a program
+    /// has something of it (the answer).
+    fn leave(&mut self, h: Handle) -> bool {
+        for l in self.links.iter_mut().filter(|l| l.is_some_and(|(c, s)| c == h || s == h)) {
+            *l = None;
+        }
+        let Some(s) = self.slot_mut(h) else { return false };
+        s.binding = Binding::None;
+        s.state = State::Leaving;
+        s.free_if_left();
+        s.state == State::Leaving
     }
 
     /// Give back one booking of [`claim_user_window_by`](Self::claim_user_window_by)
-    /// whose mapping failed.
-    pub fn unclaim_user_window(&mut self, h: Handle) {
+    /// by `tid` whose mapping failed.
+    pub fn unclaim_user_window(&mut self, h: Handle, tid: u32) {
         if let Some(s) = self.slot_mut(h) {
-            s.user_maps = s.user_maps.saturating_sub(1);
-            if s.user_maps == 0 {
-                s.regs = Claimant::Nobody;
-            }
+            s.unhold(tid);
+            s.free_if_left();
         }
     }
 
-    /// Reserve the window as [`Self::claim_user_window`] does, and `tid` is noted as holding the registers.
-    pub fn claim_user_window_by(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)> {
-        if self.get(h).is_some_and(|s| !s.dma.open_to(tid)) || self.group_held(h, tid) {
-            return None;
+    /// Reserve the device against native binds for a map of `part` of its registers, and note `tid` as holding them. Undo it with
+    /// [`Self::unclaim_user_window`] only if the mapping fails.
+    pub fn claim_user_window_by(&mut self, h: Handle, tid: u32, part: Part) -> Result<(u64, u64), PartRefusal> {
+        if self.get(h).is_some_and(|s| !s.dma_open_to(tid)) || self.group_held(h, tid) {
+            return Err(PartRefusal::NotRing3);
         }
-        let window = self.claim_user_window(h)?;
-        let s = self.slot_mut(h)?;
-        s.regs = s.regs.with(tid);
-        Some(window)
+        let registers = self.user_part(h, part)?;
+        let s = self.slot_mut(h).ok_or(PartRefusal::NotRing3)?;
+        s.hold(tid).then_some(registers).ok_or(PartRefusal::Crowded)
+    }
+
+    /// [`Self::claim_user_window_by`] of the page that shows the configuration space of the PCI function `h`: its address. Only a
+    /// function whose registers ring 3 may have shows it.
+    pub fn claim_user_config(&mut self, h: Handle, tid: u32) -> Option<u64> {
+        let dev = &self.get(h).filter(|s| s.dma_open_to(tid))?.dev;
+        let page = dev.config.filter(|_| dev.kind == BusKind::Pci && self.user_window(h).is_some() && !self.group_held(h, tid))?;
+        self.slot_mut(h)?.hold(tid).then_some(page)
+    }
+
+    /// The requester id of the PCI function `h`, for its driver `tid`: ring 3 has its registers mapped, and no other task its DMA
+    /// or its isolation group.
+    pub fn message_source(&self, h: Handle, tid: u32) -> Option<u16> {
+        let s = self.get(h).filter(|s| s.dev.kind == BusKind::Pci && s.held_by(tid) && s.dma_open_to(tid))?;
+        let PciId { bus, device, function, .. } = s.dev.pci;
+        (self.user_window(h).is_some() && !self.group_held(h, tid))
+            .then_some((bus as u16) << 8 | (device as u16) << 3 | function as u16)
+    }
+
+    /// Window `number` of `h` when it is where the device says and nobody else's, whatever messages it holds: the kernel may write
+    /// them there.
+    pub fn sound_window(&self, h: Handle, number: usize) -> Option<(u64, u64)> {
+        let window = self.get(h)?.dev.window(number)?;
+        self.refusal_of(h, window).is_none().then_some(window)
     }
 
     /// Book the window for a DMA binding of task `tid`. One task holds a device's DMA at a time: another
     /// task's booking is refused while the first is open, and so is a grouped device whose registers another task
-    /// mapped, or whose group peer another task holds. (A register mapping is never given back, so a lone device
-    /// whose driver restarted still binds.) Give it back with [`Self::unclaim_dma_window`].
+    /// mapped, or whose group peer another task holds. Give it back with [`Self::unclaim_dma_window`].
     pub fn claim_dma_window(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)> {
         let window = self.user_window(h)?;
         if self.group_held(h, tid) {
@@ -647,12 +898,11 @@ impl Bus {
         }
         let grouped = self.has_group_peer(h);
         let s = self.slot_mut(h)?;
-        if !s.dma.open_to(tid) || (grouped && !s.regs.open_to(tid)) {
+        if !s.dma_open_to(tid) || (grouped && !s.regs_open_to(tid)) {
             return None;
         }
-        s.dma = Claimant::Task(tid);
+        s.dma = Some(tid);
         s.dma_claims = s.dma_claims.saturating_add(1);
-        s.user_maps = s.user_maps.saturating_add(1);
         Some(window)
     }
 
@@ -661,18 +911,15 @@ impl Bus {
         if let Some(s) = self.slot_mut(h) {
             s.dma_claims = s.dma_claims.saturating_sub(1);
             if s.dma_claims == 0 {
-                s.dma = Claimant::Nobody;
+                s.dma = None;
             }
+            s.free_if_left();
         }
-        self.unclaim_user_window(h);
     }
 
     /// The task holding `h`'s DMA bookings, if one does.
     pub fn dma_owner(&self, h: Handle) -> Option<u32> {
-        match self.get(h)?.dma {
-            Claimant::Task(t) => Some(t),
-            _ => None,
-        }
+        self.get(h)?.dma
     }
 
     /// May `tid` bind DMA for the isolation group `member` names, besides `except` (the device it books)?
@@ -687,7 +934,7 @@ impl Bus {
             if !s.user_settled() {
                 return Err(PeerRefusal::Driver);
             }
-            if !s.regs.open_to(tid) || !s.dma.open_to(tid) {
+            if !s.regs_open_to(tid) || !s.dma_open_to(tid) {
                 return Err(PeerRefusal::OtherTask);
             }
             held |= s.dma_claims != 0;
@@ -696,8 +943,8 @@ impl Bus {
     }
 
     fn slot_mut(&mut self, h: Handle) -> Option<&mut Slot> {
-        let s = self.slots.get_mut(h.index())?;
-        (s.state != State::Free).then_some(s)
+        self.get(h)?;
+        self.slots.get_mut(h.index())
     }
 
     /// The launcher starts a class server only if a device is bound to the class.
@@ -770,6 +1017,22 @@ impl Bus {
             }
         }
         out[..n].sort_unstable_by(|a, b| b.map(|x| x.1).cmp(&a.map(|x| x.1)));
+        // A supplier that was bound again is newer than its consumers: it goes behind them. A loop of links ends with the rounds.
+        let at = |out: &[Option<(Handle, u32)>], h| out.iter().flatten().position(|x| x.0 == h);
+        for _ in 0..n {
+            let mut moved = false;
+            for &(c, s) in self.links.iter().flatten() {
+                if let (Some(c), Some(s)) = (at(&out[..n], c), at(&out[..n], s)) {
+                    if s < c {
+                        out[s..=c].rotate_left(1);
+                        moved = true;
+                    }
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
         (out, n)
     }
 
@@ -787,7 +1050,7 @@ impl Bus {
     /// Reserve a native probe under the lock before calling its driver with the lock released.
     fn plan_verdict<'a>(&mut self, h: Handle, verdict: Verdict<'a>) -> Plan<'a> {
         let Some(slot) = self.get(h) else { return Plan::Skip };
-        if matches!(slot.state, State::Probing | State::Bound) {
+        if matches!(slot.state, State::Probing | State::Bound | State::Leaving) {
             return Plan::Skip;
         }
         let dev = slot.dev;
@@ -806,11 +1069,11 @@ impl Bus {
 
     fn plan_choice<'a>(&mut self, h: Handle, choice: Choice<'a>) -> Plan<'a> {
         let Some(slot) = self.get(h) else { return Plan::Skip };
-        if matches!(slot.state, State::Probing | State::Bound) {
+        if matches!(slot.state, State::Probing | State::Bound | State::Leaving) {
             return Plan::Skip;
         }
         let dev = slot.dev;
-        let mapped = slot.user_maps != 0;
+        let mapped = slot.claimed();
         match choice {
             Choice::Native(name) if mapped => {
                 self.settle(h, State::ProbeFailed);
@@ -942,6 +1205,8 @@ pub trait Access {
 
     /// Devices skipped by `accept` remain detected for later boot stages. The predicate
     /// runs under the bus lock and must be cheap and acquire no locks.
+    /// In slot order, but a device follows the suppliers this stage binds too ([`Bus::link`]). One that a later stage binds, or
+    /// that has no driver, holds nobody: a safety stage does not wait for the rest of the machine.
     fn bind_where(
         &mut self,
         rules: &Rules<'_>,
@@ -949,21 +1214,29 @@ pub trait Access {
         sink: &mut dyn Sink,
         accept: &dyn Fn(&Device, &Verdict<'_>) -> bool,
     ) {
-        for i in 0..MAX_DEVICES {
-            let h = Handle::new(i);
-            let plan = self.with(|b| {
-                let s = &b.slots[i];
-                if s.state != State::Detected {
-                    return Plan::Skip;
-                }
-                let dev = s.dev;
-                let verdict = b.decide_slot(h, &dev, rules);
-                if !accept(&s.dev, &verdict) {
-                    return Plan::Skip;
-                }
-                b.plan_verdict(h, verdict)
-            });
-            run_plan(self, h, plan, drivers, sink);
+        // Every round binds a device at least, or nobody waits.
+        for _ in 0..MAX_DEVICES {
+            let mut waiting = false;
+            for i in 0..MAX_DEVICES {
+                let Some(h) = self.with(|b| b.at(i)) else { continue };
+                let plan = self.with(|b| {
+                    let ours = |h: Handle, s: &Slot| {
+                        let verdict = (s.state == State::Detected).then(|| b.decide_slot(h, &s.dev, rules))?;
+                        accept(&s.dev, &verdict).then_some(verdict)
+                    };
+                    let Some(verdict) = b.get(h).and_then(|s| ours(h, s)) else { return Plan::Skip };
+                    let coming = |h: Handle, s: &Slot| matches!(ours(h, s), Some(Verdict::Bind(_)));
+                    if !cfg!(feature = "links-ignored-canary") && b.waits(h, coming) {
+                        waiting = true;
+                        return Plan::Skip;
+                    }
+                    b.plan_verdict(h, verdict)
+                });
+                run_plan(self, h, plan, drivers, sink);
+            }
+            if !waiting {
+                break;
+            }
         }
     }
 
@@ -971,11 +1244,11 @@ pub trait Access {
     /// Preserve unchanged bindings and respect drivers that refuse removal.
     fn reconcile(&mut self, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) {
         for i in 0..MAX_DEVICES {
-            let h = Handle::new(i);
+            let Some(h) = self.with(|b| b.at(i)) else { continue };
             let act = self.with(|b| {
                 let s = b.slots[i];
                 // Later boot stages will bind detected devices under the rules then in force.
-                if matches!(s.state, State::Free | State::Detected | State::Probing) {
+                if matches!(s.state, State::Free | State::Detected | State::Probing | State::Leaving) {
                     return Act::Keep;
                 }
                 let verdict = b.decide_slot(h, &s.dev, rules);
@@ -1019,7 +1292,7 @@ pub trait Access {
     fn refuse_foreign_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize {
         let mut n = 0;
         for i in 0..MAX_DEVICES {
-            let h = Handle::new(i);
+            let Some(h) = self.with(|b| b.at(i)) else { continue };
             let out = self.with(|b| {
                 let s = b.get(h)?;
                 // Gate canary, never in a real build: the devices stay shown bound.
@@ -1075,6 +1348,21 @@ pub trait Access {
         }
         self.with(|b| b.settle(h, State::Unbound));
         sink.event(&Event::Unbound { h, dev: &dev, was: binding });
+        Ok(())
+    }
+
+    /// The device `h` left the bus: its kernel driver lets go first, and `Err` when it will not, which keeps the device. The caller
+    /// takes back the capabilities that name it before, and tells who holds it after.
+    fn remove(&mut self, h: Handle, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), UnbindError> {
+        let Some((dev, state)) = self.with(|b| b.get(h).map(|s| (s.dev, s.state))) else { return Err(UnbindError::NotBound) };
+        match state {
+            State::Bound => self.unbind(h, drivers, sink)?,
+            State::Probing => return Err(UnbindError::Refused),
+            State::Leaving => return Ok(()),
+            _ => {}
+        }
+        let held = self.with(|b| b.leave(h));
+        sink.event(&Event::Removed { h, dev: &dev, held });
         Ok(())
     }
 

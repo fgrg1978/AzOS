@@ -36,6 +36,15 @@ region (robot_sink_violations below), whose only sink is `logd`: USE_ROBOT witho
 KLOG would record them nowhere. Checked on every expansion and every defconfig; a
 canary (the robot extension with the structured log forced off) must trip it.
 
+The desktop, laptop, server and ia presets turn on PCI, NVMe, AHCI, the PCIe NICs, the xHCI and their ISA's IOMMU, and refuse
+a PCI driver with no unit (DMA_MASTER_NEEDS_IOMMU); no other preset turns that refusal on (pc_disk_violations below).
+Canaries: a desktop without the refusal, without its unit or without the xHCI, and a robot with the refusal.
+
+The ia preset is the desktop plus accelerators and the laptop preset the desktop on a battery: on every ISA,
+development and release, every option either sets apart from the desktop is named with its reason in IA_ALLOWED or
+LAPTOP_ALLOWED, and every name there is met (desktop_differences below); the laptop has its battery options on
+(laptop_violations). Canaries: a scheduler option set apart, and a laptop without suspend to idle.
+
 A preset is built and booted only through its cells, the files of config/defconfigs
 (missing_cells below): PRESET_CELLS says which presets have one on every ISA. A canary
 (the aarch64 desktop cell taken away) must trip the same function.
@@ -85,12 +94,104 @@ QOS_TOLERANCE = {
     "PRESET_DESKTOP": _ALL, "PRESET_SERVER": _ALL, "PRESET_IOT_HMI": _ALL, "PRESET_WEARABLE": _ALL,
     "PRESET_ROBOT": _ROWS, "PRESET_INDUSTRIAL": _ROWS, "PRESET_AUTOMOTIVE": _ROWS,
     "PRESET_GENERIC": _OFF, "PRESET_GATEWAY": _OFF, "PRESET_FIRMWARE": _OFF,
-    "PRESET_MICROVM": _OFF, "PRESET_IA": _OFF,
+    "PRESET_MICROVM": _OFF, "PRESET_IA": _ALL, "PRESET_LAPTOP": _ALL,
 }
 
 
 # Timer slack of a task with no QoS hint (QOS_SLACK_DEFAULT_US), us.
-QOS_SLACK_DEFAULT = {"PRESET_DESKTOP": "50", "PRESET_SERVER": "50"}
+QOS_SLACK_DEFAULT = {"PRESET_DESKTOP": "50", "PRESET_SERVER": "50", "PRESET_IA": "50", "PRESET_LAPTOP": "50"}
+
+# The USE symbol of a preset that has none of its own name: ia and laptop are desktops (config/axes/Kconfig.use).
+USE_OF = {"PRESET_IA": "USE_DESKTOP", "PRESET_LAPTOP": "USE_DESKTOP"}
+
+# The ia preset is the desktop plus accelerators and inference (owner 22-12, KCONFIG-GUIA Q7): every option they set
+# differently, on every ISA and build type, matches one of these (an fnmatch glob) with its reason, and each entry is met.
+IA_ALLOWED = {
+    "PRESET_DESKTOP": "the preset choice itself",
+    "PRESET_IA": "the preset choice itself",
+    "ACCEL": "ia adds the accelerator contract (config/subsys/Kconfig.accel)",
+    "ACCEL_*": "the accelerator's backend and sizes, which exist with it",
+    "NTP_SERVER": "a factory public time server is the desktop's alone (KCONFIG-GUIA Q10: empty elsewhere)",
+}
+
+
+# The laptop preset is the desktop on a battery (owner 22-12): the same rule as ia, with these differences.
+LAPTOP_ALLOWED = {
+    "PRESET_DESKTOP": "the preset choice itself",
+    "PRESET_LAPTOP": "the preset choice itself",
+    "USB_AUTOSUSPEND_MS": "a silent keyboard's port is suspended on a battery, as on the wearable and IoT/HMI",
+}
+
+# What a battery asks of the laptop on every ISA, and on x86_64 the ring-3 ACPI service that reads its battery and lid.
+LAPTOP_ON = ("ENERGY", "ENERGY_MODE_BALANCED", "SYSTEM_SUSPEND", "SUSPEND_FREEZER", "SUSPEND_TO_IDLE", "THERMAL")
+LAPTOP_ON_ISA = {"CONFIG_ARCH_X86_64": ("X86_ACPI_SERVICE",)}
+
+
+def desktop_differences(desktop, other, allowed, name):
+    """(unexplained differences, `allowed` entries met) between the desktop's and preset `name`'s {symbol: value}."""
+    from fnmatch import fnmatchcase
+
+    bad, met = [], set()
+    for sym in sorted(set(desktop) | set(other)):
+        if desktop.get(sym) == other.get(sym):
+            continue
+        hit = [g for g in allowed if fnmatchcase(sym, g)]
+        met.update(hit)
+        if not hit:
+            bad.append(f"{sym} is {desktop.get(sym)!r} in desktop and {other.get(sym)!r} in {name}, and "
+                       f"{name.upper()}_ALLOWED does not name it")
+    return bad, met
+
+
+def ia_desktop_differences(desktop, ia):
+    return desktop_differences(desktop, ia, IA_ALLOWED, "ia")
+
+
+def laptop_violations(values, arch):
+    """The battery options a laptop expansion `values` on `arch` (a CONFIG_ARCH_* line) leaves off."""
+    bad = [f"{s} is {values.get(s) or 'absent'}, a laptop wants y" for s in (*LAPTOP_ON, *LAPTOP_ON_ISA.get(arch, ()))
+           if values.get(s) != "y"]
+    return bad + ["USB_AUTOSUSPEND_MS is 0 on a laptop"] * (values.get("USB_AUTOSUSPEND_MS") in ("0", None))
+
+
+def _values(kconf):
+    return {s.name: s.str_value for s in kconf.unique_defined_syms}
+
+
+def _desktop_like_sweep(kconf, td, archs, failures):
+    """ia and laptop against desktop on every ISA, development and release, the laptop's battery options, and their
+    canaries. Returns the number of expansions."""
+    cfg = os.path.join(td, "like.config")
+    allowed = {"ia": IA_ALLOWED, "laptop": LAPTOP_ALLOWED}
+    done, met = 0, {name: set() for name in allowed}
+    for arch in archs:
+        isa = arch.removeprefix("CONFIG_ARCH_").lower()
+        for build in ("CONFIG_BUILD_TYPE_DEV=y", "CONFIG_BUILD_TYPE_RELEASE=y"):
+            _expand(kconf, cfg, ["CONFIG_PRESET_DESKTOP=y", f"{arch}=y", build])
+            desktop = _values(kconf)
+            done += 1
+            for name in allowed:
+                _expand(kconf, cfg, [f"CONFIG_PRESET_{name.upper()}=y", f"{arch}=y", build])
+                other = _values(kconf)
+                done += 1
+                bad, hit = desktop_differences(desktop, other, allowed[name], name)
+                met[name] |= hit
+                if name == "laptop":
+                    bad += laptop_violations(other, arch)
+                    if not laptop_violations(dict(other, SUSPEND_TO_IDLE="n"), arch):
+                        failures.append((f"laptop canary on {isa}", ["the laptop rule did not flag suspend to idle off"]))
+                if bad:
+                    failures.append((f"{name} against desktop on {isa} ({build[7:-2]})", bad))
+                canary = dict(other, SCHED_EAS="n" if desktop.get("SCHED_EAS") == "y" else "y")
+                if not any(b.startswith("SCHED_EAS ") for b in desktop_differences(desktop, canary, allowed[name], name)[0]):
+                    failures.append((f"{name} canary on {isa}",
+                                     [f"the {name} rule did not flag a scheduler option {name} sets apart"]))
+    for name in allowed:
+        stale = sorted(set(allowed[name]) - met[name])
+        if stale:
+            failures.append((f"{name} allowed differences",
+                             [f"{name.upper()}_ALLOWED names {g}, which no expansion differs on" for g in stale]))
+    return done
 
 
 # Clock step budget (owner 21-12; CLOCK_FIRST_STEP_MAX_S in crates/drivers/rtc/Kconfig.rtc): an
@@ -101,11 +202,68 @@ CLOCK_STEP_NONE = ("PRESET_ROBOT", "PRESET_INDUSTRIAL", "PRESET_AUTOMOTIVE")
 CLOCK_STEP_UNLIMITED = "4294967295"
 
 
+# The SECURITY posture of each preset, (development build, release build). The robot is Hardened once released and
+# General in its QEMU development cells (owner 22-12, KCONFIG-GUIA Q2).
+_SEP, _HARD, _GEN = "SEPARATION_STATIC", "HARDENED", "GENERAL"
+SECURITY_DECISION = {
+    "PRESET_GENERIC": (_GEN, _GEN), "PRESET_ROBOT": (_GEN, _HARD),
+    "PRESET_INDUSTRIAL": (_SEP, _SEP), "PRESET_AUTOMOTIVE": (_SEP, _SEP),
+    "PRESET_FIRMWARE": (_HARD, _HARD), "PRESET_IOT_HMI": (_HARD, _HARD), "PRESET_WEARABLE": (_HARD, _HARD),
+    "PRESET_GATEWAY": (_HARD, _HARD), "PRESET_DESKTOP": (_HARD, _HARD), "PRESET_SERVER": (_HARD, _HARD),
+    "PRESET_IA": (_HARD, _HARD), "PRESET_LAPTOP": (_HARD, _HARD), "PRESET_MICROVM": (_HARD, _HARD),
+}
+
+
+def security_violations(kconf, preset, dev):
+    """The posture of the loaded config against SECURITY_DECISION for `preset`, in a development build or not."""
+    if preset not in SECURITY_DECISION:
+        return [f"{preset} has no posture decision in SECURITY_DECISION"]
+    want = SECURITY_DECISION[preset][0 if dev else 1]
+    got = [m.removeprefix("SECURITY_") for m in AXIS_MEMBERS["SECURITY"] if kconf.syms[m].str_value == "y"]
+    return [] if got == [want] else [f"SECURITY is {got}, the decision is {want}"]
+
+
 def clock_step_violations(kconf, preset, dev):
     """The step budget and window of the loaded config against the decision for `preset`, in a development build or not."""
     want = (CLOCK_STEP_UNLIMITED if dev else "0" if preset in CLOCK_STEP_NONE else "86400", "86400")
     got = (kconf.syms["CLOCK_FIRST_STEP_MAX_S"].str_value, kconf.syms["CLOCK_STEP_WINDOW_S"].str_value)
     return [] if got == want else [f"CLOCK_FIRST_STEP_MAX_S / CLOCK_STEP_WINDOW_S are {got}, the decision is {want}"]
+
+
+# A machine with no safety path under a time bound follows the demand; the others keep the boot clock.
+ENERGY_CHOICE = {p: ("ENERGY", "ENERGY_MODE_BALANCED", "ENERGY_WCET_UNSTATED_NONE")
+                 for p in ("PRESET_DESKTOP", "PRESET_LAPTOP", "PRESET_SERVER", "PRESET_IA", "PRESET_IOT_HMI",
+                           "PRESET_WEARABLE")}
+
+
+# Seal period of the security log (SEC_LOG_SEAL_S, crates/core/trace/Kconfig.trace): a machine whose security records
+# never stop (server, desktop, laptop, ia) seals every 900 s so that the TPM's NV indexes, one write each per seal, outlive it longer;
+# every other preset every 60 s. SEAL_INDEX_DAYS is the shortest life of an index of NV_INDEX_WRITES writes under any load
+# that the Kconfig help and Documentation/security.md state for each period with the default budgets.
+SEAL_PERIOD = {"PRESET_SERVER": 900, "PRESET_DESKTOP": 900, "PRESET_IA": 900, "PRESET_LAPTOP": 900}
+SEAL_PERIOD_OTHERS = 60
+NV_INDEX_WRITES = 100_000
+SEAL_INDEX_DAYS = {900: 208, 60: 54}
+
+
+def seal_writes_per_day(seal_s, waiting_s, urgent_per_day, declaration_per_day):
+    """Writes to each TPM index of the sealed log in a day under any load: one per seal, periodic (sooner while a high-value
+    record waits), urgent or declaration."""
+    return 86400 // min(seal_s, waiting_s) + urgent_per_day + declaration_per_day
+
+
+def seal_wear_violations(kconf, preset):
+    """The seal period of the loaded config against the decision for `preset`, and the index life its budgets give."""
+    want = SEAL_PERIOD.get(preset, SEAL_PERIOD_OTHERS)
+    got = int(kconf.syms["SEC_LOG_SEAL_S"].str_value)
+    if got != want:
+        return [f"SEC_LOG_SEAL_S is {got}, the decision is {want}"]
+    per_day = seal_writes_per_day(got, int(kconf.syms["SEC_LOG_SEAL_WAITING_S"].str_value),
+                                  int(kconf.syms["SEC_LOG_URGENT_PER_DAY"].str_value),
+                                  int(kconf.syms["SEC_LOG_DECLARATION_SEALS_PER_DAY"].str_value))
+    days = NV_INDEX_WRITES // per_day
+    return [] if days == SEAL_INDEX_DAYS[want] else [
+        f"{per_day} TPM index writes a day: an index lasts {days} days, the help says {SEAL_INDEX_DAYS[want]}"]
 
 
 # Hardware bus policy (HWBUS_AUTOBIND, crates/drivers/hwbus/Kconfig.hwbus): the presets that
@@ -115,6 +273,7 @@ def clock_step_violations(kconf, preset, dev):
 HWBUS_POLICY = {
     "PRESET_GENERIC": "AUTO", "PRESET_DESKTOP": "AUTO", "PRESET_SERVER": "AUTO",
     "PRESET_IOT_HMI": "AUTO", "PRESET_GATEWAY": "AUTO", "PRESET_MICROVM": "AUTO", "PRESET_IA": "AUTO",
+    "PRESET_LAPTOP": "AUTO",
     "PRESET_ROBOT": "TOPOLOGY", "PRESET_INDUSTRIAL": "TOPOLOGY", "PRESET_AUTOMOTIVE": "TOPOLOGY",
     "PRESET_FIRMWARE": "TOPOLOGY", "PRESET_WEARABLE": "TOPOLOGY",
 }
@@ -129,7 +288,7 @@ HWBUS_POLICY = {
 # image's `start` condition (its program metadata: the rows the topology
 # starts) holds, and is on whenever that condition holds and the config does
 # not say otherwise.
-EMBEDDED_REFUSED = ("PRESET_IA",)
+EMBEDDED_REFUSED = ("PRESET_IA", "PRESET_LAPTOP")
 SMALL_BOARD_ALWAYS_OFF = ("FOREIGN_DRIVERS_LX", "PERSONALITY_LINUX_RUNTIME")
 SMALL_BOARD_ALWAYS_OFF_PREFIXES = ("LX_",)
 SMALL_BOARD_NAMED_ONLY_PREFIXES = ("DRV_", "FB_", "USB_", "HID_", "SND_", "AUDIO_")
@@ -249,6 +408,39 @@ def topology_source_violations(kconf):
     return bad, {"or_builtin": 1}
 
 
+# The PC presets see their disks and NICs, and no PCI device masters the bus without the IOMMU of its ISA (owner 22-12,
+# KCONFIG-GUIA Q1). Every other preset keeps DMA_MASTER_NEEDS_IOMMU off: their boards may have PCIe and no unit.
+PC_PRESETS = ("PRESET_DESKTOP", "PRESET_LAPTOP", "PRESET_SERVER", "PRESET_IA")
+PC_ON = ("DRV_PCI", "DRV_NVME", "DRV_AHCI", "DRV_E1000E", "DRV_IGC", "USB_HOST", "USB_XHCI", "DMA_MASTER_NEEDS_IOMMU",
+         "DEVICE_FAIL_CLOSED", "IOMMU_STORAGE_TRANSLATE")
+PC_UNITS = {"CONFIG_ARCH_RISCV64": ("IOMMU_RISCV",), "CONFIG_ARCH_AARCH64": ("IOMMU_SMMUV3",),
+            "CONFIG_ARCH_X86_64": ("IOMMU_VTD", "IOMMU_AMDVI")}
+
+
+def pc_disk_violations(kconf, preset, arch):
+    """The PC rule for the loaded config of `preset` on `arch` (a CONFIG_ARCH_* line)."""
+    val = lambda s: kconf.syms[s].str_value  # noqa: E731
+    if preset not in PC_PRESETS:
+        return [] if val("DMA_MASTER_NEEDS_IOMMU") != "y" else [f"DMA_MASTER_NEEDS_IOMMU is on in {preset}"]
+    bad = [f"{s} is {val(s) or 'absent'}, a PC preset wants y" for s in (*PC_ON, *PC_UNITS[arch]) if val(s) != "y"]
+    return bad + ["IOMMU_BYPASS is on in a PC preset"] * (val("IOMMU_BYPASS") == "y")
+
+
+def _pc_canary(kconf, td, archs, failures):
+    """A desktop with DMA_MASTER_NEEDS_IOMMU, its ISA's unit or the xHCI off must trip the PC rule; a robot with the
+    refusal on too."""
+    cfg = os.path.join(td, "pc.config")
+    for arch in archs:
+        tag = f"pc canary on {arch.removeprefix('CONFIG_ARCH_').lower()}"
+        for off in ("DMA_MASTER_NEEDS_IOMMU", PC_UNITS[arch][0], "USB_XHCI"):
+            _expand(kconf, cfg, ["CONFIG_PRESET_DESKTOP=y", f"{arch}=y", f"# CONFIG_{off} is not set"])
+            if not any(b.startswith(off + " ") for b in pc_disk_violations(kconf, "PRESET_DESKTOP", arch)):
+                failures.append((tag, [f"the PC rule did not flag a desktop with {off} off"]))
+        _expand(kconf, cfg, ["CONFIG_PRESET_ROBOT=y", f"{arch}=y", "CONFIG_DRV_PCI=y", "CONFIG_DMA_MASTER_NEEDS_IOMMU=y"])
+        if not pc_disk_violations(kconf, "PRESET_ROBOT", arch):
+            failures.append((tag, ["the PC rule did not flag DMA_MASTER_NEEDS_IOMMU on a robot"]))
+
+
 def _topology_sweep(kconf, td, archs, failures):
     """Every defconfig with the deletion fallback is a dev build, and the canary:
     a release build asking for it trips topology_source_violations. Returns the
@@ -335,7 +527,7 @@ PRESET_CELLS = {
     "PRESET_GENERIC": True, "PRESET_ROBOT": True, "PRESET_DESKTOP": True, "PRESET_SERVER": True,
     "PRESET_MICROVM": True,
     "PRESET_INDUSTRIAL": False, "PRESET_AUTOMOTIVE": False, "PRESET_FIRMWARE": False, "PRESET_IOT_HMI": False,
-    "PRESET_WEARABLE": False, "PRESET_GATEWAY": False, "PRESET_IA": False,
+    "PRESET_WEARABLE": False, "PRESET_GATEWAY": False, "PRESET_IA": False, "PRESET_LAPTOP": False,
 }
 
 
@@ -401,15 +593,24 @@ def _clock_step_sweep(kconf, td, names, archs, failures):
                 build = "CONFIG_BUILD_TYPE_DEV=y" if dev else "CONFIG_BUILD_TYPE_RELEASE=y"
                 _expand(kconf, cfg, [f"CONFIG_{preset}=y", f"{arch}=y", build])
                 done += 1
-                bad = clock_step_violations(kconf, preset, dev)
+                bad = clock_step_violations(kconf, preset, dev) + security_violations(kconf, preset, dev)
                 if bad:
-                    failures.append((f"{preset} on {arch.removeprefix('CONFIG_ARCH_').lower()} ({'dev' if dev else 'release'}) clock step", bad))
+                    failures.append((f"{preset} on {arch.removeprefix('CONFIG_ARCH_').lower()} ({'dev' if dev else 'release'}) clock step and posture", bad))
     for arch in archs:
         _expand(kconf, cfg, ["CONFIG_PRESET_ROBOT=y", f"{arch}=y", "CONFIG_BUILD_TYPE_RELEASE=y"])
         done += 1
         if clock_step_violations(kconf, "PRESET_GENERIC", False) == []:
             failures.append((f"clock step canary on {arch.removeprefix('CONFIG_ARCH_').lower()}",
                              ["the clock step rule did not flag the robot preset against the general decision"]))
+        # The released robot measured against its own development decision, and General forced on it.
+        if security_violations(kconf, "PRESET_ROBOT", True) == []:
+            failures.append((f"posture canary on {arch.removeprefix('CONFIG_ARCH_').lower()}",
+                             ["the posture rule did not flag a released robot against the development decision"]))
+        _expand(kconf, cfg, ["CONFIG_PRESET_ROBOT=y", f"{arch}=y", "CONFIG_BUILD_TYPE_RELEASE=y", "CONFIG_SECURITY_GENERAL=y"])
+        done += 1
+        if security_violations(kconf, "PRESET_ROBOT", False) == []:
+            failures.append((f"posture canary on {arch.removeprefix('CONFIG_ARCH_').lower()}",
+                             ["the posture rule did not flag a released robot left at General"]))
     return done
 
 
@@ -425,6 +626,18 @@ def _tcp_canary(kconf, td, archs, failures):
         _expand(kconf, cfg, base)
         if tcp_table_violations(kconf):
             failures.append((tag, [f"the TCP rule flags the firmware default: {tcp_table_violations(kconf)}"]))
+
+
+def _seal_canary(kconf, td, archs, failures):
+    """A server that seals every 60 s, or every 900 s with an urgent budget the help does not count, must trip the seal rule."""
+    cfg = os.path.join(td, "seal.config")
+    for arch in archs:
+        tag = f"seal canary on {arch.removeprefix('CONFIG_ARCH_').lower()}"
+        for extra, what in (("CONFIG_SEC_LOG_SEAL_S=60", "a server sealing every 60 s"),
+                            ("CONFIG_SEC_LOG_URGENT_PER_DAY=17280", "a server spending 17280 urgent seals a day")):
+            _expand(kconf, cfg, ["CONFIG_PRESET_SERVER=y", f"{arch}=y", "CONFIG_SEC_LOG=y", extra])
+            if not seal_wear_violations(kconf, "PRESET_SERVER"):
+                failures.append((tag, [f"the seal rule did not flag {what}"]))
 
 
 def _small_board_sweep(kconf, td, names, archs, failures):
@@ -517,6 +730,9 @@ def main() -> int:
         defconfigs, cells = _dropped_sweep(kconf, names, archs, failures)
         _cell_sweep(cells, names, archs, failures)
         _tcp_canary(kconf, td, archs, failures)
+        _seal_canary(kconf, td, archs, failures)
+        _pc_canary(kconf, td, archs, failures)
+        like_expansions = _desktop_like_sweep(kconf, td, archs, failures)
         for preset in names:
             for arch in archs:
                 tag = f"{preset} on {arch.removeprefix('CONFIG_ARCH_').lower()}"
@@ -532,6 +748,8 @@ def main() -> int:
                 bad += console_violations(kconf)[0]
                 bad += robot_sink_violations(kconf)[0]
                 bad += tcp_table_violations(kconf)
+                bad += seal_wear_violations(kconf, preset)
+                bad += pc_disk_violations(kconf, preset, arch)
                 expected = "y" if preset in ("PRESET_ROBOT", "PRESET_INDUSTRIAL", "PRESET_AUTOMOTIVE") else "n"
                 actual = kconf.syms["ENTROPY_UNSEEDED_FAIL_CLOSED"].str_value
                 if actual != expected:
@@ -552,6 +770,11 @@ def main() -> int:
                 got_slack = kconf.syms["QOS_SLACK_DEFAULT_US"].str_value
                 if got_slack != want_slack:
                     bad.append(f"QOS_SLACK_DEFAULT_US is {got_slack}, the decision is {want_slack}")
+                for symbol in ENERGY_CHOICE.get(preset, ()):
+                    if kconf.syms[symbol].str_value != "y":
+                        bad.append(f"{symbol} is off, the decision for a machine on mains or battery with no safety path")
+                if preset not in ENERGY_CHOICE and kconf.syms["ENERGY_MODE_PERFORMANCE"].str_value != kconf.syms["ENERGY"].str_value:
+                    bad.append("the energy mode of a preset outside ENERGY_CHOICE is performance")
                 want_bus = HWBUS_POLICY.get(preset)
                 if want_bus is None:
                     bad.append(f"{preset} has no hardware bus policy decision in HWBUS_POLICY")
@@ -563,7 +786,7 @@ def main() -> int:
                 want_vdso = "n" if kconf.syms["MICRO"].str_value == "y" else "y"
                 if kconf.syms["SYSCALL_VDSO_ONLY"].str_value != want_vdso:
                     bad.append(f"SYSCALL_VDSO_ONLY is {kconf.syms['SYSCALL_VDSO_ONLY'].str_value}, a non-micro build wants y")
-                want_use = "USE_" + preset.removeprefix("PRESET_")
+                want_use = USE_OF.get(preset, "USE_" + preset.removeprefix("PRESET_"))
                 has_use = want_use in kconf.syms and bool(kconf.syms[want_use].nodes)
                 if has_use and kconf.syms[want_use].str_value != "y":
                     bad.append(f"{want_use} is not on: USE follows the preset 1:1")
@@ -589,7 +812,7 @@ def main() -> int:
     print(f"check-presets: ok ({len(names)} presets x {len(archs)} ISAs, "
           f"{small_boards} small-board expansions, {console_expansions} console-program expansions, "
           f"{robot_expansions} robot-sink expansions, {topology_expansions} topology-source expansions, "
-          f"{clock_expansions} clock-step expansions, "
+          f"{clock_expansions} clock-step expansions, {like_expansions} ia- and laptop-desktop expansions, "
           f"{defconfigs} defconfigs with no refused ask, {len(cells)} preset cells)")
     return 0
 
